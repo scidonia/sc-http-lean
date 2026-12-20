@@ -170,6 +170,39 @@
     opens the source only for the successful attempt; a started body receiving 307 returns the
     307 as-is without following; a started body receiving 303 follows a bodyless GET without
     reopening the source; and `Client.run` shares the same started-body no-replay control.
+  * CF18-fastpath-h2-buffered buffered h2 request fast path control — one single-worker
+    executor and two isolated check-owned in-process h2c peers (one for `Standalone.run`, one
+    for `Client.run`) serving `/warmup`, `/buffered`, `/small-post`, `/over-limit` and
+    `/under-limit` on reusable connections: each sequential request reuses its client's single
+    accepted connection; `Standalone.run` bodyless GET, whole-byte POST, over-limit typed
+    `bodyTooLarge 8` and under-limit control return exact status, headers and body;
+    `Client.run` bodyless GET, whole-byte POST, over-limit and under-limit share the same
+    outcomes; peer frames show the exact `POST` HEADERS method/path/Content-Length/END_STREAM
+    and DATA bytes/order/END_STREAM and exact GET HEADERS; `Standalone.close` and `Client.close`
+    are observed at each peer. No timing or counter value is asserted.
+  * CF19-fastpath-h2-fallback fallback body-source and stream controls — one in-process h2c
+    peer and one single-worker executor: `Standalone.run` with a known-length `countingBodySource`
+    uploads over the open/await fallback with exact response, source opens once and three
+    pulls, exact POST HEADERS Content-Length/END_STREAM and DATA byte order/END_STREAM;
+    an await-only `Standalone.openStream` handle returns `next? = .ok none`, emits no stream
+    or connection `WINDOW_UPDATE` for its response body before the consumer `await` (checked
+    after a peer PING/ACK barrier) and emits both updates of the body size after `await`;
+    `Client.run` with a body source shares the fallback response and single source open; and
+    two concurrent buffered requests on the same client connection receive their own reverse-
+    ordered responses through one connection. No duplex or `#211` path is exercised.
+  * CF20-fastpath-h2-failures buffered completion-latch failure and queue controls — eight
+    isolated check-owned in-process h2c peers drive: `MAX_CONCURRENT_STREAMS=1` with a held
+    first buffered request, a queued second with no wire HEADERS until release, a pending-limit
+    overflow typed `busy` with no wire, and FIFO exact responses after release; GOAWAY
+    lastStreamId 1 above/below where an idempotent buffered GET above the boundary retries on
+    the replacement after the old connection closes while a stream at/below drains to its
+    exact response, a non-idempotent POST returns typed `goAwayUnprocessed 1` with no replay,
+    and `maxAttempts := 1` idempotent GET is not replayed; transport loss retries an idempotent
+    buffered GET on a replacement, does not replay a non-idempotent POST typed
+    `connectionLost`; `Standalone.close` while a buffered request is held drains the request to
+    its exact response and returns `.ok none` with post-close typed `closed` and a fresh
+    standalone positive control; and a held buffered request under close and the harness-clock
+    drain deadline fails typed `drainDeadline` while close returns `.ok none`.
 
   Every caller uses `TransportLeanin.Controls.withoutStop` with a `LeanIn.Runtime.HarnessClock`
   clock composed with the executor's wake; ordering is through in-process gates and join cells,
@@ -8057,6 +8090,1055 @@ def runCF17 : IO Bool := do
   let _ := @cf17H2OutboundConnect
   finishRow "CF17-preserve" []
 
+/-! ## Fast-path client rows — shared helpers -/
+
+structure CF19Upload where
+  connId : Nat
+  streamId : UInt32
+  path : String
+
+def h2ClientHeadersOnConn (frames : Array H2FrameRecord) (connId : Nat)
+    (path : String) : List H2FrameRecord :=
+  frames.toList.filter fun frame =>
+    frame.direction == "client" && frame.connId == connId
+      && frame.kind == "HEADERS" && frame.path? == some path
+
+def h2ClientFramesOnConnStream (frames : Array H2FrameRecord) (connId : Nat)
+    (streamId : UInt32) : List H2FrameRecord :=
+  frames.toList.filter fun frame =>
+    frame.direction == "client" && frame.connId == connId
+      && frame.streamId == streamId
+
+def h2HeadersForConnPath (frames : Array H2FrameRecord) (connId : Nat)
+    (path : String) : List (List (String × String)) :=
+  (h2ClientHeadersOnConn frames connId path).map h2RecordHeaderFields
+
+def h2BodylessRequestsWireFailures (label : String) (frames : Array H2FrameRecord)
+    (connId : Nat) (path : String) (expectedMethod : String) (expectedCount : Nat) :
+    List String :=
+  let headers := h2ClientHeadersOnConn frames connId path
+  (if headers.length == expectedCount then []
+   else [s!"{label}: expected {expectedCount} HEADERS for {path} on connection {connId}, got {headers.length}: {reprStr (headers.map h2RecordText)}"])
+  ++ headers.flatMap fun headersFrame =>
+      let fields := h2RecordHeaderFields headersFrame
+      let streamFrames := h2ClientFramesOnConnStream frames connId headersFrame.streamId
+      let requestFrames := streamFrames.filter fun frame =>
+        frame.kind == "HEADERS" || frame.kind == "DATA"
+      (if h2HeaderValue? fields ":method" != some expectedMethod then
+        [s!"{label}: expected :method {expectedMethod} for {path}, got {reprStr (h2HeaderValue? fields ":method")}"]
+       else [])
+      ++ (if h2HeaderValue? fields ":path" != some path then
+        [s!"{label}: expected :path {path}, got {reprStr (h2HeaderValue? fields ":path")}"]
+       else [])
+      ++ (if h2HeaderValue? fields "content-length" != none then
+        [s!"{label}: expected no content-length for bodyless {path}, got {optText reprStr (h2HeaderValue? fields "content-length")}"]
+       else [])
+      ++ (if !headersFrame.endStream then
+        [s!"{label}: expected HEADERS END_STREAM for bodyless {path} stream {headersFrame.streamId}"]
+       else [])
+      ++ (if requestFrames.length != 1 then
+        [s!"{label}: expected only one HEADERS and no DATA for bodyless {path} stream {headersFrame.streamId}, got {reprStr (requestFrames.map h2RecordText)}"]
+       else [])
+
+def h2BodyRequestWireFailures (label : String) (frames : Array H2FrameRecord)
+    (connId : Nat) (path : String) (expectedContentLength : String)
+    (expectedMethod : String) (expectedBody : String) : List String :=
+  match h2ClientHeadersOnConn frames connId path with
+  | [headersFrame] =>
+      let fields := h2RecordHeaderFields headersFrame
+      let streamId := headersFrame.streamId
+      let streamFrames := h2ClientFramesOnConnStream frames connId streamId
+      let requestFrames := streamFrames.filter fun frame =>
+        frame.kind == "HEADERS" || frame.kind == "DATA"
+      let streamOrderOk :=
+        match requestFrames with
+        | frame :: rest =>
+            frame.kind == "HEADERS" && rest.all (fun item => item.kind == "DATA")
+        | [] => false
+      let dataFrames := requestFrames.filter fun frame => frame.kind == "DATA"
+      let joined := dataFrames.foldl (fun acc frame => acc ++ frame.payload) ByteArray.empty
+      let endCount := (dataFrames.filter fun frame => frame.endStream).length
+      let lastEnd :=
+        match dataFrames.reverse with
+        | last :: _ => last.endStream
+        | [] => false
+      (if h2HeaderValue? fields ":method" != some expectedMethod then
+        [s!"{label}: expected :method {expectedMethod}, got {reprStr (h2HeaderValue? fields ":method")}"]
+       else [])
+      ++ (if h2HeaderValue? fields ":path" != some path then
+        [s!"{label}: expected :path {path}, got {reprStr (h2HeaderValue? fields ":path")}"]
+       else [])
+      ++ (if h2HeaderValue? fields "content-length" != some expectedContentLength then
+        [s!"{label}: expected content-length {reprStr expectedContentLength}, got {optText reprStr (h2HeaderValue? fields "content-length")}"]
+       else [])
+      ++ (if headersFrame.endStream then
+        [s!"{label}: expected HEADERS without END_STREAM for body request {path}"]
+       else [])
+      ++ (if !streamOrderOk then
+        [s!"{label}: expected HEADERS then DATA frames for {path} stream {streamId}, got {reprStr (requestFrames.map h2RecordText)}"]
+       else [])
+      ++ (if joined != expectedBody.toUTF8 then
+        [s!"{label}: expected request DATA bytes {reprStr expectedBody}, got {describeBytes joined}"]
+       else [])
+      ++ (if endCount != 1 || !lastEnd then
+        [s!"{label}: expected one DATA END_STREAM on the last frame for {path} stream {streamId}, got endCount {endCount}, lastEnd {lastEnd}"]
+       else [])
+  | other =>
+      [s!"{label}: expected one HEADERS for {path} on connection {connId}, got {reprStr (other.map h2RecordText)}"]
+
+/-! ## Row CF18 - h2 buffered fast path control -/
+
+def runCF18 : IO Bool := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let controls ← freshControlsIO e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let standalonePostRef ← IO.mkRef (none : Option UInt32)
+  let clientPostRef ← IO.mkRef (none : Option UInt32)
+  let mkBehavior (postRef : IO.Ref (Option UInt32)) : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/warmup" => do
+          let _ ← ctx.sendResponse frame.streamId "warmup".toUTF8
+          pure true
+      | "HEADERS", some "/buffered" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "buffered")] false "200"
+          let _ ← ctx.sendData frame.streamId "buffered".toUTF8 true
+          pure true
+      | "HEADERS", some "/small-post" => do
+          ioAsync (postRef.set (some frame.streamId))
+          pure true
+      | "DATA", _ => do
+          match ← ioAsync postRef.get with
+          | some id =>
+              if frame.streamId == id && record.endStream then do
+                let _ ← ctx.sendHeaders id #[("x-peer", "posted")] false "200"
+                let _ ← ctx.sendData id "post-ok".toUTF8 true
+                pure true
+              else pure true
+          | none => pure true
+      | "HEADERS", some "/over-limit" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "over")] false "200"
+          let _ ← ctx.sendData frame.streamId "over-limit-body".toUTF8 true
+          pure true
+      | "HEADERS", some "/under-limit" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "under")] false "200"
+          let _ ← ctx.sendData frame.streamId "12345678".toUTF8 true
+          pure true
+      | _, _ => pure true }
+  match ← startH2PeerList clientPush [mkBehavior standalonePostRef, mkBehavior clientPostRef] with
+  | .error detail =>
+      finishRow "CF18-fastpath-h2-buffered" [s!"CF18 failed to start h2 peers: {detail}"]
+  | .ok peers =>
+      match peers with
+      | [peerStandalone, peerClient] => do
+          let portStandalone := peerStandalone.port
+          let portClient := peerClient.port
+          let failRef ← Std.Mutex.new ([] : List String)
+          let postHeaders ← mkHeadersIO [("content-length", "5")]
+          let driver : LeanIn.Task.Async Unit := do
+            let cfgStandalone ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig portStandalone (.http2)
+                (pendingLimit := 16) (maxBodyBytes := 8))
+            match ← TransportLeanin.Client.Standalone.new e cfgStandalone controls with
+            | .error err =>
+                noteFailures failRef [s!"CF18 Standalone.new failed: {reprStr err}"]
+            | .ok s => do
+                let warm ← TransportLeanin.Client.Standalone.run s
+                  (getRequest portStandalone "/warmup")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 standalone warmup" 200 "warmup" [] warm)
+                let bufferedOut ← TransportLeanin.Client.Standalone.run s
+                  (getRequest portStandalone "/buffered")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 standalone buffered GET" 200 "buffered"
+                    [("x-peer", "buffered")] bufferedOut)
+                let postOut ← TransportLeanin.Client.Standalone.run s
+                  (makeRequest .post portStandalone "/small-post" postHeaders "hello".toUTF8)
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 standalone body POST" 200 "post-ok"
+                    [("x-peer", "posted")] postOut)
+                let overOut ← TransportLeanin.Client.Standalone.run s
+                  (getRequest portStandalone "/over-limit")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF18 standalone over-limit" (isBodyTooLargeFailure 8)
+                    "Failure.transport (.transport (.protocolFailed (.wire (.bodyTooLarge 8))))"
+                    overOut)
+                let underOut ← TransportLeanin.Client.Standalone.run s
+                  (getRequest portStandalone "/under-limit")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 standalone under-limit" 200 "12345678"
+                    [("x-peer", "under")] underOut)
+                let acceptsMid ← LeanIn.Task.Async.ofIO (peerStandalone.acceptsCount)
+                let closesMid ← LeanIn.Task.Async.ofIO (peerStandalone.closesSnapshot)
+                let _ ← noteFailures failRef
+                  ((if acceptsMid == 1 then []
+                    else [s!"CF18 standalone sequential reuse expected 1 accept, got {acceptsMid}"])
+                   ++ (if closesMid.isEmpty then []
+                       else [s!"CF18 standalone closed the connection before close: {reprStr closesMid.toList}"]))
+                let closeOut ← TransportLeanin.Client.Standalone.close s
+                let _ ← noteFailures failRef
+                  (match closeOut with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF18 standalone close returned some error {reprStr err}"]
+                   | .error err => [s!"CF18 standalone close failed: {reprStr err}"])
+                let _ ← peerStandalone.awaitCloses 1
+            let cfgClient := makeClientConfig (.http2) (pendingLimit := 16)
+              (maxBodyBytes := 8)
+            match ← LeanIn.Task.Async.ofIO
+                (TransportLeanin.Client.Client.new e cfgClient controls) with
+            | .error err => noteFailures failRef [s!"CF18 Client.new failed: {reprStr err}"]
+            | .ok client => do
+                let warmC ← TransportLeanin.Client.Client.run client
+                  (getRequest portClient "/warmup")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 client warmup" 200 "warmup" [] warmC)
+                let bufC ← TransportLeanin.Client.Client.run client
+                  (getRequest portClient "/buffered")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 client buffered GET" 200 "buffered"
+                    [("x-peer", "buffered")] bufC)
+                let postC ← TransportLeanin.Client.Client.run client
+                  (makeRequest .post portClient "/small-post" postHeaders "hello".toUTF8)
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 client body POST" 200 "post-ok"
+                    [("x-peer", "posted")] postC)
+                let overC ← TransportLeanin.Client.Client.run client
+                  (getRequest portClient "/over-limit")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF18 client over-limit" (isBodyTooLargeFailure 8)
+                    "Failure.transport (.transport (.protocolFailed (.wire (.bodyTooLarge 8))))"
+                    overC)
+                let underC ← TransportLeanin.Client.Client.run client
+                  (getRequest portClient "/under-limit")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF18 client under-limit" 200 "12345678"
+                    [("x-peer", "under")] underC)
+                let acceptsClientMid ← LeanIn.Task.Async.ofIO (peerClient.acceptsCount)
+                let closesClientMid ← LeanIn.Task.Async.ofIO (peerClient.closesSnapshot)
+                let _ ← noteFailures failRef
+                  ((if acceptsClientMid == 1 then []
+                    else [s!"CF18 client sequential reuse expected 1 accept, got {acceptsClientMid}"])
+                   ++ (if closesClientMid.isEmpty then []
+                       else [s!"CF18 client closed the connection before close: {reprStr closesClientMid.toList}"]))
+                let closeC ← runUnpinnedIO clientPush
+                  (TransportLeanin.Client.Client.close client)
+                let _ ← noteFailures failRef
+                  (match closeC with
+                   | none => []
+                   | some err => [s!"CF18 client close returned {reprStr err}"])
+                let _ ← peerClient.awaitCloses 1
+          let driverResult? ←
+            try
+              let _ ← LeanIn.Runtime.runCarriers e 1 driver
+              pure (some (← failRef.atomically do pure (← get)))
+            catch error => pure (some [s!"CF18 driver threw: {error}"])
+          let driverFailures := driverResult?.getD []
+          let framesStandalone ← peerStandalone.framesSnapshot
+          let framesClient ← peerClient.framesSnapshot
+          let acceptsStandalone ← peerStandalone.acceptsCount
+          let acceptsClient ← peerClient.acceptsCount
+          let closesStandalone ← peerStandalone.closesSnapshot
+          let closesClient ← peerClient.closesSnapshot
+          let failureStandalone? ← peerStandalone.failureText?
+          let failureClient? ← peerClient.failureText?
+          let expectedStandalonePaths :=
+            ["/warmup", "/buffered", "/small-post", "/over-limit", "/under-limit"]
+          let expectedClientPaths :=
+            ["/warmup", "/buffered", "/small-post", "/over-limit", "/under-limit"]
+          let wireFailures :=
+            h2BodylessRequestsWireFailures "CF18 standalone warmup" framesStandalone 0
+              "/warmup" "GET" 1
+            ++ h2BodylessRequestsWireFailures "CF18 standalone buffered" framesStandalone 0
+              "/buffered" "GET" 1
+            ++ h2BodylessRequestsWireFailures "CF18 standalone over-limit" framesStandalone 0
+              "/over-limit" "GET" 1
+            ++ h2BodylessRequestsWireFailures "CF18 standalone under-limit" framesStandalone 0
+              "/under-limit" "GET" 1
+            ++ h2BodyRequestWireFailures "CF18 standalone POST" framesStandalone 0
+              "/small-post" "5" "POST" "hello"
+            ++ h2BodylessRequestsWireFailures "CF18 client warmup" framesClient 0
+              "/warmup" "GET" 1
+            ++ h2BodylessRequestsWireFailures "CF18 client buffered" framesClient 0
+              "/buffered" "GET" 1
+            ++ h2BodylessRequestsWireFailures "CF18 client over-limit" framesClient 0
+              "/over-limit" "GET" 1
+            ++ h2BodylessRequestsWireFailures "CF18 client under-limit" framesClient 0
+              "/under-limit" "GET" 1
+            ++ h2BodyRequestWireFailures "CF18 client POST" framesClient 0
+              "/small-post" "5" "POST" "hello"
+          let checks :=
+            (if acceptsStandalone == 1 then []
+             else [s!"CF18 standalone expected exactly 1 accepted connection, got {acceptsStandalone}"])
+            ++ (if acceptsClient == 1 then []
+                else [s!"CF18 client expected exactly 1 accepted connection, got {acceptsClient}"])
+            ++ (if closesStandalone.contains 0 then []
+                else [s!"CF18 standalone expected peer close of connection 0, got {reprStr closesStandalone.toList}"])
+            ++ (if closesClient.contains 0 then []
+                else [s!"CF18 client expected peer close of connection 0, got {reprStr closesClient.toList}"])
+            ++ (if headerPathsOf framesStandalone == expectedStandalonePaths then []
+                else [s!"CF18 standalone HEADERS paths expected {reprStr expectedStandalonePaths}, got {reprStr (headerPathsOf framesStandalone)}"])
+            ++ (if headerPathsOf framesClient == expectedClientPaths then []
+                else [s!"CF18 client HEADERS paths expected {reprStr expectedClientPaths}, got {reprStr (headerPathsOf framesClient)}"])
+            ++ wireFailures
+          let stopFailures ← stopH2PeerList peers
+          finishRow "CF18-fastpath-h2-buffered"
+            (driverFailures ++ checks
+              ++ stopFailures.map (fun detail => s!"CF18 peer teardown failed: {detail}")
+              ++ (match failureStandalone? with
+                  | some detail => [s!"CF18 standalone peer failure: {detail}"]
+                  | none => [])
+              ++ (match failureClient? with
+                  | some detail => [s!"CF18 client peer failure: {detail}"]
+                  | none => []))
+      | _ =>
+          let stopFailures ← stopH2PeerList peers
+          finishRow "CF18-fastpath-h2-buffered"
+            (["CF18 expected two h2 peers"] ++ stopFailures)
+
+/-! ## Row CF19 - h2 fallback body-source and stream controls -/
+
+def runCF19 : IO Bool := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let controls ← freshControlsIO e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let pendingUploadsRef ← IO.mkRef ([] : List CF19Upload)
+  let streamResponseStreamRef ← IO.mkRef (none : Option UInt32)
+  let concurrentARef ← IO.mkRef (none : Option UInt32)
+  let concurrentBRef ← IO.mkRef (none : Option UInt32)
+  let concurrentDoneRef ← IO.mkRef (false : Bool)
+  let streamPingSeen ← Signal.new
+  let streamUpdateSeen ← Signal.new
+  let connUpdateSeen ← Signal.new
+  let behavior : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some path => do
+          if path == "/upload" || path == "/client-upload" then do
+            let entries ← ioAsync pendingUploadsRef.get
+            ioAsync (pendingUploadsRef.set
+              (entries ++ [{ connId := ctx.connId, streamId := frame.streamId, path := path }]))
+            pure true
+          else if path == "/stream" then do
+            ioAsync (streamResponseStreamRef.set (some frame.streamId))
+            let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "stream")] false "200"
+            let _ ← ctx.sendData frame.streamId "lazy-stream-body".toUTF8 true
+            let _ ← ctx.sendPing "lazyack!".toUTF8
+            pure true
+          else if path == "/concurrent-a" || path == "/concurrent-b" then do
+            if path == "/concurrent-a" then
+              ioAsync (concurrentARef.set (some frame.streamId))
+            else
+              ioAsync (concurrentBRef.set (some frame.streamId))
+            let a? ← ioAsync concurrentARef.get
+            let b? ← ioAsync concurrentBRef.get
+            let done ← ioAsync concurrentDoneRef.get
+            if a?.isSome && b?.isSome && !done then do
+              ioAsync (concurrentDoneRef.set true)
+              match b? with
+              | some bId => do
+                  let _ ← ctx.sendHeaders bId #[("x-peer", "concurrent-b")] false "200"
+                  let _ ← ctx.sendData bId "concurrent-b-ok".toUTF8 true
+                  pure ()
+              | none => pure ()
+              match a? with
+              | some aId => do
+                  let _ ← ctx.sendHeaders aId #[("x-peer", "concurrent-a")] false "200"
+                  let _ ← ctx.sendData aId "concurrent-a-ok".toUTF8 true
+                  pure ()
+              | none => pure ()
+            pure true
+          else pure true
+      | "DATA", _ => do
+          let entries ← ioAsync pendingUploadsRef.get
+          match entries.find? (fun entry =>
+              entry.connId == ctx.connId && entry.streamId == frame.streamId) with
+          | some entry =>
+              if record.endStream then
+                if entry.path == "/upload" then do
+                  let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "upload")] false "200"
+                  let _ ← ctx.sendData frame.streamId "uploaded-ok".toUTF8 true
+                  pure true
+                else do
+                  let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "client")] false "200"
+                  let _ ← ctx.sendData frame.streamId "client-uploaded".toUTF8 true
+                  pure true
+              else pure true
+          | none => pure true
+      | "PING_ACK", _ => do
+          if record.payload == "lazyack!".toUTF8 then
+            ioAsync (Signal.resolve streamPingSeen clientPush)
+          pure true
+      | "WINDOW_UPDATE", _ => do
+          match ← ioAsync streamResponseStreamRef.get with
+          | some id =>
+              if frame.streamId == id && record.increment? == some 16 then
+                ioAsync (Signal.resolve streamUpdateSeen clientPush)
+              if frame.streamId == 0 && record.increment? == some 16 then
+                ioAsync (Signal.resolve connUpdateSeen clientPush)
+          | none => pure ()
+          pure true
+      | _, _ => pure true }
+  withH2Peer clientPush behavior "CF19-fastpath-h2-fallback" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfgStandalone ← LeanIn.Task.Async.ofIO
+        (makeStandalonePolicyConfig port (.http2) (pendingLimit := 16))
+      match ← TransportLeanin.Client.Standalone.new e cfgStandalone controls with
+      | .error err => noteFailures failRef [s!"CF19 Standalone.new failed: {reprStr err}"]
+      | .ok s => do
+          let (uploadSource, uploadOpensRef, uploadPullsRef) ← LeanIn.Task.Async.ofIO
+            (countingBodySource #["abc".toUTF8, "def".toUTF8])
+          let uploadOut ← TransportLeanin.Client.Standalone.run s
+            (makeRequest .post port "/upload" #[] ByteArray.empty (some uploadSource))
+          let _ ← noteFailures failRef
+            (expectH2Outcome "CF19 standalone body-source upload" 200 "uploaded-ok"
+              [("x-peer", "upload")] uploadOut)
+          let uploadOpens ← LeanIn.Task.Async.ofIO uploadOpensRef.get
+          let uploadPulls ← LeanIn.Task.Async.ofIO uploadPullsRef.get
+          let _ ← noteFailures failRef
+            ((if uploadOpens == 1 then []
+              else [s!"CF19 standalone upload source opens {uploadOpens}, expected 1"])
+             ++ (if uploadPulls == 3 then []
+                 else [s!"CF19 standalone upload source pulls {uploadPulls}, expected 3"]))
+          let streamOpen ← TransportLeanin.Client.Standalone.openStream s
+            (getRequest port "/stream") .awaitOnly
+          match streamOpen with
+          | .error failure =>
+              noteFailures failRef [s!"CF19 await-only openStream failed: {reprStr failure}"]
+          | .ok handle => do
+              let _ ← Signal.await streamPingSeen
+              let framesBefore ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+              let idRes ← TransportLeanin.Client.StreamHandle.streamId? handle
+              let streamId? :=
+                match idRes with
+                | .ok (some id) => some id
+                | _ => none
+              let _ ← noteFailures failRef
+                (match idRes with
+                 | .ok (some _) => []
+                 | .ok none => ["CF19 await-only streamId? returned none"]
+                 | .error failure => [s!"CF19 await-only streamId? failed: {reprStr failure}"])
+              let _ ← noteFailures failRef
+                (match streamId? with
+                 | some id =>
+                     if headerStreamIdForPath? framesBefore "/stream" == some id then []
+                     else [s!"CF19 await-only streamId? {id} does not equal peer HEADERS id"]
+                 | none => [])
+              let _ ← noteFailures failRef
+                (let updates := framesBefore.toList.filter fun frame =>
+                   frame.direction == "client" && frame.kind == "WINDOW_UPDATE"
+                 let streamUpdates := updates.filter fun frame =>
+                   match streamId? with
+                   | some id => frame.streamId == id
+                   | none => false
+                 let connUpdates := updates.filter fun frame =>
+                   frame.streamId == 0 && frame.increment? == some 16
+                 (if streamUpdates.isEmpty then []
+                  else [s!"CF19 await-only stream WINDOW_UPDATE before await: {reprStr (streamUpdates.map h2RecordText)}"])
+                 ++ (if connUpdates.isEmpty then []
+                     else [s!"CF19 await-only connection WINDOW_UPDATE inc 16 before await: {reprStr (connUpdates.map h2RecordText)}"]))
+              let nextOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectStreamNextNone "CF19 await-only next?" nextOut)
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectH2StreamResponse "CF19 await-only await" 200 "lazy-stream-body"
+                  [("x-peer", "stream")] awaitOut)
+              let _ ← Signal.await streamUpdateSeen
+              let _ ← Signal.await connUpdateSeen
+          let cfgClient := makeClientConfig (.http2) (pendingLimit := 16)
+          match ← LeanIn.Task.Async.ofIO
+              (TransportLeanin.Client.Client.new e cfgClient controls) with
+          | .error err => noteFailures failRef [s!"CF19 Client.new failed: {reprStr err}"]
+          | .ok client => do
+              let (clientSource, clientOpensRef, clientPullsRef) ← LeanIn.Task.Async.ofIO
+                (countingBodySource #["xyz".toUTF8])
+              let clientOut ← TransportLeanin.Client.Client.run client
+                (makeRequest .post port "/client-upload" #[] ByteArray.empty (some clientSource))
+              let _ ← noteFailures failRef
+                (expectH2Outcome "CF19 Client.run body-source" 200 "client-uploaded"
+                  [("x-peer", "client")] clientOut)
+              let clientOpens ← LeanIn.Task.Async.ofIO clientOpensRef.get
+              let clientPulls ← LeanIn.Task.Async.ofIO clientPullsRef.get
+              let _ ← noteFailures failRef
+                ((if clientOpens == 1 then []
+                  else [s!"CF19 Client.run source opens {clientOpens}, expected 1"])
+                 ++ (if clientPulls == 2 then []
+                     else [s!"CF19 Client.run source pulls {clientPulls}, expected 2"]))
+              let startedA ← LeanIn.Task.Async.ofIO Signal.new
+              let taskA ← LeanIn.Task.Async.spawn (do
+                let _ ← LeanIn.Task.Async.ofIO (Signal.resolve startedA clientPush)
+                TransportLeanin.Client.Standalone.run s
+                  (getRequest port "/concurrent-a"))
+              let _ ← Signal.await startedA
+              let startedB ← LeanIn.Task.Async.ofIO Signal.new
+              let taskB ← LeanIn.Task.Async.spawn (do
+                let _ ← LeanIn.Task.Async.ofIO (Signal.resolve startedB clientPush)
+                TransportLeanin.Client.Standalone.run s
+                  (getRequest port "/concurrent-b"))
+              let _ ← Signal.await startedB
+              let outA ← LeanIn.Task.Async.await taskA
+              let outB ← LeanIn.Task.Async.await taskB
+              let _ ← noteFailures failRef
+                ((expectH2Outcome "CF19 concurrent binding a" 200 "concurrent-a-ok"
+                    [("x-peer", "concurrent-a")] outA)
+                 ++ (expectH2Outcome "CF19 concurrent binding b" 200 "concurrent-b-ok"
+                    [("x-peer", "concurrent-b")] outB))
+              let closeClient ← runUnpinnedIO clientPush
+                (TransportLeanin.Client.Client.close client)
+              let _ ← noteFailures failRef
+                (match closeClient with
+                 | none => []
+                 | some err => [s!"CF19 client close returned {reprStr err}"])
+              let closeStandalone ← TransportLeanin.Client.Standalone.close s
+              let _ ← noteFailures failRef
+                (match closeStandalone with
+                 | .ok none => []
+                 | .ok (some err) => [s!"CF19 standalone close some error {reprStr err}"]
+                 | .error err => [s!"CF19 standalone close failed: {reprStr err}"])
+              let _ ← peer.awaitCloses 2
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let frames ← peer.framesSnapshot
+    let accepts ← peer.acceptsCount
+    let closes ← peer.closesSnapshot
+    let headers0 := headersForConn frames 0
+    let headers1 := headersForConn frames 1
+    let streamId? := headerStreamIdForPath? frames "/stream"
+    let updates := frames.toList.filter fun frame =>
+      frame.direction == "client" && frame.kind == "WINDOW_UPDATE"
+    let streamUpdateOk :=
+      match streamId? with
+      | some id => updates.any (fun frame => frame.streamId == id && frame.increment? == some 16)
+      | none => false
+    let connUpdateOk := updates.any fun frame =>
+      frame.streamId == 0 && frame.increment? == some 16
+    pure (driverFailures
+      ++ (if accepts == 2 then []
+          else [s!"CF19 expected 2 accepted connections (standalone and client), got {accepts}"])
+      ++ (if closes.contains 0 && closes.contains 1 then []
+          else [s!"CF19 expected closes of connections 0 and 1, got {reprStr closes.toList}"])
+      ++ (if headers0.map (·.path?) ==
+            [some "/upload", some "/stream", some "/concurrent-a", some "/concurrent-b"] then []
+          else [s!"CF19 conn0 expected /upload,/stream,/concurrent-a,/concurrent-b HEADERS, got {reprStr (headers0.map h2RecordText)}"])
+      ++ (if headers1.map (·.path?) == [some "/client-upload"] then []
+          else [s!"CF19 conn1 expected /client-upload HEADERS, got {reprStr (headers1.map h2RecordText)}"])
+      ++ h2BodyRequestWireFailures "CF19 standalone upload" frames 0 "/upload" "6" "POST" "abcdef"
+      ++ h2BodyRequestWireFailures "CF19 client upload" frames 1 "/client-upload" "3" "POST" "xyz"
+      ++ (if streamUpdateOk then []
+          else ["CF19 did not observe stream WINDOW_UPDATE increment 16 after await"])
+      ++ (if connUpdateOk then []
+          else ["CF19 did not observe connection WINDOW_UPDATE increment 16 after await"]))
+
+/-! ## Row CF20 - h2 buffered failure and queue controls -/
+
+def runCF20 : IO Bool := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let (controls, hc) ← controlsWithClock e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let queueFirstSeen ← Signal.new
+  let queueGate ← Gate.new
+  let behaviorQueue : H2Behavior := {
+    settings := #[{ id := .maxConcurrentStreams, value := 1 }]
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/q-first" => do
+          ioAsync (Signal.resolve queueFirstSeen clientPush)
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await queueGate)
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "q-first")] false "200"
+          let _ ← ctx.sendData frame.streamId "q-first-ok".toUTF8 true
+          pure true
+      | "HEADERS", some "/q-second" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "q-second")] false "200"
+          let _ ← ctx.sendData frame.streamId "q-second-ok".toUTF8 true
+          pure true
+      | "HEADERS", some "/q-overflow" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "q-overflow")] false "200"
+          let _ ← ctx.sendData frame.streamId "q-overflow-unexpected".toUTF8 true
+          pure true
+      | _, _ => pure true }
+  let goLowerStreamRef ← IO.mkRef (none : Option UInt32)
+  let goLowerSeen ← Signal.new
+  let behaviorGoRetry : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/go-lower" => do
+          ioAsync (goLowerStreamRef.set (some frame.streamId))
+          ioAsync (Signal.resolve goLowerSeen clientPush)
+          pure true
+      | 0, "HEADERS", some "/go-trigger" => do
+          let _ ← ctx.sendGoAway 1 11
+          match ← ioAsync goLowerStreamRef.get with
+          | some id => do
+              let _ ← ctx.sendHeaders id #[("x-peer", "lower")] false "200"
+              let _ ← ctx.sendData id "go-lower-ok".toUTF8 true
+              pure true
+          | none => pure true
+      | 1, "HEADERS", some "/go-trigger" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "retried")] false "200"
+          let _ ← ctx.sendData frame.streamId "go-trigger-retried".toUTF8 true
+          pure true
+      | _, _, _ => pure true }
+  let behaviorGoPost : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/go-post-pre" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "post-pre")] false "200"
+          let _ ← ctx.sendData frame.streamId "go-post-pre-ok".toUTF8 true
+          pure true
+      | 0, "HEADERS", some "/go-post" => do
+          let _ ← ctx.sendGoAway 1 11
+          pure true
+      | _, "HEADERS", _ => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "unexpected")] false "200"
+          let _ ← ctx.sendData frame.streamId "unexpected".toUTF8 true
+          pure true
+      | _, _, _ => pure true }
+  let behaviorGoOnce : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/go-once-pre" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "once-pre")] false "200"
+          let _ ← ctx.sendData frame.streamId "go-once-pre-ok".toUTF8 true
+          pure true
+      | 0, "HEADERS", some "/go-once" => do
+          let _ ← ctx.sendGoAway 1 11
+          pure true
+      | _, "HEADERS", _ => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "unexpected")] false "200"
+          let _ ← ctx.sendData frame.streamId "unexpected".toUTF8 true
+          pure true
+      | _, _, _ => pure true }
+  let behaviorLoss : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/loss-pre" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "loss-pre")] false "200"
+          let _ ← ctx.sendData frame.streamId "loss-pre-ok".toUTF8 true
+          pure true
+      | 0, "HEADERS", some "/loss-get" => pure false
+      | 1, "HEADERS", some "/loss-get" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "retried")] false "200"
+          let _ ← ctx.sendData frame.streamId "loss-retried".toUTF8 true
+          pure true
+      | _, "HEADERS", _ => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "unexpected")] false "200"
+          let _ ← ctx.sendData frame.streamId "unexpected".toUTF8 true
+          pure true
+      | _, _, _ => pure true }
+  let behaviorLossPost : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/loss-post-pre" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "loss-post-pre")] false "200"
+          let _ ← ctx.sendData frame.streamId "loss-post-pre-ok".toUTF8 true
+          pure true
+      | 0, "HEADERS", some "/loss-post" => pure false
+      | _, "HEADERS", _ => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "unexpected")] false "200"
+          let _ ← ctx.sendData frame.streamId "unexpected".toUTF8 true
+          pure true
+      | _, _, _ => pure true }
+  let closeHeldSeen ← Signal.new
+  let closeGate ← Gate.new
+  let behaviorClose : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/held-close" => do
+          ioAsync (Signal.resolve closeHeldSeen clientPush)
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await closeGate)
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "close")] false "200"
+          let _ ← ctx.sendData frame.streamId "held-close-ok".toUTF8 true
+          pure true
+      | _, "HEADERS", some "/after-close" => do
+          let _ ← ctx.sendHeaders frame.streamId #[("x-peer", "after")] false "200"
+          let _ ← ctx.sendData frame.streamId "after-close-ok".toUTF8 true
+          pure true
+      | _, _, _ => pure true }
+  let drainHeldSeen ← Signal.new
+  let drainGate ← Gate.new
+  let behaviorDrain : H2Behavior := {
+    onFrame := fun ctx _frame record => do
+      match ctx.connId, record.kind, record.path? with
+      | 0, "HEADERS", some "/drain-held" => do
+          ioAsync (Signal.resolve drainHeldSeen clientPush)
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await drainGate)
+          pure false
+      | _, _, _ => pure true }
+  match ← startH2PeerList clientPush
+      [behaviorQueue, behaviorGoRetry, behaviorGoPost, behaviorGoOnce,
+       behaviorLoss, behaviorLossPost, behaviorClose, behaviorDrain] with
+  | .error detail =>
+      finishRow "CF20-fastpath-h2-failures" [s!"CF20 failed to start h2 peers: {detail}"]
+  | .ok peers =>
+      match peers with
+      | [peerQueue, peerGoRetry, peerGoPost, peerGoOnce,
+         peerLoss, peerLossPost, peerClose, peerDrain] => do
+          let failRef ← Std.Mutex.new ([] : List String)
+          let driver : LeanIn.Task.Async Unit := do
+            let cfgQueue ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerQueue.port (.http2) (pendingLimit := 1))
+            match ← TransportLeanin.Client.Standalone.new e cfgQueue controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 queue Standalone.new failed: {reprStr err}"]
+            | .ok sQueue => do
+                let task1 ← LeanIn.Task.Async.spawn
+                  (TransportLeanin.Client.Standalone.run sQueue
+                    (getRequest peerQueue.port "/q-first"))
+                let _ ← Signal.await queueFirstSeen
+                let started2 ← LeanIn.Task.Async.ofIO Signal.new
+                let task2 ← LeanIn.Task.Async.spawn (do
+                  let _ ← LeanIn.Task.Async.ofIO (Signal.resolve started2 clientPush)
+                  TransportLeanin.Client.Standalone.run sQueue
+                    (getRequest peerQueue.port "/q-second"))
+                let _ ← Signal.await started2
+                yieldOneRound
+                let framesHeld ← LeanIn.Task.Async.ofIO (peerQueue.framesSnapshot)
+                let acceptsHeld ← LeanIn.Task.Async.ofIO (peerQueue.acceptsCount)
+                let _ ← noteFailures failRef
+                  ((if acceptsHeld == 1 then []
+                    else [s!"CF20 queue expected 1 accept while held, got {acceptsHeld}"])
+                   ++ (if headerPathsOf framesHeld == ["/q-first"] then []
+                       else [s!"CF20 queue expected only /q-first HEADERS while held, got {reprStr (headerPathsOf framesHeld)}"]))
+                let overflowOut ← TransportLeanin.Client.Standalone.run sQueue
+                  (getRequest peerQueue.port "/q-overflow")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF20 pending overflow" isBusyFailure
+                    "Failure.transport (.busy _)" overflowOut)
+                let framesStill ← LeanIn.Task.Async.ofIO (peerQueue.framesSnapshot)
+                let acceptsStill ← LeanIn.Task.Async.ofIO (peerQueue.acceptsCount)
+                let _ ← noteFailures failRef
+                  ((if headerPathsOf framesStill == ["/q-first"] then []
+                    else [s!"CF20 overflow/queued wrote HEADERS before release: {reprStr (headerPathsOf framesStill)}"])
+                   ++ (if acceptsStill == 1 then []
+                       else [s!"CF20 overflow changed accepts to {acceptsStill}"]))
+                LeanIn.Task.Async.ofIO (peerQueue.release queueGate)
+                let out1 ← LeanIn.Task.Async.await task1
+                let out2 ← LeanIn.Task.Async.await task2
+                let _ ← noteFailures failRef
+                  ((expectH2Outcome "CF20 queued first" 200 "q-first-ok"
+                      [("x-peer", "q-first")] out1)
+                   ++ (expectH2Outcome "CF20 queued second" 200 "q-second-ok"
+                      [("x-peer", "q-second")] out2))
+                let closeQueue ← TransportLeanin.Client.Standalone.close sQueue
+                let _ ← noteFailures failRef
+                  (match closeQueue with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF20 queue close some error {reprStr err}"]
+                   | .error err => [s!"CF20 queue close failed: {reprStr err}"])
+                let _ ← peerQueue.awaitCloses 1
+            let cfgGoRetry ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerGoRetry.port (.http2) (pendingLimit := 4))
+            match ← TransportLeanin.Client.Standalone.new e cfgGoRetry controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 goaway-retry new failed: {reprStr err}"]
+            | .ok sGoRetry => do
+                let lowerTask ← LeanIn.Task.Async.spawn
+                  (TransportLeanin.Client.Standalone.run sGoRetry
+                    (getRequest peerGoRetry.port "/go-lower"))
+                let _ ← Signal.await goLowerSeen
+                let triggerTask ← LeanIn.Task.Async.spawn
+                  (TransportLeanin.Client.Standalone.run sGoRetry
+                    (getRequest peerGoRetry.port "/go-trigger"))
+                let lowerOut ← LeanIn.Task.Async.await lowerTask
+                let triggerOut ← LeanIn.Task.Async.await triggerTask
+                let _ ← noteFailures failRef
+                  ((expectH2Outcome "CF20 goaway lower" 200 "go-lower-ok"
+                      [("x-peer", "lower")] lowerOut)
+                   ++ (expectH2Outcome "CF20 goaway retried trigger" 200 "go-trigger-retried"
+                      [("x-peer", "retried")] triggerOut))
+                let closeGoRetry ← TransportLeanin.Client.Standalone.close sGoRetry
+                let _ ← noteFailures failRef
+                  (match closeGoRetry with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF20 goaway-retry close some error {reprStr err}"]
+                   | .error err => [s!"CF20 goaway-retry close failed: {reprStr err}"])
+                let _ ← peerGoRetry.awaitCloses 2
+            let cfgGoPost ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerGoPost.port (.http2) (pendingLimit := 4))
+            match ← TransportLeanin.Client.Standalone.new e cfgGoPost controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 goaway-post new failed: {reprStr err}"]
+            | .ok sGoPost => do
+                let preOut ← TransportLeanin.Client.Standalone.run sGoPost
+                  (getRequest peerGoPost.port "/go-post-pre")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF20 goaway-post pre" 200 "go-post-pre-ok"
+                    [("x-peer", "post-pre")] preOut)
+                let postOut ← TransportLeanin.Client.Standalone.run sGoPost
+                  (makeRequest .post peerGoPost.port "/go-post")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF20 goaway POST no replay" (isGoAwayUnprocessedFailure 1)
+                    "Failure.transport (.goAwayUnprocessed 1)" postOut)
+                let closeGoPost ← TransportLeanin.Client.Standalone.close sGoPost
+                let _ ← noteFailures failRef
+                  (match closeGoPost with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF20 goaway-post close some error {reprStr err}"]
+                   | .error err => [s!"CF20 goaway-post close failed: {reprStr err}"])
+                let _ ← peerGoPost.awaitCloses 1
+            let cfgGoOnce ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerGoOnce.port (.http2) (pendingLimit := 4)
+                (retry := { maxAttempts := 1 }))
+            match ← TransportLeanin.Client.Standalone.new e cfgGoOnce controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 goaway-once new failed: {reprStr err}"]
+            | .ok sGoOnce => do
+                let preOnce ← TransportLeanin.Client.Standalone.run sGoOnce
+                  (getRequest peerGoOnce.port "/go-once-pre")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF20 goaway-once pre" 200 "go-once-pre-ok"
+                    [("x-peer", "once-pre")] preOnce)
+                let onceOut ← TransportLeanin.Client.Standalone.run sGoOnce
+                  (getRequest peerGoOnce.port "/go-once")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF20 maxAttempts1 goaway no replay"
+                    (isGoAwayUnprocessedFailure 1)
+                    "Failure.transport (.goAwayUnprocessed 1)" onceOut)
+                let closeGoOnce ← TransportLeanin.Client.Standalone.close sGoOnce
+                let _ ← noteFailures failRef
+                  (match closeGoOnce with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF20 goaway-once close some error {reprStr err}"]
+                   | .error err => [s!"CF20 goaway-once close failed: {reprStr err}"])
+                let _ ← peerGoOnce.awaitCloses 1
+            let cfgLoss ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerLoss.port (.http2) (pendingLimit := 4))
+            match ← TransportLeanin.Client.Standalone.new e cfgLoss controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 loss new failed: {reprStr err}"]
+            | .ok sLoss => do
+                let preLoss ← TransportLeanin.Client.Standalone.run sLoss
+                  (getRequest peerLoss.port "/loss-pre")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF20 loss pre" 200 "loss-pre-ok"
+                    [("x-peer", "loss-pre")] preLoss)
+                let lossOut ← TransportLeanin.Client.Standalone.run sLoss
+                  (getRequest peerLoss.port "/loss-get")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF20 loss retried GET" 200 "loss-retried"
+                    [("x-peer", "retried")] lossOut)
+                let closeLoss ← TransportLeanin.Client.Standalone.close sLoss
+                let _ ← noteFailures failRef
+                  (match closeLoss with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF20 loss close some error {reprStr err}"]
+                   | .error err => [s!"CF20 loss close failed: {reprStr err}"])
+                let _ ← peerLoss.awaitCloses 2
+            let cfgLossPost ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerLossPost.port (.http2) (pendingLimit := 4))
+            match ← TransportLeanin.Client.Standalone.new e cfgLossPost controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 loss-post new failed: {reprStr err}"]
+            | .ok sLossPost => do
+                let preLossPost ← TransportLeanin.Client.Standalone.run sLossPost
+                  (getRequest peerLossPost.port "/loss-post-pre")
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF20 loss-post pre" 200 "loss-post-pre-ok"
+                    [("x-peer", "loss-post-pre")] preLossPost)
+                let lossPostOut ← TransportLeanin.Client.Standalone.run sLossPost
+                  (makeRequest .post peerLossPost.port "/loss-post")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF20 loss POST no replay" isConnectionLostFailure
+                    "Failure.transport (.connectionLost _)" lossPostOut)
+                let closeLossPost ← TransportLeanin.Client.Standalone.close sLossPost
+                let _ ← noteFailures failRef
+                  (match closeLossPost with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF20 loss-post close some error {reprStr err}"]
+                   | .error err => [s!"CF20 loss-post close failed: {reprStr err}"])
+                let _ ← peerLossPost.awaitCloses 1
+            let cfgClose ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerClose.port (.http2) (pendingLimit := 4))
+            match ← TransportLeanin.Client.Standalone.new e cfgClose controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 close-held new failed: {reprStr err}"]
+            | .ok sClose => do
+                let activeStarted ← LeanIn.Task.Async.ofIO Signal.new
+                let activeTask ← LeanIn.Task.Async.spawn (do
+                  let _ ← LeanIn.Task.Async.ofIO (Signal.resolve activeStarted clientPush)
+                  TransportLeanin.Client.Standalone.run sClose
+                    (getRequest peerClose.port "/held-close"))
+                let _ ← Signal.await activeStarted
+                let _ ← Signal.await closeHeldSeen
+                let closeStarted ← LeanIn.Task.Async.ofIO Signal.new
+                let closeTask ← LeanIn.Task.Async.spawn (do
+                  let _ ← LeanIn.Task.Async.ofIO (Signal.resolve closeStarted clientPush)
+                  TransportLeanin.Client.Standalone.close sClose)
+                let _ ← Signal.await closeStarted
+                yieldOneRound
+                let closesBefore ← LeanIn.Task.Async.ofIO (peerClose.closesSnapshot)
+                let _ ← noteFailures failRef
+                  (if closesBefore.isEmpty then []
+                   else [s!"CF20 close-held closed before gate release: {reprStr closesBefore.toList}"])
+                LeanIn.Task.Async.ofIO (peerClose.release closeGate)
+                let heldOut ← LeanIn.Task.Async.await activeTask
+                let closeOut ← LeanIn.Task.Async.await closeTask
+                let _ ← noteFailures failRef
+                  ((expectH2Outcome "CF20 close-held request" 200 "held-close-ok"
+                      [("x-peer", "close")] heldOut)
+                   ++ (match closeOut with
+                       | .ok none => []
+                       | .ok (some err) => [s!"CF20 close-held close some error {reprStr err}"]
+                       | .error err => [s!"CF20 close-held close failed: {reprStr err}"]))
+                let _ ← peerClose.awaitCloses 1
+                let postClosed ← TransportLeanin.Client.Standalone.run sClose
+                  (getRequest peerClose.port "/after-close")
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF20 post-close run" isClosedFailure
+                    "Failure.transport (Error.closed)" postClosed)
+                let cfgAfter ← LeanIn.Task.Async.ofIO
+                  (makeStandalonePolicyConfig peerClose.port (.http2) (pendingLimit := 4))
+                match ← TransportLeanin.Client.Standalone.new e cfgAfter controls with
+                | .error err =>
+                    noteFailures failRef [s!"CF20 after-close new failed: {reprStr err}"]
+                | .ok sAfter => do
+                    let afterOut ← TransportLeanin.Client.Standalone.run sAfter
+                      (getRequest peerClose.port "/after-close")
+                    let _ ← noteFailures failRef
+                      (expectH2Outcome "CF20 after-close positive control" 200
+                        "after-close-ok" [("x-peer", "after")] afterOut)
+                    let closeAfter ← TransportLeanin.Client.Standalone.close sAfter
+                    let _ ← noteFailures failRef
+                      (match closeAfter with
+                       | .ok none => []
+                       | .ok (some err) => [s!"CF20 after-close close some error {reprStr err}"]
+                       | .error err => [s!"CF20 after-close close failed: {reprStr err}"])
+                    let _ ← peerClose.awaitCloses 2
+            let cfgDrain ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerDrain.port (.http2) (pendingLimit := 4)
+                (drainDeadlineMs := 30))
+            match ← TransportLeanin.Client.Standalone.new e cfgDrain controls with
+            | .error err =>
+                noteFailures failRef [s!"CF20 drain-held new failed: {reprStr err}"]
+            | .ok sDrain => do
+                let drainTask ← LeanIn.Task.Async.spawn
+                  (TransportLeanin.Client.Standalone.run sDrain
+                    (getRequest peerDrain.port "/drain-held"))
+                let _ ← Signal.await drainHeldSeen
+                awaitHarnessPending hc 1000
+                let drainCloseStarted ← LeanIn.Task.Async.ofIO Signal.new
+                let drainCloseTask ← LeanIn.Task.Async.spawn (do
+                  let _ ← LeanIn.Task.Async.ofIO (Signal.resolve drainCloseStarted clientPush)
+                  TransportLeanin.Client.Standalone.close sDrain)
+                let _ ← Signal.await drainCloseStarted
+                advanceHarnessPending hc 8 32
+                let drainOut ← LeanIn.Task.Async.await drainTask
+                let drainCloseOut ← LeanIn.Task.Async.await drainCloseTask
+                let _ ← noteFailures failRef
+                  ((expectRunFailure "CF20 drain-deadline buffered request"
+                      isDrainDeadlineFailure "Failure.transport (.drainDeadline)" drainOut)
+                   ++ (match drainCloseOut with
+                       | .ok none => []
+                       | .ok (some err) => [s!"CF20 drain-held close some error {reprStr err}"]
+                       | .error err => [s!"CF20 drain-held close failed: {reprStr err}"]))
+                LeanIn.Task.Async.ofIO (peerDrain.release drainGate)
+                let _ ← peerDrain.awaitCloses 1
+          let driverResult? ←
+            try
+              let _ ← LeanIn.Runtime.runCarriers e 1 driver
+              pure (some (← failRef.atomically do pure (← get)))
+            catch error => pure (some [s!"CF20 driver threw: {error}"])
+          let driverFailures := driverResult?.getD []
+          let framesQueue ← peerQueue.framesSnapshot
+          let framesGoRetry ← peerGoRetry.framesSnapshot
+          let framesGoPost ← peerGoPost.framesSnapshot
+          let framesGoOnce ← peerGoOnce.framesSnapshot
+          let framesLoss ← peerLoss.framesSnapshot
+          let framesLossPost ← peerLossPost.framesSnapshot
+          let framesClose ← peerClose.framesSnapshot
+          let framesDrain ← peerDrain.framesSnapshot
+          let acceptsQueue ← peerQueue.acceptsCount
+          let acceptsGoRetry ← peerGoRetry.acceptsCount
+          let acceptsGoPost ← peerGoPost.acceptsCount
+          let acceptsGoOnce ← peerGoOnce.acceptsCount
+          let acceptsLoss ← peerLoss.acceptsCount
+          let acceptsLossPost ← peerLossPost.acceptsCount
+          let acceptsClose ← peerClose.acceptsCount
+          let acceptsDrain ← peerDrain.acceptsCount
+          let closesQueue ← peerQueue.closesSnapshot
+          let closesGoRetry ← peerGoRetry.closesSnapshot
+          let closesGoPost ← peerGoPost.closesSnapshot
+          let closesGoOnce ← peerGoOnce.closesSnapshot
+          let closesLoss ← peerLoss.closesSnapshot
+          let closesLossPost ← peerLossPost.closesSnapshot
+          let closesClose ← peerClose.closesSnapshot
+          let closesDrain ← peerDrain.closesSnapshot
+          let eventsGoRetry ← peerGoRetry.eventsSnapshot
+          let eventsLoss ← peerLoss.eventsSnapshot
+          let countPathIn (frames : Array H2FrameRecord) (path : String) : Nat :=
+            frameCount frames fun frame =>
+              frame.direction == "client" && frame.kind == "HEADERS"
+                && frame.path? == some path
+          let goPostFields := h2HeadersForConnPath framesGoPost 0 "/go-post"
+          let goPostMethodOk :=
+            match goPostFields with
+            | [fields] => h2HeaderValue? fields ":method" == some "POST"
+            | _ => false
+          let lossPostFields := h2HeadersForConnPath framesLossPost 0 "/loss-post"
+          let lossPostMethodOk :=
+            match lossPostFields with
+            | [fields] => h2HeaderValue? fields ":method" == some "POST"
+            | _ => false
+          let checks :=
+            (if acceptsQueue == 1 && headerPathsOf framesQueue == ["/q-first", "/q-second"]
+                && countPathIn framesQueue "/q-overflow" == 0
+                && closesQueue.contains 0 then []
+             else [s!"CF20 queue peer mismatch: accepts {acceptsQueue}, headers {reprStr (headerPathsOf framesQueue)}, overflow {countPathIn framesQueue "/q-overflow"}, closes {reprStr closesQueue.toList}"])
+            ++ (if acceptsGoRetry == 2 && h2CloseEventsOk eventsGoRetry 0 1
+                  && (headersForConn framesGoRetry 0).map (·.path?) == [some "/go-lower", some "/go-trigger"]
+                  && (headersForConn framesGoRetry 1).map (·.path?) == [some "/go-trigger"]
+                  && countPathIn framesGoRetry "/go-trigger" == 2
+                  && closesGoRetry.contains 0 && closesGoRetry.contains 1 then []
+                else [s!"CF20 goaway-retry peer mismatch: accepts {acceptsGoRetry}, events {reprStr eventsGoRetry.toList}, h0 {reprStr ((headersForConn framesGoRetry 0).map h2RecordText)}, h1 {reprStr ((headersForConn framesGoRetry 1).map h2RecordText)}, closes {reprStr closesGoRetry.toList}"])
+            ++ (if acceptsGoPost == 1
+                  && (headersForConn framesGoPost 0).map (·.path?) == [some "/go-post-pre", some "/go-post"]
+                  && countPathIn framesGoPost "/go-post" == 1 && goPostMethodOk
+                  && closesGoPost.contains 0 then []
+                else [s!"CF20 goaway-post peer mismatch: accepts {acceptsGoPost}, h0 {reprStr ((headersForConn framesGoPost 0).map h2RecordText)}, methodOk {goPostMethodOk}, closes {reprStr closesGoPost.toList}"])
+            ++ (if acceptsGoOnce == 1
+                  && (headersForConn framesGoOnce 0).map (·.path?) == [some "/go-once-pre", some "/go-once"]
+                  && countPathIn framesGoOnce "/go-once" == 1
+                  && closesGoOnce.contains 0 then []
+                else [s!"CF20 goaway-once peer mismatch: accepts {acceptsGoOnce}, h0 {reprStr ((headersForConn framesGoOnce 0).map h2RecordText)}, closes {reprStr closesGoOnce.toList}"])
+            ++ (if acceptsLoss == 2 && h2CloseEventsOk eventsLoss 0 1
+                  && (headersForConn framesLoss 0).map (·.path?) == [some "/loss-pre", some "/loss-get"]
+                  && (headersForConn framesLoss 1).map (·.path?) == [some "/loss-get"]
+                  && countPathIn framesLoss "/loss-get" == 2
+                  && closesLoss.contains 0 && closesLoss.contains 1 then []
+                else [s!"CF20 loss peer mismatch: accepts {acceptsLoss}, events {reprStr eventsLoss.toList}, h0 {reprStr ((headersForConn framesLoss 0).map h2RecordText)}, h1 {reprStr ((headersForConn framesLoss 1).map h2RecordText)}, closes {reprStr closesLoss.toList}"])
+            ++ (if acceptsLossPost == 1
+                  && (headersForConn framesLossPost 0).map (·.path?) == [some "/loss-post-pre", some "/loss-post"]
+                  && countPathIn framesLossPost "/loss-post" == 1 && lossPostMethodOk
+                  && closesLossPost.contains 0 then []
+                else [s!"CF20 loss-post peer mismatch: accepts {acceptsLossPost}, h0 {reprStr ((headersForConn framesLossPost 0).map h2RecordText)}, methodOk {lossPostMethodOk}, closes {reprStr closesLossPost.toList}"])
+            ++ (if acceptsClose == 2
+                  && headerPathsOf framesClose == ["/held-close", "/after-close"]
+                  && (headersForConn framesClose 0).map (·.path?) == [some "/held-close"]
+                  && (headersForConn framesClose 1).map (·.path?) == [some "/after-close"]
+                  && closesClose.contains 0 && closesClose.contains 1 then []
+                else [s!"CF20 close peer mismatch: accepts {acceptsClose}, headers {reprStr (headerPathsOf framesClose)}, h0 {reprStr ((headersForConn framesClose 0).map h2RecordText)}, h1 {reprStr ((headersForConn framesClose 1).map h2RecordText)}, closes {reprStr closesClose.toList}"])
+            ++ (if acceptsDrain == 1 && headerPathsOf framesDrain == ["/drain-held"]
+                  && closesDrain.contains 0 then []
+                else [s!"CF20 drain peer mismatch: accepts {acceptsDrain}, headers {reprStr (headerPathsOf framesDrain)}, closes {reprStr closesDrain.toList}"])
+          let peerList := [peerQueue, peerGoRetry, peerGoPost, peerGoOnce,
+            peerLoss, peerLossPost, peerClose, peerDrain]
+          let peerFailureS? ← do
+            let parts ← peerList.mapM (fun peer => peer.failureText?)
+            pure (parts.findSome? id)
+          let stopFailures ← stopH2PeerList peers
+          finishRow "CF20-fastpath-h2-failures"
+            (driverFailures ++ checks
+              ++ stopFailures.map (fun detail => s!"CF20 peer teardown failed: {detail}")
+              ++ (match peerFailureS? with
+                  | some detail => [s!"CF20 peer failure: {detail}"]
+                  | none => []))
+      | _ =>
+          let stopFailures ← stopH2PeerList peers
+          finishRow "CF20-fastpath-h2-failures"
+            (["CF20 expected eight h2 peers"] ++ stopFailures)
+
 /-! ## Entry point -/
 
 def run : IO UInt32 := do
@@ -8085,6 +9167,9 @@ def run : IO UInt32 := do
   ok := (← runCF15RetryBuffered) && ok
   ok := (← runCF16) && ok
   ok := (← runCF17) && ok
+  ok := (← runCF18) && ok
+  ok := (← runCF19) && ok
+  ok := (← runCF20) && ok
   pure (if ok then 0 else 1)
 
 end ClientFacadeContract
