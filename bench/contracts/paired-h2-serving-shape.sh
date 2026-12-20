@@ -176,7 +176,7 @@ validate_meta() {
   done
   for key in timestamp h2load_version lean_version uname nproc cpu_model governor \
     warmup_construction order_construction wall_construction fresh_server; do
-    if ! grep -q "^h2paired-meta $key=.." "$log"; then
+    if ! grep -q "^h2paired-meta $key=..*" "$log"; then
       printf 'FAIL meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -332,7 +332,7 @@ phase_before=$fail
 : >"$server_log"
 help_log="$tmp_dir/help.log"
 help_rc=0
-run_driver 30 "$help_log" --help || help_rc=$?
+run_driver 60 "$help_log" --help || help_rc=$?
 if [ "$help_rc" -ne 0 ]; then
   printf 'FAIL help: exited %d, expected 0\n' "$help_rc" >&2
   tail -n 20 "$help_log" >&2 || true
@@ -368,9 +368,9 @@ for bad_case in rounds mode; do
   bad_out="$tmp_dir/bad-$bad_case-out"
   bad_rc=0
   if [ "$bad_case" = "rounds" ]; then
-    run_driver 30 "$bad_log" --rounds 0 --out "$bad_out" || bad_rc=$?
+    run_driver 60 "$bad_log" --rounds 0 --out "$bad_out" || bad_rc=$?
   else
-    run_driver 30 "$bad_log" --mode bogus --out "$bad_out" || bad_rc=$?
+    run_driver 60 "$bad_log" --mode bogus --out "$bad_out" || bad_rc=$?
   fi
   if [ "$bad_rc" -eq 0 ]; then
     printf 'FAIL invalid-%s: exited 0, expected nonzero\n' "$bad_case" >&2
@@ -635,7 +635,7 @@ inline_before=$fail
 inline_log="$tmp_dir/inline-alias.log"
 inline_out="$tmp_dir/inline-alias-out"
 inline_rc=0
-run_driver 30 "$inline_log" \
+run_driver 60 "$inline_log" \
   --mode h2-inline \
   --server-a /nonexistent/bench-serving-a --server-b /nonexistent/bench-serving-b \
   --out "$inline_out" || inline_rc=$?

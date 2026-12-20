@@ -99,7 +99,7 @@ for key in timestamp h2load_version lean_version uname nproc cpu_model governor 
   fi
 done
 for key in timestamp h2load_version lean_version uname nproc cpu_model governor; do
-  if ! grep -q "^paired-meta $key=.." "$driver_log"; then
+  if ! grep -q "^paired-meta $key=..*" "$driver_log"; then
     printf 'FAIL meta: key %s has an empty value\n' "$key" >&2
     fail=1
   fi
@@ -259,7 +259,7 @@ check_meta_3arm() {
     fi
   done
   for key in timestamp h2load_version lean_version uname nproc cpu_model governor; do
-    if ! grep -q "^paired-meta $key=.." "$log"; then
+    if ! grep -q "^paired-meta $key=..*" "$log"; then
       printf 'FAIL meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi

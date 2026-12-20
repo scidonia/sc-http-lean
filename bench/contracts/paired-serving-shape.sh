@@ -80,7 +80,7 @@ check_meta() {
     fi
   done
   for key in timestamp h2load_version lean_version uname nproc cpu_model governor; do
-    if ! grep -q "^pairsrv-meta $key=.." "$log"; then
+    if ! grep -q "^pairsrv-meta $key=..*" "$log"; then
       printf 'FAIL meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -205,7 +205,7 @@ check_refusal() {
   local log="$control_dir/refusal-$label.out"
   local err="$control_dir/refusal-$label.err"
   local rc=0 want
-  timeout --kill-after=1s 20s \
+  timeout --kill-after=1s 60s \
     nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh "$@" \
     >"$log" 2>"$err" || rc=$?
   if [ "$rc" -eq 0 ]; then

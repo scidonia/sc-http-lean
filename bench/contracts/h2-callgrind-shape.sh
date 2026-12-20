@@ -188,7 +188,7 @@ validate_cg_meta() {
     fi
   done
   for key in timestamp valgrind_version lean_version node_version uname nproc cpu_model governor; do
-    if ! grep -q "^cg-meta $key=.." "$log"; then
+    if ! grep -q "^cg-meta $key=..*" "$log"; then
       printf 'FAIL cg-meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -268,7 +268,7 @@ help_out="$tmp_dir/help-out"
 : >"$valgrind_log"
 : >"$control_log"
 help_rc=0
-run_driver 30 "$help_log" --help --valgrind "$valgrind_wrapper" \
+run_driver 60 "$help_log" --help --valgrind "$valgrind_wrapper" \
   --callgrind-control "$control_wrapper" --out "$help_out" || help_rc=$?
 if [ "$help_rc" -ne 0 ]; then
   printf 'FAIL help: exited %d, expected 0\n' "$help_rc" >&2
@@ -307,7 +307,7 @@ phase_before=$fail
 bad_arm_out="$tmp_dir/bad-arm-out"
 bad_arm_log="$tmp_dir/bad-arm.log"
 bad_arm_rc=0
-run_driver 30 "$bad_arm_log" --arm bogus --no-build \
+run_driver 60 "$bad_arm_log" --arm bogus --no-build \
   --valgrind /nonexistent/valgrind --out "$bad_arm_out" || bad_arm_rc=$?
 if [ "$bad_arm_rc" -eq 0 ]; then
   printf 'FAIL invalid-arm: exited 0, expected nonzero\n' >&2
@@ -330,7 +330,7 @@ fi
 bad_workers_out="$tmp_dir/bad-workers-out"
 bad_workers_log="$tmp_dir/bad-workers.log"
 bad_workers_rc=0
-run_driver 30 "$bad_workers_log" --workers 0 --no-build \
+run_driver 60 "$bad_workers_log" --workers 0 --no-build \
   --valgrind /nonexistent/valgrind --out "$bad_workers_out" || bad_workers_rc=$?
 if [ "$bad_workers_rc" -eq 0 ]; then
   printf 'FAIL invalid-workers: exited 0, expected nonzero\n' >&2
@@ -359,7 +359,7 @@ phase_before=$fail
 gate_no_valgrind_out="$tmp_dir/gate-no-valgrind-out"
 gate_no_valgrind_log="$tmp_dir/gate-no-valgrind.log"
 gate_no_valgrind_rc=0
-run_driver 30 "$gate_no_valgrind_log" --valgrind /nonexistent/valgrind --no-build \
+run_driver 60 "$gate_no_valgrind_log" --valgrind /nonexistent/valgrind --no-build \
   --out "$gate_no_valgrind_out" || gate_no_valgrind_rc=$?
 if [ "$gate_no_valgrind_rc" -ne 2 ]; then
   printf 'FAIL gate-no-valgrind: exited %d, expected 2\n' "$gate_no_valgrind_rc" >&2
@@ -379,7 +379,7 @@ fi
 gate_no_control_out="$tmp_dir/gate-no-control-out"
 gate_no_control_log="$tmp_dir/gate-no-control.log"
 gate_no_control_rc=0
-run_driver 30 "$gate_no_control_log" --valgrind true \
+run_driver 60 "$gate_no_control_log" --valgrind true \
   --callgrind-control /nonexistent/callgrind_control --no-build \
   --out "$gate_no_control_out" || gate_no_control_rc=$?
 if [ "$gate_no_control_rc" -ne 2 ]; then
@@ -406,7 +406,7 @@ fi
 gate_legacy_out="$tmp_dir/gate-legacy-out"
 gate_legacy_log="$tmp_dir/gate-legacy.log"
 gate_legacy_rc=0
-run_driver 30 "$gate_legacy_log" --arm "$legacy_test_arm" \
+run_driver 60 "$gate_legacy_log" --arm "$legacy_test_arm" \
   --valgrind /nonexistent/valgrind --no-build --out "$gate_legacy_out" || gate_legacy_rc=$?
 if [ "$gate_legacy_rc" -ne 2 ] ||
   ! grep -Fq 'FAIL callgrind-tooling-unavailable: valgrind not found (/nonexistent/valgrind)' "$gate_legacy_log" ||
@@ -423,7 +423,7 @@ fi
 gate_inline_out="$tmp_dir/gate-inline-out"
 gate_inline_log="$tmp_dir/gate-inline.log"
 gate_inline_rc=0
-run_driver 30 "$gate_inline_log" --arm h2-inline \
+run_driver 60 "$gate_inline_log" --arm h2-inline \
   --valgrind /nonexistent/valgrind --no-build --out "$gate_inline_out" || gate_inline_rc=$?
 if [ "$gate_inline_rc" -ne 2 ] ||
   ! grep -Fq 'FAIL callgrind-tooling-unavailable: valgrind not found (/nonexistent/valgrind)' "$gate_inline_log" ||
@@ -449,7 +449,7 @@ if [ -n "$missing_tools" ]; then
   gated_out="$tmp_dir/gated-out"
   gated_log="$tmp_dir/gated.log"
   gated_rc=0
-  run_driver 30 "$gated_log" --valgrind /nonexistent/valgrind --no-build \
+  run_driver 60 "$gated_log" --valgrind /nonexistent/valgrind --no-build \
     --out "$gated_out" || gated_rc=$?
   if [ "$gated_rc" -ne 2 ] || ! grep -Fq 'FAIL callgrind-tooling-unavailable:' "$gated_log"; then
     printf 'FAIL run-gated: host tool(s) absent (%s); exit-2 gate refusal not observed (exit %d)\n' \

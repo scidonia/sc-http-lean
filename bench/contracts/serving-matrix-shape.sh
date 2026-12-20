@@ -125,7 +125,7 @@ for key in timestamp h2load_version git_head uname caveat matched_concurrency ar
   fi
 done
 for key in node_version cargo_version rustc_version hyper_version tokio_version; do
-  if ! grep -q "^matrix-meta $key=.." "$driver_log"; then
+  if ! grep -q "^matrix-meta $key=..*" "$driver_log"; then
     printf 'FAIL meta: key %s has an empty value\n' "$key" >&2
     fail=1
   fi

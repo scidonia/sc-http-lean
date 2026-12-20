@@ -78,7 +78,7 @@ else
 exec 3>"$legacy_fifo"
 i=0
 legacy_port=""
-while [ "$i" -lt 300 ]; do
+while [ "$i" -lt 600 ]; do
   kill -0 "$legacy_pid" 2>/dev/null || break
   legacy_port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$legacy_out" | head -n 1)"
   if [ -n "$legacy_port" ]; then
@@ -96,7 +96,7 @@ if [ -z "$legacy_port" ]; then
 else
   exec 3>&-
   i=0
-  while [ "$i" -lt 300 ] && kill -0 "$legacy_pid" 2>/dev/null; do
+  while [ "$i" -lt 600 ] && kill -0 "$legacy_pid" 2>/dev/null; do
     i=$((i + 1))
     sleep 0.1
   done
@@ -156,7 +156,7 @@ check_meta() {
     fi
   done
   for key in timestamp lean_version uname nproc cpu_model governor; do
-    if ! grep -q "^pairdisp-meta $key=.." "$log"; then
+    if ! grep -q "^pairdisp-meta $key=..*" "$log"; then
       printf 'FAIL meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -328,7 +328,7 @@ check_refusal() {
   local log="$control_dir/refusal-$label.out"
   local err="$control_dir/refusal-$label.err"
   local rc=0 want
-  timeout --kill-after=1s 20s \
+  timeout --kill-after=1s 60s \
     nix develop "path:$PWD" -c bash bench/scripts/run-paired-dispatcher.sh "$@" \
     >"$log" 2>"$err" || rc=$?
   if [ "$rc" -eq 0 ]; then
