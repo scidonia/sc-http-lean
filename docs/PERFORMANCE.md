@@ -6052,89 +6052,101 @@ lease/release and request dispatch, lazy per-request policy state, and HTTP/2 st
 while preserving the existing fallback paths, public API, configuration defaults, typed
 outcomes, and wire behavior. It also corrects pre-existing HTTP/1.1 pool opening-reservation
 capacity accounting and close ordering at the existing public pool boundary, recorded below.
-`TransportStd.Client` is evaluated and kept unchanged as the control arm. All rows compare
-base revision `6d93a02c90156a0100655c9163800c4175270f0a` with the optimized tree at revision
-`7809961363bd9a6b8b6888d6e7a09efbe4239c6e` on one host. No reference-instance rows are
-recorded here; every row is a workstation development-loop loopback measurement on a shared
-host, recorded as printed and never asserted in contracts.
+`TransportStd.Client` is evaluated and kept unchanged as the control arm. All paired rows come
+from same-session alternating base-archive versus optimized-worktree wrapper runs on one host,
+with base revision `6d93a02c90156a0100655c9163800c4175270f0a` and optimized worktree
+`f7943cbf72b126f2ec15923365ac8f14750c9eb4` (containing the client code at revision
+`7809961363bd9a6b8b6888d6e7a09efbe4239c6e`). The earlier separate-invocation captures are
+superseded for every paired table and retained only as unpaired raw reference; three native
+rows and the h2 handshake cold ENOMEM attempt remain unpaired, as recorded below. No
+reference-instance rows are recorded here; every row is a workstation development-loop loopback
+measurement on a shared host, recorded as printed and never asserted in contracts.
 
 ### Host, toolchain, raw outputs, and command construction
 
 - Host `guanyin`, kernel `6.18.68`, architecture `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor` with `2` threads per core, `16` cores per socket, `1` socket, `1` NUMA node, CPU
   online `0-31`, governor `performance`; the bounded invocation reports `nproc=4` and
-  `nproc_all=32` (the `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%` bounds total CPU to four cores).
+  `nproc_all=32` (each wrapper run ran inside `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --`, and `cfab-meta` records `pinning=server=24;client=25-28`, `server_cpus=24`, `client_cpus=25-28`).
 - Toolchain: Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, LeanIn
   `v0.26.1` at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`, sc_tls `v0.8.0` at
   revision `766d720d0cc55416b634772b192f807265c2e6c2`, Node `v24.21.0`, cargo `1.98.0`,
   rustc `1.98.1`, hyper `1.13.1`, tokio `1.54.2`, and valgrind `3.27.1`.
 - Measured revisions and provenance: base revision
-  `6d93a02c90156a0100655c9163800c4175270f0a`; optimized code revision
-  `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`. Baseline native timing metadata records
-  `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6` for
-  LeanIn rows and `3b8dc6d93831e412d9b87f0709439a80daafe216d4e11258b417872202ed8984` for the
-  `std-standalone` control; optimized native timing metadata records
-  `native_provenance=c187e8ac758f6a1c2365d8d8f81f1e92aff825a03ffc1aff5df439dc821ef32c` for
-  LeanIn rows and `3b8dc6d93831e412d9b87f0709439a80daafe216d4e11258b417872202ed8984` for the
-  `std-standalone` control.
-- Raw outputs stay untracked under `bench/results/client-fastpath-ab/`: host metadata is
-  `metadata/host-base.txt`; baseline canonical outputs are `baseline/canonical/metadata.txt`,
-  `baseline/canonical/*.row`, and `baseline/canonical.out` (81 `cperf` rows); baseline native
-  timing outputs are `baseline/native-timing/*.out` (7 rows with 3 rounds each); optimized
-  canonical outputs are `final/canonical/metadata.txt`, `final/canonical/*.row`, and
-  `final/canonical.out` (81 `cperf` rows); optimized native timing outputs are
-  `final/timing-*.out` (3 rounds per arm/workload); and campaign logs are `final/campaign.log`,
-  `final/canonical.err`, and the per-row `.err` logs including
-  `final/timing-h2-handshake-cold-standalone.err`. No raw artifacts are committed.
-- Canonical rows were captured with the focused harness in interpreted `lake env lean --run`
-  mode at `--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8`, server pinned to CPU `24`
-  and client pinned to CPUs `25-28`. Baseline metadata records load `10.09 -> 7.97` and
-  timestamp `2026-12-19T23:49:40Z`; optimized metadata records load `34.46 -> 11.58` and
-  timestamp `2026-12-20T03:43:05Z`. The baseline and optimized canonical runs are separate
-  single-round invocations on the same host (not one alternating paired wrapper invocation).
-- Native timing rows were captured with `bench/scripts/run-client-investigation.sh timing --native` at `--rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --max-connections default` with `pinning=none`; H2 rows use `m=8` and the
-  `std-standalone` row uses `m=1`, `max_connections=1`. Baseline native metadata load ranges
-  from `8.80` to `12.94` and optimized native metadata load ranges from `9.29` to `13.38`.
-  The base and optimized timing medians come from separate same-host invocations of the two
-  trees.
-- The focused canonical commands actually run were:
+  `6d93a02c90156a0100655c9163800c4175270f0a`; optimized worktree
+  `f7943cbf72b126f2ec15923365ac8f14750c9eb4` (containing the client code at revision
+  `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`). Every paired file records
+  `git_head_base=6d93a02c90156a0100655c9163800c4175270f0a` and
+  `git_head_optimized=f7943cbf72b126f2ec15923365ac8f14750c9eb4`. Canonical `cfab-meta` records
+  `execution=interpreted`, `native_provenance_base=none`, `native_provenance_optimized=none`,
+  and identical `binary_sha256_base`/`binary_sha256_optimized`
+  `cb77ab561fc5352e78408bc69d2eebd098f15a73f9f04bdaf119d6fac87c4d09` (the `anchor-hyper`
+  peer binary). Native timing `cfab-meta` records `execution=native` and
+  `native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`
+  -> `native_provenance_optimized=c187e8ac758f6a1c2365d8d8f81f1e92aff825a03ffc1aff5df439dc821ef32c`
+  with `binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b`
+  -> `binary_sha256_optimized=776c120e9e6d56d0aff57d7424f776791c51c8f5e67db9fef841f720f1177e1d`
+  for LeanIn rows; the `std-standalone` row records `native_provenance_base`/`optimized`
+  `3b8dc6d93831e412d9b87f0709439a80daafe216d4e11258b417872202ed8984` and
+  `binary_sha256_base`/`optimized`
+  `780a9c8da0ce560ee3c3a348c11cbd9354c911113ecfd52470aa86e0ebc737f5` on both trees.
+- Raw outputs stay untracked under `bench/results/client-fastpath-ab/`: the alternating paired
+  campaign lives under `bench/results/client-fastpath-ab/paired/`. Its canonical output is
+  `paired/canonical.out` (34 `cfab-meta` keys, base-then-optimized `cfab-event` sequence,
+  405 `cfab-pair` rows = 81 variants x 5 metrics `req_s`/`p50_ns`/`p99_ns`/`client_cpu_s`/
+  `server_cpu_s`), with build logs, `metadata.txt`, and raw subprocess `.row`/`.out` files under
+  `paired/canonical/` and `paired/canonical/raw/canonical/r1/{base,optimized}/`. The seven
+  native timing outputs are `paired/timing-<arm>-<protocol>-<workload>.out` (34 `cfab-meta`
+  keys, 39 `cfab-pair` rows = 13 metrics x 3 alternating rounds each; per-run logs, metadata,
+  and raw subprocess outputs under the matching `paired/timing-.../` directory), with
+  `paired/campaign.log`, `paired/canonical.err`, and per-invocation `.err` logs. The earlier
+  separate-invocation captures under `baseline/` and `final/` are superseded for every paired
+  table and retained only as unpaired raw reference; `final/timing-*.out` is used only for the
+  three unpaired final-only rows and `final/timing-h2-handshake-cold-standalone.err` for the
+  recorded ENOMEM limitation. No raw artifacts are committed.
+- Pairing construction: each wrapper invocation extracts the base revision with `git archive`,
+  unsets `GIT_*`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the
+  base archive and optimized worktree sequentially, and runs the existing
+  `run-client-perf.sh`/`run-client-investigation.sh` scripts as subprocesses in alternating
+  base/optimized order per round. Canonical mode ran one paired round with base then optimized
+  (`--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8`, interpreted `lake env lean --run`).
+  Timing mode ran three paired rounds alternating base -> optimized in round 1,
+  optimized -> base in round 2, and base -> optimized in round 3
+  (`--rounds 3 --warmup-seconds 1 --measure-seconds 2`, native compiled drivers). Canonical
+  `cfab-meta` records load `8.92 -> 14.16`; the raw canonical `cperf` rows span load `5.20` to
+  `14.54` on base and `6.47` to `41.32` on optimized. The timing `cfab-meta` load values are
+  shown per row in the table below (overall range `4.24` to `12.16`). The wrapper's `profile`
+  mode was not run for this campaign; the shape contract covers all three modes.
+- The canonical wrapper command run for all 81 variants was:
 
 ```bash
-nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
-  --rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8 \
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh canonical \
   --arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone \
   --workloads bodyless,small,upload,streaming,subscription,handshake \
-  --server-cpus 24 --client-cpus 25-28 \
-  --out bench/results/client-fastpath-ab/baseline/canonical
-nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
   --rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8 \
-  --arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone \
-  --workloads bodyless,small,upload,streaming,subscription,handshake \
   --server-cpus 24 --client-cpus 25-28 \
-  --out bench/results/client-fastpath-ab/final/canonical
+  --out bench/results/client-fastpath-ab/paired/canonical
 ```
 
-- The native timing command template was (with `<out>` set to the baseline or final native
-  directory, `<arm>`, `<h1|h2>`, `<wl>`, and optional `--handshake cold|reuse`; H2 adds
-  `--m 8`, and `std-standalone` uses `--max-connections 1 --m 1`):
+- The representative timing wrapper command run for the h2 streaming row was:
 
 ```bash
-nix develop "path:$PWD" -c bash bench/scripts/run-client-investigation.sh timing \
-  --native --rounds 3 --warmup-seconds 1 --measure-seconds 2 \
-  --out <out> --arm <arm> --protocol <h1|h2> --workload <wl> \
-  [--handshake cold|reuse] --concurrency 1 --max-connections default [--m 8]
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh timing \
+  --arm lean-standalone --protocol h2 --workload streaming \
+  --rounds 3 --warmup-seconds 1 --measure-seconds 2 \
+  --concurrency 1 --max-connections default --m 8 \
+  --server-cpus 24 --client-cpus 25-28 \
+  --out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming
 ```
 
-- The paired client fast-path wrapper is `bench/scripts/run-client-fastpath-ab.sh` with
-  `canonical`, `timing`, and `profile` modes. It extracts the nominated base revision with
-  `git archive`, unsets `GIT_*`, validates and materializes the pinned LeanIn/sc_tls
-  dependencies from the materialized worktree and cached native-build copies, builds the base
-  and optimized trees sequentially, runs the existing `run-client-perf.sh` and
-  `run-client-investigation.sh` scripts as subprocesses in alternating base/optimized order per
-  round, and prints fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows
-  carrying `metric`, `unit`, `base`, `optimized`, `ratio_opt_over_base` (optimized/base, four
-  decimals, or `na` when base is zero), row-local `construction`, and identity fields; raw
-  logs, per-run outputs, and `metadata.txt` are written under `--out`, and the temporary base
-  tree is removed on exit. `--help`, validation and selection refusals, dependency/provenance
+- The full timing wrapper selection list (each invocation adds `--rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --server-cpus 24 --client-cpus 25-28` and its listed `--out` directory) was:
+  - `lean-standalone` h1 bodyless: `--max-connections default --m 1 --out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless`.
+  - `lean-standalone` h2 bodyless: `--max-connections default --m 8 --out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless`.
+  - `lean-standalone` h2 streaming: `--max-connections default --m 8 --out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming`.
+  - `lean-standalone` h1 upload: `--max-connections default --m 1 --out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload`.
+  - `lean-client-n1` h1 bodyless: `--max-connections default --m 1 --out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless`.
+  - `lean-client-n1` h2 bodyless: `--max-connections default --m 8 --out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless`.
+  - `std-standalone` h1 bodyless: `--max-connections 1 --m 1 --out bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless`.
+- The paired wrapper's `--help`, validation/selection refusals, dependency and provenance
   refusals, synthetic parser controls, and `#211` `lean-client-n4`/`n8` H2 duplex refusal are
   pinned by its shape contract below, which reports ten phase `PASS` lines plus the summary
   `PASS` line (11 `PASS` lines total) and never asserts measured values. The shape contract
@@ -6233,151 +6245,170 @@ nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh
 
 ### Native paired timing rows
 
-Base and optimized `cinv-timing` medians are the median of three measured rounds per row
-(`req/s = raw cinv-timing req_s`, `p50/p99 = raw ns / 1000`, ratio = optimized median / base
-median; `load` is the first `/proc/loadavg` field; the `h2_open`/`h2_pull` stages are separate
-driver timers).
+Each of the seven rows below is computed from its `paired/timing-*.out` `cfab-pair` file
+(39 rows = 13 metrics x 3 alternating rounds). Per-round `base` and `optimized` values are
+combined as a three-round median with min-max; `ratio = optimized/base` is the median optimized
+value divided by the median base value; load is the paired `cfab-meta` `load_before -> load_after`.
+No native paired timing rows exist for h2 subscription or h1 handshake.
 
-| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base) | p99 us base median (min-max) | p99 us optimized median (min-max) | HTTP/2 stage p50 us base -> optimized (ratio) | load before -> after base / optimized | Unit and construction |
+| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base) | p99 us base median (min-max) | p99 us optimized median (min-max) | HTTP/2 stage p50 ns base -> optimized (ratio) | load before -> after (paired run) | Unit and construction |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `lean-standalone` h1 bodyless c1 mcdefault m1 | 7100.500 (7080.500-7152.000) | 8605.500 (8279.500-8776.000) | 1.212 | 134.496 (133.635-135.278) | 109.579 (108.316-109.719) | 0.815 | 196.134 (186.195-200.582) | 194.851 (152.481-254.155) | n/a | 10.98 -> 10.75 / 11.38 -> 10.87 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
-| `lean-standalone` h2 bodyless c1 mcdefault m8 | 2992.000 (2969.000-3003.000) | 3424.500 (3378.000-3429.500) | 1.145 | 334.347 (333.725-334.908) | 290.674 (288.470-295.363) | 0.869 | 417.054 (412.285-432.764) | 379.994 (364.064-471.509) | n/a | 10.20 -> 9.56 / 10.52 -> 10.16 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
-| `lean-standalone` h2 streaming c1 mcdefault m8 | 1541.000 (1518.500-1576.500) | 2046.500 (2029.000-2047.000) | 1.328 | 632.073 (617.936-638.455) | 480.105 (479.363-485.636) | 0.760 | 961.551 (908.571-992.260) | 683.512 (635.331-726.665) | `h2_open` 95.301 -> 104.379 us (1.095); `h2_pull` 530.328 -> 367.151 us (0.692) | 8.93 -> 8.94 / 9.65 -> 9.29 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
-| `lean-standalone` h1 upload c1 mcdefault m1 | 3745.500 (3640.000-3768.500) | 4218.000 (4048.000-4364.500) | 1.126 | 254.184 (250.928-259.905) | 226.332 (220.901-226.542) | 0.890 | 372.519 (367.389-423.687) | 346.791 (323.757-363.202) | n/a | 8.95 -> 8.80 / 12.66 -> 12.26 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
-| `lean-client-n1` h1 bodyless c1 mcdefault m1 | 6686.500 (6154.000-6761.000) | 8687.500 (8343.500-8726.000) | 1.299 | 140.357 (138.113-147.551) | 110.781 (109.840-118.235) | 0.789 | 207.485 (198.919-246.800) | 150.397 (150.327-155.687) | n/a | 9.17 -> 10.20 / 12.16 -> 11.21 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
-| `lean-client-n1` h2 bodyless c1 mcdefault m8 | 2902.000 (2815.500-2905.000) | 3201.000 (3156.000-3261.500) | 1.103 | 344.797 (340.228-356.108) | 311.614 (310.833-318.317) | 0.904 | 479.694 (451.941-528.056) | 441.952 (405.343-457.432) | n/a | 11.05 -> 10.73 / 10.96 -> 10.97 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
-| `std-standalone` h1 bodyless c1 mc1 m1 | 7348.500 (7249.500-7714.500) | 7377.500 (7174.500-7942.500) | 1.004 | 131.230 (125.118-136.069) | 128.916 (119.328-134.116) | 0.982 | 186.686 (185.574-199.430) | 191.044 (189.832-197.116) | n/a | 12.94 -> 12.41 / 10.74 -> 10.09 | 3-round median (min-max); req/s = `cinv-timing` `req_s`; ratio = optimized/base; p50/p99 = ns/1000; stage = h2 stage ns/1000 with optimized/base ratio; load = `/proc/loadavg` first field |
+| `lean-standalone` h1 bodyless c1 mcdefault m1 | 6,958.000 (6,921.000-7,152.000) | 8,547.500 (8,444.500-8,861.500) | 1.2284 | 130.469 (129.597-131.120) | 106.684 (105.441-107.535) | 0.8177 | 285.604 (201.975-315.130) | 237.712 (167.489-254.194) | n/a | 11.98 -> 8.77 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
+| `lean-standalone` h2 bodyless c1 mcdefault m8 | 2,928.500 (2,323.500-3,002.000) | 3,210.000 (2,998.500-3,292.000) | 1.0961 | 328.916 (320.160-411.343) | 305.312 (284.442-322.244) | 0.9282 | 551.701 (424.869-819.140) | 430.981 (401.775-431.311) | n/a | 12.16 -> 10.98 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
+| `lean-standalone` h2 streaming c1 mcdefault m8 | 1,618.000 (1,606.500-1,650.000) | 2,100.500 (2,087.500-2,141.000) | 1.2982 | 598.681 (590.474-601.175) | 458.383 (456.149-463.152) | 0.7657 | 793.982 (787.200-1,011.848) | 557.381 (521.263-610.463) | `h2_open` 89882 -> 102075 ns (1.1357); `h2_pull` 499930 -> 352272 ns (0.7046) | 8.60 -> 6.87 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
+| `lean-standalone` h1 upload c1 mcdefault m1 | 4,005.500 (3,988.000-4,099.000) | 4,531.500 (4,325.000-4,638.500) | 1.1313 | 238.154 (237.773-239.206) | 213.256 (208.597-214.028) | 0.8955 | 358.392 (264.354-369.785) | 249.947 (240.989-593.070) | n/a | 5.07 -> 4.24 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
+| `lean-client-n1` h1 bodyless c1 mcdefault m1 | 6,998.500 (6,969.500-7,077.000) | 8,527.500 (8,314.500-8,528.500) | 1.2185 | 130.519 (129.597-132.553) | 107.956 (107.925-109.048) | 0.8271 | 225.931 (213.056-294.260) | 176.246 (166.627-225.129) | n/a | 4.77 -> 6.06 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
+| `lean-client-n1` h2 bodyless c1 mcdefault m8 | 2,816.500 (2,714.500-2,850.500) | 3,147.000 (3,098.000-3,391.500) | 1.1173 | 331.411 (323.827-339.887) | 288.950 (287.157-294.321) | 0.8719 | 836.353 (750.450-1,473.637) | 1,440.324 (449.907-1,492.994) | n/a | 8.15 -> 7.78 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
+| `std-standalone` h1 bodyless c1 mc1 m1 | 4,583.500 (4,498.500-5,140.000) | 4,450.500 (3,904.000-5,278.000) | 0.9710 | 175.945 (175.284-178.490) | 199.450 (173.581-212.445) | 1.1336 | 1,028.289 (331.822-1,320.555) | 372.129 (301.133-2,047.600) | n/a | 9.14 -> 7.60 | paired 3-round median (min-max) over alternating rounds 1-3; req/s = printed `cfab-pair` `req_s`; ratio = optimized/base (median optimized / median base); p50/p99 = ns/1000; stage = h2 stage p50 ns with optimized/base ratio; load = paired `cfab-meta` load_before -> load_after |
 
-The paired medians show higher `req/s` and lower `p50` on the six LeanIn rows, largest on
-`lean-standalone` h2 streaming (`1541.000 -> 2046.500` req/s, `1.328`; p50 `632.073 -> 480.105`
-us, `0.760`) and `lean-client-n1` h1 bodyless (`6686.500 -> 8687.500` req/s, `1.299`; p50
-`140.357 -> 110.781` us, `0.789`), with the HTTP/2 streaming pull stage dropping
-`h2_pull_p50` `530.328 -> 367.151` us (`0.692`) while `h2_open_p50` rose `95.301 -> 104.379`
-us (`1.095`). The `std-standalone` control is essentially flat (`7348.500 -> 7377.500` req/s,
-`1.004`; p50 `131.230 -> 128.916` us, `0.982`). Shared-host load and three-round spread remain
-recorded above; no improvement is inferred where the ranges overlap.
+The paired medians show higher `req/s` and lower `p50` on six LeanIn rows and a flat/slightly
+lower `std-standalone` control: `lean-standalone` h1 bodyless `6958.000 -> 8547.500` req/s
+(`1.2284`; p50 `130.469 -> 106.684` us, `0.8177`); h2 bodyless `2928.500 -> 3210.000`
+(`1.0961`; p50 `328.916 -> 305.312` us, `0.9282`); h2 streaming `1618.000 -> 2100.500`
+(`1.2982`; p50 `598.681 -> 458.383` us, `0.7657`; `h2_pull` `499930 -> 352272` ns, `0.7046`;
+`h2_open` `89882 -> 102075` ns, `1.1357`); h1 upload `4005.500 -> 4531.500` (`1.1313`; p50
+`238.154 -> 213.256` us, `0.8955`); `lean-client-n1` h1 bodyless `6998.500 -> 8527.500`
+(`1.2185`; p50 `130.519 -> 107.956` us, `0.8271`); `lean-client-n1` h2 bodyless
+`2816.500 -> 3147.000` (`1.1173`; p50 `331.411 -> 288.950` us, `0.8719`); and
+`std-standalone` h1 bodyless control `4583.500 -> 4450.500` (`0.9710`; p50 `175.945 -> 199.450`
+us, `1.1336`). Three-round min-max ranges above show shared-host spread (for example h2
+bodyless base `2323.500-3002.000` req/s and std `4498.500-5140.000` base vs `3904.000-5278.000`
+optimized); p99 for `lean-client-n1` h2 bodyless is also noisy (`836.353` base median vs
+`1440.324` optimized median). No improvement is inferred where ranges overlap, and these are
+workstation development-loop rows, not reference-instance figures.
 
 ### Final-only native timing rows and limitations
 
-These optimized-tree native timing rows have no captured baseline native row; their baseline
-comparison is limited to the canonical workload rows above. Values are three-round medians with
-min-max (`req/s` and latency units as above; load is the first `/proc/loadavg` field).
+These three rows come from the earlier optimized-only `final/timing-*.out` capture and are
+explicitly unpaired final-only rows: they were not part of the alternating wrapper campaign,
+have no baseline native comparison, and are recorded only as limitations (baseline native row
+not captured). Values are three-round medians with min-max; load is the first `/proc/loadavg`
+field.
 
 | Row (arm, protocol, workload, handshake, concurrency, maxConnections, m) | req/s median (min-max) | p50 us median (min-max) | p99 us median (min-max) | HTTP/2 stage p50 us (median) | load before -> after | Unit and construction |
 | --- | --- | --- | --- | --- | --- | --- |
-| `lean-standalone` h2 subscription hs=none c1 mcdefault m8 | 2025.000 (1988.000-2068.000) | 486.467 (478.842-495.274) | 618.940 (580.266-651.962) | `h2_open` 102.335 us; `h2_pull` 379.506 us (median) | 13.38 -> 12.73 | 3-round median (min-max), final-only; req/s = `cinv-timing` `req_s`; p50/p99 = ns/1000; stage = h2 stage ns/1000; baseline native row not captured; load = `/proc/loadavg` first field |
-| `lean-standalone` h1 handshake hs=cold c1 mcdefault m1 | 3158.500 (3034.500-3329.000) | 295.884 (291.465-304.861) | 424.458 (416.063-465.086) | n/a | 9.76 -> 9.95 | 3-round median (min-max), final-only; req/s = `cinv-timing` `req_s`; p50/p99 = ns/1000; stage = h2 stage ns/1000; baseline native row not captured; load = `/proc/loadavg` first field |
-| `lean-standalone` h1 handshake hs=reuse c1 mcdefault m1 | 8717.500 (8396.500-8728.500) | 108.197 (106.403-110.822) | 171.406 (156.829-178.109) | n/a | 9.73 -> 9.31 | 3-round median (min-max), final-only; req/s = `cinv-timing` `req_s`; p50/p99 = ns/1000; stage = h2 stage ns/1000; baseline native row not captured; load = `/proc/loadavg` first field |
+| `lean-standalone` h2 subscription hs=none c1 mcdefault m8 | 2025.000 (1988.000-2068.000) | 486.467 (478.842-495.274) | 618.940 (580.266-651.962) | `h2_open` 102.335 us; `h2_pull` 379.506 us (median) | 13.38 -> 12.73 | unpaired final-only 3-round median (min-max) from `final/timing-*.out`; req/s = `cinv-timing` `req_s`; p50/p99 = ns/1000; stage = h2 stage ns/1000; baseline native row not captured; no paired comparison; load = `/proc/loadavg` first field |
+| `lean-standalone` h1 handshake hs=cold c1 mcdefault m1 | 3158.500 (3034.500-3329.000) | 295.884 (291.465-304.861) | 424.458 (416.063-465.086) | n/a | 9.76 -> 9.95 | unpaired final-only 3-round median (min-max) from `final/timing-*.out`; req/s = `cinv-timing` `req_s`; p50/p99 = ns/1000; stage = h2 stage ns/1000; baseline native row not captured; no paired comparison; load = `/proc/loadavg` first field |
+| `lean-standalone` h1 handshake hs=reuse c1 mcdefault m1 | 8717.500 (8396.500-8728.500) | 108.197 (106.403-110.822) | 171.406 (156.829-178.109) | n/a | 9.73 -> 9.31 | unpaired final-only 3-round median (min-max) from `final/timing-*.out`; req/s = `cinv-timing` `req_s`; p50/p99 = ns/1000; stage = h2 stage ns/1000; baseline native row not captured; no paired comparison; load = `/proc/loadavg` first field |
 
-An attempted `lean-standalone` h2 `handshake` `cold` native timing row produced no data: all
-rounds failed transiently under high load with
+An attempted `lean-standalone` h2 `handshake` `cold` native timing row in that earlier unpaired
+capture produced no data: all rounds failed transiently under high load with
 `Http.Session.Failure.transport (TransportLeanin.Client.Error.connectionLost "the HTTP/2 connect failed: ENOMEM (-12)")`
 and the driver exited status 1 in round 1; the h2 `handshake` `reuse` timing row was not
-completed. Both are recorded as limitations, not pass results. The canonical selection above
-does contain h2 `handshake` cold/reuse rows.
+completed. The alternating paired canonical selection does contain h2 `handshake` cold/reuse
+rows; the paired timing campaign does not include these three rows, so both the ENOMEM attempt
+and the final-only rows remain unpaired limitations, not comparisons.
 
 ### Canonical paired interpreted rows
 
-Every row below is a single-round interpreted (`lake env lean --run`) `cperf-client` row from
-`bench/results/client-fastpath-ab/baseline/canonical/*.row` and
-`bench/results/client-fastpath-ab/final/canonical/*.row` (warmup 0.2 s, measure 0.8 s, server
-CPU 24, client CPUs 25-28; no paired median). `req/s = printed req_s`; ratios are optimized /
-base; p50/p99 us = raw ns / 1000. The table includes all 81 selected rows, including shared-host
+Every row below is from `bench/results/client-fastpath-ab/paired/canonical.out` `cfab-pair`
+rows (one alternating paired round, base then optimized, interpreted `lake env lean --run`,
+warmup 0.2 s, measure 0.8 s, server CPU 24, client CPUs 25-28; 81 variants x 5 metrics = 405
+pair rows). `req/s` and `ratio_opt_over_base` are the printed `base`, `optimized`, and
+`ratio_opt_over_base` pair fields; `p50`/`p99` are `cfab-pair` `p50_ns`/`p99_ns` values
+divided by 1000 with the `p50` ratio from the pair row; there is no paired median because the
+canonical mode ran one alternating round. All 81 variants are shown, including shared-host
 noise and negative rows.
 
 | Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base) | p50 us base | p50 us optimized | p50 us ratio (optimized/base) | p99 us base | p99 us optimized | Unit and construction |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `lean-client-n1` | h1 | bodyless | default | 1 | 8 | none | 668.750 | 956.250 | 1.430 | 10,444.060 | 8,264.330 | 0.791 | 18,169.262 | 10,526.559 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | bodyless | 1 | 1 | 8 | none | 818.750 | 746.250 | 0.911 | 9,459.725 | 9,305.543 | 0.984 | 14,389.644 | 21,767.598 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | bodyless | 2 | 1 | 8 | none | 833.750 | 866.250 | 1.039 | 9,245.798 | 8,579.631 | 0.928 | 12,597.881 | 18,080.505 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | bodyless | 4 | 1 | 8 | none | 893.750 | 862.500 | 0.965 | 8,903.245 | 8,935.087 | 1.004 | 10,586.761 | 14,823.161 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | small | default | 1 | 8 | none | 701.250 | 877.500 | 1.251 | 10,492.462 | 8,985.313 | 0.856 | 22,218.453 | 10,388.816 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | upload | default | 1 | 8 | none | 370.000 | 362.500 | 0.980 | 21,121.555 | 20,771.490 | 0.983 | 30,409.092 | 31,701.327 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | streaming | default | 1 | 8 | none | 367.500 | 353.750 | 0.963 | 21,519.663 | 22,328.125 | 1.038 | 23,710.626 | 26,595.392 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | handshake | default | 1 | 1 | cold | 533.750 | 497.500 | 0.932 | 1,792.935 | 1,893.166 | 1.056 | 3,124.530 | 3,545.533 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h1 | handshake | default | 1 | 1 | reuse | 835.000 | 903.750 | 1.082 | 1,143.137 | 1,045.191 | 0.914 | 3,137.836 | 2,050.576 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | bodyless | default | 8 | 1 | none | 511.250 | 553.750 | 1.083 | 1,899.197 | 1,783.707 | 0.939 | 3,122.156 | 2,038.863 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | bodyless | default | 8 | 8 | none | 578.750 | 596.250 | 1.030 | 13,554.694 | 13,176.746 | 0.972 | 15,753.631 | 15,853.814 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | bodyless | default | 8 | 32 | none | 496.250 | 490.000 | 0.987 | 63,175.635 | 64,957.535 | 1.028 | 79,571.790 | 71,329.621 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | bodyless | default | 8 | 64 | none | 417.500 | 385.000 | 0.922 | 150,000.479 | 164,572.928 | 1.097 | 169,582.922 | 174,473.976 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | small | default | 8 | 8 | none | 507.500 | 542.500 | 1.069 | 15,519.056 | 14,523.350 | 0.936 | 17,540.054 | 17,239.965 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | upload | default | 8 | 8 | none | 307.500 | 328.750 | 1.069 | 25,625.843 | 24,076.585 | 0.940 | 28,837.580 | 27,709.375 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | streaming | default | 8 | 1 | none | 192.500 | 218.750 | 1.136 | 5,166.189 | 4,515.541 | 0.874 | 5,628.429 | 5,133.226 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | subscription | default | 8 | 2 | none | 186.250 | 206.250 | 1.107 | 10,727.070 | 9,575.848 | 0.893 | 10,957.508 | 13,023.854 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | handshake | default | 8 | 1 | cold | 168.750 | 176.250 | 1.044 | 5,249.297 | 5,106.175 | 0.973 | 31,782.989 | 27,754.380 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n1` | h2 | handshake | default | 8 | 1 | reuse | 512.500 | 537.500 | 1.049 | 1,915.327 | 1,763.539 | 0.921 | 2,363.602 | 3,855.012 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | bodyless | default | 1 | 8 | none | 2,623.750 | 2,637.500 | 1.005 | 2,922.926 | 2,302.455 | 0.788 | 5,821.907 | 7,289.493 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | bodyless | 1 | 1 | 8 | none | 2,702.500 | 2,627.500 | 0.972 | 2,878.662 | 2,363.211 | 0.821 | 5,062.070 | 8,598.326 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | bodyless | 2 | 1 | 8 | none | 2,591.250 | 3,263.750 | 1.260 | 2,730.180 | 2,074.000 | 0.760 | 7,659.618 | 6,023.603 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | bodyless | 4 | 1 | 8 | none | 2,877.500 | 2,792.500 | 0.970 | 2,733.616 | 2,051.657 | 0.751 | 5,120.392 | 8,141.827 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | small | default | 1 | 8 | none | 2,245.000 | 2,597.500 | 1.157 | 2,964.956 | 2,462.009 | 0.830 | 8,662.377 | 7,970.771 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | upload | default | 1 | 8 | none | 1,443.750 | 1,510.000 | 1.046 | 5,163.964 | 4,748.042 | 0.919 | 14,913.683 | 11,062.081 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | streaming | default | 1 | 8 | none | 1,401.250 | 1,195.000 | 0.853 | 5,505.135 | 7,408.424 | 1.346 | 8,753.261 | 13,984.351 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | handshake | default | 1 | 4 | cold | 1,613.750 | 1,132.500 | 0.702 | 2,354.093 | 3,443.896 | 1.463 | 5,021.022 | 7,854.995 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h1 | handshake | default | 1 | 4 | reuse | 2,641.250 | 2,995.000 | 1.134 | 1,420.806 | 1,055.773 | 0.743 | 3,933.671 | 4,970.917 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | bodyless | default | 8 | 1 | none | 500.000 | 526.250 | 1.052 | 1,988.608 | 1,855.928 | 0.933 | 2,098.176 | 2,685.971 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | bodyless | default | 8 | 8 | none | 1,406.250 | 1,325.000 | 0.942 | 5,581.399 | 4,538.192 | 0.813 | 8,740.506 | 12,257.999 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | bodyless | default | 8 | 32 | none | 1,611.250 | 1,610.000 | 0.999 | 21,140.923 | 12,337.611 | 0.584 | 29,410.091 | 40,766.287 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | bodyless | default | 8 | 64 | none | 1,463.750 | 1,455.000 | 0.994 | 42,816.243 | 39,253.934 | 0.917 | 64,004.557 | 81,442.974 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | small | default | 8 | 8 | none | 1,117.500 | 1,356.250 | 1.214 | 6,451.868 | 5,556.203 | 0.861 | 16,844.370 | 11,233.927 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | upload | default | 8 | 8 | none | 980.000 | 1,028.750 | 1.050 | 8,144.882 | 9,776.708 | 1.200 | 14,051.842 | 15,032.488 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | streaming | default | 8 | 1 | none | 172.500 | 197.500 | 1.145 | 5,734.061 | 4,991.215 | 0.870 | 8,736.499 | 5,711.368 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | subscription | default | 8 | 2 | none | 252.500 | 352.500 | 1.396 | 7,375.797 | 5,417.017 | 0.734 | 15,639.686 | 8,553.346 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | handshake | default | 8 | 4 | cold | 482.500 | 550.000 | 1.140 | 6,496.884 | 5,541.344 | 0.853 | 32,098.532 | 31,281.034 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-client-n4` | h2 | handshake | default | 8 | 4 | reuse | 1,253.750 | 1,403.750 | 1.120 | 2,746.180 | 2,510.025 | 0.914 | 8,188.455 | 6,888.542 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | bodyless | default | 1 | 8 | none | 890.000 | 978.750 | 1.100 | 8,949.474 | 7,958.602 | 0.889 | 9,659.316 | 10,295.096 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | bodyless | 1 | 1 | 8 | none | 877.500 | 966.250 | 1.101 | 9,075.204 | 8,215.642 | 0.905 | 9,902.609 | 10,725.416 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | bodyless | 2 | 1 | 8 | none | 887.500 | 967.500 | 1.090 | 9,006.243 | 8,265.136 | 0.918 | 9,499.522 | 9,125.857 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | bodyless | 4 | 1 | 8 | none | 948.750 | 990.000 | 1.043 | 8,426.228 | 8,012.515 | 0.951 | 8,982.497 | 10,872.166 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | small | default | 1 | 8 | none | 828.750 | 880.000 | 1.062 | 9,594.763 | 8,538.577 | 0.890 | 10,412.751 | 15,639.233 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | upload | default | 1 | 8 | none | 391.250 | 432.500 | 1.105 | 20,450.248 | 18,144.028 | 0.887 | 22,619.569 | 22,232.492 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | streaming | default | 1 | 8 | none | 375.000 | 410.000 | 1.093 | 20,664.256 | 19,475.526 | 0.942 | 32,728.292 | 20,176.743 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | handshake | default | 1 | 1 | cold | 528.750 | 606.250 | 1.147 | 1,813.884 | 1,612.283 | 0.889 | 3,607.190 | 2,021.253 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h1 | handshake | default | 1 | 1 | reuse | 891.250 | 1,022.500 | 1.147 | 1,100.115 | 943.559 | 0.858 | 1,288.905 | 1,768.351 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | bodyless | default | 8 | 1 | none | 525.000 | 545.000 | 1.038 | 1,873.939 | 1,739.516 | 0.928 | 2,505.913 | 3,183.608 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | bodyless | default | 8 | 8 | none | 582.500 | 598.750 | 1.028 | 13,413.076 | 13,150.047 | 0.980 | 16,987.713 | 15,815.759 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | bodyless | default | 8 | 32 | none | 528.750 | 515.000 | 0.974 | 60,941.917 | 61,868.447 | 1.015 | 62,136.682 | 65,262.347 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | bodyless | default | 8 | 64 | none | 416.250 | 401.250 | 0.964 | 151,969.413 | 158,127.731 | 1.041 | 164,781.775 | 168,214.789 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | small | default | 8 | 8 | none | 513.750 | 545.000 | 1.061 | 15,217.172 | 14,402.595 | 0.946 | 18,871.522 | 16,998.694 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | upload | default | 8 | 8 | none | 313.750 | 296.250 | 0.944 | 25,015.293 | 26,235.071 | 1.049 | 29,788.914 | 34,439.790 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | streaming | default | 8 | 1 | none | 193.750 | 213.750 | 1.103 | 5,091.507 | 4,579.380 | 0.899 | 7,197.398 | 7,953.471 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | subscription | default | 8 | 2 | none | 188.750 | 205.000 | 1.086 | 10,453.048 | 9,562.889 | 0.915 | 13,795.785 | 12,737.991 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | handshake | default | 8 | 1 | cold | 181.250 | 151.250 | 0.834 | 5,052.112 | 5,822.398 | 1.152 | 25,458.777 | 30,469.982 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-standalone` | h2 | handshake | default | 8 | 1 | reuse | 522.500 | 508.750 | 0.974 | 1,881.142 | 1,829.738 | 0.973 | 2,877.671 | 4,119.002 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | bodyless | default | 1 | 8 | none | 863.750 | 912.500 | 1.056 | 9,084.953 | 8,356.599 | 0.920 | 14,940.054 | 12,527.820 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | bodyless | 1 | 1 | 8 | none | 831.250 | 851.250 | 1.024 | 9,194.070 | 8,726.334 | 0.949 | 13,934.930 | 16,120.699 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | bodyless | 2 | 1 | 8 | none | 860.000 | 950.000 | 1.105 | 9,239.517 | 8,304.570 | 0.899 | 11,914.432 | 10,901.791 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | bodyless | 4 | 1 | 8 | none | 960.000 | 967.500 | 1.008 | 8,413.865 | 8,219.578 | 0.977 | 8,964.683 | 9,720.559 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | small | default | 1 | 8 | none | 823.750 | 938.750 | 1.140 | 9,503.219 | 8,446.751 | 0.889 | 14,633.059 | 10,405.935 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | upload | default | 1 | 8 | none | 400.000 | 416.250 | 1.041 | 19,310.028 | 18,913.482 | 0.979 | 29,797.652 | 21,909.613 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | streaming | default | 1 | 8 | none | 381.250 | 365.000 | 0.957 | 20,727.658 | 21,628.216 | 1.043 | 23,964.001 | 30,059.067 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | handshake | default | 1 | 1 | cold | 542.500 | 615.000 | 1.134 | 1,786.682 | 1,600.862 | 0.896 | 2,564.574 | 2,263.174 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h1 | handshake | default | 1 | 1 | reuse | 866.250 | 1,078.750 | 1.245 | 1,143.277 | 921.366 | 0.806 | 1,311.588 | 959.679 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | bodyless | default | 8 | 1 | none | 517.500 | 533.750 | 1.031 | 1,902.964 | 1,836.300 | 0.965 | 2,324.988 | 2,470.118 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | bodyless | default | 8 | 8 | none | 553.750 | 583.750 | 1.054 | 13,895.465 | 13,451.420 | 0.968 | 23,727.160 | 15,762.705 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | bodyless | default | 8 | 32 | none | 523.750 | 486.250 | 0.928 | 60,584.098 | 65,137.028 | 1.075 | 65,945.028 | 75,021.819 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | bodyless | default | 8 | 64 | none | 446.250 | 328.750 | 0.737 | 141,591.955 | 186,993.318 | 1.321 | 151,736.626 | 219,433.442 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | small | default | 8 | 8 | none | 446.250 | 521.250 | 1.168 | 15,528.285 | 14,946.370 | 0.963 | 30,097.714 | 18,404.972 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | upload | default | 8 | 8 | none | 275.000 | 302.500 | 1.100 | 26,079.991 | 26,164.371 | 1.003 | 40,452.316 | 33,387.970 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | streaming | default | 8 | 1 | none | 163.750 | 156.250 | 0.954 | 5,576.140 | 5,605.965 | 1.005 | 12,484.919 | 9,602.373 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | subscription | default | 8 | 2 | none | 171.250 | 191.250 | 1.117 | 11,507.076 | 10,145.538 | 0.882 | 15,440.197 | 13,170.934 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | handshake | default | 8 | 1 | cold | 145.000 | 111.250 | 0.767 | 6,120.437 | 7,204.662 | 1.177 | 20,894.245 | 85,334.793 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `lean-originpool` | h2 | handshake | default | 8 | 1 | reuse | 443.750 | 511.250 | 1.152 | 1,958.300 | 1,844.526 | 0.942 | 5,410.615 | 3,323.806 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `std-standalone` | h1 | bodyless | 1 | 1 | 8 | none | 990.000 | 863.750 | 0.872 | 6,454.824 | 9,271.602 | 1.436 | 43,616.081 | 25,704.544 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `std-standalone` | h1 | small | 1 | 1 | 8 | none | 998.750 | 923.750 | 0.925 | 1,862.237 | 8,567.721 | 4.601 | 42,021.654 | 11,609.378 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `std-standalone` | h1 | upload | 1 | 1 | 8 | none | 870.000 | 1,042.500 | 1.198 | 2,680.826 | 7,340.751 | 2.738 | 35,891.630 | 23,426.111 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `std-standalone` | h1 | handshake | 1 | 1 | 1 | cold | 537.500 | 810.000 | 1.507 | 1,353.888 | 1,194.106 | 0.882 | 7,842.557 | 3,773.893 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
-| `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 961.250 | 931.250 | 0.969 | 795.235 | 1,111.539 | 1.398 | 5,243.347 | 2,150.779 | single interpreted round (`cperf-client`); req/s = printed req_s; ratio = optimized/base; p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | bodyless | default | 1 | 8 | none | 496.250 | 948.750 | 1.9118 | 16,586.366 | 8,023.174 | 0.4837 | 29,954.591 | 11,407.821 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | bodyless | 1 | 1 | 8 | none | 755.000 | 953.750 | 1.2632 | 9,765.132 | 8,087.837 | 0.8282 | 19,343.778 | 11,656.765 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | bodyless | 2 | 1 | 8 | none | 815.000 | 971.250 | 1.1917 | 9,441.014 | 8,218.275 | 0.8705 | 14,601.715 | 9,259.168 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | bodyless | 4 | 1 | 8 | none | 902.500 | 1,007.500 | 1.1163 | 8,764.456 | 7,912.613 | 0.9028 | 12,232.753 | 10,693.690 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | small | default | 1 | 8 | none | 787.500 | 841.250 | 1.0683 | 9,570.631 | 8,604.111 | 0.8990 | 16,827.486 | 16,862.201 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | upload | default | 1 | 8 | none | 365.000 | 447.500 | 1.2260 | 20,891.928 | 17,942.098 | 0.8588 | 30,560.185 | 18,420.108 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | streaming | default | 1 | 8 | none | 352.500 | 397.500 | 1.1277 | 22,248.121 | 19,405.105 | 0.8722 | 33,141.392 | 29,112.186 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | handshake | default | 1 | 1 | cold | 490.000 | 630.000 | 1.2857 | 1,826.850 | 1,568.809 | 0.8588 | 4,587.599 | 1,762.347 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h1 | handshake | default | 1 | 1 | reuse | 897.500 | 1,116.250 | 1.2437 | 1,105.937 | 888.883 | 0.8037 | 1,144.801 | 934.601 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | bodyless | default | 8 | 1 | none | 483.750 | 407.500 | 0.8424 | 1,938.884 | 2,252.110 | 1.1615 | 3,943.923 | 6,012.974 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | bodyless | default | 8 | 8 | none | 560.000 | 613.750 | 1.0960 | 13,675.711 | 12,724.158 | 0.9304 | 25,589.095 | 16,176.574 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | bodyless | default | 8 | 32 | none | 471.250 | 521.250 | 1.1061 | 62,546.426 | 61,856.992 | 0.9890 | 105,873.662 | 65,405.361 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | bodyless | default | 8 | 64 | none | 415.000 | 412.500 | 0.9940 | 148,546.541 | 153,382.427 | 1.0326 | 178,983.070 | 165,554.184 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | small | default | 8 | 8 | none | 478.750 | 546.250 | 1.1410 | 16,260.906 | 14,212.604 | 0.8740 | 20,947.975 | 18,486.204 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | upload | default | 8 | 8 | none | 320.000 | 335.000 | 1.0469 | 24,488.139 | 23,583.113 | 0.9630 | 28,810.472 | 26,935.659 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | streaming | default | 8 | 1 | none | 197.500 | 223.750 | 1.1329 | 5,035.382 | 4,402.867 | 0.8744 | 5,741.618 | 5,611.779 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | subscription | default | 8 | 2 | none | 186.250 | 216.250 | 1.1611 | 10,626.693 | 9,215.084 | 0.8672 | 14,189.670 | 12,200.701 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | handshake | default | 8 | 1 | cold | 157.500 | 198.750 | 1.2619 | 5,894.569 | 4,691.818 | 0.7960 | 27,097.439 | 18,418.124 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n1` | h2 | handshake | default | 8 | 1 | reuse | 365.000 | 568.750 | 1.5582 | 3,180.959 | 1,716.199 | 0.5395 | 3,559.471 | 2,495.374 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | bodyless | default | 1 | 8 | none | 1,846.250 | 3,233.750 | 1.7515 | 4,013.857 | 2,416.504 | 0.6020 | 6,153.763 | 4,061.557 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | bodyless | 1 | 1 | 8 | none | 2,428.750 | 3,161.250 | 1.3016 | 3,681.594 | 2,428.065 | 0.6595 | 8,361.919 | 5,175.469 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | bodyless | 2 | 1 | 8 | none | 2,705.000 | 3,787.500 | 1.4002 | 2,723.027 | 2,067.889 | 0.7594 | 4,952.213 | 3,271.061 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | bodyless | 4 | 1 | 8 | none | 2,665.000 | 3,798.750 | 1.4254 | 3,255.461 | 2,054.424 | 0.6311 | 6,127.252 | 4,323.446 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | small | default | 1 | 8 | none | 2,428.750 | 3,193.750 | 1.3150 | 3,024.111 | 2,452.833 | 0.8111 | 7,179.416 | 3,553.970 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | upload | default | 1 | 8 | none | 1,197.500 | 1,697.500 | 1.4175 | 5,026.535 | 4,628.186 | 0.9208 | 13,378.795 | 7,106.016 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | streaming | default | 1 | 8 | none | 1,108.750 | 1,575.000 | 1.4205 | 5,407.721 | 4,979.996 | 0.9209 | 14,385.233 | 8,344.164 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | handshake | default | 1 | 4 | cold | 1,290.000 | 1,927.500 | 1.4942 | 2,478.251 | 1,993.207 | 0.8043 | 6,866.060 | 4,348.293 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h1 | handshake | default | 1 | 4 | reuse | 2,288.750 | 3,707.500 | 1.6199 | 1,292.622 | 1,050.351 | 0.8126 | 5,698.004 | 1,368.717 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | bodyless | default | 8 | 1 | none | 503.750 | 550.000 | 1.0918 | 1,961.517 | 1,798.325 | 0.9168 | 2,111.873 | 1,982.536 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | bodyless | default | 8 | 8 | none | 1,430.000 | 1,577.500 | 1.1031 | 5,491.430 | 4,964.377 | 0.9040 | 7,912.753 | 8,260.886 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | bodyless | default | 8 | 32 | none | 1,611.250 | 1,748.750 | 1.0853 | 22,593.118 | 17,749.671 | 0.7856 | 31,028.717 | 23,072.240 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | bodyless | default | 8 | 64 | none | 1,528.750 | 1,638.750 | 1.0720 | 25,785.299 | 38,596.442 | 1.4968 | 93,360.294 | 43,750.289 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | small | default | 8 | 8 | none | 1,065.000 | 1,442.500 | 1.3545 | 7,187.191 | 5,439.471 | 0.7568 | 17,148.226 | 8,823.497 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | upload | default | 8 | 8 | none | 836.250 | 1,113.750 | 1.3318 | 7,924.566 | 7,049.960 | 0.8896 | 24,065.473 | 10,479.883 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | streaming | default | 8 | 1 | none | 176.250 | 215.000 | 1.2199 | 5,600.278 | 4,543.324 | 0.8113 | 8,924.210 | 7,067.643 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | subscription | default | 8 | 2 | none | 321.250 | 372.500 | 1.1595 | 5,952.379 | 5,121.896 | 0.8605 | 9,602.112 | 8,016.681 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | handshake | default | 8 | 4 | cold | 570.000 | 662.500 | 1.1623 | 5,841.627 | 5,475.320 | 0.9373 | 26,924.439 | 22,375.223 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-client-n4` | h2 | handshake | default | 8 | 4 | reuse | 1,375.000 | 1,566.250 | 1.1391 | 2,583.782 | 2,489.512 | 0.9635 | 5,054.047 | 4,417.635 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | bodyless | default | 1 | 8 | none | 896.250 | 1,018.750 | 1.1367 | 8,836.984 | 7,774.018 | 0.8797 | 11,402.150 | 8,766.349 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | bodyless | 1 | 1 | 8 | none | 692.500 | 1,016.250 | 1.4675 | 10,703.108 | 7,785.099 | 0.7274 | 19,919.285 | 10,187.707 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | bodyless | 2 | 1 | 8 | none | 620.000 | 988.750 | 1.5948 | 12,927.125 | 8,093.918 | 0.6261 | 14,222.543 | 8,274.372 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | bodyless | 4 | 1 | 8 | none | 1,015.000 | 1,036.250 | 1.0209 | 8,005.059 | 7,618.071 | 0.9517 | 9,774.199 | 9,005.524 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | small | default | 1 | 8 | none | 855.000 | 1,001.250 | 1.1711 | 9,200.126 | 7,984.830 | 0.8679 | 12,274.793 | 8,259.593 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | upload | default | 1 | 8 | none | 427.500 | 446.250 | 1.0439 | 18,598.579 | 17,682.232 | 0.9507 | 21,137.034 | 21,934.613 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | streaming | default | 1 | 8 | none | 385.000 | 423.750 | 1.1006 | 20,145.475 | 18,770.516 | 0.9317 | 30,166.624 | 20,929.368 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | handshake | default | 1 | 1 | cold | 547.500 | 640.000 | 1.1689 | 1,769.541 | 1,552.227 | 0.8772 | 2,828.267 | 1,669.500 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h1 | handshake | default | 1 | 1 | reuse | 912.500 | 1,140.000 | 1.2493 | 1,075.669 | 867.522 | 0.8065 | 1,303.924 | 961.912 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | bodyless | default | 8 | 1 | none | 543.750 | 577.500 | 1.0621 | 1,827.521 | 1,714.335 | 0.9381 | 2,129.126 | 1,880.402 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | bodyless | default | 8 | 8 | none | 585.000 | 637.500 | 1.0897 | 13,133.098 | 12,324.797 | 0.9385 | 17,461.843 | 14,643.154 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | bodyless | default | 8 | 32 | none | 556.250 | 531.250 | 0.9551 | 57,873.194 | 59,855.769 | 1.0343 | 60,311.498 | 63,873.581 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | bodyless | default | 8 | 64 | none | 457.500 | 426.250 | 0.9317 | 139,068.644 | 148,311.736 | 1.0665 | 146,326.189 | 156,679.706 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | small | default | 8 | 8 | none | 521.250 | 562.500 | 1.0791 | 15,134.580 | 14,038.552 | 0.9276 | 16,887.940 | 16,486.344 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | upload | default | 8 | 8 | none | 321.250 | 332.500 | 1.0350 | 24,817.145 | 23,805.256 | 0.9592 | 27,480.137 | 26,830.088 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | streaming | default | 8 | 1 | none | 196.250 | 226.250 | 1.1529 | 4,943.366 | 4,396.756 | 0.8894 | 8,057.980 | 4,581.788 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | subscription | default | 8 | 2 | none | 195.000 | 216.250 | 1.1090 | 10,161.166 | 9,187.972 | 0.9042 | 13,341.665 | 12,932.164 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | handshake | default | 8 | 1 | cold | 185.000 | 201.250 | 1.0878 | 4,957.774 | 4,693.260 | 0.9466 | 21,423.039 | 21,698.953 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-standalone` | h2 | handshake | default | 8 | 1 | reuse | 547.500 | 573.750 | 1.0479 | 1,810.840 | 1,695.490 | 0.9363 | 1,884.229 | 2,858.435 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | bodyless | default | 1 | 8 | none | 808.750 | 946.250 | 1.1700 | 9,106.707 | 8,203.186 | 0.9008 | 16,470.835 | 12,740.910 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | bodyless | 1 | 1 | 8 | none | 856.250 | 961.250 | 1.1226 | 9,055.349 | 8,137.031 | 0.8986 | 15,969.330 | 11,251.433 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | bodyless | 2 | 1 | 8 | none | 932.500 | 958.750 | 1.0282 | 8,619.639 | 8,288.458 | 0.9616 | 10,326.431 | 9,672.965 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | bodyless | 4 | 1 | 8 | none | 927.500 | 1,007.500 | 1.0863 | 8,486.787 | 7,931.728 | 0.9346 | 13,134.580 | 8,708.279 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | small | default | 1 | 8 | none | 835.000 | 951.250 | 1.1392 | 9,537.347 | 8,348.734 | 0.8754 | 10,838.937 | 9,261.993 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | upload | default | 1 | 8 | none | 416.250 | 438.750 | 1.0541 | 19,127.316 | 18,052.147 | 0.9438 | 20,790.514 | 20,025.556 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | streaming | default | 1 | 8 | none | 391.250 | 401.250 | 1.0256 | 20,202.674 | 19,836.686 | 0.9819 | 25,635.964 | 20,563.822 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | handshake | default | 1 | 1 | cold | 555.000 | 601.250 | 1.0833 | 1,767.186 | 1,608.925 | 0.9104 | 2,861.752 | 3,687.815 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h1 | handshake | default | 1 | 1 | reuse | 886.250 | 1,076.250 | 1.2144 | 1,115.995 | 913.319 | 0.8184 | 1,312.650 | 1,097.270 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | bodyless | default | 8 | 1 | none | 528.750 | 545.000 | 1.0307 | 1,873.689 | 1,796.231 | 0.9587 | 2,002.685 | 2,311.924 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | bodyless | default | 8 | 8 | none | 567.500 | 592.500 | 1.0441 | 13,663.547 | 13,246.703 | 0.9695 | 19,690.438 | 15,632.148 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | bodyless | default | 8 | 32 | none | 411.250 | 508.750 | 1.2371 | 76,133.758 | 63,212.072 | 0.8303 | 100,835.202 | 65,729.957 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | bodyless | default | 8 | 64 | none | 447.500 | 401.250 | 0.8966 | 142,214.135 | 158,152.401 | 1.1121 | 149,111.664 | 167,457.917 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | small | default | 8 | 8 | none | 493.750 | 555.000 | 1.1241 | 15,686.862 | 14,046.246 | 0.8954 | 22,184.910 | 20,265.413 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | upload | default | 8 | 8 | none | 307.500 | 323.750 | 1.0528 | 25,678.896 | 24,342.710 | 0.9480 | 28,732.783 | 29,141.842 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | streaming | default | 8 | 1 | none | 196.250 | 210.000 | 1.0701 | 5,041.894 | 4,624.099 | 0.9171 | 5,812.673 | 7,378.435 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | subscription | default | 8 | 2 | none | 123.750 | 211.250 | 1.7071 | 16,890.255 | 9,369.427 | 0.5547 | 24,524.637 | 12,882.810 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | handshake | default | 8 | 1 | cold | 176.250 | 195.000 | 1.1064 | 5,319.143 | 4,781.999 | 0.8990 | 29,015.291 | 18,172.586 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `lean-originpool` | h2 | handshake | default | 8 | 1 | reuse | 515.000 | 510.000 | 0.9903 | 1,877.206 | 1,800.239 | 0.9590 | 3,114.693 | 4,172.859 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `std-standalone` | h1 | bodyless | 1 | 1 | 8 | none | 1,085.000 | 1,131.250 | 1.0426 | 7,131.024 | 6,265.114 | 0.8786 | 16,164.883 | 17,438.519 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `std-standalone` | h1 | small | 1 | 1 | 8 | none | 1,030.000 | 1,266.250 | 1.2294 | 7,209.874 | 5,837.300 | 0.8096 | 16,734.959 | 17,436.805 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `std-standalone` | h1 | upload | 1 | 1 | 8 | none | 1,237.500 | 1,088.750 | 0.8798 | 6,414.980 | 6,266.818 | 0.9769 | 8,250.507 | 22,087.273 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `std-standalone` | h1 | handshake | 1 | 1 | 1 | cold | 921.250 | 842.500 | 0.9145 | 994.174 | 968.555 | 0.9742 | 2,167.238 | 5,774.961 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
+| `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
-The 81-row canonical table is recorded in full rather than filtered: positive rows include
-`lean-standalone` h1 bodyless default (`890.000 -> 978.750` req/s, `1.100`; p50 `8949.474 -> 7958.602` us, `0.889`), `lean-standalone` h1 upload (`391.250 -> 432.500`, `1.105`),
-`lean-standalone` h2 streaming (`193.750 -> 213.750`, `1.103`) and subscription (`188.750 -> 205.000`, `1.086`), and `lean-client-n1` h1 small (`701.250 -> 877.500`, `1.251`); negative
-or noisy rows remain visible, including `lean-standalone` h2 upload (`313.750 -> 296.250`
-req/s, `0.944`), `std-standalone` h1 bodyless (`990.000 -> 863.750`, `0.872`; p50 `6454.824 -> 9271.602` us, `1.436`), `lean-client-n4` h1 handshake cold (`1613.750 -> 1132.500`, `0.702`),
-`lean-originpool` h2 bodyless c64 (`446.250 -> 328.750`, `0.737`), `lean-standalone` h2
-handshake cold (`181.250 -> 151.250`, `0.834`), and `lean-client-n1` h1 bodyless mc1 (`818.750 -> 746.250`, `0.911`). The optimized canonical metadata records a high start load (`34.46 -> 11.58`) versus baseline (`10.09 -> 7.97`), so these single-round rows are noisy shared-host
-evidence; no causal claim is made for individual canonical deltas beyond the full recorded
-table.
+All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
+alternating round. Positive rows include `lean-client-n1` h1 bodyless default (`496.250 -> 948.750` req/s, `1.9118`), `lean-client-n4` h1 bodyless default (`1846.250 -> 3233.750`,
+`1.7515`), `lean-standalone` h1 bodyless default (`896.250 -> 1018.750`, `1.1367`), h1 upload
+(`427.500 -> 446.250`, `1.0439`), h2 streaming (`196.250 -> 226.250`, `1.1529`) and
+subscription (`195.000 -> 216.250`, `1.1090`), and `lean-client-n1` h1 small (`787.500 -> 841.250`, `1.0683`). The eight negative rows remain visible: `lean-client-n1` h2 bodyless c1
+(`483.750 -> 407.500`, `0.8424`), `lean-client-n1` h2 bodyless c64 (`415.000 -> 412.500`,
+`0.9940`), `lean-standalone` h2 bodyless c32 (`556.250 -> 531.250`, `0.9551`), h2 bodyless c64
+(`457.500 -> 426.250`, `0.9317`), `lean-originpool` h2 bodyless c64 (`447.500 -> 401.250`,
+`0.8966`), `lean-originpool` h2 handshake reuse (`515.000 -> 510.000`, `0.9903`),
+`std-standalone` h1 upload (`1237.500 -> 1088.750`, `0.8798`), and `std-standalone` h1
+handshake cold (`921.250 -> 842.500`, `0.9145`). The single alternating round is noisy on the
+shared host: canonical `cfab-meta` records load `8.92 -> 14.16`, raw per-job load ranges are
+`5.20-14.54` base and `6.47-41.32` optimized, and interpreted `client_cpu_s` includes process
+startup and driver elaboration so it is not per-request CPU. No causal claim is made for
+individual canonical deltas beyond the full recorded table.
 
 ### Out-of-scope surfaces and upstream asks
 
@@ -6396,20 +6427,26 @@ table.
 - All rows are workstation development-loop loopback measurements on shared host `guanyin`;
   no reference-instance baseline is recorded here and no reference-instance claim is made.
   Values are recorded documentation facts and are never asserted in contracts.
-- Native timing rows are three-round medians with unpinned CPUs (`pinning=none`) and
-  base/optimized medians captured by separate invocations; canonical rows are single-round
-  interpreted `cperf` runs (no paired median), with base and optimized runs captured by
-  separate invocations and the optimized run starting at load `34.46`. The paired wrapper
-  `bench/scripts/run-client-fastpath-ab.sh` is the alternating-round base/optimized route for
-  future re-measurement; its shape contract asserts row grammar, pairing, provenance, and
-  clean-up only and never measured values.
+- All paired rows come from same-session alternating wrapper runs under
+  `bench/results/client-fastpath-ab/paired/`: canonical mode ran one paired interpreted round
+  (base then optimized, no paired median), and native timing ran three paired rounds with
+  alternating base/optimized order per round. The earlier separate-invocation captures are
+  superseded for every paired table and retained only as unpaired raw reference; the three
+  final-only native rows (`h2` subscription, `h1` handshake cold/reuse) and the h2 handshake
+  cold ENOMEM attempt remain unpaired with no baseline comparison.
+- Canonical `cfab-meta` load was `8.92 -> 14.16` (raw per-job load ranges `5.20-14.54` base and
+  `6.47-41.32` optimized); timing `cfab-meta` per-invocation load ranged `4.24-12.16`. Rows are
+  workstation development-loop measurements on a shared host with background noise; single
+  canonical alternating rounds are noisy and include the negative/regression rows shown above,
+  so no causal claim is made for individual canonical deltas. A load asymmetry on one canonical
+  side is recorded rather than hidden.
 - Interpreted canonical `cperf` rows use `lake env lean --run` and their `client_cpu_s`
   includes process startup and driver elaboration, so it is not per-request CPU; native
   compiled rows are the per-request timing evidence. `h2` `handshake` `cold` native timing
   failed with `ENOMEM (-12)` under load and `handshake` `reuse` was not completed; `h2`
-  `subscription` and `h1` `handshake` native rows are final-only with no baseline native row.
-  Duplex rows are excluded from the headline, `#211` remains untouched, and `lean-client-n4`/
-  `n8` H2 duplex is refused by the wrapper.
+  `subscription` and `h1` `handshake` native rows are final-only unpaired with no baseline
+  native row. Duplex rows are excluded from the headline, `#211` remains untouched, and
+  `lean-client-n4`/`n8` H2 duplex is refused by the wrapper.
 - Re-measure this section when the client facade, `TransportLeanin.Pool`, `Exchange`, `Http/*`,
   the LeanIn runtime or pin, the peer, or the client benchmark/investigation scripts change.
   The paired wrapper and its shape contract are the preferred re-measurement and regression
@@ -7074,21 +7111,27 @@ flake.
   subprocesses in alternating base/optimized order per round, and prints fixed-order 34-key
   `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows with row-local `unit`/`construction`
   and `ratio_opt_over_base`; raw paired outputs stay untracked under
-  `bench/results/client-fastpath-ab/`, the recorded rows and construction are in
+  `bench/results/client-fastpath-ab/` with the recorded alternating campaign under
+  `bench/results/client-fastpath-ab/paired/`, the recorded rows and construction are in
   `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn
   v0.26.1)**, and measured values are recorded, never asserted; the shape contract command is
   below):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh timing \
-    --arm lean-standalone --protocol h2 --workload bodyless \
-    --out bench/results/client-fastpath-ab/timing
+    --arm lean-standalone --protocol h2 --workload streaming \
+    --rounds 3 --warmup-seconds 1 --measure-seconds 2 \
+    --concurrency 1 --max-connections default --m 8 \
+    --server-cpus 24 --client-cpus 25-28 \
+    --out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming
   nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh canonical \
-    --arms lean-standalone,lean-client-n1,std-standalone --workloads bodyless,small,upload,streaming \
+    --arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone \
+    --workloads bodyless,small,upload,streaming,subscription,handshake \
     --rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8 \
-    --out bench/results/client-fastpath-ab/canonical
+    --server-cpus 24 --client-cpus 25-28 \
+    --out bench/results/client-fastpath-ab/paired/canonical
   nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh profile \
     --arm lean-standalone --protocol h1 --workload bodyless --requests 20 --warmup-requests 10 \
-    --out bench/results/client-fastpath-ab/profile
+    --out bench/results/client-fastpath-ab/paired/profile
   nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh
   ```

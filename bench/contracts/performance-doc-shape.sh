@@ -5477,44 +5477,54 @@ s5_check_facts() {
 host@@@Host `guanyin`, kernel `6.18.68`, architecture `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor` with `2` threads per core, `16` cores per socket, `1` socket, `1` NUMA node, CPU online `0-31`, governor `performance`
 bounded-invocation@@@`nproc=4` and `nproc_all=32`
 bounded-scope@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%
+wrapper-bounded-run@@@each wrapper run ran inside `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --`
+pinned-cpus@@@pinning=server=24;client=25-28`, `server_cpus=24`, `client_cpus=25-28`
 toolchain-lean@@@Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
 toolchain-leanin@@@LeanIn `v0.26.1` at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 toolchain-sctls@@@sc_tls `v0.8.0` at revision `766d720d0cc55416b634772b192f807265c2e6c2`
 toolchain-others@@@Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, hyper `1.13.1`, tokio `1.54.2`, and valgrind `3.27.1`
-revisions@@@base revision `6d93a02c90156a0100655c9163800c4175270f0a`; optimized code revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`
-raw-root@@@Raw outputs stay untracked under `bench/results/client-fastpath-ab/`
-raw-host@@@metadata/host-base.txt
-raw-baseline-cert@@@baseline/canonical/metadata.txt
-raw-baseline-rows@@@baseline/canonical/*.row
-raw-baseline-out@@@baseline/canonical.out` (81 `cperf` rows)
-raw-baseline-native@@@baseline/native-timing/*.out` (7 rows with 3 rounds each)
-raw-final-cert@@@final/canonical/metadata.txt
-raw-final-rows@@@final/canonical/*.row
-raw-final-out@@@final/canonical.out` (81 `cperf` rows)
-raw-final-native@@@final/timing-*.out` (3 rounds per arm/workload)
-raw-final-log@@@final/campaign.log
-raw-final-err@@@final/canonical.err
-raw-final-enomem-err@@@final/timing-h2-handshake-cold-standalone.err
+revisions@@@base revision `6d93a02c90156a0100655c9163800c4175270f0a`; optimized worktree `f7943cbf72b126f2ec15923365ac8f14750c9eb4` (containing the client code at revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`)
+pair-git-heads@@@Every paired file records `git_head_base=6d93a02c90156a0100655c9163800c4175270f0a` and `git_head_optimized=f7943cbf72b126f2ec15923365ac8f14750c9eb4`
+canonical-provenance@@@Canonical `cfab-meta` records `execution=interpreted`, `native_provenance_base=none`, `native_provenance_optimized=none`, and identical `binary_sha256_base`/`binary_sha256_optimized` `cb77ab561fc5352e78408bc69d2eebd098f15a73f9f04bdaf119d6fac87c4d09` (the `anchor-hyper` peer binary)
+native-provenance@@@Native timing `cfab-meta` records `execution=native` and `native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6` -> `native_provenance_optimized=c187e8ac758f6a1c2365d8d8f81f1e92aff825a03ffc1aff5df439dc821ef32c` with `binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b` -> `binary_sha256_optimized=776c120e9e6d56d0aff57d7424f776791c51c8f5e67db9fef841f720f1177e1d` for LeanIn rows
+std-provenance@@@`std-standalone` row records `native_provenance_base`/`optimized` `3b8dc6d93831e412d9b87f0709439a80daafe216d4e11258b417872202ed8984` and `binary_sha256_base`/`optimized` `780a9c8da0ce560ee3c3a348c11cbd9354c911113ecfd52470aa86e0ebc737f5` on both trees
+raw-root@@@Raw outputs stay untracked under `bench/results/client-fastpath-ab/`: the alternating paired campaign lives under `bench/results/client-fastpath-ab/paired/`
+raw-paired-canonical@@@paired/canonical.out` (34 `cfab-meta` keys, base-then-optimized `cfab-event` sequence, 405 `cfab-pair` rows = 81 variants x 5 metrics `req_s`/`p50_ns`/`p99_ns`/`client_cpu_s`/ `server_cpu_s`)
+raw-paired-canonical-dirs@@@paired/canonical/` and `paired/canonical/raw/canonical/r1/{base,optimized}/`
+raw-paired-timing@@@paired/timing-<arm>-<protocol>-<workload>.out` (34 `cfab-meta` keys, 39 `cfab-pair` rows = 13 metrics x 3 alternating rounds each
+raw-paired-timing-dirs@@@paired/timing-.../` directory
+raw-paired-logs@@@paired/campaign.log`, `paired/canonical.err`, and per-invocation `.err` logs
+raw-supersede@@@earlier separate-invocation captures under `baseline/` and `final/` are superseded for every paired table and retained only as unpaired raw reference
+raw-final-only-source@@@`final/timing-*.out` is used only for the three unpaired final-only rows and `final/timing-h2-handshake-cold-standalone.err` for the recorded ENOMEM limitation
 raw-uncommitted@@@No raw artifacts are committed.
-cmd-perf@@@bench/scripts/run-client-perf.sh
+pairing-construction@@@each wrapper invocation extracts the base revision with `git archive`, unsets `GIT_*`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the base archive and optimized worktree sequentially, and runs the existing `run-client-perf.sh`/`run-client-investigation.sh` scripts as subprocesses in alternating base/optimized order per round
+pairing-canonical@@@Canonical mode ran one paired round with base then optimized (`--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8`, interpreted `lake env lean --run`)
+pairing-timing@@@Timing mode ran three paired rounds alternating base -> optimized in round 1, optimized -> base in round 2, and base -> optimized in round 3 (`--rounds 3 --warmup-seconds 1 --measure-seconds 2`, native compiled drivers)
+pairing-load@@@Canonical `cfab-meta` records load `8.92 -> 14.16`; the raw canonical `cperf` rows span load `5.20` to `14.54` on base and `6.47` to `41.32` on optimized
+pairing-timing-load@@@The timing `cfab-meta` load values are shown per row in the table below (overall range `4.24` to `12.16`)
+pairing-profile@@@The wrapper's `profile` mode was not run for this campaign; the shape contract covers all three modes.
+cmd-canonical-wrapper@@@run-client-fastpath-ab.sh canonical
 cmd-perf-flags@@@--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8
 cmd-perf-arms@@@--arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone
 cmd-perf-workloads@@@--workloads bodyless,small,upload,streaming,subscription,handshake
 cmd-perf-cpus@@@--server-cpus 24 --client-cpus 25-28
-cmd-perf-base-out@@@--out bench/results/client-fastpath-ab/baseline/canonical
-cmd-perf-final-out@@@--out bench/results/client-fastpath-ab/final/canonical
-cmd-timing@@@bench/scripts/run-client-investigation.sh timing --native
-cmd-timing-flags@@@--native --rounds 3 --warmup-seconds 1 --measure-seconds 2
-cmd-timing-template@@@--out <out> --arm <arm> --protocol <h1|h2> --workload <wl>
-cmd-timing-options@@@[--handshake cold|reuse] --concurrency 1 --max-connections default [--m 8]
-cmd-timing-std@@@std-standalone` uses `--max-connections 1 --m 1`
-wrapper-modes@@@bench/scripts/run-client-fastpath-ab.sh` with `canonical`, `timing`, and `profile` modes
-wrapper-archive@@@extracts the nominated base revision with `git archive`, unsets `GIT_*`
-wrapper-deps@@@validates and materializes the pinned LeanIn/sc_tls dependencies
-wrapper-build@@@builds the base and optimized trees sequentially
-wrapper-alternate@@@runs the existing `run-client-perf.sh` and `run-client-investigation.sh` scripts as subprocesses in alternating base/optimized order per round
-wrapper-output@@@fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows carrying `metric`, `unit`, `base`, `optimized`, `ratio_opt_over_base` (optimized/base, four decimals, or `na` when base is zero), row-local `construction`, and identity fields
-wrapper-raw@@@raw logs, per-run outputs, and `metadata.txt` are written under `--out`, and the temporary base tree is removed on exit
+cmd-canonical-out@@@--out bench/results/client-fastpath-ab/paired/canonical
+cmd-timing-rep@@@run-client-fastpath-ab.sh timing
+cmd-timing-rep-selection@@@--arm lean-standalone --protocol h2 --workload streaming
+cmd-timing-flags@@@--rounds 3 --warmup-seconds 1 --measure-seconds 2
+cmd-timing-options@@@--concurrency 1 --max-connections default --m 8
+cmd-timing-out-rep@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming
+cmd-timing-selection-list@@@full timing wrapper selection list (each invocation adds `--rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --server-cpus 24 --client-cpus 25-28` and its listed `--out` directory)
+cmd-timing-out-h1-bodyless@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless
+cmd-timing-out-h2-bodyless@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless
+cmd-timing-out-h1-upload@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload
+cmd-timing-out-n1-h1@@@--out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless
+cmd-timing-out-n1-h2@@@--out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless
+cmd-timing-out-std@@@--max-connections 1 --m 1 --out bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless
+native-paired-construction@@@Each of the seven rows below is computed from its `paired/timing-*.out` `cfab-pair` file (39 rows = 13 metrics x 3 alternating rounds).
+native-no-paired-final@@@No native paired timing rows exist for h2 subscription or h1 handshake.
+final-only-unpaired@@@These three rows come from the earlier optimized-only `final/timing-*.out` capture and are explicitly unpaired final-only rows: they were not part of the alternating wrapper campaign, have no baseline native comparison, and are recorded only as limitations (baseline native row not captured).
+canonical-paired-construction@@@Every row below is from `bench/results/client-fastpath-ab/paired/canonical.out` `cfab-pair` rows (one alternating paired round, base then optimized, interpreted `lake env lean --run`, warmup 0.2 s, measure 0.8 s, server CPU 24, client CPUs 25-28; 81 variants x 5 metrics = 405 pair rows).
 wrapper-shape-facts@@@which reports ten phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total) and never asserts measured values
 wrapper-shape-command@@@bench/contracts/client-fastpath-shape.sh
 fast-h2-buffered@@@adds the internal combined `runBufferedRequest` path (one completion latch, `OpenReq.latch?` and `autoConsume := true`)
@@ -5570,12 +5580,14 @@ out-upstream@@@LeanIn upstream asks remain with the pin unchanged: `#261` B, pin
 out-unchanged@@@`TransportLeanin.Pool` and `TransportStd.Client` are unchanged; default `maxConnections`/`pendingLimit`/`drainDeadlineMs` tuning is not changed; no reference-instance run or full 13-arm x 8-workload matrix is claimed
 limit-host@@@workstation development-loop loopback measurements on shared host `guanyin`; no reference-instance baseline is recorded here and no reference-instance claim is made
 limit-values@@@Values are recorded documentation facts and are never asserted in contracts.
-limit-native@@@Native timing rows are three-round medians with unpinned CPUs (`pinning=none`) and base/optimized medians captured by separate invocations
-limit-wrapper@@@paired wrapper `bench/scripts/run-client-fastpath-ab.sh` is the alternating-round base/optimized route for future re-measurement
+limit-native@@@All paired rows come from same-session alternating wrapper runs under `bench/results/client-fastpath-ab/paired/`: canonical mode ran one paired interpreted round (base then optimized, no paired median), and native timing ran three paired rounds with alternating base/optimized order per round.
+limit-native-supersede@@@The earlier separate-invocation captures are superseded for every paired table and retained only as unpaired raw reference
+limit-native-finalonly@@@the three final-only native rows (`h2` subscription, `h1` handshake cold/reuse) and the h2 handshake cold ENOMEM attempt remain unpaired with no baseline comparison
+limit-wrapper@@@The paired wrapper and its shape contract are the preferred re-measurement and regression route
 limit-interpreted@@@Interpreted canonical `cperf` rows use `lake env lean --run` and their `client_cpu_s` includes process startup and driver elaboration, so it is not per-request CPU; native compiled rows are the per-request timing evidence
 limit-enomem@@@`h2` `handshake` `cold` native timing failed with `ENOMEM (-12)` under load and `handshake` `reuse` was not completed
-limit-final-only@@@`h2` `subscription` and `h1` `handshake` native rows are final-only with no baseline native row
-limit-duplex@@@Duplex rows are excluded from the headline, `#211` remains untouched, and `lean-client-n4`/ `n8` H2 duplex is refused by the wrapper
+limit-final-only@@@`h2` `subscription` and `h1` `handshake` native rows are final-only unpaired with no baseline native row
+limit-duplex@@@Duplex rows are excluded from the headline, `#211` remains untouched, and `lean-client-n4`/`n8` H2 duplex is refused by the wrapper
 cadence@@@Re-measure this section when the client facade, `TransportLeanin.Pool`, `Exchange`, `Http/*`, the LeanIn runtime or pin, the peer, or the client benchmark/investigation scripts change
 cadence-later@@@a later reference-instance run will be recorded separately and does not replace these workstation rows without its own recorded construction
 EOF
@@ -5645,12 +5657,12 @@ s5_check_table() {
 }
 s5_check_tables() {
   local path="$1" bad=0
-  local native_header='| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base) | p99 us base median (min-max) | p99 us optimized median (min-max) | HTTP/2 stage p50 us base -> optimized (ratio) | load before -> after base / optimized | Unit and construction |'
+  local native_header='| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base) | p99 us base median (min-max) | p99 us optimized median (min-max) | HTTP/2 stage p50 ns base -> optimized (ratio) | load before -> after (paired run) | Unit and construction |'
   local final_header='| Row (arm, protocol, workload, handshake, concurrency, maxConnections, m) | req/s median (min-max) | p50 us median (min-max) | p99 us median (min-max) | HTTP/2 stage p50 us (median) | load before -> after | Unit and construction |'
   local canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base) | p50 us base | p50 us optimized | p50 us ratio (optimized/base) | p99 us base | p99 us optimized | Unit and construction |'
-  s5_check_table "$path" native-paired "$native_header" 7 12 '3-round median|ratio = optimized/base|p50/p99 = ns/1000|load =' || bad=1
-  s5_check_table "$path" final-only "$final_header" 3 7 '3-round median|final-only|baseline native row not captured' || bad=1
-  s5_check_table "$path" canonical "$canonical_header" 81 16 'single interpreted round|cperf-client|ratio = optimized/base|p50/p99 us = ns/1000' || bad=1
+  s5_check_table "$path" native-paired "$native_header" 7 12 'paired 3-round median (min-max) over alternating rounds 1-3|ratio = optimized/base (median optimized / median base)|p50/p99 = ns/1000|stage = h2 stage p50 ns with optimized/base ratio|load = paired `cfab-meta` load_before -> load_after' || bad=1
+  s5_check_table "$path" final-only "$final_header" 3 7 'unpaired final-only 3-round median (min-max) from `final/timing-*.out`|baseline native row not captured|no paired comparison' || bad=1
+  s5_check_table "$path" canonical "$canonical_header" 81 16 'single interpreted round (`cperf-client`), alternating base/optimized pair|ratio = optimized/base (`ratio_opt_over_base`)|p50/p99 us = ns/1000' || bad=1
   return "$bad"
 }
 s5_check_repro() {
@@ -5674,6 +5686,7 @@ s5_check_repro() {
     'runs `bench/scripts/run-client-perf.sh` and `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order per round' \
     'prints fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows with row-local `unit`/`construction` and `ratio_opt_over_base`' \
     'raw paired outputs stay untracked under `bench/results/client-fastpath-ab/`' \
+    'with the recorded alternating campaign under `bench/results/client-fastpath-ab/paired/`' \
     'recorded rows and construction are in `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**' \
     'measured values are recorded, never asserted'; do
     if [[ "$flat" != *"$needle"* ]]; then
@@ -5746,7 +5759,7 @@ fi
 group_fail=0
 s5_check_facts "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS facts-s5: host, toolchain, revisions, raw outputs, commands, wrapper, fast paths, contracts, correction, fallbacks, scope, limits and cadence facts present\n'
+  printf 'PASS facts-s5: host, toolchain, pinned CPUs/revisions/provenance, paired raw outputs, wrapper commands/construction, fast paths, contracts, correction, final-only unpaired limits and cadence facts present\n'
 fi
 group_fail=0
 s5_check_tables "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
@@ -5804,14 +5817,20 @@ s5_control_check wrong-heading-order s5_check_headings "$s5_control_tmp/dirty-or
 awk 'index($0,"A paired client fast-path implementation and measurement run at LeanIn") > 0 {next} {print}' "$doc" >"$s5_control_tmp/dirty-intro.md"
 s5_control_check missing-intro-pointer s5_check_headings "$s5_control_tmp/dirty-intro.md" "$s5_control_clean" dirty-fail
 # Missing raw path fact.
-sed 's#baseline/canonical.out#baseline/removed.out#' "$doc" >"$s5_control_tmp/dirty-raw.md"
+sed 's#paired/canonical.out#paired/removed.out#' "$doc" >"$s5_control_tmp/dirty-raw.md"
 s5_control_check missing-raw-path s5_check_facts "$s5_control_tmp/dirty-raw.md" "$s5_control_clean" dirty-fail
-# Missing command fact.
-sed 's#run-client-investigation.sh timing --native#run-client-investigation.sh removed --native#' "$doc" >"$s5_control_tmp/dirty-command-fact.md"
+# Missing corrected execution/provenance fact.
+sed 's#execution=interpreted#execution=native#' "$doc" >"$s5_control_tmp/dirty-command-fact.md"
 s5_control_check missing-command-fact s5_check_facts "$s5_control_tmp/dirty-command-fact.md" "$s5_control_clean" dirty-fail
 # Missing D1 correction fact.
 sed 's#28 `PASS` / 2 `FAIL`#99 `PASS` / 0 `FAIL`#' "$doc" >"$s5_control_tmp/dirty-d1.md"
 s5_control_check missing-d1-correction s5_check_facts "$s5_control_tmp/dirty-d1.md" "$s5_control_clean" dirty-fail
+# Missing D3 supersede-separate-captures fact.
+sed 's#superseded for every paired table#not-superseded for every paired table#' "$doc" >"$s5_control_tmp/dirty-supersede.md"
+s5_control_check missing-supersede-fact s5_check_facts "$s5_control_tmp/dirty-supersede.md" "$s5_control_clean" dirty-fail
+# Missing final-only-unpaired fact.
+sed 's#explicitly unpaired final-only rows#explicitly paired final-only rows#' "$doc" >"$s5_control_tmp/dirty-final-only-unpaired.md"
+s5_control_check missing-final-only-unpaired s5_check_facts "$s5_control_tmp/dirty-final-only-unpaired.md" "$s5_control_clean" dirty-fail
 # Missing #211/no-mask fact.
 sed 's#cancellation semantics are untouched and unmasked#cancellation semantics are synthetic and masked#' "$doc" >"$s5_control_tmp/dirty-211.md"
 s5_control_check missing-211-nomask s5_check_facts "$s5_control_tmp/dirty-211.md" "$s5_control_clean" dirty-fail
