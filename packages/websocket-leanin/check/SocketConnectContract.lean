@@ -33,13 +33,11 @@
     lake build WebSocketLeanin
     lake env lean \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/SocketConnectContract.lean /tmp/websocket-leanin-peer
 
   The plain `lake env lean --run` shape fails before the check starts for this package with the
-  missing native implementation of `LeanIn.Runtime.AtomicUInt64.new`; the loader flags above
-  supply the already-built LeanIn libraries the interpreter needs.
+  missing native implementation of `LeanIn.Runtime.AtomicUInt64.new`; the loader flag above
+  supplies the already-built LeanIn library the interpreter needs.
 -/
 import WebSocketLeanin
 import LeanIn.Sched.Executor

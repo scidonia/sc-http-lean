@@ -203,12 +203,6 @@ row_keys=(client mode execution protocol workload arm runtime workers declared_w
   source_open_ns source_next_ns)
 
 leanin_dynlibs=(
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_spsc.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libsync_core.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so
   --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so
 )
 

@@ -8390,7 +8390,7 @@ S3_FACTS
 
 s3_old_fact_needles() {
   cat <<'S3_OLD_FACTS'
-intro-old-pin@@@The current LeanIn pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`.
+intro-old-pin@@@The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`.
 intro-old-final@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
 intro-final-rerun@@@final re-run
 intro-history@@@history
@@ -8950,7 +8950,7 @@ s3_emit_clean_fixture() {
   cat <<'S3_CLEAN_INTRO'
 # H1 verification fixture
 
-The current LeanIn pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
+The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
 S3_CLEAN_INTRO
   printf '%s\n\n' "$s3_intro_pointer"
   cat <<'S3_CLEAN_SECTIONS'
@@ -9171,6 +9171,324 @@ if ! s3_check_guards "$s3_doc"; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-s3: new H1 verification section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
+# --- Recorded LeanIn v0.28.1 pin adoption and runtime verification ---
+nv_heading='## Recorded LeanIn v0.28.1 pin adoption and runtime verification'
+nv_prev_heading='## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)'
+nv_hist_heading='## Historical benchmark naming'
+nv_repro_heading='## Reproducing'
+nv_open_pin='The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`.'
+nv_open_sctls='The current `sc_tls` pin is `v0.8.0`'
+nv_open_pointer='**Recorded LeanIn v0.28.1 pin adoption and runtime verification**'
+nv_stale_open_pin='The current LeanIn pin is `v0.26.1`'
+
+nv_section() {
+  awk -v h="$nv_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+nv_flat_section() {
+  nv_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+nv_opening_flat() {
+  awk '/^## Construction$/{exit} {print}' "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+
+nv_fact_needles() {
+  cat <<'NV_FACTS'
+measured-state@@@Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`
+leanin-pin@@@LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`
+sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+scope@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+stress-command@@@bash stress.sh <binary> 2 10 1 1
+eof-command@@@bash test_idle_eof2.sh
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+eof-iterations@@@4 iterations
+eof-workers@@@workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+eof-no-hang@@@no hang or core
+affected-http-server@@@http-server-leanin
+affected-transport-leanin@@@transport-leanin
+affected-transport-std@@@transport-std
+affected-websocket-leanin@@@websocket-leanin
+affected-suite@@@tests/suite
+affected-result@@@affected contracts exited 0
+full-gate-result@@@standard full gate exited 0
+import-closure-result@@@root Http import closure exited 0
+opaque-result@@@opaque-connection contract holds
+limits-workstation@@@workstation development-loop
+limits-host@@@shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@no release or canonical claim
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving changes.
+NV_FACTS
+}
+
+nv_command_needles() {
+  cat <<'NV_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+NV_COMMANDS
+}
+
+nv_check_opening() {
+  local path="$1" flat bad=0
+  flat="$(nv_opening_flat "$path")"
+  if [[ $flat != *"$nv_open_pin"* ]]; then
+    printf 'FAIL opening-nv: current LeanIn v0.28.1 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_sctls"* ]]; then
+    printf 'FAIL opening-nv: current sc_tls v0.8.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_pointer"* ]]; then
+    printf 'FAIL opening-nv: pointer to the recorded v0.28.1 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat == *"$nv_stale_open_pin"* ]]; then
+    printf 'FAIL opening-nv: stale current LeanIn v0.26.1 pin statement remains in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_check_headings() {
+  local path="$1" bad=0 count prev_line new_line hist_line repro_line
+  count="$(grep -cxF -- "$nv_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-nv: recorded v0.28.1 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$nv_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$nv_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$nv_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$nv_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-nv: required headings missing for line order (final verification, v0.28.1 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-nv: heading line order invalid (final verification %s, v0.28.1 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(nv_section "$path")" ]; then
+    printf 'FAIL headings-nv: recorded v0.28.1 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(nv_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-nv: recorded v0.28.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-nv: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(nv_fact_needles)"
+  return "$bad"
+}
+
+nv_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(nv_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-nv: recorded v0.28.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-nv: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(nv_command_needles)"
+  return "$bad"
+}
+
+nv_guard_process_vocab() {
+  nv_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+nv_guard_local_path() {
+  nv_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+nv_guard_escape() {
+  nv_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+nv_guard_tmp_path() {
+  nv_section "$1" | grep -qF -- '/tmp/'
+}
+nv_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(nv_section "$path")" ]; then
+    printf 'FAIL guards-nv: recorded v0.28.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if nv_guard_process_vocab "$path"; then
+    printf 'FAIL guards-nv: process or plan vocabulary in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if nv_guard_local_path "$path"; then
+    printf 'FAIL guards-nv: machine-local or scratch path in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if nv_guard_escape "$path"; then
+    printf 'FAIL guards-nv: escape artifact in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if nv_guard_tmp_path "$path"; then
+    printf 'FAIL guards-nv: /tmp/ literal in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_emit_clean_fixture() {
+  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer"
+  printf '## Construction\n\nConstruction text.\n\n'
+  printf '## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)\n\nPrevious section text.\n\n'
+  printf '%s\n\n' "$nv_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(nv_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(nv_command_needles)"
+  printf '```\n\n'
+  cat <<'NV_CLEAN_TAIL'
+## Historical benchmark naming
+
+Historical benchmark naming text.
+
+## Reproducing
+
+Reproduce text.
+NV_CLEAN_TAIL
+}
+
+nv_remove_literal() {
+  local needle="$1" src="$2" dst="$3"
+  awk -v needle="$needle" '
+    {
+      line = $0
+      out = ""
+      while ((idx = index(line, needle)) > 0) {
+        out = out substr(line, 1, idx - 1) "NV-MISSING"
+        line = substr(line, idx + length(needle))
+      }
+      print out line
+    }
+  ' "$src" >"$dst"
+}
+
+nv_control_tmp="$(mktemp -d)"
+nv_control_clean="$nv_control_tmp/clean.md"
+nv_control_fail=0
+nv_emit_clean_fixture >"$nv_control_clean"
+nv_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-nv: %s detector result unexpected\n' "$name" >&2
+    nv_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-nv: %s\n' "$name"
+}
+nv_control_check clean-opening nv_check_opening "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-headings nv_check_headings "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-facts nv_check_facts "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-commands nv_check_commands "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-guards nv_check_guards "$nv_control_clean" "$nv_control_clean" clean-pass
+
+awk -v h="$nv_heading" '$0 == h {next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-missing-heading.md"
+nv_control_check missing-heading nv_check_headings "$nv_control_tmp/dirty-missing-heading.md" "$nv_control_clean" dirty-fail
+awk -v prev="$nv_prev_heading" -v new="$nv_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-order-heading.md"
+nv_control_check wrong-heading-order nv_check_headings "$nv_control_tmp/dirty-order-heading.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`' "$nv_control_clean" "$nv_control_tmp/dirty-fact.md"
+nv_control_check missing-pin-fact nv_check_facts "$nv_control_tmp/dirty-fact.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$nv_control_clean" "$nv_control_tmp/dirty-command.md"
+nv_control_check missing-stress-command nv_check_commands "$nv_control_tmp/dirty-command.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.28.1`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
+nv_control_check stale-opening-pin nv_check_opening "$nv_control_tmp/dirty-stale-open-pin.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "planner"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-vocab.md"
+nv_control_check new-section-vocab nv_check_guards "$nv_control_tmp/dirty-vocab.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-path.md"
+nv_control_check new-section-local-path nv_check_guards "$nv_control_tmp/dirty-path.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-escape.md"
+nv_control_check new-section-escape nv_check_guards "$nv_control_tmp/dirty-escape.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-tmp.md"
+nv_control_check new-section-tmp-path nv_check_guards "$nv_control_tmp/dirty-tmp.md" "$nv_control_clean" dirty-fail
+rm -rf -- "$nv_control_tmp"
+if [ "$nv_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-nv: recorded v0.28.1 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+
+group_fail=0
+nv_check_opening "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.28.1 current pin, sc_tls v0.8.0 current pin, and pin-adoption pointer\n'
+fi
+group_fail=0
+nv_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-nv: recorded LeanIn v0.28.1 pin adoption heading appears once between final verification and Historical benchmark naming\n'
+fi
+group_fail=0
+nv_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-nv: measured state/pins, host/scope/tool facts, #217 outcomes, affected-contract/full-gate results, and limits/cadence facts present\n'
+fi
+group_fail=0
+nv_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-nv: build, #217 stress/idle-peer EOF, full-gate, and import-closure commands recorded\n'
+fi
+group_fail=0
+nv_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-nv: recorded v0.28.1 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
 fi
 # --- Historical benchmark naming annotations and canonical current prose ---
 group_fail=0

@@ -49,8 +49,8 @@
 #
 # Temporary lifecycle: the generated Lean driver is written to
 # packages/transport-leanin/.lake/build/client-facade-bench/Driver.lean and run
-# from packages/transport-leanin with `lake env lean` and the seven LeanIn
-# --load-dynlib flags. Per-arm FIFOs, server logs, driver captures and the
+# from packages/transport-leanin with `lake env lean` and the single
+# self-contained LeanIn libleanin_LeanIn.so --load-dynlib flag. Per-arm FIFOs, server logs, driver captures and the
 # generated driver all live under that untracked build directory and are
 # removed by the EXIT/INT/TERM trap; a live server is killed and waited on by
 # the same trap.
@@ -1036,12 +1036,6 @@ run_arm() {
 
   (cd packages/transport-leanin && timeout --kill-after=5s "${driver_timeout_seconds}s" \
     lake env lean \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_spsc.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libsync_core.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
     --run .lake/build/client-facade-bench/Driver.lean --port "$port" "$@") \
     >"$row_file" 2>"$err_file"

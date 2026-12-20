@@ -719,12 +719,6 @@ clk_tck="$(getconf CLK_TCK)" || fail "getconf CLK_TCK failed"
 run_timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || fail "date -u failed"
 
 leanin_dynlibs=(
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_spsc.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libsync_core.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so
-  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so
   --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so
 )
 

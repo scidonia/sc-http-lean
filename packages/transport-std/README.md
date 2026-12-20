@@ -404,7 +404,7 @@ nix develop "path:$PWD" -c bash -c '
 The protocol negotiation contract `check/ProtocolNegotiationContract.lean` is a standalone Lean
 file with no `lake_exe` target; it imports both `TransportStd.Negotiation` and
 `TransportLeanin.Negotiation`, so it runs through `lake env lean --run` from the `tests/suite` Lake
-environment with the three LeanIn dynamic libraries loaded. It prints one `PASS <id>: ...` or
+environment with the self-contained LeanIn `libleanin_LeanIn.so` loaded. It prints one `PASS <id>: ...` or
 `FAIL <id>: ...` line per row and exits nonzero on failure; `cc` must be on `PATH` to compile the
 loopback peer. PN1–PN2 pin the pure `Http.Protocol`
 decision table and this adapter's defaults, capabilities, `plan`, and `configure` rows; PN3–PN6
@@ -417,7 +417,7 @@ directory under `packages/transport-std/.lake/build/protocol-negotiation-contrac
 that peer directory afterwards.
 
 ```bash
-nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
 ```
 
 The standalone client contract `check/ClientStandaloneContract.lean` is a standalone Lean file with

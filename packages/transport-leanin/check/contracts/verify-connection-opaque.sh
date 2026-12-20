@@ -96,13 +96,13 @@ scaffolding_marker() {
   return 1
 }
 
-# LeanIn's `@[extern]` implementations live in its shared libraries. Importing a module that
-# imports LeanIn runs its imported initializers through the interpreter, which resolves those
-# externs only from libraries loaded into the process, so `lake build`'s LeanIn libraries are
-# loaded before each consumer is compiled.
+# LeanIn's `@[extern]` implementations live in its self-contained shared library. Importing a
+# module that imports LeanIn runs its imported initializers through the interpreter, which resolves
+# those externs only from libraries loaded into the process, so `lake build`'s LeanIn shared
+# library is loaded before each consumer is compiled.
 leanin_lib_dir="$package_root/.lake/packages/leanin/.lake/build/lib"
 dynlib_flags=()
-for lib in libnetuv.so libpinned_cell.so libleanin_LeanIn.so; do
+for lib in libleanin_LeanIn.so; do
   if [[ ! -f "$leanin_lib_dir/$lib" ]]; then
     printf 'FAIL opaque connection: missing LeanIn runtime library %s; build TransportLeanin first\n' \
       "$leanin_lib_dir/$lib" >&2

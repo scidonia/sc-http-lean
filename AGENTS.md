@@ -1453,8 +1453,8 @@ Run every command through the flake from the repository root.
 - `transport-std` protocol negotiation contract. The standalone contract
   `packages/transport-std/check/ProtocolNegotiationContract.lean` has no `lake_exe` target and
   imports both `TransportStd.Negotiation` and `TransportLeanin.Negotiation`, so it runs through
-  `lake env lean --run` from the `tests/suite` Lake environment with the three LeanIn dynamic
-  libraries loaded. It prints one `PASS <id>: ...` or `FAIL <id>: ...` line per row
+  `lake env lean --run` from the `tests/suite` Lake environment with the self-contained
+  LeanIn `libleanin_LeanIn.so` loaded. It prints one `PASS <id>: ...` or `FAIL <id>: ...` line per row
   and exits nonzero on failure; `cc` must be on `PATH` to compile the loopback peer. PN1–PN2 pin
   the pure `Http.Protocol` decision table and the
   `TransportStd` defaults/capabilities/`plan`/`configure` rows; PN3–PN6 drive cleartext loopback
@@ -1468,7 +1468,7 @@ Run every command through the flake from the repository root.
   directory afterwards.
 
   ```bash
-  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
   ```
 
 - `transport-std` standalone client contract. The standalone contract
@@ -1623,7 +1623,8 @@ Run every command through the flake from the repository root.
 - `transport-leanin` client facade verification contract. The independent verification contract
   `packages/transport-leanin/check/ClientVerificationContract.lean` is ordinary non-`module` Lean
   with no `lake_exe` target and runs from the `packages/transport-leanin` package Lake environment
-  after `lake build TransportLeanin` with the seven LeanIn `--load-dynlib` flags. It drives the
+  after `lake build TransportLeanin` with the self-contained LeanIn `libleanin_LeanIn.so`
+  `--load-dynlib` flag. It drives the
   public `TransportLeanin.Client` facade (`Client`, `Standalone`, `OriginPool`, `StreamHandle`,
   config values, `Negotiation.plan` and `Http.Protocol.decide`) through check-owned in-process
   loopback HTTP/1.1 and h2c peers bound to `127.0.0.1` ephemeral ports, observing accepts/closes,
@@ -1698,7 +1699,7 @@ Run every command through the flake from the repository root.
   negotiation refusals.
 
   ```bash
-  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_spsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libsync_core.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
   ```
 
 - `transport-leanin` pinned-receive contract. Runs from the package directory through
@@ -1729,11 +1730,7 @@ Run every command through the flake from the repository root.
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
     timeout --kill-after=1s 60s lake env lean \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/contracts/OutboundPinnedRecvContract.lean "$artifacts/peer"'
   ```
 
@@ -1780,11 +1777,7 @@ Run every command through the flake from the repository root.
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
     timeout --kill-after=1s 60s lake env lean \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
   ```
 
@@ -1815,11 +1808,7 @@ Run every command through the flake from the repository root.
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
     timeout --kill-after=1s 60s lake env lean \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/H2OutboundLaneHandoffContract.lean "$artifacts/peer"'
   ```
 
@@ -1949,8 +1938,8 @@ Run every command through the flake from the repository root.
   directory outside the repository and passes them as positional arguments
   `[duplexPeer, profilePeer, h2Peer]`: `check/H2OutboundDuplexPeer.c`,
   `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`,
-  all compiled with `-pthread`. It loads the three LeanIn library and two LaneHandoff
-  shared-library `--load-dynlib` flags. Its 17
+  all compiled with `-pthread`. It loads the self-contained LeanIn `libleanin_LeanIn.so`
+  `--load-dynlib` flag. Its 17
   rows are `csp-unified-await-policy`, `csp-unified-duplex-policy`,
   `csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
   `csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
@@ -1974,11 +1963,7 @@ Run every command through the flake from the repository root.
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/profile-peer" check/H2OutboundProfilePeer.c &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
     timeout --kill-after=1s 60s lake env lean \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
   ```
 
@@ -2081,7 +2066,7 @@ Run every command through the flake from the repository root.
     artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
   ```
 
 - `transport-leanin` connect-wake-key standalone contract. Runs from the package directory through
@@ -2097,7 +2082,7 @@ Run every command through the flake from the repository root.
     artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
   ```
 
 - `transport-leanin` owner-affinity-pool standalone contract. Runs from the package directory through
@@ -2114,7 +2099,7 @@ Run every command through the flake from the repository root.
     artifacts=$(mktemp -d /tmp/transport-leanin-owner-affinity-pool.XXXXXX) &&
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
-    timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
+    timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
   ```
 
 - `transport-leanin` item-guard contract. Runs from the package directory through
@@ -2134,8 +2119,6 @@ Run every command through the flake from the repository root.
     lake build TransportLeanin &&
     lake env lean \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/SettleAsDataGuardContract.lean'
   ```
 
@@ -2165,7 +2148,7 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c '
     cd packages/websocket-leanin &&
     lake build WebSocketLeanin &&
-    lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/<Name>.lean'
+    lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/<Name>.lean'
   ```
 
 - Loopback interop harness smoke. This is a developer validation harness for the interop

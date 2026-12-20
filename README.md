@@ -857,12 +857,12 @@ nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build t
 
 The independent verification suite
 `packages/transport-leanin/check/ClientVerificationContract.lean` has no `lake_exe` target and
-runs through the package Lake environment after `lake build TransportLeanin` with the five LeanIn
-`--load-dynlib` flags. It prints one `PASS`, `FAIL` or `GAP` line per row for CV1-CV12; `GAP CV11`
+runs through the package Lake environment after `lake build TransportLeanin` with the self-contained
+LeanIn `libleanin_LeanIn.so` `--load-dynlib` flag. It prints one `PASS`, `FAIL` or `GAP` line per row for CV1-CV12; `GAP CV11`
 records known limitations and never counts as a pass. Its exact focused command is in `AGENTS.md`:
 
 ```bash
-nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/ClientVerificationContract.lean'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
 ```
 
 The independent standalone suite

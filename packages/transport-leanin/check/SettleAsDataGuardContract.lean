@@ -32,8 +32,6 @@
       lake build TransportLeanin &&
       lake env lean \
         --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-        --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-        --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
         --run check/SettleAsDataGuardContract.lean'
 -/
 import TransportLeanin

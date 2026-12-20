@@ -126,7 +126,7 @@ guard_outbound_misses_lanehandoff() {
   fi
   ! printf '%s' "$para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'
 }
-guard_standalone_command_lanehandoff() {
+guard_standalone_command_old_dynlib() {
   local path="$1" contract="$2" block_text
   block_text="$(awk -v p="$contract" '
     /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
@@ -136,7 +136,32 @@ guard_standalone_command_lanehandoff() {
     }
     inblock {buf=buf $0 "\n"}
   ' "$path")"
-  printf '%s\n' "$block_text" | grep -qF -- 'liblane_handoff'
+  printf '%s\n' "$block_text" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'
+}
+guard_active_commands_old_dynlib() {
+  local path="$1"
+  awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {inblock=0; next}
+    inblock {print}
+  ' "$path" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'
+}
+guard_command_blocks_bad_loader() {
+  local path="$1"
+  awk '
+    function emit_block() {
+      if (inblock && index(buf, "--load-dynlib") > 0) {
+        flags = gsub(/--load-dynlib/, "&", buf)
+        exact_pkg = gsub(/--load-dynlib=\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", buf)
+        exact_suite = gsub(/--load-dynlib=\.\.\/\.\.\/packages\/transport-leanin\/\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", buf)
+        print flags " " exact_pkg " " exact_suite
+      }
+      buf = ""
+    }
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {emit_block(); inblock=0; next}
+    inblock {buf = buf $0 "\n"}
+  ' "$path" | awk '$1 != 1 || $2 + $3 != 1 {bad=1} END {exit(bad ? 0 : 1)}'
 }
 guard_forbidden_vocab() {
   # The upstream LeanIn issue label "(#232 S2)" is a repository fact, not a plan id.
@@ -203,15 +228,28 @@ check_absence_control outbound-paragraph-presence guard_outbound_misses_lanehand
 cp -- "$control_clean" "$control_tmp/dirty-standalone.md"
 {
   printf '\n```bash\n'
-  printf 'echo OwnerAffinityContract.lean liblane_handoff\n'
+  printf 'echo OwnerAffinityContract.lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so\n'
   printf '```\n'
 } >>"$control_tmp/dirty-standalone.md"
 {
   printf '```bash\n'
-  printf 'echo OwnerAffinityContract.lean\n'
+  printf 'echo OwnerAffinityContract.lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so\n'
   printf '```\n'
 } >"$control_tmp/clean-standalone.md"
-check_absence_control standalone-command-lanehandoff guard_standalone_command_lanehandoff "$control_tmp/dirty-standalone.md" "$control_tmp/clean-standalone.md" 'OwnerAffinityContract.lean'
+check_absence_control standalone-command-old-dynlib guard_standalone_command_old_dynlib "$control_tmp/dirty-standalone.md" "$control_tmp/clean-standalone.md" 'OwnerAffinityContract.lean'
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run Check.lean' '```' >"$control_tmp/dirty-active-old-dynlib.md"
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run Check.lean' '```' >"$control_tmp/clean-active-loader.md"
+check_absence_control active-command-old-dynlib guard_active_commands_old_dynlib "$control_tmp/dirty-active-old-dynlib.md" "$control_tmp/clean-active-loader.md"
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --run Check.lean' '```' >"$control_tmp/dirty-active-multiple-loader.md"
+check_absence_control active-command-single-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-multiple-loader.md" "$control_tmp/clean-active-loader.md"
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/sub/libleanin_LeanIn.so --run Check.lean' '```' >"$control_tmp/dirty-active-wrong-path-loader.md"
+check_absence_control active-command-exact-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-active-loader.md"
+
+printf '%s\n' '```bash' 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean' '```' >"$control_tmp/clean-active-relative-loader.md"
+check_absence_control active-command-relative-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-active-relative-loader.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -652,27 +690,21 @@ require_outbound_contract_line 'trap "rm -rf \"$artifacts\"" EXIT &&'
 require_outbound_contract_line 'cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&'
 backslash="$(printf '\134')"
 require_outbound_contract_line "timeout --kill-after=1s 60s lake env lean ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so ${backslash}"
 require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so ${backslash}"
 require_outbound_contract_line "--run check/contracts/OutboundMailboxContract.lean \"\$artifacts/peer\"'"
-common_count="$(grep -oF -- 'liblane_handoff_common.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$common_count" -ne 7 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_common.so appears %s times, expected exactly 7 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key, client-stream-policy, client-verification commands)\n' "$common_count" >&2
+if guard_active_commands_old_dynlib "$doc"; then
+  printf 'FAIL outbound-contract: active AGENTS command block still names an old LeanIn dynlib (liblane_handoff/libsync_core/libnetuv/libpinned_cell)\n' >&2
   fail=1
   group_fail=1
 fi
-mpsc_count="$(grep -oF -- 'liblane_handoff_mpsc.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$mpsc_count" -ne 7 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_mpsc.so appears %s times, expected exactly 7 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key, client-stream-policy, client-verification commands)\n' "$mpsc_count" >&2
+if guard_command_blocks_bad_loader "$doc"; then
+  printf 'FAIL outbound-contract: an active AGENTS command block does not carry exactly one self-contained libleanin_LeanIn.so --load-dynlib flag\n' >&2
   fail=1
   group_fail=1
 fi
 require_standalone_command() {
-  local path="$1" with_lane="$2"
-  local block_text
+  local path="$1"
+  local block_text single_loader='--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so'
   block_text="$(awk -v p="$path" '
     /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
     inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -687,38 +719,30 @@ require_standalone_command() {
     group_fail=1
     return
   fi
-  for lib in \
-    '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so' \
-    '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so' \
-    '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so'; do
-    if ! printf '%s\n' "$block_text" | grep -qF -- "$lib"; then
-      printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$lib" >&2
-      fail=1
-      group_fail=1
-    fi
-  done
-  if [ "$with_lane" = "yes" ]; then
-    for lib in \
-      '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so' \
-      '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so'; do
-      if ! printf '%s\n' "$block_text" | grep -qF -- "$lib"; then
-        printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$lib" >&2
-        fail=1
-        group_fail=1
-      fi
-    done
-  elif guard_standalone_command_lanehandoff "$doc" "$path"; then
-    printf 'FAIL outbound-contract: standalone %s gained a liblane_handoff dynlib\n' "$path" >&2
+  if ! printf '%s\n' "$block_text" | grep -qF -- "$single_loader"; then
+    printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$single_loader" >&2
+    fail=1
+    group_fail=1
+  fi
+  local dynlib_count
+  dynlib_count="$(printf '%s\n' "$block_text" | grep -oF -- '--load-dynlib' | wc -l | tr -d ' ')"
+  if [ "$dynlib_count" -ne 1 ]; then
+    printf 'FAIL outbound-contract: standalone %s carries %s --load-dynlib flags, expected exactly 1\n' "$path" "$dynlib_count" >&2
+    fail=1
+    group_fail=1
+  fi
+  if printf '%s\n' "$block_text" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'; then
+    printf 'FAIL outbound-contract: standalone %s names an old LeanIn dynlib\n' "$path" >&2
     fail=1
     group_fail=1
   fi
 }
-require_standalone_command 'OutboundPinnedRecvContract.lean' yes
-require_standalone_command 'ConnectPlacementContract.lean' yes
-require_standalone_command 'ConnectWakeKeyContract.lean' yes
-require_standalone_command 'OwnerAffinityContract.lean' no
-require_standalone_command 'ClientStreamPolicyContract.lean' yes
-require_standalone_command 'ClientVerificationContract.lean' yes
+require_standalone_command 'OutboundPinnedRecvContract.lean'
+require_standalone_command 'ConnectPlacementContract.lean'
+require_standalone_command 'ConnectWakeKeyContract.lean'
+require_standalone_command 'OwnerAffinityContract.lean'
+require_standalone_command 'ClientStreamPolicyContract.lean'
+require_standalone_command 'ClientVerificationContract.lean'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS outbound-contract: outbound mailbox contract entry and command present\n'
 fi
@@ -747,6 +771,7 @@ require_lane_contract_line() {
 }
 require_lane_contract_line 'artifacts=$(mktemp -d /tmp/transport-leanin-lane-handoff.XXXXXX) &&'
 require_lane_contract_line 'cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&'
+require_lane_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so ${backslash}"
 require_lane_contract_line "--run check/H2OutboundLaneHandoffContract.lean \"\$artifacts/peer\"'"
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS lane-contract: outbound lane-handoff wake contract entry and command present\n'
