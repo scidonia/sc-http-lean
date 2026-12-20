@@ -111,6 +111,14 @@
 # client scaling table, limitations/reference-instance-pending/#211/#214/cadence
 # facts, stale current-prose fixes with affirmative controls, historical
 # superseded-table preservation, and section-scoped guards.
+# It also carries the separate H1 cross-document group reading
+# bench/scripts/H1-VERIFICATION.md for the Recorded v0.26.0 final verification
+# (LeanIn v0.26.1) heading and order, measured code state and host construction
+# facts, exact commands and raw paths, the 15-line oldshape-meta block and
+# 27-row old-shape table, four cg-meta blocks, the 4-row callgrind summary with
+# values and deltas, limits/cadence/reference-instance-pending wording,
+# preserved existing H1 headings and old facts, section-scoped guards, and
+# clean/dirty self-controls.
 # Run from the repository root.
 set -u
 
@@ -8253,6 +8261,879 @@ s2_check_guards "$doc" || {
 }
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-s2: final v0.26.0 verification section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
+# --- S3 H1-VERIFICATION cross-document group ---
+s3_doc="bench/scripts/H1-VERIFICATION.md"
+s3_heading='## Recorded v0.26.0 final verification (LeanIn v0.26.1)'
+s3_prev_heading='## Recorded workstation development-loop final verification (LeanIn v0.26.0)'
+s3_next_heading='## Historical old LeanIn reference'
+s3_headings='# H1 verification fixture
+## Construction
+## Exact repo-root commands
+## Output grammar
+## Callgrind gate and instrumentation window
+## Recorded workstation development-loop baseline
+## Recorded workstation development-loop final verification (LeanIn v0.26.0)
+## Recorded v0.26.0 final verification (LeanIn v0.26.1)
+## Historical old LeanIn reference
+## Attribution
+## Limits'
+s3_intro_pointer='A final v0.26.0 verification at LeanIn `v0.26.1` is recorded under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; earlier sections are preserved as history.'
+s3_limits_pointer='The final v0.26.0 verification rows are recorded under **Recorded v0.26.0 final verification (LeanIn v0.26.1)** and in `docs/PERFORMANCE.md`.'
+s3_oldshape_header='| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |'
+s3_h1cg_header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
+
+s3_section() {
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+s3_flat_section() {
+  s3_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s3_cmd_flat() {
+  s3_flat_section "$1" | sed 's/\\ / /g'
+}
+s3_doc_flat() {
+  tr '\n' ' ' <"$1" | tr -s '[:space:]' ' '
+}
+
+s3_fact_needles() {
+  cat <<'S3_FACTS'
+measured-code-state@@@Measured code state is `0537c9689093dd8d3f2acc62d62b2854545cb142` (production and bench code final)
+docs-after@@@documentation edits follow measurement and do not change the bench binaries or production sources
+leanin-pin@@@LeanIn `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+before-tree@@@The historical before tree is `b6baef65a4f5a303dd19420b19807642d16de4d3` with LeanIn `v0.23.0` at commit `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and `sc_tls` `v0.7.0` at commit `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`.
+earlier-unchanged@@@Earlier sections are unchanged.
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+nproc@@@host `nproc=32`/`nproc_all=32` and scope `nproc=4`
+cpu-governor@@@CPU `AMD Ryzen 9 7950X3D 16-Core Processor` and CPU governor `performance`
+topology@@@32 online CPUs `0-31`, 1 socket/16 cores/2 threads per core/1 NUMA node, `cpus_allowed_list=0-31`, and `OMP_NUM_THREADS`/`LEAN_NUM_THREADS` are unset
+memory-load@@@memory total 127907 MB, available 99863 MB at capture, swap 958/975 MB used, and host load average 5.55 7.71 7.79 at environment capture on the shared host
+shared-limitation@@@shared host and swap limitation
+scope-command@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --
+memory-max@@@`memory.max=6442450944`
+cpu-max@@@`cpu.max=400000 100000`
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+python-version@@@Python `3.14.7`
+h2load-version@@@h2load `nghttp2/1.70.0`
+valgrind-version@@@valgrind `3.27.1`
+taskset-version@@@taskset util-linux `2.42.4`
+cargo-version@@@cargo `1.98.0`
+rustc-version@@@rustc `1.98.1`
+raw-untracked@@@raw outputs stay untracked under `bench/results/v2-final/`
+raw-oldshape@@@bench/results/v2-final/h1-old-shape
+raw-h1cg@@@bench/results/v2-final/h1-callgrind
+raw-h1cg-before@@@bench/results/v2-final/h1-callgrind-before
+log-oldshape@@@artifacts/V2/h1-old-shape-0537c96.log
+log-h1cgbefore@@@artifacts/V2/h1-callgrind-before-0537c96.log
+log-h1cgfinal@@@artifacts/V2/h1-callgrind-final-0537c96.log
+log-env@@@artifacts/V2/env-0537c96.txt
+log-wrongcwd@@@The discarded wrong-cwd before-tree callgrind attempt is recorded in artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+cg-requests@@@requests=200
+cg-path@@@path=/bench
+cg-server-cpu@@@server_cpu=2
+cg-client-cpu@@@client_cpu=3
+cg-pinning@@@pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-valgrind@@@valgrind_version=valgrind-3.27.1
+cg-instrumentation@@@callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-caveat@@@these are workstation development-loop baselines; values are recorded, never asserted
+cg-profile-after-shared@@@bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-profile-after-compat@@@bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-profile-before-shared@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-profile-before-compat@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-ts-before-shared@@@2026-12-20T08:03:07Z
+cg-ts-before-compat@@@2026-12-20T08:03:14Z
+cg-ts-after-shared@@@2026-12-20T07:58:48Z
+cg-ts-after-compat@@@2026-12-20T07:58:53Z
+oldshape-duration@@@duration_ms=5000
+oldshape-arms@@@arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-workloads@@@workloads=d1,p16,churn
+oldshape-connections@@@connections=1,8,32
+all-errors@@@All 27 rows record `errors=0` in the raw log.
+rounding-note@@@The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+legacy-alias@@@The before arm label h1-shared is the legacy accepted alias of h1-single-pinned-buffered.
+delta-shared-ir@@@-7,090,395 Ir (-34.3%)
+delta-shared-irreq@@@-35,452.0 Ir/req (-34.3%)
+delta-shared-calls@@@-40,750 alloc calls (-26.5%)
+delta-shared-alloc-ir@@@-649,606 alloc Ir (-25.9%, -3,248.0 Ir/req)
+delta-compat-ir@@@-12,312,621 Ir (-37.9%)
+delta-compat-irreq@@@-61,563.1 Ir/req (-37.9%)
+delta-compat-calls@@@-98,857 alloc calls (-32.6%)
+delta-compat-alloc-ir@@@-1,562,070 alloc Ir (-33.1%, -7,810.3 Ir/req)
+delta-formula@@@Deltas are computed as (after - before) / before * 100%
+limits-single@@@single loopback connection
+limits-200@@@200 sequential requests
+limits-pair@@@one before/after pair
+limits-host@@@shared host
+limits-never@@@values are recorded, never asserted
+limits-remeasure@@@Re-measure this section whenever the H1 serving path, the LeanIn pin, or bench-serving changes.
+limits-reference-pending@@@reference-instance-pending
+limits-no-ref@@@no reference-instance rows are recorded or claimed
+limits-no-canonical@@@no canonical claim is made
+limits-replaces@@@a later reference-instance run replaces these workstation baselines only when recorded canonical rows exist
+limits-no-causal@@@no timing or causal attribution
+limits-200-byte@@@200-byte
+limits-loopback@@@loopback
+S3_FACTS
+}
+
+s3_old_fact_needles() {
+  cat <<'S3_OLD_FACTS'
+intro-old-pin@@@The current LeanIn pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`.
+intro-old-final@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
+intro-final-rerun@@@final re-run
+intro-history@@@history
+baseline-ts@@@oldshape-meta timestamp=2026-12-18T15:31:21Z
+baseline-shared@@@cg Ir total=49834517 requests=200 ir_per_req=249172.6
+baseline-compat@@@cg Ir total=47317231 requests=200 ir_per_req=236586.2
+old-leanin-compat@@@row above is 236586.2 Ir/req and `h1-shared` is 249172.6 Ir/req on this host.
+old-leanin-commit@@@obtain LeanIn at commit `554e3b0`
+old-leanin-figures@@@about 238.6k Ir/req versus 48.4k Ir/req
+old-final-code-state@@@5d6443d6fc0a3c42b9068834e38724ac36b1b2d4
+old-final-ts@@@oldshape-meta timestamp=2026-12-19T07:20:55Z
+old-final-row@@@| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |
+old-final-delta-shared@@@-7,072,443 Ir (-34.2%)
+old-final-delta-compat@@@-11,062,636 Ir (-34.9%)
+old-final-cg-ts@@@2026-12-19T07:23:24Z
+old-final-cmd-shared@@@nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
+old-final-cmd-compat@@@nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+old-baseline-row@@@| h1-shared | d1 | 1 | 68375 | 5000.5 | 13673.62 |
+old-history-heading@@@Historical benchmark naming
+old-route-matrix@@@packages/http-server-leanin/README.md
+old-limits-final-pointer@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
+old-limits-doc@@@docs/PERFORMANCE.md
+old-limits-sentence@@@Final measured rows and `AGENTS.md` entries are recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)** above and in `docs/PERFORMANCE.md`
+S3_OLD_FACTS
+}
+
+s3_command_needles() {
+  cat <<'S3_COMMANDS'
+TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+REPO="$PWD"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat')
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
+S3_COMMANDS
+}
+
+s3_expected_cg_meta_blocks() {
+  cat <<'S3_CG_META'
+cg-meta timestamp=2026-12-20T08:03:07Z
+cg-meta arm=h1-shared
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+
+cg-meta timestamp=2026-12-20T08:03:14Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+
+cg-meta timestamp=2026-12-20T07:58:48Z
+cg-meta arm=h1-single-pinned-buffered
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+
+cg-meta timestamp=2026-12-20T07:58:53Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+S3_CG_META
+}
+s3_check_headings() {
+  local path="$1" bad=0 heading count line_no prev_line=0 new_line next_line
+  if [ ! -f "$path" ]; then
+    printf 'FAIL headings-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  while IFS= read -r heading; do
+    [ -z "$heading" ] && continue
+    count="$(grep -cxF -- "$heading" "$path" || true)"
+    if [ "${count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-s3: required heading %s appears %s times, expected exactly 1\n' "$heading" "${count:-0}" >&2
+      bad=1
+    fi
+    line_no="$(awk -v h="$heading" '$0 == h {print NR; exit}' "$path")"
+    if [ -n "$line_no" ]; then
+      if [ "$line_no" -le "$prev_line" ]; then
+        printf 'FAIL headings-s3: heading %s out of required order\n' "$heading" >&2
+        bad=1
+      fi
+      prev_line="$line_no"
+    fi
+  done <<<"$s3_headings"
+  prev_line="$(awk -v h="$s3_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$s3_heading" '$0 == h {print NR; exit}' "$path")"
+  next_line="$(awk -v h="$s3_next_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -n "$prev_line" ] && [ -n "$new_line" ] && [ -n "$next_line" ]; then
+    if ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$next_line" ]; }; then
+      printf 'FAIL headings-s3: new heading line order invalid (old final %s, new %s, historical old %s)\n' "$prev_line" "$new_line" "$next_line" >&2
+      bad=1
+    fi
+  fi
+  return "$bad"
+}
+
+s3_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(s3_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-s3: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(s3_fact_needles)"
+  return "$bad"
+}
+
+s3_check_commands() {
+  local path="$1" flat bad=0 needle
+  flat="$(s3_cmd_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL commands-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-s3: missing recorded H1 command or path: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(s3_command_needles)"
+  return "$bad"
+}
+
+s3_check_old_preserved() {
+  local path="$1" bad=0 intro limits doc_flat line label needle
+  if [ ! -f "$path" ]; then
+    printf 'FAIL preserved-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  intro="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  limits="$(awk -v h='## Limits' '$0 == h {on=1; next} on && /^## / {exit} on' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if ! printf '%s' "$intro" | grep -qF -- "$s3_intro_pointer"; then
+    printf 'FAIL preserved-s3: missing appended new intro pointer sentence\n' >&2
+    bad=1
+  fi
+  if ! printf '%s' "$limits" | grep -qF -- "$s3_limits_pointer"; then
+    printf 'FAIL preserved-s3: missing appended new Limits pointer sentence\n' >&2
+    bad=1
+  fi
+  doc_flat="$(s3_doc_flat "$path")"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$doc_flat" | grep -qF -- "$needle"; then
+      printf 'FAIL preserved-s3: old fact %s missing or altered\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(s3_old_fact_needles)"
+  return "$bad"
+}
+
+s3_load_lines() {
+  s3_lines=()
+  local s3_line
+  while IFS= read -r s3_line; do
+    [ -n "$s3_line" ] && s3_lines+=("$s3_line")
+  done <<<"$1"
+}
+
+s3_split_cg_blocks() {
+  local s3_text="$1" s3_line s3_block=""
+  s3_cg_blocks=()
+  while IFS= read -r s3_line; do
+    case "$s3_line" in
+    'cg-meta '*)
+      s3_block+="$s3_line"$'\n'
+      ;;
+    *)
+      if [ -n "$s3_block" ]; then
+        s3_cg_blocks+=("$s3_block")
+        s3_block=""
+      fi
+      ;;
+    esac
+  done <<<"$s3_text"
+  if [ -n "$s3_block" ]; then
+    s3_cg_blocks+=("$s3_block")
+  fi
+}
+
+s3_validate_oldshape_meta() {
+  local s3_section="$1" s3_actual s3_expected s3_count bad=0
+  s3_actual="$(printf '%s\n' "$s3_section" | grep '^oldshape-meta ' || true)"
+  s3_expected="$(s2_oldshape_meta_lines)"
+  if [ "$s3_actual" != "$s3_expected" ]; then
+    s3_count="$(printf '%s\n' "$s3_actual" | grep -c . || true)"
+    printf 'FAIL tables-s3: oldshape-meta block differs from the 15 recorded lines (found %s lines)\n' "${s3_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+s3_validate_oldshape_table() {
+  local s3_section="$1" s3_hcount s3_table s3_data_count s3_i s3_j s3_cell s3_arm_cell bad=0
+  local s3_requests s3_elapsed s3_req_s
+  local -a s3_row_lines=() s3_exp_lines=() s3_exp_fields=()
+  s3_hcount="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_oldshape_header" || true)"
+  if [ "${s3_hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s3: H1 old-shape table header appears %s times, expected exactly 1\n' "${s3_hcount:-0}" >&2
+    return 1
+  fi
+  s3_table="$(s2_extract_table_text "$s3_section" "$s3_oldshape_header" 1)"
+  s2_load_text_rows "$s3_table"
+  s3_row_lines=("${s2_rows[@]}")
+  if [ "${#s3_row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s3: H1 old-shape table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${s3_row_lines[0]}" 7; then
+    printf 'FAIL tables-s3: H1 old-shape table has malformed separator row\n' >&2
+    bad=1
+  fi
+  s3_data_count=$((${#s3_row_lines[@]} - 1))
+  if [ "$s3_data_count" -ne 27 ]; then
+    printf 'FAIL tables-s3: H1 old-shape table has %d data rows, expected 27\n' "$s3_data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_oldshape_rows)"
+  s3_exp_lines=("${s2_rows[@]}")
+  for ((s3_i = 0; s3_i < s3_data_count; s3_i++)); do
+    s2_parse_row "${s3_row_lines[$((s3_i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 7 ]; then
+      printf 'FAIL tables-s3: H1 old-shape row %d has %d cells, expected 7\n' "$((s3_i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$s3_i" -ge "${#s3_exp_lines[@]}" ]; then
+      printf 'FAIL tables-s3: H1 old-shape has extra row %d\n' "$((s3_i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a s3_exp_fields <<<"${s3_exp_lines[$s3_i]}"
+    s3_arm_cell="$(trim_cell "${s2_cells[0]}")"
+    s3_arm_cell="$(printf '%s' "$s3_arm_cell" | tr -d '`')"
+    if [ "$s3_arm_cell" != "${s3_exp_fields[0]}" ]; then
+      printf 'FAIL tables-s3: H1 old-shape row %d arm %s, expected %s\n' "$((s3_i + 1))" "$s3_arm_cell" "${s3_exp_fields[0]}" >&2
+      bad=1
+    fi
+    for s3_j in 1 2 3 4 5; do
+      s3_cell="$(trim_cell "${s2_cells[$s3_j]}")"
+      if [ "$s3_cell" != "${s3_exp_fields[$s3_j]}" ]; then
+        printf 'FAIL tables-s3: H1 old-shape row %d cell %d is %s, expected %s\n' "$((s3_i + 1))" "$((s3_j + 1))" "$s3_cell" "${s3_exp_fields[$s3_j]}" >&2
+        bad=1
+      fi
+    done
+    s3_cell="$(trim_cell "${s2_cells[6]}")"
+    if [ "$s3_cell" != "$s2_oldshape_unit" ]; then
+      printf 'FAIL tables-s3: H1 old-shape row %d unit/construction cell is %s, expected %s\n' "$((s3_i + 1))" "$s3_cell" "$s2_oldshape_unit" >&2
+      bad=1
+    fi
+    s3_requests="$(trim_cell "${s2_cells[3]}")"
+    s3_elapsed="$(trim_cell "${s2_cells[4]}")"
+    s3_req_s="$(trim_cell "${s2_cells[5]}")"
+    if [[ $s3_requests =~ ^[0-9]+$ && $s3_elapsed =~ ^[0-9]+(\.[0-9]+)?$ && $s3_req_s =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v req_s="$s3_req_s" -v requests="$s3_requests" -v elapsed_ms="$s3_elapsed" 'BEGIN { if (requests == 0 || elapsed_ms <= 0.05) exit 1; lo = requests * 1000 / (elapsed_ms + 0.05) - 0.0051; hi = requests * 1000 / (elapsed_ms - 0.05) + 0.0051; exit (req_s >= lo && req_s <= hi ? 0 : 1) }'; then
+        printf 'FAIL tables-s3: H1 old-shape row %d req_s %s outside rounding-aware interval (requests=%s elapsed_ms=%s)\n' "$((s3_i + 1))" "$s3_req_s" "$s3_requests" "$s3_elapsed" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s3: H1 old-shape row %d ratio fields not numeric (requests=%s elapsed_ms=%s req_s=%s)\n' "$((s3_i + 1))" "$s3_requests" "$s3_elapsed" "$s3_req_s" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s3_validate_cg_meta_blocks() {
+  local s3_section="$1" s3_expected_text s3_idx s3_line_no s3_actual_line s3_expected_line bad=0
+  local -a s3_act_blocks=() s3_exp_blocks=() s3_act_lines=() s3_exp_lines=()
+  s3_expected_text="$(s3_expected_cg_meta_blocks)"
+  s3_split_cg_blocks "$s3_expected_text"
+  s3_exp_blocks=("${s3_cg_blocks[@]}")
+  s3_split_cg_blocks "$s3_section"
+  s3_act_blocks=("${s3_cg_blocks[@]}")
+  if [ "${#s3_act_blocks[@]}" -ne 4 ]; then
+    printf 'FAIL tables-s3: found %d cg-meta blocks in the new section, expected 4\n' "${#s3_act_blocks[@]}" >&2
+    bad=1
+    return 1
+  fi
+  for ((s3_idx = 0; s3_idx < 4; s3_idx++)); do
+    s3_load_lines "${s3_act_blocks[$s3_idx]}"
+    s3_act_lines=("${s3_lines[@]}")
+    s3_load_lines "${s3_exp_blocks[$s3_idx]}"
+    s3_exp_lines=("${s3_lines[@]}")
+    if [ "${#s3_act_lines[@]}" -ne "${#s3_exp_lines[@]}" ]; then
+      printf 'FAIL tables-s3: cg-meta block %d has %d lines, expected %d\n' "$((s3_idx + 1))" "${#s3_act_lines[@]}" "${#s3_exp_lines[@]}" >&2
+      bad=1
+      continue
+    fi
+    for ((s3_line_no = 0; s3_line_no < ${#s3_exp_lines[@]}; s3_line_no++)); do
+      s3_actual_line="${s3_act_lines[$s3_line_no]}"
+      s3_expected_line="${s3_exp_lines[$s3_line_no]}"
+      if [ "$s3_actual_line" != "$s3_expected_line" ]; then
+        printf 'FAIL tables-s3: cg-meta block %d line %d is %s, expected %s\n' "$((s3_idx + 1))" "$((s3_line_no + 1))" "$s3_actual_line" "$s3_expected_line" >&2
+        bad=1
+      fi
+    done
+  done
+  return "$bad"
+}
+
+s3_validate_h1cg_summary() {
+  local s3_section="$1" s3_hcount s3_table s3_data_count s3_i s3_j s3_arm s3_side s3_side_kind s3_version bad=0
+  local s3_joined s3_num s3_ir_total s3_ir_req s3_alloc_ir s3_alloc_req s3_ir_cell s3_alloc_cell
+  local -a s3_row_lines=() s3_exp_lines=() s3_exp_fields=()
+  s3_hcount="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_h1cg_header" || true)"
+  if [ "${s3_hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s3: H1 callgrind summary header appears %s times, expected exactly 1\n' "${s3_hcount:-0}" >&2
+    return 1
+  fi
+  s3_table="$(s2_extract_table_text "$s3_section" "$s3_h1cg_header" 1)"
+  s2_load_text_rows "$s3_table"
+  s3_row_lines=("${s2_rows[@]}")
+  if [ "${#s3_row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s3: H1 callgrind summary table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${s3_row_lines[0]}" 9; then
+    printf 'FAIL tables-s3: H1 callgrind summary has malformed separator row\n' >&2
+    bad=1
+  fi
+  s3_data_count=$((${#s3_row_lines[@]} - 1))
+  if [ "$s3_data_count" -ne 4 ]; then
+    printf 'FAIL tables-s3: H1 callgrind summary has %d data rows, expected 4\n' "$s3_data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_h1cg_rows)"
+  s3_exp_lines=("${s2_rows[@]}")
+  for ((s3_i = 0; s3_i < s3_data_count; s3_i++)); do
+    s2_parse_row "${s3_row_lines[$((s3_i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 9 ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d has %d cells, expected 9\n' "$((s3_i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$s3_i" -ge "${#s3_exp_lines[@]}" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary has extra row %d\n' "$((s3_i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a s3_exp_fields <<<"${s3_exp_lines[$s3_i]}"
+    s3_arm="$(trim_cell "${s2_cells[0]}")"
+    s3_arm="$(printf '%s' "$s3_arm" | tr -d '`')"
+    s3_side="$(trim_cell "${s2_cells[1]}")"
+    if [ "$s3_arm" != "${s3_exp_fields[0]}" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d arm %s, expected %s\n' "$((s3_i + 1))" "$s3_arm" "${s3_exp_fields[0]}" >&2
+      bad=1
+    fi
+    s3_side_kind="${s3_exp_fields[1]}"
+    if [ "$s3_side_kind" = "before" ]; then
+      s3_version='v0.23.0'
+    else
+      s3_version='v0.26.1'
+    fi
+    case "$s3_side" in
+    *"$s3_side_kind"*"$s3_version"*) ;;
+    *)
+      printf 'FAIL tables-s3: H1 callgrind summary row %d side %s, expected %s %s\n' "$((s3_i + 1))" "$s3_side" "$s3_side_kind" "$s3_version" >&2
+      bad=1
+      ;;
+    esac
+    s3_joined="$s3_arm|$s3_side_kind"
+    for s3_j in 2 3 4 5 6; do
+      s3_num="$(trim_cell "${s2_cells[$s3_j]}")"
+      s3_num="${s3_num//,/}"
+      s3_joined="$s3_joined|$s3_num"
+    done
+    if [ "$s3_joined" != "${s3_exp_lines[$s3_i]//,/}" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d is %s, expected %s\n' "$((s3_i + 1))" "$s3_joined" "${s3_exp_lines[$s3_i]}" >&2
+      bad=1
+    fi
+    s3_ir_cell="$(trim_cell "${s2_cells[7]}")"
+    s3_alloc_cell="$(trim_cell "${s2_cells[8]}")"
+    if [ "$s3_ir_cell" != "$s2_cg_ir_unit" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d Ir/req unit cell is %s, expected %s\n' "$((s3_i + 1))" "$s3_ir_cell" "$s2_cg_ir_unit" >&2
+      bad=1
+    fi
+    if [ "$s3_alloc_cell" != "$s2_cg_alloc_unit" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d alloc Ir/req unit cell is %s, expected %s\n' "$((s3_i + 1))" "$s3_alloc_cell" "$s2_cg_alloc_unit" >&2
+      bad=1
+    fi
+    s3_ir_total="$(trim_cell "${s2_cells[2]}")"
+    s3_ir_total="${s3_ir_total//,/}"
+    s3_ir_req="$(trim_cell "${s2_cells[3]}")"
+    s3_ir_req="${s3_ir_req//,/}"
+    s3_alloc_ir="$(trim_cell "${s2_cells[5]}")"
+    s3_alloc_ir="${s3_alloc_ir//,/}"
+    s3_alloc_req="$(trim_cell "${s2_cells[6]}")"
+    s3_alloc_req="${s3_alloc_req//,/}"
+    if [[ $s3_ir_total =~ ^[0-9]+$ && $s3_ir_req =~ ^[0-9]+(\.[0-9]+)?$ && $s3_alloc_ir =~ ^[0-9]+$ && $s3_alloc_req =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v ir_req="$s3_ir_req" -v ir_total="$s3_ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s3: H1 callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051\n' "$((s3_i + 1))" "$s3_ir_req" >&2
+        bad=1
+      fi
+      if ! awk -v alloc_req="$s3_alloc_req" -v alloc_ir="$s3_alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s3: H1 callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051\n' "$((s3_i + 1))" "$s3_alloc_req" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s3: H1 callgrind summary row %d ratio fields not numeric\n' "$((s3_i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s3_check_tables() {
+  local path="$1" section bad=0
+  if [ ! -f "$path" ]; then
+    printf 'FAIL tables-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  section="$(s3_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL tables-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  s3_validate_oldshape_meta "$section" || bad=1
+  s3_validate_oldshape_table "$section" || bad=1
+  s3_validate_cg_meta_blocks "$section" || bad=1
+  s3_validate_h1cg_summary "$section" || bad=1
+  return "$bad"
+}
+
+s3_guard_section_process_vocab() {
+  s3_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+s3_guard_section_local_path() {
+  s3_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+s3_guard_section_escape() {
+  s3_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+s3_check_guards() {
+  local path="$1" bad=0
+  if [ ! -f "$path" ]; then
+    printf 'FAIL guards-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  if [ -z "$(s3_section "$path")" ]; then
+    printf 'FAIL guards-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  if s3_guard_section_process_vocab "$path"; then
+    printf 'FAIL guards-s3: process or plan vocabulary in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_local_path "$path"; then
+    printf 'FAIL guards-s3: machine-local path in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_escape "$path"; then
+    printf 'FAIL guards-s3: escape artifact in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s3_emit_clean_fixture() {
+  local s3_line s3_needle s3_side_cell
+  local -a s3_fields=()
+  cat <<'S3_CLEAN_INTRO'
+# H1 verification fixture
+
+The current LeanIn pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
+S3_CLEAN_INTRO
+  printf '%s\n\n' "$s3_intro_pointer"
+  cat <<'S3_CLEAN_SECTIONS'
+## Construction
+
+Construction text.
+
+## Exact repo-root commands
+
+Command text.
+
+## Output grammar
+
+Output grammar text.
+
+## Callgrind gate and instrumentation window
+
+Callgrind gate text.
+
+## Recorded workstation development-loop baseline
+
+oldshape-meta timestamp=2026-12-18T15:31:21Z
+cg Ir total=49834517 requests=200 ir_per_req=249172.6
+cg Ir total=47317231 requests=200 ir_per_req=236586.2
+| h1-shared | d1 | 1 | 68375 | 5000.5 | 13673.62 |
+oldshape-meta arms=h1-shared,h1-compat,node-h1
+
+## Recorded workstation development-loop final verification (LeanIn v0.26.0)
+
+5d6443d6fc0a3c42b9068834e38724ac36b1b2d4
+oldshape-meta timestamp=2026-12-19T07:20:55Z
+| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |
+-7,072,443 Ir (-34.2%)
+-11,062,636 Ir (-34.9%)
+2026-12-19T07:23:24Z
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+
+S3_CLEAN_SECTIONS
+  printf '%s\n\n' "$s3_heading"
+  while IFS= read -r s3_line; do
+    [ -z "$s3_line" ] && continue
+    s3_needle="${s3_line#*@@@}"
+    printf '%s\n' "$s3_needle"
+  done <<<"$(s3_fact_needles)"
+  printf '\n'
+  while IFS= read -r s3_line; do
+    [ -z "$s3_line" ] && continue
+    printf '%s\n' "$s3_line"
+  done <<<"$(s3_command_needles)"
+  printf '\n'
+  s2_oldshape_meta_lines
+  printf '\n'
+  s2_emit_simple_table "$s3_oldshape_header" 7 "$(s2_oldshape_rows)" "$s2_oldshape_unit"
+  printf '\n'
+  s3_expected_cg_meta_blocks
+  printf '\n'
+  printf '%s\n' "$s3_h1cg_header"
+  s2_emit_delim 9
+  while IFS= read -r s3_line; do
+    [ -z "$s3_line" ] && continue
+    IFS='|' read -r -a s3_fields <<<"$s3_line"
+    if [ "${s3_fields[1]}" = "before" ]; then
+      s3_side_cell='before (v0.23.0)'
+    else
+      s3_side_cell='after (v0.26.1)'
+    fi
+    printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+      "${s3_fields[0]}" "$s3_side_cell" "${s3_fields[2]}" "${s3_fields[3]}" "${s3_fields[4]}" \
+      "${s3_fields[5]}" "${s3_fields[6]}" "$s2_cg_ir_unit" "$s2_cg_alloc_unit"
+  done <<<"$(s2_h1cg_rows)"
+  printf '\n'
+  cat <<'S3_CLEAN_TAIL'
+## Historical old LeanIn reference
+
+row above is 236586.2 Ir/req and `h1-shared` is 249172.6 Ir/req on this host. obtain LeanIn at commit `554e3b0`; about 238.6k Ir/req versus 48.4k Ir/req. packages/http-server-leanin/README.md
+
+## Attribution
+
+Attribution text.
+
+## Limits
+
+Final measured rows and `AGENTS.md` entries are recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)** above and in `docs/PERFORMANCE.md`; this fixture records the construction.
+S3_CLEAN_TAIL
+  printf '%s\n\n' "$s3_limits_pointer"
+  cat <<'S3_CLEAN_HIST'
+## Historical benchmark naming
+
+Historical benchmark naming text.
+S3_CLEAN_HIST
+}
+
+s3_control_tmp="$(mktemp -d)"
+s3_control_clean="$s3_control_tmp/clean.md"
+s3_control_fail=0
+s3_emit_clean_fixture >"$s3_control_clean"
+s3_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-s3: %s detector result unexpected\n' "$name" >&2
+    s3_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s3: %s\n' "$name"
+}
+s3_control_check clean-headings s3_check_headings "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-facts s3_check_facts "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-commands s3_check_commands "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-tables s3_check_tables "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-preserved s3_check_old_preserved "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-guards s3_check_guards "$s3_control_clean" "$s3_control_clean" clean-pass
+
+awk -v h="$s3_heading" '$0 == h {next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-missing-heading.md"
+s3_control_check missing-new-heading s3_check_headings "$s3_control_tmp/dirty-missing-heading.md" "$s3_control_clean" dirty-fail
+awk -v prev="$s3_prev_heading" -v new="$s3_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-order-heading.md"
+s3_control_check wrong-heading-order s3_check_headings "$s3_control_tmp/dirty-order-heading.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"production and bench code final") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-fact.md"
+s3_control_check missing-new-fact s3_check_facts "$s3_control_tmp/dirty-fact.md" "$s3_control_clean" dirty-fail
+sed 's/766d720d0cc55416b634772b192f807265c2e6c2/0000000000000000000000000000000000000000/g' "$s3_control_clean" >"$s3_control_tmp/dirty-pin.md"
+s3_control_check altered-measured-pin s3_check_facts "$s3_control_tmp/dirty-pin.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"reference-instance-pending") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-refpending.md"
+s3_control_check missing-reference-pending s3_check_facts "$s3_control_tmp/dirty-refpending.md" "$s3_control_clean" dirty-fail
+awk -v s="$s3_intro_pointer" '$0 == s {next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-intro.md"
+s3_control_check missing-intro-pointer s3_check_old_preserved "$s3_control_tmp/dirty-intro.md" "$s3_control_clean" dirty-fail
+awk -v s="$s3_limits_pointer" '$0 == s {next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-limits.md"
+s3_control_check missing-limits-pointer s3_check_old_preserved "$s3_control_tmp/dirty-limits.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"180495") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-row-count.md"
+s3_control_check wrong-oldshape-row-count s3_check_tables "$s3_control_tmp/dirty-row-count.md" "$s3_control_clean" dirty-fail
+sed 's#36095.92#36095.91#' "$s3_control_clean" >"$s3_control_tmp/dirty-oldshape-row.md"
+s3_control_check wrong-oldshape-row-value s3_check_tables "$s3_control_tmp/dirty-oldshape-row.md" "$s3_control_clean" dirty-fail
+sed 's#req/s = requests \* 1000 / elapsed_ms#synthetic unit#' "$s3_control_clean" >"$s3_control_tmp/dirty-unit.md"
+s3_control_check wrong-oldshape-unit-cell s3_check_tables "$s3_control_tmp/dirty-unit.md" "$s3_control_clean" dirty-fail
+sed 's#-7,090,395 Ir (-34.3%)#-7,090,395 Ir (-34.2%)#' "$s3_control_clean" >"$s3_control_tmp/dirty-delta.md"
+s3_control_check wrong-callgrind-delta s3_check_facts "$s3_control_tmp/dirty-delta.md" "$s3_control_clean" dirty-fail
+sed 's#cg-meta timestamp=2026-12-20T08:03:07Z#cg-meta timestamp=2026-12-20T08:03:08Z#' "$s3_control_clean" >"$s3_control_tmp/dirty-cg-ts.md"
+s3_control_check wrong-cg-meta-timestamp s3_check_tables "$s3_control_tmp/dirty-cg-ts.md" "$s3_control_clean" dirty-fail
+sed 's#callgrind.h1-single-pinned-buffered.out#callgrind.synthetic.out#' "$s3_control_clean" >"$s3_control_tmp/dirty-cg-profile.md"
+s3_control_check wrong-cg-meta-profile s3_check_tables "$s3_control_tmp/dirty-cg-profile.md" "$s3_control_clean" dirty-fail
+sed 's#cg Ir total=49834517 requests=200 ir_per_req=249172.6#cg Ir total=49834517 requests=200 ir_per_req=249172.7#' "$s3_control_clean" >"$s3_control_tmp/dirty-old-fact.md"
+s3_control_check altered-old-fact s3_check_old_preserved "$s3_control_tmp/dirty-old-fact.md" "$s3_control_clean" dirty-fail
+sed 's#| h1-shared | d1 | 1 | 216820#| h1-shared | d1 | 1 | 216821#' "$s3_control_clean" >"$s3_control_tmp/dirty-old-row.md"
+s3_control_check altered-old-final-row s3_check_old_preserved "$s3_control_tmp/dirty-old-row.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"The before arm label h1-shared is the legacy accepted alias") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-legacy.md"
+s3_control_check missing-legacy-alias s3_check_facts "$s3_control_tmp/dirty-legacy.md" "$s3_control_clean" dirty-fail
+sed 's#| arm | side | Ir total |#| arm | side | Instructions |#' "$s3_control_clean" >"$s3_control_tmp/dirty-header.md"
+s3_control_check wrong-table-header s3_check_tables "$s3_control_tmp/dirty-header.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "planner"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-vocab.md"
+s3_control_check new-section-vocab s3_check_guards "$s3_control_tmp/dirty-vocab.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-path.md"
+s3_control_check new-section-local-path s3_check_guards "$s3_control_tmp/dirty-path.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-escape.md"
+s3_control_check new-section-escape s3_check_guards "$s3_control_tmp/dirty-escape.md" "$s3_control_clean" dirty-fail
+rm -rf -- "$s3_control_tmp"
+if [ "$s3_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s3: H1 cross-document detector controls failed\n' >&2
+  fail=1
+fi
+group_fail=0
+if ! s3_check_headings "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3: H1-VERIFICATION headings present once in required order with new heading between old final and historical old LeanIn\n'
+fi
+group_fail=0
+if ! s3_check_facts "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-s3: new H1 verification section measured state, host/scope/tool facts, commands/raw paths, oldshape/callgrind facts, deltas, legacy alias, and limits/cadence facts present\n'
+fi
+group_fail=0
+if ! s3_check_commands "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-s3: H1 old-shape, before-tree, final callgrind, and shape-contract commands recorded\n'
+fi
+group_fail=0
+if ! s3_check_tables "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS tables-s3: oldshape 15-line meta and 27 rows, four cg-meta blocks, and 4-row callgrind summary with exact values/units/deltas present\n'
+fi
+group_fail=0
+if ! s3_check_old_preserved "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS preserved-s3: existing H1 headings/order, intro/Limits pointers, and old preserved facts remain present\n'
+fi
+group_fail=0
+if ! s3_check_guards "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s3: new H1 verification section clean of process vocabulary, machine-local paths, and escape artifacts\n'
 fi
 # --- Historical benchmark naming annotations and canonical current prose ---
 group_fail=0
