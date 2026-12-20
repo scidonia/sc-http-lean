@@ -11,6 +11,7 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
 - **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes. R1 is conductor-granted `bench/H1Decompose.lean`, `bench/H2Decompose.lean`, `bench/WebSocketBench.lean`, `bench/lakefile.lean`, `packages/http-server-leanin/lakefile.lean`, `packages/http-server-leanin/HttpServerLeanin/Dispatch.lean`, `packages/http-server-leanin/HttpServerLeanin/Upgrade.lean`, and `tests/suite/lakefile.lean` for literal canonical mode/meta/route-name comments, docstrings, and descriptions only; no runtime, target-name, dependency, or option changes, and deprecated aliases remain marked.
 - **sc-tls v0.8.0 bump (#205, D1)** is an additive, independent dependency bump: v0.8.0's `Tls.Handshake` is a new record-free TLS 1.3 handshake surface for future QUIC/h3, `Tls.Session` behavior is unchanged, and our dev shell OpenSSL (3.5.8) satisfies its 3.5.0 minimum. D1 pins v0.8.0 across all surfaces, updates pin docs/AGENTS, and runs the TLS/transport/websocket/interop contracts; it does not adopt or use `Tls.Handshake` yet. D1 also owns `packages/http-server-leanin/README.md` for the minimal current-pin sentence update (granted at review, shared advisory with H2R; reconcile at replay/acceptance).
 - **Final verification (#203)** records final gate/benchmark/doc rows after all items land; historical rows remain preserved.
+- **LeanIn v0.28.1 patch pin/adoption (P1)** is the release-hold follow-up after V2: LeanIn v0.28.1 carries #286 (raw callback `lean_mark_mt`) and #287 (carrier-loop raw/direct shutdown drain), plus #279 self-contained `libleanin_LeanIn.so` one-`--load-dynlib` loading, #280 inject-cell optimization/evidence, #283 owner-lane wait-any-of/retained UDP, and #284 directional finish. P1 pins v0.28.1, folds #214/#216 loader cleanup and reruns the #217 stress + idle-peer EOF repro and affected contracts; release/tag/PR-ready stays conductor-owned after acceptance.
 - **Not in this wave / later:** LeanIn #261 slice B; node-cluster/hyper anchor follow-ups beyond the client scaling item; H2 queue/priority API, extra connections per worker, idle eviction/background reconnect, cookies/compression, WebSocket facade, actual H3 transport, proxy CONNECT; old open parent trackers #128/#141/#142/#143 were superseded by the merged v0.25 child items.
 
 ```json
@@ -673,6 +674,37 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
         "final docs/PERFORMANCE and inventories accurate and historical rows preserved; limitations recorded"
       ],
       "commit": "docs: record v0.26.0 final verification and performance rows"
+    },
+    {
+      "id": "P1",
+      "overlap": "advisory",
+      "overlapNote": "Release-hold follow-up after V2; touches all LeanIn pin manifests, loader/dynlib commands, doc-shape/inventory contracts, and current-pin docs; advisory with all merged items.",
+      "title": "Pin LeanIn v0.28.1, adopt one-dynlib loader (#214/#216), and verify #217 fixes",
+      "outcome": "Pin all LeanIn manifests/lakefiles to v0.28.1 (tag commit 4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3) with rev read-back and verify sc_tls v0.8.0 unchanged; adopt #279 self-contained libleanin_LeanIn.so so active documented/scripted LeanIn runner commands use one --load-dynlib entry, folding #214/#216 loader cleanup across scripts/docs/contracts and exact flag-list assertions while preserving historical rows/commands and R1 annotations; audit v0.28.0/v0.28.1 runtime changes (#283/#284/#286/#287) for downstream compatibility without adopting new HTTP features unless needed; rerun the #217 stress and idle-peer EOF hang repro plus affected PinnedConn/servePinned/group/H1/H2/client contracts and standard full gate on the patched pin; record results and update #217/#214/#216. No release/tag/PR-ready action in the item.",
+      "dependsOn": [
+        "V2"
+      ],
+      "ownedPaths": [
+        "lake-manifest.json",
+        "packages/transport-leanin/",
+        "packages/http-server-leanin/",
+        "packages/websocket-leanin/",
+        "packages/transport-std/",
+        "packages/websocket-std/",
+        "tests/",
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "LeanIn v0.28.1 pins read back across all manifests; #279 one-dynlib loader commands/contracts/docs green; historical rows/annotations preserved",
+        "#217 stress and idle-peer EOF repro plus affected contracts and standard full gate green on patched final bytes; #214/#216/#217 updated"
+      ],
+      "commit": "deps: pin LeanIn v0.28.1 and adopt one-dynlib loader"
     }
   ]
 }
