@@ -2623,6 +2623,30 @@ unchanged.
   nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh
   ```
 
+- Client scaling and cluster anchors: asserts the client scaling harness
+  `bench/scripts/run-client-scaling.sh`, the repository's direct LeanIn timing driver
+  `bench/scripts/client-scaling-leanin-driver.lean` with per-lane offered-concurrency
+  distribution, its native scratch cache under untracked
+  `bench/results/client-scaling/native-build/leanin/` (`Main.lean`, generated `lakefile.lean` and
+  `lake-manifest.json`, `lean-toolchain`, materialized `leanin`/`sc_tls`,
+  `.lake/cscale-provenance`, `.lake/build/bin/cscale_leanin_driver`, cache reuse, and
+  `--no-build` provenance/binary/dependency refusals), the Node cluster wrapper
+  `bench/scripts/node-cluster-client.mjs`, hyper single/multi runtime parity, fixed-order
+  `cscale-meta` (53 keys), `cscale` (46 keys), and `cscale-child` (24 keys) rows, declared
+  versus observed connection distribution, delegated `std-standalone` timing and C1
+  backpressure rows, option/validation and cache provenance/binary/dependency refusals, issue
+  #211 duplex refusal/stable-arm rules, raw campaign rows under untracked
+  `bench/results/client-scaling/`, and bounded dry-run/cleanup shape, asserting shape and
+  construction only and never measured values. Construction, commands, recorded workstation
+  rows, limits, and the pending reference-instance selection are in `docs/PERFORMANCE.md`
+  under **Client scaling and cluster anchors (LeanIn v0.26.1)**. Its shape contract is
+  `bench/contracts/client-scaling-shape.sh`. This is an advisory, non-gating benchmark entry
+  consistent with the benchmark surface statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh
+  ```
+
 - H1 verification fixture: exercises `bench/scripts/run-h1-old-shape.sh` for the old-shape
   request-throughput table over `h1-shared`, `h1-compat`, and `node-h1`, and
   `bench/scripts/run-h1-callgrind.sh` for the gated 200-request callgrind profiles of both Lean

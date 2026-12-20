@@ -246,6 +246,11 @@ nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
 Construction, workloads, commands, limits, and the pending canonical pre-optimization reference
 baseline are in `docs/PERFORMANCE.md` under **Focused client performance harness**.
 
+The client scaling harness `bench/scripts/run-client-scaling.sh` records the `std-standalone`
+timing rows through the investigation harness alongside LeanIn, Node cluster, and hyper parity
+rows; construction, commands, and workstation rows are in `docs/PERFORMANCE.md` under **Client
+scaling and cluster anchors (LeanIn v0.26.1)**.
+
 ## Streaming and event order
 
 The engine emits the final response head first, then body chunks, the trailer section, and

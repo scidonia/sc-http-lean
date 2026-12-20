@@ -725,6 +725,14 @@ Construction, workloads, commands, limits, and the pending canonical pre-optimiz
 baseline are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The historical
 `bench/contracts/client-facade-bench.sh` rows remain preserved as workstation smoke history.
 
+The client scaling and cluster-anchor harness `bench/scripts/run-client-scaling.sh` and its
+direct LeanIn timing driver `bench/scripts/client-scaling-leanin-driver.lean` extend these
+client surfaces to per-worker `n=1,2,4,8` scaling, `maxConnections` and HTTP/2 concurrency
+sweeps, `Standalone`/`OriginPool` comparisons, and Node cluster/hyper runtime-thread anchors;
+construction, commands, and workstation rows are in `docs/PERFORMANCE.md` under **Client
+scaling and cluster anchors (LeanIn v0.26.1)**, with the shape contract
+`bench/contracts/client-scaling-shape.sh`.
+
 The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
 repository full gate is unchanged:
 
