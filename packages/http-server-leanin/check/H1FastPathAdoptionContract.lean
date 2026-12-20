@@ -1635,7 +1635,7 @@ def runF246SharedRouteDirectOpFastPath : IO Bool := do
   let clientFailureRef ← Std.Mutex.new (none : Option String)
   let scriptedHeader ← f246ScriptedHeader
   let responseSource := f246Source f246ResponseBody
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       let entryTid ← (monadLift tidNow : LeanIn.Task.EAsync IO.Error Nat)
       monadLift (f246UpdateHandler handlerState fun current =>
@@ -1671,7 +1671,7 @@ def runF246SharedRouteDirectOpFastPath : IO Bool := do
       _root_.Task.Priority.dedicated
     let routeOutcome : Except IO.Error Unit ←
       try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some 1)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some 1)
           (fun address _ => Announce.publish announce address) handler {} (fun error =>
             failuresRef.modify fun failures => failures.push error)
       catch error =>

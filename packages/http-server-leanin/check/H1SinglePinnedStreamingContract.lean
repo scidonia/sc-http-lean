@@ -1,24 +1,24 @@
 /-
   H1 single-acceptor pinned streaming contract: the public
-  `HttpServerLeanin.serveSinglePinnedStreaming` route serves streaming HTTP/1.1 with one acceptor
+  `HttpServerLeanin.serveH1SinglePinnedStreaming` route serves streaming HTTP/1.1 with one acceptor
   on the caller-owned carrier loop and worker `0` on that same loop and thread.
 
   Model: topology = single with one acceptor on the caller-owned loop's owner lane and one worker
   (worker 0) on the same loop and thread; placement = pinned (every accepted connection is a
   `PinnedConn` body owned by the caller loop's owner lane, with no queued placement, no shared
   inject, no carrier group and no cross-carrier migration); handler contract = streaming
-  (`PinnedHandler Context`, a live `PinnedBodyReader` request cursor, optional streamed response
+  (`PinnedStreamingHandler Context`, a live `PinnedBodyReader` request cursor, optional streamed response
   body source over the route's width-4 blocking pool); protocol = h1.
 
   Actor: a consumer of `http-server-leanin` that creates an executor (`Executor.new
   LeanIn.Task.Item 256 1`), enters `LeanIn.Runtime.withCarrierLoop` on its server thread, calls
-  the public `serveSinglePinnedStreaming` route over loopback with a check-owned `PinnedHandler
+  the public `serveH1SinglePinnedStreaming` route over loopback with a check-owned `PinnedStreamingHandler
   Unit`, a required `onBodyFailure`, optional `onAccepted?`, `RequestLimits`, `count?`, `announce`
   and `readControls`, and check-owned raw TCP clients driven from a separate client loop.
 
-  Boundary: the public `serveSinglePinnedStreaming` route entry, its announced loopback
+  Boundary: the public `serveH1SinglePinnedStreaming` route entry, its announced loopback
   listener/port, raw HTTP/1.1 wire bytes on `127.0.0.1`, the handler/`onBodyFailure`/`onAccepted?`
-  callbacks, `RequestLimits`, `count?`/`announce`/`onAccepted?`, `PinnedReadControls`, public
+  callbacks, `RequestLimits`, `count?`/`announce`/`onAccepted?`, `ReadControls`, public
   `CarrierLoop.ownerTid?`, handler `IO.getTID`, and the returned
   `Except LeanIn.Runtime.PinnedServeFailure Unit`. Nothing inside the route helpers, connection
   machine, blocking pool, or runtime internals is reached.
@@ -965,12 +965,12 @@ structure StreamingRouteRun (α : Type) where
   clientResult : Except IO.Error α
 
 def withStreamingRoute {α : Type} (connections : Nat)
-    (handler : PinnedHandler Unit)
+    (handler : PinnedStreamingHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α)
     (requestLimits : RequestLimits := {})
     (onBodyFailure? : Option (IO.Error → IO Unit) := none)
     (observe? : Option (Option Nat → IO Unit) := none)
-    (readControls : PinnedReadControls := {})
+    (readControls : ReadControls := {})
     (executor? : Option (LeanIn.Runtime.Executor 256) := none) :
     IO (StreamingRouteRun α) := do
   let executor : LeanIn.Runtime.Executor 256 ←
@@ -1006,7 +1006,7 @@ def withStreamingRoute {α : Type} (connections : Nat)
           let loopTid? ← loop.ownerTid?
           callerTidRef.set (some callerTid)
           callerLoopTidRef.set loopTid?
-          let result ← serveSinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
+          let result ← serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
             handler
             (requestLimits := requestLimits)
             (count? := some connections)
@@ -1098,7 +1098,7 @@ structure R1HandlerEntry where
 deriving Repr, BEq
 
 def r1Handler (entries : Std.Mutex (Array R1HandlerEntry))
-    (response : Http.Server.Response) : PinnedHandler Unit :=
+    (response : Http.Server.Response) : PinnedStreamingHandler Unit :=
   fun () request => do
     let tid ← pinnedIO tidNow
     let read ← request.body.next
@@ -1208,7 +1208,7 @@ partial def pinnedPullUntil (reader : PinnedBodyReader) (target : Nat) (acc : By
 
 def r2Handler (events : Std.Mutex (Array String))
     (observations : IO.Ref (Option R2Observation))
-    (firstSeen : Gate) (response : Http.Server.Response) : PinnedHandler Unit :=
+    (firstSeen : Gate) (response : Http.Server.Response) : PinnedStreamingHandler Unit :=
   fun () request => do
     if request.head.target != r2Target then
       throw (.userError s!"the R2 handler received an unexpected target {request.head.target}")
@@ -1241,7 +1241,7 @@ structure R2ControlObservation where
   errorDetail : Option String
 
 def r2ControlHandler (observations : IO.Ref (Option R2ControlObservation))
-    (response : Http.Server.Response) : PinnedHandler Unit :=
+    (response : Http.Server.Response) : PinnedStreamingHandler Unit :=
   fun () request => do
     if request.head.target != r2ControlTarget then
       throw (.userError s!"the R2 control handler received an unexpected target {request.head.target}")
@@ -1430,7 +1430,7 @@ partial def continueStreamRead (client : LeanIn.Net.Tcp.Client)
       | .data chunk next => continueStreamRead client next (body ++ chunk)
 
 def r3Handler (source : BodySource) (otherResponse : Http.Server.Response)
-    (invoked : Std.Mutex (Array String)) : PinnedHandler Unit :=
+    (invoked : Std.Mutex (Array String)) : PinnedStreamingHandler Unit :=
   fun () request => do
     pinnedIO (mutexPush invoked request.head.target)
     if request.head.target == r3StreamTarget then
@@ -1586,7 +1586,7 @@ def exchangeClient (port : Nat) : LeanIn.Task.EAsync IO.Error ExchangeOutcomes :
 def exchangeHandler (invoked : Std.Mutex (Array String))
     (bodyObservations : Std.Mutex (Array (String × BodyObservation)))
     (get1Response fixedResponse chunkedResponse get2Response closeResponse
-      infoResponse controlResponse : Http.Server.Response) : PinnedHandler Unit :=
+      infoResponse controlResponse : Http.Server.Response) : PinnedStreamingHandler Unit :=
   fun () request => do
     let target := request.head.target
     pinnedIO (mutexPush invoked target)
@@ -1847,7 +1847,7 @@ def limitsClient (port : Nat) : LeanIn.Task.EAsync IO.Error LimitsOutcomes := do
 def limitsHandler (invoked : Std.Mutex (Array String))
     (bodyObservations : Std.Mutex (Array (String × BodyObservation)))
     (fixedControlResponse chunkedControlResponse trailerControlResponse
-      finalControlResponse candidateResponse : Http.Server.Response) : PinnedHandler Unit :=
+      finalControlResponse candidateResponse : Http.Server.Response) : PinnedStreamingHandler Unit :=
   fun () request => do
     let target := request.head.target
     pinnedIO (mutexPush invoked target)
@@ -1962,7 +1962,7 @@ def throwingSource (length : Nat) (error : IO.Error) : BodySource :=
   { length := some length, openReader := throw error }
 
 def containHandler (controlResponse : Http.Server.Response)
-    (sourceLength : Nat) : PinnedHandler Unit :=
+    (sourceLength : Nat) : PinnedStreamingHandler Unit :=
   fun () request => do
     let target := request.head.target
     if target == containThrowTarget then
@@ -2110,7 +2110,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
   try
     let mut ok := true
     let response ← responseWithLength 200 r6Body
-    let observedHandler : PinnedHandler Unit := fun () _ => pure response
+    let observedHandler : PinnedStreamingHandler Unit := fun () _ => pure response
     let observedRun ← withStreamingRoute 2 observedHandler
       (fun port => do
         let firstWire ← withClient port fun client =>
@@ -2150,7 +2150,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
           s!"{label} observed client 2" secondWire 200 r6Body (some false)) && ok
     -- onAccepted? := none control route.
     let controlResponse ← responseWithLength 200 r6Body
-    let controlHandler : PinnedHandler Unit := fun () _ => pure controlResponse
+    let controlHandler : PinnedStreamingHandler Unit := fun () _ => pure controlResponse
     let controlRun ← withStreamingRoute 2 controlHandler
       (fun port => do
         let firstWire ← withClient port fun client =>
@@ -2184,10 +2184,10 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
     let stop ← newStop
     fireStop stop
     let stopInvocations ← IO.mkRef (0 : Nat)
-    let stopHandler : PinnedHandler Unit := fun () _ => do
+    let stopHandler : PinnedStreamingHandler Unit := fun () _ => do
       pinnedIO (stopInvocations.modify fun count => count + 1)
       pure response
-    let stopReadControls : PinnedReadControls := { stop? := some stop }
+    let stopReadControls : ReadControls := { stop? := some stop }
     let stopRun ← withStreamingRoute 1 stopHandler
       (fun port => withClient port fun client => readToEnd client)
       (readControls := stopReadControls)
@@ -2209,7 +2209,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
           s!"{label}: the pre-fired stop connection produces zero response bytes"
           ByteArray.empty wire) && ok
     let stopControlResponse ← responseWithLength 200 r6ControlBody
-    let stopControlHandler : PinnedHandler Unit := fun () _ => pure stopControlResponse
+    let stopControlHandler : PinnedStreamingHandler Unit := fun () _ => pure stopControlResponse
     let stopControlRun ← withStreamingRoute 1 stopControlHandler
       (fun port => singleCloseResponseClient port r6ControlTarget)
     ok := (← checkRouteOkRecorded
@@ -2225,7 +2225,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
           s!"{label} default control after stop" wire 200 r6ControlBody (some false)) && ok
     -- Read-control deadline: a harness-clock expiry fails the head read and contains it.
     let deadlineInvocations ← IO.mkRef (0 : Nat)
-    let deadlineHandler : PinnedHandler Unit := fun () _ => do
+    let deadlineHandler : PinnedStreamingHandler Unit := fun () _ => do
       pinnedIO (deadlineInvocations.modify fun count => count + 1)
       pure response
     let hc ← LeanIn.Runtime.HarnessClock.new
@@ -2235,7 +2235,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
     let arms ← ArmCounter.new
     let clock := recordingClock baseClock arms
     let bound : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 50
-    let deadlineReadControls : PinnedReadControls :=
+    let deadlineReadControls : ReadControls :=
       { clock? := some clock, readDeadline? := some bound }
     let deadlineRun ← withStreamingRoute 1 deadlineHandler
       (fun port => withClient port fun client => do
@@ -2263,7 +2263,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
           s!"{label}: the read-deadline connection produces zero response bytes"
           ByteArray.empty wire) && ok
     let deadlineControlResponse ← responseWithLength 200 r6ControlBody
-    let deadlineControlHandler : PinnedHandler Unit := fun () _ => pure deadlineControlResponse
+    let deadlineControlHandler : PinnedStreamingHandler Unit := fun () _ => pure deadlineControlResponse
     let deadlineControlRun ← withStreamingRoute 1 deadlineControlHandler
       (fun port => singleCloseResponseClient port r6ControlTarget)
     ok := (← checkRouteOkRecorded
@@ -2286,7 +2286,7 @@ def runControlsCountAnnounceObserveReadControls : IO Bool := do
 /-! ## R7: typed refusals and stop-safe drain -/
 
 def countPinnedHandler (invocations : IO.Ref Nat)
-    (response : Http.Server.Response) : PinnedHandler Unit :=
+    (response : Http.Server.Response) : PinnedStreamingHandler Unit :=
   fun () _ => do
     pinnedIO (invocations.modify fun count => count + 1)
     pure response
@@ -2302,7 +2302,7 @@ def runStoppedLaneRefusal : IO Bool := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   executor.stop
   let outcome ← LeanIn.Runtime.withCarrierLoop fun loop =>
-    serveSinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
+    serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
       (announce := fun _ _ => announceCount.modify fun count => count + 1)
       (onBodyFailure := fun _ => pure ())
   try executor.stop catch _error => pure ()
@@ -2328,7 +2328,7 @@ def runNonOwnerRefusal : IO Bool := do
   LeanIn.Runtime.withCarrierLoop fun loop => do
     let probeTask : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
         try
-          let outcome ← serveSinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
+          let outcome ← serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
             handler
             (announce := fun _ _ => announceCount.modify fun count => count + 1)
             (onBodyFailure := fun _ => pure ())
@@ -2374,7 +2374,7 @@ def runUnregisteredLoopRefusal : IO Bool := do
           cleanupFailureRef.set (some (describeErrorText error))
       try
         (try
-          let outcome ← serveSinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
+          let outcome ← serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
             handler
             (announce := fun _ _ => announceCount.modify fun count => count + 1)
             (onBodyFailure := fun _ => pure ())
@@ -2474,7 +2474,7 @@ def runStopDrain : IO Bool := do
           pure { next := do
             let index ← pulls.modifyGet fun n => (n, n + 1)
             if index == 0 then pure (.piece stopDrainBody) else pure .end } }
-    let handler : PinnedHandler Unit := fun () request => do
+    let handler : PinnedStreamingHandler Unit := fun () request => do
       if request.head.target != r7StopDrainTarget then
         throw (.userError
           s!"the stop-drain handler received an unexpected target {request.head.target}")
@@ -2491,7 +2491,7 @@ def runStopDrain : IO Bool := do
     let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
         try
           let result ← LeanIn.Runtime.withCarrierLoop fun loop =>
-            serveSinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
+            serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
               (count? := some 1)
               (announce := fun address _ => do
                 mutexIncrement announceCountM

@@ -1,12 +1,12 @@
 /-
-  C2: the group-carrier `serveUpgrade` route hands one connection's post-head bytes to a
-  consumer-owned `PinnedUpgradeHandler` continuation, refuses a non-101 handover with the typed
+  C2: the group-carrier `serveH1CarrierGroupPinnedStreamingUpgrade` route hands one connection's post-head bytes to a
+  consumer-owned `PinnedStreamingUpgradeHandler` continuation, refuses a non-101 handover with the typed
   value, and keeps serving ordinary requests on the same listener.
 
   Actor: a package consumer that supplies its own application context and a
-  `PinnedUpgradeHandler`, and a local loopback HTTP client.
+  `PinnedStreamingUpgradeHandler`, and a local loopback HTTP client.
 
-  Boundary: the public group-carrier `HttpServerLeanin.serveUpgrade` route plus the parsed TCP
+  Boundary: the public group-carrier `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade` route plus the parsed TCP
   response the client reads.
 
   Given: one executor and the route's own carrier group bound on `127.0.0.1` at an ephemeral
@@ -26,7 +26,7 @@
   the callback holds exactly one value, `.statusNotSwitching` bound to the status the handler
   returned, both immediately after that exchange and after all four; the ordinary response parses
   with the status and body bytes the handler returned, so the route kept serving after the refusal;
-  and the route's outer task completes, with `serveUpgrade` returning `Except.ok ()`.
+  and the route's outer task completes, with `serveH1CarrierGroupPinnedStreamingUpgrade` returning `Except.ok ()`.
 
   Why: C2 pins that a group-carrier handover leaves HTTP dispatch with the exact bytes already
   read as protocol input, that its continuation reaches the same connection only through the
@@ -192,7 +192,7 @@ def echoHandover {cap : Nat} :
 under a non-101 status, which the route must refuse before any response byte; the ordinary target
 answers with the finite body the client parses. -/
 def c2Handler {cap : Nat} :
-    HttpServerLeanin.PinnedUpgradeHandler AppContext (HttpServerLeanin.UpgradeChannel cap) :=
+    HttpServerLeanin.PinnedStreamingUpgradeHandler AppContext (HttpServerLeanin.UpgradeChannel cap) :=
   fun _context request =>
     let target := request.head.target
     if target == c2CtlTarget || target == c2CutTarget then
@@ -326,7 +326,7 @@ def checkSingleRefusal (label : String)
 
 /-! ## The scenario -/
 
-/-- One group-carrier `serveUpgrade` on a consumer-owned context and executor, four accepted
+/-- One group-carrier `serveH1CarrierGroupPinnedStreamingUpgrade` on a consumer-owned context and executor, four accepted
 loopback connections, and every outcome of the run observed. -/
 def runCheck : IO Bool := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -339,7 +339,7 @@ def runCheck : IO Bool := do
   -- runs to completion when its four accepted connections have drained.
   let server ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveUpgrade executor context 1 (LeanIn.Runtime.loopback 0)
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade executor context 1 (LeanIn.Runtime.loopback 0)
           c2Handler onRefusal (forceHandoff := true) (count? := some 4)
           (announce := fun address _ => Announce.publish announce address)
       pure outcome)

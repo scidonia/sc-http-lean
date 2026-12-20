@@ -1,11 +1,11 @@
 /-
-  C12: the pinned `serve` route serves an event stream while another connection is served.
+  C12: the pinned `serveH1CarrierGroupPinnedStreaming` route serves an event stream while another connection is served.
 
   Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
-  `PinnedHandler`, and a repository-local loopback client with a carrier loop and executor of its
+  `PinnedStreamingHandler`, and a repository-local loopback client with a carrier loop and executor of its
   own.
 
-  Boundary: the public group-carrier `HttpServerLeanin.serve` route, bound on `127.0.0.1` and
+  Boundary: the public group-carrier `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` route, bound on `127.0.0.1` and
   running its own carriers. Every exchange is a real loopback TCP exchange; the only doubles are
   the handler's in-memory bodies and the producer's gate. The client's loop and executor are its
   own, so the server's single carrier is the only carrier the scenario constrains. No external
@@ -313,7 +313,7 @@ def eventProducer (gate : EventGate) : IO (IO (Option ByteArray)) := do
 source's own reader. The marker is a plain reference written once before the first pull, so it
 neither waits for nor blocks the route. -/
 def handler (gate : EventGate) (opened : IO.Ref Bool) :
-    HttpServerLeanin.PinnedHandler Unit :=
+    HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request => do
     if request.head.target == "/events" then do
       let producer ← pinnedIO (eventProducer gate)
@@ -462,7 +462,7 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
         return (Except.error (.userError "the route startup wait woke without a state")))
 
 
-/-- Serve `handler` through the public group-carrier `serve` route on a fresh single-carrier
+/-- Serve `handler` through the public group-carrier `serveH1CarrierGroupPinnedStreaming` route on a fresh single-carrier
 executor, run the client program on a carrier loop and executor of its own against the published
 address, release the event gate on every outcome, and return the client's result once the route
 and the client have both finished. `connections` bounds the route's accepts: the event stream and
@@ -472,13 +472,13 @@ The route's carrier is the only server-side carrier, so a route that parks it in
 producer cannot serve the REST request. The gate release before waiting for the route is what
 lets a failed client run still drain the parked producer on the failure path. -/
 def withPinnedRoute {α : Type} (gate : EventGate) (connections : Nat)
-    (handler : HttpServerLeanin.PinnedHandler Unit)
+    (handler : HttpServerLeanin.PinnedStreamingHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serve executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -539,7 +539,7 @@ def isClientErrorSentinel (error : IO.Error) : Bool :=
   | _ => false
 
 /-- The response the sentinel check's handler would serve if a request reached it. -/
-def sentinelHandler : HttpServerLeanin.PinnedHandler Unit :=
+def sentinelHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _ _ => pure { status := { code := 200 } }
 
 /-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/

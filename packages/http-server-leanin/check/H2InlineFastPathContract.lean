@@ -11,8 +11,8 @@
   handler/failure callback registers, and the returned route outcome. No internal adapter, core,
   or runtime state is reached.
 
-  Given: each exchange starts its own `serveH2Inline`, `serveH2` (`.inline` or default `.mailbox`),
-  or `serveH2Shared` route on a fresh executor/connection with one request on stream 1 (or the
+  Given: each exchange starts its own `serveH2CarrierGroupPinnedStreamingInline`, `serveH2CarrierGroupPinnedStreaming` (`.inline` or default `.mailbox`),
+  or `serveH2SinglePinnedStreaming` route on a fresh executor/connection with one request on stream 1 (or the
   stated streams) and a check-owned scripted body source. Inline response routes stream every
   body source by default (`inlineResponsePrefetch := false`): `HEADERS` is written before the
   source is opened or pulled, and the source is pulled to its terminal `.end`.
@@ -31,15 +31,15 @@
   the response to completion.
 
   Then:
-    H2FP1 `fast-wire-parity` (serveH2Inline, route opted in) — an exact declared length of 200
+    H2FP1 `fast-wire-parity` (serveH2CarrierGroupPinnedStreamingInline, route opted in) — an exact declared length of 200
       (one or several pieces), 4096 (at the bound), zero (0), an early end, and an overrun serve
       the same parsed status, ordered regular fields, body bytes, and exact response frame
       sequence as their unknown-length controls; an eligible positive exact-length source opens
       once and pulls only its declared pieces with no terminal `.end` pull, while the zero-length,
       early-end, and overrun controls pull `.end` by design.
-    H2FP2 `inline-entry-points` — with `inlineResponsePrefetch := true`, `serveH2Inline`,
-      `serveH2` (`.inline`), and `serveH2Shared` share the exact-length source boundary and
-      identical wire output, while the `serveH2` (`.mailbox`) control with the option set `true`
+    H2FP2 `inline-entry-points` — with `inlineResponsePrefetch := true`, `serveH2CarrierGroupPinnedStreamingInline`,
+      `serveH2CarrierGroupPinnedStreaming` (`.inline`), and `serveH2SinglePinnedStreaming` share the exact-length source boundary and
+      identical wire output, while the `serveH2CarrierGroupPinnedStreaming` (`.mailbox`) control with the option set `true`
       keeps the streaming machine and drains to `.end`.
     H2FP3 `fallback-controls` — under route opt-in, a declared 4097-octet source streams
       generically through `.end`; an unknown-length source gated at `openReader` delivers HEADERS
@@ -420,7 +420,7 @@ def exchangeClient (request : RequestSpec) (log : IO.Ref (Array String)) (port :
   pure { firstFrame := first, secondFrame := second, response := response,
          frames := frames, sourceLog := sourceLog }
 
-def responseHandler (response : Http.Server.Response) : H2Handler Unit :=
+def responseHandler (response : Http.Server.Response) : H2StreamingHandler Unit :=
   fun _ _ => pure response
 
 /-! ## Route setup helpers and assertions -/
@@ -431,7 +431,7 @@ structure InlineRouteRun (α : Type) where
   routeOutcome? : Option (Except IO.Error Unit)
 
 def withInlineRoute {α : Type} (connections : Nat)
-    (handler : H2Handler Unit)
+    (handler : H2StreamingHandler Unit)
     (onFailure : H2Failure → IO Unit)
     (options : H2InlineOptions := {})
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
@@ -443,7 +443,7 @@ def withInlineRoute {α : Type} (connections : Nat)
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
         try
-          serveH2Inline executor () 1 (LeanIn.Runtime.loopback 0) handler
+          serveH2CarrierGroupPinnedStreamingInline executor () 1 (LeanIn.Runtime.loopback 0) handler
             onFailure options
             (count? := some connections)
             (announce := fun address _ => do
@@ -499,7 +499,7 @@ structure SharedRouteRun (α : Type) where
   failures : Array FailureObservation
 
 def withSharedRoute {α : Type} (connections : Nat)
-    (handler : H2Handler Unit)
+    (handler : H2StreamingHandler Unit)
     (failures : Std.Mutex (Array FailureObservation))
     (options : H2InlineOptions := {})
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
@@ -512,7 +512,7 @@ def withSharedRoute {α : Type} (connections : Nat)
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       try
         let result ← LeanIn.Runtime.withCarrierLoop fun loop =>
-          serveH2Shared loop executor () (LeanIn.Runtime.loopback 0) handler
+          serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
             (recordFailure failures) options
             (count? := some connections)
             (announce := fun address _ => do
@@ -813,7 +813,7 @@ def runInlineEntryPoints : IO Bool := do
     let mut serveSharedArm? : Option Exchange := none
     let mut mailboxArm? : Option Exchange := none
 
-    -- serveH2Inline with H2InlineOptions { inlineResponsePrefetch := true }
+    -- serveH2CarrierGroupPinnedStreamingInline with H2InlineOptions { inlineResponsePrefetch := true }
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
@@ -837,7 +837,7 @@ def runInlineEntryPoints : IO Bool := do
             pairs body200 expectedFrames observed) && ok
           inlineArm? := some observed
 
-    -- serveH2 with dispatch := .inline through H2Peer.withH2Route
+    -- serveH2CarrierGroupPinnedStreaming with dispatch := .inline through H2Peer.withH2Route
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
@@ -856,7 +856,7 @@ def runInlineEntryPoints : IO Bool := do
             pairs body200 expectedFrames observed) && ok
           serveInlineArm? := some observed
 
-    -- serveH2Shared through the caller-owned CarrierLoop
+    -- serveH2SinglePinnedStreaming through the caller-owned CarrierLoop
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
@@ -881,7 +881,7 @@ def runInlineEntryPoints : IO Bool := do
             pairs body200 expectedFrames observed) && ok
           serveSharedArm? := some observed
 
-    -- serveH2 mailbox control with inlineResponsePrefetch := true ignored
+    -- serveH2CarrierGroupPinnedStreaming mailbox control with inlineResponsePrefetch := true ignored
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
@@ -1352,7 +1352,7 @@ def runFlowControl : IO Bool := do
       (some (scriptedSource (some 200) [.piece body200] none logA))
     let emptyResponse : Http.Server.Response :=
       { status := { code := 200 }, headers := #[], body := none }
-    let handlerA : H2Handler Unit := fun _ request =>
+    let handlerA : H2StreamingHandler Unit := fun _ request =>
       if request.head.path == "/body" then pure bodyResponseA
       else if request.head.path == "/empty" then pure emptyResponse
       else throw (IO.userError s!"unexpected path {request.head.path}")
@@ -1528,7 +1528,7 @@ def runTypedFailurePreResponse : IO Bool := do
       (some (scriptedSource (some 200) [.piece body200] none fixedLog))
     let register ← Std.Mutex.new (#[] : Array HandlerEvent)
     let failures ← Std.Mutex.new (#[] : Array FailureObservation)
-    let handler : H2Handler Unit := fun _ request => do
+    let handler : H2StreamingHandler Unit := fun _ request => do
       eio (recordHandlerStart register request.streamId request.head.path)
       if request.head.path == "/fails" then
         throw (IO.userError preResponseFailureMessage)
@@ -1651,7 +1651,7 @@ def runTypedFailurePolicy : IO Bool := do
       (some (scriptedSource (some 200) [.piece body200] none fixedLog))
     let register ← Std.Mutex.new (#[] : Array HandlerEvent)
     let failures ← Std.Mutex.new (#[] : Array FailureObservation)
-    let handler : H2Handler Unit := fun _ request => do
+    let handler : H2StreamingHandler Unit := fun _ request => do
       eio (recordHandlerStart register request.streamId request.head.path)
       if request.head.path == "/invalid" then
         pure invalidResponse
@@ -1976,7 +1976,7 @@ def runResetStop : IO Bool := do
       let response ← responseWithHeaders 200 pairs
         (some (scriptedSource (some 200) [.piece body200] none log))
       let register ← Std.Mutex.new (#[] : Array HandlerEvent)
-      let handler : H2Handler Unit := fun _ request => do
+      let handler : H2StreamingHandler Unit := fun _ request => do
         eio (recordHandlerStart register request.streamId request.head.path)
         if request.head.path == "/fast" then
           eio (recordHandlerComplete register request.streamId request.head.path)
@@ -2034,7 +2034,7 @@ def runResetStop : IO Bool := do
       let log ← IO.mkRef (#[] : Array String)
       let response ← responseWithHeaders 200 pairs
         (some (scriptedSource (some 200) [.piece body200] none log))
-      let handler : H2Handler Unit := fun _ _ => do
+      let handler : H2StreamingHandler Unit := fun _ _ => do
         eio (invocations.modify fun count => count + 1)
         pure response
       let stop ← newStop

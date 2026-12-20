@@ -1,5 +1,5 @@
 /-
-  H1 shared-route fast-path check: the public `HttpServerLeanin.serveShared` route on a
+  H1 shared-route fast-path check: the public `HttpServerLeanin.serveH1SinglePinnedBuffered` route on a
   caller-owned loop serves bodyless and body-bearing requests on one keep-alive connection,
   delivers exact-length, multi-piece, unknown-length, bodyless, HEAD and mismatched-length
   responses with the route's documented framing, and keeps its connection-reuse policy.
@@ -7,7 +7,7 @@
   Actor: a consumer of `http-server-leanin` that owns a `ServerContext` and the caller thread's
   runtime loop.
 
-  Boundary: the public `HttpServerLeanin.serveShared` route, called on the owning thread of the
+  Boundary: the public `HttpServerLeanin.serveH1SinglePinnedBuffered` route, called on the owning thread of the
   caller's `Runtime.withCarrierLoop` continuation over loopback `127.0.0.1`, observed by a
   check-owned raw TCP client through the parsed wire response and the handler's recorded reader
   observations.
@@ -481,11 +481,11 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
       | none =>
         return (Except.error (.userError "the route startup wait woke without a state")))
 
-/-- Serve `handler` through the public `serveShared` route on a fresh executor, loop and
+/-- Serve `handler` through the public `serveH1SinglePinnedBuffered` route on a fresh executor, loop and
 `ServerContext`, with a dedicated client task on its own carrier loop. The route's contained
 body failures are returned beside the client's value. -/
 def withServedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error (α × Array IO.Error)) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -537,7 +537,7 @@ def withServedRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let served : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => Announce.publish announce address) handler {}
           (fun error => bodyFailures.modify fun failures => failures.push error)
       catch error => pure (.error error)
@@ -685,7 +685,7 @@ def runKeepAlive : IO Bool := do
   let bodylessRead ← IO.mkRef (none : Option String)
   let postObserved ← IO.mkRef (none : Option ByteArray)
   let postError ← IO.mkRef (none : Option String)
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       if request.head.target == getTarget then do
         let read ← (monadLift request.body.next : LeanIn.Task.EAsync IO.Error Http.BodyRead)
@@ -862,7 +862,7 @@ def runShapes : IO Bool := do
     { length := none, openReader := countingReader unknownPieces unknownLog }
   let mismatchHeader ← contentLengthHeader (toString (mismatchBody.size + 1))
   let mismatchSource := finiteSource mismatchBody
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       if request.head.target == multiTarget then
         pure { status := { code := 200 }, body := some multiSource }

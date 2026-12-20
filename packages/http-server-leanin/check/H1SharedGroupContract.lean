@@ -1,21 +1,21 @@
 /-
-  H1 carrier-group shared-port contract: the public `HttpServerLeanin.serveSharedGroup` route serves
+  H1 carrier-group shared-port contract: the public `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` route serves
   buffered HTTP/1.1 on a carrier group with queued connection bodies.
 
   Model: topology = carrier-group with p = workers = acceptors, one acceptor on each worker/carrier
   (p worker threads, p carriers, p accept loops) sharing one group-bound listener and port;
   placement = queued (each accepted connection's body runs on the shared work pool, not a pinned
   lane and with no per-connection pinned delivery route installed); handler contract = buffered
-  (`SharedHandler Context`, complete request body before dispatch, response body drained before the
+  (`BufferedHandler Context`, complete request body before dispatch, response body drained before the
   head declares its size); protocol = h1. A p=2 row has two workers, two carriers and two
   acceptors (one per carrier); a p=1 row has one worker, one carrier and one acceptor (also in the
   pool).
 
   Actor: a consumer of `http-server-leanin` that creates a `LeanIn.Runtime.Executor`, calls the
-  public `serveSharedGroup` route over loopback with a check-owned `SharedHandler Unit`, a required
+  public `serveH1CarrierGroupQueuedBuffered` route over loopback with a check-owned `BufferedHandler Unit`, a required
   `onBodyFailure` callback, and optional `onAccepted?` observation, and check-owned raw TCP clients.
 
-  Boundary: the public `serveSharedGroup` route entry, its announced loopback listener/port, raw
+  Boundary: the public `serveH1CarrierGroupQueuedBuffered` route entry, its announced loopback listener/port, raw
   HTTP/1.1 wire bytes on `127.0.0.1`, the handler/`onBodyFailure`/`onAccepted?` callbacks,
   `RequestLimits`, `count?`, and the returned `(Carriers × Except IO.Error Unit)` observed through
   public `Carriers.count`/`Carriers.tids`/`Carriers.loopObservations`/`Carriers.stop`/
@@ -620,7 +620,7 @@ def portOfAddress (address : Std.Net.SocketAddress) : Nat :=
   | .v6 bound => bound.port.toNat
 
 def withGroupRoute {α : Type} (p connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler Unit)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α)
     (requestLimits : HttpServerLeanin.RequestLimits := {})
     (onBodyFailure? : Option (IO.Error → IO Unit) := none)
@@ -648,7 +648,7 @@ def withGroupRoute {α : Type} (p connections : Nat)
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (carriers, outcome) ←
         try
-          HttpServerLeanin.serveSharedGroup executor () p (LeanIn.Runtime.loopback 0)
+          HttpServerLeanin.serveH1CarrierGroupQueuedBuffered executor () p (LeanIn.Runtime.loopback 0)
             handler
             (requestLimits := requestLimits)
             (count? := some connections)
@@ -875,7 +875,7 @@ def r1Target : String := "/h1-group/p2/shared-listener"
 
 def runSharedListenerPortP2 : IO Bool := do
   let fixedResponse ← responseWithLength 200 fixedBody
-  let handler : HttpServerLeanin.SharedHandler Unit := fun () _request =>
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () _request =>
     pure fixedResponse
   let run ← withGroupRoute 2 2 handler
     (fun port => twoCloseResponsesClient port r1Target r1Target)
@@ -1035,7 +1035,7 @@ def runBufferedHandlerExchangeP2 : IO Bool := do
   let postFixedSeen ← IO.mkRef (none : Option BodyObservation)
   let postChunkedSeen ← IO.mkRef (none : Option BodyObservation)
   let bodyError ← IO.mkRef (none : Option String)
-  let handler : HttpServerLeanin.SharedHandler Unit :=
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       let target := request.head.target
       monadLift (mutexPush invoked target : IO Unit)
@@ -1267,7 +1267,7 @@ def runRefusalPathsP2 : IO Bool := do
   let expectedControlBody ← drainSource (finiteSource refusalControlBody)
   let controlSource := finiteSource refusalControlBody
   let seen ← Std.Mutex.new (#[] : Array String)
-  let handler : HttpServerLeanin.SharedHandler Unit :=
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       monadLift (mutexPush seen request.head.target : IO Unit)
       if request.head.target == refusalControlTarget then
@@ -1324,7 +1324,7 @@ def containThrowRequest : ByteArray := h1CloseRequest containThrowTarget
 def containControlRequest : ByteArray := h1CloseRequest containControlTarget
 
 def containHandler (controlSource : BodySource) :
-    HttpServerLeanin.SharedHandler Unit :=
+    HttpServerLeanin.BufferedHandler Unit :=
   fun () request => do
     if request.head.target == containThrowTarget then
       throw containHandlerError
@@ -1412,7 +1412,7 @@ def p1Body : ByteArray := "H1SharedGroup-p1-response".toUTF8
 def runP1SingleCarrier : IO Bool := do
   let p1Source := finiteSource p1Body
   let p1Response : Http.Server.Response := { status := { code := 200 }, body := some p1Source }
-  let handlerA : HttpServerLeanin.SharedHandler Unit := fun () _request => pure p1Response
+  let handlerA : HttpServerLeanin.BufferedHandler Unit := fun () _request => pure p1Response
   let runA ← withGroupRoute 1 1 handlerA
     (fun port => singleCloseResponseClient port p1Target)
     (observe? := some (fun _ => pure ()))
@@ -1482,7 +1482,7 @@ def runP1SingleCarrier : IO Bool := do
   let p1ControlBody := containControlBody
   let p1ControlSource := finiteSource p1ControlBody
   let expectedControlBody ← drainSource (finiteSource p1ControlBody)
-  let handlerB : HttpServerLeanin.SharedHandler Unit :=
+  let handlerB : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       if request.head.target == containThrowTarget then
         throw containHandlerError
@@ -1546,7 +1546,7 @@ def runAcceptedConnectionObservation : IO Bool := do
   let observedSource := finiteSource observeBody
   let observedResponse : Http.Server.Response :=
     { status := { code := 200 }, body := some observedSource }
-  let handler : HttpServerLeanin.SharedHandler Unit := fun () _request => pure observedResponse
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () _request => pure observedResponse
   let runObserved ← withGroupRoute 2 4 handler
     (fun port => fourCloseResponsesClient port observeTarget)
     (observe? := some (fun _ => pure ()))
@@ -1579,7 +1579,7 @@ def runAcceptedConnectionObservation : IO Bool := do
   let controlSource := finiteSource observeBody
   let controlResponse : Http.Server.Response :=
     { status := { code := 200 }, body := some controlSource }
-  let controlHandler : HttpServerLeanin.SharedHandler Unit := fun () _request =>
+  let controlHandler : HttpServerLeanin.BufferedHandler Unit := fun () _request =>
     pure controlResponse
   let runControl ← withGroupRoute 2 4 controlHandler
     (fun port => fourCloseResponsesClient port observeTarget)

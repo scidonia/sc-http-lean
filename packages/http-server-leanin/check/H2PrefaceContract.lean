@@ -3,9 +3,9 @@
 
   Actor: a loopback peer that writes the 24-octet HTTP/2 connection preface and its SETTINGS.
 
-  Boundary: the public `HttpServerLeanin.serveH2` route bound on `127.0.0.1`.
+  Boundary: the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route bound on `127.0.0.1`.
 
-  Given: the check starts `serveH2` on its own executor with the default options and a scripted
+  Given: the check starts `serveH2CarrierGroupPinnedStreaming` on its own executor with the default options and a scripted
   handler that records each request it receives in a check-owned register; the expected server
   SETTINGS are derived from the route's options and the expected request heads and responses from
   the frames the check constructed. No external network, model, clock, or file is used.
@@ -85,7 +85,7 @@ from this rule and the path each request carried. -/
 def bodyForPath (path : String) : ByteArray :=
   ("response-for:" ++ path).toUTF8
 
-def handler (register : Std.Mutex RegisterState) : HttpServerLeanin.H2Handler Unit :=
+def handler (register : Std.Mutex RegisterState) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     eio (recordStart register request)
     pure (responseOf 200 (bodyForPath request.head.path))
