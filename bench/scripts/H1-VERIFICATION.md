@@ -647,12 +647,9 @@ host and swap limitation. Tool versions: Lean 4.35.0 commit
 `nghttp2/1.70.0`, valgrind `3.27.1`, taskset util-linux `2.42.4`, cargo `1.98.0`, rustc `1.98.1`.
 
 The raw outputs stay untracked under `bench/results/v2-final/`: `bench/results/v2-final/h1-old-shape`,
-`bench/results/v2-final/h1-callgrind`, and `bench/results/v2-final/h1-callgrind-before`. The raw
-logs are `artifacts/V2/h1-old-shape-0537c96.log`,
-`artifacts/V2/h1-callgrind-before-0537c96.log`,
-`artifacts/V2/h1-callgrind-final-0537c96.log`, and `artifacts/V2/env-0537c96.txt`. The discarded
-wrong-cwd before-tree callgrind attempt is recorded in
-artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+`bench/results/v2-final/h1-callgrind`, and `bench/results/v2-final/h1-callgrind-before`. The printed
+metadata, rows, and cg-meta blocks below are copied from those raw outputs. One earlier before-tree
+callgrind attempt that ran from the wrong working directory was discarded and is not used.
 
 Every callgrind run uses `requests=200` sequential keep-alive requests for the fixed `200-byte`
 body on a single loopback connection at `path=/bench`, with `server_cpu=2`, `client_cpu=3`, and
@@ -663,10 +660,10 @@ still open; server started with --instr-atstart=no; connection setup and shutdow
 `these are workstation development-loop baselines; values are recorded, never asserted`.
 
 Exact commands (run from the repository root through the flake; every before-tree command runs
-from the exported before tree in `/tmp/v2-h1-before.hVfrsj`):
+from the exported before tree in `$TREE_BEFORE`):
 
 ```bash
-TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+TREE_BEFORE="$(mktemp -d)"
 REPO="$PWD"
 git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
 mkdir -p "$TREE_BEFORE/bench/.lake/packages"
@@ -705,8 +702,8 @@ oldshape-meta connections=1,8,32
 oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
 ```
 
-The 27 old-shape rows as printed in `artifacts/V2/h1-old-shape-0537c96.log` and the raw output
-directory:
+The 27 old-shape rows as printed in the raw output directory
+`bench/results/v2-final/h1-old-shape`:
 
 | arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -6896,7 +6896,8 @@ rustc-version@@@rustc `1.98.1`
 sec2-heading@@@### Exact commands and raw outputs
 all-scope@@@All commands ran under the systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- scope.
 gate-exit@@@The full standard gate exited 0.
-contract-count@@@the 34-step contract runner
+contract-count@@@All 34 focused package, route, client, and HTTP/2 contract steps, run from the `AGENTS.md` check commands
+focused-contract-commands@@@The focused package, route, client, and HTTP/2 contract commands are listed in `AGENTS.md` under Checks.
 raw-shared@@@bench/results/v2-final/shared-scaling
 raw-shared-rerun@@@bench/results/v2-final/shared-scaling-rerun
 raw-oldshape@@@bench/results/v2-final/h1-old-shape
@@ -6907,21 +6908,7 @@ raw-stage@@@bench/results/v2-final/stage
 raw-canonical@@@bench/results/v2-final/client-fastpath-canonical
 raw-timing@@@bench/results/v2-final/client-fastpath-timing-h2-streaming
 raw-cscaling@@@bench/results/v2-final/client-scaling
-log-gate@@@artifacts/V2/gate-run-0537c96.out
-log-contracts@@@artifacts/V2/run-contracts-0537c96.sh
-log-contracts-summary@@@artifacts/V2/contracts-0537c96-summary.log
-log-env@@@artifacts/V2/env-0537c96.txt
-log-shared@@@artifacts/V2/shared-scaling-0537c96.log
-log-shared-rerun@@@artifacts/V2/shared-scaling-rerun-0537c96.log
-log-stress@@@artifacts/V2/repro-single-queued-2-stress.log
-log-oldshape@@@artifacts/V2/h1-old-shape-0537c96.log
-log-h1cgbefore@@@artifacts/V2/h1-callgrind-before-0537c96.log
-log-h1cgfinal@@@artifacts/V2/h1-callgrind-final-0537c96.log
-log-h2cgstage@@@artifacts/V2/h2-callgrind-stage-0537c96.log
-log-canonical@@@artifacts/V2/client-fastpath-canonical-0537c96.log
-log-timing@@@artifacts/V2/client-fastpath-timing-0537c96.log
-log-cscaling@@@artifacts/V2/client-scaling-0537c96.log
-log-wrongcwd@@@The discarded wrong-cwd before-tree callgrind attempt is recorded in artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+log-wrongcwd@@@One earlier before-tree callgrind attempt that ran from the wrong working directory was discarded and is not used.
 sec3-heading@@@### Final shared scaling rows — incomplete under issue #217
 issue217@@@scidonia/sc-http-lean#217
 incomplete@@@The final shared-scaling run is incomplete under production finding #217
@@ -6929,12 +6916,11 @@ no-source@@@No source edits were made.
 no-stability@@@no stability claim is made
 no-clean@@@no clean-pass claim is made
 no-medians@@@no complete 17-arm median table is presented
-first-run-context@@@The first run log is `artifacts/V2/shared-scaling-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling`.
-rerun-context@@@The rerun log is `artifacts/V2/shared-scaling-rerun-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling-rerun`.
-stress-log@@@The stress reproduction log is `artifacts/V2/repro-single-queued-2-stress.log`.
+first-run-context@@@The first run's raw output is under `bench/results/v2-final/shared-scaling`.
+rerun-context@@@The rerun's raw output is under `bench/results/v2-final/shared-scaling-rerun`.
 first-fail@@@h1-single-queued-buffered-2 exited 139 after stdin EOF
 first-port@@@(port 37743)
-stress-timeout@@@The stress reproduction timed out in round 3 with did not exit within 30s after stdin EOF.
+stress-timeout@@@The stress reproduction timed out in round 3: the server did not exit within 30s after stdin EOF.
 rerun-fail@@@The rerun failed h1-single-queued-buffered-2 with h2load completed zero requests.
 only-rerun@@@The bounded rerun was the only rerun and no further shared-scaling reruns were made.
 raw-10-files@@@the first-run raw directory has 10 files: the 9 completed rows plus the failed arm's h1-single-queued-buffered-2-r1.txt
@@ -7046,11 +7032,10 @@ S2_FACTS
 s2_command_needles() {
   cat <<'S2_COMMANDS'
 nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
-artifacts/V2/run-contracts-0537c96.sh
 bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling
 bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling-rerun
 bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
-TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+TREE_BEFORE="$(mktemp -d)"
 REPO="$PWD"
 git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
 mkdir -p "$TREE_BEFORE/bench/.lake/packages"
@@ -8001,6 +7986,15 @@ s2_guard_section_local_path() {
 s2_guard_section_escape() {
   s2_section "$1" | grep -qF -e '\u2014' -e '\u2192'
 }
+s2_guard_section_artifacts_v2() {
+  s2_flat_section "$1" | grep -qF -- 'artifacts/V2'
+}
+s2_guard_section_contract_runner() {
+  s2_flat_section "$1" | grep -qF -- 'contract runner'
+}
+s2_guard_section_tmp_path() {
+  s2_flat_section "$1" | grep -qF -- '/tmp/'
+}
 s2_check_guards() {
   local path="$1" bad=0
   if [ -z "$(s2_section "$path")" ]; then
@@ -8017,6 +8011,18 @@ s2_check_guards() {
   fi
   if s2_guard_section_escape "$path"; then
     printf 'FAIL guards-s2: escape artifact in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_artifacts_v2 "$path"; then
+    printf 'FAIL guards-s2: run-artifact path in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_contract_runner "$path"; then
+    printf 'FAIL guards-s2: contract runner phrase in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_tmp_path "$path"; then
+    printf 'FAIL guards-s2: /tmp/ literal in final v0.26.0 verification section\n' >&2
     bad=1
   fi
   return "$bad"
@@ -8207,6 +8213,12 @@ awk -v h="$s2_heading" '$0 == h {print; print "/home/maren/example"; next} {prin
 s2_control_check new-section-local-path s2_check_guards "$s2_control_tmp/dirty-path.md" "$s2_control_clean" dirty-fail
 awk -v h="$s2_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-escape.md"
 s2_control_check new-section-escape s2_check_guards "$s2_control_tmp/dirty-escape.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "artifacts/V2/example.log"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-artifacts.md"
+s2_control_check new-section-artifacts-v2 s2_check_guards "$s2_control_tmp/dirty-artifacts.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "contract runner"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-contract-runner.md"
+s2_control_check new-section-contract-runner s2_check_guards "$s2_control_tmp/dirty-contract-runner.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-tmp.md"
+s2_control_check new-section-tmp-path s2_check_guards "$s2_control_tmp/dirty-tmp.md" "$s2_control_clean" dirty-fail
 sed 's#| Arm | req/s | p50 |#| Arm | req/s | latency |#' "$s2_control_clean" >"$s2_control_tmp/dirty-header.md"
 s2_control_check wrong-table-header s2_check_tables "$s2_control_tmp/dirty-header.md" "$s2_control_clean" dirty-fail
 rm -rf -- "$s2_control_tmp"
@@ -8325,11 +8337,9 @@ raw-untracked@@@raw outputs stay untracked under `bench/results/v2-final/`
 raw-oldshape@@@bench/results/v2-final/h1-old-shape
 raw-h1cg@@@bench/results/v2-final/h1-callgrind
 raw-h1cg-before@@@bench/results/v2-final/h1-callgrind-before
-log-oldshape@@@artifacts/V2/h1-old-shape-0537c96.log
-log-h1cgbefore@@@artifacts/V2/h1-callgrind-before-0537c96.log
-log-h1cgfinal@@@artifacts/V2/h1-callgrind-final-0537c96.log
-log-env@@@artifacts/V2/env-0537c96.txt
-log-wrongcwd@@@The discarded wrong-cwd before-tree callgrind attempt is recorded in artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+log-wrongcwd@@@The printed metadata, rows, and cg-meta blocks below are copied from those raw outputs. One earlier before-tree callgrind attempt that ran from the wrong working directory was discarded and is not used.
+oldshape-rows-source@@@The 27 old-shape rows as printed in the raw output directory `bench/results/v2-final/h1-old-shape`
+before-tree-cwd@@@every before-tree command runs from the exported before tree in `$TREE_BEFORE`
 cg-requests@@@requests=200
 cg-path@@@path=/bench
 cg-server-cpu@@@server_cpu=2
@@ -8409,7 +8419,7 @@ S3_OLD_FACTS
 
 s3_command_needles() {
   cat <<'S3_COMMANDS'
-TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+TREE_BEFORE="$(mktemp -d)"
 REPO="$PWD"
 git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
 mkdir -p "$TREE_BEFORE/bench/.lake/packages"
@@ -8889,6 +8899,15 @@ s3_guard_section_local_path() {
 s3_guard_section_escape() {
   s3_section "$1" | grep -qF -e '\u2014' -e '\u2192'
 }
+s3_guard_section_artifacts_v2() {
+  s3_flat_section "$1" | grep -qF -- 'artifacts/V2'
+}
+s3_guard_section_contract_runner() {
+  s3_flat_section "$1" | grep -qF -- 'contract runner'
+}
+s3_guard_section_tmp_path() {
+  s3_flat_section "$1" | grep -qF -- '/tmp/'
+}
 s3_check_guards() {
   local path="$1" bad=0
   if [ ! -f "$path" ]; then
@@ -8909,6 +8928,18 @@ s3_check_guards() {
   fi
   if s3_guard_section_escape "$path"; then
     printf 'FAIL guards-s3: escape artifact in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_artifacts_v2 "$path"; then
+    printf 'FAIL guards-s3: run-artifact path in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_contract_runner "$path"; then
+    printf 'FAIL guards-s3: contract runner phrase in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_tmp_path "$path"; then
+    printf 'FAIL guards-s3: /tmp/ literal in recorded v0.26.0 final verification section\n' >&2
     bad=1
   fi
   return "$bad"
@@ -9082,6 +9113,12 @@ awk -v h="$s3_heading" '$0 == h {print; print "/home/maren/example"; next} {prin
 s3_control_check new-section-local-path s3_check_guards "$s3_control_tmp/dirty-path.md" "$s3_control_clean" dirty-fail
 awk -v h="$s3_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-escape.md"
 s3_control_check new-section-escape s3_check_guards "$s3_control_tmp/dirty-escape.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "artifacts/V2/example.log"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-artifacts.md"
+s3_control_check new-section-artifacts-v2 s3_check_guards "$s3_control_tmp/dirty-artifacts.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "contract runner"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-contract-runner.md"
+s3_control_check new-section-contract-runner s3_check_guards "$s3_control_tmp/dirty-contract-runner.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-tmp.md"
+s3_control_check new-section-tmp-path s3_check_guards "$s3_control_tmp/dirty-tmp.md" "$s3_control_clean" dirty-fail
 rm -rf -- "$s3_control_tmp"
 if [ "$s3_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-s3: H1 cross-document detector controls failed\n' >&2

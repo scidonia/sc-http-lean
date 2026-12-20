@@ -7208,20 +7208,19 @@ Printed tool versions: Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02b
 ### Exact commands and raw outputs
 
 All commands ran under the systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- scope.
-The full standard gate exited 0. Separately, the 34-step contract runner at `artifacts/V2/run-contracts-0537c96.sh` exited 0 with summary `artifacts/V2/contracts-0537c96-summary.log`.
-Environment, gate, contract, and campaign logs are `artifacts/V2/env-0537c96.txt`, `artifacts/V2/gate-run-0537c96.out`, `artifacts/V2/run-contracts-0537c96.sh`, `artifacts/V2/contracts-0537c96-summary.log`, `artifacts/V2/shared-scaling-0537c96.log`, `artifacts/V2/shared-scaling-rerun-0537c96.log`, `artifacts/V2/repro-single-queued-2-stress.log`, `artifacts/V2/h1-old-shape-0537c96.log`, `artifacts/V2/h1-callgrind-before-0537c96.log`, `artifacts/V2/h1-callgrind-final-0537c96.log`, `artifacts/V2/h2-callgrind-stage-0537c96.log`, `artifacts/V2/client-fastpath-canonical-0537c96.log`, `artifacts/V2/client-fastpath-timing-0537c96.log`, and `artifacts/V2/client-scaling-0537c96.log`.
+The full standard gate exited 0. All 34 focused package, route, client, and HTTP/2 contract steps, run from the `AGENTS.md` check commands, also exited 0.
 Raw outputs stay untracked under `bench/results/v2-final/`: `bench/results/v2-final/shared-scaling`, `bench/results/v2-final/shared-scaling-rerun`, `bench/results/v2-final/h1-old-shape`, `bench/results/v2-final/h1-callgrind`, `bench/results/v2-final/h1-callgrind-before`, `bench/results/v2-final/h2-callgrind`, `bench/results/v2-final/stage`, `bench/results/v2-final/client-fastpath-canonical`, `bench/results/v2-final/client-fastpath-timing-h2-streaming`, and `bench/results/v2-final/client-scaling`.
-The discarded wrong-cwd before-tree callgrind attempt is recorded in artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+The focused package, route, client, and HTTP/2 contract commands are listed in `AGENTS.md` under Checks.
+One earlier before-tree callgrind attempt that ran from the wrong working directory was discarded and is not used.
 
 Commands run from the repository root (`$PWD`) and from the before-tree directory (`$TREE_BEFORE`):
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
-bash artifacts/V2/run-contracts-0537c96.sh
 nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling
 nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling-rerun
 nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
-TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+TREE_BEFORE="$(mktemp -d)"
 REPO="$PWD"
 git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
 mkdir -p "$TREE_BEFORE/bench/.lake/packages"
@@ -7246,9 +7245,9 @@ nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-
 ### Final shared scaling rows — incomplete under issue #217
 
 The final shared-scaling run is incomplete under production finding #217 (`scidonia/sc-http-lean#217`). No source edits were made. The documentation states no stability claim is made, no clean-pass claim is made, and no complete 17-arm median table is presented; no median comparison against n=1 is presented.
-The first run log is `artifacts/V2/shared-scaling-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling`. The first run failed with `h1-single-queued-buffered-2 exited 139 after stdin EOF` (port 37743). The raw directory listing records that the first-run raw directory has 10 files: the 9 completed rows plus the failed arm's h1-single-queued-buffered-2-r1.txt h2load output.
-The stress reproduction log is `artifacts/V2/repro-single-queued-2-stress.log`. The stress reproduction timed out in round 3 with did not exit within 30s after stdin EOF.
-The rerun log is `artifacts/V2/shared-scaling-rerun-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling-rerun`. The rerun failed h1-single-queued-buffered-2 with h2load completed zero requests. The bounded rerun was the only rerun and no further shared-scaling reruns were made. There are no rounds 2/3 completed.
+The first run's raw output is under `bench/results/v2-final/shared-scaling`. The first run failed with `h1-single-queued-buffered-2 exited 139 after stdin EOF` (port 37743). The raw directory listing records that the first-run raw directory has 10 files: the 9 completed rows plus the failed arm's h1-single-queued-buffered-2-r1.txt h2load output.
+The stress reproduction timed out in round 3: the server did not exit within 30s after stdin EOF.
+The rerun's raw output is under `bench/results/v2-final/shared-scaling-rerun`. The rerun failed h1-single-queued-buffered-2 with h2load completed zero requests. The bounded rerun was the only rerun and no further shared-scaling reruns were made. There are no rounds 2/3 completed.
 The remaining arms `h1-single-queued-buffered-2/4/8`, `h1-single-pinned-streaming-1`, and `h2-carrier-group-pinned-streaming-inline-1/2/4/8` have no final-tree rows. The h1-single-queued-buffered-1 spread (70921.80 vs 9935.00 req/s) is recorded as a host/instability caveat, not a stability claim.
 
 The first run emitted these 9 round-1 rows:
@@ -7302,7 +7301,7 @@ oldshape-meta connections=1,8,32
 oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
 ```
 
-The old-shape table records all 27 rows with `errors=0`: All 27 rows record `errors=0` in the raw log. The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+The old-shape table records all 27 rows. All 27 rows record `errors=0` in the raw log. The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
 
 | arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |
 | --- | --- | --- | --- | --- | --- | --- |
