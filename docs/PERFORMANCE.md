@@ -6176,16 +6176,20 @@ nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh
   `observeRequestBody?`, allocating the body-started `IO.Ref` and wrapper only when
   `request.bodySource.isSome` and preserving started-body/replay/redirect rules.
 - **HTTP/1.1 pool and request dispatch.** `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean`
-  adds inline `H1Pool.acquire` and `release` fast paths for an open pool with an idle slot or
-  under-capacity growth when there are no queued waiters, pending actor commands, or in-flight
-  actor work; queueing, `pendingLimit` overflow typed `busy`, cancelled waiters, `closing` /
-  `closed`, drain, non-reusable close, and pending-command ordering keep the actor fallback.
-  `opening` reservation accounting, `actorBusy`, and `closePreparing` make close wait for
-  in-flight opens and late connections before resolving; release no longer allocates a stop
-  task when no waiter is assigned. `Client/Backend.lean` combines the H1 buffered
-  start/drain/close-on-error/reusable check into one `binding.runAsync` action
-  (`H1ExchangeOutcome`), and `Client/Stream.lean` combines the H1 await drain/close/reusable
-  check into one action (`H1AwaitOutcome`).
+  adds an inline `H1Pool.acquire` fast path that applies when the pool is open with no pending
+  commands, no `actorBusy`, and no queued waiters, and either claims an idle slot directly or
+  reserves an opening (`slots.size + opening < maxConnections`) through the owner-lane open
+  path. `H1Pool.release`'s inline fast path applies when `keep=true` and the pool is open with
+  no pending commands or `actorBusy`, directly handing the slot to the oldest live queued
+  waiter when one exists (creating a stop only for that handoff/lease) or marking the slot idle
+  when none. Queueing, `pendingLimit` overflow typed `busy`, cancelled waiters, `closing` /
+  `closed`, drain, non-reusable close, `keep=false`, `openNew` failures, and pending-command
+  ordering keep the actor fallback. `opening` reservation accounting, `actorBusy`, and
+  `closePreparing` make close wait for in-flight opens and late connections before resolving;
+  release no longer allocates a stop task when no waiter is assigned. `Client/Backend.lean`
+  combines the H1 buffered start/drain/close-on-error/reusable check into one `binding.runAsync`
+  action (`H1ExchangeOutcome`), and `Client/Stream.lean` combines the H1 await
+  drain/close/reusable check into one action (`H1AwaitOutcome`).
 - **HTTP/2 stream pulls.** `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean`
   replaces per-pull array copying with offset-based buffered-frame bookkeeping
   (`ActiveStream.rawDataOffset`, `LaneState.bufferOffset`, `activeRawPush`, `activeRawTake?`,
@@ -6270,28 +6274,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6261`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6265`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6262`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6266`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6263`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6267`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6264`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6268`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6265`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6269`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6266`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6270`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6267`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6271`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6417,54 +6421,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6337-6417`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6341-6421`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6337`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6341`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6356`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6360`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6375`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6379`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6380`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6384`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6390`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6394`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6391`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6395`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6341`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6345`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6346`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6350`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6349`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6353`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6386`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6390`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6387`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6391`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6406`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6410`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6412`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6416`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6415`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6419`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6416`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6420`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -6517,6 +6521,21 @@ deltas beyond the full recorded table.
   or profile claims are made, the **Client facade per-request performance investigation (LeanIn
   v0.26.1)** section remains the profile reference, and the wrapper `profile` mode is
   shape-covered only.
+- **Provenance after measurement.** The paired campaign's optimized worktree
+  `f7943cbf72b126f2ec15923365ac8f14750c9eb4` contained the client code at revision
+  `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`. After that measured tree, final HEAD client code
+  also includes commit `5d4703231bf5c7fe1eb2bdc53c5dc0e029bc5e76` (late-open close-error
+  preservation in `H1Pool.lean`, no measured fast-path change), together with subsequent
+  documentation and contract commits; measurements in this section were not re-run for
+  `5d47032`.
+- **D4 limitation - late-open close errors.** In `H1Pool.openLeaseAsync` late-open `.closing`
+  branch (`packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:407-413`, commit
+  `5d47032`), `closeConnectionAsync`'s `Option Error` is bound and `recordCloseError` is called
+  before `releaseOpening`/`finishCloseIfReady`, so pending close waiters observe failed late
+  closes. Because the public `TransportLeanin.Client` surface cannot inject a failing
+  `Connection`/`Link` close deterministically, this failure path has no dedicated injectable
+  public contract row and is covered by focused source review and typecheck plus the normal-path
+  `CF22`/`CF23` clean-close/no-leak/typed assertions; no test seam was added.
 - Re-measure this section when the client facade, `TransportLeanin.Pool`, `Exchange`, `Http/*`,
   the LeanIn runtime or pin, the peer, or the client benchmark/investigation scripts change.
   The paired wrapper and its shape contract are the preferred re-measurement and regression

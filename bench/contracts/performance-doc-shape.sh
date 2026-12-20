@@ -5502,7 +5502,7 @@ pairing-canonical@@@Canonical mode ran one paired round with base then optimized
 pairing-timing@@@Timing mode ran three paired rounds alternating base -> optimized in round 1, optimized -> base in round 2, and base -> optimized in round 3 (`--rounds 3 --warmup-seconds 1 --measure-seconds 2`, native compiled drivers)
 pairing-load@@@Canonical `cfab-meta` records load `8.92 -> 14.16`; the raw canonical `cperf` rows span load `5.20` to `14.54` on base and `6.47` to `41.32` on optimized
 pairing-timing-load@@@The timing `cfab-meta` load values are shown per row in the table below and in `paired/timing-*.out` (overall range `4.24` to `12.16`).
-pairing-profile@@@Native `profile` mode was optional and was not run for this campaign: no paired `profile` rows or profile claims are made here; the **Client facade per-request performance investigation (LeanIn v0.26.1)** section remains the profile reference, and the wrapper's `profile` mode is covered only by its shape contract.
+pairing-profile@@@Native `profile` mode was optional and was not run for this campaign; no paired profile rows or profile claims are made, the **Client facade per-request performance investigation (LeanIn v0.26.1)** section remains the profile reference, and the wrapper `profile` mode is shape-covered only.
 ratio-multiplier-native@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; `1.000 = parity`): construction is optimized/base, computed as median optimized / median base.
 ratio-multiplier-canonical@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 cmd-canonical-wrapper@@@run-client-fastpath-ab.sh canonical
@@ -5534,8 +5534,9 @@ fast-h2-fallback@@@requests with `bodySource` or stream/handle kinds keep the ex
 fast-h2-wake@@@`notifyWorkState`/`fireWake` merge command enqueue and state/wake updates under one lock while preserving the `waitRead` / `readStop?` / `notifyWork` cancellation ordering exactly
 fast-h2-actions@@@`performActionsListFrom` coalesces consecutive byte-identical frame writes and flushes at `.publish` and error boundaries
 fast-policy@@@`observeRequestBody?`, allocating the body-started `IO.Ref` and wrapper only when `request.bodySource.isSome`
-fast-h1-pool@@@adds inline `H1Pool.acquire` and `release` fast paths for an open pool with an idle slot or under-capacity growth when there are no queued waiters, pending actor commands, or in-flight actor work
-fast-h1-fallback@@@queueing, `pendingLimit` overflow typed `busy`, cancelled waiters, `closing` / `closed`, drain, non-reusable close, and pending-command ordering keep the actor fallback
+fast-h1-pool@@@adds an inline `H1Pool.acquire` fast path that applies when the pool is open with no pending commands, no `actorBusy`, and no queued waiters, and either claims an idle slot directly or reserves an opening (`slots.size + opening < maxConnections`) through the owner-lane open path
+fast-h1-release@@@`H1Pool.release`'s inline fast path applies when `keep=true` and the pool is open with no pending commands or `actorBusy`, directly handing the slot to the oldest live queued waiter when one exists (creating a stop only for that handoff/lease) or marking the slot idle when none.
+fast-h1-fallback@@@Queueing, `pendingLimit` overflow typed `busy`, cancelled waiters, `closing` / `closed`, drain, non-reusable close, `keep=false`, `openNew` failures, and pending-command ordering keep the actor fallback.
 fast-h1-close@@@`opening` reservation accounting, `actorBusy`, and `closePreparing` make close wait for in-flight opens and late connections before resolving
 fast-h1-backend@@@`Client/Backend.lean` combines the H1 buffered start/drain/close-on-error/reusable check into one `binding.runAsync` action (`H1ExchangeOutcome`)
 fast-h1-stream@@@`Client/Stream.lean` combines the H1 await drain/close/reusable check into one action (`H1AwaitOutcome`)
@@ -5589,6 +5590,8 @@ limit-wrapper@@@The paired wrapper and its shape contract are the preferred re-m
 limit-interpreted@@@Interpreted canonical `cperf` rows use `lake env lean --run` and their `client_cpu_s` includes process startup and driver elaboration, so it is not per-request CPU; native compiled rows are the per-request timing evidence
 limit-enomem@@@`h2` `handshake` `cold` native timing failed with `ENOMEM (-12)` under load and `handshake` `reuse` was not completed
 limit-final-only@@@`h2` `subscription` and `h1` `handshake` native rows are final-only unpaired with no baseline native row
+provenance-after@@@**Provenance after measurement.** The paired campaign's optimized worktree `f7943cbf72b126f2ec15923365ac8f14750c9eb4` contained the client code at revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`. After that measured tree, final HEAD client code also includes commit `5d4703231bf5c7fe1eb2bdc53c5dc0e029bc5e76` (late-open close-error preservation in `H1Pool.lean`, no measured fast-path change), together with subsequent documentation and contract commits; measurements in this section were not re-run for `5d47032`.
+d4-limitation@@@**D4 limitation - late-open close errors.** In `H1Pool.openLeaseAsync` late-open `.closing` branch (`packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:407-413`, commit `5d47032`), `closeConnectionAsync`'s `Option Error` is bound and `recordCloseError` is called before `releaseOpening`/`finishCloseIfReady`, so pending close waiters observe failed late closes. Because the public `TransportLeanin.Client` surface cannot inject a failing `Connection`/`Link` close deterministically, this failure path has no dedicated injectable public contract row and is covered by focused source review and typecheck plus the normal-path `CF22`/`CF23` clean-close/no-leak/typed assertions; no test seam was added.
 limit-duplex@@@Duplex rows are excluded from the headline, `#211` remains untouched, and `lean-client-n4`/`n8` H2 duplex is refused by the wrapper
 cadence@@@Re-measure this section when the client facade, `TransportLeanin.Pool`, `Exchange`, `Http/*`, the LeanIn runtime or pin, the peer, or the client benchmark/investigation scripts change
 cadence-later@@@a later reference-instance run will be recorded separately and does not replace these workstation rows without its own recorded construction
@@ -5973,6 +5976,14 @@ s5_control_tmp="$(mktemp -d)"
 s5_control_fail=0
 s5_control_clean="$s5_control_tmp/clean.md"
 cp -- "$doc" "$s5_control_clean"
+s5_first_native_ref="$(awk '
+  /^Every native summary citation below/ {on=1}
+  on && match($0,/docs\/PERFORMANCE\.md:[0-9]+/) {
+    print substr($0,RSTART+length("docs/PERFORMANCE.md:"),RLENGTH-length("docs/PERFORMANCE.md:"))
+    exit
+  }
+' "$doc")"
+s5_wrong_target_ref="$((s5_first_native_ref + 1))"
 s5_control_check() {
   local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
   if [ "$expect" = "dirty-fail" ]; then
@@ -6015,6 +6026,15 @@ s5_control_check missing-raw-path s5_check_facts "$s5_control_tmp/dirty-raw.md" 
 # Missing corrected execution/provenance fact.
 sed 's#execution=interpreted#execution=native#' "$doc" >"$s5_control_tmp/dirty-command-fact.md"
 s5_control_check missing-command-fact s5_check_facts "$s5_control_tmp/dirty-command-fact.md" "$s5_control_clean" dirty-fail
+# Missing/wrong precision-correction facts: H1Pool guard split, profile claim, provenance, D4.
+sed 's#adds an inline `H1Pool.acquire` fast path that applies#adds inline `H1Pool.acquire` and `release` fast paths for an open pool with an idle slot or#' "$doc" >"$s5_control_tmp/dirty-h1pool-fact.md"
+s5_control_check wrong-h1pool-acquire-fact s5_check_facts "$s5_control_tmp/dirty-h1pool-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no paired profile rows#paired profile rows#' "$doc" >"$s5_control_tmp/dirty-profile-fact.md"
+s5_control_check missing-no-profile-claim s5_check_facts "$s5_control_tmp/dirty-profile-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no measured fast-path change#synthetic provenance change#' "$doc" >"$s5_control_tmp/dirty-provenance-fact.md"
+s5_control_check missing-provenance-after-fact s5_check_facts "$s5_control_tmp/dirty-provenance-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no test seam was added#a test seam was added#' "$doc" >"$s5_control_tmp/dirty-d4-fact.md"
+s5_control_check missing-d4-limitation-fact s5_check_facts "$s5_control_tmp/dirty-d4-fact.md" "$s5_control_clean" dirty-fail
 # Missing D1 correction fact.
 sed 's#28 `PASS` / 2 `FAIL`#99 `PASS` / 0 `FAIL`#' "$doc" >"$s5_control_tmp/dirty-d1.md"
 s5_control_check missing-d1-correction s5_check_facts "$s5_control_tmp/dirty-d1.md" "$s5_control_clean" dirty-fail
@@ -6062,12 +6082,12 @@ awk 'index($0,"lean-standalone` h1 bodyless c1 mcdefault m1") > 0 && !done {gsub
 s5_control_check changed-native-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-native-ratio-cell.md" "$s5_control_clean" dirty-fail
 awk '/^\| `lean-client-n1` \| h1 \| bodyless \| default \| 1 \| 8 \| none \|/ && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-canonical-ratio-cell.md"
 s5_control_check changed-canonical-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-canonical-ratio-cell.md" "$s5_control_clean" dirty-fail
-# Round-2 traceability negative controls.
-sed 's#docs/PERFORMANCE.md:6261#removed-reference#' "$doc" >"$s5_control_tmp/dirty-deleted-ref.md"
+# Round-2 traceability negative controls (line refs derived from the current document).
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#removed-reference#" "$doc" >"$s5_control_tmp/dirty-deleted-ref.md"
 s5_control_check deleted-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-deleted-ref.md" "$s5_control_clean" dirty-fail
-sed 's#docs/PERFORMANCE.md:6261#docs/PERFORMANCE.md:9999#' "$doc" >"$s5_control_tmp/dirty-wrong-line-ref.md"
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#docs/PERFORMANCE.md:9999#" "$doc" >"$s5_control_tmp/dirty-wrong-line-ref.md"
 s5_control_check wrong-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-wrong-line-ref.md" "$s5_control_clean" dirty-fail
-sed 's#docs/PERFORMANCE.md:6261#docs/PERFORMANCE.md:6262#' "$doc" >"$s5_control_tmp/dirty-wrong-row-target.md"
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#docs/PERFORMANCE.md:${s5_wrong_target_ref}#" "$doc" >"$s5_control_tmp/dirty-wrong-row-target.md"
 s5_control_check wrong-summary-row-target s5_check_traceability "$s5_control_tmp/dirty-wrong-row-target.md" "$s5_control_clean" dirty-fail
 sed 's#timing-lean-standalone-h1-bodyless.out#removed.out#' "$doc" >"$s5_control_tmp/dirty-missing-raw-filename.md"
 s5_control_check missing-summary-raw-filename s5_check_traceability "$s5_control_tmp/dirty-missing-raw-filename.md" "$s5_control_clean" dirty-fail
