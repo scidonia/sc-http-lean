@@ -1,6 +1,6 @@
 # http-server-leanin
 
-The HTTP/1.1 and h2c server adapter over LeanIn's runtime. `HttpServerLeanin.serve` and
+The HTTP/1.1 and h2c server adapter over LeanIn's runtime. `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` and
 `serveH1CarrierGroupPinnedStreamingUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies an executor,
 its own handler context, the carrier count and the address, the group starts one dedicated worker
 per carrier, and the package starts no loop or executor; the group (including `serveH1CarrierGroupQueuedBuffered`
@@ -806,10 +806,10 @@ field-line bound, automatic and application `100-continue`, streamed request and
 and status/body policy, refusals and handler failure mapping, public reader/writer operation
 errors and writer status, raw response-head interpolation, and repeated bodyless keep-alive
 responses with a body-bearing control; the H1 shared fast-path contract drives the public
-`HttpServerLeanin.serveShared` route over check-owned loopback, pinning the bodyless request
+`HttpServerLeanin.serveH1SinglePinnedBuffered` route over check-owned loopback, pinning the bodyless request
 reader, exact-length and unknown-length response bodies, bodyless and `HEAD` responses,
 `Content-Length` refusal, and the connection-reuse policy; the H1 shared-loop check drives the
-public `HttpServerLeanin.serveShared` route over check-owned loopback, pinning multi-request
+public `HttpServerLeanin.serveH1SinglePinnedBuffered` route over check-owned loopback, pinning multi-request
 keep-alive reuse across bodyless, fixed-length and chunked requests with an explicit
 `Connection: close` response and follow-up, the head, framing, fixed-body and chunked-trailer
 refusal paths with a same-run valid control, per-connection failure containment and a throwing
@@ -863,7 +863,7 @@ fast-path adoption contract drives the public `Runtime.Pinned.start`/`startOn`/`
 `startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared` entry with loopback client
 streaming over a check-owned peer, the public `Task.Async.currentOwnerLane?`/`worker?`
 observations on live carriers, synthetic and compiled ownerless contexts, and the qualifying
-`HttpServerLeanin.serveShared` direct-op counts (`Io.CarrierLoop.directOpCounts`) with a same-run
+`HttpServerLeanin.serveH1SinglePinnedBuffered` direct-op counts (`Io.CarrierLoop.directOpCounts`) with a same-run
 non-direct connection control; the
 dispatch contracts under
 `check/contracts/` each bind
