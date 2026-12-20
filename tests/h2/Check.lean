@@ -1,5 +1,7 @@
 /-
-  HTTP/2 codec behavior checks, through the public `Http.H2.Codec` entry points only.
+  HTTP/2 codec behavior checks, through the public `Http.H2.Codec` entry points, and pure-core
+  octet conversion, request-head, request-target and response-head checks through the public
+  `Http.H2` entry points.
 
   Actor: an HTTP/2 peer that frames bytes and compresses header blocks. These are pure value
   checks over `ByteArray`: no socket, clock, random source, or other external system is
@@ -40,7 +42,10 @@
     nix develop "path:$PWD" -c lake env lean --run tests/h2/Check.lean
 -/
 import Http.H2.Codec
+import Http.H2
 
+open Http.H2
+open Http.H2.Server
 open Http.H2.Codec
 open Http.H2.Codec.Hpack
 
@@ -117,6 +122,9 @@ def field (name value : String) : HeaderField :=
 
 def fieldBytes (name value : ByteArray) : HeaderField :=
   ⟨name, value⟩
+
+def fieldRaw (name : String) (value : ByteArray) : HeaderField :=
+  ⟨ascii name, value⟩
 
 /-- This check's own decode bound: the header-list limit given to `hpackDecode` and the
 output limit given to direct Huffman decodes. The codec has no default; a consumer passes
@@ -758,6 +766,317 @@ def checkSettings : IO Bool := do
       | .error _ => false)) && ok
   pure ok
 
+/-! ## Octet conversion and stored octets -/
+
+def checkOctetCarrier : IO Bool := do
+  let mut ok := true
+  let asciiText := "GET /a?b=1"
+  let asciiBytes := ascii asciiText
+  let asciiCarrier := Http.H2.octetCarrier asciiBytes
+  ok := (← checkTrue "an ASCII octet carrier is its text" (asciiCarrier == asciiText)) && ok
+  ok := (← checkBytes "an ASCII carrier round-trips through storedOctets"
+    (Http.H2.storedOctets asciiCarrier) asciiBytes) && ok
+  let octets := hexOf [0x00, 0x41, 0x7F, 0x80, 0xA9, 0xC3, 0xFF]
+  let carrier := Http.H2.octetCarrier octets
+  ok := (← checkNat "an octet carrier has one character per octet"
+    carrier.length octets.size) && ok
+  ok := (← checkTrue "an obs-text octet becomes its own code point"
+    (carrier.toList.map (fun c => c.toNat) == octets.toList.map (fun b => b.toNat))) && ok
+  ok := (← checkBytes "an obs-text carrier round-trips through storedOctets"
+    (Http.H2.storedOctets carrier) octets) && ok
+  ok := (← checkTrue "the empty octet carrier is the empty string"
+    (Http.H2.octetCarrier ByteArray.empty == "")) && ok
+  ok := (← checkBytes "storedOctets truncates each non-ASCII code point to its low octet"
+    (Http.H2.storedOctets "éA中") (hexOf [0xE9, 0x41, 0x2D])) && ok
+  ok := (← checkBytes "storedOctets writes ASCII characters unchanged"
+    (Http.H2.storedOctets "x-y") (ascii "x-y")) && ok
+  pure ok
+
+/-! ## Request head validation -/
+
+def validRequestFields : Array HeaderField := #[
+  field ":method" "GET",
+  field ":scheme" "https",
+  field ":authority" "example.com",
+  field ":path" "/a?b=1"]
+
+def checkRequestHead : IO Bool := do
+  let mut ok := true
+  let rawValue := hexOf [0x80, 0xFF]
+  let fieldsWithRaw := validRequestFields.push (fieldRaw "x-raw" rawValue)
+  match parseRequestHead fieldsWithRaw with
+  | .ok head =>
+    ok := (← checkTrue "a valid request head maps its pseudo fields"
+      (head.method == .get && head.scheme == "https"
+        && head.authority == "example.com" && head.path == "/a?b=1")) && ok
+    ok := (← checkTrue "a regular request field keeps its obs-text carrier"
+      (head.headers.size == 1
+        && (match head.headers[0]? with
+            | some h => h.value == Http.H2.octetCarrier rawValue
+            | none => false))) && ok
+  | .error e => ok := (← fail "a valid request head maps its pseudo fields" (reprStr e)) && ok
+  match parseRequestHead (validRequestFields.push (field "te" " TRAILERS , trailers ")) with
+  | .ok head =>
+    ok := (← checkTrue "a te field carrying only trailers is accepted" (head.headers.size == 1)) && ok
+  | .error e => ok := (← fail "a te field carrying only trailers is accepted" (reprStr e)) && ok
+  match parseRequestHead #[field ":method" "CONNECT", field ":authority" "example.com:443"] with
+  | .ok head =>
+    ok := (← checkTrue "a CONNECT request keeps its authority and omits scheme and path"
+      (head.method.toString == "CONNECT" && head.scheme == ""
+        && head.authority == "example.com:443" && head.path == "")) && ok
+  | .error e => ok := (← fail "a CONNECT request keeps its authority" (reprStr e)) && ok
+  ok := (← checkError "a request without :method is refused"
+    (parseRequestHead #[field ":scheme" "https", field ":authority" "example.com",
+      field ":path" "/"])
+    (ServerError.requestHead (.missingPseudo ":method"))) && ok
+  ok := (← checkError "a request without :scheme is refused"
+    (parseRequestHead #[field ":method" "GET", field ":authority" "example.com",
+      field ":path" "/"])
+    (ServerError.requestHead (.missingPseudo ":scheme"))) && ok
+  ok := (← checkError "a request without :authority is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https", field ":path" "/"])
+    (ServerError.requestHead (.missingPseudo ":authority"))) && ok
+  ok := (← checkError "a request without :path is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com"])
+    (ServerError.requestHead (.missingPseudo ":path"))) && ok
+  ok := (← checkError "a duplicate :method is refused"
+    (parseRequestHead #[field ":method" "GET", field ":method" "POST"])
+    (ServerError.requestHead (.duplicatePseudo ":method"))) && ok
+  ok := (← checkError "a duplicate :scheme is refused"
+    (parseRequestHead (validRequestFields.push (field ":scheme" "http")))
+    (ServerError.requestHead (.duplicatePseudo ":scheme"))) && ok
+  ok := (← checkError "a pseudo field after a regular field is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field "x-a" "1", field ":path" "/"])
+    (ServerError.requestHead (.pseudoAfterRegular ":path"))) && ok
+  ok := (← checkError "an unknown pseudo field is refused"
+    (parseRequestHead #[field ":method" "GET", field ":foo" "x"])
+    (ServerError.requestHead (.unknownPseudo ":foo"))) && ok
+  ok := (← checkError "a CONNECT request with :scheme is refused"
+    (parseRequestHead #[field ":method" "CONNECT", field ":scheme" "https",
+      field ":authority" "example.com"])
+    (ServerError.requestHead (.forbiddenPseudo ":scheme"))) && ok
+  ok := (← checkError "a CONNECT request with :path is refused"
+    (parseRequestHead #[field ":method" "CONNECT", field ":path" "/",
+      field ":authority" "example.com"])
+    (ServerError.requestHead (.forbiddenPseudo ":path"))) && ok
+  ok := (← checkError "a CONNECT request without :authority is refused"
+    (parseRequestHead #[field ":method" "CONNECT"])
+    (ServerError.requestHead (.missingPseudo ":authority"))) && ok
+  ok := (← checkError "an empty :method is refused"
+    (parseRequestHead #[field ":method" "", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.emptyPseudo ":method"))) && ok
+  ok := (← checkError "an empty :scheme is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.emptyPseudo ":scheme"))) && ok
+  ok := (← checkError "an empty :authority is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "", field ":path" "/"])
+    (ServerError.requestHead (.emptyPseudo ":authority"))) && ok
+  ok := (← checkError "an empty :path is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" ""])
+    (ServerError.requestHead (.emptyPseudo ":path"))) && ok
+  ok := (← checkError "an invalid method is refused"
+    (parseRequestHead #[field ":method" "BAD METHOD", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.invalidMethod "BAD METHOD"))) && ok
+  ok := (← checkError "an invalid scheme is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "1https",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.invalidScheme "1https"))) && ok
+  let rawScheme := ascii "htt" ++ hexOf [0xE9]
+  ok := (← checkError "a non-ASCII scheme is refused with its carrier value"
+    (parseRequestHead #[field ":method" "GET", fieldRaw ":scheme" rawScheme,
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.invalidScheme (Http.H2.octetCarrier rawScheme)))) && ok
+  ok := (← checkError "an invalid authority is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "bad host", field ":path" "/"])
+    (ServerError.requestHead (.invalidAuthority "bad host"))) && ok
+  ok := (← checkError "a path not starting with a slash is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "relative"])
+    (ServerError.requestHead (.invalidPath "relative"))) && ok
+  ok := (← checkError "a star path outside OPTIONS is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "*"])
+    (ServerError.requestHead (.invalidPath "*"))) && ok
+  ok := (← checkError "a fragment octet in :path is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "/a#b"])
+    (ServerError.requestHead (.invalidPath "/a#b"))) && ok
+  ok := (← checkError "an uppercase regular field name is refused"
+    (parseRequestHead (validRequestFields.push (field "X-Test" "1")))
+    (ServerError.requestHead (.uppercaseFieldName "X-Test"))) && ok
+  for name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding",
+      "upgrade"] do
+    ok := (← checkError s!"the connection-specific field {name} is refused"
+      (parseRequestHead (validRequestFields.push (field name "x")))
+      (ServerError.requestHead (.connectionSpecificHeader name))) && ok
+  ok := (← checkError "uppercase is refused before a connection-specific name"
+    (parseRequestHead (validRequestFields.push (field "Connection" "close")))
+    (ServerError.requestHead (.uppercaseFieldName "Connection"))) && ok
+  ok := (← checkError "a connection-specific name is refused before header validation"
+    (parseRequestHead (validRequestFields.push (fieldRaw "connection" (hexOf [0x7F]))))
+    (ServerError.requestHead (.connectionSpecificHeader "connection"))) && ok
+  ok := (← checkError "a te value other than trailers is refused"
+    (parseRequestHead (validRequestFields.push (field "te" "trailers, gzip")))
+    (ServerError.requestHead (.teNotTrailers "trailers, gzip"))) && ok
+  ok := (← checkError "an empty te value is refused"
+    (parseRequestHead (validRequestFields.push (field "te" "")))
+    (ServerError.requestHead (.teNotTrailers ""))) && ok
+  ok := (← checkError "the te rule is checked before header validation"
+    (parseRequestHead (validRequestFields.push (fieldRaw "te" (hexOf [0x7F]))))
+    (ServerError.requestHead (.teNotTrailers (Http.H2.octetCarrier (hexOf [0x7F]))))) && ok
+  ok := (← checkError "a regular field that cannot form a Header is refused"
+    (parseRequestHead (validRequestFields.push (fieldRaw "x-bad" (hexOf [0x7F]))))
+    (ServerError.protocol (.invalidHeader (.controlInValue "x-bad")))) && ok
+  ok := (← checkTrue "a valid trailers block keeps its regular fields"
+    (match parseRequestTrailers #[field "x-trailer" "v"] with
+     | .ok trailers =>
+       trailers.size == 1 && (match trailers[0]? with
+         | some h => h.name == "x-trailer" && h.value == "v"
+         | none => false)
+     | .error _ => false)) && ok
+  ok := (← checkError "a pseudo field in request trailers is refused"
+    (parseRequestTrailers #[field ":path" "/"])
+    (ServerError.protocol (.invalidPseudoField ":path"))) && ok
+  pure ok
+
+/-! ## Request fields and request-target validation -/
+
+def mkGet (scheme host path : String) : Http.Request :=
+  { method := .get, url := { scheme := scheme, host := host, path := path } }
+
+def checkRequestTarget : IO Bool := do
+  let mut ok := true
+  ok := (← checkTrue "an origin-form request target is accepted"
+    (match Http.H2.validateRequestTarget (mkGet "https" "example.com" "/a?b=1") with
+     | .ok () => true
+     | .error _ => false)) && ok
+  ok := (← checkError "a request URL without a scheme is refused"
+    (Http.H2.validateRequestTarget (mkGet "" "example.com" "/"))
+    (ExchangeError.unsupportedRequest "the request URL has no scheme")) && ok
+  ok := (← checkError "a request URL without an authority is refused"
+    (Http.H2.validateRequestTarget (mkGet "https" "" "/"))
+    (ExchangeError.unsupportedRequest "the request URL has no authority")) && ok
+  ok := (← checkError "a request target that is not origin-form is refused"
+    (Http.H2.validateRequestTarget (mkGet "https" "example.com" "relative"))
+    (ExchangeError.unsupportedRequest
+      "the request target \"relative\" is not an origin-form path")) && ok
+  ok := (← checkError "a request target with a space is not writable"
+    (Http.H2.validateRequestTarget (mkGet "https" "example.com" "/a b"))
+    (ExchangeError.unsupportedRequest "the request target \"/a b\" is not writable")) && ok
+  ok := (← checkError "a request target with a fragment octet is not writable"
+    (Http.H2.validateRequestTarget (mkGet "https" "example.com" "/a#b"))
+    (ExchangeError.unsupportedRequest "the request target \"/a#b\" is not writable")) && ok
+  ok := (← checkError "a request authority with a control octet is refused"
+    (Http.H2.validateRequestTarget (mkGet "https" "bad\nhost" "/"))
+    (ExchangeError.unsupportedRequest
+      s!"the request authority is not writable: {reprStr (Http.HeaderError.controlInValue "Host")}")) && ok
+  pure ok
+
+def checkRequestFields : IO Bool := do
+  let mut ok := true
+  let rawValue := String.singleton (Char.ofNat 0xE9)
+  match Http.Header.of? "X-Value" "abc",
+      Http.Header.of? "Connection" "keep-alive",
+      Http.Header.of? "Host" "example.com",
+      Http.Header.of? "TE" "trailers",
+      Http.Header.of? "X-Raw" rawValue with
+  | .ok hv, .ok hc, .ok hh, .ok ht, .ok hr =>
+    let request : Http.Request :=
+      { method := .get
+        url := { scheme := "https", host := "example.com", path := "/p", query := .empty }
+        headers := #[hv, hc, hh, ht, hr] }
+    let expected : Array HeaderField := #[
+      field ":method" "GET",
+      field ":scheme" "https",
+      field ":authority" "example.com",
+      field ":path" "/p",
+      field "x-value" "abc",
+      fieldRaw "x-raw" (hexOf [0xE9])]
+    ok := (← checkFields "requestFields keeps pseudo fields and permitted regular fields"
+      (Http.H2.requestFields request) expected) && ok
+  | _, _, _, _, _ =>
+    ok := (← fail "requestFields keeps pseudo fields and permitted regular fields"
+      "the test headers did not construct") && ok
+  pure ok
+
+/-! ## Response head encoding -/
+
+def checkResponseHeadEncoding : IO Bool := do
+  let mut ok := true
+  let rawValue := String.singleton (Char.ofNat 0xE9)
+  match Http.Header.of? "Content-Type" "text/plain",
+      Http.Header.of? "Connection" "close",
+      Http.Header.of? "X-Custom" "café",
+      Http.Header.of? "X-Raw" rawValue with
+  | .ok hct, .ok hconn, .ok hcustom, .ok hraw =>
+    let block := encodeResponseHead ({ code := 200 } : Http.Status) #[hct, hconn, hcustom, hraw]
+    let expectedFields : Array HeaderField := #[
+      field ":status" "200",
+      field "content-type" "text/plain",
+      fieldRaw "x-custom" (hexOf [0x63, 0x61, 0x66, 0xE9]),
+      fieldRaw "x-raw" (hexOf [0xE9])]
+    let expected := (encodeHeaderList expectedFields DynamicTable.empty
+      .withoutIndexing false).1
+    ok := (← checkBytes "encodeResponseHead lowercases names, omits connection fields, and keeps octet values"
+      block expected) && ok
+  | _, _, _, _ =>
+    ok := (← fail "encodeResponseHead lowercases names, omits connection fields, and keeps octet values"
+      "the test headers did not construct") && ok
+  pure ok
+
+/-! ## Stream response head and trailers parsing -/
+
+def checkStreamResponseParsing : IO Bool := do
+  let mut ok := true
+  let rawStatus := hexOf [0x80]
+  ok := (← checkError "a status value outside three decimal digits is refused"
+    (parseHead #[field ":status" "20a"])
+    (ProtocolError.invalidStatus "20a")) && ok
+  ok := (← checkError "a status value with an obs-text octet is refused with its carrier"
+    (parseHead #[fieldRaw ":status" rawStatus])
+    (ProtocolError.invalidStatus (Http.H2.octetCarrier rawStatus))) && ok
+  ok := (← checkError "a response pseudo field other than :status is refused"
+    (parseHead #[field ":path" "/"])
+    (ProtocolError.invalidPseudoField ":path")) && ok
+  ok := (← checkError "a pseudo field after a regular response field is refused"
+    (parseHead #[field "content-type" "text/plain", field ":status" "200"])
+    (ProtocolError.invalidPseudoField ":status")) && ok
+  ok := (← checkError "a response head without :status is refused"
+    (parseHead #[field "content-type" "text/plain"])
+    ProtocolError.missingStatus) && ok
+  ok := (← checkError "an invalid response header field is refused"
+    (parseHead #[field ":status" "200", fieldRaw "x-bad" (hexOf [0x7F])])
+    (ProtocolError.invalidHeader (.controlInValue "x-bad"))) && ok
+  ok := (← checkTrue "a response head keeps its status and regular fields"
+    (match parseHead #[field ":status" "200",
+        fieldRaw "x-raw" (hexOf [0x80, 0xFF])] with
+     | .ok (status, headers) =>
+       status == ({ code := 200 } : Http.Status) && headers.size == 1
+         && (match headers[0]? with
+             | some h => h.name == "x-raw"
+               && h.value == Http.H2.octetCarrier (hexOf [0x80, 0xFF])
+             | none => false)
+     | .error _ => false)) && ok
+  ok := (← checkTrue "response trailers accept regular fields"
+    (match parseTrailers #[field "x-trailer" "v"] with
+     | .ok trailers =>
+       trailers.size == 1 && (match trailers[0]? with
+         | some h => h.name == "x-trailer" && h.value == "v"
+         | none => false)
+     | .error _ => false)) && ok
+  ok := (← checkError "response trailers refuse a pseudo field"
+    (parseTrailers #[field ":path" "/"])
+    (ProtocolError.invalidPseudoField ":path")) && ok
+  pure ok
+
 end H2Check
 
 open H2Check
@@ -777,6 +1096,12 @@ def main : IO Unit := do
   allOk := (← checkWireTypeAliases) && allOk
   allOk := (← checkFrameLimits) && allOk
   allOk := (← checkSettings) && allOk
+  allOk := (← checkOctetCarrier) && allOk
+  allOk := (← checkRequestHead) && allOk
+  allOk := (← checkRequestTarget) && allOk
+  allOk := (← checkRequestFields) && allOk
+  allOk := (← checkResponseHeadEncoding) && allOk
+  allOk := (← checkStreamResponseParsing) && allOk
   if allOk then
     IO.println "http/2 codec check: all assertions passed"
   else

@@ -74,6 +74,7 @@
 import Http.H2.Connection
 import Http.H2.Exchange
 import Http.H2.Stream
+import Http.H2.Codec.Bytes.Octets
 
 namespace Http.H2
 namespace Server
@@ -221,77 +222,118 @@ def acceptClientHandshake (server : ServerSettings) (preface : ByteArray)
 
 /-! ## Request head decoding -/
 
-/-- Whether a field name bytes carrier carries an ASCII uppercase letter. -/
-private def hasUppercase (name : String) : Bool :=
-  name.toList.any fun c =>
-    let n := c.toNat
-    65 ≤ n && n ≤ 90
+/-- Whether a field name's octets carry an ASCII uppercase letter. -/
+private def hasUppercase (name : ByteArray) : Bool :=
+  Id.run do
+    for i in [:name.size] do
+      let n := (name.get! i).toNat
+      if 65 ≤ n && n ≤ 90 then
+        return true
+    return false
 
 /-- The connection-specific fields RFC 9113 §8.2.2 forbids in a request. -/
-private def connectionSpecific (name : String) : Bool :=
-  match name with
-  | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-  | "upgrade" => true
-  | _ => false
+private def connectionSpecific (name : ByteArray) : Bool :=
+  Codec.Bytes.equalsAscii name "connection"
+    || Codec.Bytes.equalsAscii name "keep-alive"
+    || Codec.Bytes.equalsAscii name "proxy-connection"
+    || Codec.Bytes.equalsAscii name "transfer-encoding"
+    || Codec.Bytes.equalsAscii name "upgrade"
+
+/-- Whether a byte is ASCII whitespace as `String.trimAscii` defines it. -/
+private def isAsciiWhitespaceByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
+  n == 0x20 || n == 0x09 || n == 0x0D || n == 0x0A
 
 /-- Whether a `te` field value is a comma-separated list whose every member is `trailers`, the only
 value RFC 9113 §8.2.2 permits. -/
-private def onlyTrailers (value : String) : Bool :=
-  let parts := value.splitOn ","
-  !parts.isEmpty && parts.all fun part => part.trimAscii.toString.toLower == "trailers"
+private def onlyTrailers (value : ByteArray) : Bool :=
+  Id.run do
+    let n := value.size
+    let mut partStart := 0
+    let mut ok := true
+    for i in [:n + 1] do
+      if ok && (i == n || value.get! i == 0x2C) then
+        let mut start := partStart
+        let mut stop := i
+        while start < stop && isAsciiWhitespaceByte (value.get! start) do
+          start := start + 1
+        while stop > start && isAsciiWhitespaceByte (value.get! (stop - 1)) do
+          stop := stop - 1
+        if !Codec.Bytes.equalsAsciiIgnoreCaseRange value start stop "trailers" then
+          ok := false
+        partStart := i + 1
+    return ok
 
 /-- Check one regular request field against the HTTP/2 rules and build its `Http.Header`. -/
 private def parseRegularField (field : Codec.Hpack.HeaderField) :
     Except ServerError Http.Header := do
-  let name := octetCarrier field.name
-  let value := octetCarrier field.value
-  if hasUppercase name then
-    throw (.requestHead (.uppercaseFieldName name))
-  else if connectionSpecific name then
-    throw (.requestHead (.connectionSpecificHeader name))
-  else if name == "te" && !onlyTrailers value then
-    throw (.requestHead (.teNotTrailers value))
+  if hasUppercase field.name then
+    throw (.requestHead (.uppercaseFieldName (octetCarrier field.name)))
+  else if connectionSpecific field.name then
+    throw (.requestHead (.connectionSpecificHeader (octetCarrier field.name)))
+  else if Codec.Bytes.equalsAscii field.name "te" && !onlyTrailers field.value then
+    throw (.requestHead (.teNotTrailers (octetCarrier field.value)))
   else
-    match Http.Header.of? name value with
+    match Http.Header.of? (octetCarrier field.name) (octetCarrier field.value) with
     | .error error => throw (.protocol (.invalidHeader error))
     | .ok header => pure header
 
 /-- Fetch one required pseudo-header field's nonempty value. -/
-private def requirePseudo (name : String) (value? : Option String) :
-    Except ServerError String :=
+private def requirePseudo (name : String) (value? : Option ByteArray) :
+    Except ServerError ByteArray :=
   match value? with
   | none => throw (.requestHead (.missingPseudo name))
   | some value =>
-    if value.isEmpty then throw (.requestHead (.emptyPseudo name))
+    if value.size == 0 then throw (.requestHead (.emptyPseudo name))
     else pure value
 
-/-- Whether a character is an ASCII letter. -/
-private def isAsciiAlpha (c : Char) : Bool :=
-  let n := c.toNat
+/-- Whether a byte is an ASCII letter. -/
+private def isAsciiAlphaByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
   (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
 
+/-- Whether a byte is an ASCII decimal digit. -/
+private def isDecimalByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
+  48 ≤ n && n ≤ 57
+
 /-- Whether a `:scheme` value is a nonempty RFC 3986 scheme. -/
-private def validScheme (value : String) : Bool :=
-  match value.toList with
-  | [] => false
-  | first :: rest =>
-    isAsciiAlpha first && rest.all fun c =>
-      isAsciiAlpha c || Http.isDecimalDigit c || c == '+' || c == '-' || c == '.'
+private def validScheme (value : ByteArray) : Bool :=
+  if value.size == 0 then false
+  else if !isAsciiAlphaByte (value.get! 0) then false
+  else
+    Id.run do
+      for i in [:value.size] do
+        if i != 0 then
+          let b := value.get! i
+          let n := b.toNat
+          if !(isAsciiAlphaByte b || isDecimalByte b
+              || n == 0x2B || n == 0x2D || n == 0x2E) then
+            return false
+      return true
 
 /-- Whether an `:authority` value is nonempty visible ASCII. -/
-private def validAuthority (value : String) : Bool :=
-  !value.isEmpty && value.toList.all fun c =>
-    let n := c.toNat
-    0x21 ≤ n && n ≤ 0x7E
+private def validAuthority (value : ByteArray) : Bool :=
+  if value.size == 0 then false
+  else
+    Id.run do
+      for i in [:value.size] do
+        let n := (value.get! i).toNat
+        if n < 0x21 || n > 0x7E then return false
+      return true
 
 /-- Whether a `:path` value is an origin-form target (or `*` for OPTIONS only). -/
-private def validPath (methodText value : String) : Bool :=
-  if value == "*" then
+private def validPath (methodText : String) (value : ByteArray) : Bool :=
+  if Codec.Bytes.equalsAscii value "*" then
     methodText == "OPTIONS"
+  else if !Codec.Bytes.startsWithByte value 0x2F then
+    false
   else
-    value.startsWith "/" && value.toList.all fun c =>
-      let n := c.toNat
-      0x21 ≤ n && n ≤ 0x7E && c != '#'
+    Id.run do
+      for i in [:value.size] do
+        let n := (value.get! i).toNat
+        if n < 0x21 || n > 0x7E || n == 0x23 then return false
+      return true
 
 /-- Decode a request head from a decoded HPACK field list. Pseudo-header fields must come first,
 each at most once, and only `:method`, `:scheme`, `:authority`, and `:path` are defined for
@@ -301,34 +343,34 @@ of RFC 9113 §8.2 and preserve their wire order and octets. -/
 def parseRequestHead (fields : Array Codec.Hpack.HeaderField) :
     Except ServerError RequestHead := do
   let mut method? : Option Http.Method := none
-  let mut scheme? : Option String := none
-  let mut authority? : Option String := none
-  let mut path? : Option String := none
+  let mut scheme? : Option ByteArray := none
+  let mut authority? : Option ByteArray := none
+  let mut path? : Option ByteArray := none
   let mut headers : Array Http.Header := #[]
   let mut regularStarted := false
   for field in fields do
-    let name := octetCarrier field.name
-    let value := octetCarrier field.value
-    if name.startsWith ":" then
+    let name := field.name
+    if Codec.Bytes.startsWithByte name 0x3A then
       if regularStarted then
-        throw (.requestHead (.pseudoAfterRegular name))
-      match name with
-      | ":method" =>
-        if method?.isSome then throw (.requestHead (.duplicatePseudo name))
-        if value.isEmpty then throw (.requestHead (.emptyPseudo name))
+        throw (.requestHead (.pseudoAfterRegular (octetCarrier name)))
+      if Codec.Bytes.equalsAscii name ":method" then
+        if method?.isSome then throw (.requestHead (.duplicatePseudo ":method"))
+        if field.value.size == 0 then throw (.requestHead (.emptyPseudo ":method"))
+        let value := octetCarrier field.value
         match Http.Method.ofString? value with
         | some method => method? := some method
         | none => throw (.requestHead (.invalidMethod value))
-      | ":scheme" =>
-        if scheme?.isSome then throw (.requestHead (.duplicatePseudo name))
-        scheme? := some value
-      | ":authority" =>
-        if authority?.isSome then throw (.requestHead (.duplicatePseudo name))
-        authority? := some value
-      | ":path" =>
-        if path?.isSome then throw (.requestHead (.duplicatePseudo name))
-        path? := some value
-      | _ => throw (.requestHead (.unknownPseudo name))
+      else if Codec.Bytes.equalsAscii name ":scheme" then
+        if scheme?.isSome then throw (.requestHead (.duplicatePseudo ":scheme"))
+        scheme? := some field.value
+      else if Codec.Bytes.equalsAscii name ":authority" then
+        if authority?.isSome then throw (.requestHead (.duplicatePseudo ":authority"))
+        authority? := some field.value
+      else if Codec.Bytes.equalsAscii name ":path" then
+        if path?.isSome then throw (.requestHead (.duplicatePseudo ":path"))
+        path? := some field.value
+      else
+        throw (.requestHead (.unknownPseudo (octetCarrier name)))
     else
       regularStarted := true
       headers := headers.push (← parseRegularField field)
@@ -340,21 +382,21 @@ def parseRequestHead (fields : Array Codec.Hpack.HeaderField) :
   if methodText == "CONNECT" then
     if scheme?.isSome then throw (.requestHead (.forbiddenPseudo ":scheme"))
     if path?.isSome then throw (.requestHead (.forbiddenPseudo ":path"))
-    let authority ← requirePseudo ":authority" authority?
-    if !validAuthority authority then
-      throw (.requestHead (.invalidAuthority authority))
-    pure { method, scheme := "", authority, path := "", headers }
+    let authorityBytes ← requirePseudo ":authority" authority?
+    if !validAuthority authorityBytes then
+      throw (.requestHead (.invalidAuthority (octetCarrier authorityBytes)))
+    pure { method, scheme := "", authority := octetCarrier authorityBytes, path := "", headers }
   else
-    let scheme ← requirePseudo ":scheme" scheme?
-    if !validScheme scheme then
-      throw (.requestHead (.invalidScheme scheme))
-    let authority ← requirePseudo ":authority" authority?
-    if !validAuthority authority then
-      throw (.requestHead (.invalidAuthority authority))
-    let path ← requirePseudo ":path" path?
-    if !validPath methodText path then
-      throw (.requestHead (.invalidPath path))
-    pure { method, scheme, authority, path, headers }
+    let schemeBytes ← requirePseudo ":scheme" scheme?
+    if !validScheme schemeBytes then
+      throw (.requestHead (.invalidScheme (octetCarrier schemeBytes)))
+    let authorityBytes ← requirePseudo ":authority" authority?
+    if !validAuthority authorityBytes then
+      throw (.requestHead (.invalidAuthority (octetCarrier authorityBytes)))
+    let pathBytes ← requirePseudo ":path" path?
+    if !validPath methodText pathBytes then
+      throw (.requestHead (.invalidPath (octetCarrier pathBytes)))
+    pure { method, scheme := octetCarrier schemeBytes, authority := octetCarrier authorityBytes, path := octetCarrier pathBytes, headers }
 
 /-- Decode a request trailers block: every field is a regular field in the §8.2 rules, and a
 pseudo-header field in trailers is refused (RFC 9113 §8.1). -/
@@ -362,9 +404,8 @@ def parseRequestTrailers (fields : Array Codec.Hpack.HeaderField) :
     Except ServerError (Array Http.Header) := do
   let mut trailers : Array Http.Header := #[]
   for field in fields do
-    let name := octetCarrier field.name
-    if name.startsWith ":" then
-      throw (.protocol (.invalidPseudoField name))
+    if Codec.Bytes.startsWithByte field.name 0x3A then
+      throw (.protocol (.invalidPseudoField (octetCarrier field.name)))
     trailers := trailers.push (← parseRegularField field)
   pure trailers
 
@@ -404,11 +445,13 @@ private def discardHeaderBlock (table : Codec.Hpack.DynamicTable) (block : ByteA
 /-! ## Response head encoding -/
 
 /-- The connection-specific response fields HTTP/2 does not carry on the wire. -/
-private def responseConnectionSpecific (name : String) : Bool :=
-  match name with
-  | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-  | "upgrade" | "te" => true
-  | _ => false
+private def responseConnectionSpecific (name : ByteArray) : Bool :=
+  Codec.Bytes.equalsAscii name "connection"
+    || Codec.Bytes.equalsAscii name "keep-alive"
+    || Codec.Bytes.equalsAscii name "proxy-connection"
+    || Codec.Bytes.equalsAscii name "transfer-encoding"
+    || Codec.Bytes.equalsAscii name "upgrade"
+    || Codec.Bytes.equalsAscii name "te"
 
 /-- Encode the response header block: `:status` followed by the regular fields, with field names
 lowercased and connection-specific fields omitted. The block uses the HPACK static table through
@@ -418,11 +461,11 @@ def encodeResponseHead (status : Http.Status) (headers : Array Http.Header) : By
   let pseudo : Array Codec.Hpack.HeaderField :=
     #[⟨":status".toUTF8, status.toString.toUTF8⟩]
   let regular := headers.filterMap fun header =>
-    let name := header.name.toLower
-    if name.startsWith ":" || responseConnectionSpecific name then
+    let name := Codec.Bytes.asciiLowerBytes header.name
+    if Codec.Bytes.startsWithByte name 0x3A || responseConnectionSpecific name then
       none
     else
-      some (⟨name.toUTF8, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
+      some (⟨name, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
   (Codec.Hpack.encodeHeaderList (pseudo ++ regular)
     Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
 

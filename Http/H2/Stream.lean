@@ -34,6 +34,7 @@
   including one this exchange would otherwise ignore, is refused as an unexpected frame.
 -/
 import Http.H2.Connection
+import Http.H2.Codec.Bytes.Octets
 import Http.Wire.Head
 
 namespace Http.H2
@@ -62,20 +63,23 @@ def maxFramesPerExchange : Nat := 1024
 /-- A `String`'s characters as octets. `Http.Header` stores one character per octet, so this is
 the inverse of `octetCarrier` rather than a UTF-8 encoding. -/
 def storedOctets (text : String) : ByteArray :=
-  ByteArray.mk (text.toList.map fun c => c.toNat.toUInt8).toArray
+  Codec.Bytes.storedOctets text
 
 /-- Raw octets as `Http.Header`'s one-character-per-octet carrier. A byte above 0x7F becomes the
 character of the same code point, so it is not decoded as UTF-8. -/
 def octetCarrier (bytes : ByteArray) : String :=
-  String.ofList (bytes.toList.map fun byte => Char.ofNat byte.toNat)
+  Codec.Bytes.octetCarrier bytes
 
 /-- The connection-specific request fields RFC 9113 §8.2.2 forbids, plus `Host`, which
 `:authority` replaces. A name is matched case-insensitively. -/
-private def connectionSpecific (name : String) : Bool :=
-  match name with
-  | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-  | "upgrade" | "te" | "host" => true
-  | _ => false
+private def connectionSpecific (name : ByteArray) : Bool :=
+  Codec.Bytes.equalsAscii name "connection"
+    || Codec.Bytes.equalsAscii name "keep-alive"
+    || Codec.Bytes.equalsAscii name "proxy-connection"
+    || Codec.Bytes.equalsAscii name "transfer-encoding"
+    || Codec.Bytes.equalsAscii name "upgrade"
+    || Codec.Bytes.equalsAscii name "te"
+    || Codec.Bytes.equalsAscii name "host"
 
 /-- The request's HPACK field list: the four pseudo-header fields followed by every regular field
 that HTTP/2 permits a bodyless route to send. -/
@@ -88,11 +92,11 @@ def requestFields (request : Http.Request) : Array Codec.Hpack.HeaderField :=
     ⟨":authority".toUTF8, authority.toUTF8⟩,
     ⟨":path".toUTF8, target.toUTF8⟩]
   let regular := request.headers.filterMap fun header =>
-    let name := header.name.toLower
-    if name.startsWith ":" || connectionSpecific name then
+    let name := Codec.Bytes.asciiLowerBytes header.name
+    if Codec.Bytes.startsWithByte name 0x3A || connectionSpecific name then
       none
     else
-      some (⟨name.toUTF8, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
+      some (⟨name, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
   pseudo ++ regular
 
 /-- Refuse a request body, which a bodyless route cannot send. The detail names the route, so a
@@ -114,9 +118,16 @@ def validateRequestTarget (request : Http.Request) : Except ExchangeError Unit :
   if request.url.host.isEmpty then
     throw (.unsupportedRequest "the request URL has no authority")
   let target := Http.Wire.requestTarget request.url
-  if !target.startsWith "/" then
+  let targetBytes := target.toUTF8
+  if !Codec.Bytes.startsWithByte targetBytes 0x2F then
     throw (.unsupportedRequest s!"the request target {reprStr target} is not an origin-form path")
-  if target.toList.any (fun c => c == '#' || c.toNat < 0x21 || c.toNat > 0x7E) then
+  let targetNotWritable := Id.run do
+    for i in [:targetBytes.size] do
+      let n := (targetBytes.get! i).toNat
+      if n == 0x23 || n < 0x21 || n > 0x7E then
+        return true
+    return false
+  if targetNotWritable then
     throw (.unsupportedRequest s!"the request target {reprStr target} is not writable")
   match Http.Header.of? "Host" (Http.Wire.requestAuthority request.url) with
   | .error error =>
@@ -128,17 +139,24 @@ def validateRequest (request : Http.Request) : Except ExchangeError Unit := do
   refuseBody request "the one-stream exchange sends no request body"
   validateRequestTarget request
 
+/-- Whether a byte is an ASCII decimal digit. -/
+private def isDecimalByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
+  48 ≤ n && n ≤ 57
+
 /-- A decoded three-digit status value. -/
 private def decodeStatus (value : ByteArray) : Except ProtocolError Http.Status := do
-  let text := octetCarrier value
-  if value.size != 3 || !text.toList.all Http.isDecimalDigit then
-    throw (.invalidStatus text)
-  match text.toNat? with
-  | some code =>
-    match Http.Status.ofNat? code with
-    | some status => pure status
-    | none => throw (.invalidStatus text)
-  | none => throw (.invalidStatus text)
+  if value.size != 3
+      || !isDecimalByte (value.get! 0)
+      || !isDecimalByte (value.get! 1)
+      || !isDecimalByte (value.get! 2) then
+    throw (.invalidStatus (octetCarrier value))
+  let code := ((value.get! 0).toNat - 48) * 100
+    + ((value.get! 1).toNat - 48) * 10
+    + ((value.get! 2).toNat - 48)
+  match Http.Status.ofNat? code with
+  | some status => pure status
+  | none => throw (.invalidStatus (octetCarrier value))
 
 /-- One HPACK field as an `Http.Header`, with its octets preserved. -/
 private def headerOfField (field : Codec.Hpack.HeaderField) :
@@ -155,10 +173,10 @@ def parseHead (fields : Array Codec.Hpack.HeaderField) :
   let mut headers : Array Http.Header := #[]
   let mut regular := false
   for field in fields do
-    let name := octetCarrier field.name
-    if name.startsWith ":" then
-      if regular then throw (.invalidPseudoField name)
-      if name != ":status" then throw (.invalidPseudoField name)
+    if Codec.Bytes.startsWithByte field.name 0x3A then
+      if regular then throw (.invalidPseudoField (octetCarrier field.name))
+      if !Codec.Bytes.equalsAscii field.name ":status" then
+        throw (.invalidPseudoField (octetCarrier field.name))
       if status?.isSome then throw (.invalidStatus (octetCarrier field.value))
       status? := some (← decodeStatus field.value)
     else
@@ -173,8 +191,8 @@ def parseTrailers (fields : Array Codec.Hpack.HeaderField) :
     Except ProtocolError (Array Http.Header) := do
   let mut trailers : Array Http.Header := #[]
   for field in fields do
-    let name := octetCarrier field.name
-    if name.startsWith ":" then throw (.invalidPseudoField name)
+    if Codec.Bytes.startsWithByte field.name 0x3A then
+      throw (.invalidPseudoField (octetCarrier field.name))
     trailers := trailers.push (← headerOfField field)
   pure trailers
 
