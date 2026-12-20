@@ -91,8 +91,14 @@ trap cleanup_tmp EXIT
 trap 'cleanup_tmp; exit 130' INT
 trap 'cleanup_tmp; exit 143' TERM
 
-pass() { printf 'PASS %s\n' "$*"; pass_count=$((pass_count + 1)); }
-log_fail() { printf 'FAIL %s\n' "$*" >&2; fail=$((fail + 1)); }
+pass() {
+  printf 'PASS %s\n' "$*"
+  pass_count=$((pass_count + 1))
+}
+log_fail() {
+  printf 'FAIL %s\n' "$*" >&2
+  fail=$((fail + 1))
+}
 phase_done() {
   local before="$1" label="$2"
   if [ "$fail" -eq "$before" ]; then
@@ -225,7 +231,10 @@ parse_keyed_line() {
   read -r -a toks <<<"$line"
   if [ "${#toks[@]}" -gt 0 ]; then
     local joined="${toks[*]}"
-    if [ "$line" != "$joined" ]; then ERR="irregular whitespace"; return 1; fi
+    if [ "$line" != "$joined" ]; then
+      ERR="irregular whitespace"
+      return 1
+    fi
   fi
   if [ "${#toks[@]}" -ne "$expected" ]; then
     ERR="expected $expected tokens, got ${#toks[@]}"
@@ -244,7 +253,10 @@ parse_keyed_line() {
       return 1
     fi
     value="${token#"$key="}"
-    if [ -z "$value" ]; then ERR="empty value for $key"; return 1; fi
+    if [ -z "$value" ]; then
+      ERR="empty value for $key"
+      return 1
+    fi
     KV[$key]="$value"
   done
   return 0
@@ -297,17 +309,36 @@ manifest_field() {
 
 validate_cinv_driver_fields() {
   local label="$1" key
-  [ "${KV[client]:-}" = leanin ] || { ERR="$label: client=${KV[client]:-} expected leanin"; return 1; }
-  [ "${KV[mode]:-}" = timing ] || { ERR="$label: mode=${KV[mode]:-} expected timing"; return 1; }
+  [ "${KV[client]:-}" = leanin ] || {
+    ERR="$label: client=${KV[client]:-} expected leanin"
+    return 1
+  }
+  [ "${KV[mode]:-}" = timing ] || {
+    ERR="$label: mode=${KV[mode]:-} expected timing"
+    return 1
+  }
   case "${KV[execution]:-}" in native | interpreted) ;; *)
-    ERR="$label: execution invalid: ${KV[execution]:-}"; return 1 ;;
+    ERR="$label: execution invalid: ${KV[execution]:-}"
+    return 1
+    ;;
   esac
   case "${KV[protocol]:-}" in h1 | h2) ;; *)
-    ERR="$label: protocol invalid: ${KV[protocol]:-}"; return 1 ;;
+    ERR="$label: protocol invalid: ${KV[protocol]:-}"
+    return 1
+    ;;
   esac
-  [ -n "${KV[workload]:-}" ] || { ERR="$label: workload empty"; return 1; }
-  [ -n "${KV[arm]:-}" ] || { ERR="$label: arm empty"; return 1; }
-  [ "${KV[runtime]:-}" = leanin ] || { ERR="$label: runtime=${KV[runtime]:-} expected leanin"; return 1; }
+  [ -n "${KV[workload]:-}" ] || {
+    ERR="$label: workload empty"
+    return 1
+  }
+  [ -n "${KV[arm]:-}" ] || {
+    ERR="$label: arm empty"
+    return 1
+  }
+  [ "${KV[runtime]:-}" = leanin ] || {
+    ERR="$label: runtime=${KV[runtime]:-} expected leanin"
+    return 1
+  }
   for key in workers declared_workers connections m concurrency pending_limit requests \
     completed failed busy p50_ns p99_ns h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns \
     h2_pull_total_ns run_p50_ns run_total_ns source_open_calls source_next_calls \
@@ -324,7 +355,10 @@ validate_cinv_driver_fields() {
     fi
   done
   [ "${KV[workers]}" = "${KV[declared_workers]}" ] ||
-    { ERR="$label: workers != declared_workers"; return 1; }
+    {
+      ERR="$label: workers != declared_workers"
+      return 1
+    }
   if [ "${KV[max_connections]:-}" != default ] && ! is_pos_uint "${KV[max_connections]:-}"; then
     ERR="$label: max_connections invalid: ${KV[max_connections]:-}"
     return 1
@@ -334,7 +368,9 @@ validate_cinv_driver_fields() {
     return 1
   fi
   case "${KV[handshake]:-}" in cold | reuse | none) ;; *)
-    ERR="$label: handshake invalid: ${KV[handshake]:-}"; return 1 ;;
+    ERR="$label: handshake invalid: ${KV[handshake]:-}"
+    return 1
+    ;;
   esac
   for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s; do
     if ! is_num3 "${KV[$key]:-}"; then
@@ -342,14 +378,29 @@ validate_cinv_driver_fields() {
       return 1
     fi
   done
-  [ "$((10#${KV[completed]}))" -gt 0 ] || { ERR="$label: completed must be > 0"; return 1; }
-  [ "$((10#${KV[failed]}))" -eq 0 ] || { ERR="$label: failed must be 0: ${KV[failed]}"; return 1; }
-  [ "$((10#${KV[busy]}))" -eq 0 ] || { ERR="$label: busy must be 0: ${KV[busy]}"; return 1; }
+  [ "$((10#${KV[completed]}))" -gt 0 ] || {
+    ERR="$label: completed must be > 0"
+    return 1
+  }
+  [ "$((10#${KV[failed]}))" -eq 0 ] || {
+    ERR="$label: failed must be 0: ${KV[failed]}"
+    return 1
+  }
+  [ "$((10#${KV[busy]}))" -eq 0 ] || {
+    ERR="$label: busy must be 0: ${KV[busy]}"
+    return 1
+  }
   [ "$((10#${KV[p50_ns]}))" -le "$((10#${KV[p99_ns]}))" ] ||
-    { ERR="$label: p50_ns > p99_ns"; return 1; }
+    {
+      ERR="$label: p50_ns > p99_ns"
+      return 1
+    }
   local attempted=$((10#${KV[completed]} + 10#${KV[failed]} + 10#${KV[busy]}))
   [ "$((10#${KV[requests]}))" -eq "$attempted" ] ||
-    { ERR="$label: requests=${KV[requests]} != completed+failed+busy $attempted"; return 1; }
+    {
+      ERR="$label: requests=${KV[requests]} != completed+failed+busy $attempted"
+      return 1
+    }
   return 0
 }
 
@@ -382,18 +433,30 @@ validate_cinv_timing_line() {
   local line="$1" key
   parse_keyed_line "$line" cinv-timing 45 "${CINV_TIMING_KEYS[@]}" || return 1
   validate_cinv_driver_fields "cinv-timing" || return 1
-  [ "${KV[round]:-}" = 1 ] || { ERR="cinv-timing: round=${KV[round]:-} expected 1"; return 1; }
+  [ "${KV[round]:-}" = 1 ] || {
+    ERR="cinv-timing: round=${KV[round]:-} expected 1"
+    return 1
+  }
   is_num3 "${KV[server_cpu_s]:-}" ||
-    { ERR="cinv-timing: server_cpu_s not three decimals: ${KV[server_cpu_s]:-}"; return 1; }
+    {
+      ERR="cinv-timing: server_cpu_s not three decimals: ${KV[server_cpu_s]:-}"
+      return 1
+    }
   for key in load_before load_after; do
-    is_num "${KV[$key]:-}" || { ERR="cinv-timing: $key not numeric: ${KV[$key]:-}"; return 1; }
+    is_num "${KV[$key]:-}" || {
+      ERR="cinv-timing: $key not numeric: ${KV[$key]:-}"
+      return 1
+    }
   done
   if ! is_pos_uint "${KV[peer_port]:-}" || [ "$((10#${KV[peer_port]}))" -gt 65535 ]; then
     ERR="cinv-timing: peer_port invalid: ${KV[peer_port]:-}"
     return 1
   fi
   [[ ${KV[pinning]:-} =~ $PINNING_RE ]] ||
-    { ERR="cinv-timing: pinning malformed: ${KV[pinning]:-}"; return 1; }
+    {
+      ERR="cinv-timing: pinning malformed: ${KV[pinning]:-}"
+      return 1
+    }
   validate_cinv_against_cscale "cinv-timing" || return 1
   for key in round server_cpu_s load_before load_after peer_port pinning; do
     if [ "${KV[$key]:-}" != "${CSC[$key]:-}" ]; then
@@ -407,12 +470,24 @@ validate_cinv_timing_line() {
 validate_direct_raw_presence() {
   local base="$1" ext srcdir
   for ext in row client.out client.err peer.out peer.err; do
-    [ -f "$base.$ext" ] || { ERR="missing $base.$ext"; return 1; }
+    [ -f "$base.$ext" ] || {
+      ERR="missing $base.$ext"
+      return 1
+    }
   done
-  [ -s "$base.row" ] || { ERR="$base.row empty"; return 1; }
-  [ -s "$base.client.out" ] || { ERR="$base.client.out empty"; return 1; }
+  [ -s "$base.row" ] || {
+    ERR="$base.row empty"
+    return 1
+  }
+  [ -s "$base.client.out" ] || {
+    ERR="$base.client.out empty"
+    return 1
+  }
   [ -s "$base.connections.samples" ] ||
-    { ERR="$base.connections.samples missing or empty"; return 1; }
+    {
+      ERR="$base.connections.samples missing or empty"
+      return 1
+    }
   for ext in source.out source.err children.row pidfile; do
     if [ -e "$base.$ext" ]; then
       ERR="unexpected $base.$ext for direct LeanIn row"
@@ -431,7 +506,10 @@ validate_direct_leanin_raw_pair() {
   local base="$1" key
   validate_direct_raw_presence "$base" || return 1
   local -a clines=() tlines=()
-  mapfile -t clines <"$base.client.out" || { ERR="could not read $base.client.out"; return 1; }
+  mapfile -t clines <"$base.client.out" || {
+    ERR="could not read $base.client.out"
+    return 1
+  }
   if [ "${#clines[@]}" -ne 1 ]; then
     ERR="$base.client.out expected exactly 1 line, got ${#clines[@]}"
     return 1
@@ -442,7 +520,10 @@ validate_direct_leanin_raw_pair() {
   fi
   RAW_CLIENT=()
   for key in "${CINV_CLIENT_KEYS[@]}"; do RAW_CLIENT[$key]="${KV[$key]}"; done
-  mapfile -t tlines <"$base.row" || { ERR="could not read $base.row"; return 1; }
+  mapfile -t tlines <"$base.row" || {
+    ERR="could not read $base.row"
+    return 1
+  }
   if [ "${#tlines[@]}" -ne 1 ]; then
     ERR="$base.row expected exactly 1 line, got ${#tlines[@]}"
     return 1
@@ -495,12 +576,18 @@ load_meta_file() {
       ERR="meta line $((idx + 1)) malformed key: $key"
       return 1
     fi
-    if [ -z "$value" ]; then ERR="meta line $((idx + 1)) empty value for $key"; return 1; fi
+    if [ -z "$value" ]; then
+      ERR="meta line $((idx + 1)) empty value for $key"
+      return 1
+    fi
     if [ "${META_KEYS[$idx]}" != "$key" ]; then
       ERR="meta line $((idx + 1)) expected key ${META_KEYS[$idx]}, got $key"
       return 1
     fi
-    if [ -n "${MKV[$key]+x}" ]; then ERR="meta duplicate key $key"; return 1; fi
+    if [ -n "${MKV[$key]+x}" ]; then
+      ERR="meta duplicate key $key"
+      return 1
+    fi
     MKV[$key]="$value"
   done
   return 0
@@ -544,7 +631,10 @@ validate_meta_semantics() {
     return 1
   fi
   for key in leanin_pin sc_tls_pin; do
-    if [ -z "${MKV[$key]:-}" ]; then ERR="meta $key empty"; return 1; fi
+    if [ -z "${MKV[$key]:-}" ]; then
+      ERR="meta $key empty"
+      return 1
+    fi
   done
   if [[ ! ${MKV[pinning]:-} =~ $PINNING_RE ]]; then
     ERR="meta pinning malformed: ${MKV[pinning]:-}"
@@ -570,14 +660,23 @@ validate_meta_semantics() {
     fi
   done
   for key in load_before load_after; do
-    if ! is_num "${MKV[$key]:-}"; then ERR="meta $key not numeric: ${MKV[$key]:-}"; return 1; fi
+    if ! is_num "${MKV[$key]:-}"; then
+      ERR="meta $key not numeric: ${MKV[$key]:-}"
+      return 1
+    fi
   done
-  if ! is_num "${MKV[warmup_seconds]:-}"; then ERR="meta warmup_seconds invalid"; return 1; fi
+  if ! is_num "${MKV[warmup_seconds]:-}"; then
+    ERR="meta warmup_seconds invalid"
+    return 1
+  fi
   if ! is_num "${MKV[measure_seconds]:-}" || ! num_gt "${MKV[measure_seconds]}" 0; then
     ERR="meta measure_seconds invalid"
     return 1
   fi
-  if ! is_pos_uint "${MKV[rounds]:-}"; then ERR="meta rounds invalid"; return 1; fi
+  if ! is_pos_uint "${MKV[rounds]:-}"; then
+    ERR="meta rounds invalid"
+    return 1
+  fi
   if ! is_pos_uint "${MKV[observation_interval_ms]:-}"; then
     ERR="meta observation_interval_ms invalid"
     return 1
@@ -587,23 +686,41 @@ validate_meta_semantics() {
     return 1
     ;;
   esac
-  if [[ ${MKV[out_dir]:-} != /* ]]; then ERR="meta out_dir is not absolute"; return 1; fi
+  if [[ ${MKV[out_dir]:-} != /* ]]; then
+    ERR="meta out_dir is not absolute"
+    return 1
+  fi
   local list
   for list in arms workloads protocols; do
     val="${MKV[$list]:-}"
-    if [ -z "$val" ]; then ERR="meta $list empty"; return 1; fi
+    if [ -z "$val" ]; then
+      ERR="meta $list empty"
+      return 1
+    fi
     IFS=',' read -r -a toks <<<"$val"
     for tok in "${toks[@]}"; do
-      if [ -z "$tok" ]; then ERR="meta $list has empty entry"; return 1; fi
+      if [ -z "$tok" ]; then
+        ERR="meta $list has empty entry"
+        return 1
+      fi
       case "$list" in
       arms)
-        if ! in_array "$tok" "${declared_arms[@]}"; then ERR="meta arms unknown entry $tok"; return 1; fi
+        if ! in_array "$tok" "${declared_arms[@]}"; then
+          ERR="meta arms unknown entry $tok"
+          return 1
+        fi
         ;;
       workloads)
-        if ! in_array "$tok" "${declared_workloads[@]}"; then ERR="meta workloads unknown entry $tok"; return 1; fi
+        if ! in_array "$tok" "${declared_workloads[@]}"; then
+          ERR="meta workloads unknown entry $tok"
+          return 1
+        fi
         ;;
       protocols)
-        if [ "$tok" != h1 ] && [ "$tok" != h2 ]; then ERR="meta protocols unknown entry $tok"; return 1; fi
+        if [ "$tok" != h1 ] && [ "$tok" != h2 ]; then
+          ERR="meta protocols unknown entry $tok"
+          return 1
+        fi
         ;;
       esac
     done
@@ -613,7 +730,10 @@ validate_meta_semantics() {
     lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS \
     RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota node_version cargo_version \
     rustc_version hyper_version tokio_version lean_version; do
-    if [ -z "${MKV[$key]:-}" ]; then ERR="meta $key empty"; return 1; fi
+    if [ -z "${MKV[$key]:-}" ]; then
+      ERR="meta $key empty"
+      return 1
+    fi
   done
   for key in OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS; do
     if [[ ! ${MKV[$key]} =~ ^(unset|[0-9]+)$ ]]; then
@@ -627,31 +747,46 @@ validate_meta_semantics() {
   fi
   val="${MKV[usable_cpu_disclosure]:-}"
   for tok in 'nproc=' 'nproc_all=' 'affinity_count=' 'cpu_quota=' 'usable_cpus='; do
-    if [[ $val != *"$tok"* ]]; then ERR="meta usable_cpu_disclosure missing $tok"; return 1; fi
+    if [[ $val != *"$tok"* ]]; then
+      ERR="meta usable_cpu_disclosure missing $tok"
+      return 1
+    fi
   done
   val="${MKV[connection_observation]:-}"
   for tok in '/proc/net/tcp' 'loopback' 'declared' 'observed' 'upper median' 'no data-path relay'; do
-    if [[ $val != *"$tok"* ]]; then ERR="meta connection_observation missing $tok"; return 1; fi
+    if [[ $val != *"$tok"* ]]; then
+      ERR="meta connection_observation missing $tok"
+      return 1
+    fi
   done
   val="${MKV[duplex_211]:-}"
   for tok in 'stable' 'refused' 'lean-client-n4' 'lean-client-n8' 'lean-standalone' 'anchor'; do
-    if [[ $val != *"$tok"* ]]; then ERR="meta duplex_211 missing $tok"; return 1; fi
+    if [[ $val != *"$tok"* ]]; then
+      ERR="meta duplex_211 missing $tok"
+      return 1
+    fi
   done
   val="${MKV[backpressure_construction]:-}"
   for tok in 'delegated' 'run-client-perf' '98304' '1024-frame' '256KiB'; do
-    if [[ $val != *"$tok"* ]]; then ERR="meta backpressure_construction missing $tok"; return 1; fi
+    if [[ $val != *"$tok"* ]]; then
+      ERR="meta backpressure_construction missing $tok"
+      return 1
+    fi
   done
   val="${MKV[caveat]:-}"
   for tok in 'development-loop' 'usable_cpus=' 'not canonical' 're-measure'; do
-    if [[ $val != *"$tok"* ]]; then ERR="meta caveat missing $tok"; return 1; fi
+    if [[ $val != *"$tok"* ]]; then
+      ERR="meta caveat missing $tok"
+      return 1
+    fi
   done
   return 0
 }
 
 arm_meta_fields() {
-  # $1 arm; sets A_CLIENT A_RUNTIME A_WORKERS A_PROCESSES A_CLIENTS A_DECLARED
+  # $1 arm; sets A_CLIENT A_RUNTIME A_WORKERS A_PROCESSES A_CLIENTS
   local arm="$1"
-  A_CLIENT="" A_RUNTIME="" A_WORKERS="" A_PROCESSES="" A_CLIENTS=1 A_DECLARED=""
+  A_CLIENT="" A_RUNTIME="" A_WORKERS="" A_PROCESSES="" A_CLIENTS=1
   case "$arm" in
   lean-client-n1) A_CLIENT=leanin A_RUNTIME=leanin A_WORKERS=1 A_PROCESSES=1 ;;
   lean-client-n2) A_CLIENT=leanin A_RUNTIME=leanin A_WORKERS=2 A_PROCESSES=1 ;;
@@ -721,19 +856,53 @@ validate_cscale_semantics() {
   local allow_none="$1" allow_fail="$2" key
   ERR=""
   for key in "${CSCALE_KEYS[@]}"; do
-    [ -n "${KV[$key]:-}" ] || { ERR="missing key $key"; return 1; }
+    [ -n "${KV[$key]:-}" ] || {
+      ERR="missing key $key"
+      return 1
+    }
   done
-  if ! is_pos_uint "${KV[round]}"; then ERR="round invalid: ${KV[round]}"; return 1; fi
-  if ! in_array "${KV[arm]}" "${declared_arms[@]}"; then ERR="unknown arm ${KV[arm]}"; return 1; fi
-  case "${KV[client]}" in leanin | std | node | hyper) ;; *) ERR="client invalid: ${KV[client]}"; return 1 ;; esac
-  case "${KV[execution]}" in native | interpreted | anchor) ;; *) ERR="execution invalid: ${KV[execution]}"; return 1 ;; esac
-  case "${KV[protocol]}" in h1 | h2) ;; *) ERR="protocol invalid: ${KV[protocol]}"; return 1 ;; esac
-  if ! in_array "${KV[workload]}" "${declared_workloads[@]}"; then ERR="unknown workload ${KV[workload]}"; return 1; fi
-  case "${KV[runtime]}" in leanin | std | single | multi | multi-process) ;; *) ERR="runtime invalid: ${KV[runtime]}"; return 1 ;; esac
+  if ! is_pos_uint "${KV[round]}"; then
+    ERR="round invalid: ${KV[round]}"
+    return 1
+  fi
+  if ! in_array "${KV[arm]}" "${declared_arms[@]}"; then
+    ERR="unknown arm ${KV[arm]}"
+    return 1
+  fi
+  case "${KV[client]}" in leanin | std | node | hyper) ;; *)
+    ERR="client invalid: ${KV[client]}"
+    return 1
+    ;;
+  esac
+  case "${KV[execution]}" in native | interpreted | anchor) ;; *)
+    ERR="execution invalid: ${KV[execution]}"
+    return 1
+    ;;
+  esac
+  case "${KV[protocol]}" in h1 | h2) ;; *)
+    ERR="protocol invalid: ${KV[protocol]}"
+    return 1
+    ;;
+  esac
+  if ! in_array "${KV[workload]}" "${declared_workloads[@]}"; then
+    ERR="unknown workload ${KV[workload]}"
+    return 1
+  fi
+  case "${KV[runtime]}" in leanin | std | single | multi | multi-process) ;; *)
+    ERR="runtime invalid: ${KV[runtime]}"
+    return 1
+    ;;
+  esac
   for key in workers declared_workers processes clients connections m concurrency pending_limit; do
-    if ! is_pos_uint "${KV[$key]}"; then ERR="$key not positive integer: ${KV[$key]}"; return 1; fi
+    if ! is_pos_uint "${KV[$key]}"; then
+      ERR="$key not positive integer: ${KV[$key]}"
+      return 1
+    fi
   done
-  if [ "${KV[workers]}" != "${KV[declared_workers]}" ]; then ERR="workers != declared_workers"; return 1; fi
+  if [ "${KV[workers]}" != "${KV[declared_workers]}" ]; then
+    ERR="workers != declared_workers"
+    return 1
+  fi
   if [[ ${KV[max_connections]} != default ]] && ! is_pos_uint "${KV[max_connections]}"; then
     ERR="max_connections invalid: ${KV[max_connections]}"
     return 1
@@ -743,66 +912,151 @@ validate_cscale_semantics() {
     ERR="connections exceeds processes*max_connections for cluster"
     return 1
   fi
-  if [ "${KV[protocol]}" = h1 ] && [ "${KV[m]}" != 1 ]; then ERR="h1 m must be 1"; return 1; fi
+  if [ "${KV[protocol]}" = h1 ] && [ "${KV[m]}" != 1 ]; then
+    ERR="h1 m must be 1"
+    return 1
+  fi
   for key in completed failed busy observed_connections_samples observed_connections_min \
     observed_connections_median observed_connections_max p50_ns p99_ns; do
-    if ! is_uint "${KV[$key]}"; then ERR="$key not unsigned integer: ${KV[$key]}"; return 1; fi
+    if ! is_uint "${KV[$key]}"; then
+      ERR="$key not unsigned integer: ${KV[$key]}"
+      return 1
+    fi
   done
-  if [ "${KV[pending_limit]}" -lt "${KV[concurrency]}" ]; then ERR="pending_limit below concurrency"; return 1; fi
+  if [ "${KV[pending_limit]}" -lt "${KV[concurrency]}" ]; then
+    ERR="pending_limit below concurrency"
+    return 1
+  fi
   if [ "$allow_fail" -eq 0 ]; then
     if [ "${KV[completed]}" -eq 0 ] || [ "${KV[failed]}" -ne 0 ] || [ "${KV[busy]}" -ne 0 ]; then
       ERR="success row has completed=${KV[completed]} failed=${KV[failed]} busy=${KV[busy]}"
       return 1
     fi
   else
-    if [ "${KV[busy]}" -ne 0 ]; then ERR="busy must be 0"; return 1; fi
+    if [ "${KV[busy]}" -ne 0 ]; then
+      ERR="busy must be 0"
+      return 1
+    fi
     if [ "$((10#${KV[completed]} + 10#${KV[failed]}))" -eq 0 ]; then
       ERR="completed+failed must be > 0"
       return 1
     fi
   fi
-  if [ "${KV[p50_ns]}" -gt "${KV[p99_ns]}" ]; then ERR="p50_ns > p99_ns"; return 1; fi
+  if [ "${KV[p50_ns]}" -gt "${KV[p99_ns]}" ]; then
+    ERR="p50_ns > p99_ns"
+    return 1
+  fi
   for key in warmup_s measure_s wall_s req_s client_cpu_s; do
-    if ! is_num3 "${KV[$key]}"; then ERR="$key not three decimals: ${KV[$key]}"; return 1; fi
+    if ! is_num3 "${KV[$key]}"; then
+      ERR="$key not three decimals: ${KV[$key]}"
+      return 1
+    fi
   done
   if [ "${KV[server_cpu_s]}" = none ]; then
-    if [ "$allow_none" -ne 1 ]; then ERR="server_cpu_s=none not allowed"; return 1; fi
+    if [ "$allow_none" -ne 1 ]; then
+      ERR="server_cpu_s=none not allowed"
+      return 1
+    fi
   elif ! is_num3 "${KV[server_cpu_s]}"; then
     ERR="server_cpu_s not three decimals or none: ${KV[server_cpu_s]}"
     return 1
   fi
-  case "${KV[p50_agg]}" in single | completed_weighted_mean) ;; *) ERR="p50_agg invalid"; return 1 ;; esac
-  if [ "${KV[p50_agg]}" != "${KV[p99_agg]}" ]; then ERR="p50_agg/p99_agg mismatch"; return 1; fi
-  case "${KV[cpu_construction]}" in driver-window | proc-tree) ;; *) ERR="cpu_construction invalid"; return 1 ;; esac
-  case "${KV[observation_source]}" in proc-net-tcp | node-cluster-client-proc) ;; *) ERR="observation_source invalid"; return 1 ;; esac
-  case "${KV[observation_window]}" in client-run | peer-active | child-run) ;; *) ERR="observation_window invalid"; return 1 ;; esac
-  case "${KV[duplex_211]}" in not-applicable | stable-arm | anchor-unaffected) ;; *) ERR="duplex_211 invalid"; return 1 ;; esac
-  case "${KV[backpressure_construction]}" in none | delegated-c1 | anchor-full-256KiB) ;; *) ERR="backpressure_construction invalid"; return 1 ;; esac
-  case "${KV[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *) ERR="source_harness invalid"; return 1 ;; esac
+  case "${KV[p50_agg]}" in single | completed_weighted_mean) ;; *)
+    ERR="p50_agg invalid"
+    return 1
+    ;;
+  esac
+  if [ "${KV[p50_agg]}" != "${KV[p99_agg]}" ]; then
+    ERR="p50_agg/p99_agg mismatch"
+    return 1
+  fi
+  case "${KV[cpu_construction]}" in driver-window | proc-tree) ;; *)
+    ERR="cpu_construction invalid"
+    return 1
+    ;;
+  esac
+  case "${KV[observation_source]}" in proc-net-tcp | node-cluster-client-proc) ;; *)
+    ERR="observation_source invalid"
+    return 1
+    ;;
+  esac
+  case "${KV[observation_window]}" in client-run | peer-active | child-run) ;; *)
+    ERR="observation_window invalid"
+    return 1
+    ;;
+  esac
+  case "${KV[duplex_211]}" in not-applicable | stable-arm | anchor-unaffected) ;; *)
+    ERR="duplex_211 invalid"
+    return 1
+    ;;
+  esac
+  case "${KV[backpressure_construction]}" in none | delegated-c1 | anchor-full-256KiB) ;; *)
+    ERR="backpressure_construction invalid"
+    return 1
+    ;;
+  esac
+  case "${KV[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *)
+    ERR="source_harness invalid"
+    return 1
+    ;;
+  esac
   for key in load_before load_after; do
-    if ! is_num "${KV[$key]}"; then ERR="$key not numeric: ${KV[$key]}"; return 1; fi
+    if ! is_num "${KV[$key]}"; then
+      ERR="$key not numeric: ${KV[$key]}"
+      return 1
+    fi
   done
   if ! is_pos_uint "${KV[peer_port]}" || [ "$((10#${KV[peer_port]}))" -gt 65535 ]; then
     ERR="peer_port invalid: ${KV[peer_port]}"
     return 1
   fi
-  if [[ ! ${KV[pinning]} =~ $PINNING_RE ]]; then ERR="pinning malformed: ${KV[pinning]}"; return 1; fi
-  if [[ ! ${KV[declared_construction]} =~ ^[A-Za-z0-9-]+$ ]]; then ERR="declared_construction malformed"; return 1; fi
-  if [ "${KV[observed_connections_samples]}" -lt 1 ]; then ERR="observed samples < 1"; return 1; fi
+  if [[ ! ${KV[pinning]} =~ $PINNING_RE ]]; then
+    ERR="pinning malformed: ${KV[pinning]}"
+    return 1
+  fi
+  if [[ ! ${KV[declared_construction]} =~ ^[A-Za-z0-9-]+$ ]]; then
+    ERR="declared_construction malformed"
+    return 1
+  fi
+  if [ "${KV[observed_connections_samples]}" -lt 1 ]; then
+    ERR="observed samples < 1"
+    return 1
+  fi
   if [ "${KV[observed_connections_min]}" -gt "${KV[observed_connections_median]}" ] ||
     [ "${KV[observed_connections_median]}" -gt "${KV[observed_connections_max]}" ]; then
     ERR="observed connections min/median/max out of order"
     return 1
   fi
-  if [ -z "${KV[source_row]}" ]; then ERR="source_row empty"; return 1; fi
+  if [ -z "${KV[source_row]}" ]; then
+    ERR="source_row empty"
+    return 1
+  fi
 
   local arm="${KV[arm]}"
-  if ! arm_meta_fields "$arm"; then ERR="unhandled arm $arm"; return 1; fi
-  if [ "${KV[client]}" != "$A_CLIENT" ]; then ERR="client=${KV[client]} expected $A_CLIENT for $arm"; return 1; fi
-  if [ "${KV[runtime]}" != "$A_RUNTIME" ]; then ERR="runtime=${KV[runtime]} expected $A_RUNTIME for $arm"; return 1; fi
-  if [ "${KV[workers]}" != "$A_WORKERS" ]; then ERR="workers=${KV[workers]} expected $A_WORKERS for $arm"; return 1; fi
-  if [ "${KV[processes]}" != "$A_PROCESSES" ]; then ERR="processes=${KV[processes]} expected $A_PROCESSES for $arm"; return 1; fi
-  if [ "${KV[clients]}" != "$A_CLIENTS" ]; then ERR="clients=${KV[clients]} expected $A_CLIENTS for $arm"; return 1; fi
+  if ! arm_meta_fields "$arm"; then
+    ERR="unhandled arm $arm"
+    return 1
+  fi
+  if [ "${KV[client]}" != "$A_CLIENT" ]; then
+    ERR="client=${KV[client]} expected $A_CLIENT for $arm"
+    return 1
+  fi
+  if [ "${KV[runtime]}" != "$A_RUNTIME" ]; then
+    ERR="runtime=${KV[runtime]} expected $A_RUNTIME for $arm"
+    return 1
+  fi
+  if [ "${KV[workers]}" != "$A_WORKERS" ]; then
+    ERR="workers=${KV[workers]} expected $A_WORKERS for $arm"
+    return 1
+  fi
+  if [ "${KV[processes]}" != "$A_PROCESSES" ]; then
+    ERR="processes=${KV[processes]} expected $A_PROCESSES for $arm"
+    return 1
+  fi
+  if [ "${KV[clients]}" != "$A_CLIENTS" ]; then
+    ERR="clients=${KV[clients]} expected $A_CLIENTS for $arm"
+    return 1
+  fi
   local exp_declared
   exp_declared="$(expected_declared_construction "$arm" "${KV[client]}" "${KV[protocol]}")"
   if [ "${KV[declared_construction]}" != "$exp_declared" ]; then
@@ -816,7 +1070,7 @@ validate_cscale_semantics() {
     ;;
   hyper) exp_harness=anchor-hyper-client ;;
   leanin)
-    if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness=client-scaling-leanin-driver; fi
+    if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness="client-scaling-leanin-driver"; fi
     ;;
   std)
     if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness=run-client-investigation; fi
@@ -827,11 +1081,21 @@ validate_cscale_semantics() {
     return 1
   fi
   if [ "${KV[client]}" = node ] || [ "${KV[client]}" = hyper ]; then
-    if [ "${KV[execution]}" != anchor ]; then ERR="anchor row execution must be anchor"; return 1; fi
+    if [ "${KV[execution]}" != anchor ]; then
+      ERR="anchor row execution must be anchor"
+      return 1
+    fi
   elif [ "${KV[workload]}" = backpressure ]; then
-    if [ "${KV[execution]}" != interpreted ]; then ERR="delegated backpressure row execution must be interpreted"; return 1; fi
+    if [ "${KV[execution]}" != interpreted ]; then
+      ERR="delegated backpressure row execution must be interpreted"
+      return 1
+    fi
   else
-    case "${KV[execution]}" in native | interpreted) ;; *) ERR="delegated timing execution invalid"; return 1 ;; esac
+    case "${KV[execution]}" in native | interpreted) ;; *)
+      ERR="delegated timing execution invalid"
+      return 1
+      ;;
+    esac
   fi
   local eff_mc=1
   if [ "${KV[max_connections]}" != default ]; then eff_mc="${KV[max_connections]}"; fi
@@ -893,35 +1157,56 @@ validate_cscale_semantics() {
     ERR="duplex_211=${KV[duplex_211]} expected $exp_duplex"
     return 1
   fi
-  local exp_handshake
   if [ "${KV[workload]}" = handshake ]; then
-    case "${KV[handshake]}" in cold | reuse) ;; *) ERR="handshake workload requires cold or reuse"; return 1 ;; esac
-    exp_handshake="${KV[handshake]}"
+    case "${KV[handshake]}" in cold | reuse) ;; *)
+      ERR="handshake workload requires cold or reuse"
+      return 1
+      ;;
+    esac
   elif is_leanin_h2bp_row "$arm" "${KV[protocol]}" "${KV[workload]}" "${KV[source_harness]}" "${KV[backpressure_construction]}"; then
-    if [ "${KV[handshake]}" != cold ]; then ERR="LeanIn h2 delegated backpressure handshake must be cold"; return 1; fi
-    exp_handshake=cold
+    if [ "${KV[handshake]}" != cold ]; then
+      ERR="LeanIn h2 delegated backpressure handshake must be cold"
+      return 1
+    fi
   else
-    if [ "${KV[handshake]}" != none ]; then ERR="handshake=${KV[handshake]} must be none for workload ${KV[workload]}"; return 1; fi
-    exp_handshake=none
+    if [ "${KV[handshake]}" != none ]; then
+      ERR="handshake=${KV[handshake]} must be none for workload ${KV[workload]}"
+      return 1
+    fi
   fi
   local exp_p50agg=single
   if [ "${KV[source_harness]}" = node-cluster-client ]; then exp_p50agg=completed_weighted_mean; fi
-  if [ "${KV[p50_agg]}" != "$exp_p50agg" ]; then ERR="p50_agg=${KV[p50_agg]} expected $exp_p50agg"; return 1; fi
+  if [ "${KV[p50_agg]}" != "$exp_p50agg" ]; then
+    ERR="p50_agg=${KV[p50_agg]} expected $exp_p50agg"
+    return 1
+  fi
   local exp_cpu=proc-tree
   if [ "${KV[source_harness]}" = run-client-investigation ] ||
     [ "${KV[source_harness]}" = client-scaling-leanin-driver ]; then
     exp_cpu=driver-window
   fi
-  if [ "${KV[cpu_construction]}" != "$exp_cpu" ]; then ERR="cpu_construction=${KV[cpu_construction]} expected $exp_cpu"; return 1; fi
+  if [ "${KV[cpu_construction]}" != "$exp_cpu" ]; then
+    ERR="cpu_construction=${KV[cpu_construction]} expected $exp_cpu"
+    return 1
+  fi
   local exp_source exp_window exp_pending
   exp_source=proc-net-tcp
-  exp_window=client-run
+  exp_window="client-run"
   case "${KV[source_harness]}" in
-  node-cluster-client) exp_source=node-cluster-client-proc; exp_window=child-run ;;
+  node-cluster-client)
+    exp_source=node-cluster-client-proc
+    exp_window=child-run
+    ;;
   run-client-investigation | run-client-perf | client-scaling-leanin-driver) exp_window=peer-active ;;
   esac
-  if [ "${KV[observation_source]}" != "$exp_source" ]; then ERR="observation_source=${KV[observation_source]} expected $exp_source"; return 1; fi
-  if [ "${KV[observation_window]}" != "$exp_window" ]; then ERR="observation_window=${KV[observation_window]} expected $exp_window"; return 1; fi
+  if [ "${KV[observation_source]}" != "$exp_source" ]; then
+    ERR="observation_source=${KV[observation_source]} expected $exp_source"
+    return 1
+  fi
+  if [ "${KV[observation_window]}" != "$exp_window" ]; then
+    ERR="observation_window=${KV[observation_window]} expected $exp_window"
+    return 1
+  fi
   case "${KV[source_harness]}" in
   anchor-node-client | anchor-hyper-client | node-cluster-client) exp_pending="${KV[concurrency]}" ;;
   run-client-perf) exp_pending=64 ;;
@@ -943,9 +1228,18 @@ validate_cscale_semantics() {
     exp_suffix=1
   fi
   if [ "$exp_suffix" -eq 1 ]; then
-    if [ "$HAS_BP_SUFFIX" -ne 1 ]; then ERR="missing backpressure suffix for LeanIn h2 delegated backpressure"; return 1; fi
-    if [ "${KV[backpressure_prefix_bytes]:-}" != 98304 ]; then ERR="backpressure_prefix_bytes must be 98304"; return 1; fi
-    if [ "${KV[backpressure_cancel]:-}" != true ]; then ERR="backpressure_cancel must be true"; return 1; fi
+    if [ "$HAS_BP_SUFFIX" -ne 1 ]; then
+      ERR="missing backpressure suffix for LeanIn h2 delegated backpressure"
+      return 1
+    fi
+    if [ "${KV[backpressure_prefix_bytes]:-}" != 98304 ]; then
+      ERR="backpressure_prefix_bytes must be 98304"
+      return 1
+    fi
+    if [ "${KV[backpressure_cancel]:-}" != true ]; then
+      ERR="backpressure_cancel must be true"
+      return 1
+    fi
   elif [ "$HAS_BP_SUFFIX" -ne 0 ]; then
     ERR="unexpected backpressure suffix"
     return 1
@@ -958,31 +1252,72 @@ validate_child_semantics() {
   local allow_fail="$1" key
   ERR=""
   for key in "${CHILD_KEYS[@]}"; do
-    [ -n "${KV[$key]:-}" ] || { ERR="child missing key $key"; return 1; }
+    [ -n "${KV[$key]:-}" ] || {
+      ERR="child missing key $key"
+      return 1
+    }
   done
-  if ! is_pos_uint "${KV[round]}"; then ERR="child round invalid"; return 1; fi
-  if ! in_array "${KV[arm]}" "${declared_arms[@]}"; then ERR="child arm invalid"; return 1; fi
-  if ! is_pos_uint "${KV[slot]}"; then ERR="child slot invalid"; return 1; fi
-  if ! is_pos_uint "${KV[pid]}"; then ERR="child pid invalid"; return 1; fi
-  case "${KV[status]}" in ok | failed) ;; *) ERR="child status invalid"; return 1 ;; esac
+  if ! is_pos_uint "${KV[round]}"; then
+    ERR="child round invalid"
+    return 1
+  fi
+  if ! in_array "${KV[arm]}" "${declared_arms[@]}"; then
+    ERR="child arm invalid"
+    return 1
+  fi
+  if ! is_pos_uint "${KV[slot]}"; then
+    ERR="child slot invalid"
+    return 1
+  fi
+  if ! is_pos_uint "${KV[pid]}"; then
+    ERR="child pid invalid"
+    return 1
+  fi
+  case "${KV[status]}" in ok | failed) ;; *)
+    ERR="child status invalid"
+    return 1
+    ;;
+  esac
   for key in connections m concurrency; do
-    if ! is_pos_uint "${KV[$key]}"; then ERR="child $key invalid"; return 1; fi
+    if ! is_pos_uint "${KV[$key]}"; then
+      ERR="child $key invalid"
+      return 1
+    fi
   done
   if [[ ${KV[max_connections]} != default ]] && ! is_pos_uint "${KV[max_connections]}"; then
     ERR="child max_connections invalid"
     return 1
   fi
-  case "${KV[handshake]}" in cold | reuse | none) ;; *) ERR="child handshake invalid"; return 1 ;; esac
+  case "${KV[handshake]}" in cold | reuse | none) ;; *)
+    ERR="child handshake invalid"
+    return 1
+    ;;
+  esac
   for key in warmup_s measure_s wall_s req_s start_offset_ms; do
-    if ! is_num3 "${KV[$key]}"; then ERR="child $key not three decimals"; return 1; fi
+    if ! is_num3 "${KV[$key]}"; then
+      ERR="child $key not three decimals"
+      return 1
+    fi
   done
   for key in completed failed busy p50_ns p99_ns observed_connections_samples \
     observed_connections_min observed_connections_median observed_connections_max; do
-    if ! is_uint "${KV[$key]}"; then ERR="child $key not unsigned integer"; return 1; fi
+    if ! is_uint "${KV[$key]}"; then
+      ERR="child $key not unsigned integer"
+      return 1
+    fi
   done
-  if [ "${KV[busy]}" -ne 0 ]; then ERR="child busy must be 0"; return 1; fi
-  if [ "${KV[p50_ns]}" -gt "${KV[p99_ns]}" ]; then ERR="child p50 > p99"; return 1; fi
-  if [ "${KV[observed_connections_samples]}" -lt 1 ]; then ERR="child observed samples < 1"; return 1; fi
+  if [ "${KV[busy]}" -ne 0 ]; then
+    ERR="child busy must be 0"
+    return 1
+  fi
+  if [ "${KV[p50_ns]}" -gt "${KV[p99_ns]}" ]; then
+    ERR="child p50 > p99"
+    return 1
+  fi
+  if [ "${KV[observed_connections_samples]}" -lt 1 ]; then
+    ERR="child observed samples < 1"
+    return 1
+  fi
   if [ "${KV[observed_connections_min]}" -gt "${KV[observed_connections_median]}" ] ||
     [ "${KV[observed_connections_median]}" -gt "${KV[observed_connections_max]}" ]; then
     ERR="child observed connections out of order"
@@ -994,8 +1329,14 @@ validate_child_semantics() {
       return 1
     fi
   else
-    if [ "$allow_fail" -ne 1 ]; then ERR="child status failed on success run"; return 1; fi
-    if [ "${KV[failed]}" -lt 1 ]; then ERR="child status failed requires failed>0"; return 1; fi
+    if [ "$allow_fail" -ne 1 ]; then
+      ERR="child status failed on success run"
+      return 1
+    fi
+    if [ "${KV[failed]}" -lt 1 ]; then
+      ERR="child status failed requires failed>0"
+      return 1
+    fi
   fi
   return 0
 }
@@ -1006,7 +1347,10 @@ validate_cluster_group() {
   ERR=""
   if ! parse_cscale_line "$agg_line"; then return 1; fi
   if ! validate_cscale_semantics "$allow_none" "$allow_fail"; then return 1; fi
-  if [ "${KV[source_harness]}" != node-cluster-client ]; then ERR="cluster aggregate source_harness invalid"; return 1; fi
+  if [ "${KV[source_harness]}" != node-cluster-client ]; then
+    ERR="cluster aggregate source_harness invalid"
+    return 1
+  fi
   local -A AGG=()
   local k
   for k in "${CSCALE_KEYS[@]}"; do AGG[$k]="${KV[$k]}"; done
@@ -1021,15 +1365,36 @@ validate_cluster_group() {
   rem=$((10#${AGG[concurrency]} % n))
   for ((i = 0; i < n; i++)); do
     child_line="${CLUSTER_CHILDREN[$i]}"
-    if ! parse_child_line "$child_line"; then ERR="child $((i + 1)) parse: $ERR"; return 1; fi
-    if ! validate_child_semantics "$allow_fail"; then ERR="child $((i + 1)): $ERR"; return 1; fi
-    if [ "${KV[round]}" != "${AGG[round]}" ]; then ERR="child $((i + 1)) round mismatch"; return 1; fi
-    if [ "${KV[arm]}" != "${AGG[arm]}" ]; then ERR="child $((i + 1)) arm mismatch"; return 1; fi
-    if [ "${KV[slot]}" != "$((i + 1))" ]; then ERR="child slot order invalid at position $((i + 1)): slot=${KV[slot]}"; return 1; fi
+    if ! parse_child_line "$child_line"; then
+      ERR="child $((i + 1)) parse: $ERR"
+      return 1
+    fi
+    if ! validate_child_semantics "$allow_fail"; then
+      ERR="child $((i + 1)): $ERR"
+      return 1
+    fi
+    if [ "${KV[round]}" != "${AGG[round]}" ]; then
+      ERR="child $((i + 1)) round mismatch"
+      return 1
+    fi
+    if [ "${KV[arm]}" != "${AGG[arm]}" ]; then
+      ERR="child $((i + 1)) arm mismatch"
+      return 1
+    fi
+    if [ "${KV[slot]}" != "$((i + 1))" ]; then
+      ERR="child slot order invalid at position $((i + 1)): slot=${KV[slot]}"
+      return 1
+    fi
     if [ "${AGG[workload]}" = handshake ]; then
-      if [ "${KV[handshake]}" != "${AGG[handshake]}" ]; then ERR="child handshake mismatch"; return 1; fi
+      if [ "${KV[handshake]}" != "${AGG[handshake]}" ]; then
+        ERR="child handshake mismatch"
+        return 1
+      fi
     else
-      if [ "${KV[handshake]}" != none ]; then ERR="child handshake=${KV[handshake]} must be none"; return 1; fi
+      if [ "${KV[handshake]}" != none ]; then
+        ERR="child handshake=${KV[handshake]} must be none"
+        return 1
+      fi
     fi
     if [ "${KV[warmup_s]}" != "${AGG[warmup_s]}" ] || [ "${KV[measure_s]}" != "${AGG[measure_s]}" ]; then
       ERR="child warmup_s/measure_s mismatch"
@@ -1063,25 +1428,49 @@ validate_cluster_group() {
       calc_wall="${KV[wall_s]}"
     fi
   done
-  if [ "$sum_completed" -ne "$((10#${AGG[completed]}))" ]; then ERR="aggregate completed != sum children"; return 1; fi
-  if [ "$sum_failed" -ne "$((10#${AGG[failed]}))" ]; then ERR="aggregate failed != sum children"; return 1; fi
-  if [ "$sum_busy" -ne "$((10#${AGG[busy]}))" ]; then ERR="aggregate busy != sum children"; return 1; fi
-  if [ "$sum_conn" -ne "$((10#${AGG[connections]}))" ]; then ERR="aggregate connections != sum children"; return 1; fi
+  if [ "$sum_completed" -ne "$((10#${AGG[completed]}))" ]; then
+    ERR="aggregate completed != sum children"
+    return 1
+  fi
+  if [ "$sum_failed" -ne "$((10#${AGG[failed]}))" ]; then
+    ERR="aggregate failed != sum children"
+    return 1
+  fi
+  if [ "$sum_busy" -ne "$((10#${AGG[busy]}))" ]; then
+    ERR="aggregate busy != sum children"
+    return 1
+  fi
+  if [ "$sum_conn" -ne "$((10#${AGG[connections]}))" ]; then
+    ERR="aggregate connections != sum children"
+    return 1
+  fi
   if [ "$((10#${first_conn} * n))" -ne "$((10#${AGG[connections]}))" ]; then
     ERR="aggregate connections != child connections * processes"
     return 1
   fi
-  if [ "$sum_conc" -ne "$((10#${AGG[concurrency]}))" ]; then ERR="aggregate concurrency != sum children"; return 1; fi
+  if [ "$sum_conc" -ne "$((10#${AGG[concurrency]}))" ]; then
+    ERR="aggregate concurrency != sum children"
+    return 1
+  fi
   if ! awk -v a="${AGG[req_s]}" -v s="$sum_req" 'BEGIN { d = a - s; if (d < 0) d = -d; exit !(d <= 0.002) }'; then
     ERR="aggregate req_s does not match sum of child req_s"
     return 1
   fi
-  if [ "$calc_wall" != "${AGG[wall_s]}" ]; then ERR="aggregate wall_s != max child wall_s"; return 1; fi
+  if [ "$calc_wall" != "${AGG[wall_s]}" ]; then
+    ERR="aggregate wall_s != max child wall_s"
+    return 1
+  fi
   local exp_p50 exp_p99
   exp_p50="$(awk -v s="$sum_p50" -v c="$sum_completed" 'BEGIN { if (c == 0) printf "0"; else printf "%d", int(s / c + 0.5) }')"
   exp_p99="$(awk -v s="$sum_p99" -v c="$sum_completed" 'BEGIN { if (c == 0) printf "0"; else printf "%d", int(s / c + 0.5) }')"
-  if [ "${AGG[p50_ns]}" != "$exp_p50" ]; then ERR="aggregate p50_ns != completed-weighted child mean"; return 1; fi
-  if [ "${AGG[p99_ns]}" != "$exp_p99" ]; then ERR="aggregate p99_ns != completed-weighted child mean"; return 1; fi
+  if [ "${AGG[p50_ns]}" != "$exp_p50" ]; then
+    ERR="aggregate p50_ns != completed-weighted child mean"
+    return 1
+  fi
+  if [ "${AGG[p99_ns]}" != "$exp_p99" ]; then
+    ERR="aggregate p99_ns != completed-weighted child mean"
+    return 1
+  fi
   if [ "${AGG[p50_agg]}" != completed_weighted_mean ] || [ "${AGG[p99_agg]}" != completed_weighted_mean ]; then
     ERR="aggregate p50_agg/p99_agg labels invalid"
     return 1
@@ -1328,7 +1717,7 @@ meta_valid="$syn_dir/meta.valid"
 write_synthetic_meta >"$meta_valid"
 
 run_synthetic_controls() {
-  local before label line mut errfrag expfile rc ok
+  local before label line expfile rc ok
   before=$fail
   if ! load_meta_file "$meta_valid"; then
     log_fail "synthetic meta positive: load failed: $ERR"
@@ -1520,7 +1909,7 @@ run_synthetic_controls() {
   before=$fail
   local cl_names=(agg-completed-sum agg-connections-sum agg-concurrency-sum agg-wall-not-max agg-req-sum agg-weighted-p50 agg-weighted-p99 child-slot-order child-handshake-cold child-status-failed child-missing-key child-observed-order)
   local cl_aggs=() cl_children=() cl_frags=()
-  local c_slot_swapped child_bad_hs child_failed child_missing child_obs child_c1_alt
+  local c_slot_swapped child_failed child_missing child_obs
   make_syn_child 2 101 0.400 100 1000 3000 100.000 ok 0
   c_slot_swapped="$(emit_syn_child)"
   make_syn_child 2 102 0.350 100 2000 4000 100.000 ok 0
@@ -1708,7 +2097,10 @@ harness_refusal_out_whitespace() {
   local rt="$tmp_dir/ref-out-whitespace" marker="$ROOT_ABS/a b"
   mkdir -p "$rt"
   local before_existed=0
-  if [ -e "$marker" ]; then before_existed=1; log_fail "harness refusal out-whitespace: marker path already exists: $marker"; fi
+  if [ -e "$marker" ]; then
+    before_existed=1
+    log_fail "harness refusal out-whitespace: marker path already exists: $marker"
+  fi
   local rc=0
   env TMPDIR="$rt" timeout --kill-after=2s 15s bash bench/scripts/run-client-scaling.sh \
     --out "a b" >"$tmp_dir/ref-out-whitespace.stdout" 2>"$tmp_dir/ref-out-whitespace.stderr" || rc=$?
@@ -1910,7 +2302,7 @@ make_expected_spec() {
   case "$A_CLIENT" in
   node) if [ "$A_RUNTIME" = multi-process ]; then harness=node-cluster-client; else harness=anchor-node-client; fi ;;
   hyper) harness=anchor-hyper-client ;;
-  leanin) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness=client-scaling-leanin-driver; fi ;;
+  leanin) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness="client-scaling-leanin-driver"; fi ;;
   std) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness=run-client-investigation; fi ;;
   esac
   local p50agg=single
@@ -1921,7 +2313,10 @@ make_expected_spec() {
   fi
   local obs_source=proc-net-tcp obs_window=client-run
   case "$harness" in
-  node-cluster-client) obs_source=node-cluster-client-proc; obs_window=child-run ;;
+  node-cluster-client)
+    obs_source=node-cluster-client-proc
+    obs_window=child-run
+    ;;
   run-client-investigation | run-client-perf | client-scaling-leanin-driver) obs_window=peer-active ;;
   esac
   local duplex=not-applicable
@@ -2024,9 +2419,15 @@ check_raw_files() {
   local label="$1" base="$2" harness="$3" agg_line="$4" peer_port="$5" child_file="$6"
   local ok=0
   for ext in row peer.out peer.err; do
-    if [ ! -f "$base.$ext" ]; then log_fail "$label raw: missing $base.$ext"; ok=1; fi
+    if [ ! -f "$base.$ext" ]; then
+      log_fail "$label raw: missing $base.$ext"
+      ok=1
+    fi
   done
-  if [ ! -s "$base.row" ]; then log_fail "$label raw: $base.row empty"; ok=1; fi
+  if [ ! -s "$base.row" ]; then
+    log_fail "$label raw: $base.row empty"
+    ok=1
+  fi
   if [ -f "$base.peer.out" ]; then
     if ! grep -Eq "^PORT [0-9]{1,5}$" "$base.peer.out"; then
       log_fail "$label raw: $base.peer.out lacks PORT line"
@@ -2040,10 +2441,22 @@ check_raw_files() {
   first_tok="$(awk 'NR==1{print $1}' "$base.row" 2>/dev/null)"
   case "$harness" in
   anchor-node-client | anchor-hyper-client)
-    if [ "$first_tok" != cperf-client ]; then log_fail "$label raw: anchor .row first token $first_tok expected cperf-client"; ok=1; fi
-    if [ ! -s "$base.client.out" ]; then log_fail "$label raw: $base.client.out missing or empty"; ok=1; fi
-    if [ ! -f "$base.client.err" ]; then log_fail "$label raw: missing $base.client.err"; ok=1; fi
-    if [ ! -s "$base.connections.samples" ]; then log_fail "$label raw: $base.connections.samples missing or empty"; ok=1; fi
+    if [ "$first_tok" != cperf-client ]; then
+      log_fail "$label raw: anchor .row first token $first_tok expected cperf-client"
+      ok=1
+    fi
+    if [ ! -s "$base.client.out" ]; then
+      log_fail "$label raw: $base.client.out missing or empty"
+      ok=1
+    fi
+    if [ ! -f "$base.client.err" ]; then
+      log_fail "$label raw: missing $base.client.err"
+      ok=1
+    fi
+    if [ ! -s "$base.connections.samples" ]; then
+      log_fail "$label raw: $base.connections.samples missing or empty"
+      ok=1
+    fi
     ;;
   client-scaling-leanin-driver)
     if [ "$first_tok" != cinv-timing ]; then
@@ -2064,9 +2477,18 @@ check_raw_files() {
       log_fail "$label raw: delegated backpressure .row first token $first_tok expected cperf"
       ok=1
     fi
-    if [ ! -s "$base.source.out" ]; then log_fail "$label raw: $base.source.out missing or empty"; ok=1; fi
-    if [ ! -f "$base.source.err" ]; then log_fail "$label raw: missing $base.source.err"; ok=1; fi
-    if [ ! -s "$base.connections.samples" ]; then log_fail "$label raw: $base.connections.samples missing or empty"; ok=1; fi
+    if [ ! -s "$base.source.out" ]; then
+      log_fail "$label raw: $base.source.out missing or empty"
+      ok=1
+    fi
+    if [ ! -f "$base.source.err" ]; then
+      log_fail "$label raw: missing $base.source.err"
+      ok=1
+    fi
+    if [ ! -s "$base.connections.samples" ]; then
+      log_fail "$label raw: $base.connections.samples missing or empty"
+      ok=1
+    fi
     local row_base="${base##*/}"
     local srcdir
     srcdir="$(dirname "$base")/source/$row_base"
@@ -2076,15 +2498,33 @@ check_raw_files() {
     else
       local nfiles
       nfiles="$(find "$srcdir" -type f 2>/dev/null | wc -l | tr -d ' ')"
-      if [ "$nfiles" -lt 1 ]; then log_fail "$label raw: delegated source directory empty: $srcdir"; ok=1; fi
+      if [ "$nfiles" -lt 1 ]; then
+        log_fail "$label raw: delegated source directory empty: $srcdir"
+        ok=1
+      fi
     fi
     ;;
   node-cluster-client)
-    if [ "$first_tok" != cscale ]; then log_fail "$label raw: cluster .row first token $first_tok expected cscale"; ok=1; fi
-    if [ ! -s "$base.children.row" ]; then log_fail "$label raw: $base.children.row missing or empty"; ok=1; fi
-    if [ ! -s "$base.source.out" ]; then log_fail "$label raw: $base.source.out missing or empty"; ok=1; fi
-    if [ ! -f "$base.source.err" ]; then log_fail "$label raw: missing $base.source.err"; ok=1; fi
-    if [ ! -s "$base.pidfile" ]; then log_fail "$label raw: $base.pidfile missing or empty"; ok=1; fi
+    if [ "$first_tok" != cscale ]; then
+      log_fail "$label raw: cluster .row first token $first_tok expected cscale"
+      ok=1
+    fi
+    if [ ! -s "$base.children.row" ]; then
+      log_fail "$label raw: $base.children.row missing or empty"
+      ok=1
+    fi
+    if [ ! -s "$base.source.out" ]; then
+      log_fail "$label raw: $base.source.out missing or empty"
+      ok=1
+    fi
+    if [ ! -f "$base.source.err" ]; then
+      log_fail "$label raw: missing $base.source.err"
+      ok=1
+    fi
+    if [ ! -s "$base.pidfile" ]; then
+      log_fail "$label raw: $base.pidfile missing or empty"
+      ok=1
+    fi
     if [ -s "$base.source.out" ] && [ -s "$base.row" ]; then
       local row_first src_first
       row_first="$(sed -n '1p' "$base.row")"
@@ -2146,7 +2586,6 @@ verify_run_rows() {
   local n_specs=$#
   local -a specs=("$@")
   local pos=0 round seq idx spec
-  local -a spec_fields=()
   for ((round = 1; round <= rounds; round++)); do
     local -a order=()
     if [ $((round % 2)) -eq 1 ]; then
@@ -2174,7 +2613,10 @@ verify_run_rows() {
         continue
       fi
       local row_errs=0
-      if ! validate_cscale_semantics 0 0; then log_fail "$label row round $round seq $seq $arm: $ERR"; row_errs=1; fi
+      if ! validate_cscale_semantics 0 0; then
+        log_fail "$label row round $round seq $seq $arm: $ERR"
+        row_errs=1
+      fi
       local -A RV=()
       local k
       for k in "${CSCALE_KEYS[@]}"; do RV[$k]="${KV[$k]}"; done
@@ -2207,13 +2649,22 @@ verify_run_rows() {
           row_errs=1
         fi
       done
-      if [ "${RV[round]}" != "$round" ]; then log_fail "$label row round $round seq $seq: round field ${RV[round]}"; row_errs=1; fi
+      if [ "${RV[round]}" != "$round" ]; then
+        log_fail "$label row round $round seq $seq: round field ${RV[round]}"
+        row_errs=1
+      fi
       if [ "${RV[pinning]}" != "$pinning_exp" ]; then
         log_fail "$label row round $round seq $seq: pinning=${RV[pinning]} expected $pinning_exp"
         row_errs=1
       fi
-      if [ "${RV[warmup_s]}" != "$warmup3" ]; then log_fail "$label row round $round seq $seq: warmup_s=${RV[warmup_s]} expected $warmup3"; row_errs=1; fi
-      if [ "${RV[measure_s]}" != "$measure3" ]; then log_fail "$label row round $round seq $seq: measure_s=${RV[measure_s]} expected $measure3"; row_errs=1; fi
+      if [ "${RV[warmup_s]}" != "$warmup3" ]; then
+        log_fail "$label row round $round seq $seq: warmup_s=${RV[warmup_s]} expected $warmup3"
+        row_errs=1
+      fi
+      if [ "${RV[measure_s]}" != "$measure3" ]; then
+        log_fail "$label row round $round seq $seq: measure_s=${RV[measure_s]} expected $measure3"
+        row_errs=1
+      fi
       local exp_base="round${round}-s${seq}-${exp_fields[0]}-${exp_fields[1]}-${exp_fields[2]}-mc${exp_fields[10]}-m${exp_fields[11]}-c${exp_fields[12]}-${exp_fields[15]}"
       local exp_path="$out_abs/$exp_base.row"
       if [ "${RV[source_row]}" != "$exp_path" ]; then
@@ -2255,7 +2706,7 @@ verify_run_rows() {
             log_fail "$label row round $round seq $seq: pidfile has ${#pid_lines[@]} lines expected $n_children"
             row_errs=1
           else
-            local pi pslot ppid cidx cslot cpid
+            local pi pslot ppid cslot cpid
             for ((pi = 0; pi < n_children; pi++)); do
               read -r pslot ppid <<<"${pid_lines[$pi]}"
               if ! parse_child_line "${child_lines[$pi]}"; then
@@ -2887,7 +3338,10 @@ start_wrapper_accept() {
   local before=$fail
   mkdir -p "$wrap_run_tmp"
   rm -f "$peer_fifo" "$wrap_fifo"
-  mkfifo "$peer_fifo" || { log_fail "wrapper accept: mkfifo peer failed"; return 1; }
+  mkfifo "$peer_fifo" || {
+    log_fail "wrapper accept: mkfifo peer failed"
+    return 1
+  }
   if [ ! -x "$ANCHOR_BIN" ]; then
     log_fail "wrapper accept: anchor-hyper binary not executable: $ANCHOR_BIN"
     return 1
@@ -2911,7 +3365,10 @@ start_wrapper_accept() {
     wait "$peer_pid" 2>/dev/null || true
     return 1
   fi
-  mkfifo "$wrap_fifo" || { log_fail "wrapper accept: mkfifo stdin failed"; return 1; }
+  mkfifo "$wrap_fifo" || {
+    log_fail "wrapper accept: mkfifo stdin failed"
+    return 1
+  }
   local wrap_out="$tmp_dir/wrap-accept.stdout" wrap_err="$tmp_dir/wrap-accept.stderr"
   local pidfile="$tmp_dir/wrap-accept.pidfile"
   local source_row="$tmp_dir/wrapper-source.row"
@@ -2925,15 +3382,18 @@ start_wrapper_accept() {
     <"$wrap_fifo" >"$wrap_out" 2>"$wrap_err" &
   local wrap_pid=$!
   exec 9>"$wrap_fifo"
-  local lines=0 found=0
+  local wrap_lines=0 found=0
   for ((i = 0; i < 1200; i++)); do
-    lines="$(wc -l <"$wrap_out" 2>/dev/null | tr -d ' ')"
-    if [ "${lines:-0}" -ge 3 ]; then found=1; break; fi
+    wrap_lines="$(wc -l <"$wrap_out" 2>/dev/null | tr -d ' ')"
+    if [ "${wrap_lines:-0}" -ge 3 ]; then
+      found=1
+      break
+    fi
     if ! kill -0 "$wrap_pid" 2>/dev/null; then break; fi
     sleep 0.05
   done
   if [ "$found" -ne 1 ]; then
-    log_fail "wrapper accept: did not print 3 rows before stdin EOF (lines=${lines:-0})"
+    log_fail "wrapper accept: did not print 3 rows before stdin EOF (lines=${wrap_lines:-0})"
   fi
   if ! kill -0 "$wrap_pid" 2>/dev/null; then
     log_fail "wrapper accept: process exited before stdin EOF (hold semantics violated)"
@@ -2945,9 +3405,15 @@ start_wrapper_accept() {
   local wrap_rc=0
   local wstate="" wexit_ok=0
   for ((i = 0; i < 1200; i++)); do
-    if [ ! -e "/proc/$wrap_pid/stat" ]; then wexit_ok=1; break; fi
+    if [ ! -e "/proc/$wrap_pid/stat" ]; then
+      wexit_ok=1
+      break
+    fi
     wstate="$(awk '{print $3}' "/proc/$wrap_pid/stat" 2>/dev/null || true)"
-    if [ "$wstate" = Z ]; then wexit_ok=1; break; fi
+    if [ "$wstate" = Z ]; then
+      wexit_ok=1
+      break
+    fi
     sleep 0.05
   done
   if [ "$wexit_ok" -ne 1 ]; then
@@ -2955,10 +3421,9 @@ start_wrapper_accept() {
     log_fail "wrapper accept: process did not exit after stdin EOF"
   fi
   wait "$wrap_pid" || wrap_rc=$?
-  local peer_kill_rc=0
   exec 8>&-
   kill "$peer_pid" 2>/dev/null || true
-  wait "$peer_pid" 2>/dev/null || peer_kill_rc=$?
+  wait "$peer_pid" 2>/dev/null || true
   if [ "$wrap_rc" -ne 0 ]; then
     log_fail "wrapper accept: exit $wrap_rc expected 0"
   fi
@@ -3149,7 +3614,10 @@ env TMPDIR="$probe_tmp" sleep 5 &
 probe_pid=$!
 probe_found=0
 for i in $(seq 1 40); do
-  if [ -n "$(list_env_processes "$probe_tmp")" ]; then probe_found=1; break; fi
+  if [ -n "$(list_env_processes "$probe_tmp")" ]; then
+    probe_found=1
+    break
+  fi
   sleep 0.05
 done
 if [ "$probe_found" -ne 1 ]; then

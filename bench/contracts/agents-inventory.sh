@@ -7,13 +7,13 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the eighteen benchmark contract commands (including the h1
+# Outcome: each of the nineteen benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
 # HTTP/2 callgrind shape command, the anchor workload contract, the focused
 # client performance harness shape command, the inline HTTP/2 connection
-# overhead shape command, and the client facade performance investigation shape
-# command) appears
+# overhead shape command, the client facade performance investigation shape
+# command, and the client scaling and cluster anchors shape command) appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
 # HTTP/2 callgrind shape commands appear exactly once in the document and in
@@ -42,7 +42,19 @@
 # interpreted lake env lean --run versus native compiled --native execution
 # with execution=interpreted|native metadata, shape-only output with measured
 # values never asserted, the report section pointer, the advisory non-gating
-# statement, and the shape contract command); the
+# statement, and the shape contract command); the client scaling and cluster
+# anchors advisory bullet (script path, direct LeanIn driver with per-lane
+# offered-concurrency distribution, native scratch cache under untracked
+# bench/results/client-scaling/native-build/leanin/ with provenance, binary,
+# reuse and --no-build refusals, Node cluster wrapper, hyper single/multi
+# runtime parity, fixed-order cscale-meta/cscale/cscale-child 53/46/24-key
+# rows, declared versus observed connection distribution, delegated
+# std-standalone timing and C1 backpressure rows, option/validation and cache
+# refusals, issue #211 duplex refusal/stable-arm rules, raw campaign rows,
+# bounded dry-run/cleanup shape with measured values never asserted, docs
+# pointer under **Client scaling and cluster anchors (LeanIn v0.26.1)** and
+# pending reference-instance selection, the advisory statement, and the exact
+# shape contract command); the
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, the focused scaling
@@ -245,7 +257,8 @@ for cmd in \
   bench/contracts/anchor-workloads.sh \
   bench/contracts/client-perf-shape.sh \
   bench/contracts/h2-inline-overhead.sh \
-  bench/contracts/client-investigation-shape.sh; do
+  bench/contracts/client-investigation-shape.sh \
+  'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh'; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -341,8 +354,20 @@ if [ "${client_investigation_block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: client-investigation-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${client_investigation_block_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+client_scaling_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' "$doc" || true)"
+if [ "${client_scaling_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-scaling-shape contract command appears %d times in the document, expected exactly 1\n' "${client_scaling_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+client_scaling_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' || true)"
+if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-scaling-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${client_scaling_block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all eighteen bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all nineteen bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -874,6 +899,48 @@ require_client_investigation_block_fact ci-advisory 'This is an advisory, non-ga
 require_client_investigation_block_fact ci-command 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS client-investigation-advisory: Client facade performance investigation bullet and facts present\n'
+fi
+
+# --- Client scaling and cluster anchors advisory bullet facts ---
+group_fail=0
+require_client_scaling_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL client-scaling-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_client_scaling_block_fact cs-bullet '- Client scaling and cluster anchors: asserts the client scaling harness'
+require_client_scaling_block_fact cs-script '`bench/scripts/run-client-scaling.sh`'
+require_client_scaling_block_fact cs-driver '`bench/scripts/client-scaling-leanin-driver.lean` with per-lane offered-concurrency distribution'
+require_client_scaling_block_fact cs-cache 'native scratch cache under untracked `bench/results/client-scaling/native-build/leanin/` (`Main.lean`, generated `lakefile.lean` and `lake-manifest.json`, `lean-toolchain`, materialized `leanin`/`sc_tls`, `.lake/cscale-provenance`, `.lake/build/bin/cscale_leanin_driver`, cache reuse, and `--no-build` provenance/binary/dependency refusals)'
+require_client_scaling_block_fact cs-node-cluster 'the Node cluster wrapper `bench/scripts/node-cluster-client.mjs`'
+require_client_scaling_block_fact cs-hyper 'hyper single/multi runtime parity'
+require_client_scaling_block_fact cs-rows 'fixed-order `cscale-meta` (53 keys), `cscale` (46 keys), and `cscale-child` (24 keys) rows'
+require_client_scaling_block_fact cs-declared 'declared versus observed connection distribution'
+require_client_scaling_block_fact cs-delegated 'delegated `std-standalone` timing and C1 backpressure rows'
+require_client_scaling_block_fact cs-options 'option/validation and cache provenance/binary/dependency refusals'
+require_client_scaling_block_fact cs-211 'issue #211 duplex refusal/stable-arm rules'
+require_client_scaling_block_fact cs-raw 'raw campaign rows under untracked `bench/results/client-scaling/`'
+require_client_scaling_block_fact cs-shape-only 'bounded dry-run/cleanup shape, asserting shape and construction only and never measured values'
+require_client_scaling_block_fact cs-pointer 'Construction, commands, recorded workstation rows, limits, and the pending reference-instance selection are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn v0.26.1)**.'
+require_client_scaling_block_fact cs-contract 'Its shape contract is `bench/contracts/client-scaling-shape.sh`.'
+require_client_scaling_block_fact cs-advisory 'This is an advisory, non-gating benchmark entry consistent with the benchmark surface statement above:'
+require_client_scaling_block_fact cs-command 'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh'
+client_scaling_bullet_count="$(grep -cF -- '- Client scaling and cluster anchors:' "$doc" || true)"
+if [ "${client_scaling_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL client-scaling-advisory: bullet appears %s times in document, expected exactly 1\n' "${client_scaling_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+client_scaling_block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- '- Client scaling and cluster anchors:' || true)"
+if [ "${client_scaling_block_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL client-scaling-advisory: bullet appears %s times in advisory block, expected exactly 1\n' "${client_scaling_block_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS client-scaling-advisory: Client scaling and cluster anchors bullet, facts, docs pointer, advisory statement, and command present once\n'
 fi
 
 group_fail=0

@@ -552,9 +552,15 @@ native_write_if_changed() {
   local target="$1" tmp
   tmp="$(mktemp "$leanin_native_dir/.lake/cscale-write.XXXXXX")" ||
     fail "could not create a temporary native write file under $leanin_native_dir/.lake"
-  cat >"$tmp" || { rm -f "$tmp"; fail "could not buffer $target"; }
+  cat >"$tmp" || {
+    rm -f "$tmp"
+    fail "could not buffer $target"
+  }
   if ! cmp -s "$tmp" "$target" 2>/dev/null; then
-    cp "$tmp" "$target" || { rm -f "$tmp"; fail "could not write $target"; }
+    cp "$tmp" "$target" || {
+      rm -f "$tmp"
+      fail "could not write $target"
+    }
   fi
   rm -f "$tmp"
 }
@@ -823,7 +829,6 @@ EOF
       stored_provenance="$(tr -d '[:space:]' <"$provenance_file" 2>/dev/null || true)"
     fi
     if [ "$stored_provenance" = "$current_provenance" ] && [ -x "$leanin_native_bin" ]; then
-      leanin_native_provenance="$current_provenance"
       return 0
     fi
     (cd "$leanin_native_dir" && timeout 600s lake build cscale_leanin_driver) >&2 ||
@@ -840,7 +845,6 @@ EOF
       rm -f "$provenance_tmp"
       fail "could not persist native provenance file for leanin"
     }
-    leanin_native_provenance="$current_provenance"
   else
     stored_provenance=""
     if [ -f "$provenance_file" ]; then
@@ -853,7 +857,6 @@ EOF
     verify_materialized_dep sc_tls "$leanin_native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
     [ -x "$leanin_native_bin" ] ||
       fail "native driver binary missing at $leanin_native_bin (build without --no-build or remove $leanin_native_dir for a clean rebuild)"
-    leanin_native_provenance="$current_provenance"
   fi
 }
 
@@ -898,7 +901,6 @@ help_requested=0
 leanin_native_build_root="bench/results/client-scaling/native-build/leanin"
 leanin_native_dir=""
 leanin_native_bin=""
-leanin_native_provenance=""
 
 work_dir=""
 out_dir_abs=""
@@ -1010,18 +1012,51 @@ while [ "$#" -gt 0 ]; do
     value="$2"
     case "$1" in
     --arm | --arms) arms_arg="$value" ;;
-    --protocol | --protocols) protocols_arg="$value"; protocol_set=1 ;;
+    --protocol | --protocols)
+      protocols_arg="$value"
+      protocol_set=1
+      ;;
     --workload | --workloads) workloads_arg="$value" ;;
-    --handshake) handshake_arg="$value"; handshake_set=1 ;;
-    --workers) workers_opt="$value"; workers_set=1 ;;
-    --processes) processes_opt="$value"; processes_set=1 ;;
-    --tokio-workers) tokio_opt="$value"; tokio_set=1 ;;
-    --connections) connections_opt="$value"; connections_set=1 ;;
-    --max-connections) maxconn_arg="$value"; maxconn_set=1 ;;
-    --m) m_opt="$value"; m_set=1 ;;
-    --clients) clients_opt="$value"; clients_set=1 ;;
-    --concurrency) concurrency_arg="$value"; concurrency_set=1 ;;
-    --pending-limit) pending_opt="$value"; pending_set=1 ;;
+    --handshake)
+      handshake_arg="$value"
+      handshake_set=1
+      ;;
+    --workers)
+      workers_opt="$value"
+      workers_set=1
+      ;;
+    --processes)
+      processes_opt="$value"
+      processes_set=1
+      ;;
+    --tokio-workers)
+      tokio_opt="$value"
+      tokio_set=1
+      ;;
+    --connections)
+      connections_opt="$value"
+      connections_set=1
+      ;;
+    --max-connections)
+      maxconn_arg="$value"
+      maxconn_set=1
+      ;;
+    --m)
+      m_opt="$value"
+      m_set=1
+      ;;
+    --clients)
+      clients_opt="$value"
+      clients_set=1
+      ;;
+    --concurrency)
+      concurrency_arg="$value"
+      concurrency_set=1
+      ;;
+    --pending-limit)
+      pending_opt="$value"
+      pending_set=1
+      ;;
     --warmup-seconds) warmup_seconds="$value" ;;
     --measure-seconds) measure_seconds="$value" ;;
     --rounds) rounds="$value" ;;
@@ -1096,17 +1131,40 @@ if [ "$concurrency_set" -eq 1 ]; then
 else
   concurrency_list=("unset")
 fi
-if [ "$workers_set" -eq 1 ]; then validate_positive_int "--workers" "$workers_opt"; workers_opt=$((10#$workers_opt)); fi
-if [ "$processes_set" -eq 1 ]; then validate_positive_int "--processes" "$processes_opt"; processes_opt=$((10#$processes_opt)); fi
-if [ "$tokio_set" -eq 1 ]; then validate_positive_int "--tokio-workers" "$tokio_opt"; tokio_opt=$((10#$tokio_opt)); fi
-if [ "$connections_set" -eq 1 ]; then validate_positive_int "--connections" "$connections_opt"; connections_opt=$((10#$connections_opt)); fi
-if [ "$m_set" -eq 1 ]; then validate_positive_int "--m" "$m_opt"; m_opt=$((10#$m_opt)); fi
-if [ "$clients_set" -eq 1 ]; then validate_positive_int "--clients" "$clients_opt"; clients_opt=$((10#$clients_opt)); fi
-if [ "$pending_set" -eq 1 ]; then validate_positive_int "--pending-limit" "$pending_opt"; pending_opt=$((10#$pending_opt)); fi
-validate_positive_int "--rounds" "$rounds"; rounds=$((10#$rounds))
+if [ "$workers_set" -eq 1 ]; then
+  validate_positive_int "--workers" "$workers_opt"
+  workers_opt=$((10#$workers_opt))
+fi
+if [ "$processes_set" -eq 1 ]; then
+  validate_positive_int "--processes" "$processes_opt"
+  processes_opt=$((10#$processes_opt))
+fi
+if [ "$tokio_set" -eq 1 ]; then
+  validate_positive_int "--tokio-workers" "$tokio_opt"
+  tokio_opt=$((10#$tokio_opt))
+fi
+if [ "$connections_set" -eq 1 ]; then
+  validate_positive_int "--connections" "$connections_opt"
+  connections_opt=$((10#$connections_opt))
+fi
+if [ "$m_set" -eq 1 ]; then
+  validate_positive_int "--m" "$m_opt"
+  m_opt=$((10#$m_opt))
+fi
+if [ "$clients_set" -eq 1 ]; then
+  validate_positive_int "--clients" "$clients_opt"
+  clients_opt=$((10#$clients_opt))
+fi
+if [ "$pending_set" -eq 1 ]; then
+  validate_positive_int "--pending-limit" "$pending_opt"
+  pending_opt=$((10#$pending_opt))
+fi
+validate_positive_int "--rounds" "$rounds"
+rounds=$((10#$rounds))
 validate_seconds "--warmup-seconds" "$warmup_seconds" no
 validate_seconds "--measure-seconds" "$measure_seconds" yes
-validate_positive_int "--observe-interval-ms" "$observe_interval_ms"; observe_interval_ms=$((10#$observe_interval_ms))
+validate_positive_int "--observe-interval-ms" "$observe_interval_ms"
+observe_interval_ms=$((10#$observe_interval_ms))
 [ -n "$server_cpus" ] && validate_cpu_list "--server-cpus" "$server_cpus"
 [ -n "$client_cpus" ] && validate_cpu_list "--client-cpus" "$client_cpus"
 if [ -n "$server_cpus" ] || [ -n "$client_cpus" ]; then
@@ -1154,49 +1212,250 @@ for arm in "${selected_arms[@]}"; do
   clients_default=1
   hyper_conn_default=1
   backend_kind=""
-  cluster=0
   case "$arm" in
-  lean-client-n1) client=leanin; runtime=leanin; workers=1; processes=1; backend_kind=lean ;;
-  lean-client-n2) client=leanin; runtime=leanin; workers=2; processes=1; backend_kind=lean ;;
-  lean-client-n4) client=leanin; runtime=leanin; workers=4; processes=1; backend_kind=lean ;;
-  lean-client-n8) client=leanin; runtime=leanin; workers=8; processes=1; backend_kind=lean ;;
-  lean-standalone) client=leanin; runtime=leanin; workers=1; processes=1; backend_kind=lean ;;
-  lean-originpool) client=leanin; runtime=leanin; workers=1; processes=1; clients_default=2; backend_kind=lean ;;
-  std-standalone) client=std; runtime=std; workers=1; processes=1; inherent_proto=h1; backend_kind=lean ;;
-  node-h1) client=node; runtime=single; workers=1; processes=1; inherent_proto=h1; backend_kind=node-single ;;
-  node-h2) client=node; runtime=single; workers=1; processes=1; inherent_proto=h2; backend_kind=node-single ;;
+  lean-client-n1)
+    client=leanin
+    runtime=leanin
+    workers=1
+    processes=1
+    backend_kind=lean
+    ;;
+  lean-client-n2)
+    client=leanin
+    runtime=leanin
+    workers=2
+    processes=1
+    backend_kind=lean
+    ;;
+  lean-client-n4)
+    client=leanin
+    runtime=leanin
+    workers=4
+    processes=1
+    backend_kind=lean
+    ;;
+  lean-client-n8)
+    client=leanin
+    runtime=leanin
+    workers=8
+    processes=1
+    backend_kind=lean
+    ;;
+  lean-standalone)
+    client=leanin
+    runtime=leanin
+    workers=1
+    processes=1
+    backend_kind=lean
+    ;;
+  lean-originpool)
+    client=leanin
+    runtime=leanin
+    workers=1
+    processes=1
+    clients_default=2
+    backend_kind=lean
+    ;;
+  std-standalone)
+    client=std
+    runtime=std
+    workers=1
+    processes=1
+    inherent_proto=h1
+    backend_kind=lean
+    ;;
+  node-h1)
+    client=node
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h1
+    backend_kind=node-single
+    ;;
+  node-h2)
+    client=node
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h2
+    backend_kind=node-single
+    ;;
   node-h1-cluster-c1 | node-h2-cluster-c1)
-    cluster=1; client=node; runtime=multi-process; workers=1; processes=1; backend_kind=node-cluster
+    client=node
+    runtime=multi-process
+    workers=1
+    processes=1
+    backend_kind=node-cluster
     if [ "$arm" = node-h1-cluster-c1 ]; then inherent_proto=h1; else inherent_proto=h2; fi
     ;;
   node-h1-cluster-c2 | node-h2-cluster-c2)
-    cluster=1; client=node; runtime=multi-process; workers=2; processes=2; backend_kind=node-cluster
+    client=node
+    runtime=multi-process
+    workers=2
+    processes=2
+    backend_kind=node-cluster
     if [ "$arm" = node-h1-cluster-c2 ]; then inherent_proto=h1; else inherent_proto=h2; fi
     ;;
   node-h1-cluster-c4 | node-h2-cluster-c4)
-    cluster=1; client=node; runtime=multi-process; workers=4; processes=4; backend_kind=node-cluster
+    client=node
+    runtime=multi-process
+    workers=4
+    processes=4
+    backend_kind=node-cluster
     if [ "$arm" = node-h1-cluster-c4 ]; then inherent_proto=h1; else inherent_proto=h2; fi
     ;;
   node-h1-cluster-c8 | node-h2-cluster-c8)
-    cluster=1; client=node; runtime=multi-process; workers=8; processes=8; backend_kind=node-cluster
+    client=node
+    runtime=multi-process
+    workers=8
+    processes=8
+    backend_kind=node-cluster
     if [ "$arm" = node-h1-cluster-c8 ]; then inherent_proto=h1; else inherent_proto=h2; fi
     ;;
-  hyper-h1-single) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h1; hyper_conn_default=1; backend_kind=hyper ;;
-  hyper-h1-single-c2) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h1; hyper_conn_default=2; backend_kind=hyper ;;
-  hyper-h1-single-c4) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h1; hyper_conn_default=4; backend_kind=hyper ;;
-  hyper-h1-single-c8) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h1; hyper_conn_default=8; backend_kind=hyper ;;
-  hyper-h1-multi-t1) client=hyper; runtime=multi; workers=1; processes=1; inherent_proto=h1; hyper_conn_default=1; backend_kind=hyper ;;
-  hyper-h1-multi-t2) client=hyper; runtime=multi; workers=2; processes=1; inherent_proto=h1; hyper_conn_default=2; backend_kind=hyper ;;
-  hyper-h1-multi-t4) client=hyper; runtime=multi; workers=4; processes=1; inherent_proto=h1; hyper_conn_default=4; backend_kind=hyper ;;
-  hyper-h1-multi-t8) client=hyper; runtime=multi; workers=8; processes=1; inherent_proto=h1; hyper_conn_default=8; backend_kind=hyper ;;
-  hyper-h2-single) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h2; hyper_conn_default=1; backend_kind=hyper ;;
-  hyper-h2-single-c2) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h2; hyper_conn_default=2; backend_kind=hyper ;;
-  hyper-h2-single-c4) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h2; hyper_conn_default=4; backend_kind=hyper ;;
-  hyper-h2-single-c8) client=hyper; runtime=single; workers=1; processes=1; inherent_proto=h2; hyper_conn_default=8; backend_kind=hyper ;;
-  hyper-h2-multi-t1) client=hyper; runtime=multi; workers=1; processes=1; inherent_proto=h2; hyper_conn_default=1; backend_kind=hyper ;;
-  hyper-h2-multi-t2) client=hyper; runtime=multi; workers=2; processes=1; inherent_proto=h2; hyper_conn_default=2; backend_kind=hyper ;;
-  hyper-h2-multi-t4) client=hyper; runtime=multi; workers=4; processes=1; inherent_proto=h2; hyper_conn_default=4; backend_kind=hyper ;;
-  hyper-h2-multi-t8) client=hyper; runtime=multi; workers=8; processes=1; inherent_proto=h2; hyper_conn_default=8; backend_kind=hyper ;;
+  hyper-h1-single)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=1
+    backend_kind=hyper
+    ;;
+  hyper-h1-single-c2)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=2
+    backend_kind=hyper
+    ;;
+  hyper-h1-single-c4)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=4
+    backend_kind=hyper
+    ;;
+  hyper-h1-single-c8)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=8
+    backend_kind=hyper
+    ;;
+  hyper-h1-multi-t1)
+    client=hyper
+    runtime=multi
+    workers=1
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=1
+    backend_kind=hyper
+    ;;
+  hyper-h1-multi-t2)
+    client=hyper
+    runtime=multi
+    workers=2
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=2
+    backend_kind=hyper
+    ;;
+  hyper-h1-multi-t4)
+    client=hyper
+    runtime=multi
+    workers=4
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=4
+    backend_kind=hyper
+    ;;
+  hyper-h1-multi-t8)
+    client=hyper
+    runtime=multi
+    workers=8
+    processes=1
+    inherent_proto=h1
+    hyper_conn_default=8
+    backend_kind=hyper
+    ;;
+  hyper-h2-single)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=1
+    backend_kind=hyper
+    ;;
+  hyper-h2-single-c2)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=2
+    backend_kind=hyper
+    ;;
+  hyper-h2-single-c4)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=4
+    backend_kind=hyper
+    ;;
+  hyper-h2-single-c8)
+    client=hyper
+    runtime=single
+    workers=1
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=8
+    backend_kind=hyper
+    ;;
+  hyper-h2-multi-t1)
+    client=hyper
+    runtime=multi
+    workers=1
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=1
+    backend_kind=hyper
+    ;;
+  hyper-h2-multi-t2)
+    client=hyper
+    runtime=multi
+    workers=2
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=2
+    backend_kind=hyper
+    ;;
+  hyper-h2-multi-t4)
+    client=hyper
+    runtime=multi
+    workers=4
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=4
+    backend_kind=hyper
+    ;;
+  hyper-h2-multi-t8)
+    client=hyper
+    runtime=multi
+    workers=8
+    processes=1
+    inherent_proto=h2
+    hyper_conn_default=8
+    backend_kind=hyper
+    ;;
   *) fail "internal: unhandled arm $arm" ;;
   esac
 
@@ -1439,8 +1698,14 @@ for spec in "${jobs[@]}"; do
   fi
 done
 
-arms_effective_csv="$(IFS=,; printf '%s' "${selected_arms[*]}")"
-workloads_effective_csv="$(IFS=,; printf '%s' "${selected_workloads[*]}")"
+arms_effective_csv="$(
+  IFS=,
+  printf '%s' "${selected_arms[*]}"
+)"
+workloads_effective_csv="$(
+  IFS=,
+  printf '%s' "${selected_workloads[*]}"
+)"
 protocols_effective_csv="$(printf '%s\n' "${jobs[@]}" | awk -F'|' '{print $2}' | sort -u | paste -sd, -)"
 
 # ---------------------------------------------------------------------------
@@ -1463,12 +1728,8 @@ need_cinv=0
 need_leanin_direct=0
 need_leanin_native=0
 need_c1bp=0
-need_node=0
-need_hyper=0
 for spec in "${jobs[@]}"; do
-  IFS='|' read -r j_arm j_proto j_workload j_server j_client j_exec j_runtime j_workers \
-    j_declared j_processes j_clients j_connections j_unit j_mc j_m j_conc j_pending \
-    j_hs j_tokio j_backend <<<"$spec"
+  IFS='|' read -r _ _ _ _ _ j_exec _ _ _ _ _ _ _ _ _ _ _ _ _ j_backend <<<"$spec"
   case "$j_backend" in
   cinv) need_cinv=1 ;;
   leanin)
@@ -1476,8 +1737,6 @@ for spec in "${jobs[@]}"; do
     if [ "$j_exec" = "native" ]; then need_leanin_native=1; fi
     ;;
   c1bp) need_c1bp=1 ;;
-  node-single | node-cluster) need_node=1 ;;
-  hyper) need_hyper=1 ;;
   esac
 done
 if [ "$no_build" -eq 1 ] && [ "$need_c1bp" -eq 1 ]; then
@@ -1708,7 +1967,10 @@ declared_construction_label() {
 
 duplex_211_label() {
   local workload="$1" client="$2" arm="$3"
-  if [ "$workload" != "duplex" ]; then printf '%s' "not-applicable"; return; fi
+  if [ "$workload" != "duplex" ]; then
+    printf '%s' "not-applicable"
+    return
+  fi
   case "$client" in
   leanin) printf '%s' "stable-arm" ;;
   *) printf '%s' "anchor-unaffected" ;;
@@ -1717,7 +1979,10 @@ duplex_211_label() {
 
 backpressure_construction_label() {
   local workload="$1" client="$2"
-  if [ "$workload" != "backpressure" ]; then printf '%s' "none"; return; fi
+  if [ "$workload" != "backpressure" ]; then
+    printf '%s' "none"
+    return
+  fi
   case "$client" in
   leanin | std) printf '%s' "delegated-c1" ;;
   *) printf '%s' "anchor-full-256KiB" ;;
@@ -1777,7 +2042,7 @@ validate_cscale_row() {
     [ "${ROW[p50_agg]}" = "single" ] || fail "$label: non-cluster p50_agg expected single"
   fi
   case "${ROW[cpu_construction]}" in driver-window | proc-tree) ;; *) fail "$label: cpu_construction invalid" ;; esac
-  case "${ROW[load_before]}" in ''|*[!0-9.]*) fail "$label: load_before invalid" ;; esac
+  case "${ROW[load_before]}" in '' | *[!0-9.]*) fail "$label: load_before invalid" ;; esac
   [[ ${ROW[load_before]} =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "$label: load_before invalid"
   [[ ${ROW[load_after]} =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "$label: load_after invalid"
   [[ ${ROW[peer_port]} =~ ^[1-9][0-9]{0,4}$ ]] || fail "$label: peer_port invalid"
@@ -1886,10 +2151,10 @@ run_cinv_row() {
   rm -f "$base.row" "$base.source.out" "$base.source.err" "$base.peer.out" "$base.peer.err" "$base.connections.samples"
   local source_dir="$out_dir_abs/source/$name"
   mkdir -p "$source_dir" || fail "could not create delegated source directory $source_dir"
-  local -a cmd=(bash bench/scripts/run-client-investigation.sh timing --arm "$arm" \
-    --protocol "$proto" --workload "$workload" --handshake "$handshake" \
-    --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds" --rounds 1 \
-    --concurrency "$concurrency" --max-connections "$maxconn" --m "$m" \
+  local -a cmd=(bash bench/scripts/run-client-investigation.sh timing --arm "$arm"
+    --protocol "$proto" --workload "$workload" --handshake "$handshake"
+    --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds" --rounds 1
+    --concurrency "$concurrency" --max-connections "$maxconn" --m "$m"
     --clients "$clients" --pending-limit "$pending_limit" --out "$source_dir")
   if [ -n "$server_cpus" ]; then cmd+=(--server-cpus "$server_cpus"); fi
   if [ -n "$client_cpus" ]; then cmd+=(--client-cpus "$client_cpus"); fi
@@ -1905,7 +2170,10 @@ run_cinv_row() {
     for f in "$source_dir"/round1-*.peer.out; do
       if [ -f "$f" ]; then
         p="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$f" 2>/dev/null | head -n1)"
-        if [ -n "$p" ]; then found_port=1; break; fi
+        if [ -n "$p" ]; then
+          found_port=1
+          break
+        fi
       fi
     done
     [ "$found_port" -eq 1 ] && break
@@ -1997,7 +2265,7 @@ run_cinv_row() {
   [ "${KV[p50_ns]}" -le "${KV[p99_ns]}" ] || fail "$label: p50_ns > p99_ns"
   validate_pinning_pattern "${KV[pinning]}" || fail "$label: malformed pinning"
 
-  local obs stats
+  local obs
   obs="$(sampler_summary "$sampler_file")"
   read -r obs_samples obs_min obs_med obs_max <<<"$obs"
   [ "$obs_samples" -ge 1 ] || fail "$label: no connection samples"
@@ -2194,7 +2462,10 @@ run_leanin_row() {
   wait_ticks=$((wait_seconds * 20))
   local i found=0
   for ((i = 0; i < wait_ticks; i++)); do
-    if grep -q '^cinv-client ' "$client_out" 2>/dev/null; then found=1; break; fi
+    if grep -q '^cinv-client ' "$client_out" 2>/dev/null; then
+      found=1
+      break
+    fi
     if ! kill -0 "$client_pid" 2>/dev/null; then break; fi
     sleep 0.05
   done
@@ -2379,8 +2650,8 @@ run_c1bp_row() {
   rm -f "$base.row" "$base.source.out" "$base.source.err" "$base.peer.out" "$base.peer.err" "$base.connections.samples"
   local source_dir="$out_dir_abs/source/$name"
   mkdir -p "$source_dir" || fail "could not create delegated source directory $source_dir"
-  local -a cmd=(bash bench/scripts/run-client-perf.sh --arms "$arm" \
-    --workloads backpressure --rounds 1 --warmup-seconds "$warmup_seconds" \
+  local -a cmd=(bash bench/scripts/run-client-perf.sh --arms "$arm"
+    --workloads backpressure --rounds 1 --warmup-seconds "$warmup_seconds"
     --measure-seconds "$measure_seconds" --out "$source_dir")
   if [ -n "$server_cpus" ]; then cmd+=(--server-cpus "$server_cpus"); fi
   if [ -n "$client_cpus" ]; then cmd+=(--client-cpus "$client_cpus"); fi
@@ -2395,7 +2666,10 @@ run_c1bp_row() {
   for ((i = 0; i < 36000; i++)); do
     if [ -f "$peer_out_file" ]; then
       p="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$peer_out_file" 2>/dev/null | head -n1)"
-      if [ -n "$p" ]; then found_port=1; break; fi
+      if [ -n "$p" ]; then
+        found_port=1
+        break
+      fi
     fi
     if ! kill -0 "$delegated_pid" 2>/dev/null; then break; fi
     sleep 0.05
@@ -2587,17 +2861,17 @@ run_anchor_row() {
   if [ -n "$client_cpus" ]; then cmd+=(taskset -c "$client_cpus"); fi
   local source_harness_name
   if [ "$backend" = "node-single" ]; then
-    cmd+=(node bench/anchor-node/client.mjs --proto "$proto" --host 127.0.0.1 --port "$peer_port" \
-      --workload "$workload" --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds" \
-      --connections "$unit_connections" --max-connections "$maxconn" --m "$m" \
+    cmd+=(node bench/anchor-node/client.mjs --proto "$proto" --host 127.0.0.1 --port "$peer_port"
+      --workload "$workload" --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds"
+      --connections "$unit_connections" --max-connections "$maxconn" --m "$m"
       --concurrency "$concurrency" --handshake "$handshake")
     source_harness_name="anchor-node-client"
   else
-    cmd+=("$anchor_bin" --role client --proto "$proto" --host 127.0.0.1 --port "$peer_port" \
+    cmd+=("$anchor_bin" --role client --proto "$proto" --host 127.0.0.1 --port "$peer_port"
       --runtime "$runtime")
     if [ "$runtime" = "multi" ]; then cmd+=(--tokio-workers "$tokio"); fi
-    cmd+=(--workload "$workload" --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds" \
-      --connections "$unit_connections" --max-connections "$maxconn" --m "$m" \
+    cmd+=(--workload "$workload" --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds"
+      --connections "$unit_connections" --max-connections "$maxconn" --m "$m"
       --concurrency "$concurrency" --handshake "$handshake")
     source_harness_name="anchor-hyper-client"
   fi
@@ -2614,7 +2888,10 @@ run_anchor_row() {
   wait_seconds="$(awk -v a="$warmup_seconds" -v b="$measure_seconds" 'BEGIN { printf "%d", int(a + b + 60 + 0.999) }')"
   wait_ticks=$((wait_seconds * 20))
   for ((i = 0; i < wait_ticks; i++)); do
-    if grep -q '^cperf-client ' "$client_out" 2>/dev/null; then found=1; break; fi
+    if grep -q '^cperf-client ' "$client_out" 2>/dev/null; then
+      found=1
+      break
+    fi
     if ! kill -0 "$client_pid" 2>/dev/null; then break; fi
     sleep 0.05
   done
@@ -2658,8 +2935,8 @@ run_anchor_row() {
 
   local label="row $name"
   parse_kv_line "$row_line" "$label"
-  local -a raw_keys=(client protocol workload runtime workers declared_workers connections \
-    max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed \
+  local -a raw_keys=(client protocol workload runtime workers declared_workers connections
+    max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed
     failed busy req_s p50_ns p99_ns)
   [ "$(awk '{print NF}' <<<"$row_line")" -eq $((1 + ${#raw_keys[@]})) ] ||
     fail "$label: unexpected cperf-client token count"
@@ -2779,13 +3056,13 @@ run_cluster_row() {
   mkfifo "$client_fifo" || fail "mkfifo failed for client"
   local -a cmd=()
   if [ -n "$client_cpus" ]; then cmd+=(taskset -c "$client_cpus"); fi
-  cmd+=(node bench/scripts/node-cluster-client.mjs --arm "$arm" --round "$round" \
-    --proto "$proto" --host 127.0.0.1 --port "$peer_port" --workload "$workload" \
-    --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds" \
-    --processes "$processes" --connections "$unit_connections" \
-    --max-connections "$maxconn" --m "$m" --concurrency "$concurrency" \
-    --handshake "$handshake" --peer-pid "$server_pid" --pinning "$pin_val" \
-    --observe-interval-ms "$observe_interval_ms" --source-row "$base.row" \
+  cmd+=(node bench/scripts/node-cluster-client.mjs --arm "$arm" --round "$round"
+    --proto "$proto" --host 127.0.0.1 --port "$peer_port" --workload "$workload"
+    --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds"
+    --processes "$processes" --connections "$unit_connections"
+    --max-connections "$maxconn" --m "$m" --concurrency "$concurrency"
+    --handshake "$handshake" --peer-pid "$server_pid" --pinning "$pin_val"
+    --observe-interval-ms "$observe_interval_ms" --source-row "$base.row"
     --pidfile "$base.pidfile")
   "${cmd[@]}" <"$client_fifo" >"$wrapper_out" 2>"$wrapper_err" &
   client_pid=$!
@@ -2800,7 +3077,10 @@ run_cluster_row() {
   wait_seconds="$(awk -v a="$warmup_seconds" -v b="$measure_seconds" 'BEGIN { printf "%d", int(a + b + 60 + 0.999) }')"
   wait_ticks=$((wait_seconds * 20))
   for ((i = 0; i < wait_ticks; i++)); do
-    if grep -q '^cscale ' "$wrapper_out" 2>/dev/null; then found=1; break; fi
+    if grep -q '^cscale ' "$wrapper_out" 2>/dev/null; then
+      found=1
+      break
+    fi
     if ! kill -0 "$client_pid" 2>/dev/null; then break; fi
     sleep 0.05
   done
@@ -3131,8 +3411,9 @@ build_meta() {
     cgroup_rel="$(awk -F: '$1=="0" && $2=="" {print $3}' /proc/self/cgroup | head -n 1)"
   fi
   if [ -n "$cgroup_rel" ]; then cg_base="/sys/fs/cgroup${cgroup_rel}"; fi
-  local quota_file="" period_file=""
-  if [ -r "$cg_base/cpu.max" ]; then quota_file="$cg_base/cpu.max";
+  local quota_file=""
+  if [ -r "$cg_base/cpu.max" ]; then
+    quota_file="$cg_base/cpu.max"
   elif [ -r /sys/fs/cgroup/cpu.max ]; then quota_file="/sys/fs/cgroup/cpu.max"; fi
   if [ -n "$quota_file" ]; then
     local q p

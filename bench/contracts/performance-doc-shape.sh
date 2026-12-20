@@ -87,6 +87,19 @@
 # their summary/blocking/per-surface instruction-attribution rows, and exact
 # full ranked-candidate row bindings covering title, expected-impact cell
 # ratio operands/constructions, risk cell, and evidence-anchor cell.
+# It also carries the Client scaling and cluster anchors (LeanIn v0.26.1)
+# section heading ordered after the client investigation section and before
+# Reproducing, its opening pointer sentence, its section-scoped subheadings and
+# 24 recorded row-group headings, its host/topology/toolchain/windows facts,
+# harness/options/53-46-24-key row families, direct LeanIn driver, native
+# scratch cache provenance/refusals, delegated/Node/hyper construction,
+# connection/CPU observation, all 24 exact campaign group commands and
+# failed/limited selections, the 193-row 16-column recorded tables with
+# row-local unit/construction cells and per-group counts, the analysis and
+# no-production-change wording, limits/#211/backpressure facts, pending
+# reference-instance selection and exact prepared commands, and cadence, plus
+# section-scoped guards for forbidden vocabulary, machine-local paths, and
+# escape artifacts and a preservation check for existing sections.
 # Run from the repository root.
 set -u
 
@@ -5402,6 +5415,621 @@ if h2io_guard_bare_before_build "$doc"; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-inline-overhead-cwd: before-tree build uses TREE_BEFORE cwd in inline overhead section and Reproducing bullet\n'
+fi
+
+# --- Client scaling and cluster anchors (LeanIn v0.26.1) ---
+s4_heading='## Client scaling and cluster anchors (LeanIn v0.26.1)'
+s4_row_group_headings='### core-h1-maxconn (16 rows)
+### core-h2-conc (16 rows)
+### core-bodyless-r2 (16 rows)
+### standalone-originpool-h1 (8 rows)
+### standalone-originpool-h2 (4 rows)
+### std-h1 (2 rows)
+### controls (28 rows)
+### node-all (10 rows)
+### hyper-all (16 rows)
+### handshake-h1-cold (7 rows)
+### handshake-h1-reuse (7 rows)
+### handshake-h2-cold (6 rows)
+### handshake-h2-reuse (6 rows)
+### workloads-h1 (12 rows)
+### workloads-h2-small (6 rows)
+### workloads-h2-upload-c1 (2 rows)
+### workloads-h2-upload-anchors (4 rows)
+### workloads-h2-streaming (5 rows)
+### workloads-h2-subscription (5 rows)
+### duplex-anchors (4 rows)
+### duplex-interpreted-leanin (3 rows)
+### backpressure-leanin-h1 (3 rows)
+### backpressure-leanin-h2 (1 rows)
+### backpressure-anchors-fast (6 rows)'
+
+s4_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+s4_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+s4_guard_section_escape() {
+  local path="$1"
+  awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qF -e '\u2014' -e '\u2192'
+}
+
+# Same-run synthetic section controls for the new section-scoped guards.
+s4_control_tmp="$(mktemp -d)"
+s4_control_clean="$s4_control_tmp/clean.md"
+printf '%s\n' "$s4_heading" '' 'Clean section text.' >"$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-vocab.md"
+printf '\nplanner\n' >>"$s4_control_tmp/dirty-vocab.md"
+check_absence_control s4-section-process-vocabulary s4_guard_section_process_vocab \
+  "$s4_control_tmp/dirty-vocab.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-home.md"
+printf '\n/home/maren/example\n' >>"$s4_control_tmp/dirty-home.md"
+check_absence_control s4-section-local-home s4_guard_section_local_path \
+  "$s4_control_tmp/dirty-home.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-dag.md"
+printf '\ndag-v023\n' >>"$s4_control_tmp/dirty-dag.md"
+check_absence_control s4-section-dag-v023 s4_guard_section_local_path \
+  "$s4_control_tmp/dirty-dag.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-scratch.md"
+printf '\nscratch/example\n' >>"$s4_control_tmp/dirty-scratch.md"
+check_absence_control s4-section-scratch s4_guard_section_local_path \
+  "$s4_control_tmp/dirty-scratch.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-escape-u2014.md"
+printf '%s\n' '\u2014' >>"$s4_control_tmp/dirty-escape-u2014.md"
+check_absence_control s4-section-escape-u2014 s4_guard_section_escape \
+  "$s4_control_tmp/dirty-escape-u2014.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-escape-u2192.md"
+printf '%s\n' '\u2192' >>"$s4_control_tmp/dirty-escape-u2192.md"
+check_absence_control s4-section-escape-u2192 s4_guard_section_escape \
+  "$s4_control_tmp/dirty-escape-u2192.md" "$s4_control_clean"
+rm -rf -- "$s4_control_tmp"
+if [ "$control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: client scaling section detector control failed\n' >&2
+  exit 1
+fi
+
+group_fail=0
+s4_heading_count="$(grep -cxF -- "$s4_heading" "$doc" || true)"
+if [ "${s4_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s4: client scaling heading appears %s times, expected exactly 1\n' "${s4_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s4_focused_line="$(awk -v h='## Focused client performance harness' '$0 == h {print NR; exit}' "$doc")"
+s4_investigation_line="$(awk -v h='## Client facade per-request performance investigation (LeanIn v0.26.1)' '$0 == h {print NR; exit}' "$doc")"
+s4_line="$(awk -v h="$s4_heading" '$0 == h {print NR; exit}' "$doc")"
+s4_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s4_focused_line" ] || [ -z "$s4_investigation_line" ] || [ -z "$s4_line" ] || [ -z "$s4_repro_line" ]; then
+  printf 'FAIL headings-s4: required headings missing for line order (focused client harness, client investigation, client scaling, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s4_focused_line" -lt "$s4_investigation_line" ] && [ "$s4_investigation_line" -lt "$s4_line" ] && [ "$s4_line" -lt "$s4_repro_line" ]; }; then
+  printf 'FAIL headings-s4: heading line order invalid (focused client harness %s, client investigation %s, client scaling %s, Reproducing %s)\n' \
+    "$s4_focused_line" "$s4_investigation_line" "$s4_line" "$s4_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A recorded workstation development-loop client scaling and cluster-anchor campaign at LeanIn `v0.26.1`, covering per-worker client scaling, `maxConnections` and HTTP/2 concurrency sweeps, standalone and origin-pool comparisons, `TransportStd.Client`, Node cluster and hyper runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded backpressure, is recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is `bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet.'; then
+  printf 'FAIL headings-s4: opening intro pointer sentence missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s4: client scaling heading present once in required line order with opening pointer\n'
+fi
+
+s4_section="$(awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+s4_flat="$(printf '%s\n' "$s4_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL headings-s4-sub: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  s4_prev_sub_line=0
+  for s4_sub in \
+    '### Host, toolchain, topology, and construction' \
+    '### Harness, backends, row families, and options' \
+    '### Commands' \
+    '### Recorded rows (campaign-s2b)' \
+    '### Analysis and decision' \
+    '### Reference-instance rows (pending)' \
+    '### Cadence'; do
+    s4_sub_count="$(printf '%s\n' "$s4_section" | grep -cxF -- "$s4_sub" || true)"
+    if [ "${s4_sub_count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-s4-sub: subheading %s appears %s times in section, expected exactly 1\n' "$s4_sub" "${s4_sub_count:-0}" >&2
+      fail=1
+      group_fail=1
+    fi
+    s4_sub_line="$(printf '%s\n' "$s4_section" | awk -v h="$s4_sub" '$0 == h {print NR; exit}')"
+    if [ -n "$s4_sub_line" ]; then
+      if [ "$s4_sub_line" -le "$s4_prev_sub_line" ]; then
+        printf 'FAIL headings-s4-sub: subheading %s out of recorded order\n' "$s4_sub" >&2
+        fail=1
+        group_fail=1
+      fi
+      s4_prev_sub_line="$s4_sub_line"
+    fi
+  done
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s4-sub: all client scaling section subheadings present once in recorded order\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL headings-s4-groups: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  s4_recorded_line="$(printf '%s\n' "$s4_section" | awk -v h='### Recorded rows (campaign-s2b)' '$0 == h {print NR; exit}')"
+  s4_analysis_line="$(printf '%s\n' "$s4_section" | awk -v h='### Analysis and decision' '$0 == h {print NR; exit}')"
+  s4_group_like_count="$(printf '%s\n' "$s4_section" | grep -cE '^### .* \([0-9]+ rows\)$' || true)"
+  if [ "${s4_group_like_count:-0}" -ne 24 ]; then
+    printf 'FAIL headings-s4-groups: row-group-like headings appear %s times in section, expected 24\n' "${s4_group_like_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  s4_prev_group_line="$s4_recorded_line"
+  while IFS= read -r s4_row_heading; do
+    [ -z "$s4_row_heading" ] && continue
+    s4_group_count="$(printf '%s\n' "$s4_section" | grep -cxF -- "$s4_row_heading" || true)"
+    if [ "${s4_group_count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-s4-groups: row-group heading %s appears %s times in section, expected exactly 1\n' "$s4_row_heading" "${s4_group_count:-0}" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    s4_group_line="$(printf '%s\n' "$s4_section" | awk -v h="$s4_row_heading" '$0 == h {print NR; exit}')"
+    if [ -z "$s4_group_line" ] || [ -z "$s4_prev_group_line" ] || [ -z "$s4_analysis_line" ] ||
+      [ "$s4_group_line" -le "$s4_prev_group_line" ] || [ "$s4_group_line" -ge "$s4_analysis_line" ]; then
+      printf 'FAIL headings-s4-groups: row-group heading %s out of recorded order between Recorded rows and Analysis and decision\n' "$s4_row_heading" >&2
+      fail=1
+      group_fail=1
+    fi
+    s4_prev_group_line="$s4_group_line"
+  done <<<"$s4_row_group_headings"
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s4-groups: all 24 row-group headings present once in recorded order between Recorded rows and Analysis and decision\n'
+fi
+
+require_s4_fact() {
+  if ! printf '%s' "$s4_flat" | grep -qF -- "$3"; then
+    printf 'FAIL %s: missing %s\n' "$1" "$2" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-scope: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-scope scope-rows 'All rows are same-host loopback workstation development-loop measurements under the mandated `6G`/`400%` scope; no reference-instance rows are recorded here and no row is a canonical reference figure.'
+  require_s4_fact s4-facts-scope scope-never 'Every recorded value is quoted as printed and never asserted by a contract.'
+  require_s4_fact s4-facts-scope scope-raw 'Raw campaign outputs stay untracked under `bench/results/client-scaling/`; the rows below are copied from the raw `cscale` lines under `bench/results/client-scaling/campaign-s2b/`.'
+  require_s4_fact s4-facts-scope host-topology 'Host `guanyin`, kernel `6.18.68`, `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, governor `performance`; `lscpu` reports `32` CPUs, `32` online (`0-31`), `2` threads per core, `16` cores per socket, `1` socket, `1` NUMA node; RAM `127907` MB total (`MemTotal` 130977068 kB in the raw metadata) and `100753` MB available at the start of the core run; `Cpus_allowed_list` `0-31`.'
+  require_s4_fact s4-facts-scope quota 'The campaign ran inside the mandated systemd scope `CPUQuota=400%` (`cpu.max` `400000/100000`), so `nproc=4`, `nproc --all=32`, `nproc_usable=4`, and `usable_cpus=4`; `usable_cpu_disclosure` records `nproc=4;nproc_all=32;affinity_count=32;cpu_quota=400000/100000;usable_cpus=4`.'
+  require_s4_fact s4-facts-scope threads-env 'Thread environment variables `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` were unset.'
+  require_s4_fact s4-facts-scope pinning 'CPU pinning used `--server-cpus 24 --client-cpus 25-28` (`pinning=server=24;client=25-28`)'
+  require_s4_fact s4-facts-scope toolchain 'Toolchain observed in metadata: Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, hyper `1.13.1`, tokio `1.54.2`, Lean `4.35.0` commit `eb6cafb7`, LeanIn `v0.26.1` at `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`, and sc_tls `v0.8.0` at `766d720d0cc55416b634772b192f807265c2e6c2`.'
+  require_s4_fact s4-facts-scope git-head '`git_head=24703a380717ec249cf6730837ca33b8a3f91317`'
+  require_s4_fact s4-facts-scope windows 'Windows: warmup `0.3` s and measure `1.0` s for the core, handshake, workload, duplex, and anchor selections; delegated LeanIn/Std backpressure used `0.3` s warmup and `0.5` s measure; the fast anchor backpressure selection used `0.2` s warmup and `0.5` s measure. Connection sampling interval was `50` ms.'
+  require_s4_fact s4-facts-scope load 'representative values around `14-26`, with the separate Node selection reaching `48.98` and the delegated backpressure h1 selection reaching `33.84`'
+  require_s4_fact s4-facts-scope loopback-caveat 'The same-host loopback caveat applies: client and peer share one host, kernel, loopback path, and quota, so rows measure the combined pair rather than a remote network path.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-scope: scope, host, topology, toolchain, windows, load, and loopback facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-harness: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-harness orchestrator '`bench/scripts/run-client-scaling.sh` is the campaign orchestrator. It validates declared arms, protocols, workloads, sweeps, and options before any build or process start, starts one fresh `anchor-hyper` loopback peer per row, observes client/server CPU and connection counts, and emits fixed-order row families.'
+  require_s4_fact s4-facts-harness arms33 'Its default declaration has `33` arms: LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`, `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`, `hyper-h2-multi-t1/t2/t4/t8`.'
+  require_s4_fact s4-facts-harness workloads 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, and `backpressure`.'
+  require_s4_fact s4-facts-harness options 'Options are `--arm`/`--arms`, `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`, `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`, `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`, `--measure-seconds`, `--rounds`, `--server-cpus`, `--client-cpus`, `--out`, `--no-build`, `--native`/`--execution native|interpreted`, `--observe-interval-ms`, and `-h`/`--help`.'
+  require_s4_fact s4-facts-harness cscale-meta-keys '- `cscale-meta` has `53` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction caveat`.'
+  require_s4_fact s4-facts-harness cscale-keys '- `cscale` has `46` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row`; LeanIn HTTP/2 delegated backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `source_row`.'
+  require_s4_fact s4-facts-harness cscale-child-keys '- `cscale-child` has `24` keys in fixed order: `round arm slot pid status connections max_connections m concurrency handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns observed_connections_samples observed_connections_min observed_connections_median observed_connections_max start_offset_ms`.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-harness: harness orchestrator, 33 arms, workloads, options, and 53/46/24-key row families present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-driver: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-driver direct-rows '**Direct LeanIn timing rows** (`lean-client-n1/n2/n4/n8`, `lean-standalone`, `lean-originpool`; `source_harness=client-scaling-leanin-driver`) run the repository'"'"'s `bench/scripts/client-scaling-leanin-driver.lean` directly against the per-row `anchor-hyper` peer.'
+  require_s4_fact s4-facts-driver public-entry 'The driver uses the public `TransportLeanin.Client.Client`, `Standalone`, `OriginPool`, and `Http.*` entry points.'
+  require_s4_fact s4-facts-driver worker-count '`lean-client-n*` constructs one public `Client` on a benchmark-owned executor with `n` worker lanes and distributes the offered concurrency across pinned lanes with `workerCountFor concurrency workers w` (floor/remainder), so each pinned worker lane starts that many concurrent timed loops and the total in-flight offered concurrency equals `--concurrency`; H1 uses per-worker `maxConnections` pools (`connections = workers * effective maxConnections`) and H2 uses one connection per worker (`connections = workers`).'
+  require_s4_fact s4-facts-driver standalone-originpool '`lean-standalone` constructs one public `Standalone` on worker lane `0` and drives all offered concurrency from that owner lane; `lean-originpool` constructs one `OriginPool` and two `Client` handles sharing it on worker lane `0`, both resolving to the shared `(worker, PoolKey)` entry.'
+  require_s4_fact s4-facts-driver handshake 'Handshake `cold` constructs a fresh `Standalone` per operation; `reuse` retains the arm'"'"'s configured client/pool across requests.'
+  require_s4_fact s4-facts-driver workload-validation 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex` (H2), `subscription` (H2), and `handshake` (cold/reuse); responses are validated for status `200`, exact body bytes/chunks, and `Content-Length` when present; `upload` and `duplex` wrap a `BodySource` so `openReader`/`next` call counts and durations are recorded.'
+  require_s4_fact s4-facts-driver duplex-211 'Duplex on `lean-client-n4`/`n8` is refused under the known HTTP/2 duplex receive-cancellation race (issue #211); stable arms are `lean-standalone`, `lean-client-n1`, `lean-client-n2`, and `lean-originpool`.'
+  require_s4_fact s4-facts-driver cpu-driver 'CPU is `driver-window` (`window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s` from `/proc/self/stat` utime+stime ticks, excluding Lean elaboration); optional `--metered` prints a diagnostic `cinv-meter` row.'
+  require_s4_fact s4-facts-driver raw-files 'Direct raw files are `.row/.client.out/.client.err/.peer.out/.peer.err/.connections.samples` (`.row` is the normalized `cinv-timing` line and `.client.out` carries one `cinv-client` row), with no `.source.*`, `.children.row`, `.pidfile`, or `source/` directory.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-driver: direct LeanIn driver, backend, handshake, workload, #211, CPU, and raw-file facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-cache: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-cache cache-path '**Native LeanIn scratch cache:** direct native rows use untracked `bench/results/client-scaling/native-build/leanin/`.'
+  require_s4_fact s4-facts-cache cache-scratch '`Main.lean` is a byte copy of `bench/scripts/client-scaling-leanin-driver.lean`; the harness generates a scratch `lakefile.lean` (`fixedToolchain := true`, path dependency `../../../../../packages/transport-leanin`, `lean_exe cscale_leanin_driver`, `moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]`) and `lake-manifest.json` (transport-leanin, http, sc_tls/leanin pins read from `packages/transport-leanin/lake-manifest.json`), copies `lean-toolchain`, and materializes `.lake/packages/leanin` and `.lake/packages/sc_tls` from the package `.lake/packages` directories verified against the manifest revisions.'
+  require_s4_fact s4-facts-cache cache-provenance 'It writes a 64-hex provenance fingerprint at `.lake/cscale-provenance` and builds `.lake/build/bin/cscale_leanin_driver`.'
+  require_s4_fact s4-facts-cache cache-reuse 'A matching provenance and executable binary reuse the cache without `lake build`.'
+  require_s4_fact s4-facts-cache cache-refusals 'With `--no-build`, direct native rows require matching provenance, an executable binary, and valid materialized dependencies, and otherwise refuse before `--out` creation or peer start with diagnostics including `native driver provenance does not match ... rerun without --no-build`, `native driver binary missing at`, and `missing materialized dependency` / `does not match manifest rev`.'
+  require_s4_fact s4-facts-cache interpreted 'Interpreted rows run the template through `lake env lean --run` and need no native cache.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-cache: native scratch cache, provenance, reuse, and --no-build refusal facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-delegated: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-delegated std-timing '**Delegated `std-standalone` timing rows** call `bench/scripts/run-client-investigation.sh timing [--native]` through its public CLI (`source_harness=run-client-investigation`) and keep `.row/.source.out/.source.err/.peer.out/.peer.err/.connections.samples` plus `source/<row-base>/` (optional `.cinv.row`).'
+  require_s4_fact s4-facts-delegated backpressure '**Delegated LeanIn/Std backpressure rows** call `bench/scripts/run-client-perf.sh --workloads backpressure` with its fixed bounded construction: H1 `max_connections=1` `concurrency=8`; H2 `max_connections=default` `m=8` `concurrency=1`; `pending_limit=64` (`source_harness=run-client-perf`).'
+  require_s4_fact s4-facts-delegated backpressure-prefix 'LeanIn H2 rows carry `handshake=cold` and the suffix `backpressure_prefix_bytes=98304 backpressure_cancel=true`: they validate a `98304`-byte (`96` KiB) response prefix and cancel below the production `1024`-frame response cap and are not a full `256` KiB LeanIn H2 pass; Node and hyper anchors validate the full `256` KiB response.'
+  require_s4_fact s4-facts-delegated node-single '**Node and Node cluster rows:** `node-h1`/`node-h2` run the single-process `bench/anchor-node/client.mjs` (`source_harness=anchor-node-client`).'
+  require_s4_fact s4-facts-delegated node-cluster '`node-{h1,h2}-cluster-cN` run `bench/scripts/node-cluster-client.mjs` (`source_harness=node-cluster-client`), which forks `N` child processes of the existing `bench/anchor-node/client.mjs`, distributes offered concurrency floor/remainder over the processes, and emits one aggregate `cscale` row followed by `N` `cscale-child` rows in slot order `1..N`.'
+  require_s4_fact s4-facts-delegated cluster-aggregate 'Aggregate definitions: `processes=workers=declared_workers=N`, `connections=sum(child connections)`, `concurrency=sum(child concurrency)`, `completed/failed/busy=sum(child)`, `req_s=sum(child req_s)`, `p50_ns`/`p99_ns` are completed-weighted means of child percentiles (`p50_agg=p99_agg=completed_weighted_mean`), and `wall_s=max(child wall_s)`.'
+  require_s4_fact s4-facts-delegated cluster-raw 'Children start independently without a barrier; `start_offset_ms` records each child'"'"'s spawn offset. Raw files are `.row/.children.row/.source.out/.source.err/.peer.out/.peer.err/.pidfile`, with no `.connections.samples`.'
+  require_s4_fact s4-facts-delegated hyper-rows '**Hyper rows** invoke `bench/anchor-hyper --role client` directly (`source_harness=anchor-hyper-client`). Single-runtime arms run `runtime=single` (`workers=1`) including explicit connection pools (`hyper-{h1,h2}-single-c2/c4/c8`); multi-runtime arms run `runtime=multi --tokio-workers N` for `N` in `{1,2,4,8}` with connections matched to thread count by default and `--connections` overriding the declaration.'
+  require_s4_fact s4-facts-delegated anchor-observation 'Anchor rows observe established loopback TCP connections to the peer port from `/proc/net/tcp` and `/proc/net/tcp6` state `01` sampled every `50` ms during the client run with upper median.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, and observation facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-connections: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-connections declared-observed '**Declared versus observed connections:** every row carries the declared construction (`workers`, `declared_workers`, `processes`, `clients`, `connections`, `max_connections`, `m`, `concurrency`, `declared_construction`) and externally observed established loopback connections to `peer_port` sampled over the `peer-active`, `client-run`, or `child-run` window as `observed_connections_samples`, `observed_connections_min`, `observed_connections_median`, and `observed_connections_max`.'
+  require_s4_fact s4-facts-connections cluster-inodes 'Node cluster rows sample per-child `/proc/<pid>/fd` socket inodes in `node-cluster-client.mjs`.'
+  require_s4_fact s4-facts-connections leanin-shared 'LeanIn worker threads share one process, so per-worker connection distribution is declared by per-worker construction and externally observed only at process/server total. No data-path relay is used.'
+  require_s4_fact s4-facts-connections cold-ephemeral 'Cold-handshake rows create ephemeral per-operation connections, so observed max and median can exceed the persistent declared connection count; min/median samples are diluted by the wider peer-active window, while max matches declared connections on steady rows.'
+  require_s4_fact s4-facts-connections cpu-construction '`client_cpu_s` is `driver-window` in-window self CPU for direct LeanIn and delegated std timing rows and process-tree client CPU (`cpu_construction=proc-tree`) for anchor and backpressure rows; `server_cpu_s` is the peer process-tree CPU.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-connections: declared-versus-observed connections, sampling, relay, cold-handshake, and CPU construction facts present\n'
+fi
+
+s4_expected_campaign_commands="$(
+  cat <<'EOF'
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8 --protocols h1 --workloads bodyless --concurrency 32 --max-connections default,1,2,4 --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/core-h1-maxconn
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8 --protocols h2 --workloads bodyless --concurrency 1,8,32,64 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/core-h2-conc
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 2 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/core-bodyless-r2
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-standalone,lean-originpool --protocols h1 --workloads bodyless --concurrency 1,8 --max-connections default,4 --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/standalone-originpool-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-standalone,lean-originpool --protocols h2 --workloads bodyless --concurrency 1,8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/standalone-originpool-h2
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms std-standalone --protocols h1 --workloads bodyless --concurrency 1,8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/std-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-standalone,node-h1,node-h2,node-h1-cluster-c4,node-h2-cluster-c4,hyper-h1-single,hyper-h1-multi-t4,hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 2 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/controls
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h1,node-h2,node-h1-cluster-c1,node-h1-cluster-c2,node-h1-cluster-c4,node-h1-cluster-c8,node-h2-cluster-c1,node-h2-cluster-c2,node-h2-cluster-c4,node-h2-cluster-c8 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/node-all
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms hyper-h1-single,hyper-h1-single-c2,hyper-h1-single-c4,hyper-h1-single-c8,hyper-h1-multi-t1,hyper-h1-multi-t2,hyper-h1-multi-t4,hyper-h1-multi-t8,hyper-h2-single,hyper-h2-single-c2,hyper-h2-single-c4,hyper-h2-single-c8,hyper-h2-multi-t1,hyper-h2-multi-t2,hyper-h2-multi-t4,hyper-h2-multi-t8 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/hyper-all
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,std-standalone,node-h1-cluster-c4,hyper-h1-multi-t4 --protocols h1 --workloads handshake --handshake cold --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h1-cold
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,std-standalone,node-h1-cluster-c4,hyper-h1-multi-t4 --protocols h1 --workloads handshake --handshake reuse --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h1-reuse
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,node-h2-cluster-c4,hyper-h2-multi-t4 --protocols h2 --workloads handshake --handshake cold --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h2-cold
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,node-h2-cluster-c4,hyper-h2-multi-t4 --protocols h2 --workloads handshake --handshake reuse --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h2-reuse
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-standalone,node-h1-cluster-c4 --protocols h1 --workloads small,upload,streaming --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone,node-h2,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads small --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-small
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone --protocols h2 --workloads upload --concurrency 1 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-upload-c1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h2,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads upload --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-upload-anchors
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads streaming --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-streaming
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads subscription --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-subscription
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h2,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads duplex --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/duplex-anchors
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --execution interpreted --arms lean-standalone,lean-client-n1,lean-originpool --protocols h2 --workloads duplex --concurrency 2 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/duplex-interpreted-leanin
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,std-standalone,lean-originpool --protocols h1 --workloads backpressure --warmup-seconds 0.3 --measure-seconds 0.5 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/backpressure-leanin-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1 --protocols h2 --workloads backpressure --warmup-seconds 0.3 --measure-seconds 0.5 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/backpressure-leanin-h2
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h1,node-h2,node-h1-cluster-c4,node-h2-cluster-c4,hyper-h1-single,hyper-h2-single --protocols h1,h2 --workloads backpressure --concurrency 4 --max-connections default --warmup-seconds 0.2 --measure-seconds 0.5 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/backpressure-anchors-fast
+EOF
+)"
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-commands: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$s4_section" | grep -Fqx -- 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh <group arguments>'; then
+    printf 'FAIL s4-commands: launch command template line missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  s4_campaign_commands="$(printf '%s\n' "$s4_section" | awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {
+      if (index(buf, "--out bench/results/client-scaling/campaign-s2b/") > 0) printf "%s", buf
+      inblock=0; buf=""; next
+    }
+    inblock {buf=buf $0 "\n"}
+  ')"
+  s4_campaign_line_count="$(printf '%s\n' "$s4_campaign_commands" | grep -c . || true)"
+  if [ "${s4_campaign_line_count:-0}" -ne 24 ] || [ "$s4_campaign_commands" != "$s4_expected_campaign_commands" ]; then
+    printf 'FAIL s4-commands: campaign command block does not match the 24 recorded group commands (found %s nonempty lines)\n' "${s4_campaign_line_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  require_s4_fact s4-commands command-intro 'All commands ran from the repository root inside one dev-shell invocation under the mandated scope, one heavy run at a time, with `--no-build` used where the script/cache state already existed. Every group was launched as:'
+  require_s4_fact s4-commands failed-native 'Two further commands were recorded as failed/limited selections and contributed no rows to the tables: the native LeanIn duplex command'
+  require_s4_fact s4-commands failed-native-command '`--no-build --execution native --arms lean-standalone,lean-client-n1,lean-originpool --protocols h2 --workloads duplex --concurrency 2 ... --out bench/results/client-scaling/campaign-s2b/duplex-native-leanin`'
+  require_s4_fact s4-commands failed-native-exit 'exited `1` with the issue #211 error'
+  require_s4_fact s4-commands failed-anchor-command '`--no-build --arms node-h1,node-h2,node-h1-cluster-c4,node-h2-cluster-c4,hyper-h1-single,hyper-h1-multi-t4, hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads backpressure --concurrency 4 ...`'
+  require_s4_fact s4-commands failed-anchor-exit 'exited `1` on `hyper-h1-multi-t4`'
+  require_s4_fact s4-commands failed-retry 'a retry produced no rows and was terminated by a `120` s outer timeout (its `.err` records `shutting down`) and is not used. The successful fast anchor backpressure selection above replaced it.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-commands: launch template, 24 exact campaign group command lines, and failed/limited selection facts present\n'
+fi
+
+s4_expected_header='| Arm | Protocol/workload | mc/m/conc/hs | Workers/processes | Declared connections | Observed min/median/max (samples) | Completed | req_s | p50_us | p99_us | client_cpu_s | server_cpu_s | wall_s | Load before->after | source_harness | Unit and construction |'
+s4_expected_delim='| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-tables: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-tables rows-total 'All `193` successful aggregate `cscale` rows from the 24 campaign groups are reproduced below, per group, with every row carrying its unit and construction cell.'
+  require_s4_fact s4-tables column-units 'Columns are as printed in the raw `cscale` rows; `p50_us` and `p99_us` are `p50_ns / 1000` and `p99_ns / 1000` rounded to three decimals; `req_s` is requests per second printed to three decimals; `client_cpu_s` and `server_cpu_s` are CPU seconds; `wall_s` is the measured wall window seconds; load is the first field of `/proc/loadavg` before and after; `observed min/median/max (samples)` is the observed established loopback connection count with sample count. Values are recorded as printed and never asserted.'
+  s4_total_rows=0
+  s4_total_expected=0
+  while IFS= read -r s4_row_heading; do
+    [ -z "$s4_row_heading" ] && continue
+    s4_expected_rows="$(printf '%s' "$s4_row_heading" | sed -n 's/^### .* (\([0-9][0-9]*\) rows)$/\1/p')"
+    if [ -n "$s4_expected_rows" ]; then
+      s4_total_expected=$((s4_total_expected + s4_expected_rows))
+    fi
+    s4_table="$(awk -v h="$s4_row_heading" '
+      $0 == h {on=1; next}
+      on && /^### / {exit}
+      on && /^\|/ {print}
+    ' "$doc")"
+    if [ -z "$s4_table" ]; then
+      printf 'FAIL s4-tables: table missing under %s\n' "$s4_row_heading" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    if s4_rows="$(printf '%s\n' "$s4_table" | awk -v hdr="$s4_expected_header" -v sep="$s4_expected_delim" '
+      function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+      function cells(s, a,   t) { t=s; sub(/^\|/, "", t); sub(/\|$/, "", t); return split(t, a, "|") }
+      BEGIN { header=0; delim=0; rows=0; bad=0 }
+      {
+        n = cells($0, c)
+        if (!header) {
+          header=1
+          if ($0 != hdr) { print "header mismatch"; bad=1 }
+          if (n != 16) { print "header cells=" n; bad=1 }
+          next
+        }
+        if (!delim) {
+          delim=1
+          if ($0 != sep) { print "delimiter mismatch"; bad=1 }
+          if (n != 16) { print "delimiter cells=" n; bad=1 }
+          next
+        }
+        rows++
+        if (n != 16) { print "row cells=" n; bad=1; next }
+        if (trim(c[15]) == "") { print "empty source_harness on row " rows; bad=1 }
+        if (trim(c[16]) == "") { print "empty unit cell on row " rows; bad=1 }
+      }
+      END {
+        if (!header || !delim) { print "missing table header or delimiter"; bad=1 }
+        if (bad) exit 1
+        print rows
+      }
+    ')"; then
+      if [ -z "$s4_expected_rows" ] || [ "$s4_rows" -ne "$s4_expected_rows" ]; then
+        printf 'FAIL s4-tables: %s data rows=%s expected=%s\n' "$s4_row_heading" "$s4_rows" "$s4_expected_rows" >&2
+        fail=1
+        group_fail=1
+      fi
+      s4_total_rows=$((s4_total_rows + s4_rows))
+    else
+      printf 'FAIL s4-tables: table shape invalid under %s: %s\n' "$s4_row_heading" "$s4_rows" >&2
+      fail=1
+      group_fail=1
+    fi
+  done <<<"$s4_row_group_headings"
+  if [ "$s4_total_expected" -ne 193 ] || [ "$s4_total_rows" -ne 193 ]; then
+    printf 'FAIL s4-tables: table row total=%s expected=%s recorded=193\n' "$s4_total_rows" "$s4_total_expected" >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-tables: 24 recorded tables have exact 16-column headers, delimiters, 16-cell rows with nonempty source_harness and unit cells, and 193 rows matching heading counts\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-analysis: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-analysis h1-heading '**H1 `maxConnections` scales per-worker connection pool capacity and throughput.**'
+  require_s4_fact s4-facts-analysis h1-declared 'observed connections equal declared connections for every `n`/`maxConnections`: `n1` `1/2/4`, `n2` `2/4/8`, `n4` `4/8/16`, `n8` `8/16/32`'
+  require_s4_fact s4-facts-analysis h1-n4 '`n4` `req_s` is `9918`/`15810`/`20487` for `maxConnections` `1/2/4`'
+  require_s4_fact s4-facts-analysis h1-ratio1 '`req_s(mc2)/req_s(mc1) = 15810/9918 = 1.594x`'
+  require_s4_fact s4-facts-analysis h1-ratio2 '`req_s(mc4)/req_s(mc1) = 20487/9918 = 2.066x`'
+  require_s4_fact s4-facts-analysis h1-n8 '`n8` rises `14004`/`16852`/`18355` (`16852/14004 = 1.203x`, `18355/14004 = 1.311x`)'
+  require_s4_fact s4-facts-analysis h2-heading '**H2 multiplexed per-worker concurrency raises throughput.**'
+  require_s4_fact s4-facts-analysis h2-observed 'observed median/max equal workers at concurrency `8/32/64` (`n1` `1`, `n2` `2`, `n4` `4`, `n8` `8`; min `0`)'
+  require_s4_fact s4-facts-analysis h2-c1-observed 'every concurrency `1` row shows observed min/median/max `0/1/1` (`n1`/`n2`/`n4`/`n8`) because idle lanes have no open connection yet'
+  require_s4_fact s4-facts-analysis h2-n4 '`2978 -> 14078 -> 17549 -> 17734`'
+  require_s4_fact s4-facts-analysis h2-ratios '`14078/2978 = 4.727x`, `17549/2978 = 5.893x`, `17734/2978 = 5.955x`'
+  require_s4_fact s4-facts-analysis h2-n8 '`2109 -> 11093 -> 15265 -> 19448`'
+  require_s4_fact s4-facts-analysis h2-ratio8 '`19448/2109 = 9.221x`'
+  require_s4_fact s4-facts-analysis per-worker-scaling '**Per-worker client scaling and controls.** `core-bodyless-r2` at concurrency `8` shows `n1` to `n4` scaling of about `1.9-2.9x`'
+  require_s4_fact s4-facts-analysis n8-not-gain 'no `n8` result is treated as a scaling gain.'
+  require_s4_fact s4-facts-analysis anchors-heading '**Node cluster and hyper runtime-thread anchors scale on H1.**'
+  require_s4_fact s4-facts-analysis node-anchor '`node-h1` `21678` to `node-h1-cluster-c4` `66513` is `66513/21678 = 3.068x`'
+  require_s4_fact s4-facts-analysis hyper-anchor 'hyper `hyper-h1-single` `64442`/`57904` to `hyper-h1-multi-t4` `167177`/`168642` is `167177/64442 = 2.594x` (round 1) and `168642/57904 = 2.912x` (round 2), `~2.6-3.1x`'
+  require_s4_fact s4-facts-analysis node-h2 '`node-h2` `64206` to `node-h2-cluster-c4` `91631` is `1.427x`'
+  require_s4_fact s4-facts-analysis hyper-h2 '`hyper-h2-multi-t4` is below `hyper-h2-single` (`131665` vs `150392` round 1, `132065` vs `151890` round 2)'
+  require_s4_fact s4-facts-analysis node-all '`h1` rising `22831 -> 47226` from single to cluster `c8` (`47226/22831 = 2.069x`)'
+  require_s4_fact s4-facts-analysis cpu-wall '**Client CPU and wall.** For LeanIn driver-window rows (`cpu_construction=driver-window`; direct `source_harness=client-scaling-leanin-driver` rows), `n4` `client_cpu_s / wall_s` is about `1.6-3.6` cores (`1.640-3.559` observed) under the `4`-core quota'
+  require_s4_fact s4-facts-analysis cpu-wall-rounding 'e.g. `controls` `h1` `2.400/1.001 = 2.398`, `h2` `2.760/1.001 = 2.757`'
+  require_s4_fact s4-facts-analysis cpu-wall-lower 'lower `n4` rows include `core-h2-conc` concurrency `1` `1.640/1.000 = 1.640`, `core-bodyless-r2` round 2 `h1` `1.780/1.001 = 1.778` and `h2` `1.950/1.001 = 1.948`, and `workloads-h1` streaming `1.840/1.002 = 1.836`'
+  require_s4_fact s4-facts-analysis cpu-wall-n1 '`n1` driver-window rows use about `0.7-1.0` cores (`0.679-1.035` observed, with `workloads-h1` upload `0.680/1.002 = 0.679` low and `duplex-interpreted-leanin` `1.040/1.005 = 1.035` high).'
+  require_s4_fact s4-facts-analysis cpu-wall-proc 'Delegated C1 backpressure rows use `cpu_construction=proc-tree` instead, where `n1` process-tree `client_cpu_s / wall_s` is about `2.2-4.8` cores (`2.158-4.765` observed: `backpressure-leanin-h1` `lean-client-n1` `3.110/1.369 = 2.272`, `lean-originpool` `3.000/1.390 = 2.158`, `std-standalone` `2.180/0.857 = 2.544`, and `backpressure-leanin-h2` `lean-client-n1` `4.050/0.850 = 4.765`).'
+  require_s4_fact s4-facts-analysis no-bottleneck '**No exposed client serialization/contention bottleneck; no production client change.** The campaign evidence shows no LeanIn-specific serialization or contention bottleneck beyond usable CPU quota, shared-host load, and per-request cost; the shared `ClientState` mutex is not identified as a bottleneck. No production client, server, runtime, protocol, or package source changed, no C3 fast-path work and no unrelated serving optimization are included, and existing client contracts are preserved.'
+  require_s4_fact s4-facts-analysis superseded-intro '**Superseded rows.** The initial phase-1 delegated LeanIn rows under `bench/results/client-scaling/campaign/` used the investigation harness'"'"'s one sequential timed loop per worker lane (its LeanIn timing driver ignored offered concurrency for `lean-client-n*`, so observed connections stayed at `workers` regardless of declared `max_connections`).'
+  require_s4_fact s4-facts-analysis superseded-delegation 'Those phase-1 LeanIn sweep/bodyless rows are superseded by the direct driver rows recorded here and are not used as scaling evidence; the investigation driver, its scripts, and its contracts remain byte-unchanged, and delegation remains only for `std-standalone` timing and `run-client-perf.sh` backpressure.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-analysis: H1/H2 scaling ratios, per-worker and anchor observations, client CPU, no-production-change wording, and superseded rows present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-limits: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-limits limits-heading '**Limits recorded with the campaign.**'
+  require_s4_fact s4-facts-limits load-spikes 'Shared-host load from concurrent work was `~14-26` with spikes up to `48.98`'
+  require_s4_fact s4-facts-limits short-windows 'windows were short (`0.3` s warmup, `1.0` s measure; `0.5` s measure for delegated backpressure; `0.2` s warmup and `0.5` s measure for fast anchor backpressure) and `1-2` rounds, so small differences are within run noise and no cross-run causal attribution is claimed.'
+  require_s4_fact s4-facts-limits quota-streaming '`n8` rows exceed the `4`-core usable quota; `hyper-h1-multi-t4` H1 streaming at concurrency `8` and H1 backpressure at concurrency `4` failed with `h1 request: operation was canceled`'
+  require_s4_fact s4-facts-limits native-duplex 'Native LeanIn H2 duplex failed under issue #211 with `Http.H2.ProtocolError.unexpectedFrame (FrameType.data)` on the stable arms (`lean-standalone`, `lean-client-n1`, `lean-originpool`); no retry or masking was applied, stable-arm interpreted duplex rows at concurrency `2` are recorded separately, and `lean-client-n4`/`n8` duplex remains refused.'
+  require_s4_fact s4-facts-limits upload-limit 'The investigation harness'"'"'s H2 upload at concurrency `8` no-row limitation was not re-run; H2 upload is recorded at concurrency `1` for LeanIn and concurrency `4` for anchors.'
+  require_s4_fact s4-facts-limits backpressure-limit 'LeanIn H2 backpressure is a validated `98304`-byte prefix plus cancel below the production `1024`-frame response cap, not a full `256` KiB response; Node and hyper anchors validate the full `256` KiB response.'
+  require_s4_fact s4-facts-limits cold-handshake '(e.g. `handshake-h1-cold` `n4` declared `4` with observed min/median/max `0/5/152` and `n8` declared `8` with `0/5/7`; `handshake-h2-cold` `n1` declared `1` with `0/5/7`)'
+  require_s4_fact s4-facts-limits untracked 'Campaign outputs stay untracked under `bench/results/client-scaling/`; no raw artifact or native cache is committed. Values are recorded, never asserted.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-limits: campaign limits, #211 duplex, upload, backpressure prefix, cold-handshake, and untracked-output facts present\n'
+fi
+
+s4_expected_prepared_commands="$(
+  cat <<'EOF'
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8,lean-standalone,lean-originpool,node-h1,node-h2,node-h1-cluster-c1,node-h1-cluster-c2,node-h1-cluster-c4,node-h1-cluster-c8,node-h2-cluster-c1,node-h2-cluster-c2,node-h2-cluster-c4,node-h2-cluster-c8,hyper-h1-single,hyper-h1-single-c2,hyper-h1-single-c4,hyper-h1-single-c8,hyper-h1-multi-t1,hyper-h1-multi-t2,hyper-h1-multi-t4,hyper-h1-multi-t8,hyper-h2-single,hyper-h2-single-c2,hyper-h2-single-c4,hyper-h2-single-c8,hyper-h2-multi-t1,hyper-h2-multi-t2,hyper-h2-multi-t4,hyper-h2-multi-t8 --protocols h1,h2 --workloads bodyless --concurrency 8 --warmup-seconds 2 --measure-seconds 5 --rounds 3 --out bench/results/client-scaling-reference
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms std-standalone --protocols h1 --workloads bodyless --concurrency 8 --warmup-seconds 2 --measure-seconds 5 --rounds 3 --out bench/results/client-scaling-reference-std
+EOF
+)"
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-reference: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-reference pending-sentence 'No reference-instance rows are recorded here; canonical reference rows remain pending and are prepared for a later reference-instance run outside this documentation change.'
+  require_s4_fact s4-facts-reference local-not-canonical 'Local rows in this section are workstation development-loop measurements under the `4`-core scope quota on a shared host, not canonical reference figures.'
+  require_s4_fact s4-facts-reference split-selection 'The prepared bounded selection is split into a LeanIn+Node+hyper bodyless run and a separate `std-standalone` HTTP/1.1 run (the first omits `std-standalone` to keep its fixed HTTP/1.1 single-connection construction explicit; under a mixed `--protocols h1,h2` filter `std-standalone` is accepted on h1 only and is refused only when h1 is absent from the filter; both commands use the default declared `maxConnections` and `pending_limit`, three rounds, `2` s warmup, and `5` s measure, and write untracked output):'
+  s4_prepared_commands="$(printf '%s\n' "$s4_section" | awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {
+      if (index(buf, "--out bench/results/client-scaling-reference") > 0) printf "%s", buf
+      inblock=0; buf=""; next
+    }
+    inblock {buf=buf $0 "\n"}
+  ')"
+  s4_prepared_line_count="$(printf '%s\n' "$s4_prepared_commands" | grep -c . || true)"
+  if [ "${s4_prepared_line_count:-0}" -ne 2 ] || [ "$s4_prepared_commands" != "$s4_expected_prepared_commands" ]; then
+    printf 'FAIL s4-facts-reference: prepared reference command block does not match the two recorded commands (found %s nonempty lines)\n' "${s4_prepared_line_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  require_s4_fact s4-facts-reference needs 'Reference-instance needs: a `c4-highcpu-8` shape or documented equivalent (`8` vCPU, `16` GB RAM, e.g. `nproc=8`), no desktop or background load, the Lean `4.35.0` toolchain closure, materialized `leanin` at `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` at `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`), the Node `24`/cargo/rustc dev shell, a writable untracked output directory, and a bounded time budget for three rounds across the selected arms plus native scratch builds.'
+  require_s4_fact s4-facts-reference record-metadata 'Record the instance metadata, topology/quota/thread environment, load, client/server CPU, declared versus observed connections, and the exact commands with the resulting canonical rows; local rows remain development-loop history.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-reference: pending reference-instance rows, prepared split selection, both exact prepared commands, needs, and metadata recording present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-cadence: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-cadence cadence 'Re-measure this section whenever the client facade, the LeanIn pin or runtime, the scaling driver or script, the anchors or Node cluster wrapper, the peer, `TransportStd.Client`, the host, topology, or the scope CPU quota changes; a later reference-instance run replaces these workstation development-loop rows only after its canonical rows are recorded.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-cadence: client scaling cadence and supersession condition present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL guards-s4: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if s4_guard_section_process_vocab "$doc"; then
+    printf 'FAIL guards-s4: process or plan vocabulary in client scaling section\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if s4_guard_section_local_path "$doc"; then
+    printf 'FAIL guards-s4: machine-local path in client scaling section\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if s4_guard_section_escape "$doc"; then
+    printf 'FAIL guards-s4: escape artifact in client scaling section\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s4: client scaling section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
+
+group_fail=0
+s4_preserve_heading() {
+  local n
+  n="$(grep -cxF -- "$1" "$doc" || true)"
+  if [ "${n:-0}" -ne 1 ]; then
+    printf 'FAIL preservation-s4: existing heading %s appears %s times, expected exactly 1\n' "$1" "${n:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+s4_preserve_fact() {
+  if ! grep -qF -- "$1" "$doc"; then
+    printf 'FAIL preservation-s4: existing fact %s missing\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+s4_preserve_heading '## Focused client performance harness'
+s4_preserve_heading '## Client facade per-request performance investigation (LeanIn v0.26.1)'
+s4_preserve_heading '## Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)'
+s4_preserve_heading '## Final workstation development-loop H1 verification (LeanIn v0.26.0)'
+s4_preserve_fact 'bench/contracts/client-investigation-shape.sh'
+s4_preserve_fact 'bench/contracts/client-perf-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS preservation-s4: existing focused-client, investigation, inline-overhead, and H1 headings and shape-contract facts preserved\n'
 fi
 
 exit "$fail"

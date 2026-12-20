@@ -956,6 +956,17 @@ measures native `--native` compiled client execution separately from the default
 attribution, ranked candidates, and limits are in `docs/PERFORMANCE.md` under **Client facade
 per-request performance investigation (LeanIn v0.26.1)**.
 
+The client scaling and cluster-anchor harness `bench/scripts/run-client-scaling.sh` drives
+`TransportLeanin.Client` per-worker scaling (`n=1,2,4,8`), `Standalone`, `OriginPool`,
+`TransportStd.Client` standalone, Node single-process and multi-process cluster anchors, and
+hyper single/multi runtime-thread parity over the same `anchor-hyper` loopback peer; its LeanIn
+timing backend is the driver `bench/scripts/client-scaling-leanin-driver.lean`, its Node cluster
+wrapper is `bench/scripts/node-cluster-client.mjs`, and its shape contract is
+`bench/contracts/client-scaling-shape.sh` with measured values never asserted. Construction,
+workloads, commands, recorded workstation rows, limits, and the pending reference-instance
+selection are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn
+v0.26.1)**; raw reference-instance rows remain pending and no measured values are recorded here.
+
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
 `AGENTS.md` documents the repository and each package's build and check commands, including the
 suite trace contracts, the package seam contracts, and the `websocket-leanin` check.
