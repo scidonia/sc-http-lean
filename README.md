@@ -254,7 +254,7 @@ work stays in the core: `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`, `
 `serveH1CarrierGroupPinnedDispatchWithReport` parse request heads and frame request bodies through the shared
 `Http.H1` and `Http.Wire` code, dispatch a handler, and
 reuse the `Http.Value` and `Http.Server.Response` types and the wire syntax the client uses;
-`serveH2CarrierGroupPinnedStreaming`, its h2-shared serving shape `serveH2CarrierGroupPinnedStreamingInline` (carrier-group/pinned/streaming/h2), and
+`serveH2CarrierGroupPinnedStreaming`, its inline serving shape `serveH2CarrierGroupPinnedStreamingInline` (carrier-group/pinned/streaming/h2), and
 the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) serve h2c HTTP/2 through the pure
 `Http.H2.Server` connection core. `H2Options.inlineResponsePrefetch : Bool := false` and
 `H2InlineOptions.inlineResponsePrefetch : Bool := false` gate the bounded inline HTTP/2 response
@@ -280,8 +280,8 @@ and overrunning responses keep the existing streaming delivery machine under eit
 and `inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is
 unchanged. `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into
 inline delivery; the public route signatures are unchanged except for the two additive option
-fields. In `bench/ServeBench.lean`, the `h2-inline` and `h2-shared` arms set
-`inlineResponsePrefetch := true` to measure the opt-in path; `h2-serve` keeps `.mailbox` dispatch
+fields. In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set
+`inlineResponsePrefetch := true` to measure the opt-in path; `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch
 unchanged, and default routes (`inlineResponsePrefetch := false`) remain streaming. `serveH1CarrierGroupPinnedStreaming` and
 `serveH1CarrierGroupPinnedStreamingUpgrade` run on LeanIn's
 pinned group-carrier entrypoint: the caller supplies the executor, its own handler context, the
@@ -338,7 +338,7 @@ failure surfaces in the route result. With `onAccepted? := some observe`, each a
 connection calls public `Conn.acceptedLoopId?` once and passes the result to `observe`; `none`
 performs no observation call. `p = 1` is one worker = one carrier = one acceptor, the same
 route's single-carrier instance. Existing `serveH1SinglePinnedBuffered` stays single/pinned/buffered/h1 for the
-historical matrix, and `bench-serving --mode h1-shared-group` drives `serveH1CarrierGroupQueuedBuffered`.
+historical matrix, and `bench-serving --mode h1-carrier-group-queued-buffered` drives `serveH1CarrierGroupQueuedBuffered`.
 
 `serveH1CarrierGroupPinnedBuffered` serves HTTP/1.1 on the carrier-group/pinned/buffered/h1 route. The
 caller supplies the executor, its own generic handler context, `p` carriers, the address, a
@@ -376,7 +376,7 @@ observation call and changes no serving semantics); `count?` bounds group accept
 selects LeanIn's single-acceptor fallback, `announce` reports the bound address and listener route
 once, and `readControls` governs the head and buffered body reads with an empty default using the
 route's live clock, no per-read deadline and no stop arm. The focused scaling harness drives it as
-`h1-pinned-buffered-n` (`bench-serving --mode h1-pinned-buffered --workers n`), and the contract
+`h1-carrier-group-pinned-buffered-n` (`bench-serving --mode h1-carrier-group-pinned-buffered --workers n`), and the contract
 `http-server-leanin-h1-pinned-buffered-group-contract` pins 178 PASS assertions across rows R1–R7
 with no measured values asserted.
 
@@ -414,7 +414,7 @@ listener once, and returns the stopped `Carriers cap` capability with the servin
 `ServerContext` or client pool is exposed: the handler uses the caller's generic context and may
 run on any pool worker, so a blocking handler occupies a pool worker rather than the acceptor
 (`n = 1` serializes handlers; `n >= 2` can proceed on another pool worker). The focused scaling
-harness drives it as `h1-single-queued-n` (`bench-serving --mode h1-single-queued --workers n`),
+harness drives it as `h1-single-queued-buffered-n` (`bench-serving --mode h1-single-queued-buffered --workers n`),
 and the contract `http-server-leanin-h1-single-queued-contract` pins 215 PASS assertions across
 rows R1–R7 with no measured values asserted.
 
@@ -452,7 +452,7 @@ bound address and listener route once, `onAccepted? := some observe` calls
 `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane (`none` makes no
 observation call), and `readControls` governs the head and body reads with an empty default using
 the route's own live clock, no per-read deadline and no stop arm. The focused scaling harness
-drives it as `h1-single-pinned-1` (`bench-serving --mode h1-single-pinned --workers 1`), and the
+drives it as `h1-single-pinned-streaming-1` (`bench-serving --mode h1-single-pinned-streaming --workers 1`), and the
 contract `http-server-leanin-h1-single-pinned-streaming-contract` pins 282 PASS assertions across
 rows R1–R7 with no measured values asserted.
 
@@ -534,7 +534,7 @@ On the five axes `serveH2CarrierGroupPinnedStreaming` is carrier-group/pinned/st
 `n` acceptors, one per carrier/worker. Optional trailing `onAccepted? : Option (Option Nat → IO Unit) := none` observes accepted connections through public `PinnedConn.acceptedLoopId?` on each
 connection's owner lane; `none` performs no observation call.
 
-`serveH2CarrierGroupPinnedStreamingInline` is the h2-shared serving shape: it takes the same executor, caller handler
+`serveH2CarrierGroupPinnedStreamingInline` is the inline serving shape: it takes the same executor, caller handler
 context, carrier count `p`, address, `H2StreamingHandler Context`, required `onFailure` and
 `count?`/`forceHandoff`/`announce` startup controls as `serveH2CarrierGroupPinnedStreaming`, with `H2InlineOptions` carrying
 the advertised `serverSettings`, the connection reader's `readControls` (default `{}`), and
@@ -564,8 +564,8 @@ window is bypassed. `serveH2CarrierGroupPinnedStreaming` keeps its existing beha
 when `onAccepted?` is `none` (its optional trailing observer), and the public route signatures
 are unchanged except for the two additive option fields. On
 the five axes `serveH2CarrierGroupPinnedStreamingInline` is carrier-group/pinned/streaming/h2 with `n` workers = `n`
-carriers = `n` acceptors, one per carrier/worker, and it is the route the focused `h2-shared-n`
-arms drive (`bench-serving --mode h2-shared --workers n`). Its optional trailing
+carriers = `n` acceptors, one per carrier/worker, and it is the route the focused `h2-carrier-group-pinned-streaming-inline-n`
+arms drive (`bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n`). Its optional trailing
 `onAccepted? : Option (Option Nat → IO Unit) := none` observes accepted connections through
 `PinnedConn.acceptedLoopId?` on each connection's owner lane; `none` performs no observation
 call.
@@ -884,28 +884,28 @@ nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 ```
 
 The focused scaling driver `bench/scripts/run-shared-scaling.sh` runs the fixed seventeen arms
-`h1-shared-1`/`2`/`4`/`8`, `h1-pinned-buffered-1`/`2`/`4`/`8`,
-`h1-single-queued-1`/`2`/`4`/`8`, `h1-single-pinned-1`, and `h2-shared-1`/`2`/`4`/`8` (default 5
+`h1-carrier-group-queued-buffered-1`/`2`/`4`/`8`, `h1-carrier-group-pinned-buffered-1`/`2`/`4`/`8`,
+`h1-single-queued-buffered-1`/`2`/`4`/`8`, `h1-single-pinned-streaming-1`, and `h2-carrier-group-pinned-streaming-inline-1`/`2`/`4`/`8` (default 5
 alternating rounds across the seventeen arms = 85 measured runs, 2 s same-process discard warmup
 plus a fixed 10 s
 measured window in `h2load` duration mode, keyed metadata, raw per-arm/round files, and
 accepted-connection distribution rows, with measured values never asserted):
-`h1-shared-n` maps to `bench-serving --mode h1-shared-group --workers n` and
+`h1-carrier-group-queued-buffered-n` maps to `bench-serving --mode h1-carrier-group-queued-buffered --workers n` and
 `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` (carrier-group/queued/buffered/h1, `n` workers = `n` carriers
-= `n` acceptors), `h1-pinned-buffered-n` maps to `bench-serving --mode h1-pinned-buffered --workers n` and `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered`
+= `n` acceptors), `h1-carrier-group-pinned-buffered-n` maps to `bench-serving --mode h1-carrier-group-pinned-buffered --workers n` and `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered`
 (carrier-group/pinned/buffered/h1, `n` workers = `n` carriers = `n` acceptors),
-`h1-single-queued-n` maps to `bench-serving --mode h1-single-queued --workers n` and
+`h1-single-queued-buffered-n` maps to `bench-serving --mode h1-single-queued-buffered --workers n` and
 `HttpServerLeanin.serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on
-the caller-owned loop + `n` queued pool workers, `acceptors = 1`), `h1-single-pinned-1` maps to
-`bench-serving --mode h1-single-pinned --workers 1` and
+the caller-owned loop + `n` queued pool workers, `acceptors = 1`), `h1-single-pinned-streaming-1` maps to
+`bench-serving --mode h1-single-pinned-streaming --workers 1` and
 `HttpServerLeanin.serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the
-caller-owned loop and worker 0 on that loop, `acceptors = 1`), and `h2-shared-n` maps to
-`bench-serving --mode h2-shared --workers n` and `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline`
+caller-owned loop and worker 0 on that loop, `acceptors = 1`), and `h2-carrier-group-pinned-streaming-inline-n` maps to
+`bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n` and `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline`
 (carrier-group/pinned/streaming/h2, `n` workers = `n` carriers = `n` acceptors). The historical
 single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming`
-(single/pinned/streaming/h2) are not scaling arms, and the existing `bench-serving --mode h1-shared` drives `serveH1SinglePinnedBuffered` and is preserved for the historical 20-arm matrix. The recorded
+(single/pinned/streaming/h2) are not scaling arms; `serveH1SinglePinnedBuffered` keeps `bench-serving --mode h1-single-pinned-buffered` preserved for the historical 20-arm matrix (the legacy `--mode h1-shared` alias remains accepted). The recorded
 baseline rows cover the historical eight-arm run; no baseline is recorded for the added
-`h1-pinned-buffered-n`, `h1-single-queued-n` and `h1-single-pinned-1` arms yet. The harness construction, axes, recorded
+`h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms yet. The harness construction, axes, recorded
 fields, dry-run overrides, and commands are documented in `docs/PERFORMANCE.md` under **Focused
 carrier-group scaling harness**. Its shape contract is:
 
@@ -944,8 +944,8 @@ stage decomposition driver `bench/scripts/run-stage-decomposition.sh` accepts `-
 for a supplied server binary, `--no-build` to skip the `bench-serving`/`bench-h2-stage` build, and
 `--git-head REV` to record the revision in `stage-driver-meta`; its default behavior and
 construction are unchanged. The focused inline HTTP/2 structural contract
-`bench/contracts/h2-inline-overhead.sh` checks `spawns=0` and `channel=0` for `--mode h2-shared`
-and `--mode h2-inline` and `spawns>=1` for the `--mode h2-serve` mailbox control through
+`bench/contracts/h2-inline-overhead.sh` checks `spawns=0` and `channel=0` for `--mode h2-carrier-group-pinned-streaming-inline`
+and `--mode h2-carrier-group-pinned-streaming-dispatch-inline` and `spawns>=1` for the `--mode h2-carrier-group-pinned-streaming` mailbox control through
 `H2_STAGE_INSTRUMENT`, asserting output shape only and never timing or throughput values:
 
 ```bash
