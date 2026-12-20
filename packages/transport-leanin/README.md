@@ -353,16 +353,21 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.26.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.28.1"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.26.1` release (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`), which contains
+check executable needs. LeanIn is the `v0.28.1` release (`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
-entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The `v0.26.1` patch
-carries #261 slice A (the raw registry overflow fast-out and settled withdrawal skip) with no
-public API, contract or semantic change. It supplies the concurrency runtime and
+entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The `v0.28.1` release
+line from `v0.26.1` carries #286/#287 (raw callbacks marked MT before publication and
+carrier-loop raw/direct drain on abort/stop, fixing the #217 crash and idle-peer EOF hang), #279
+(one self-contained `libleanin_LeanIn.so` loaded through one `--load-dynlib` entry, with active
+commands updated), and additive or defaulted #280/#283/#284 changes (private inject-cell split,
+owner-lane `Submitted`/deadline/`selectOwner` arms, and defaulted `ConnectedStream`/`PinnedStream`
+`finish?`/`FinishError` and carrier `finish`), with no public API removal and no production
+source adoption of the new HTTP features. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
 `sc_tls` `v0.8.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
@@ -536,7 +541,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.26.1` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.28.1` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
