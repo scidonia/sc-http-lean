@@ -636,7 +636,7 @@ to 0. Values are recorded, never asserted; raw rows, construction, limits, and c
 `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/2 inline connection
 overhead measurement (LeanIn v0.26.1)**. The focused structural contract
 `bench/contracts/h2-inline-overhead.sh` pins inline `spawns=0` and `channel=0` against the mailbox
-`h2-serve` control with no timing or throughput assertion.
+`h2-carrier-group-pinned-streaming` control with no timing or throughput assertion.
 
 `RequestLimits` bounds request-head bytes and fields, chunked-trailer fields, and, optionally,
 decoded request-body octets. An over-limit request head receives `431` before the handler runs;

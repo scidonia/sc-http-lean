@@ -3104,7 +3104,7 @@ def serveH2 {cap : Nat} {Context : Type}
     options count? forceHandoff announce onAccepted?
 
 /-- Serve HTTP/2 on LeanIn's pinned group-carrier route with a fixed inline handler dispatch: the
-h2-shared serving shape. The group accepts on `p` carriers of `executor`, so every accepted
+`h2-carrier-group-pinned-streaming-inline` serving shape. The group accepts on `p` carriers of `executor`, so every accepted
 connection is a `PinnedConn` body owned by the loop that accepted it, and the route's handler
 dispatch is fixed `.inline`: no per-stream mailbox channel, worker computation, or channel work
 item is created, the connection's owner lane buffers the request body and runs each stream's
