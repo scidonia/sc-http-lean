@@ -2,7 +2,7 @@
   Shared check-owned harness for the HTTP/2 route contracts.
 
   A check-owned loopback TCP client speaks raw HTTP/2 over a real loopback exchange to the public
-  `HttpServerLeanin.serveH2` route. Request frames are built from the public `Http.H2.Codec`
+  `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route. Request frames are built from the public `Http.H2.Codec`
   entry points and response bytes are decoded with them; the only doubles are the handlers' fixed
   in-process responses and check-owned gates that stall a stream worker. No external network,
   model, clock, or file is used.
@@ -295,12 +295,12 @@ def snapshotFailures (register : Std.Mutex (Array FailureObservation)) :
     IO (Array FailureObservation) :=
   register.atomically do pure (← get)
 
-/-- Serve `handler` through the public `serveH2` route on a fresh executor, run the check's
+/-- Serve `handler` through the public `serveH2CarrierGroupPinnedStreaming` route on a fresh executor, run the check's
 loopback client on its own carrier loop and executor against the published address, and return the
 client's result once the route and client have both finished. The client program is responsible
 for closing its connection so the count-bounded route can drain. -/
 private def withH2RouteCore {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.H2Handler Unit)
+    (handler : HttpServerLeanin.H2StreamingHandler Unit)
     (onFailure : HttpServerLeanin.H2Failure → IO Unit)
     (options : HttpServerLeanin.H2Options)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
@@ -309,7 +309,7 @@ private def withH2RouteCore {α : Type} (connections : Nat)
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveH2 executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH2CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler
           onFailure options
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
@@ -353,19 +353,19 @@ private def withH2RouteCore {α : Type} (connections : Nat)
         | .ok () => pure (Except.ok value)
         | .error error => pure (Except.error error)
 
-/-- Serve `handler` through the public `serveH2` route with an ignored failure callback. The
+/-- Serve `handler` through the public `serveH2CarrierGroupPinnedStreaming` route with an ignored failure callback. The
 client program is responsible for closing its connection so the count-bounded route can drain. -/
 def withH2Route {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.H2Handler Unit)
+    (handler : HttpServerLeanin.H2StreamingHandler Unit)
     (options : HttpServerLeanin.H2Options := {})
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) :=
   withH2RouteCore connections handler (fun _ => pure ()) options client
 
-/-- Serve `handler` through the public `serveH2` route with the required failure callback wired to
+/-- Serve `handler` through the public `serveH2CarrierGroupPinnedStreaming` route with the required failure callback wired to
 a check-owned observation register. -/
 def withH2RouteObservingFailures {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.H2Handler Unit)
+    (handler : HttpServerLeanin.H2StreamingHandler Unit)
     (failures : Std.Mutex (Array FailureObservation))
     (options : HttpServerLeanin.H2Options := {})
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :

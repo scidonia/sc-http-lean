@@ -4,7 +4,7 @@
 # loopback, and prints the raw profile summary from the Python summarizer.
 #
 # Run from the repository root through the dev shell:
-#   nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+#   nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
 #
 # The callgrind tools (valgrind, callgrind_control) and taskset are host-gated optional
 # dependencies not supplied by the flake dev shell; when any required tool is missing the driver
@@ -13,7 +13,7 @@
 # asserted.
 set -u
 
-arm="h1-shared"
+arm="h1-single-pinned-buffered"
 requests=200
 path="/bench"
 server_cpu=2
@@ -47,7 +47,7 @@ profile=""
 instrumentation_on=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-h1-callgrind.sh [--arm h1-shared|h1-compat] [--requests N] [--path PATH] [--server-cpu N] [--client-cpu N] [--out DIR] [--server-bin PATH] [--compat-bin PATH] [--valgrind PATH] [--callgrind-control PATH] [--no-build]\n' >&2
+  printf 'usage: bash bench/scripts/run-h1-callgrind.sh [--arm h1-single-pinned-buffered|h1-compat] [--requests N] [--path PATH] [--server-cpu N] [--client-cpu N] [--out DIR] [--server-bin PATH] [--compat-bin PATH] [--valgrind PATH] [--callgrind-control PATH] [--no-build]\n' >&2
 }
 
 cleanup_current() {
@@ -245,11 +245,15 @@ parse_cpu() {
   printf -v "$outvar" '%s' "$((10#$raw))"
 }
 
+raw_arm="$arm"
 case "$arm" in
-h1-shared | h1-compat) ;;
+h1-shared) arm="h1-single-pinned-buffered" ;;
+esac
+case "$arm" in
+h1-single-pinned-buffered | h1-compat) ;;
 *)
   usage
-  fail "--arm expects h1-shared or h1-compat, got '$arm'"
+  fail "--arm expects h1-single-pinned-buffered or h1-compat, got '$raw_arm'"
   ;;
 esac
 parse_positive_integer "--requests" "$requests" requests
@@ -301,10 +305,10 @@ if [ "$server_cpu" -eq "$client_cpu" ]; then
   fail "--server-cpu and --client-cpu must be distinct, both $server_cpu"
 fi
 
-if [ "$arm" = "h1-shared" ]; then
+if [ "$arm" = "h1-single-pinned-buffered" ]; then
   build_target="bench-serving"
   server_bin_display="$server_bin"
-  server_cmd=("$server_bin" --mode h1-shared)
+  server_cmd=("$server_bin" --mode h1-single-pinned-buffered)
 else
   build_target="bench-h1-compat"
   server_bin_display="$compat_bin"

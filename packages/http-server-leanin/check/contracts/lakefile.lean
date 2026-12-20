@@ -27,8 +27,8 @@ require «http» from "../../../.."
 /-- The LeanIn HTTP adapter, carried into the closure for the package's route checks. -/
 require «transport-leanin» from "../../../transport-leanin"
 
-/-- LeanIn, pinned to the same v0.26.0 release tag as the outer package. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
+/-- LeanIn, pinned to the same v0.28.1 release tag as the outer package. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.28.1"
 
 /-- The C1 mailbox contract: a package consumer offers gated, queued, withheld and repeated jobs
 to the bounded mailbox and observes the named construction refusals. It is not a default target
@@ -94,5 +94,14 @@ lean_exe «http-server-leanin-h2-pinned-recv-contract» where
 
 lean_exe «http-server-leanin-mailbox-lanehandoff-contract» where
   root := `MailboxLaneHandoffContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The route-matrix API contract: a downstream consumer loads the `HttpServerLeanin` module
+environment and checks the canonical route matrix names, handler/control types, legacy aliases and
+unchanged public names, reporting each assertion and failing when a canonical name is absent or a
+type/telescope relation differs. It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-route-matrix-api-contract» where
+  root := `RouteMatrixApiContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

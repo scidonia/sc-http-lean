@@ -41,11 +41,11 @@ run_detector_control() {
     printf 'FAIL detector: could not write positive sample positive-matrix-meta\n' >&2
     exit 2
   }
-  printf '%s\n' 'matrix 1 h1-serve url_port=8080 req_s=1.0 p50=1ms p99=2ms' >"$ctl/positive-matrix" || {
+  printf '%s\n' 'matrix 1 h1-carrier-group-pinned-streaming url_port=8080 req_s=1.0 p50=1ms p99=2ms' >"$ctl/positive-matrix" || {
     printf 'FAIL detector: could not write positive sample positive-matrix\n' >&2
     exit 2
   }
-  printf '%s\n' 'matrix-carrier 1 h1-serve carrier=h2' >"$ctl/negative-matrix-carrier" || {
+  printf '%s\n' 'matrix-carrier 1 h1-carrier-group-pinned-streaming carrier=h2' >"$ctl/negative-matrix-carrier" || {
     printf 'FAIL detector: could not write negative sample negative-matrix-carrier\n' >&2
     exit 2
   }

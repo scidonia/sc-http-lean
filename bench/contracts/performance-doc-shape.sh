@@ -43,9 +43,82 @@
 # preserving the earlier H1 adoption and historical client facade sections,
 # the H1 verification fixture reproduction commands, and the added
 # whole-document guards. It also carries the focused carrier-group scaling
-# harness section with its construction, route mapping, metadata, dry-run, and
-# command facts, asserts that section records no reference-instance baseline
-# rows, and carries the section's no-baseline-row and whole-document guards.
+# harness section with its seventeen-arm construction, route/axis mapping,
+# metadata, dry-run, baseline-preservation, and command facts, the
+# single-queued and single-pinned route and contract facts, and the
+# whole-document guards. It also carries the focused client performance harness
+# section with its heading order, construction, arm and workload definitions,
+# backpressure limit, metadata, commands, pending reference baseline, limits,
+# and cadence facts, asserts that section records no reference-instance baseline
+# rows, and carries the section's no-baseline-row and whole-document guards. It
+# also carries the LeanIn H2 duplex receive-cancellation finding subsection with
+# its issue #211 production race evidence, symptoms, stability, server strace,
+# pre-optimization finding/limit, stable-arm bounded-contract scope and exact
+# n4/n8 H2 duplex exemptions, full harness/matrix selectability, pending
+# canonical baseline stable-arm choice/limitation, and revisit-after-fix facts.
+# It also carries the Client facade per-request performance investigation section
+# heading ordered after the focused client performance harness and before
+# Reproducing, its opening pointer sentence and Reproducing advisory bullet with
+# the timing/profile/compare and shape contract commands, and its
+# section-scoped construction, host, toolchain, execution-mode finding,
+# interpreted and native callgrind/throughput rows, native timing and
+# concurrency rows, Node/hyper comparison rows, handshake/upload/streaming/
+# subscription/metered observations, #211 duplex and H2 upload concurrency-8
+# limitations, callgrind attribution buckets/top symbols/syscall counts,
+# per-surface comparison, ranked fix candidates, LeanIn upstream asks,
+# limits/cadence facts, table row-local unit and construction cells with
+# consistent table shape, and section-scoped process-vocabulary, local-path,
+# and escape-artifact guards. It also carries the campaign 3 correction facts:
+# 14 additional campaign3 native profiles and the final all-campaign counts
+# (31 native profiles / 33 total, including campaign 4 below), the campaign3
+# raw path, the per-run driver directory and native dependency pin-validation
+# construction, the qualified http-protocol share (`1.0-16.7%` across thirteen
+# of the fourteen profiles and `23.3%` on std-standalone h1 handshake reuse),
+# the interpreted pre_window_cpu_s values, and `25-60` request windows, plus
+# the added lean-client-n1 / std-standalone upload, streaming, and handshake
+# rows and observations. It also carries the Blocking-pool attribution subsection
+# heading/order/table/facts (cross-cutting runtime-other sub-attribution,
+# interpreted/native/std values, helper cluster, absence of separate
+# BlockingPool.submit/take/spawnBlocking body self-symbols, body-source
+# wrapper separation) and the native provenance construction/refusal/
+# native_provenance meta facts. It also carries the campaign 4 facts: 31
+# native / 33 total profiles, the campaign4 raw path and metadata
+# (git_head/native_provenance/client CPUs), the six n2/n4/n8 h1/h2 profiles,
+# their summary/blocking/per-surface instruction-attribution rows, and exact
+# full ranked-candidate row bindings covering title, expected-impact cell
+# ratio operands/constructions, risk cell, and evidence-anchor cell.
+# It also carries the Client scaling and cluster anchors (LeanIn v0.26.1)
+# section heading ordered after the client investigation section and before
+# Reproducing, its opening pointer sentence, its section-scoped subheadings and
+# 24 recorded row-group headings, its host/topology/toolchain/windows facts,
+# harness/options/53-46-24-key row families, direct LeanIn driver, native
+# scratch cache provenance/refusals, delegated/Node/hyper construction,
+# connection/CPU observation, all 24 exact campaign group commands and
+# failed/limited selections, the 193-row 16-column recorded tables with
+# row-local unit/construction cells and per-group counts, the analysis and
+# no-production-change wording, limits/#211/backpressure facts, pending
+# reference-instance selection and exact prepared commands, and cadence, plus
+# section-scoped guards for forbidden vocabulary, machine-local paths, and
+# escape artifacts and a preservation check for existing sections.
+# It also carries the Final v0.26.0 workstation development-loop verification
+# (LeanIn v0.26.1) section ordered after Client scaling and before Historical
+# benchmark naming with its intro pointer, measured code state/host/cgroup and
+# tool facts, exact commands and raw output paths, the incomplete shared-scaling
+# #217 disclosure with two 9-row round-1 tables, the 27-row H1 old-shape table
+# and 4-row H1 callgrind summary with deltas and ratio units, the 2-row H2
+# callgrind summary and 3-row stage table, the 7-row canonical representative
+# table and 3-round native timing table with ratio multipliers, the 19-row
+# client scaling table, limitations/reference-instance-pending/#211/#214/cadence
+# facts, stale current-prose fixes with affirmative controls, historical
+# superseded-table preservation, and section-scoped guards.
+# It also carries the separate H1 cross-document group reading
+# bench/scripts/H1-VERIFICATION.md for the Recorded v0.26.0 final verification
+# (LeanIn v0.26.1) heading and order, measured code state and host construction
+# facts, exact commands and raw paths, the 15-line oldshape-meta block and
+# 27-row old-shape table, four cg-meta blocks, the 4-row callgrind summary with
+# values and deltas, limits/cadence/reference-instance-pending wording,
+# preserved existing H1 headings and old facts, section-scoped guards, and
+# clean/dirty self-controls.
 # Run from the repository root.
 set -u
 
@@ -81,6 +154,17 @@ guard_v021_h2_row() {
   section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$1")"
   printf '%s\n' "$section" | grep -qE '^\| `h2-serve-4` \|'
 }
+guard_focused_client_baseline_rows() {
+  local path="$1" section
+  section="$(awk '/^## Focused client performance harness$/ {on=1; next} on && /^## / {exit} on' "$path")"
+  if [ -z "$section" ]; then
+    return 1
+  fi
+  if printf '%s\n' "$section" | grep -qE '^\|.*(req/s|median|p50|p99|round[[:space:]]+[0-9]|TBD|TODO|placeholder|<pending>).*\|[[:space:]]*$'; then
+    return 0
+  fi
+  printf '%s\n' "$section" | grep -qE '^\|.*(`?(bodyless|small|upload|streaming|duplex|subscription|handshake|backpressure)`?).*\|[[:space:]]*[0-9]+\.[0-9]+[[:space:]]*\|'
+}
 guard_end_forbidden_vocab() {
   grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
 }
@@ -98,6 +182,9 @@ guard_escape_artifacts() {
 }
 guard_callgrind_separator_row() {
   printf '%s\n' "$1" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){8}\|$'
+}
+guard_harness_owner_pinned() {
+  grep -qF -e 'owner-pinned carrier-group buffered h1 shape is not an arm' -e 'owner-pinned carrier-group buffered h1 shape are not arms' "$1"
 }
 
 check_absence_control() {
@@ -136,6 +223,22 @@ check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$
 awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" >"$control_tmp/dirty-v021-row.md"
 check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
 
+printf '%s\n' 'synthetic clean carrier-group control text' >"$control_tmp/clean-owner-pinned.md"
+printf '%s\n' 'owner-pinned carrier-group buffered h1 shape is not an arm' >"$control_tmp/dirty-owner-pinned-singular.md"
+check_absence_control stale-owner-pinned-singular guard_harness_owner_pinned "$control_tmp/dirty-owner-pinned-singular.md" "$control_tmp/clean-owner-pinned.md"
+printf '%s\n' 'owner-pinned carrier-group buffered h1 shape are not arms' >"$control_tmp/dirty-owner-pinned-plural.md"
+check_absence_control stale-owner-pinned-plural guard_harness_owner_pinned "$control_tmp/dirty-owner-pinned-plural.md" "$control_tmp/clean-owner-pinned.md"
+
+printf '## Focused client performance harness\n\nNo baseline rows.\n\n## Reproducing\n' >"$control_tmp/clean-focused-client-baseline.md"
+printf '%s\n' \
+  '## Focused client performance harness' \
+  '' \
+  '| Arm | Workload | Median req/s | p50 | p99 |' \
+  '| --- | --- | --- | --- | --- |' \
+  '| `lean-client-n1` | `bodyless` | 1234.56 | 1000 | 2000 |' \
+  '' \
+  '## Reproducing' >"$control_tmp/dirty-focused-client-baseline.md"
+check_absence_control focused-client-baseline-rows guard_focused_client_baseline_rows "$control_tmp/dirty-focused-client-baseline.md" "$control_tmp/clean-focused-client-baseline.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -436,7 +539,7 @@ require_reproducing_h1_command() {
     fail=1
   fi
 }
-require_reproducing_h1_command h1-peer 'lake exe bench-serving --mode h1-shared'
+require_reproducing_h1_command h1-peer 'lake exe bench-serving --mode h1-single-pinned-buffered'
 require_reproducing_h1_command h1-decomp-run 'lake exe bench-h1-decomp --port'
 require_reproducing_h1_command h1-contract 'bench/contracts/h1-decomp-shape.sh'
 if [ "$fail" -eq 0 ]; then
@@ -636,13 +739,13 @@ require_ws_bullet_fact() {
   fi
 }
 require_ws_bullet_fact ws-construction-bullet '**WebSocket echo and throughput rows (msgs/s and p50/p99 latency).**'
-require_ws_bullet_fact ws-bullet-peer '`bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade`'
+require_ws_bullet_fact ws-bullet-peer '`bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` over `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade`'
 require_ws_bullet_fact ws-bullet-validate 'handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).'
 require_ws_bullet_fact ws-bullet-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
 require_ws_bullet_fact ws-bullet-socket 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
 require_ws_bullet_fact ws-bullet-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
 require_ws_bullet_fact ws-bullet-ceiling '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
-require_ws_bullet_fact ws-bullet-no-upgrade 'masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`'
+require_ws_bullet_fact ws-bullet-no-upgrade 'masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveH1CarrierGroupPinnedStreamingUpgrade`'
 require_ws_bullet_fact ws-bullet-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 32 declared arms: the 22'
 require_ws_bullet_fact ws-bullet-order 'original upgrade, sequential message, socket, and ceiling arms plus 10 concurrent arms'
 require_ws_bullet_fact ws-bullet-order-insert '`concurrent-ordinary-65536`) inserted after the sequential message arms and before the socket'
@@ -771,7 +874,7 @@ require_ws_repro_fact() {
 }
 require_ws_repro_fact ws-repro-build '(builds `bench-serving` and `bench-websocket`, compiles'
 require_ws_repro_fact ws-repro-ceiling '`bench/scripts/ws-ceiling-peer.c` into a temporary directory, starts'
-require_ws_repro_fact ws-repro-peer '`bench-serving --mode ws-serve` with FIFO-held stdin and the raw TCP octet echo peer on loopback,'
+require_ws_repro_fact ws-repro-peer '`bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` with FIFO-held stdin and the raw TCP octet echo peer on loopback,'
 require_ws_repro_fact ws-repro-output 'and runs `bench-websocket` against both, printing keyed `wsbench-meta`, `wsbench validation`,'
 require_ws_repro_fact ws-repro-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket'
 require_ws_repro_fact ws-repro-concurrent-options 'The concurrent arms add `--connections N`, `--in-flight N`, and `--workers N` with defaults'
@@ -1119,17 +1222,17 @@ require_lh_construction_fact lh-reverted-dispatch-mpsc 'Mpsc'
 require_lh_construction_fact lh-reverted-dispatch-sharedwake 'SharedWake'
 require_lh_construction_fact lh-build-command "nix develop \"path:\$TREE\" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'"
 require_lh_construction_fact lh-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
-require_lh_construction_fact lh-h2-server 'bench-serving --mode h2-serve --workers 4'
+require_lh_construction_fact lh-h2-server 'bench-serving --mode h2-carrier-group-pinned-streaming --workers 4'
 require_lh_construction_fact lh-h2-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
 require_lh_construction_fact lh-h2-rounds '3 rounds alternating A then B'
 require_lh_construction_fact lh-h2-warmup 'one discard 1000-request warmup per arm'
 require_lh_construction_fact lh-h1-driver 'bench/scripts/run-paired-serving.sh'
-require_lh_construction_fact lh-h1-mode '--mode h1-dispatched-mailbox --workers 1'
+require_lh_construction_fact lh-h1-mode '--mode h1-carrier-group-pinned-dispatch-mailbox --workers 1'
 require_lh_construction_fact lh-h1-fifo 'FIFO-held stdin'
 require_lh_construction_fact lh-h1-h2load 'h2load --h1 -n 4000 -c 4'
 require_lh_construction_fact lh-h1-rounds '5 rounds alternating A then B'
 require_lh_construction_fact lh-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
-require_lh_construction_fact lh-dispatcher-peer 'fixed base-built `bench-serving --mode h2-serve` peer per run'
+require_lh_construction_fact lh-dispatcher-peer 'fixed base-built `bench-serving --mode h2-carrier-group-pinned-streaming` peer per run'
 require_lh_construction_fact lh-dispatcher-clients 'bench-dispatcher --streams 200'
 require_lh_construction_fact lh-dispatcher-pass-order 'baseline pass 1, worker0-contention pass 1, baseline pass 2, worker0-contention pass 2'
 require_lh_construction_fact lh-dispatcher-rounds '3 paired rounds'
@@ -1452,7 +1555,7 @@ require_lh_repro_fact lh-repro-leanin-b '--leanin-b cc6a4c3987580e1473dd51e3fe70
 require_lh_repro_fact lh-repro-h2-rounds '--rounds 3 --nrequests 4000 --warmup 1000'
 require_lh_repro_fact lh-repro-h2-out '--out bench/results/paired-h2-serve-4-lanehandoff-reverted'
 require_lh_repro_fact lh-repro-h1-driver 'bench/scripts/run-paired-serving.sh'
-require_lh_repro_fact lh-repro-h1-mode '--mode h1-dispatched-mailbox --workers 1'
+require_lh_repro_fact lh-repro-h1-mode '--mode h1-carrier-group-pinned-dispatch-mailbox --workers 1'
 require_lh_repro_fact lh-repro-h1-rounds '--rounds 5 --nrequests 4000 --warmup 1000'
 require_lh_repro_fact lh-repro-h1-out '--out bench/results/paired-h1-dispatched-mailbox-reverted'
 require_lh_repro_fact lh-repro-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
@@ -3000,14 +3103,14 @@ require_reproducing_final_h1_fact leanin-pin '60324d8bd10a4fc0bfa0fd84263dd098b8
 require_reproducing_final_h1_fact sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
 require_reproducing_final_h1_fact oldshape-driver 'bench/scripts/run-h1-old-shape.sh'
 require_reproducing_final_h1_fact callgrind-driver 'bench/scripts/run-h1-callgrind.sh'
-require_reproducing_final_h1_fact callgrind-shared '--arm h1-shared'
+require_reproducing_final_h1_fact callgrind-shared '--arm h1-single-pinned-buffered'
 require_reproducing_final_h1_fact callgrind-compat '--arm h1-compat'
 require_reproducing_final_h1_fact build-final "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'"
 require_reproducing_final_h1_fact build-before "nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'"
 require_reproducing_final_h1_fact oldshape-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh'
-require_reproducing_final_h1_fact callgrind-shared-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_reproducing_final_h1_fact callgrind-shared-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered'
 require_reproducing_final_h1_fact callgrind-compat-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
-require_reproducing_final_h1_fact before-callgrind-shared-command 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_reproducing_final_h1_fact before-callgrind-shared-command 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered'
 require_reproducing_final_h1_fact before-callgrind-compat-command 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
 h1_shape_command='nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh'
 h1_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$h1_shape_command" || true)"
@@ -3090,26 +3193,73 @@ require_harness_fact harness-axis-protocol 'protocol (`h1` or `h2`)'
 require_harness_match harness-no-fixed-nproc '[Nn]o fixed `nproc`'
 require_harness_fact harness-count-convention '`n` workers = `n` carriers = `n` acceptors'
 require_harness_fact harness-single-count 'one acceptor and one worker, with the acceptor on worker 0'
-require_harness_fact harness-h1-route '`HttpServerLeanin.serveSharedGroup` is the carrier-group/queued/buffered/h1 route'
-require_harness_fact harness-h1-shared-handler '`SharedHandler Context`'
+require_harness_fact harness-h1-route '`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` is the carrier-group/queued/buffered/h1 route'
+require_harness_fact harness-h1-shared-handler '`BufferedHandler Context`'
 require_harness_fact harness-h1-on-body-failure '`onBodyFailure` contains per-connection failures'
-require_harness_fact harness-h1-all-n '`h1-shared-n` for every `n` including `1` drives this route'
-require_harness_fact harness-h1-p1 'one-worker = one-carrier = one-acceptor instance of `serveSharedGroup`'
-require_harness_fact harness-h1-never-serve-shared 'never uses `serveShared`'
-require_harness_fact harness-serve-shared '`HttpServerLeanin.serveShared` is the single/pinned/buffered/h1 route'
-require_harness_fact harness-existing-h1-shared 'The existing `bench-serving --mode h1-shared` mode drives `serveShared` and is preserved for the historical 20-arm serving matrix; it is not a scaling arm of this driver.'
-require_harness_fact harness-h2-route '`HttpServerLeanin.serveH2Inline` is the carrier-group/pinned/streaming/h2 route'
-require_harness_fact harness-h2-shared '`HttpServerLeanin.serveH2Shared` is the single/pinned/streaming/h2 caller-owned route'
+require_harness_fact harness-h1-all-n '`h1-carrier-group-queued-buffered-n` for every `n` including `1` drives this route'
+require_harness_fact harness-h1-p1 'one-worker = one-carrier = one-acceptor instance of `serveH1CarrierGroupQueuedBuffered`'
+require_harness_fact harness-h1-never-serve-shared 'never uses `serveH1SinglePinnedBuffered`'
+require_harness_fact harness-serve-shared '`HttpServerLeanin.serveH1SinglePinnedBuffered` is the single/pinned/buffered/h1 route'
+require_harness_fact harness-existing-h1-shared 'The `bench-serving --mode h1-single-pinned-buffered` mode drives `serveH1SinglePinnedBuffered` and is preserved for the historical 20-arm serving matrix; it is not a scaling arm of this driver.'
+require_harness_fact harness-h2-route '`HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` is the carrier-group/pinned/streaming/h2 route'
+require_harness_fact harness-h2-shared '`HttpServerLeanin.serveH2SinglePinnedStreaming` is the single/pinned/streaming/h2 caller-owned route'
 require_harness_fact harness-h2-shared-not-arm 'it is not a scaling arm'
-require_harness_fact harness-no-owner-pinned 'owner-pinned carrier-group buffered h1 shape is not an arm of this driver and is not provided by these routes'
+require_harness_fact harness-out-of-scope 'the single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) remain out of scope of this driver and are not scaling arms.'
+if guard_harness_owner_pinned <(printf '%s' "$harness_flat"); then
+  printf 'FAIL harness-facts: stale owner-pinned carrier-group buffered h1 absence statement present\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_harness_fact harness-sixteen-arms 'The driver runs only these seventeen fixed arms in this declared order'
+require_harness_fact harness-pinned-buffered-route '`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` is the carrier-group/pinned/buffered/h1 route'
+require_harness_fact harness-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
+require_harness_fact harness-pinned-buffered-pinned-placement 'with no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
+require_harness_fact harness-pinned-buffered-compiled 'compiled pinned-body connection machine runs through `PinnedConn.route.run`'
+require_harness_fact harness-pinned-buffered-recv 'reads through `PinnedConn.recvWith?` under the resolved `ReadControls`'
+require_harness_fact harness-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_harness_fact harness-pinned-buffered-no-direct 'no raw `Conn`/direct-view slot table'
+require_harness_fact harness-pinned-buffered-observe '`onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane'
+require_harness_fact harness-pinned-buffered-all-n '`h1-carrier-group-pinned-buffered-n` for every `n` including `1` drives this route'
+require_harness_fact harness-pinned-buffered-p1 '`n = 1` is its one-worker = one-carrier = one-acceptor instance'
+require_harness_fact harness-pinned-buffered-containment '`onBodyFailure` contains per-connection failures while the route keeps serving'
+require_harness_fact harness-pinned-buffered-postsettlement 'A synchronous or scheduled raw throw after handler outcome settlement becomes the route'"'"'s exact `.error` without calling `onBodyFailure`.'
+require_harness_fact harness-pinned-buffered-blocking-drain 'blocking response-body producer occupies its accepting carrier'
+require_harness_fact harness-pinned-buffered-readcontrols '`readControls` governs the head and buffered body reads'
+require_harness_fact harness-pinned-buffered-contract '`http-server-leanin-h1-pinned-buffered-group-contract` (178 PASS assertions across rows R1–R7, no measured values asserted)'
+require_harness_fact harness-single-queued-count 'For the `h1-single-queued-buffered-n` arms the count convention is 1 dedicated acceptor on the caller-owned loop plus `n` queued pool workers: the dedicated acceptor is not one of the `n` pool workers, and the route starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor.'
+require_harness_fact harness-single-queued-route '`HttpServerLeanin.serveH1SingleQueuedBuffered` is the single/queued/buffered/h1 route: topology is `single` with one dedicated acceptor on the caller-owned loop, not one of the `n` queued pool workers; placement is `queued`; handler contract is `buffered` over the generic `BufferedHandler Context` alias; protocol is `h1`; and the count is `n` queued pool workers.'
+require_harness_fact harness-single-queued-signature 'The caller supplies the `CarrierLoop`, an `Executor cap` with at least `n` workers, its own generic handler `Context`, `n`, the address, a `BufferedHandler Context` handler, optional `RequestLimits`, `count?`, `announce` and `onAccepted?`, the required `onBodyFailure : IO.Error → IO Unit`, and calls the route on the loop'"'"'s owning thread inside `Runtime.withCarrierLoop`; it returns `IO (Carriers cap × Except IO.Error Unit)`.'
+require_harness_fact harness-single-queued-rationale 'The acceptor is dedicated rather than one of the `n` pool workers because the caller-owned loop owner must keep driving the loop; running handler callbacks on the acceptor thread or parking the loop in a handler would stall it.'
+require_harness_fact harness-single-queued-bind 'The route binds `address` on that loop through `Listener.bind`, announces once, runs one accept loop on a route-owned single-worker acceptor executor through `Runtime.runOn`, and starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor through `Runtime.startCarriersFrom`.'
+require_harness_fact harness-single-queued-spawn 'Each accepted connection is queued on the pool executor'"'"'s shared inject with `Runtime.spawnShared executor` and `Conn.serveBody`, so `Conn.serveBody` publishes the pool executor'"'"'s shared route on the connection before the body'"'"'s first step and closes the connection on exit; the buffered request and response semantics are `serveH1SinglePinnedBuffered`'"'"'s own `serveSharedConnectionMachine`/`handleConnectionBuffered` machine.'
+require_harness_fact harness-single-queued-refusals 'Refusals match `serveH1SinglePinnedBuffered` (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding), with keep-alive reuse, at most one final response, and an informational `101` refused before any response byte as a contained connection error reported once to `onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes, with no handover.'
+require_harness_fact harness-single-queued-containment 'A per-connection failure is contained: the connection closes, the exact `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by `onBodyFailure` becomes the route'"'"'s exact error and stops accepting, and startup, accept or close failures surface in the route result.'
+require_harness_fact harness-single-queued-controls '`onAccepted? := some observe` calls public `Conn.acceptedLoopId?` once per accepted connection on its pool body worker (`none` makes no call and changes no serving semantics); `count?` bounds admits; `announce` reports the bound address and listener route once; `n = 0`, `n` greater than the executor'"'"'s worker count, an absent carrier loop, or a supplied loop owned by another thread are rejected with named `IO.userError`s before bind, announce or carrier start.'
+require_harness_fact harness-single-queued-lifecycle 'The route stops and joins its pool carriers, stops the acceptor executor, drains every admitted body, closes its listener once, and returns the stopped `Carriers cap` capability with the serving outcome.'
+require_harness_fact harness-single-queued-no-server-context 'No `ServerContext` or client pool is exposed: the handler uses the caller'"'"'s generic `Context` and may run on any pool worker, so a blocking handler occupies one pool worker rather than the acceptor (`n = 1` serializes handlers on the one pool worker; `n >= 2` lets another pool worker proceed).'
+require_harness_fact harness-single-queued-post-terminal 'Post-terminal raw throws are not separately claimed beyond the existing machine behavior.'
+require_harness_fact harness-single-queued-drives '`h1-single-queued-buffered-n` for every `n` including `1` drives this route; `n = 1` is one dedicated acceptor plus one pool worker, and `n >= 2` distributes accepted connection bodies across the pool workers.'
+require_harness_fact harness-single-queued-contract 'Its behavior is pinned by `http-server-leanin-h1-single-queued-contract` (215 PASS assertions across rows R1–R7, no measured values asserted).'
+require_harness_fact harness-single-queued-names '`h1-single-queued-buffered-n` and `serveH1SingleQueuedBuffered` name the single-topology queued-buffered arm and route directly'
+require_harness_fact harness-single-pinned-count 'For the `h1-single-pinned-streaming-1` arm the count convention is 1 acceptor on the caller-owned loop and worker 0 on that loop.'
+require_harness_fact harness-single-pinned-route '`HttpServerLeanin.serveH1SinglePinnedStreaming` is the single/pinned/streaming/h1 route: topology is `single` with one acceptor on the caller-owned `CarrierLoop` and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional streamed response body source over the route-owned width-4 blocking pool, and protocol is `h1`.'
+require_harness_fact harness-single-pinned-runtime 'The route adopts LeanIn'"'"'s public `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is bound and announced on that loop, every accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`'"'"'s owner lane, and the runtime owns typed pre-start refusals, stop-safe drain and listener close-once.'
+require_harness_fact harness-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane while the response body source'"'"'s `openReader` and `next` pulls run on the width-4 blocking pool.'
+require_harness_fact harness-single-pinned-containment 'A connection-scoped failure is contained: it writes no response byte before commitment, closes the connection through `PinnedConn.serve`'"'"'s close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the owner lane, and leaves the route serving with result `.ok ()`; a throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a throw from `onAccepted?` returns `.error (.failed observeError)`.'
+require_harness_fact harness-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained like any other connection-scoped failure and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
+require_harness_fact harness-single-pinned-pool 'After `Runtime.servePinned` returns or throws the route attempts its blocking pool'"'"'s `shutdownAndWait` once; a shutdown failure is never swallowed'
+require_harness_fact harness-single-pinned-drives '`h1-single-pinned-streaming-1` drives this route and is its single fixed arm.'
+require_harness_fact harness-single-pinned-contract 'Its behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (282 PASS assertions across rows R1–R7, no measured values asserted).'
+require_harness_fact harness-single-pinned-names '`h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly'
 require_harness_fact harness-default-rounds '--rounds 5'
 require_harness_fact harness-default-warmup '--warmup-seconds 2'
 require_harness_fact harness-default-measure '--measure-seconds 10'
 require_harness_fact harness-default-clients '--clients 4'
 require_harness_fact harness-default-streams '--h2-streams 8'
 require_harness_fact harness-default-out '--out bench/results/shared-scaling'
-require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 40 measured runs'
-require_harness_fact harness-measured-runs '40 measured runs'
+require_harness_fact harness-sixteen-arms-round 'Each round runs all seventeen arms'
+require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 85 measured runs'
+require_harness_fact harness-measured-runs '85 measured runs'
 require_harness_fact harness-fresh-process 'one fresh `bench-serving` process with FIFO-held stdin'
 require_harness_fact harness-port '`PORT` line'
 require_harness_fact harness-warmup-window 'discard warmup of 2 seconds followed by a fixed 10-second measured window (`-D 10 --warm-up-time=2`, with no `-n` request-count flag)'
@@ -3124,6 +3274,7 @@ require_harness_fact harness-field-handler-contract '`handler_contract`'
 require_harness_fact harness-field-protocol '`protocol`'
 require_harness_fact harness-field-workers '`workers`'
 require_harness_fact harness-field-acceptors '`acceptors`'
+require_harness_fact harness-acceptors-single-queued '`workers = n` and `acceptors = n` on carrier-group arms or `acceptors = 1` on `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms'
 require_harness_fact harness-field-url-port '`url_port`'
 require_harness_fact harness-field-completed '`completed`'
 require_harness_fact harness-field-req-s '`req_s`'
@@ -3151,14 +3302,23 @@ require_harness_fact harness-command-override '--rounds 2 --warmup-seconds 2 --m
 require_harness_fact harness-command-shape 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh'
 require_harness_fact harness-command-serving-modes 'nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh'
 require_harness_fact harness-command-h2-shape 'nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh'
-require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
-require_harness_line '| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |'
-require_harness_line '| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |'
+require_harness_line 'h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8'
+require_harness_line '| `h1-carrier-group-queued-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-carrier-group-queued-buffered --workers n` | `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |'
+require_harness_line '| `h1-carrier-group-pinned-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-carrier-group-pinned-buffered --workers n` | `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` | `carrier-group` | `pinned` | `buffered` | `h1` | `n` | `n` |'
+require_harness_line '| `h1-single-queued-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-single-queued-buffered --workers n` | `HttpServerLeanin.serveH1SingleQueuedBuffered` | `single` | `queued` | `buffered` | `h1` | `n` | `1` |'
+require_harness_line '| `h1-single-pinned-streaming-1` | `--mode h1-single-pinned-streaming --workers 1` | `HttpServerLeanin.serveH1SinglePinnedStreaming` | `single` | `pinned` | `streaming` | `h1` | `1` | `1` |'
+require_harness_line '| `h2-carrier-group-pinned-streaming-inline-n` (`n` in `{1,2,4,8}`) | `--mode h2-carrier-group-pinned-streaming-inline --workers n` | `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |'
 require_harness_line '### Reference-instance baseline rows'
 require_harness_fact harness-baseline-run '2026-12-19T13:53:03Z'
 require_harness_fact harness-baseline-head 'git head `e52bdc8`'
 require_harness_fact harness-baseline-topology '8 online CPUs (`nproc=8`, `nproc --all=8`, `Cpus_allowed_list` 0-7), 4 cores x 2 SMT threads per core'
 require_harness_fact harness-baseline-scope '`CPUQuota=750%` and `MemoryMax=14G`'
+require_harness_fact harness-baseline-historical-preservation 'These baseline rows cover the historical eight-arm run; no baseline is claimed here for the added `h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms.'
+require_harness_fact harness-dryrun-shape 'A 2-round short-window run executes all seventeen arms twice, producing 34 scaling rows, 34 duration-mode `h2load` invocations, and 34 raw per-(arm, round) files plus `metadata.txt` (35 files).'
+require_harness_fact harness-shape-sixteen '`shared-scaling-shape.sh` checks the fixed seventeen arms, their route/axis/count mapping, the alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row shape, raw files, and a bounded short-window dry-run.'
+require_harness_fact harness-serving-modes-single-queued '`serving-modes.sh` now includes the `h1-carrier-group-queued-buffered`, `h1-carrier-group-queued-buffered --workers 4`, `h1-carrier-group-pinned-buffered`, `h1-carrier-group-pinned-buffered --workers 4`, `h1-single-queued-buffered`, `h1-single-queued-buffered --workers 4` and `h1-single-pinned-streaming` rows with their `serve-connection` rows'
+require_harness_fact harness-h2-shape-twelve-tokens '`h2-serving-shape.sh` includes the `h1-carrier-group-pinned-buffered`, `h1-carrier-group-queued-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming` usage tokens among the thirteen supported mode tokens.'
+require_harness_fact harness-historical-matrix-unchanged 'The historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.'
 require_harness_fact harness-baseline-h1-shared-1 '| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |'
 require_harness_fact harness-baseline-h1-shared-2 '| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |'
 require_harness_fact harness-baseline-h1-shared-4 '| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |'
@@ -3190,8 +3350,29 @@ if [ "${harness_repro_shape_count:-0}" -ne 1 ]; then
   fail=1
   group_fail=1
 fi
-if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused scaling harness (fixed carrier-group arms'; then
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused scaling harness (fixed arms `h1-carrier-group-queued-buffered-1`'; then
   printf 'FAIL reproducing-harness: focused scaling harness bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+harness_repro_flat="$(printf '%s\n' "$repro_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if ! printf '%s' "$harness_repro_flat" | grep -qF -- '`h1-single-queued-buffered-n` drives `serveH1SingleQueuedBuffered` through `bench-serving --mode h1-single-queued-buffered --workers n` (one dedicated acceptor on the caller-owned loop + `n` queued pool workers)'; then
+  printf 'FAIL reproducing-harness: single-queued arm mapping missing from Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$harness_repro_flat" | grep -qF -- '`h1-single-queued-buffered-8`, `h1-single-pinned-streaming-1`, `h2-carrier-group-pinned-streaming-inline-1`'; then
+  printf 'FAIL reproducing-harness: single-pinned arm in fixed-arms list missing from Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$harness_repro_flat" | grep -qF -- '`h1-single-pinned-streaming-1` drives `serveH1SinglePinnedStreaming` through `bench-serving --mode h1-single-pinned-streaming --workers 1` (one acceptor on the caller-owned loop and worker 0 on that loop)'; then
+  printf 'FAIL reproducing-harness: single-pinned arm mapping missing from Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$harness_repro_flat" | grep -qF -- 'the corrected reference-instance baseline rows cover the historical eight-arm run and no baseline is claimed for the added `h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms'; then
+  printf 'FAIL reproducing-harness: baseline-preservation wording missing from Reproducing bullet\n' >&2
   fail=1
   group_fail=1
 fi
@@ -3203,6 +3384,1379 @@ if [ "${harness_repro_matrix_count:-0}" -lt 1 ]; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-harness: focused scaling harness driver, override, and shape commands present in Reproducing beside the historical matrix command\n'
+fi
+
+# --- Focused client performance harness ---
+focused_client_heading='## Focused client performance harness'
+focused_client_prior_heading='## Focused carrier-group scaling harness'
+group_fail=0
+focused_client_heading_count="$(grep -cxF -- "$focused_client_heading" "$doc" || true)"
+if [ "${focused_client_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-focused-client: focused client performance harness heading appears %s times, expected exactly 1\n' "${focused_client_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_prior_line="$(awk -v h="$focused_client_prior_heading" '$0 == h {print NR; exit}' "$doc")"
+focused_client_line="$(awk -v h="$focused_client_heading" '$0 == h {print NR; exit}' "$doc")"
+focused_client_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$focused_client_prior_line" ] || [ -z "$focused_client_line" ] || [ -z "$focused_client_repro_line" ]; then
+  printf 'FAIL headings-focused-client: required headings for line order missing (focused scaling, focused client harness, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$focused_client_prior_line" -lt "$focused_client_line" ] && [ "$focused_client_line" -lt "$focused_client_repro_line" ]; }; then
+  printf 'FAIL headings-focused-client: heading line order invalid (focused scaling %s, focused client harness %s, Reproducing %s)\n' "$focused_client_prior_line" "$focused_client_line" "$focused_client_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-focused-client: focused client performance harness heading present once in required line order\n'
+fi
+
+group_fail=0
+focused_duplex_heading='### LeanIn H2 duplex receive-cancellation finding'
+focused_duplex_heading_count="$(grep -cxF -- "$focused_duplex_heading" "$doc" || true)"
+if [ "${focused_duplex_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-focused-client-duplex: duplex receive-cancellation heading appears %s times, expected exactly 1\n' "${focused_duplex_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_duplex_line="$(awk -v h="$focused_duplex_heading" '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$focused_duplex_line" ] || [ -z "$focused_client_line" ] ||
+  [ -z "$focused_client_repro_line" ]; then
+  printf 'FAIL headings-focused-client-duplex: required headings for line order missing (focused client harness, duplex finding, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$focused_client_line" -lt "$focused_duplex_line" ] && [ "$focused_duplex_line" -lt "$focused_client_repro_line" ]; }; then
+  printf 'FAIL headings-focused-client-duplex: heading line order invalid (focused client harness %s, duplex finding %s, Reproducing %s)\n' \
+    "$focused_client_line" "$focused_duplex_line" "$focused_client_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-focused-client-duplex: duplex receive-cancellation finding heading present once in required line order\n'
+fi
+
+focused_client_section="$(awk -v h="$focused_client_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+focused_client_flat="$(printf '%s\n' "$focused_client_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+if [ -z "$focused_client_section" ]; then
+  printf 'FAIL focused-client-facts: focused client performance harness section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_focused_client_fact() {
+  if ! printf '%s' "$focused_client_flat" | grep -qF -- "$2"; then
+    printf 'FAIL focused-client-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_focused_client_line() {
+  if ! printf '%s\n' "$focused_client_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL focused-client-facts: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_focused_client_fact fc-pre-optimization 'pre-optimization client measurement harness before client fast-path work'
+require_focused_client_fact fc-no-optimization 'No client optimization is included in this change; the harness records the baseline that client fast-path work will be compared against.'
+require_focused_client_fact fc-historical-cfbench 'The historical `bench/contracts/client-facade-bench.sh` `cfbench` rows earlier in this document remain preserved as workstation development-loop smoke rows and history and are not replaced by this harness.'
+require_focused_client_fact fc-raw-never-asserted 'Raw focused-harness output is never asserted as a live invariant; measured values are recorded, never asserted in contracts.'
+require_focused_client_fact fc-root-devshell '`bench/scripts/run-client-perf.sh` runs from the repository root inside one dev-shell invocation and never calls `nix develop` from inside the shell.'
+require_focused_client_fact fc-single-builds 'It builds `TransportLeanin`, `TransportStd`, and the `anchor-hyper` release binary once'
+require_focused_client_fact fc-templates-cleanup 'copies the two owned templates `bench/scripts/client-perf-leanin-driver.lean` and `bench/scripts/client-perf-std-driver.lean` into the package build directories `packages/transport-leanin/.lake/build/client-perf/` and `packages/transport-std/.lake/build/client-perf/`, and removes the generated drivers and temporary files on exit.'
+require_focused_client_fact fc-fresh-peer 'starts one fresh `anchor-hyper` server peer on loopback `127.0.0.1` with FIFO-held stdin, waits for its `PORT` line, selects the peer workload mode, and passes `--max-streams 8` for HTTP/2 rows.'
+require_focused_client_fact fc-raw-row 'writes its raw 21-key `cperf-client` row (23-key for LeanIn HTTP/2 backpressure, with the two suffix keys after `p99_ns`) to a per-job `.row` file under `--out`'
+require_focused_client_fact fc-stdin-eof 'waits for stdin EOF so the orchestrator can sample process CPU before it exits.'
+require_focused_client_fact fc-meta-leading 'Stdout carries the leading 40-key `cperf-meta` block in fixed key order'
+require_focused_client_fact fc-cperf-order 'one 28-key `cperf` row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds'
+require_focused_client_fact fc-headroom-adjacency 'immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 29-key `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi` appended.'
+require_focused_client_fact fc-cperf-keys '`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`'
+require_focused_client_fact fc-backpressure-suffix 'LeanIn HTTP/2 backpressure rows carry 30 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port`.'
+require_focused_client_fact fc-metadata-file 'Raw metadata, `lscpu`, CPU online and affinity output, load average, `uname`, and toolchain versions are written to `<out>/metadata.txt`; the first 40 lines match the `cperf-meta` block.'
+require_focused_client_fact fc-defaults 'Defaults are `--rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf`, all 13 arms and all 8 workloads, with `pinning=none` unless `--server-cpus` or `--client-cpus` is supplied.'
+require_focused_client_fact fc-options 'Options also include `--arms` and `--workloads` comma-separated subsets and `-h`/`--help`.'
+require_focused_client_line 'lean-client-n1 lean-client-n2 lean-client-n4 lean-client-n8 lean-standalone lean-originpool std-standalone node-h1 node-h2 hyper-h1-single hyper-h1-multi hyper-h2-single hyper-h2-multi'
+require_focused_client_fact fc-lean-connections 'H2 uses one connection per worker; H1 uses one pool per worker bounded by `maxConnections`, so row `connections` is `workers` for H2 and `workers` times the effective `max_connections` for H1.'
+require_focused_client_fact fc-originpool '`TransportLeanin.Client.OriginPool` shared by two `TransportLeanin.Client.Client` handles on worker lane 0 (`clients=2`, `workers=1`), resolving to the one shared `(worker, PoolKey)` entry.'
+require_focused_client_fact fc-std-surface '`TransportStd.Client.Client` standalone HTTP/1.1 only: one serialized reusable connection (`workers=1`, `max_connections=1`, `m=1`, `connections=1`), offered concurrency serialized behind that connection, no streaming, duplex, subscription, or source-body route.'
+require_focused_client_fact fc-node-surface '`bench/anchor-node/client.mjs` in one Node process: `node:http` keep-alive for H1 and `node:http2` h2c prior knowledge for H2, `runtime=single`, `workers=1`, `declared_workers=1`.'
+require_focused_client_fact fc-hyper-single 'explicit Tokio current-thread runtime (`runtime=single`, `workers=1`)'
+require_focused_client_fact fc-hyper-multi 'explicit Tokio multi-thread runtime and fixed `--tokio-workers 4` (`runtime=multi`, `workers=4`, `declared_workers=4`).'
+require_focused_client_fact fc-h1-applicability 'H1 configurable arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`, `node-h1`, `hyper-h1-single`, `hyper-h1-multi`) run `bodyless` with the `maxConnections` sweep `default`/`1`/`2`/`4` at offered concurrency 8'
+require_focused_client_fact fc-std-applicability '`std-standalone` runs H1 rows at `max_connections=1`: `bodyless`, `small`, `upload`, and `backpressure` at concurrency 8 and `handshake` cold/reuse at concurrency 1; `streaming`, `duplex`, and `subscription` are not applicable to that surface and produce no row.'
+require_focused_client_fact fc-h2-applicability 'H2 arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`, `node-h2`, `hyper-h2-single`, `hyper-h2-multi`) run `m=8` rows with the `bodyless` concurrency sweep `1`/`8`/`32`/`64`; `small` and `upload` at concurrency 8; `streaming` at concurrency 1; `duplex` and `subscription` at concurrency 2; `handshake` cold and reuse at concurrency equal to the arm'"'"'s workers; and `backpressure` at concurrency 1.'
+require_focused_client_fact fc-pending-limit 'Lean arms record `pending_limit=64` (at or above every offered concurrency, so smoke has `busy=0`); Node and hyper anchors record `pending_limit` equal to the offered concurrency.'
+require_focused_client_fact fc-handshake-construction '`handshake=cold` constructs a fresh connection/session per operation (LeanIn a fresh `Standalone` per operation, TransportStd a fresh `Client` per operation, Node a fresh agent/session per request, hyper a fresh connection per request); `handshake=reuse` retains the arm'"'"'s configured connection or pool across requests.'
+require_focused_client_line 'bodyless small upload streaming duplex subscription handshake backpressure'
+require_focused_client_fact fc-peer-workloads 'The peer serves the same workload semantics through `anchor-hyper --role server --workload <mode>`:'
+require_focused_client_fact fc-workload-bodyless '`bodyless`: GET `/`, status 200 with an empty body.'
+require_focused_client_fact fc-workload-small '`small`: GET `/`, status 200 with the fixed 200-byte `bench-serving` response body and its reference digest.'
+require_focused_client_fact fc-workload-upload '`upload`: POST `/` with a fixed 4096-byte request body whose byte `k` is `k % 251`; the peer validates the body and returns status 200 with the fixed 200-byte body.'
+require_focused_client_fact fc-workload-streaming '`streaming`: GET `/`, status 200 streamed as eight 512-byte chunks (chunk `i` is 512 copies of `0x41 + i`); LeanIn HTTP/2 uses `openStream` with `.duplex` and incremental `next?` pulls, LeanIn HTTP/1.1 reads the whole buffered response, Node and hyper read chunks incrementally, and `std-standalone` has no streaming route.'
+require_focused_client_fact fc-workload-duplex '`duplex` (H2 only): POST `/` with a request body source of eight 512-byte pieces (piece `i` is 512 copies of `0x31 + i`) and a response of eight 512-byte chunks (chunk `i` is 512 copies of `0x71 + i`); both sides stream and validate interleaved delivery. H1 and `std-standalone` do not run it.'
+require_focused_client_fact fc-workload-subscription '`subscription` (H2 only): GET `/`, status 200 with eight 512-byte message chunks (chunk `i` is 512 copies of `0x61 + i`); LeanIn receives `.message` events through `.subscription` and calls `complete`, while Node and hyper consume incremental response chunks. H1 and `std-standalone` do not run it.'
+require_focused_client_fact fc-workload-handshake '`handshake`: bodyless requests tagged `handshake=cold` or `handshake=reuse`, each as its own fixed-duration row; cold opens a fresh connection or session per operation and reuse retains the configured connection or pool.'
+require_focused_client_fact fc-workload-backpressure '`backpressure`: a 256 KiB response sent in 512-byte chunks with byte `k` equal to `k % 251`. H1 arms, including LeanIn H1 and `std-standalone`, and Node/hyper H1/H2 arms consume and validate the full body.'
+require_focused_client_fact fc-h2-frame-limit 'the production HTTP/2 core bounds one response at `Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` frames'
+require_focused_client_fact fc-h2-too-many 'when hyper splits 512-byte chunks into smaller frames at the 64 KiB HTTP/2 window, a full 256 KiB response ends in `Http.H2.ProtocolError.tooManyFrames 1024`'
+require_focused_client_fact fc-h2-fragmentation 'a cancelled stream also leaves in-flight frames that fragment the next stream'"'"'s frames on a reused connection.'
+require_focused_client_fact fc-h2-prefix 'LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix, which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each operation uses a fresh arm-specific client instance for its worker lane (`Standalone` for `lean-standalone`, `Client` for `lean-client-n*`, and `OriginPool` with its two `Client` handles for `lean-originpool`, recorded as `handshake=cold`), and the row appends `backpressure_prefix_bytes=98304 backpressure_cancel=true`.'
+require_focused_client_fact fc-h2-finding 'This is a pre-optimization finding and limit, not harness success for a full-body response.'
+require_focused_client_fact fc-duplex-issue 'tracked as separate bug issue #211, `http/lean-in client: concurrent H2 duplex receive cancellation drops in-flight HEADERS/DATA`.'
+require_focused_client_fact fc-duplex-waitread 'Production `TransportLeanin.Client.H2Connection.waitRead` arms `readStop?` with `PinnedConn.recvWith?`, and `notifyWork` cancels that stop on queued `.bodyChunk` or `.pull` commands; an in-flight native recv completion can be discarded, losing in-flight HEADERS or DATA.'
+require_focused_client_fact fc-duplex-symptoms 'The client-visible symptoms are `chunk N bytes mismatch` and `Http.H2.ProtocolError.unexpectedFrame (FrameType.data)`.'
+require_focused_client_fact fc-duplex-strace 'Server strace across failing runs showed zero server frame errors: HEADERS preceded DATA, the exact `0x71..0x78` chunks arrived in order, and no streams overlapped.'
+require_focused_client_fact fc-duplex-stability '`lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool` were stable, while `lean-client-n8` was intermittent under load, and server pacing did not eliminate the failure.'
+require_focused_client_fact fc-duplex-finding 'This is recorded as a pre-optimization correctness finding and limit, not harness success or a fabricated pass; no production fix is included in this change.'
+require_focused_client_fact fc-duplex-contract-scope 'The bounded contract `bench/contracts/client-perf-shape.sh` therefore exercises H2 duplex rows on the stable Lean arms `lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool` (beside the Node and hyper anchors) and exempts exactly the two rows `lean-client-n4` H2 duplex and `lean-client-n8` H2 duplex with the documented exemption naming the stable-arm scope and the production race.'
+require_focused_client_fact fc-duplex-harness-matrix 'The full harness and matrix in `bench/scripts/run-client-perf.sh` still support all 13 arms and all 8 workloads, including `lean-client-n4` and `lean-client-n8` H2 duplex when selected via `run-client-perf.sh`; the exemption narrows only the bounded shape contract coverage, not the harness. No retry-as-pass or masking is used.'
+require_focused_client_fact fc-common-peer 'The common fast peer is `anchor-hyper` in server role for both protocols and every workload.'
+require_focused_client_fact fc-node-server-unchanged 'the Node server `bench/anchor-node/server.mjs` is unchanged.'
+require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with no separate headroom process.'
+require_focused_client_fact fc-cpu-deltas 'client and server CPU seconds from process-tree `utime+stime` deltas in `/proc/<pid>/stat` divided by `getconf CLK_TCK`'
+require_focused_client_fact fc-load 'host load before and after from the first field of `/proc/loadavg`.'
+require_focused_client_fact fc-pinning 'Optional `--server-cpus` and `--client-cpus` prefix the peer and client commands with `taskset -c <list>` and record `server_cpus`, `client_cpus`, and `pinning` (`none` or `server=...; client=...`).'
+require_focused_client_fact fc-meta-keys 'The 40 `cperf-meta` keys include host, kernel, architecture, `nproc`, `nproc --all`, CPU model and governor, `lscpu` topology fields, CPU online mask, `cpus_allowed_list`, `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, Node/cargo/rustc/Lean versions, the hyper and tokio lockfile versions, git HEAD, LeanIn pin, pinning, load, window and round settings, selected arms and workloads, output directory, headroom construction, and the same-host loopback caveat'
+require_focused_client_fact fc-topology-sampled 'Hardware topology is sampled at run time, not assumed.'
+require_focused_client_fact fc-command-driver 'nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh'
+require_focused_client_fact fc-command-dry-run '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry'
+require_focused_client_fact fc-command-shape 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh'
+require_focused_client_fact fc-command-anchor-workloads 'nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh'
+require_focused_client_fact fc-command-client-facade 'nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh'
+require_focused_client_fact fc-command-reference '--rounds 3 --warmup-seconds 2 --measure-seconds 5'
+require_focused_client_fact fc-command-reference-out '--out bench/results/client-perf-reference'
+require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block, the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files, `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without asserting measured values.'
+require_focused_client_fact fc-anchor-contract-description '`anchor-workloads.sh` checks the `anchor-hyper` server workload modes and Node/hyper client anchors on loopback.'
+require_focused_client_fact fc-historical-preserved 'The historical `client-facade-bench.sh` smoke script and its `cfbench` rows are preserved unchanged and are not replaced by this harness.'
+require_focused_client_fact fc-pending-no-rows 'The focused harness is ready for the canonical pre-optimization reference baseline, and no reference-instance rows are recorded yet.'
+require_focused_client_fact fc-pending-owned 'The baseline run is owned outside this documentation change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the harness lands'
+require_focused_client_fact fc-pending-bounded 'its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
+require_focused_client_fact fc-pending-no-placeholders 'The canonical rows will follow in a later documentation commit; no rows or placeholders are recorded here.'
+require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for that baseline, and the full matrix has not been run or recorded here:'
+require_focused_client_fact fc-pending-stable-duplex 'The canonical reference baseline remains pending and outside-owned; the reference-instance run owner chooses the stable duplex arms for the baseline and records the issue #211 limitation with the baseline.'
+require_focused_client_fact fc-reference-needs '(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with materialized `leanin` `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node 24 and cargo/rustc from the dev shell with the hyper anchor release build offline-capable, a writable untracked `--out` path, and enough time for the bounded selection.'
+require_focused_client_fact fc-reference-records 'The run records its actual git HEAD, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path with the canonical baseline when recorded.'
+require_focused_client_fact fc-limits-loopback 'Rows are same-host loopback client-and-peer measurements, so they include peer and client CPU together and are not server-only attribution'
+require_focused_client_fact fc-limits-arms 'not every possible client configuration and no multi-process cluster or worker-process client variants'
+require_focused_client_fact fc-limits-concurrency 'H1 concurrency is bounded by the `maxConnections` sweep and H2 concurrency by `m=8` and the declared 1/8/32/64 sweep.'
+require_focused_client_fact fc-limits-prefix 'The LeanIn H2 backpressure rows are validated-prefix plus cancel rows, not full-body rows.'
+require_focused_client_fact fc-limits-duplex 'The LeanIn H2 duplex rows are subject to the production receive-cancellation race documented under **LeanIn H2 duplex receive-cancellation finding**; bounded contract coverage uses the stable Lean arms and exempts exactly `lean-client-n4` and `lean-client-n8` H2 duplex, while the full harness keeps all 13 arms and 8 workloads selectable.'
+require_focused_client_fact fc-limits-dry-runs 'local checks use bounded dry-runs or selected arms and workloads.'
+require_focused_client_fact fc-limits-remeasure 'Re-measure the focused rows when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes.'
+require_focused_client_fact fc-limits-revisit 'Revisit the duplex exemption only after a verified production fix for issue #211.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS focused-client-facts: focused client performance harness construction, arms, workloads, backpressure limit, duplex receive-cancellation finding and exemption, metadata, commands, pending baseline, limits, and cadence facts present\n'
+fi
+
+group_fail=0
+focused_fairness_section="$(awk '/^## Fairness$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+focused_fairness_flat="$(printf '%s\n' "$focused_fairness_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+focused_reference_flat="$(printf '%s\n' "$reference_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A focused client performance harness for pre-optimization client measurement is documented under **Focused client performance harness**'; then
+  printf 'FAIL focused-client-context: opening intro mention missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'it records no reference-instance rows yet, its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain preserved as workstation development-loop smoke and history.'; then
+  printf 'FAIL focused-client-context: opening no-rows or historical preservation mention missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- '**Focused client harness rows.**'; then
+  printf 'FAIL focused-client-context: Construction focused client harness bullet missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- 'Its construction, arm and workload definitions, commands, limits, and pending canonical pre-optimization reference baseline are in **Focused client performance harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`.'; then
+  printf 'FAIL focused-client-context: Construction focused client pointer or shape contract missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- 'No measured values are asserted and no reference-instance rows are recorded yet.'; then
+  printf 'FAIL focused-client-context: Construction no-rows statement missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- 'The historical client facade rows above remain preserved as workstation development-loop smoke and history.'; then
+  printf 'FAIL focused-client-context: Construction historical client facade preservation missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- '**Focused client harness fairness.**'; then
+  printf 'FAIL focused-client-context: Fairness focused client harness bullet missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'odd rounds in declared order and even rounds in exact reverse order'; then
+  printf 'FAIL focused-client-context: Fairness alternating order fact missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'no CPU pinning by default (`pinning=none`) unless explicit `--server-cpus`/`--client-cpus` are given.'; then
+  printf 'FAIL focused-client-context: Fairness default pinning fact missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'same-host loopback rows include peer and client CPU together.'; then
+  printf 'FAIL focused-client-context: Fairness same-host CPU caveat missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'The historical client facade benchmark remains smoke history and is not part of the focused comparison.'; then
+  printf 'FAIL focused-client-context: Fairness historical client facade exclusion missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_reference_focused_fact() {
+  if ! printf '%s' "$focused_reference_flat" | grep -qF -- "$2"; then
+    printf 'FAIL focused-client-context: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_reference_focused_fact rf-pending-baseline 'The focused client performance harness baseline is prepared but not yet recorded: no reference-instance rows exist yet.'
+require_reference_focused_fact rf-bounded-selection 'using the bounded selection of all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure'
+require_reference_focused_fact rf-remeasure 'For the focused client rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run replaces the pending baseline as the canonical client rows.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS focused-client-context: intro, Construction, Fairness, and Reference instance focused client prose present\n'
+fi
+
+group_fail=0
+if guard_focused_client_baseline_rows "$doc"; then
+  printf 'FAIL focused-client-baseline: section carries a fabricated baseline row or placeholder\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS focused-client-baseline: section records no reference-instance baseline rows or placeholders\n'
+fi
+
+group_fail=0
+focused_client_repro_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh' || true)"
+if [ "${focused_client_repro_driver_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-focused-client: run-client-perf driver command in Reproducing appears %s times, expected at least 1\n' "${focused_client_repro_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_dry_count="$(printf '%s\n' "$repro_section" | grep -cF -- '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry' || true)"
+if [ "${focused_client_repro_dry_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-focused-client: dry-run override command in Reproducing appears %s times, expected at least 1\n' "${focused_client_repro_dry_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_reference_count="$(printf '%s\n' "$repro_section" | grep -cF -- '--out bench/results/client-perf-reference' || true)"
+if [ "${focused_client_repro_reference_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-focused-client: prepared reference command in Reproducing appears %s times, expected at least 1\n' "${focused_client_repro_reference_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh' || true)"
+if [ "${focused_client_repro_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-focused-client: client-perf-shape command in Reproducing appears %s times, expected exactly 1\n' "${focused_client_repro_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_anchor_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh' || true)"
+if [ "${focused_client_repro_anchor_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-focused-client: anchor-workloads command in Reproducing appears %s times, expected exactly 1\n' "${focused_client_repro_anchor_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused client performance harness (pre-optimization client harness over the declared 13 arms'; then
+  printf 'FAIL reproducing-focused-client: focused client harness bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-focused-client: focused client harness driver, dry-run, prepared reference, shape, and anchor-workloads commands present in Reproducing beside existing commands\n'
+fi
+
+# --- Recorded workstation development-loop HTTP/2 inline response fast-path measurement ---
+h2fp_heading='## Recorded workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)'
+h2fp_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|slice|reconstruction|ownership)\b'
+}
+h2fp_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qE '(/home/|/tmp/)'
+}
+h2fp_guard_missing_ratio_units() {
+  local path="$1" section
+  section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  ! {
+    printf '%s\n' "$section" | grep -qF -- 'Ir/request = Ir total / 200' &&
+      printf '%s\n' "$section" | grep -qF -- 'alloc Ir/request = alloc Ir / 200'
+  }
+}
+h2fp_guard_copied_packages() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline response fast-path measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" |
+    grep -qE 'cp -a bench/\.lake/packages/(leanin|sc_tls)'
+}
+h2fp_guard_bare_before_build() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline response fast-path measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" |
+    grep -qE '^[[:space:]]*nix develop "path:\$TREE_BEFORE" -c bash -c '"'"'cd bench && lake build bench-serving'"'"'$'
+}
+
+# --- Same-run affirmative controls for the new section detectors ---
+h2fp_control_tmp="$(mktemp -d)"
+h2fp_control_clean="$h2fp_control_tmp/clean.md"
+cp -- "$doc" "$h2fp_control_clean"
+awk -v h="$h2fp_heading" '$0 == h {print; print ""; print "planner"; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-vocab.md"
+check_absence_control h2fp-section-process-vocabulary h2fp_guard_section_process_vocab \
+  "$h2fp_control_tmp/dirty-vocab.md" "$h2fp_control_clean"
+awk -v h="$h2fp_heading" '$0 == h {print; print ""; print "/tmp/example"; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-path.md"
+check_absence_control h2fp-section-local-path h2fp_guard_section_local_path \
+  "$h2fp_control_tmp/dirty-path.md" "$h2fp_control_clean"
+sed 's#Ir/request = Ir total / 200#Ir/request = placeholder#' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-ratio.md"
+check_absence_control h2fp-section-ratio-units h2fp_guard_missing_ratio_units \
+  "$h2fp_control_tmp/dirty-ratio.md" "$h2fp_control_clean"
+awk -v h="$h2fp_heading" '$0 == h {print; print ""; print "cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls \"$TREE_BEFORE/bench/.lake/packages/\""; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-cp-section.md"
+check_absence_control h2fp-scoped-copied-packages-section h2fp_guard_copied_packages \
+  "$h2fp_control_tmp/dirty-cp-section.md" "$h2fp_control_clean"
+awk '/^- HTTP\/2 inline response fast-path measurement \(/ {print; print "  cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls \"$TREE_BEFORE/bench/.lake/packages/\""; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-cp-repro.md"
+check_absence_control h2fp-scoped-copied-packages-repro h2fp_guard_copied_packages \
+  "$h2fp_control_tmp/dirty-cp-repro.md" "$h2fp_control_clean"
+h2fp_dirty_before_build="nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving'"
+awk -v h="$h2fp_heading" -v d="$h2fp_dirty_before_build" '$0 == h {print; print ""; print d; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-build-cwd-section.md"
+check_absence_control h2fp-scoped-bare-before-build-section h2fp_guard_bare_before_build \
+  "$h2fp_control_tmp/dirty-build-cwd-section.md" "$h2fp_control_clean"
+awk -v d="$h2fp_dirty_before_build" '/^- HTTP\/2 inline response fast-path measurement \(/ {print; print "  " d; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-build-cwd-repro.md"
+check_absence_control h2fp-scoped-bare-before-build-repro h2fp_guard_bare_before_build \
+  "$h2fp_control_tmp/dirty-build-cwd-repro.md" "$h2fp_control_clean"
+rm -rf -- "$h2fp_control_tmp"
+
+group_fail=0
+h2fp_heading_count="$(grep -cxF -- "$h2fp_heading" "$doc" || true)"
+if [ "${h2fp_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-h2fp: new measurement heading appears %s times, expected exactly 1\n' "${h2fp_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_final_cfbench_line="$(awk -v h='## Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)' '$0 == h {print NR; exit}' "$doc")"
+h2fp_line="$(awk -v h="$h2fp_heading" '$0 == h {print NR; exit}' "$doc")"
+h2fp_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$h2fp_final_cfbench_line" ] || [ -z "$h2fp_line" ] || [ -z "$h2fp_repro_line" ]; then
+  printf 'FAIL headings-h2fp: required headings missing for line order (final client facade, inline fast-path measurement, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$h2fp_final_cfbench_line" -lt "$h2fp_line" ] && [ "$h2fp_line" -lt "$h2fp_repro_line" ]; }; then
+  printf 'FAIL headings-h2fp: new measurement heading line order invalid (final client facade %s, inline fast-path %s, Reproducing %s)\n' "$h2fp_final_cfbench_line" "$h2fp_line" "$h2fp_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A recorded workstation development-loop HTTP/2 inline response fast-path measurement at LeanIn `v0.26.0`'; then
+  printf 'FAIL headings-h2fp: intro paragraph mention of the inline fast-path measurement missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- '**Recorded workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**'; then
+  printf 'FAIL headings-h2fp: intro paragraph section pointer missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-h2fp: new measurement heading, intro mention, and Reproducing order present\n'
+fi
+
+h2fp_section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+h2fp_flat="$(printf '%s\n' "$h2fp_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+h2fp_repro_bullet="$(awk '/^- HTTP\/2 inline response fast-path measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$doc")"
+group_fail=0
+if [ -z "$h2fp_section" ]; then
+  printf 'FAIL h2fp-facts: inline fast-path measurement section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2fp_fact() {
+  if ! printf '%s' "$h2fp_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h2fp-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2fp_fact before-commit '9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92'
+require_h2fp_fact after-commit 'a4e8d26863c92e55efda3ad1c5e6d0bd1988879f'
+require_h2fp_fact leanin-pin '8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact leanin-tag 'v0.26.0'
+require_h2fp_fact sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact sctls-tag 'v0.7.0'
+require_h2fp_fact public-bound '`h2InlineResponseBufferLimit`, 4096 octets'
+require_h2fp_fact history-preserved 'All earlier sections above are preserved as history and unchanged.'
+require_h2fp_fact host-uname 'uname=Linux 6.18.68'
+require_h2fp_fact host-nproc 'nproc=32'
+require_h2fp_fact host-cpu 'cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor'
+require_h2fp_fact host-governor 'governor=performance'
+require_h2fp_fact lean-version 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+require_h2fp_fact h2load-version 'h2load nghttp2/1.70.0'
+require_h2fp_fact valgrind-version 'valgrind-3.27.1'
+require_h2fp_fact node-version 'node_version=v24.21.0'
+require_h2fp_fact opt-in-arms 'The benchmark arms `h2-inline` and `h2-shared` set `inlineResponsePrefetch := true` in `bench/ServeBench.lean` to measure the opt-in bounded fast path'
+require_h2fp_fact opt-in-default-streaming 'default routes (`inlineResponsePrefetch := false`) remain streaming'
+require_h2fp_fact opt-in-mailbox-unchanged '`h2-serve`'"'"'s `.mailbox` dispatch is unchanged'
+require_h2fp_fact paired-timestamp-w4 '2026-12-19T15:50:01Z'
+require_h2fp_fact paired-timestamp-inline '2026-12-19T15:50:14Z'
+require_h2fp_fact paired-timestamp-w1 '2026-12-19T15:50:27Z'
+require_h2fp_fact callgrind-timestamp-before-shared '2026-12-19T15:50:43Z'
+require_h2fp_fact callgrind-timestamp-before-inline '2026-12-19T15:50:58Z'
+require_h2fp_fact callgrind-timestamp-after-shared '2026-12-19T15:51:13Z'
+require_h2fp_fact callgrind-timestamp-after-inline '2026-12-19T15:51:26Z'
+require_h2fp_fact caveat-never-asserted 'values are recorded, never asserted'
+require_h2fp_fact caveat-no-pinning 'throughput uses no CPU pinning'
+require_h2fp_fact caveat-shared-host 'the host load is shared and recorded per row'
+require_h2fp_fact caveat-reference 'canonical figures come from the leased reference gcloud instance'
+require_h2fp_fact export-archive 'git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_BEFORE"'
+require_h2fp_fact materialization-prose 'The dependencies are not copied from the current checkout: each tree materializes them with `lake update` in its own `bench` workspace at the pinned revisions'
+require_h2fp_fact preflight-tree 'TREE_PRE="$(mktemp -d)"'
+require_h2fp_fact preflight-archive 'git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_PRE"'
+require_h2fp_fact preflight-lake-update "(cd \"\$TREE_PRE\" && nix develop \"path:\$TREE_PRE\" -c bash -c 'cd bench && lake update')"
+require_h2fp_fact preflight-leanin-revparse 'git -C "$TREE_PRE/bench/.lake/packages/leanin" rev-parse HEAD'
+require_h2fp_fact preflight-sctls-revparse 'git -C "$TREE_PRE/bench/.lake/packages/sc_tls" rev-parse HEAD'
+require_h2fp_fact lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2fp_fact lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2fp_fact checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving')"
+require_h2fp_fact build-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving'"
+require_h2fp_fact paired-driver 'bench/scripts/run-paired-h2-serving.sh'
+require_h2fp_fact paired-w4-args '--mode h2-shared --workers 4 --clients 4 --h2-streams 8'
+require_h2fp_fact paired-w1-args '--mode h2-shared --workers 1 --clients 4 --h2-streams 8'
+require_h2fp_fact paired-inline-args '--mode h2-inline --workers 1 --clients 4 --h2-streams 8'
+require_h2fp_fact paired-request-args '--requests 4000 --warmup 1000 --rounds 3'
+require_h2fp_fact paired-server-a '--server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"'
+require_h2fp_fact paired-server-b '--server-b "$PWD/bench/.lake/build/bin/bench-serving"'
+require_h2fp_fact paired-git-head-a '--git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92'
+require_h2fp_fact paired-git-head-b '--git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f'
+require_h2fp_fact paired-leanin-a '--leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact paired-leanin-b '--leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact paired-out-w4 '--out bench/results/paired-h2-serving-h2-shared-w4'
+require_h2fp_fact paired-out-w1 '--out bench/results/paired-h2-serving-h2-shared-w1'
+require_h2fp_fact paired-out-inline '--out bench/results/paired-h2-serving-h2-inline-w1'
+require_h2fp_fact callgrind-driver 'bench/scripts/run-h2-callgrind.sh'
+require_h2fp_fact callgrind-arm-shared '--arm h2-shared --workers 1 --requests 200 --path /bench'
+require_h2fp_fact callgrind-arm-inline '--arm h2-inline --workers 1 --requests 200 --path /bench'
+require_h2fp_fact callgrind-cpus '--server-cpu 2 --client-cpu 3'
+require_h2fp_fact callgrind-out-before '--out bench/results/h2-callgrind-before'
+require_h2fp_fact callgrind-out-after '--out bench/results/h2-callgrind-after'
+require_h2fp_fact callgrind-server-before '--server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2fp_fact callgrind-server-after '--server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2fp_fact raw-row-fields 'Every `h2paired` row records `round`, `arm`, `order`, `url_port`, `mode`, `workers`, `clients`, `streams`, `completed`, `failed`, `errored`, `timeout`, `req_s`, `p50`, `p99`, `wall_s`, `load_before`, `load_after`, `git_head`, `leanin_rev`, and the server binding.'
+require_h2fp_fact paired-fresh-server 'each measured run starts one fresh `bench-serving` process per arm per run with FIFO-held stdin'
+require_h2fp_fact paired-h2load '`h2load -n 4000 -p h2c -m 8 -c 4` on loopback `127.0.0.1`'
+require_h2fp_fact paired-warmup 'one discard 1000-request warmup `h2load` run is made per arm (A then B) before round 1'
+require_h2fp_fact paired-alternation 'one session alternates A then B per round for 3 rounds'
+require_h2fp_fact paired-no-pinning 'no CPU pinning is used'
+require_h2fp_fact paired-loadavg 'the first field of `/proc/loadavg`, read before and after every measured run and recorded per row'
+require_h2fp_fact paired-wall-construction '`wall_s` is the elapsed seconds across the `h2load` process invocation measured with `date +%s%N`'
+require_h2fp_fact paired-raw-path-w4 'bench/results/paired-h2-serving-h2-shared-w4'
+require_h2fp_fact paired-raw-path-w1 'bench/results/paired-h2-serving-h2-shared-w1'
+require_h2fp_fact paired-raw-path-inline 'bench/results/paired-h2-serving-h2-inline-w1'
+require_h2fp_fact median-header '| Arm | Before median req/s (min-max) | After median req/s (min-max) | Median delta | req/s unit and construction |'
+require_h2fp_fact median-row-arm-w4 '| `h2-shared --workers 4` |'
+require_h2fp_fact median-row-arm-inline '| `h2-inline --workers 1` |'
+require_h2fp_fact median-row-arm-w1 '| `h2-shared --workers 1` |'
+require_h2fp_fact median-unit-construction 'req/s = h2load printed `req_s` field; arm headline = median of the 3 raw rounds with min-max; delta = (after median - before median) / before median * 100%'
+require_h2fp_fact noisy-w4 'All three runs record arm B above arm A in all three rounds'
+require_h2fp_fact no-causal 'No causal attribution beyond the recorded paired numbers is claimed.'
+require_h2fp_fact callgrind-disjoint 'taskset -c 2` for the server and `taskset -c 3` for the client (disjoint CPUs)'
+require_h2fp_fact callgrind-valgrind 'valgrind --tool=callgrind --instr-atstart=no'
+require_h2fp_fact callgrind-control-window '`callgrind_control -i on <pid>` before `GO` and off with `callgrind_control -i off <pid>` after `DONE` is validated while the connection is still open'
+require_h2fp_fact callgrind-requests '200 sequential keep-alive `GET /bench` requests over that one connection'
+require_h2fp_fact callgrind-excluded 'connection setup and shutdown are excluded'
+require_h2fp_fact callgrind-profile-before-shared 'bench/results/h2-callgrind-before/callgrind.h2-shared.out'
+require_h2fp_fact callgrind-profile-before-inline 'bench/results/h2-callgrind-before/callgrind.h2-inline.out'
+require_h2fp_fact callgrind-profile-after-shared 'bench/results/h2-callgrind-after/callgrind.h2-shared.out'
+require_h2fp_fact callgrind-profile-after-inline 'bench/results/h2-callgrind-after/callgrind.h2-inline.out'
+require_h2fp_fact cg-meta-pinning 'cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)'
+require_h2fp_fact cg-meta-requests 'cg-meta requests=200'
+require_h2fp_fact cg-meta-path 'cg-meta path=/bench'
+require_h2fp_fact cg-meta-server-cpu 'cg-meta server_cpu=2'
+require_h2fp_fact cg-meta-client-cpu 'cg-meta client_cpu=3'
+require_h2fp_fact cg-meta-instrumentation 'cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)'
+require_h2fp_fact cg-meta-caveat 'cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted'
+require_h2fp_fact summary-header '| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
+require_h2fp_fact summary-ratio-cell '| Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |'
+require_h2fp_fact summary-row-shared-before '| `h2-shared` | before |'
+require_h2fp_fact summary-row-shared-after '| `h2-shared` | after |'
+require_h2fp_fact summary-row-inline-before '| `h2-inline` | before |'
+require_h2fp_fact summary-row-inline-after '| `h2-inline` | after |'
+require_h2fp_fact category-header '| arm | side | http Ir | runtime Ir | alloc Ir | system Ir | other Ir |'
+require_h2fp_fact ratio-prose '`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`.'
+require_h2fp_fact ratio-row-prose 'every row'\''s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`'
+require_h2fp_fact delta-prose 'Each percentage is the change relative to the before value, `(after - before) / before * 100%`, rounded to two decimal places.'
+require_h2fp_fact delta-observed 'Observed deltas (after minus before):'
+require_h2fp_fact limits-shared-host 'Limits and cadence: throughput rows are workstation development-loop baselines on a shared host'
+require_h2fp_fact limits-loopback 'loopback `127.0.0.1` traffic only'
+require_h2fp_fact limits-body 'fixed 200-byte `bench-serving` response body'
+require_h2fp_fact limits-never-asserted 'Values are recorded and never asserted.'
+require_h2fp_fact cadence-statement 'Re-measure this section whenever the inline HTTP/2 response delivery path, the LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance replaces these workstation development-loop baselines as the canonical figures.'
+require_h2fp_fact fastpath-flow-control 'The fast path preserves core HTTP/2 flow control: under a zero or insufficient peer send window, an eligible opted-in response remains on the bounded fast path with its body of at most `4096` octets buffered in the core response body and `DATA` withheld until `WINDOW_UPDATE`; source-side gated or backpressured sources and ineligible shapes remain streaming under default routes, and no send window is bypassed.'
+h2fp_require_prebuild() {
+  local name="$1" text="$2" needle="$3" build_line needle_line
+  build_line="$(printf '%s\n' "$text" | awk '/lake build bench-serving/ {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$text" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL h2fp-materialization: %s not present before lake build bench-serving\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2fp_require_prebuild preflight-tree "$h2fp_section" 'TREE_PRE="$(mktemp -d)"'
+h2fp_require_prebuild preflight-lake-update "$h2fp_section" "(cd \"\$TREE_PRE\" && nix develop \"path:\$TREE_PRE\" -c bash -c 'cd bench && lake update')"
+h2fp_require_prebuild lake-update-before "$h2fp_section" "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2fp_require_prebuild lake-update-after "$h2fp_section" "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2fp_require_prebuild verify-before-leanin "$h2fp_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_require_prebuild verify-before-sctls "$h2fp_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+h2fp_require_prebuild verify-after-leanin "$h2fp_section" 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_require_prebuild verify-after-sctls "$h2fp_section" 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h2fp-facts: inline fast-path measurement section construction, metadata, commands, table shapes, ratios, limits, and cadence facts present\n'
+fi
+
+group_fail=0
+h2fp_repro_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'bench/scripts/run-paired-h2-serving.sh' || true)"
+if [ "${h2fp_repro_driver_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-h2fp: paired HTTP/2 serving driver command in Reproducing appears %s times, expected at least 1\n' "${h2fp_repro_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_repro_callgrind_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'bench/scripts/run-h2-callgrind.sh' || true)"
+if [ "${h2fp_repro_callgrind_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-h2fp: callgrind driver command in Reproducing appears %s times, expected at least 1\n' "${h2fp_repro_callgrind_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh'
+h2fp_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$h2fp_shape_cmd" || true)"
+if [ "${h2fp_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-h2fp: paired-h2-serving-shape command in Reproducing appears %s times, expected exactly 1\n' "${h2fp_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_cg_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh'
+h2fp_cg_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$h2fp_cg_shape_cmd" || true)"
+if [ "${h2fp_cg_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-h2fp: h2-callgrind-shape command in Reproducing appears %s times, expected exactly 1\n' "${h2fp_cg_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+for needle in \
+  '--mode h2-carrier-group-pinned-streaming-inline --workers 4 --clients 4 --h2-streams 8' \
+  '--mode h2-carrier-group-pinned-streaming-inline --workers 1 --clients 4 --h2-streams 8' \
+  '--mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --clients 4 --h2-streams 8' \
+  '--out bench/results/paired-h2-serving-h2-shared-w4' \
+  '--out bench/results/paired-h2-serving-h2-shared-w1' \
+  '--out bench/results/paired-h2-serving-h2-inline-w1' \
+  '--arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench' \
+  '--arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench' \
+  '--out bench/results/h2-callgrind-before' \
+  '--out bench/results/h2-callgrind-after'; do
+  if ! printf '%s\n' "$repro_section" | grep -qF -- "$needle"; then
+    printf 'FAIL reproducing-h2fp: missing %s in Reproducing\n' "$needle" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- HTTP/2 inline response fast-path measurement ('; then
+  printf 'FAIL reproducing-h2fp: inline fast-path measurement bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2fp_repro_bullet_fact() {
+  if ! printf '%s\n' "$h2fp_repro_bullet" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-h2fp: missing %s in inline fast-path Reproducing bullet\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2fp_repro_bullet_fact materialization-prose 'each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn'
+require_h2fp_repro_bullet_fact lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2fp_repro_bullet_fact lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2fp_repro_bullet_fact checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving')"
+h2fp_repro_require_prebuild() {
+  local name="$1" needle="$2" build_line needle_line
+  build_line="$(printf '%s\n' "$h2fp_repro_bullet" | awk '/lake build bench-serving/ {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$h2fp_repro_bullet" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL reproducing-h2fp-materialization: %s not present before lake build bench-serving\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2fp_repro_require_prebuild lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2fp_repro_require_prebuild lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2fp_repro_require_prebuild verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_repro_require_prebuild verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+h2fp_repro_require_prebuild verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_repro_require_prebuild verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-h2fp: paired driver, callgrind driver, and shape commands present in Reproducing\n'
+fi
+
+group_fail=0
+if h2fp_guard_section_process_vocab "$doc"; then
+  printf 'FAIL guards-h2fp: process vocabulary in inline fast-path section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2fp_guard_section_local_path "$doc"; then
+  printf 'FAIL guards-h2fp: machine-local path in inline fast-path section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2fp_guard_missing_ratio_units "$doc"; then
+  printf 'FAIL guards-h2fp: inline fast-path section missing row-local ratio unit and construction cells\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h2fp: inline fast-path section clean of process vocabulary and local paths with ratio unit cells present\n'
+fi
+
+group_fail=0
+if h2fp_guard_copied_packages "$doc"; then
+  printf 'FAIL guards-h2fp-copy: copied bench/.lake package step in inline fast-path section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h2fp-copy: no copied bench/.lake package step in inline fast-path section or Reproducing bullet\n'
+fi
+
+group_fail=0
+if h2fp_guard_bare_before_build "$doc"; then
+  printf 'FAIL guards-h2fp-cwd: before-tree build lacks TREE_BEFORE cwd in inline fast-path section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h2fp-cwd: before-tree build uses TREE_BEFORE cwd in inline fast-path section and Reproducing bullet\n'
+fi
+
+# --- Client facade per-request performance investigation (LeanIn v0.26.1) ---
+s3_heading='## Client facade per-request performance investigation (LeanIn v0.26.1)'
+s3_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|slice|reconstruction|ownership)\b'
+}
+s3_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qE '(/home/|/tmp/)'
+}
+s3_guard_section_escape() {
+  local path="$1"
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qF -e '\u2014' -e '\u2192'
+}
+s3_guard_ratio_cells() {
+  local path="$1" section
+  section="$(awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  if [ -z "$section" ]; then
+    return 1
+  fi
+  ! printf '%s\n' "$section" | awk '
+    function pipes(s,   t, n) { t=s; gsub(/\\\|/, "", t); n=gsub(/\|/, "|", t); return n }
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    /^\|/ {
+      if (!intable) {
+        intable=1; hdr=$0; hc=pipes(hdr); sep=0
+        ranked=(hdr ~ /^\| Rank \| Candidate \| Expected impact \| Risk \| Evidence anchors \|$/)
+        next
+      }
+      if (!sep && $0 ~ /^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*)*\|$/) {
+        sep=1
+        if (pipes($0) != hc) { bad=1 }
+        if (ranked) { rcount++ } else { if (hdr !~ /\| Unit and construction \|$/) { bad=1 } else { ucount++ } }
+        next
+      }
+      if (pipes($0) != hc) { bad=1 }
+      if (!ranked) {
+        last=$0
+        sub(/\|[[:space:]]*$/, "", last)
+        sub(/^.*\|/, "", last)
+        last=trim(last)
+        if (last == "" || last == "-" || last == "`-`") { bad=1 }
+      }
+      next
+    }
+    { intable=0; hdr=""; hc=0; sep=0; ranked=0 }
+    END {
+      if (ucount < 1) { bad=1 }
+      if (rcount < 1) { bad=1 }
+      if (bad) { exit 1 }
+    }
+  '
+}
+
+# Same-run affirmative controls for the new section detectors (synthetic
+# fixtures so the controls stay valid when the section is absent).
+s3_control_tmp="$(mktemp -d)"
+s3_control_clean="$s3_control_tmp/clean.md"
+printf '%s\n' \
+  "$s3_heading" \
+  '' \
+  '| Profile | Requests | Ir/req | Unit and construction |' \
+  '| --- | --- | --- | --- |' \
+  '| `lean-standalone` h1 | 100 | 800,934.2 | `Ir/req = 800,934.2 / 100` |' \
+  '' \
+  '| Rank | Candidate | Expected impact | Risk | Evidence anchors |' \
+  '| --- | --- | --- | --- | --- |' \
+  '| 1 | Candidate | impact | low | anchor |' >"$s3_control_clean"
+awk -v h="$s3_heading" '$0 == h {print; print ""; print "planner"; next} {print}' \
+  "$s3_control_clean" >"$s3_control_tmp/dirty-vocab.md"
+check_absence_control s3-section-process-vocabulary s3_guard_section_process_vocab \
+  "$s3_control_tmp/dirty-vocab.md" "$s3_control_clean"
+awk -v h="$s3_heading" '$0 == h {print; print ""; print "/tmp/example"; next} {print}' \
+  "$s3_control_clean" >"$s3_control_tmp/dirty-path.md"
+check_absence_control s3-section-local-path s3_guard_section_local_path \
+  "$s3_control_tmp/dirty-path.md" "$s3_control_clean"
+awk -v h="$s3_heading" '$0 == h {print; print ""; print "\\u2014"; next} {print}' \
+  "$s3_control_clean" >"$s3_control_tmp/dirty-escape.md"
+check_absence_control s3-section-escape-artifact s3_guard_section_escape \
+  "$s3_control_tmp/dirty-escape.md" "$s3_control_clean"
+awk -v h="$s3_heading" '
+  $0 == h { on=1 }
+  on && !done && /\| Unit and construction \|$/ { sub(/\| Unit and construction \|$/, "| Notes |"); done=1 }
+  { print }
+' "$s3_control_clean" >"$s3_control_tmp/dirty-ratio-cells.md"
+check_absence_control s3-section-ratio-cells s3_guard_ratio_cells \
+  "$s3_control_tmp/dirty-ratio-cells.md" "$s3_control_clean"
+rm -rf -- "$s3_control_tmp"
+if [ "$control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: client investigation section detector control failed\n' >&2
+  exit 1
+fi
+
+group_fail=0
+s3_heading_count="$(grep -cxF -- "$s3_heading" "$doc" || true)"
+if [ "${s3_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s3: client investigation heading appears %s times, expected exactly 1\n' "${s3_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s3_focused_line="$(awk -v h='## Focused client performance harness' '$0 == h {print NR; exit}' "$doc")"
+s3_line="$(awk -v h="$s3_heading" '$0 == h {print NR; exit}' "$doc")"
+s3_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s3_focused_line" ] || [ -z "$s3_line" ] || [ -z "$s3_repro_line" ]; then
+  printf 'FAIL headings-s3: required headings missing for line order (focused client harness, client investigation, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s3_focused_line" -lt "$s3_line" ] && [ "$s3_line" -lt "$s3_repro_line" ]; }; then
+  printf 'FAIL headings-s3: heading line order invalid (focused client harness %s, client investigation %s, Reproducing %s)\n' \
+    "$s3_focused_line" "$s3_line" "$s3_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A measured client facade per-request performance investigation at LeanIn `v0.26.1`, covering native compiled client execution beside interpreted `lake env lean --run` comparison rows, callgrind attribution, and Node/hyper comparisons, is recorded under **Client facade per-request performance investigation (LeanIn v0.26.1)**; native compiled clients are measured separately from interpreted `lake env lean --run` rows.'; then
+  printf 'FAIL headings-s3: opening intro pointer sentence missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3: client investigation heading present once in required line order with opening pointer\n'
+fi
+
+group_fail=0
+s3_section="$(awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+s3_flat="$(printf '%s\n' "$s3_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [ -z "$s3_section" ]; then
+  printf 'FAIL s3-facts: client investigation section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+for subheading in \
+  '### Host, toolchain, and command construction' \
+  '### Execution mode: interpreted Lean IR versus native compiled clients' \
+  '### Native timing: throughput, latency, and concurrency' \
+  '### Node, hyper, interpreted LeanIn, and TransportStd comparison' \
+  '### Handshake, upload, streaming, subscription, and metered observations' \
+  '### Native callgrind attribution across profiles' \
+  '### Top symbols and per-request call/syscall counts' \
+  '### Blocking-pool attribution' \
+  '### Per-surface comparison' \
+  '### Explanation of the per-request floor and concurrency behavior' \
+  '### Ranked fix candidates' \
+  '### LeanIn upstream asks coordinated with #261 A/B' \
+  '### Limits, residual uncertainty, and cadence'; do
+  n="$(printf '%s\n' "$s3_section" | grep -cxF -- "$subheading" || true)"
+  if [ "${n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s3: subheading %s appears %s times in section, expected exactly 1\n' "$subheading" "${n:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3-sub: all client investigation subheadings present once\n'
+fi
+
+group_fail=0
+s3_blocking_heading='### Blocking-pool attribution'
+s3_blocking_heading_count="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_blocking_heading" || true)"
+if [ "${s3_blocking_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s3-blocking: Blocking-pool attribution heading appears %s times in section, expected exactly 1\n' "${s3_blocking_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s3_top_symbols_line="$(awk -v h='### Top symbols and per-request call/syscall counts' '$0 == h {print NR; exit}' "$doc")"
+s3_blocking_line="$(awk -v h="$s3_blocking_heading" '$0 == h {print NR; exit}' "$doc")"
+s3_surface_line="$(awk -v h='### Per-surface comparison' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s3_top_symbols_line" ] || [ -z "$s3_blocking_line" ] || [ -z "$s3_surface_line" ]; then
+  printf 'FAIL headings-s3-blocking: required headings missing for line order (Top symbols, Blocking-pool attribution, Per-surface comparison)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s3_top_symbols_line" -lt "$s3_blocking_line" ] && [ "$s3_blocking_line" -lt "$s3_surface_line" ]; }; then
+  printf 'FAIL headings-s3-blocking: heading line order invalid (Top symbols %s, Blocking-pool attribution %s, Per-surface %s)\n' \
+    "$s3_top_symbols_line" "$s3_blocking_line" "$s3_surface_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3-blocking: Blocking-pool attribution heading present once between Top symbols and Per-surface comparison\n'
+fi
+
+require_s3_fact() {
+  if ! printf '%s' "$s3_flat" | grep -qF -- "$2"; then
+    printf 'FAIL s3-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_s3_line() {
+  if ! printf '%s\n' "$s3_section" | grep -Fqx -- "$2"; then
+    printf 'FAIL s3-tables: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+
+group_fail=0
+require_s3_fact host-host 'Host `guanyin`, kernel `6.18.68`, `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`'
+require_s3_fact host-governor 'governor `performance`'
+require_s3_fact host-online '`32` online CPUs (`0-31`)'
+require_s3_fact toolchain-lean 'Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`'
+require_s3_fact toolchain-leanin 'LeanIn `v0.26.1` at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`'
+require_s3_fact toolchain-sctls 'sc_tls `v0.8.0` at revision `766d720d0cc55416b634772b192f807265c2e6c2`'
+require_s3_fact toolchain-rest 'Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, and valgrind `3.27.1`'
+require_s3_fact code-base 'base revision `25194973f851c24cdd6f4aa3c6055d0f6ad9abb1`'
+require_s3_fact code-commit-1 '`ddb5568e03d943142e6a34953e6ae8e249051213`'
+require_s3_fact code-commit-2 '`0d1287e1471fa8cfd2646b7e44b92cd062b85477`'
+require_s3_fact command-scope 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%'
+require_s3_fact command-pinning 'Server CPU is pinned to CPU `24`; the client is pinned to CPU `25`'
+require_s3_fact raw-config '`bench/results/client-investigation/{campaign,campaign2,compare,timing}`'
+require_s3_fact script-modes '`bench/scripts/run-client-investigation.sh` with `profile`, `timing`, and `compare` modes'
+require_s3_fact script-gate '`READY`/`GO`/`DONE` and `callgrind_control -i on/off`'
+require_s3_fact script-execution 'The default execution is interpreted `lake env lean --run`; `--native` builds and runs a scratch native Lake executable'
+require_s3_fact script-metadata '`execution=interpreted|native`'
+require_s3_fact timing-window '`--warmup-seconds 0.2 --measure-seconds 0.8`'
+require_s3_fact timing-window-cpu '`window_cpu_s` is the client process-tree CPU delta inside the measured window'
+require_s3_fact timing-pre-window '`pre_window_cpu_s` is the startup/driver elaboration CPU before the window; `total_cpu_s` is their sum'
+require_s3_fact timing-client-cpu "The focused client harness's \`client_cpu_s\` instead spans the whole invocation, including startup elaboration"
+require_s3_fact controls-without-stop '`Controls.withoutStop`'
+require_s3_fact command-timing 'run-client-investigation.sh timing'
+require_s3_fact command-profile 'run-client-investigation.sh profile'
+require_s3_fact command-compare 'run-client-investigation.sh compare'
+require_s3_fact command-shape 'bench/contracts/client-investigation-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-construction: host, toolchain, code state, command, timing, and execution construction facts present\n'
+fi
+
+group_fail=0
+require_s3_fact execution-finding 'The crucial execution-mode finding is that `lake env lean --run Driver.lean` executes Lean client code in the Lean IR interpreter, while `--native` compiles the driver into a native executable.'
+require_s3_fact execution-ir-interpreted '15,668,281.7'
+require_s3_fact execution-ir-interpreted-h2 '41,114,127.0'
+require_s3_fact execution-ir-native '800,934.2'
+require_s3_fact execution-ir-native-h2 '811,689.5'
+require_s3_fact execution-ratio-h1 '`15,668,281.7 / 800,934.2 = 19.6`'
+require_s3_fact execution-ratio-h2 '`41,114,127.0 / 811,689.5 = 50.6`'
+require_s3_fact execution-symbol-body '`lean::ir::interpreter::eval_body`'
+require_s3_fact execution-symbol-call '`lean::ir::interpreter::call`'
+require_s3_fact execution-symbol-expr '`lean::ir::interpreter::eval_expr`'
+require_s3_fact throughput-native-h1 '| `lean-standalone` h1 `bodyless` c1 | native | 5,644 | 7,055.000 | 122.674 | 193.548 |'
+require_s3_fact throughput-interpreted-h1 '| `lean-standalone` h1 `bodyless` c1 | interpreted | 677 | 846.250 | 1,129.841 | 2,002.533 |'
+require_s3_fact throughput-native-h2 '| `lean-standalone` h2 `bodyless` c1 | native | 3,764 | 4,705.000 | 208.537 | 269.313 |'
+require_s3_fact throughput-interpreted-h2 '| `lean-standalone` h2 `bodyless` c1 | interpreted | 395 | 493.750 | 1,922.560 | 3,929.352 |'
+require_s3_fact throughput-ratio-h1 '`8.3x` h1 `bodyless`'
+require_s3_fact throughput-ratio-h2 '`9.5x` h2 `bodyless`'
+require_s3_fact throughput-ratio-upload '`36.2x` h1 `upload`'
+require_s3_fact throughput-ratio-streaming '`7.5x` h2 `streaming`'
+require_s3_fact startup-caveat 'That `client_cpu_s` includes Lean driver elaboration startup and must not be divided by completed requests as per-request CPU.'
+require_s3_fact startup-latency '`122.7` us p50 h1 and `208.5` us p50 h2'
+require_s3_fact interpreted-pre-window 'The interpreted rows in the table above record `pre_window_cpu_s` of `2.010`, `1.880`, `2.070`, and `2.040` s versus `0.140-0.210` s for the single-worker native rows'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-execution: execution-mode finding, interpreted/native Ir/req and throughput rows, interpreted pre_window_cpu_s values, and startup CPU separation facts present\n'
+fi
+
+group_fail=0
+require_s3_fact timing-row-concurrency '| `lean-standalone` h1 bodyless c8 mc4 m1 | 8,635 | 10,793.750 |'
+require_s3_fact timing-row-multicore-h1 '| `lean-client-n4` h1 c8 m1 | 15,572 | 19,465.000 |'
+require_s3_fact timing-row-multicore-h2 '| `lean-client-n4` h2 c8 m8 | 11,578 | 14,472.500 |'
+require_s3_fact timing-row-single-h2 '| `lean-standalone` h2 bodyless c1 mc1 m8 | 3,764 | 4,705.000 |'
+require_s3_fact timing-maxconn '`+35.6%` over `mc1`'
+require_s3_fact timing-concurrency-h2 'for h2 `lean-standalone` c1 -> c8 -> c32 throughput is `4,705` -> `5,540` -> `5,240` req/s'
+require_s3_fact timing-streams-flat '`m=8` streams do not add throughput on one worker'
+require_s3_fact compare-node-h1 '| `h1-bodyless` `node-h1` | h1 | default / 8 | 21,904 | 21,904.000 |'
+require_s3_fact compare-hyper-h1 '| `h1-bodyless` `hyper-h1-single` | h1 | default / 8 | 54,263 | 54,263.000 |'
+require_s3_fact compare-node-h2 '| `h2-bodyless` `node-h2` | h2 | default / 32 | 64,166 | 64,166.000 |'
+require_s3_fact compare-hyper-h2 '| `h2-bodyless` `hyper-h2-single` | h2 | default / 32 | 148,217 | 148,217.000 |'
+require_s3_fact compare-interpreted-gap 'Interpreted LeanIn rows are about `8.4x` slower than native single-worker h1/h2 rows in throughput'
+require_s3_fact compare-server-cpu 'server_cpu_s` is `0.00-0.02` s on LeanIn rows and `0.17-0.95` s on Node/hyper'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-timing: native timing/concurrency rows and Node/hyper comparison rows present\n'
+fi
+
+group_fail=0
+require_s3_fact handshake-row-h1 '| native `lean-standalone` h1 `handshake` cold c1 | 25 | 1,466,734.5 |'
+require_s3_fact handshake-row-h2 '| native `lean-standalone` h2 `handshake` cold c1 | 25 | 2,014,353.3 |'
+require_s3_fact handshake-row-std '| native `std-standalone` h1 `handshake` cold c1 | 25 | 403,096.8 |'
+require_s3_fact handshake-delta-h1 '+665,800.3'
+require_s3_fact handshake-delta-h2 '+1,202,663.8'
+require_s3_fact handshake-delta-std '+93,347.6'
+require_s3_fact handshake-cpu-setup 'Connection setup adds `~167-190` us client window CPU per request'
+require_s3_fact handshake-penalty-h1 '2.6x` h1'
+require_s3_fact handshake-penalty-h2 '`2.1x` h2'
+require_s3_fact upload-row '| `lean-standalone` h1 `upload` c1 | 2,677 | 3,346.250 |'
+require_s3_fact upload-h2-row '| `lean-standalone` h2 `upload` c1 | 1,133 | 1,416.250 |'
+require_s3_fact streaming-row '| `lean-standalone` h2 `streaming` c1 | 1,046 | 1,307.500 |'
+require_s3_fact subscription-row '| `lean-client-n1` h2 `subscription` c1 | 1,078 | 1,347.500 |'
+require_s3_fact upload-source-calls 'source_open_calls=2,677'
+require_s3_fact upload-source-next 'source_next_calls=24,093'
+require_s3_fact streaming-open-p50 'h2_open_p50=66,366'
+require_s3_fact streaming-pull-p50 'h2_pull_p50=608,278'
+require_s3_fact streaming-pull-ratio 'pull is `9.2x` open p50'
+require_s3_fact metered-row '| `lean-standalone` h1 `bodyless` c1 `--metered` diagnostic | 5,851 | 7,313.750 |'
+require_s3_fact metered-tag '`cinv-meter`'
+require_s3_fact metered-diagnostic 'diagnostic only, never headline'
+require_s3_fact duplex-race 'completed=605 failed=1'
+require_s3_fact duplex-unexpected 'unexpectedFrame'
+require_s3_fact duplex-no-retry 'no retry-as-pass is used'
+require_s3_fact duplex-anchor 'unexpectedFrame(data 121)'
+require_s3_fact upload-c8-limit 'H2 `upload` at concurrency 8 produced no driver row in the timed attempt (empty stdout and stderr) and remains an unverified limitation, not a pass.'
+require_s3_fact backpressure-refused 'H2 `backpressure` is refused by the investigation drivers and remains covered by the focused client harness'"'"'s validated-prefix rows.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-handshake: handshake, upload, streaming, subscription, metered, #211 duplex, and H2 upload c8 limitation facts present\n'
+fi
+
+group_fail=0
+require_s3_fact callgrind-bucket-invariant "every category and bucket row is allocated exactly once by the summarizer's first-match symbol rule table, and the bucket totals plus \`other\` equal \`Ir total\`."
+require_s3_fact callgrind-profile-count '31 successful native compiled profiles'
+require_s3_fact callgrind-profile-total '33 successful profiles in total'
+require_s3_fact callgrind-summary-h1 '| `lean-standalone` h1 `bodyless` native c1 (100) | 80,093,415 | 800,934.2 |'
+require_s3_fact callgrind-summary-std '| `std-standalone` h1 `bodyless` native c1 (100) | 30,974,921 | 309,749.2 |'
+require_s3_fact callgrind-summary-streaming '| `lean-standalone` h2 `streaming` native c1 (60) | 200,055,570 | 3,334,259.5 |'
+require_s3_fact callgrind-bucket-row '| `lean-standalone` h1 bodyless (100) | 12,021.0 | 24,083.5 | 9,962.3 | 204,957.1 |'
+require_s3_fact callgrind-bucket-streaming '| `lean-standalone` h2 streaming (60) | 17,007.0 |'
+require_s3_fact callgrind-symbol-dec '| `lean-standalone` h1 bodyless (100) | `lean_dec_ref_cold` | 3,370.4 | 91,416.1 |'
+require_s3_fact callgrind-symbol-mark '| `lean-standalone` h1 bodyless (100) | `lean_mark_mt` | 176.2 | 80,250.1 |'
+require_s3_fact callgrind-symbol-streaming '| `lean-standalone` h2 streaming (60) | `lean_mark_mt` | 604.2 | 363,124.0 |'
+require_s3_fact callgrind-top-symbols 'mi_free'
+require_s3_fact callgrind-top-symbol-alloc 'lean_alloc_small_object_core'
+require_s3_fact callgrind-top-symbol-crlf 'lp_http_Http_Wire_isCrlfAt'
+require_s3_fact callgrind-top-symbol-mutex 'pthread_mutex_lock@@GLIBC_2.2.5'
+require_s3_fact callgrind-bucket-calls '| `lean-standalone` h1 bodyless (100) | 251.0 | 448.4 | 375.0 | 4,292.6 | 8,991.6 | 0.0 | 534.8 | 0.0 | 65.1 | 36.6 | 951.0 |'
+require_s3_fact callgrind-syscall-row '| `lean-standalone` h1 bodyless (100) | 3.1 | 3.0 | 123.1 | 123.1 | 33.0 | 2.0 | 4.0 | 2.0 | 4.0 | 2.0 | - |'
+require_s3_fact callgrind-syscall-names 'uv_mutex_lock'
+require_s3_fact callgrind-syscall-async 'uv_async_send'
+require_s3_fact callgrind-syscall-timer 'uv_timer_start'
+require_s3_fact callgrind-share-alloc '17.4%'
+require_s3_fact callgrind-share-refcount '25.6%'
+require_s3_fact callgrind-share-runtime '34.3%'
+require_s3_fact callgrind-share-http '9.0%'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-callgrind: callgrind attribution, bucket, top-symbol, call-count, and syscall-count facts present\n'
+fi
+
+group_fail=0
+require_s3_fact surface-stand-h1 '| `lean-standalone` | h1 | bodyless c1 mc1 | 7,055.000 | 122.674 | 124.0 | 800,934.2 |'
+require_s3_fact surface-n1-h1 '| `lean-client-n1` | h1 | bodyless c1 mc1 | 6,908.750 | 126.110 | 132.1 | 806,770.6 |'
+require_s3_fact surface-n1-h2 '| `lean-client-n1` | h2 | bodyless c1 mc1 m8 | 4,516.250 | 204.700 | 207.6 | 816,241.3 |'
+require_s3_fact surface-originpool '| `lean-originpool` | h2 | bodyless c8 mc1 m8 | 5,210.000 | 1,382.532 | 172.7 | 812,226.7 |'
+require_s3_fact surface-std-h1 '| `std-standalone` | h1 | bodyless c1 mc1 | 4,871.250 | 202.786 | 195.0 | 309,749.2 |'
+require_s3_fact surface-std-c8 '| `std-standalone` | h1 | bodyless c8 mc1 | 4,430.000 | 1,593.223 | 206.0 | 309,749.2 |'
+require_s3_fact surface-std-ratio 'TransportStd` executes `2.6x` fewer instructions per request than LeanIn h1 `bodyless`'
+require_s3_fact surface-std-ir '309,749.2'
+require_s3_fact explanation-floor '`~1.0-1.5` ms per-request floor'
+require_s3_fact explanation-runtime-other '`runtime-other`'
+require_s3_fact explanation-node-ratio '`3.1x` slower than Node h1 default'
+require_s3_fact explanation-hyper-ratio '`10.2x` below `hyper-h2-single` c32'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-surface: per-surface comparison and explanation facts present\n'
+fi
+
+group_fail=0
+require_s3_fact rank-row-1 '| 1 | Move client benchmark rows to native compiled drivers and separate in-window CPU from startup |'
+require_s3_fact rank-row-2 '| 2 | Cut per-request Lean allocations and refcounts in the client/Http path'
+require_s3_fact rank-row-3 '| 3 | Client direct/compiled raw-leaf/coalesced-write fast path mirroring serving fast paths'
+require_s3_fact rank-row-4 '| 4 | Streaming and subscription pull fast path'
+require_s3_fact rank-row-5 '| 5 | Connection setup cold path'
+require_s3_fact rank-row-6 '| 6 | H1 pool/`maxConnections` tuning and multi-worker defaults'
+require_s3_fact rank-row-7 '| 7 | Smaller: reduce driver request construction and schedule-wait overhead in benchmark drivers'
+require_rank_row() {
+  if ! printf '%s\n' "$s3_section" | grep -Fqx -- "$2"; then
+    printf 'FAIL ranked-candidates: missing exact row binding %s (title/impact-with-operands/risk/evidence cells)\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_rank_row rank-row-1-full '| 1 | Move client benchmark rows to native compiled drivers and separate in-window CPU from startup | Measurement validity: native `lean-standalone` c1 is `15,668,281.7` interpreted h1 `bodyless` Ir/req / `800,934.2` native h1 `bodyless` Ir/req = `19.6x` fewer Ir/req (`41,114,127.0` interpreted h2 `bodyless` Ir/req / `811,689.5` native h2 `bodyless` Ir/req = `50.6x` h2), `3,346.250` native h1 `upload` c1 req/s / `92.500` interpreted h1 `upload` c1 req/s = `36.2x` faster throughput, and timing p50 drops from `1,129.841` us interpreted h1 `bodyless` c1 (`1,129.841` interpreted us / `122.674` native us = `9.2x`) to `122.674` us native h1 and from `1,922.560` us interpreted h2 `bodyless` c1 (`1,922.560` interpreted us / `208.537` native us = `9.2x`) to `208.537` us native h2; fixes baseline claims that otherwise attribute interpreter time to the client | Low | Execution-mode tables above; native `pre_window_cpu_s` `0.14-0.21` s (campaign rows) vs interpreted `~1.88-2.09` s; compare `client_cpu_s` `2.8-6.1` s; `--native` drivers and `execution=interpreted\|native` metadata |'
+require_rank_row rank-row-2-full '| 2 | Cut per-request Lean allocations and refcounts in the client/Http path (records, closures, arrays, Join/latch cells; header parse/encode `isCrlfAt`/`repeat` loops) | `alloc` + `refcount-mark` are `17.4% + 25.6% = 43.0%` of native h1 `bodyless` Ir (`13,905,225 / 80,093,415 = 17.4%` alloc, `20,495,715 / 80,093,415 = 25.6%` refcount-mark), with `8,991.6 = 899,163 / 100` alloc calls/req and `4,292.6 = 429,255 / 100` refcount calls/req; streaming reaches `36,311.9 = 2,178,712 / 60` alloc calls/req and `19,935.2 = 1,196,110 / 60` refcount calls/req; `http-protocol` is `72,061.5 = 7,206,148 / 100` Ir/req h1, with `isCrlfAt` `15,922.0 = 1,592,200 / 100` Ir/req and `repeat` helpers `26,775.0 = (1,064,400 + 955,200 + 657,900) / 100` Ir/req in std; high impact on all workloads | Medium | Native summary/bucket tables; top-symbol table (`lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`, `lean_alloc_small_object_core`, `isCrlfAt`, `repeat`); `Http/Wire.lean` parse/encode symbols |'
+require_rank_row rank-row-3-full '| 3 | Client direct/compiled raw-leaf/coalesced-write fast path mirroring serving fast paths, reducing awaited raw send/recv `PinnedEntry`/stop, `IO.Ref`/latch, machine-cell, and uv mutex/async/timer operations | The wait/control buckets sum to `7,444,737 / 80,093,415 = 9.3%` of h1 `bodyless` Ir (`awaited 1,202,100 / 80,093,415 = 1.50% + pinned/stop 2,408,352 / 80,093,415 = 3.01% + io-ref 996,230 / 80,093,415 = 1.24% + machine-cell 2,268,483 / 80,093,415 = 2.83% + h1-pool 415,376 / 80,093,415 = 0.52% + driver 154,196 / 80,093,415 = 0.19%`), and h2 wait/control is `5,032,338 / 81,168,953 = 6.20%` or `7,281,936 / 81,168,953 = 8.97%` with stream-dispatch `2,249,598 / 81,168,953 = 2.77%`; mutex locks are `123.1 = 12,310 / 100` h1 and `209.0 = 20,900 / 100` h2 per request, streaming `897.0 = 53,820 / 60` mutex locks and `18.0 = 1,080 / 60` timer starts per request; moderate bodyless, high streaming/subscription impact; preserves flow control, ordering, cancel, and #211 semantics | Medium/High | `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:384-414` (`PinnedEntry`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:419-451` (`Latch`/`IO.Ref`/`Join.onReady`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:494-495` (`newStopTask`); `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:300-331` (`runPinnedMachine`/`recvWithMachine`/`recvWith?`), `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` (`openReader`/`pullNext`/event actions); bucket/syscall tables above |'
+require_rank_row rank-row-4-full '| 4 | Streaming and subscription pull fast path (batch/coalesce response pulls, reduce per-pull allocation and dispatch) | 8 pulls per request dominate: `h2_pull_p50` `608.3` us vs `h2_open_p50` `66.4` us (`608,278 / 66,366 = 9.2x`); `Ir/req` `3,334,259.5 = 200,055,570 / 60` vs `811,689.5 = 81,168,953 / 100` bodyless (difference `+2,522,570.0`); `36,311.9 = 2,178,712 / 60` alloc calls/req; streaming/subscription `1,307.5`/`1,347.5` req/s; high impact on streaming, subscription, and duplex | Medium/High | Streaming stage/source timing and profile rows; `stream-dispatch` bucket `91,968.9 = 5,518,134 / 60` Ir/req / `1,416.0 = 84,960 / 60` calls/req; `body-source-reader` `6,632.0 = 397,920 / 60` Ir/req; `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` `openReader`/`pullNext` |'
+require_rank_row rank-row-5-full '| 5 | Connection setup cold path (reuse setup artifacts, avoid repeated connection/session bookkeeping, HPACK/header initialization) | Cold `handshake` adds `1,466,734.5` h1 `handshake` cold Ir/req - `800,934.2` h1 `bodyless` Ir/req = `+665,800.3` h1 Ir/req, `2,014,353.3` h2 `handshake` cold Ir/req - `811,689.5` h2 `bodyless` Ir/req = `+1,202,663.8` h2 Ir/req, and `403,096.8` std h1 `handshake` cold Ir/req - `309,749.2` std h1 `bodyless` Ir/req = `+93,347.6` std Ir/req (campaign 3 `lean-client-n1` adds `1,472,795.6` h1 `handshake` cold Ir/req - `808,970.2` h1 `handshake` reuse Ir/req = `+663,825.4` n1 h1 Ir/req and `2,022,660.0` h2 `handshake` cold Ir/req - `814,676.1` h2 `handshake` reuse Ir/req = `+1,207,983.9` n1 h2 Ir/req), and `299.2` h1 cold us/req - `120.6` h1 reuse us/req = `178.6` h1 us/req, `363.9` h2 cold us/req - `196.7` h2 reuse us/req = `167.2` h2 us/req, `377.6` std h1 cold us/req - `188.0` std h1 reuse us/req = `189.6` std us/req, `405.2` n1 h1 cold us/req - `152.9` n1 h1 reuse us/req = `252.3` n1 h1 us/req, `516.2` n1 h2 cold us/req - `217.3` n1 h2 reuse us/req = `298.9` n1 h2 us/req client CPU; throughput penalty `7,775.000` h1 `handshake` reuse req/s / `2,966.250` h1 `handshake` cold req/s = `2.6x` (`lean-standalone` c1), `4,830.000` h2 `handshake` reuse req/s / `2,301.250` h2 `handshake` cold req/s = `2.1x` (`lean-standalone` c1), `5,185.000` std h1 `handshake` reuse req/s / `2,482.500` std h1 `handshake` cold req/s = `2.1x`, `5,233.750` `lean-client-n1` h1 `handshake` reuse req/s / `1,820.000` `lean-client-n1` h1 `handshake` cold req/s = `2.9x`, `3,796.250` `lean-client-n1` h2 `handshake` reuse req/s / `1,428.750` `lean-client-n1` h2 `handshake` cold req/s = `2.7x`; high impact on handshake/cold workloads | Medium | Handshake cold/reuse timing and callgrind tables; `stand-h2-handshake-cold` top HPACK loop symbol; compare cold/reuse rows |'
+require_rank_row rank-row-6-full '| 6 | H1 pool/`maxConnections` tuning and multi-worker defaults | `h1-pool-queue` is only `415,376` h1 `bodyless` Ir / `80,093,415` total h1 `bodyless` Ir = `0.5%` of h1 `bodyless` Ir, but `maxConnections=4` at c8 improves single-lane throughput `(10,793.750` h1 `bodyless` c8 `maxConnections=4` req/s - `7,957.500` h1 `bodyless` c8 `maxConnections=1` req/s) / `7,957.500` h1 `bodyless` c8 `maxConnections=1` req/s = `35.6%` (`7,957.5` -> `10,793.75` req/s) and lowers p50 `944.3` h1 `bodyless` c8 `maxConnections=1` us - `754.6` h1 `bodyless` c8 `maxConnections=4` us = `189.7` us; `n4` lanes reach `19,465` h1 / `14,472.5` h2 under the 4-core quota (`19,465.000` `lean-client-n4` h1 `bodyless` c8 timing req/s / `6,908.750` `lean-client-n1` h1 `bodyless` c1 timing req/s = `2.8x` h1, and `14,472.500` `lean-client-n4` h2 `bodyless` c8 timing req/s / `4,516.250` `lean-client-n1` h2 `bodyless` c1 timing req/s = `3.2x` h2), with measured `n4` Ir/req `896,749.2` h1 / `959,073.6` h2 vs `n1` c8 `806,770.6` / `816,241.3` (`896,749.2` `lean-client-n4` h1 `bodyless` c8 Ir/req / `806,770.6` `lean-client-n1` h1 `bodyless` c8 Ir/req = `1.11x` h1; `959,073.6` `lean-client-n4` h2 `bodyless` c8 Ir/req / `816,241.3` `lean-client-n1` h2 `bodyless` c8 Ir/req = `1.18x` h2); `n8` is quota-limited (`17,207.500` `lean-client-n8` h1 `bodyless` c8 timing req/s / `19,465.000` `lean-client-n4` h1 `bodyless` c8 timing req/s = `0.88x` h1; `13,755.000` `lean-client-n8` h2 `bodyless` c8 timing req/s / `14,472.500` `lean-client-n4` h2 `bodyless` c8 timing req/s = `0.95x` h2) | Low/Medium | Native timing campaign 1/2 tables; campaign 4 native profiles and per-surface rows; compare h1 `default`/`1`/`4` rows; `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:171-210` (lane queue/wake), `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:243-304` (acquire/queue); caller/benchmark configuration guidance |'
+require_rank_row rank-row-7-full '| 7 | Smaller: reduce driver request construction and schedule-wait overhead in benchmark drivers | `driver-schedule-wait` is `154,196 / 80,093,415 = 0.2%` of h1 bodyless Ir; not a production lever, included only to keep driver overhead distinct from client work | Low | Native bucket table; `driver-schedule-wait` calls/req `36.6 = 3,665 / 100` h1 / `39.2 = 3,917 / 100` h2; benchmark driver templates under `bench/scripts/` |'
+require_s3_fact rank-anchor-wire 'Http/Wire.lean'
+require_s3_fact rank-anchor-h2conn 'packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700'
+require_s3_fact rank-anchor-h1pool-1 'packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:171-210'
+require_s3_fact rank-anchor-h1pool-2 'packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:243-304'
+require_s3_fact upstream-261a '#261 A was adopted in `v0.26.1`'
+require_s3_fact upstream-261b 'the deferred #261 B remains open'
+require_s3_fact upstream-issues '#217, #224, #233, #254'
+require_s3_fact upstream-211 'Fix the known #211 HTTP/2 duplex receive-cancellation race before any duplex performance work'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-candidates: ranked fix candidates table and LeanIn upstream asks (#261 A/B, #211) present\n'
+fi
+
+group_fail=0
+require_s3_fact limits-never-asserted 'Values are recorded, never asserted.'
+require_s3_fact limits-no-reference 'No reference-instance rows are recorded here'
+require_s3_fact limits-callgrind-not-wall 'Callgrind `Ir` is instruction attribution, not wall-clock timing; valgrind perturbs execution.'
+require_s3_fact limits-classifier 'fixed first-match symbol classifier'
+require_s3_fact limits-transportstd '`TransportStd` exposes no streaming, duplex, subscription, or per-worker route'
+require_s3_fact limits-h1-body 'H1 body-read cost inside `run` is not publicly separable'
+require_s3_fact limits-metered 'Metered executor rows add per-item clock/lock overhead and are diagnostic only, never headline throughput.'
+require_s3_fact limits-211 'The issue #211 production race is untouched.'
+require_s3_fact limits-no-production 'No production client, server, runtime, protocol, or package source changed; no client optimization is delivered here.'
+require_s3_fact cadence-remeasure 'Re-measure this section when the client facade, the LeanIn runtime or pin, the Http wire codec, the peer, the investigation scripts, or the benchmark construction changes'
+require_s3_fact ratio-ir-per-req 'Ir/req = Ir total / 3'
+require_s3_fact ratio-ir-per-req-100 'Ir/req = Ir total / 100'
+require_s3_fact ratio-runtime-share 'runtime-other share = runtime-other Ir / Ir total * 100%'
+require_s3_fact ratio-alloc-calls 'alloc calls/req = 418,163 / 25'
+require_s3_fact ratio-throughput-native 'native req/s / interpreted req/s'
+require_s3_fact ratio-cpu-per-req 'CPU/req = window_cpu_s * 1e6 / completed'
+require_s3_fact ratio-cpu-wall 'CPU/wall = window_cpu_s / wall_s'
+require_s3_fact ratio-p50-us 'p50 (us) = p50_ns / 1000'
+require_s3_fact ratio-calls-per-req 'calls/req = calls / requests'
+require_s3_fact ratio-ir 'Ir/req = Ir / requests'
+require_s3_fact ratio-syscall-calls 'calls/req = syscall calls / requests'
+require_s3_fact ratio-bucket-ir 'bucket Ir/req = bucket Ir / 100'
+require_s3_fact ratio-bucket-calls 'bucket calls/req = bucket calls / 100'
+require_s3_fact ratio-pull-open 'h2_pull_p50 / h2_open_p50 = 608,278 / 66,366'
+require_s3_fact ratio-alloc-ir 'alloc Ir/req = 13,905,225 / 100'
+require_s3_fact ratio-surface-cpu 'CPU/req = 0.700 * 1e6 / 5,644'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-limits: limits, residual uncertainty, cadence, and ratio definition facts present\n'
+fi
+
+group_fail=0
+require_s3_fact campaign3-raw 'campaign3/` holds the additional native timing and profile logs and their per-run directories'
+require_s3_fact campaign3-git-head '`git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5`'
+require_s3_fact campaign3-count-sentence 'together the campaigns cover 31 native profiles (11 from campaigns 1-2, 14 from campaign 3, and 6 from campaign 4) plus 2 interpreted baselines, 33 profiles in total'
+require_s3_fact campaign3-total-sentence 'the 31 successful native compiled profiles (the two interpreted profiles are shown separately above, 33 successful profiles in total)'
+require_s3_fact campaign3-per-run-dir '`.lake/build/client-investigation/run.XXXXXX/Driver.lean`'
+require_s3_fact campaign3-parent-cleanup 'removes only that directory (and the parent when it created it and it is empty)'
+require_s3_fact campaign3-cache-validation 'validates the materialized and cached `leanin`/`sc_tls` git HEADs against the adapter manifest revisions and refreshes any stale cached dependency'
+require_s3_fact campaign3-selection-h2-upload 'campaign 3 adds `lean-standalone` h2 `upload` (`60`/`10`)'
+require_s3_fact campaign3-selection-n1 '`lean-client-n1` h1/h2 `upload` and `streaming` (`60`/`10`)'
+require_s3_fact campaign3-selection-n1-handshake '`lean-client-n1` h1/h2 `handshake` `cold` (`25`/`10`) and `reuse` (`50`/`10`)'
+require_s3_fact campaign3-selection-std-upload '`std-standalone` h1 `upload` (`60`/`10`)'
+require_s3_fact campaign3-selection-std-handshake '`std-standalone` h1 `handshake` `reuse` (`50`/`10`)'
+require_s3_fact campaign3-summary-profiles "Campaign 3's 14 additional native profiles"
+require_s3_fact campaign3-summary-http 'http-protocol` share is `1.0-16.7%` across thirteen of the fourteen profiles and `23.3%` on `std-standalone` h1 `handshake` reuse'
+require_s3_fact campaign3-summary-http-exception '`23.3%` on `std-standalone` h1 `handshake` reuse'
+require_s3_fact campaign3-summary-body 'body-source-reader` is nonzero on upload profiles (`771.0` Ir/req h2 LeanIn, `1,594.0` Ir/req std h1)'
+require_s3_fact campaign3-summary-dispatch 'stream dispatch is `105,507.1` Ir/req on h2 upload'
+require_s3_fact campaign3-timing-n1-h1-upload '| `lean-client-n1` h1 upload c1 mc1 m1 | 2,702 | 3,377.500 | 253.153 | 1,030.593 |'
+require_s3_fact campaign3-timing-n1-h2-upload '| `lean-client-n1` h2 upload c1 mc1 m8 | 970 | 1,212.500 | 751.091 | 2,988.252 |'
+require_s3_fact campaign3-timing-n1-h1-streaming '| `lean-client-n1` h1 streaming c1 mc1 m1 | 1,338 | 1,672.500 | 389.743 | 1,997.344 |'
+require_s3_fact campaign3-timing-n1-h2-streaming '| `lean-client-n1` h2 streaming c1 mc1 m8 | 764 | 955.000 | 901.066 | 3,526.277 |'
+require_s3_fact campaign3-timing-n1-h1-cold '| `lean-client-n1` h1 handshake cold c1 mc1 m1 | 1,456 | 1,820.000 | 447.101 | 3,166.842 |'
+require_s3_fact campaign3-timing-n1-h1-reuse '| `lean-client-n1` h1 handshake reuse c1 mc1 m1 | 4,187 | 5,233.750 | 154.233 | 1,036.735 |'
+require_s3_fact campaign3-timing-n1-h2-cold '| `lean-client-n1` h2 handshake cold c1 mc1 m8 | 1,143 | 1,428.750 | 572.871 | 3,500.538 |'
+require_s3_fact campaign3-timing-n1-h2-reuse '| `lean-client-n1` h2 handshake reuse c1 mc1 m8 | 3,037 | 3,796.250 | 225.520 | 1,492.814 |'
+require_s3_fact campaign3-timing-std-upload '| `std-standalone` h1 upload c1 mc1 m1 | 20 | 25.000 | 41,871.877 | 44,096.194 |'
+require_s3_fact campaign3-timing-stand-h1-streaming '| `lean-standalone` h1 streaming c1 mc1 m1 | 3,664 | 4,580.000 | 200.171 | 417.515 |'
+require_s3_fact campaign3-timing-std-limit '`std-standalone` h1 `upload` recorded only `20` requests at `25.000` req/s with p50 `41,871.9` us'
+require_s3_fact campaign3-timing-std-limit-cause 'while its driver source calls remain cheap (`source_open_ns` `6,675`, `source_next_ns` `41,762` over `20`/`180` calls)'
+require_s3_fact campaign3-timing-std-limit-observed 'the cause of that wall-time gap is not isolated by these rows and is recorded as an observed limitation'
+require_s3_fact campaign3-handshake-n1-cold '`lean-client-n1` h1 `handshake` cold is `1,820` req/s (p50 `447.1` us, CPU/req `405.2` us) versus reuse `5,233.75` req/s'
+require_s3_fact campaign3-handshake-penalty '`2.9x` throughput penalty'
+require_s3_fact campaign3-handshake-reuse-row '| native `lean-standalone` h1 `handshake` reuse c1 | 50 | 802,904.7 | +1,970.5 |'
+require_s3_fact campaign3-handshake-n1-cold-row '| native `lean-client-n1` h1 `handshake` cold c1 | 25 | 1,472,795.6 | +666,025.0 |'
+require_s3_fact campaign3-handshake-n1-reuse-row '| native `lean-client-n1` h1 `handshake` reuse c1 | 50 | 808,970.2 | +2,199.6 |'
+require_s3_fact campaign3-handshake-n1-h2-cold-row '| native `lean-client-n1` h2 `handshake` cold c1 | 25 | 2,022,660.0 | +1,206,418.7 |'
+require_s3_fact campaign3-handshake-n1-h2-reuse-row '| native `lean-client-n1` h2 `handshake` reuse c1 | 50 | 814,676.1 | -1,565.2 |'
+require_s3_fact campaign3-handshake-std-reuse-row '| native `std-standalone` h1 `handshake` reuse c1 | 50 | 312,963.4 | +3,214.2 |'
+require_s3_fact campaign3-handshake-delta-prose 'cold adds `+666,025.0` Ir/req h1 and `+1,206,418.7` Ir/req h2'
+require_s3_fact campaign3-handshake-std-prose '`std-standalone` h1 reuse drops from `403,096.8` cold to `312,963.4` Ir/req'
+require_s3_fact campaign3-workload-n1-h1-upload '| `lean-client-n1` h1 `upload` c1 | 2,702 | 3,377.500 | 253.153 | 1,030.593 |'
+require_s3_fact campaign3-workload-n1-h2-upload '| `lean-client-n1` h2 `upload` c1 | 970 | 1,212.500 | 751.091 | 2,988.252 |'
+require_s3_fact campaign3-workload-std-upload '| `std-standalone` h1 `upload` c1 | 20 | 25.000 | 41,871.877 | 44,096.194 |'
+require_s3_fact campaign3-workload-stand-h1-streaming '| `lean-standalone` h1 `streaming` c1 | 3,664 | 4,580.000 | 200.171 | 417.515 |'
+require_s3_fact campaign3-workload-n1-h1-streaming '| `lean-client-n1` h1 `streaming` c1 | 1,338 | 1,672.500 | 389.743 | 1,997.344 |'
+require_s3_fact campaign3-workload-n1-h2-streaming '| `lean-client-n1` h2 `streaming` c1 | 764 | 955.000 | 901.066 | 3,526.277 |'
+require_s3_fact campaign3-workload-source-open-n1 'source_open_calls=2,702'
+require_s3_fact campaign3-workload-source-next-n1 'source_next_calls=24,318'
+require_s3_fact campaign3-workload-source-open-h2 'source_open_calls=970'
+require_s3_fact campaign3-workload-source-open-std 'source_open_calls=20'
+require_s3_fact campaign3-workload-source-next-std 'source_next_calls=180'
+require_s3_fact campaign3-streaming-open-p50 'h2_open_p50=85,873'
+require_s3_fact campaign3-streaming-pull-p50 'h2_pull_p50=812,338'
+require_s3_fact campaign3-streaming-pull-ratio 'pull is `9.5x` open p50'
+require_s3_fact campaign3-streaming-pull-formula 'h2_pull_p50 / h2_open_p50 = 812,338 / 85,873'
+require_s3_fact campaign3-workload-wall-gap 'wall gap not isolated'
+require_s3_fact campaign3-workload-prose-upload '`lean-standalone` h2 `upload` is `3,023,905.1` Ir/req (`181,434,305 / 60`)'
+require_s3_fact campaign3-workload-prose-std '`std-standalone` h1 `upload` is `448,835.2` Ir/req'
+require_s3_fact campaign3-workload-prose-body '`body-source-reader` `1,594.0` Ir/req'
+require_s3_fact campaign3-workload-prose-dispatch '`stream-dispatch` `105,470.5-105,507.1` Ir/req'
+require_s3_fact campaign3-workload-window '`25-60` requests per gated window'
+require_s3_fact campaign3-summary-h2-upload '| `lean-standalone` h2 `upload` native c1 (60) | 181,434,305 | 3,023,905.1 |'
+require_s3_fact campaign3-summary-h1-streaming '| `lean-standalone` h1 `streaming` native c1 (60) | 124,984,373 | 2,083,072.9 |'
+require_s3_fact campaign3-summary-stand-reuse '| `lean-standalone` h1 `handshake` reuse native c1 (50) | 40,145,233 | 802,904.7 |'
+require_s3_fact campaign3-summary-n1-h1-upload '| `lean-client-n1` h1 `upload` native c1 (60) | 76,033,041 | 1,267,217.4 |'
+require_s3_fact campaign3-summary-n1-h2-upload '| `lean-client-n1` h2 `upload` native c1 (60) | 182,030,539 | 3,033,842.3 |'
+require_s3_fact campaign3-summary-n1-h2-streaming '| `lean-client-n1` h2 `streaming` native c1 (60) | 200,814,614 | 3,346,910.2 |'
+require_s3_fact campaign3-summary-std-upload '| `std-standalone` h1 `upload` native c1 (60) | 26,930,111 | 448,835.2 |'
+require_s3_fact campaign3-summary-std-reuse '| `std-standalone` h1 `handshake` reuse native c1 (50) | 15,648,171 | 312,963.4 |'
+require_s3_fact campaign3-summary-n1-cold '| `lean-client-n1` h1 `handshake` cold native c1 (25) | 36,819,891 | 1,472,795.6 |'
+require_s3_fact campaign3-bucket-h2-upload '| `lean-standalone` h2 upload (60) | 23,866.8 | 47,609.1 | 49,607.6 | 730,686.3 |'
+require_s3_fact campaign3-bucket-h1-streaming '| `lean-standalone` h1 streaming (60) | 13,023.0 | 25,422.2 | 10,390.9 | 272,481.3 |'
+require_s3_fact campaign3-bucket-n1-h2-upload '| `lean-client-n1` h2 upload (60) | 23,303.9 | 47,217.3 | 49,620.2 | 734,209.9 |'
+require_s3_fact campaign3-bucket-n1-h1-streaming '| `lean-client-n1` h1 streaming (60) | 13,023.0 | 25,475.9 | 10,653.8 | 274,627.7 |'
+require_s3_fact campaign3-bucket-std-upload '| `std-standalone` h1 upload (60) | 579.0 | 0.0 | 2,294.7 | 62,835.1 | 73,699.6 | 1,594.0 | 977.0 | 0.0 | 1,335.0 |'
+require_s3_fact campaign3-bucket-std-reuse '| `std-standalone` h1 handshake reuse (50) | 579.0 | 0.0 | 779.5 | 44,159.6 |'
+require_s3_fact campaign3-symbol-h2-upload '| `lean-standalone` h2 upload (60) | `lean_mark_mt` | 517.5 | 319,629.2 |'
+require_s3_fact campaign3-symbol-h1-streaming '| `lean-standalone` h1 streaming (60) | `mi_free` | 11,704.1 | 234,120.0 |'
+require_s3_fact campaign3-symbol-n1-h1-upload '| `lean-client-n1` h1 upload (60) | `lean_dec_ref_cold` | 6,129.5 | 140,119.1 |'
+require_s3_fact campaign3-symbol-n1-h2-reuse '| `lean-client-n1` h2 handshake reuse (50) | `lean_mark_mt` | 129.5 | 92,626.9 |'
+require_s3_fact campaign3-symbol-std-upload '| `std-standalone` h1 upload (60) | `lean_dec_ref_cold` | 660.9 | 36,283.8 |'
+require_s3_fact campaign3-bucket-calls-h2-upload '| `lean-standalone` h2 upload (60) | 360.6 | 894.8 | 1,757.0 | 17,403.4 |'
+require_s3_fact campaign3-bucket-calls-n1-h2-upload '| `lean-client-n1` h2 upload (60) | 353.1 | 888.8 | 1,755.8 | 17,471.2 |'
+require_s3_fact campaign3-bucket-calls-std-upload '| `std-standalone` h1 upload (60) | 4.0 | 0.0 | 102.8 | 1,136.0 |'
+require_s3_fact campaign3-syscall-h2-upload '| `lean-standalone` h2 upload (60) | 15.6 | 26.4 | 805.3 | 805.3 | 198.4 |'
+require_s3_fact campaign3-syscall-n1-h2-streaming '| `lean-client-n1` h2 streaming (60) | 19.1 | 35.0 | 897.2 |'
+require_s3_fact campaign3-syscall-std-upload '| `std-standalone` h1 upload (60) | 12.8 | 20.7 | 33.8 | 35.5 | 12.3 |'
+require_s3_fact campaign3-surface-n1-h1-upload '| `lean-client-n1` | h1 | h1 `upload` c1 mc1 | 3,377.500 | 253.153 | 236.9 | 1,267,217.4 |'
+require_s3_fact campaign3-surface-n1-h2-upload '| `lean-client-n1` | h2 | h2 `upload` c1 mc1 m8 | 1,212.500 | 751.091 | 721.6 | 3,033,842.3 |'
+require_s3_fact campaign3-surface-n1-h1-streaming '| `lean-client-n1` | h1 | h1 `streaming` c1 mc1 | 1,672.500 | 389.743 | 306.4 | 2,091,589.4 |'
+require_s3_fact campaign3-surface-n1-h2-streaming '| `lean-client-n1` | h2 | h2 `streaming` c1 mc1 m8 | 955.000 | 901.066 | 811.5 | 3,346,910.2 |'
+require_s3_fact campaign3-surface-n1-h1-cold '| `lean-client-n1` | h1 | h1 `handshake` cold c1 mc1 | 1,820.000 | 447.101 | 405.2 | 1,472,795.6 |'
+require_s3_fact campaign3-surface-n1-h1-reuse '| `lean-client-n1` | h1 | h1 `handshake` reuse c1 mc1 | 5,233.750 | 154.233 | 152.9 | 808,970.2 |'
+require_s3_fact campaign3-surface-n1-h2-cold '| `lean-client-n1` | h2 | h2 `handshake` cold c1 mc1 m8 | 1,428.750 | 572.871 | 516.2 | 2,022,660.0 |'
+require_s3_fact campaign3-surface-n1-h2-reuse '| `lean-client-n1` | h2 | h2 `handshake` reuse c1 mc1 m8 | 3,796.250 | 225.520 | 217.3 | 814,676.1 |'
+require_s3_fact campaign3-surface-std-upload '| `std-standalone` | h1 | h1 `upload` c1 mc1 | 25.000 | 41,871.877 | 1000.0 | 448,835.2 |'
+require_s3_fact campaign3-surface-stand-streaming '| `lean-standalone` | h1 | h1 `streaming` c1 mc1 | 4,580.000 | 200.171 | 204.7 | 2,083,072.9 |'
+require_s3_fact campaign3-surface-prose 'Campaign 3 adds the non-bodyless surface comparisons.'
+require_s3_fact campaign3-surface-prose-std '`std-standalone` h1 `upload` is `448,835.2` Ir/req (`1.45x` its `309,749.2` bodyless row)'
+require_s3_fact campaign3-surface-prose-limitation 'observed wall-time gap whose cause is not isolated by these rows and is recorded as a limitation'
+require_s3_fact campaign3-limits-fill 'Campaign 3'"'"'s 14 native profiles and 10 timing rows fill the `upload`, `streaming`, and `handshake` coverage for `lean-standalone`, `lean-client-n1`, and `std-standalone`'
+require_s3_fact campaign3-limits-gap 'the `std-standalone` h1 `upload` timing gap (`20` requests, p50 `41,871.9` us) is recorded as an observed limitation, not explained by instruction count'
+require_s3_fact campaign3-limits-window 'The campaign 3 native profiles use `25-60` requests per gated window (the `handshake` cold rows `25` requests over `10` warmup; the other campaign 3 profiles `50` or `60` requests over `10` warmup)'
+require_s3_fact campaign3-limits-native 'All campaign 3 rows are native (`execution=native`) and were collected with the working-tree script fixes for per-run driver directories and native dependency pin validation at `git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5`'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-campaign3: campaign3 profile counts, selection, raw path, script-fix construction, and added native rows/facts present\n'
+fi
+
+group_fail=0
+require_s3_fact campaign4-raw '`campaign4/` holds the 6 additional native `lean-client-n2`/`n4`/`n8` h1/h2 `bodyless` profiles and their per-run directories, logs, rows and metadata.'
+require_s3_fact campaign4-git-head 'Campaign 4 native profile raw metadata records `git_head=f6944ec05f3a287ebb046385cee2782111661bc3` and `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`'
+require_s3_fact campaign4-cpus 'with client CPUs `25-28`'
+require_s3_fact campaign4-selection 'campaign 4 adds `lean-client-n2`, `n4` and `n8` h1/h2 `bodyless` concurrency 8 (`80`/`20`)'
+require_s3_fact campaign4-pinning 'campaign 4 profiles are pinned `server=24;client=25-28`'
+require_s3_fact campaign4-count-sentence 'together the campaigns cover 31 native profiles (11 from campaigns 1-2, 14 from campaign 3, and 6 from campaign 4) plus 2 interpreted baselines, 33 profiles in total'
+require_s3_fact campaign4-total-sentence 'the 31 successful native compiled profiles (the two interpreted profiles are shown separately above, 33 successful profiles in total)'
+require_s3_fact campaign4-prose 'Campaign 4 adds six 80-request native profiles (`lean-client-n2`, `n4`, `n8`, h1/h2 `bodyless`, concurrency 8): their `Ir/req` ranges from `843,383.9` (`n2` h1) to `1,132,563.5` (`n8` h2), with `alloc calls/req` `9,392.3-10,629.4` and refcount calls/req `4,540.0-5,305.7`'
+require_s3_fact campaign4-prose-shares '`http-protocol` shares `2.9-8.5%` and `other` shares `1.9-8.0%`'
+require_s3_fact campaign4-summary-n2-h1 '| `lean-client-n2` h1 `bodyless` native c8 (80) | 67,470,710 | 843,383.9 |'
+require_s3_fact campaign4-summary-n4-h1 '| `lean-client-n4` h1 `bodyless` native c8 (80) | 71,739,934 | 896,749.2 |'
+require_s3_fact campaign4-summary-n8-h1 '| `lean-client-n8` h1 `bodyless` native c8 (80) | 79,846,395 | 998,079.9 |'
+require_s3_fact campaign4-summary-n2-h2 '| `lean-client-n2` h2 `bodyless` native c8 (80) | 69,096,586 | 863,707.3 |'
+require_s3_fact campaign4-summary-n4-h2 '| `lean-client-n4` h2 `bodyless` native c8 (80) | 76,725,886 | 959,073.6 |'
+require_s3_fact campaign4-summary-n8-h2 '| `lean-client-n8` h2 `bodyless` native c8 (80) | 90,605,077 | 1,132,563.5 |'
+require_s3_fact campaign4-surface-n2-h1 '| `lean-client-n2` | h1 | bodyless c8 m1, CPUs 25-28 | 11,917.500 | 142.081 | 137.4 | 843,383.9 | 9,394.0 | 4,540.0 | 450.7 |'
+require_s3_fact campaign4-surface-n2-h2 '| `lean-client-n2` | h2 | bodyless c8 m8, CPUs 25-28 | 8,426.250 | 210.922 | 206.2 | 863,707.3 | 9,392.3 | 4,639.7 | 237.6 |'
+require_s3_fact campaign4-surface-n4-h1 '| `lean-client-n4` | h1 | bodyless c8 m1, CPUs 25-28 | 19,465.000 | 178.320 | 167.0 | 896,749.2 | 9,594.9 | 4,700.5 | 452.6 |'
+require_s3_fact campaign4-surface-n4-h2 '| `lean-client-n4` | h2 | bodyless c8 m8, CPUs 25-28 | 14,472.500 | 261.599 | 235.8 | 959,073.6 | 9,902.7 | 4,907.9 | 241.1 |'
+require_s3_fact campaign4-surface-n8-h1 '| `lean-client-n8` | h1 | bodyless c8 m1, CPUs 25-28 | 17,207.500 | 409.060 | 188.9 | 998,079.9 | 9,955.7 | 4,959.4 | 457.3 |'
+require_s3_fact campaign4-surface-n8-h2 '| `lean-client-n8` | h2 | bodyless c8 m8, CPUs 25-28 | 13,755.000 | 546.853 | 265.4 | 1,132,563.5 | 10,629.4 | 5,305.7 | 248.3 |'
+require_s3_fact campaign4-surface-prose 'Campaign 4 fills the `n2`/`n4`/`n8` instruction columns with 80-request native profiles at concurrency 8.'
+require_s3_fact campaign4-surface-n2-irs '`lean-client-n2` records `843,383.9` h1 / `863,707.3` h2 Ir/req; `n4` records `896,749.2` h1 / `959,073.6` h2; `n8` records `998,079.9` h1 / `1,132,563.5` h2.'
+require_s3_fact campaign4-surface-n4-ratio '`n4` uses `896,749.2 / 806,770.6 = 1.11x` h1 and `959,073.6 / 816,241.3 = 1.18x` h2 Ir/req'
+require_s3_fact campaign4-surface-stand-ratio '(and versus `lean-standalone` c1 bodyless `896,749.2 / 800,934.2 = 1.12x` h1 / `959,073.6 / 811,689.5 = 1.18x` h2)'
+require_s3_fact campaign4-surface-timing-ratio 'rows reach `19,465.000 / 6,908.750 = 2.8x` h1 and `14,472.500 / 4,516.250 = 3.2x` h2 the single-worker `n1` req/s under CPUs `25-28`'
+require_s3_fact campaign4-surface-n8-ratio '`n8` records `998,079.9 / 896,749.2 = 1.11x` h1 and `1,132,563.5 / 959,073.6 = 1.18x` h2 the `n4` Ir/req'
+require_s3_fact campaign4-surface-quota '`17,207.500 / 19,465.000 = 0.88x` h1 and `13,755.000 / 14,472.500 = 0.95x` h2 of `n4` under the 4-core quota'
+require_s3_fact campaign4-limits 'Campaign 4'"'"'s six native profiles (`lean-client-n2`/`n4`/`n8`, h1/h2 `bodyless`, 80 requests, 20 warmup, concurrency 8, CPUs `25-28`) record `git_head=f6944ec05f3a287ebb046385cee2782111661bc3` and `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-campaign4: campaign4 raw path/metadata, selection/counts, six profile summary rows, per-surface n2/n4/n8 instruction cells and ratio constructions present\n'
+fi
+
+group_fail=0
+require_s3_fact provenance-build 'After each native build the script stores a deterministic provenance fingerprint (driver `Main.lean`/template, `lean-toolchain`, adapter `TransportLeanin`/`TransportStd` `.lean` files plus package `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at `bench/results/client-investigation/native-build/<pkg>/.lake/cinv-provenance`'
+require_s3_fact provenance-refusal 'the native `--no-build` path recomputes and compares it and refuses with a nonzero diagnostic before starting a peer or driver when the file is missing or stale.'
+require_s3_fact provenance-recipe 'The fingerprint also includes the generated scratch `lakefile.lean` and `lake-manifest.json` build configuration and a build-recipe marker'
+require_s3_fact provenance-clean-deps 'dependency validation requires both materialized and cached `leanin`/`sc_tls` worktrees to have clean tracked files at the manifest revision (`--untracked-files=no`)'
+require_s3_fact provenance-dirty-behavior 'where a dirty tracked source fails validation, a dirty cached copy is removed and re-copied from the clean source, and changed source or build configuration causes `--no-build` provenance refusal.'
+require_s3_fact provenance-root-config 'It also hashes repository-root `lakefile.lean`, `lake-manifest.json`, and `lean-toolchain`, which the scratch build'"'"'s `http` path dependency consumes, so changed root/config source causes `--no-build` provenance refusal.'
+require_s3_fact provenance-meta '`cinv-meta` additionally records `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows, `none` for interpreted rows).'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-provenance: native provenance construction, scratch build-config/recipe hashes, clean-tracked dep/dirty behavior, root-config hashes/refusal, refusal diagnostic, and native_provenance meta position facts present\n'
+fi
+
+group_fail=0
+require_s3_fact blocking-subattr '`blocking-pool` is a cross-cutting sub-attribution independent of the 14-bucket partition; matching symbols keep their own bucket classification (the real `Std_Mutex.atomically` helpers match the earlier `std_mutex` rule and classify in `io-ref-latch`, while other matching `BlockingPool`/`spawnBlocking` symbols fall in `runtime-other`); the 14-bucket partition and sums are unchanged.'
+require_s3_fact blocking-helper-only 'Only `Std_Mutex.atomically` helpers specialized at the `LeanIn.Runtime.BlockingPool.take` spec appear'
+require_s3_fact blocking-helper-cluster 'Std_Mutex.atomicallyOnce`/`Std_Condvar.waitUntil` in the same helper cluster on the two h2 `upload` profiles'
+require_s3_fact blocking-native-range 'native profiles show `17.0-195.3` calls/req and `0.045-0.362%` Ir'
+require_s3_fact blocking-std-zero 'all `std-standalone` profiles are `0.0` calls/req and `0.000%` Ir'
+require_s3_fact blocking-interp-range 'interpreted baselines are `27.3-36.0` calls/req and `0.003-0.007%` Ir'
+require_s3_fact blocking-no-separate-symbols 'No separate `BlockingPool.submit`, `BlockingPool.take`, or `spawnBlocking` body self-symbols appear in the client instrumented window'
+require_s3_fact blocking-body-source-separation 'body-source `openReader`/`next` work is separately measured by the driver wrapper and the `body-source-reader` bucket'
+require_s3_fact blocking-summarizer-source 'Values are the summarizer'"'"'s `blocking-pool` aggregate and `blocking-pool-symbol` rows over the same raw profiles, verified against every raw profile.'
+require_s3_fact blocking-table-header '| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |'
+require_s3_fact blocking-row-interp-h1 '| interpreted `lean-standalone` h1 `bodyless` c1 (3) | 27.3 | 1060.3 | 0.007% |'
+require_s3_fact blocking-row-interp-h2 '| interpreted `lean-standalone` h2 `bodyless` c1 (3) | 36.0 | 1404.0 | 0.003% |'
+require_s3_fact blocking-row-stand-bodyless '| `lean-standalone` h1 `bodyless` c1 (100) | 17.0 | 936.4 | 0.117% |'
+require_s3_fact blocking-row-stand-streaming '| `lean-standalone` h1 `streaming` c1 (60) | 17.0 | 937.4 | 0.045% |'
+require_s3_fact blocking-row-n1-h2-upload '| `lean-client-n1` h2 `upload` c1 (60) | 195.3 | 10977.4 | 0.362% |'
+require_s3_fact blocking-row-stand-h2-upload '| `lean-standalone` h2 `upload` c1 (60) | 191.5 | 10762.3 | 0.356% |'
+require_s3_fact blocking-row-std-bodyless '| `std-standalone` h1 `bodyless` c1 (100) | 0.0 | 0.0 | 0.000% |'
+require_s3_fact blocking-row-std-upload '| `std-standalone` h1 `upload` c1 (60) | 0.0 | 0.0 | 0.000% |'
+require_s3_fact blocking-row-n2-h1 '| `lean-client-n2` h1 `bodyless` c8 (80) | 21.1 | 1,154.5 | 0.137% |'
+require_s3_fact blocking-row-n4-h1 '| `lean-client-n4` h1 `bodyless` c8 (80) | 21.1 | 1,158.1 | 0.129% |'
+require_s3_fact blocking-row-n8-h1 '| `lean-client-n8` h1 `bodyless` c8 (80) | 21.2 | 1,165.2 | 0.117% |'
+require_s3_fact blocking-row-n2-h2 '| `lean-client-n2` h2 `bodyless` c8 (80) | 31.0 | 1,521.9 | 0.176% |'
+require_s3_fact blocking-row-n4-h2 '| `lean-client-n4` h2 `bodyless` c8 (80) | 31.1 | 1,523.8 | 0.159% |'
+require_s3_fact blocking-row-n8-h2 '| `lean-client-n8` h2 `bodyless` c8 (80) | 31.2 | 1,527.5 | 0.135% |'
+require_s3_fact blocking-unit-calls 'calls/req = 82 / 3'
+require_s3_fact blocking-unit-ir 'Ir/req = 3,181 / 3'
+require_s3_fact blocking-unit-share 'share = blocking-pool Ir / total Ir * 100%'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-blocking: Blocking-pool attribution subsection facts, table header/rows including campaign4 n2/n4/n8 rows, and row-local unit constructions present\n'
+fi
+
+group_fail=0
+require_s3_line profile-mode-header '| Profile | Requests | Ir total | Ir/req | runtime-other share | http-protocol / h1-pool-queue / stream-dispatch / body-source-reader Ir/req | Unit and construction |'
+require_s3_line execution-timing-header '| Row | Execution | Requests | req/s | p50 (us) | p99 (us) | pre-window CPU (s) | window CPU (s) | Unit and construction |'
+require_s3_line native-timing-header '| Row (arm, protocol, workload, concurrency, maxConnections, m) | Requests | req/s | p50 (us) | p99 (us) | wall (s) | window CPU (s) | pre-window CPU (s) | server CPU (s) | CPU/req (us) | CPU/wall | load before -> after | Unit and construction |'
+require_s3_line multicore-timing-header '| Row (arm, protocol, bodyless, concurrency, m) | Requests | req/s | p50 (us) | p99 (us) | wall (s) | window CPU (s) | pre-window CPU (s) | server CPU (s) | CPU/req (us) | CPU/wall | load before -> after | Unit and construction |'
+require_s3_line compare-header '| Group / arm | protocol | maxConnections / concurrency (m) | completed | req/s | p50 (us) | client CPU (s) | server CPU (s) | Unit and construction |'
+require_s3_line handshake-profile-header '| Profile | Requests | Ir/req | Ir/req delta vs bodyless | alloc calls/req | pinned/stop Ir/req | refcount Ir/req | http Ir/req | Unit and construction |'
+require_s3_line workload-header '| Workload / row | Requests | req/s | p50 (us) | p99 (us) | window CPU (s) | CPU/req (us) | stage or source detail | Unit and construction |'
+require_s3_line callgrind-summary-header '| Profile (arm, protocol, workload, execution, requests) | Ir total | Ir/req | alloc calls/req | alloc Ir/req | alloc share | system share | http share | runtime share | other share | Unit and construction |'
+require_s3_line bucket-ir-header '| Profile (requests) | awaited-send-recv | pinned-entry-stop-item | io-ref-latch | refcount-mark | alloc | body-source-reader | machine-cell-join | stream-dispatch | h1-pool-queue | driver-schedule-wait | http-protocol | runtime-other | system | other | Unit and construction |'
+require_s3_line top-symbols-header '| Profile (requests) | Symbol | calls/req | Ir/req | Unit and construction |'
+require_s3_line blocking-table-header '| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |'
+require_s3_line bucket-calls-header '| Profile (requests) | awaited-send-recv | pinned-entry-stop-item | io-ref-latch | refcount-mark | alloc | body-source-reader | machine-cell-join | stream-dispatch | h1-pool-queue | driver-schedule-wait | http-protocol | Unit and construction |'
+require_s3_line syscall-header '| Profile (requests) | read | write | uv_mutex_lock | uv_mutex_unlock | uv_async_send | uv_timer_start | uv_timer_stop | uv\_\_io_poll | uv\_\_hrtime | uv_run | uv_cond_signal | Unit and construction |'
+require_s3_line surface-header '| Surface / arm | Protocol | Timing row | req/s | p50 (us) | CPU/req (us) | callgrind Ir/req | alloc calls/req | refcount calls/req | pinned calls/req | Unit and construction |'
+require_s3_line ranked-header '| Rank | Candidate | Expected impact | Risk | Evidence anchors |'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-tables: all client investigation table headers present with row-local unit and construction columns\n'
+fi
+
+group_fail=0
+if s3_guard_ratio_cells "$doc"; then
+  printf 'FAIL guards-s3-tables: client investigation tables have inconsistent shape, a missing Unit and construction column, or an empty unit cell\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s3-tables: client investigation tables have consistent separator/row widths and row-local unit and construction cells\n'
+fi
+
+group_fail=0
+s3_repro_bullet="$(awk '/^- Client facade performance investigation \(/ {on=1; print; next} on && /^- / {exit} on' "$doc")"
+s3_repro_bullet_flat="$(printf '%s\n' "$s3_repro_bullet" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [ -z "$s3_repro_bullet" ]; then
+  printf 'FAIL reproducing-s3: client investigation advisory bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_s3_repro_bullet_fact() {
+  if ! printf '%s' "$s3_repro_bullet_flat" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-s3: missing %s in client investigation Reproducing bullet\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_s3_repro_bullet_fact bullet-intro '- Client facade performance investigation (native compiled `--native` client drivers measured separately from the default interpreted `lake env lean --run` rows'
+require_s3_repro_bullet_fact bullet-callgrind 'gated client-process callgrind attribution'
+require_s3_repro_bullet_fact bullet-timing 'fixed-window timing'
+require_s3_repro_bullet_fact bullet-compare 'Node/hyper/TransportStd comparison rows'
+require_s3_repro_bullet_fact bullet-raw 'bench/results/client-investigation/'
+require_s3_repro_bullet_fact bullet-pointer 'docs/PERFORMANCE.md` under **Client facade per-request performance investigation (LeanIn v0.26.1)**'
+require_s3_repro_bullet_fact bullet-never 'measured values are recorded, never asserted'
+require_s3_repro_bullet_fact bullet-scope 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%'
+require_s3_repro_bullet_fact bullet-timing-cmd 'run-client-investigation.sh timing'
+require_s3_repro_bullet_fact bullet-timing-flags '--native --arm lean-standalone --protocol h1 --workload bodyless'
+require_s3_repro_bullet_fact bullet-timing-out '--out bench/results/client-investigation/timing'
+require_s3_repro_bullet_fact bullet-profile-cmd 'run-client-investigation.sh profile'
+require_s3_repro_bullet_fact bullet-profile-flags '--requests 100 --warmup-requests 20'
+require_s3_repro_bullet_fact bullet-profile-out '--out bench/results/client-investigation/profile'
+require_s3_repro_bullet_fact bullet-compare-cmd 'run-client-investigation.sh compare'
+require_s3_repro_bullet_fact bullet-compare-flags '--rounds 1 --warmup-seconds 0.2 --measure-seconds 1.0'
+require_s3_repro_bullet_fact bullet-compare-out '--out bench/results/client-investigation/compare'
+s3_repro_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh'
+s3_repro_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$s3_repro_shape_cmd" || true)"
+if [ "${s3_repro_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-s3: client-investigation-shape command in Reproducing appears %s times, expected exactly 1\n' "${s3_repro_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-s3: client investigation timing/profile/compare and shape commands and report pointer present in Reproducing advisory bullet\n'
+fi
+
+group_fail=0
+if s3_guard_section_process_vocab "$doc"; then
+  printf 'FAIL guards-s3: process vocabulary in client investigation section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if s3_guard_section_local_path "$doc"; then
+  printf 'FAIL guards-s3: machine-local path in client investigation section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if s3_guard_section_escape "$doc"; then
+  printf 'FAIL guards-s3: escape artifact in client investigation section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s3: client investigation section clean of process vocabulary, local paths, and escape artifacts\n'
 fi
 
 group_fail=0
@@ -3233,6 +4787,4832 @@ if guard_escape_artifacts "$doc"; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-lh: no forbidden vocabulary, local paths, or escape artifacts\n'
+fi
+
+# --- Recorded workstation development-loop HTTP/2 inline connection overhead measurement ---
+h2io_heading='## Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)'
+h2io_rawop_heading='## Recorded workstation development-loop raw-op pin adoption (LeanIn v0.26.1)'
+h2io_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|slice|reconstruction|ownership)\b'
+}
+h2io_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qE '(/home/|/tmp/)'
+}
+h2io_guard_missing_ratio_units() {
+  local path="$1" section
+  section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  [ -z "$section" ] && return 1
+  ! {
+    printf '%s\n' "$section" | grep -qF -- 'Ir/request = Ir total / 200' &&
+      printf '%s\n' "$section" | grep -qF -- 'alloc Ir/request = alloc Ir / 200'
+  }
+}
+h2io_guard_copied_packages() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline connection overhead measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" |
+    grep -qE 'cp -a bench/\.lake/packages/(leanin|sc_tls)'
+}
+h2io_guard_bare_before_build() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline connection overhead measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" | awk '
+    index($0, "nix develop \"path:$TREE_BEFORE\"") > 0 &&
+    index($0, "lake build bench-serving bench-h2-stage") > 0 &&
+    index($0, "cd \"$TREE_BEFORE\"") == 0 { found = 1 }
+    END { exit !found }
+  '
+}
+
+# --- Same-run affirmative controls for the inline overhead section detectors ---
+h2io_control_tmp="$(mktemp -d)"
+h2io_control_clean="$h2io_control_tmp/clean.md"
+{
+  printf '%s\n' "$h2io_heading"
+  printf '%s\n' 'Ir/request = Ir total / 200'
+  printf '%s\n' 'alloc Ir/request = alloc Ir / 200'
+  printf '%s\n' '(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c '"'"'cd bench && lake build bench-serving bench-h2-stage'"'"')'
+} >"$h2io_control_clean"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-vocab.md"
+printf '\nplanner\n' >>"$h2io_control_tmp/dirty-vocab.md"
+check_absence_control h2io-section-process-vocabulary h2io_guard_section_process_vocab \
+  "$h2io_control_tmp/dirty-vocab.md" "$h2io_control_clean"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-path.md"
+printf '\n/tmp/example\n' >>"$h2io_control_tmp/dirty-path.md"
+check_absence_control h2io-section-local-path h2io_guard_section_local_path \
+  "$h2io_control_tmp/dirty-path.md" "$h2io_control_clean"
+sed 's#alloc Ir/request = alloc Ir / 200#alloc Ir/request = placeholder#' \
+  "$h2io_control_clean" >"$h2io_control_tmp/dirty-ratio.md"
+check_absence_control h2io-section-ratio-units h2io_guard_missing_ratio_units \
+  "$h2io_control_tmp/dirty-ratio.md" "$h2io_control_clean"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-cp-section.md"
+printf '\ncp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"\n' \
+  >>"$h2io_control_tmp/dirty-cp-section.md"
+check_absence_control h2io-scoped-copied-packages-section h2io_guard_copied_packages \
+  "$h2io_control_tmp/dirty-cp-section.md" "$h2io_control_clean"
+{
+  printf '%s\n' "$h2io_heading"
+  printf '%s\n' '- HTTP/2 inline connection overhead measurement (synthetic)'
+  printf '%s\n' '  cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"'
+} >"$h2io_control_tmp/dirty-cp-repro.md"
+check_absence_control h2io-scoped-copied-packages-repro h2io_guard_copied_packages \
+  "$h2io_control_tmp/dirty-cp-repro.md" "$h2io_control_clean"
+h2io_dirty_before_build="nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-build-cwd-section.md"
+printf '\n%s\n' "$h2io_dirty_before_build" >>"$h2io_control_tmp/dirty-build-cwd-section.md"
+check_absence_control h2io-scoped-bare-before-build-section h2io_guard_bare_before_build \
+  "$h2io_control_tmp/dirty-build-cwd-section.md" "$h2io_control_clean"
+{
+  printf '%s\n' "$h2io_heading"
+  printf '%s\n' '- HTTP/2 inline connection overhead measurement (synthetic)'
+  printf '%s\n' "  $h2io_dirty_before_build"
+} >"$h2io_control_tmp/dirty-build-cwd-repro.md"
+check_absence_control h2io-scoped-bare-before-build-repro h2io_guard_bare_before_build \
+  "$h2io_control_tmp/dirty-build-cwd-repro.md" "$h2io_control_clean"
+rm -rf -- "$h2io_control_tmp"
+
+group_fail=0
+h2io_heading_count="$(grep -cxF -- "$h2io_heading" "$doc" || true)"
+if [ "${h2io_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-inline-overhead: new inline overhead heading appears %s times, expected exactly 1\n' "${h2io_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2io_rawop_line="$(awk -v h="$h2io_rawop_heading" '$0 == h {print NR; exit}' "$doc")"
+h2io_line="$(awk -v h="$h2io_heading" '$0 == h {print NR; exit}' "$doc")"
+h2io_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$h2io_rawop_line" ] || [ -z "$h2io_line" ] || [ -z "$h2io_repro_line" ]; then
+  printf 'FAIL headings-inline-overhead: required headings missing for line order (raw-op v0.26.1, inline overhead, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$h2io_rawop_line" -lt "$h2io_line" ] && [ "$h2io_line" -lt "$h2io_repro_line" ]; }; then
+  printf 'FAIL headings-inline-overhead: new inline overhead heading line order invalid (raw-op %s, inline overhead %s, Reproducing %s)\n' "$h2io_rawop_line" "$h2io_line" "$h2io_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A recorded workstation development-loop HTTP/2 inline connection overhead measurement at LeanIn `v0.26.1`'; then
+  printf 'FAIL headings-inline-overhead: intro paragraph mention of the inline connection overhead measurement missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- '**Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**'; then
+  printf 'FAIL headings-inline-overhead: intro paragraph section pointer missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-inline-overhead: new inline overhead heading, intro mention, and Reproducing order present\n'
+fi
+
+h2io_section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+h2io_flat="$(printf '%s\n' "$h2io_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+h2io_repro_bullet="$(printf '%s\n' "$repro_section" | awk '/^- HTTP\/2 inline connection overhead measurement \(/ {on=1; print; next} on && /^- / {exit} on')"
+group_fail=0
+if [ -z "$h2io_section" ]; then
+  printf 'FAIL inline-overhead-facts: inline connection overhead section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2io_fact() {
+  if ! printf '%s' "$h2io_flat" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2io_fact before-commit 'a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_fact after-commit '56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_fact after-commits '(commits `075d3ae`, `41e1d61`, and `56ed238`)'
+require_h2io_fact harness-commit '2c0363cada3ab8d76b7ae00bdb5b0b0e9b3e1cd5'
+require_h2io_fact leanin-tag 'LeanIn `v0.26.1`'
+require_h2io_fact leanin-pin '9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_fact sctls-tag '`sc_tls` `v0.8.0`'
+require_h2io_fact sctls-pin '766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_fact docs-after-production 'Documentation edits were made only after the measured production commit'
+require_h2io_fact history-preserved 'All earlier sections above are preserved as history and unchanged.'
+require_h2io_fact owner-lane-actions 'owner-lane synchronous work performed in step in the compiled connection machine'
+require_h2io_fact owner-lane-actions-list '`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`, `publishStreamIO`, inline work consumption, and failure bookkeeping'
+require_h2io_fact direct-read-inline "direct-read inline connection loop, where \`.inline\` reads directly through \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its reader child and event channel"
+require_h2io_fact lazy-cursor 'lazy inline request-body cursor and copy reductions'
+require_h2io_fact lazy-bodyless 'bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
+require_h2io_fact lazy-head-index 'the consumption queue advances by a head index without array copies'
+require_h2io_fact lazy-buffer-copies 'buffer append/drop avoid copies when the buffer is empty or wholly consumed'
+require_h2io_fact stage-counters 'The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts.'
+require_h2io_fact stage-inline-zero 'Every inline request sample reports `spawns=0` and `channel=0`'
+require_h2io_fact stage-mailbox-spawns '`.mailbox` request sample reports `spawns>=1`'
+require_h2io_fact retained-blocking-pool "retained response path still sends every response body source through the route's blocking-pool hop"
+require_h2io_fact retained-commit-stop 'LeanIn `v0.26.1`'"'"'s foreign `commitStop` stop registration and carrier wake'
+require_h2io_fact retained-no-probe 'no public owner-origin await or restart-free handler probe exists at that pin'
+require_h2io_fact scope-command 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c'
+require_h2io_fact scope-cgroup 'mandatory user cgroup scope with `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%`'
+require_h2io_fact scope-nproc 'scope reported `nproc=4` and caps total CPU at 4 cores'
+require_h2io_fact host-nproc-all '32 CPUs (`nproc_all=32`)'
+require_h2io_fact host-cpu 'AMD Ryzen 9 7950X3D 16-Core Processor'
+require_h2io_fact host-governor 'governor `performance`'
+require_h2io_fact host-uname '`uname=Linux 6.18.68`'
+require_h2io_fact host-name 'host `guanyin`'
+require_h2io_fact host-cpus-allowed '`cpus_allowed_list=0-31`'
+require_h2io_fact host-omp '`OMP_NUM_THREADS=unset`'
+require_h2io_fact host-lean-threads '`LEAN_NUM_THREADS=unset`'
+require_h2io_fact host-clk '`clk_tck=100`'
+require_h2io_fact lean-version 'Lean `4.35.0` commit `eb6cafb7`'
+require_h2io_fact h2load-version '`h2load nghttp2/1.70.0`'
+require_h2io_fact valgrind-version '`valgrind-3.27.1`'
+require_h2io_fact node-version '`node_version=v24.21.0`'
+require_h2io_fact loopback 'loopback `127.0.0.1`'
+require_h2io_fact fixed-body 'fixed 200-byte `bench-serving` response body'
+require_h2io_fact caveat-workstation 'workstation development-loop baselines'
+require_h2io_fact caveat-values 'values are recorded, never asserted'
+require_h2io_fact caveat-shared-load 'host load is shared and recorded per row'
+require_h2io_fact caveat-reference 'canonical figures come from the leased reference gcloud instance'
+require_h2io_fact values-never-asserted 'Values are recorded and never asserted.'
+require_h2io_fact retained-limitations 'Retained limitations: awaited handler, blocking-pool response prefetch, and LeanIn internal `sendAsync`/`recvWith?` stop settlements still go through LeanIn v0.26.1 pinned route awaits (foreign `commitStop`)'
+require_h2io_fact cadence 'Cadence: re-measure this section whenever the inline HTTP/2 connection/delivery path, the LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance replaces these workstation development-loop baselines as the canonical figures.'
+require_h2io_fact no-causal 'no causal throughput claim beyond the deterministic callgrind/topology/row observations is made'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-facts: inline overhead section construction, host, code-state, limits, and cadence facts present\n'
+fi
+
+group_fail=0
+require_h2io_section_line() {
+  if ! printf '%s\n' "$h2io_section" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-commands: missing %s in inline overhead section\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2io_section_line tree-temp 'TREE_BEFORE="$(mktemp -d)"'
+require_h2io_section_line archive 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+require_h2io_section_line lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2io_section_line lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2io_section_line checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')"
+require_h2io_section_line build-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'"
+require_h2io_section_line callgrind-driver 'bench/scripts/run-h2-callgrind.sh'
+require_h2io_section_line callgrind-arm-shared '--arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_section_line callgrind-arm-inline '--arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_section_line callgrind-out-before '--out bench/results/h2c-callgrind-before'
+require_h2io_section_line callgrind-out-after '--out bench/results/h2c-callgrind-after'
+require_h2io_section_line callgrind-server-before '--server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_section_line callgrind-server-after '--server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_section_line stage-driver 'bench/scripts/run-stage-decomposition.sh'
+require_h2io_section_line stage-mode-inline '--mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_section_line stage-mode-shared '--mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_section_line stage-mode-serve '--mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_section_line stage-out-before '--out bench/results/h2c-stage-before'
+require_h2io_section_line stage-out-after '--out bench/results/h2c-stage-after'
+require_h2io_section_line stage-git-before '--git-head a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_section_line stage-git-after '--git-head 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_section_line scaling-driver 'bench/scripts/run-shared-scaling.sh'
+require_h2io_section_line scaling-arms '--arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8'
+require_h2io_section_line scaling-window '--rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8'
+require_h2io_section_line scaling-server-a '--server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"'
+require_h2io_section_line scaling-server-b '--server-b "$PWD/bench/.lake/build/bin/bench-serving"'
+require_h2io_section_line scaling-git-a '--git-head-a a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_section_line scaling-git-b '--git-head-b 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_section_line scaling-leanin-a '--leanin-a 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line scaling-leanin-b '--leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line scaling-out '--out bench/results/h2c-shared-scaling-paired'
+require_h2io_section_line shape-inline-overhead 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh'
+require_h2io_section_line shape-shared-scaling 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh'
+require_h2io_section_line shape-h2-callgrind 'nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh'
+require_h2io_section_line shape-performance-doc 'nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh'
+require_h2io_section_line raw-callgrind-before-shared 'bench/results/h2c-callgrind-before/callgrind.h2-shared.out'
+require_h2io_section_line raw-callgrind-before-inline 'bench/results/h2c-callgrind-before/callgrind.h2-inline.out'
+require_h2io_section_line raw-callgrind-after-shared 'bench/results/h2c-callgrind-after/callgrind.h2-shared.out'
+require_h2io_section_line raw-callgrind-after-inline 'bench/results/h2c-callgrind-after/callgrind.h2-inline.out'
+require_h2io_section_line raw-stage-before 'bench/results/h2c-stage-before/h2-{inline,shared,serve}-pass1.{dump,h2load,analysis.txt,server.txt}'
+require_h2io_section_line raw-stage-after 'bench/results/h2c-stage-after/h2-{inline,shared,serve}-pass1.{dump,h2load,analysis.txt,server.txt}'
+require_h2io_section_line raw-scaling-files 'bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt'
+require_h2io_section_line raw-scaling-metadata 'bench/results/h2c-shared-scaling-paired/metadata.txt'
+h2io_require_prebuild() {
+  local name="$1" text="$2" needle="$3" build_line needle_line
+  build_line="$(printf '%s\n' "$text" | awk -v n="(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')" 'index($0, n) {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$text" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL inline-overhead-commands: %s not present before lake build bench-serving bench-h2-stage in section\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2io_require_prebuild tree-temp "$h2io_section" 'TREE_BEFORE="$(mktemp -d)"'
+h2io_require_prebuild archive "$h2io_section" 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+h2io_require_prebuild lake-update-before "$h2io_section" "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2io_require_prebuild lake-update-after "$h2io_section" "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2io_require_prebuild checkout-before-leanin "$h2io_section" 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild checkout-before-sctls "$h2io_section" 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_require_prebuild checkout-after-leanin "$h2io_section" 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild checkout-after-sctls "$h2io_section" 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_require_prebuild verify-before-leanin "$h2io_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild verify-before-sctls "$h2io_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_require_prebuild verify-after-leanin "$h2io_section" 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild verify-after-sctls "$h2io_section" 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-commands: inline overhead section commands, materialization order, shape commands, and raw paths present\n'
+fi
+
+group_fail=0
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- HTTP/2 inline connection overhead measurement ('; then
+  printf 'FAIL reproducing-inline-overhead: inline overhead measurement bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+h2io_repro_new_line="$(printf '%s\n' "$repro_section" | grep -nF -- '- HTTP/2 inline connection overhead measurement (' | head -n 1 | cut -d: -f1)"
+h2io_repro_prev_line="$(printf '%s\n' "$repro_section" | grep -nF -- 'nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh' | head -n 1 | cut -d: -f1)"
+if [ -z "$h2io_repro_new_line" ] || [ -z "$h2io_repro_prev_line" ] || [ "$h2io_repro_new_line" -le "$h2io_repro_prev_line" ]; then
+  printf 'FAIL reproducing-inline-overhead: new bullet is not appended after the existing Reproducing body\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2io_repro_bullet_fact() {
+  if ! printf '%s\n' "$h2io_repro_bullet" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-inline-overhead: missing %s in inline overhead Reproducing bullet\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2io_repro_bullet_fact tree-temp 'TREE_BEFORE="$(mktemp -d)"'
+require_h2io_repro_bullet_fact archive 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+require_h2io_repro_bullet_fact lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2io_repro_bullet_fact lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2io_repro_bullet_fact checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_repro_bullet_fact checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_repro_bullet_fact build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')"
+require_h2io_repro_bullet_fact build-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'"
+require_h2io_repro_bullet_fact callgrind-driver 'bench/scripts/run-h2-callgrind.sh'
+require_h2io_repro_bullet_fact callgrind-arm-shared '--arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_repro_bullet_fact callgrind-arm-inline '--arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_repro_bullet_fact callgrind-out-before '--out bench/results/h2c-callgrind-before'
+require_h2io_repro_bullet_fact callgrind-out-after '--out bench/results/h2c-callgrind-after'
+require_h2io_repro_bullet_fact callgrind-server-before '--server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_repro_bullet_fact callgrind-server-after '--server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_repro_bullet_fact stage-driver 'bench/scripts/run-stage-decomposition.sh'
+require_h2io_repro_bullet_fact stage-mode-inline '--mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_repro_bullet_fact stage-mode-shared '--mode h2-carrier-group-pinned-streaming-inline --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_repro_bullet_fact stage-mode-serve '--mode h2-carrier-group-pinned-streaming --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_repro_bullet_fact stage-out-before '--out bench/results/h2c-stage-before'
+require_h2io_repro_bullet_fact stage-out-after '--out bench/results/h2c-stage-after'
+require_h2io_repro_bullet_fact stage-git-before '--git-head a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_repro_bullet_fact stage-git-after '--git-head 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_repro_bullet_fact scaling-driver 'bench/scripts/run-shared-scaling.sh'
+require_h2io_repro_bullet_fact scaling-arms '--arms h2-carrier-group-pinned-streaming-inline-1,h2-carrier-group-pinned-streaming-inline-2,h2-carrier-group-pinned-streaming-inline-4,h2-carrier-group-pinned-streaming-inline-8'
+require_h2io_repro_bullet_fact scaling-window '--rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8'
+require_h2io_repro_bullet_fact scaling-server-a '--server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"'
+require_h2io_repro_bullet_fact scaling-server-b '--server-b "$PWD/bench/.lake/build/bin/bench-serving"'
+require_h2io_repro_bullet_fact scaling-git-a '--git-head-a a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_repro_bullet_fact scaling-git-b '--git-head-b 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_repro_bullet_fact scaling-leanin-a '--leanin-a 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact scaling-leanin-b '--leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact scaling-out '--out bench/results/h2c-shared-scaling-paired'
+require_h2io_repro_bullet_fact shape-inline-overhead 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh'
+h2io_repro_require_prebuild() {
+  local name="$1" needle="$2" build_line needle_line
+  build_line="$(printf '%s\n' "$h2io_repro_bullet" | awk -v n="(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')" 'index($0, n) {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$h2io_repro_bullet" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL reproducing-inline-overhead: %s not present before lake build bench-serving bench-h2-stage in bullet\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2io_repro_require_prebuild tree-temp 'TREE_BEFORE="$(mktemp -d)"'
+h2io_repro_require_prebuild archive 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+h2io_repro_require_prebuild lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2io_repro_require_prebuild lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2io_repro_require_prebuild checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_repro_require_prebuild checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_repro_require_prebuild checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_repro_require_prebuild checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-inline-overhead: inline overhead materialization, commands, and shape command appended in Reproducing\n'
+fi
+
+group_fail=0
+h2io_summary_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Arm \| Side \| Ir total \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_summary_table" ]; then
+  printf 'FAIL inline-overhead-tables: callgrind summary table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_summary_table" | grep -qF -- '| Arm | Side | Ir total | Ir/req | Alloc calls | Alloc Ir | Alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: callgrind summary table header or unit cells missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_summary_table" | grep -qF -- '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'; then
+    printf 'FAIL inline-overhead-tables: callgrind summary table delimiter missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  for label in \
+    '| `h2-shared` | before |' \
+    '| `h2-shared` | after |' \
+    '| `h2-inline` | before |' \
+    '| `h2-inline` | after |'; do
+    h2io_row="$(printf '%s\n' "$h2io_summary_table" | grep -F -- "$label" | head -n 1)"
+    if [ -z "$h2io_row" ]; then
+      printf 'FAIL inline-overhead-tables: summary row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    elif ! printf '%s' "$h2io_row" | grep -qF -- '| Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |'; then
+      printf 'FAIL inline-overhead-tables: summary row missing row-local ratio unit cells for %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+if ! printf '%s' "$h2io_flat" | grep -qF -- '`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`.'; then
+  printf 'FAIL inline-overhead-tables: ratio prose definition missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$h2io_flat" | grep -qF -- 'every row'"'"'s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`'; then
+  printf 'FAIL inline-overhead-tables: row-local ratio prose relation missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$h2io_flat" | grep -qF -- '`(after - before) / before * 100%`, rounded to two decimal places'; then
+  printf 'FAIL inline-overhead-tables: delta construction prose missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+
+h2io_category_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Arm \| Side \| http Ir \(share\) \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_category_table" ]; then
+  printf 'FAIL inline-overhead-tables: category table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_category_table" | grep -qF -- '| Arm | Side | http Ir (share) | runtime Ir (share) | alloc Ir (share) | system Ir (share) | other Ir (share) | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: category table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_category_table" | grep -qF -- '| category Ir and share = category Ir / total Ir of the same run |'; then
+    printf 'FAIL inline-overhead-tables: category table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_symbol_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Symbol \| Before calls \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_symbol_table" ]; then
+  printf 'FAIL inline-overhead-tables: deterministic symbol table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_symbol_table" | grep -qF -- '| Symbol | Before calls | After calls | Before self Ir | After self Ir | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: deterministic symbol table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_symbol_table" | grep -qF -- '| call records targeting the symbol; self Ir of the same symbol |'; then
+    printf 'FAIL inline-overhead-tables: deterministic symbol table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  for label in \
+    '| `Executor.onStopItem` (all variants) |' \
+    '| `Executor.commitStopItemCore` (all variants) |' \
+    '| `PinnedConn.pinnedAwaitOp` (all variants) |' \
+    '| `Executor.removeStopHook` (all variants) |' \
+    '| `PinnedConn.sendAsyncCore` |' \
+    '| `PinnedConn.recvWith?` |'; do
+    if ! printf '%s\n' "$h2io_symbol_table" | grep -qF -- "$label"; then
+      printf 'FAIL inline-overhead-tables: deterministic symbol row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+
+h2io_stage_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Mode \| Stage \| Before p50 \(us\) \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_stage_table" ]; then
+  printf 'FAIL inline-overhead-tables: stage p50 table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_stage_table" | grep -qF -- '| Mode | Stage | Before p50 (us) | After p50 (us) | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: stage p50 table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_stage_table" | grep -qF -- '| p50 in microseconds (us) from the stage record timestamps |'; then
+    printf 'FAIL inline-overhead-tables: stage p50 table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  h2io_stage_rows=0
+  while IFS= read -r label; do
+    [ -z "$label" ] && continue
+    h2io_stage_rows=$((h2io_stage_rows + 1))
+    if ! printf '%s\n' "$h2io_stage_table" | grep -qF -- "$label"; then
+      printf 'FAIL inline-overhead-tables: stage p50 row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done <<'EOF'
+| `h2-inline` | route-span |
+| `h2-inline` | response-encode->write-complete |
+| `h2-inline` | read->decode |
+| `h2-inline` | stream-open->handler-start |
+| `h2-inline` | handler-start->done |
+| `h2-inline` | handler-done->response-encode |
+| `h2-inline` | decode->stream-open |
+| `h2-inline` | connection-setup |
+| `h2-shared` | route-span |
+| `h2-shared` | response-encode->write-complete |
+| `h2-shared` | read->decode |
+| `h2-shared` | stream-open->handler-start |
+| `h2-shared` | handler-start->done |
+| `h2-shared` | handler-done->response-encode |
+| `h2-shared` | decode->stream-open |
+| `h2-shared` | connection-setup |
+| `h2-serve` (mailbox control) | route-span |
+| `h2-serve` (mailbox control) | response-encode->write-complete |
+| `h2-serve` (mailbox control) | read->decode |
+| `h2-serve` (mailbox control) | stream-open->handler-start |
+| `h2-serve` (mailbox control) | handler-start->done |
+| `h2-serve` (mailbox control) | handler-done->response-encode |
+| `h2-serve` (mailbox control) | decode->stream-open |
+| `h2-serve` (mailbox control) | connection-setup |
+EOF
+  if [ "$h2io_stage_rows" -ne 24 ]; then
+    printf 'FAIL inline-overhead-tables: stage p50 row shape invalid\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_crossings_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Mode \| Counter \| Before mean \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_crossings_table" ]; then
+  printf 'FAIL inline-overhead-tables: crossings table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s' "$h2io_flat" | grep -qF -- 'Crossings (mean; min and max recorded where printed)'; then
+    printf 'FAIL inline-overhead-tables: crossings narrative missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_crossings_table" | grep -qF -- '| Mode | Counter | Before mean | After mean | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: crossings table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_crossings_table" | grep -qF -- '| mean over the 400 sampled requests |'; then
+    printf 'FAIL inline-overhead-tables: crossings table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_scaling_fence="$(printf '%s\n' "$h2io_section" | awk '/^```text$/ {on=1; next} on && /^```$/ {exit} on')"
+h2io_pair_total="$(printf '%s\n' "$h2io_scaling_fence" | grep -c . || true)"
+h2io_pair_count="$(printf '%s\n' "$h2io_scaling_fence" | grep -c '^scaling-pair round=' || true)"
+if [ -z "$h2io_scaling_fence" ] || [ "${h2io_pair_total:-0}" -ne 24 ] || [ "${h2io_pair_count:-0}" -ne 24 ]; then
+  printf 'FAIL inline-overhead-tables: scaling-pair text fence row shape invalid (total %s, scaling-pair %s, expected 24 each)\n' "${h2io_pair_total:-0}" "${h2io_pair_count:-0}" >&2
+  fail=1
+  group_fail=1
+else
+  h2io_pair_bad="$(printf '%s\n' "$h2io_scaling_fence" | awk '
+    BEGIN {
+      n = split("arm route mode topology placement handler_contract protocol workers acceptors url_port req_s p50 p99 completed failed errored timeout wall_s h2load_finished_s warmup_s measure_s server_cpu_s client_cpu_s load_before load_after server_connections client_connections", keys, " ")
+      bad = 0
+    }
+    {
+      if ($1 != "scaling-pair" || $2 !~ /^round=[^ ]+$/) {
+        print "bad prefix: " $0
+        bad = 1
+      }
+      for (i = 1; i <= n; i++) {
+        if ($0 !~ ("(^|[ \t])" keys[i] "=[^ \t]+")) {
+          print "missing " keys[i] " in " $0
+          bad = 1
+        }
+      }
+      if ($0 !~ /(^|[ \t])side=(A|B)([ \t]|$)/) {
+        print "missing side=A|B in " $0
+        bad = 1
+      }
+    }
+    END { exit bad }
+  ' || true)"
+  if [ -n "$h2io_pair_bad" ]; then
+    printf 'FAIL inline-overhead-tables: scaling-pair row shape invalid: %s\n' "$h2io_pair_bad" >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_medians_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Arm \| Side \| req\/s median / {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_medians_table" ]; then
+  printf 'FAIL inline-overhead-tables: medians table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_medians_table" | grep -qF -- '| Arm | Side | req/s median (min-max) | p50 median (min-max ms) | p99 median (min-max ms) | server CPU s median (min-max) | Delta vs A | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: medians table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_medians_table" | grep -qF -- '3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100%'; then
+    printf 'FAIL inline-overhead-tables: medians table unit and construction cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  for label in \
+    '| `h2-shared-1` | A before |' \
+    '| `h2-shared-1` | B after |' \
+    '| `h2-shared-2` | A before |' \
+    '| `h2-shared-2` | B after |' \
+    '| `h2-shared-4` | A before |' \
+    '| `h2-shared-4` | B after |' \
+    '| `h2-shared-8` | A before |' \
+    '| `h2-shared-8` | B after |'; do
+    if ! printf '%s\n' "$h2io_medians_table" | grep -qF -- "$label"; then
+      printf 'FAIL inline-overhead-tables: medians row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-tables: inline overhead callgrind, category, symbol, stage, crossings, scaling, and medians table shapes present\n'
+fi
+
+group_fail=0
+if h2io_guard_section_process_vocab "$doc"; then
+  printf 'FAIL guards-inline-overhead: process vocabulary in inline overhead section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2io_guard_section_local_path "$doc"; then
+  printf 'FAIL guards-inline-overhead: machine-local path in inline overhead section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2io_guard_missing_ratio_units "$doc"; then
+  printf 'FAIL guards-inline-overhead: inline overhead section missing row-local ratio unit and construction cells\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-inline-overhead: inline overhead section clean of process vocabulary and local paths with ratio unit cells present\n'
+fi
+
+group_fail=0
+if h2io_guard_copied_packages "$doc"; then
+  printf 'FAIL guards-inline-overhead-copy: copied bench/.lake package step in inline overhead section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-inline-overhead-copy: no copied bench/.lake package step in inline overhead section or Reproducing bullet\n'
+fi
+
+group_fail=0
+if h2io_guard_bare_before_build "$doc"; then
+  printf 'FAIL guards-inline-overhead-cwd: before-tree build lacks TREE_BEFORE cwd in inline overhead section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-inline-overhead-cwd: before-tree build uses TREE_BEFORE cwd in inline overhead section and Reproducing bullet\n'
+fi
+
+# --- Client scaling and cluster anchors (LeanIn v0.26.1) ---
+s4_heading='## Client scaling and cluster anchors (LeanIn v0.26.1)'
+s4_row_group_headings='### core-h1-maxconn (16 rows)
+### core-h2-conc (16 rows)
+### core-bodyless-r2 (16 rows)
+### standalone-originpool-h1 (8 rows)
+### standalone-originpool-h2 (4 rows)
+### std-h1 (2 rows)
+### controls (28 rows)
+### node-all (10 rows)
+### hyper-all (16 rows)
+### handshake-h1-cold (7 rows)
+### handshake-h1-reuse (7 rows)
+### handshake-h2-cold (6 rows)
+### handshake-h2-reuse (6 rows)
+### workloads-h1 (12 rows)
+### workloads-h2-small (6 rows)
+### workloads-h2-upload-c1 (2 rows)
+### workloads-h2-upload-anchors (4 rows)
+### workloads-h2-streaming (5 rows)
+### workloads-h2-subscription (5 rows)
+### duplex-anchors (4 rows)
+### duplex-interpreted-leanin (3 rows)
+### backpressure-leanin-h1 (3 rows)
+### backpressure-leanin-h2 (1 rows)
+### backpressure-anchors-fast (6 rows)'
+
+s4_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+s4_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+s4_guard_section_escape() {
+  local path="$1"
+  awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qF -e '\u2014' -e '\u2192'
+}
+
+# Same-run synthetic section controls for the new section-scoped guards.
+s4_control_tmp="$(mktemp -d)"
+s4_control_clean="$s4_control_tmp/clean.md"
+printf '%s\n' "$s4_heading" '' 'Clean section text.' >"$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-vocab.md"
+printf '\nplanner\n' >>"$s4_control_tmp/dirty-vocab.md"
+check_absence_control s4-section-process-vocabulary s4_guard_section_process_vocab \
+  "$s4_control_tmp/dirty-vocab.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-home.md"
+printf '\n/home/maren/example\n' >>"$s4_control_tmp/dirty-home.md"
+check_absence_control s4-section-local-home s4_guard_section_local_path \
+  "$s4_control_tmp/dirty-home.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-dag.md"
+printf '\ndag-v023\n' >>"$s4_control_tmp/dirty-dag.md"
+check_absence_control s4-section-dag-v023 s4_guard_section_local_path \
+  "$s4_control_tmp/dirty-dag.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-scratch.md"
+printf '\nscratch/example\n' >>"$s4_control_tmp/dirty-scratch.md"
+check_absence_control s4-section-scratch s4_guard_section_local_path \
+  "$s4_control_tmp/dirty-scratch.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-escape-u2014.md"
+printf '%s\n' '\u2014' >>"$s4_control_tmp/dirty-escape-u2014.md"
+check_absence_control s4-section-escape-u2014 s4_guard_section_escape \
+  "$s4_control_tmp/dirty-escape-u2014.md" "$s4_control_clean"
+cp -- "$s4_control_clean" "$s4_control_tmp/dirty-escape-u2192.md"
+printf '%s\n' '\u2192' >>"$s4_control_tmp/dirty-escape-u2192.md"
+check_absence_control s4-section-escape-u2192 s4_guard_section_escape \
+  "$s4_control_tmp/dirty-escape-u2192.md" "$s4_control_clean"
+rm -rf -- "$s4_control_tmp"
+if [ "$control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: client scaling section detector control failed\n' >&2
+  exit 1
+fi
+
+group_fail=0
+s4_heading_count="$(grep -cxF -- "$s4_heading" "$doc" || true)"
+if [ "${s4_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s4: client scaling heading appears %s times, expected exactly 1\n' "${s4_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s4_focused_line="$(awk -v h='## Focused client performance harness' '$0 == h {print NR; exit}' "$doc")"
+s4_investigation_line="$(awk -v h='## Client facade per-request performance investigation (LeanIn v0.26.1)' '$0 == h {print NR; exit}' "$doc")"
+s4_line="$(awk -v h="$s4_heading" '$0 == h {print NR; exit}' "$doc")"
+s4_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s4_focused_line" ] || [ -z "$s4_investigation_line" ] || [ -z "$s4_line" ] || [ -z "$s4_repro_line" ]; then
+  printf 'FAIL headings-s4: required headings missing for line order (focused client harness, client investigation, client scaling, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s4_focused_line" -lt "$s4_investigation_line" ] && [ "$s4_investigation_line" -lt "$s4_line" ] && [ "$s4_line" -lt "$s4_repro_line" ]; }; then
+  printf 'FAIL headings-s4: heading line order invalid (focused client harness %s, client investigation %s, client scaling %s, Reproducing %s)\n' \
+    "$s4_focused_line" "$s4_investigation_line" "$s4_line" "$s4_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A recorded workstation development-loop client scaling and cluster-anchor campaign at LeanIn `v0.26.1`, covering per-worker client scaling, `maxConnections` and HTTP/2 concurrency sweeps, standalone and origin-pool comparisons, `TransportStd.Client`, Node cluster and hyper runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded backpressure, is recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is `bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet.'; then
+  printf 'FAIL headings-s4: opening intro pointer sentence missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s4: client scaling heading present once in required line order with opening pointer\n'
+fi
+
+s4_section="$(awk -v h="$s4_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+s4_flat="$(printf '%s\n' "$s4_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL headings-s4-sub: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  s4_prev_sub_line=0
+  for s4_sub in \
+    '### Host, toolchain, topology, and construction' \
+    '### Harness, backends, row families, and options' \
+    '### Commands' \
+    '### Recorded rows (campaign-s2b)' \
+    '### Analysis and decision' \
+    '### Reference-instance rows (pending)' \
+    '### Cadence'; do
+    s4_sub_count="$(printf '%s\n' "$s4_section" | grep -cxF -- "$s4_sub" || true)"
+    if [ "${s4_sub_count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-s4-sub: subheading %s appears %s times in section, expected exactly 1\n' "$s4_sub" "${s4_sub_count:-0}" >&2
+      fail=1
+      group_fail=1
+    fi
+    s4_sub_line="$(printf '%s\n' "$s4_section" | awk -v h="$s4_sub" '$0 == h {print NR; exit}')"
+    if [ -n "$s4_sub_line" ]; then
+      if [ "$s4_sub_line" -le "$s4_prev_sub_line" ]; then
+        printf 'FAIL headings-s4-sub: subheading %s out of recorded order\n' "$s4_sub" >&2
+        fail=1
+        group_fail=1
+      fi
+      s4_prev_sub_line="$s4_sub_line"
+    fi
+  done
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s4-sub: all client scaling section subheadings present once in recorded order\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL headings-s4-groups: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  s4_recorded_line="$(printf '%s\n' "$s4_section" | awk -v h='### Recorded rows (campaign-s2b)' '$0 == h {print NR; exit}')"
+  s4_analysis_line="$(printf '%s\n' "$s4_section" | awk -v h='### Analysis and decision' '$0 == h {print NR; exit}')"
+  s4_group_like_count="$(printf '%s\n' "$s4_section" | grep -cE '^### .* \([0-9]+ rows\)$' || true)"
+  if [ "${s4_group_like_count:-0}" -ne 24 ]; then
+    printf 'FAIL headings-s4-groups: row-group-like headings appear %s times in section, expected 24\n' "${s4_group_like_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  s4_prev_group_line="$s4_recorded_line"
+  while IFS= read -r s4_row_heading; do
+    [ -z "$s4_row_heading" ] && continue
+    s4_group_count="$(printf '%s\n' "$s4_section" | grep -cxF -- "$s4_row_heading" || true)"
+    if [ "${s4_group_count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-s4-groups: row-group heading %s appears %s times in section, expected exactly 1\n' "$s4_row_heading" "${s4_group_count:-0}" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    s4_group_line="$(printf '%s\n' "$s4_section" | awk -v h="$s4_row_heading" '$0 == h {print NR; exit}')"
+    if [ -z "$s4_group_line" ] || [ -z "$s4_prev_group_line" ] || [ -z "$s4_analysis_line" ] ||
+      [ "$s4_group_line" -le "$s4_prev_group_line" ] || [ "$s4_group_line" -ge "$s4_analysis_line" ]; then
+      printf 'FAIL headings-s4-groups: row-group heading %s out of recorded order between Recorded rows and Analysis and decision\n' "$s4_row_heading" >&2
+      fail=1
+      group_fail=1
+    fi
+    s4_prev_group_line="$s4_group_line"
+  done <<<"$s4_row_group_headings"
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s4-groups: all 24 row-group headings present once in recorded order between Recorded rows and Analysis and decision\n'
+fi
+
+require_s4_fact() {
+  if ! printf '%s' "$s4_flat" | grep -qF -- "$3"; then
+    printf 'FAIL %s: missing %s\n' "$1" "$2" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-scope: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-scope scope-rows 'All rows are same-host loopback workstation development-loop measurements under the mandated `6G`/`400%` scope; no reference-instance rows are recorded here and no row is a canonical reference figure.'
+  require_s4_fact s4-facts-scope scope-never 'Every recorded value is quoted as printed and never asserted by a contract.'
+  require_s4_fact s4-facts-scope scope-raw 'Raw campaign outputs stay untracked under `bench/results/client-scaling/`; the rows below are copied from the raw `cscale` lines under `bench/results/client-scaling/campaign-s2b/`.'
+  require_s4_fact s4-facts-scope host-topology 'Host `guanyin`, kernel `6.18.68`, `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, governor `performance`; `lscpu` reports `32` CPUs, `32` online (`0-31`), `2` threads per core, `16` cores per socket, `1` socket, `1` NUMA node; RAM `127907` MB total (`MemTotal` 130977068 kB in the raw metadata) and `100753` MB available at the start of the core run; `Cpus_allowed_list` `0-31`.'
+  require_s4_fact s4-facts-scope quota 'The campaign ran inside the mandated systemd scope `CPUQuota=400%` (`cpu.max` `400000/100000`), so `nproc=4`, `nproc --all=32`, `nproc_usable=4`, and `usable_cpus=4`; `usable_cpu_disclosure` records `nproc=4;nproc_all=32;affinity_count=32;cpu_quota=400000/100000;usable_cpus=4`.'
+  require_s4_fact s4-facts-scope threads-env 'Thread environment variables `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` were unset.'
+  require_s4_fact s4-facts-scope pinning 'CPU pinning used `--server-cpus 24 --client-cpus 25-28` (`pinning=server=24;client=25-28`)'
+  require_s4_fact s4-facts-scope toolchain 'Toolchain observed in metadata: Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, hyper `1.13.1`, tokio `1.54.2`, Lean `4.35.0` commit `eb6cafb7`, LeanIn `v0.26.1` at `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`, and sc_tls `v0.8.0` at `766d720d0cc55416b634772b192f807265c2e6c2`.'
+  require_s4_fact s4-facts-scope git-head '`git_head=24703a380717ec249cf6730837ca33b8a3f91317`'
+  require_s4_fact s4-facts-scope windows 'Windows: warmup `0.3` s and measure `1.0` s for the core, handshake, workload, duplex, and anchor selections; delegated LeanIn/Std backpressure used `0.3` s warmup and `0.5` s measure; the fast anchor backpressure selection used `0.2` s warmup and `0.5` s measure. Connection sampling interval was `50` ms.'
+  require_s4_fact s4-facts-scope load 'representative values around `14-26`, with the separate Node selection reaching `48.98` and the delegated backpressure h1 selection reaching `33.84`'
+  require_s4_fact s4-facts-scope loopback-caveat 'The same-host loopback caveat applies: client and peer share one host, kernel, loopback path, and quota, so rows measure the combined pair rather than a remote network path.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-scope: scope, host, topology, toolchain, windows, load, and loopback facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-harness: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-harness orchestrator '`bench/scripts/run-client-scaling.sh` is the campaign orchestrator. It validates declared arms, protocols, workloads, sweeps, and options before any build or process start, starts one fresh `anchor-hyper` loopback peer per row, observes client/server CPU and connection counts, and emits fixed-order row families.'
+  require_s4_fact s4-facts-harness arms33 'Its default declaration has `33` arms: LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`, `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`, `hyper-h2-multi-t1/t2/t4/t8`.'
+  require_s4_fact s4-facts-harness workloads 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, and `backpressure`.'
+  require_s4_fact s4-facts-harness options 'Options are `--arm`/`--arms`, `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`, `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`, `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`, `--measure-seconds`, `--rounds`, `--server-cpus`, `--client-cpus`, `--out`, `--no-build`, `--native`/`--execution native|interpreted`, `--observe-interval-ms`, and `-h`/`--help`.'
+  require_s4_fact s4-facts-harness cscale-meta-keys '- `cscale-meta` has `53` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction caveat`.'
+  require_s4_fact s4-facts-harness cscale-keys '- `cscale` has `46` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row`; LeanIn HTTP/2 delegated backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `source_row`.'
+  require_s4_fact s4-facts-harness cscale-child-keys '- `cscale-child` has `24` keys in fixed order: `round arm slot pid status connections max_connections m concurrency handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns observed_connections_samples observed_connections_min observed_connections_median observed_connections_max start_offset_ms`.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-harness: harness orchestrator, 33 arms, workloads, options, and 53/46/24-key row families present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-driver: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-driver direct-rows '**Direct LeanIn timing rows** (`lean-client-n1/n2/n4/n8`, `lean-standalone`, `lean-originpool`; `source_harness=client-scaling-leanin-driver`) run the repository'"'"'s `bench/scripts/client-scaling-leanin-driver.lean` directly against the per-row `anchor-hyper` peer.'
+  require_s4_fact s4-facts-driver public-entry 'The driver uses the public `TransportLeanin.Client.Client`, `Standalone`, `OriginPool`, and `Http.*` entry points.'
+  require_s4_fact s4-facts-driver worker-count '`lean-client-n*` constructs one public `Client` on a benchmark-owned executor with `n` worker lanes and distributes the offered concurrency across pinned lanes with `workerCountFor concurrency workers w` (floor/remainder), so each pinned worker lane starts that many concurrent timed loops and the total in-flight offered concurrency equals `--concurrency`; H1 uses per-worker `maxConnections` pools (`connections = workers * effective maxConnections`) and H2 uses one connection per worker (`connections = workers`).'
+  require_s4_fact s4-facts-driver standalone-originpool '`lean-standalone` constructs one public `Standalone` on worker lane `0` and drives all offered concurrency from that owner lane; `lean-originpool` constructs one `OriginPool` and two `Client` handles sharing it on worker lane `0`, both resolving to the shared `(worker, PoolKey)` entry.'
+  require_s4_fact s4-facts-driver handshake 'Handshake `cold` constructs a fresh `Standalone` per operation; `reuse` retains the arm'"'"'s configured client/pool across requests.'
+  require_s4_fact s4-facts-driver workload-validation 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex` (H2), `subscription` (H2), and `handshake` (cold/reuse); responses are validated for status `200`, exact body bytes/chunks, and `Content-Length` when present; `upload` and `duplex` wrap a `BodySource` so `openReader`/`next` call counts and durations are recorded.'
+  require_s4_fact s4-facts-driver duplex-211 'Duplex on `lean-client-n4`/`n8` is refused under the known HTTP/2 duplex receive-cancellation race (issue #211); stable arms are `lean-standalone`, `lean-client-n1`, `lean-client-n2`, and `lean-originpool`.'
+  require_s4_fact s4-facts-driver cpu-driver 'CPU is `driver-window` (`window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s` from `/proc/self/stat` utime+stime ticks, excluding Lean elaboration); optional `--metered` prints a diagnostic `cinv-meter` row.'
+  require_s4_fact s4-facts-driver raw-files 'Direct raw files are `.row/.client.out/.client.err/.peer.out/.peer.err/.connections.samples` (`.row` is the normalized `cinv-timing` line and `.client.out` carries one `cinv-client` row), with no `.source.*`, `.children.row`, `.pidfile`, or `source/` directory.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-driver: direct LeanIn driver, backend, handshake, workload, #211, CPU, and raw-file facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-cache: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-cache cache-path '**Native LeanIn scratch cache:** direct native rows use untracked `bench/results/client-scaling/native-build/leanin/`.'
+  require_s4_fact s4-facts-cache cache-scratch '`Main.lean` is a byte copy of `bench/scripts/client-scaling-leanin-driver.lean`; the harness generates a scratch `lakefile.lean` (`fixedToolchain := true`, path dependency `../../../../../packages/transport-leanin`, `lean_exe cscale_leanin_driver`, `moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]`) and `lake-manifest.json` (transport-leanin, http, sc_tls/leanin pins read from `packages/transport-leanin/lake-manifest.json`), copies `lean-toolchain`, and materializes `.lake/packages/leanin` and `.lake/packages/sc_tls` from the package `.lake/packages` directories verified against the manifest revisions.'
+  require_s4_fact s4-facts-cache cache-provenance 'It writes a 64-hex provenance fingerprint at `.lake/cscale-provenance` and builds `.lake/build/bin/cscale_leanin_driver`.'
+  require_s4_fact s4-facts-cache cache-reuse 'A matching provenance and executable binary reuse the cache without `lake build`.'
+  require_s4_fact s4-facts-cache cache-refusals 'With `--no-build`, direct native rows require matching provenance, an executable binary, and valid materialized dependencies, and otherwise refuse before `--out` creation or peer start with diagnostics including `native driver provenance does not match ... rerun without --no-build`, `native driver binary missing at`, and `missing materialized dependency` / `does not match manifest rev`.'
+  require_s4_fact s4-facts-cache interpreted 'Interpreted rows run the template through `lake env lean --run` and need no native cache.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-cache: native scratch cache, provenance, reuse, and --no-build refusal facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-delegated: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-delegated std-timing '**Delegated `std-standalone` timing rows** call `bench/scripts/run-client-investigation.sh timing [--native]` through its public CLI (`source_harness=run-client-investigation`) and keep `.row/.source.out/.source.err/.peer.out/.peer.err/.connections.samples` plus `source/<row-base>/` (optional `.cinv.row`).'
+  require_s4_fact s4-facts-delegated backpressure '**Delegated LeanIn/Std backpressure rows** call `bench/scripts/run-client-perf.sh --workloads backpressure` with its fixed bounded construction: H1 `max_connections=1` `concurrency=8`; H2 `max_connections=default` `m=8` `concurrency=1`; `pending_limit=64` (`source_harness=run-client-perf`).'
+  require_s4_fact s4-facts-delegated backpressure-prefix 'LeanIn H2 rows carry `handshake=cold` and the suffix `backpressure_prefix_bytes=98304 backpressure_cancel=true`: they validate a `98304`-byte (`96` KiB) response prefix and cancel below the production `1024`-frame response cap and are not a full `256` KiB LeanIn H2 pass; Node and hyper anchors validate the full `256` KiB response.'
+  require_s4_fact s4-facts-delegated node-single '**Node and Node cluster rows:** `node-h1`/`node-h2` run the single-process `bench/anchor-node/client.mjs` (`source_harness=anchor-node-client`).'
+  require_s4_fact s4-facts-delegated node-cluster '`node-{h1,h2}-cluster-cN` run `bench/scripts/node-cluster-client.mjs` (`source_harness=node-cluster-client`), which forks `N` child processes of the existing `bench/anchor-node/client.mjs`, distributes offered concurrency floor/remainder over the processes, and emits one aggregate `cscale` row followed by `N` `cscale-child` rows in slot order `1..N`.'
+  require_s4_fact s4-facts-delegated cluster-aggregate 'Aggregate definitions: `processes=workers=declared_workers=N`, `connections=sum(child connections)`, `concurrency=sum(child concurrency)`, `completed/failed/busy=sum(child)`, `req_s=sum(child req_s)`, `p50_ns`/`p99_ns` are completed-weighted means of child percentiles (`p50_agg=p99_agg=completed_weighted_mean`), and `wall_s=max(child wall_s)`.'
+  require_s4_fact s4-facts-delegated cluster-raw 'Children start independently without a barrier; `start_offset_ms` records each child'"'"'s spawn offset. Raw files are `.row/.children.row/.source.out/.source.err/.peer.out/.peer.err/.pidfile`, with no `.connections.samples`.'
+  require_s4_fact s4-facts-delegated hyper-rows '**Hyper rows** invoke `bench/anchor-hyper --role client` directly (`source_harness=anchor-hyper-client`). Single-runtime arms run `runtime=single` (`workers=1`) including explicit connection pools (`hyper-{h1,h2}-single-c2/c4/c8`); multi-runtime arms run `runtime=multi --tokio-workers N` for `N` in `{1,2,4,8}` with connections matched to thread count by default and `--connections` overriding the declaration.'
+  require_s4_fact s4-facts-delegated anchor-observation 'Anchor rows observe established loopback TCP connections to the peer port from `/proc/net/tcp` and `/proc/net/tcp6` state `01` sampled every `50` ms during the client run with upper median.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, and observation facts present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-connections: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-connections declared-observed '**Declared versus observed connections:** every row carries the declared construction (`workers`, `declared_workers`, `processes`, `clients`, `connections`, `max_connections`, `m`, `concurrency`, `declared_construction`) and externally observed established loopback connections to `peer_port` sampled over the `peer-active`, `client-run`, or `child-run` window as `observed_connections_samples`, `observed_connections_min`, `observed_connections_median`, and `observed_connections_max`.'
+  require_s4_fact s4-facts-connections cluster-inodes 'Node cluster rows sample per-child `/proc/<pid>/fd` socket inodes in `node-cluster-client.mjs`.'
+  require_s4_fact s4-facts-connections leanin-shared 'LeanIn worker threads share one process, so per-worker connection distribution is declared by per-worker construction and externally observed only at process/server total. No data-path relay is used.'
+  require_s4_fact s4-facts-connections cold-ephemeral 'Cold-handshake rows create ephemeral per-operation connections, so observed max and median can exceed the persistent declared connection count; min/median samples are diluted by the wider peer-active window, while max matches declared connections on steady rows.'
+  require_s4_fact s4-facts-connections cpu-construction '`client_cpu_s` is `driver-window` in-window self CPU for direct LeanIn and delegated std timing rows and process-tree client CPU (`cpu_construction=proc-tree`) for anchor and backpressure rows; `server_cpu_s` is the peer process-tree CPU.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-connections: declared-versus-observed connections, sampling, relay, cold-handshake, and CPU construction facts present\n'
+fi
+
+s4_expected_campaign_commands="$(
+  cat <<'EOF'
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8 --protocols h1 --workloads bodyless --concurrency 32 --max-connections default,1,2,4 --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/core-h1-maxconn
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8 --protocols h2 --workloads bodyless --concurrency 1,8,32,64 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/core-h2-conc
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 2 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/core-bodyless-r2
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-standalone,lean-originpool --protocols h1 --workloads bodyless --concurrency 1,8 --max-connections default,4 --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/standalone-originpool-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-standalone,lean-originpool --protocols h2 --workloads bodyless --concurrency 1,8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/standalone-originpool-h2
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms std-standalone --protocols h1 --workloads bodyless --concurrency 1,8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/std-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-standalone,node-h1,node-h2,node-h1-cluster-c4,node-h2-cluster-c4,hyper-h1-single,hyper-h1-multi-t4,hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 2 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/controls
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h1,node-h2,node-h1-cluster-c1,node-h1-cluster-c2,node-h1-cluster-c4,node-h1-cluster-c8,node-h2-cluster-c1,node-h2-cluster-c2,node-h2-cluster-c4,node-h2-cluster-c8 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/node-all
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms hyper-h1-single,hyper-h1-single-c2,hyper-h1-single-c4,hyper-h1-single-c8,hyper-h1-multi-t1,hyper-h1-multi-t2,hyper-h1-multi-t4,hyper-h1-multi-t8,hyper-h2-single,hyper-h2-single-c2,hyper-h2-single-c4,hyper-h2-single-c8,hyper-h2-multi-t1,hyper-h2-multi-t2,hyper-h2-multi-t4,hyper-h2-multi-t8 --protocols h1,h2 --workloads bodyless --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/hyper-all
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,std-standalone,node-h1-cluster-c4,hyper-h1-multi-t4 --protocols h1 --workloads handshake --handshake cold --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h1-cold
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,std-standalone,node-h1-cluster-c4,hyper-h1-multi-t4 --protocols h1 --workloads handshake --handshake reuse --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h1-reuse
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,node-h2-cluster-c4,hyper-h2-multi-t4 --protocols h2 --workloads handshake --handshake cold --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h2-cold
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-client-n8,lean-standalone,node-h2-cluster-c4,hyper-h2-multi-t4 --protocols h2 --workloads handshake --handshake reuse --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/handshake-h2-reuse
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-client-n4,lean-standalone,node-h1-cluster-c4 --protocols h1 --workloads small,upload,streaming --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone,node-h2,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads small --concurrency 8 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-small
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone --protocols h2 --workloads upload --concurrency 1 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-upload-c1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h2,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads upload --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-upload-anchors
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads streaming --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-streaming
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms lean-client-n1,lean-standalone,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads subscription --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/workloads-h2-subscription
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h2,node-h2-cluster-c4,hyper-h2-single,hyper-h2-multi-t4 --protocols h2 --workloads duplex --concurrency 4 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/duplex-anchors
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --execution interpreted --arms lean-standalone,lean-client-n1,lean-originpool --protocols h2 --workloads duplex --concurrency 2 --max-connections default --warmup-seconds 0.3 --measure-seconds 1.0 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/duplex-interpreted-leanin
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,std-standalone,lean-originpool --protocols h1 --workloads backpressure --warmup-seconds 0.3 --measure-seconds 0.5 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/backpressure-leanin-h1
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1 --protocols h2 --workloads backpressure --warmup-seconds 0.3 --measure-seconds 0.5 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/backpressure-leanin-h2
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --no-build --arms node-h1,node-h2,node-h1-cluster-c4,node-h2-cluster-c4,hyper-h1-single,hyper-h2-single --protocols h1,h2 --workloads backpressure --concurrency 4 --max-connections default --warmup-seconds 0.2 --measure-seconds 0.5 --rounds 1 --server-cpus 24 --client-cpus 25-28 --out bench/results/client-scaling/campaign-s2b/backpressure-anchors-fast
+EOF
+)"
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-commands: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$s4_section" | grep -Fqx -- 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh <group arguments>'; then
+    printf 'FAIL s4-commands: launch command template line missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  s4_campaign_commands="$(printf '%s\n' "$s4_section" | awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {
+      if (index(buf, "--out bench/results/client-scaling/campaign-s2b/") > 0) printf "%s", buf
+      inblock=0; buf=""; next
+    }
+    inblock {buf=buf $0 "\n"}
+  ')"
+  s4_campaign_line_count="$(printf '%s\n' "$s4_campaign_commands" | grep -c . || true)"
+  if [ "${s4_campaign_line_count:-0}" -ne 24 ] || [ "$s4_campaign_commands" != "$s4_expected_campaign_commands" ]; then
+    printf 'FAIL s4-commands: campaign command block does not match the 24 recorded group commands (found %s nonempty lines)\n' "${s4_campaign_line_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  require_s4_fact s4-commands command-intro 'All commands ran from the repository root inside one dev-shell invocation under the mandated scope, one heavy run at a time, with `--no-build` used where the script/cache state already existed. Every group was launched as:'
+  require_s4_fact s4-commands failed-native 'Two further commands were recorded as failed/limited selections and contributed no rows to the tables: the native LeanIn duplex command'
+  require_s4_fact s4-commands failed-native-command '`--no-build --execution native --arms lean-standalone,lean-client-n1,lean-originpool --protocols h2 --workloads duplex --concurrency 2 ... --out bench/results/client-scaling/campaign-s2b/duplex-native-leanin`'
+  require_s4_fact s4-commands failed-native-exit 'exited `1` with the issue #211 error'
+  require_s4_fact s4-commands failed-anchor-command '`--no-build --arms node-h1,node-h2,node-h1-cluster-c4,node-h2-cluster-c4,hyper-h1-single,hyper-h1-multi-t4, hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads backpressure --concurrency 4 ...`'
+  require_s4_fact s4-commands failed-anchor-exit 'exited `1` on `hyper-h1-multi-t4`'
+  require_s4_fact s4-commands failed-retry 'a retry produced no rows and was terminated by a `120` s outer timeout (its `.err` records `shutting down`) and is not used. The successful fast anchor backpressure selection above replaced it.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-commands: launch template, 24 exact campaign group command lines, and failed/limited selection facts present\n'
+fi
+
+s4_expected_header='| Arm | Protocol/workload | mc/m/conc/hs | Workers/processes | Declared connections | Observed min/median/max (samples) | Completed | req_s | p50_us | p99_us | client_cpu_s | server_cpu_s | wall_s | Load before->after | source_harness | Unit and construction |'
+s4_expected_delim='| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-tables: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-tables rows-total 'All `193` successful aggregate `cscale` rows from the 24 campaign groups are reproduced below, per group, with every row carrying its unit and construction cell.'
+  require_s4_fact s4-tables column-units 'Columns are as printed in the raw `cscale` rows; `p50_us` and `p99_us` are `p50_ns / 1000` and `p99_ns / 1000` rounded to three decimals; `req_s` is requests per second printed to three decimals; `client_cpu_s` and `server_cpu_s` are CPU seconds; `wall_s` is the measured wall window seconds; load is the first field of `/proc/loadavg` before and after; `observed min/median/max (samples)` is the observed established loopback connection count with sample count. Values are recorded as printed and never asserted.'
+  s4_total_rows=0
+  s4_total_expected=0
+  while IFS= read -r s4_row_heading; do
+    [ -z "$s4_row_heading" ] && continue
+    s4_expected_rows="$(printf '%s' "$s4_row_heading" | sed -n 's/^### .* (\([0-9][0-9]*\) rows)$/\1/p')"
+    if [ -n "$s4_expected_rows" ]; then
+      s4_total_expected=$((s4_total_expected + s4_expected_rows))
+    fi
+    s4_table="$(awk -v h="$s4_row_heading" '
+      $0 == h {on=1; next}
+      on && /^### / {exit}
+      on && /^\|/ {print}
+    ' "$doc")"
+    if [ -z "$s4_table" ]; then
+      printf 'FAIL s4-tables: table missing under %s\n' "$s4_row_heading" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    if s4_rows="$(printf '%s\n' "$s4_table" | awk -v hdr="$s4_expected_header" -v sep="$s4_expected_delim" '
+      function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+      function cells(s, a,   t) { t=s; sub(/^\|/, "", t); sub(/\|$/, "", t); return split(t, a, "|") }
+      BEGIN { header=0; delim=0; rows=0; bad=0 }
+      {
+        n = cells($0, c)
+        if (!header) {
+          header=1
+          if ($0 != hdr) { print "header mismatch"; bad=1 }
+          if (n != 16) { print "header cells=" n; bad=1 }
+          next
+        }
+        if (!delim) {
+          delim=1
+          if ($0 != sep) { print "delimiter mismatch"; bad=1 }
+          if (n != 16) { print "delimiter cells=" n; bad=1 }
+          next
+        }
+        rows++
+        if (n != 16) { print "row cells=" n; bad=1; next }
+        if (trim(c[15]) == "") { print "empty source_harness on row " rows; bad=1 }
+        if (trim(c[16]) == "") { print "empty unit cell on row " rows; bad=1 }
+      }
+      END {
+        if (!header || !delim) { print "missing table header or delimiter"; bad=1 }
+        if (bad) exit 1
+        print rows
+      }
+    ')"; then
+      if [ -z "$s4_expected_rows" ] || [ "$s4_rows" -ne "$s4_expected_rows" ]; then
+        printf 'FAIL s4-tables: %s data rows=%s expected=%s\n' "$s4_row_heading" "$s4_rows" "$s4_expected_rows" >&2
+        fail=1
+        group_fail=1
+      fi
+      s4_total_rows=$((s4_total_rows + s4_rows))
+    else
+      printf 'FAIL s4-tables: table shape invalid under %s: %s\n' "$s4_row_heading" "$s4_rows" >&2
+      fail=1
+      group_fail=1
+    fi
+  done <<<"$s4_row_group_headings"
+  if [ "$s4_total_expected" -ne 193 ] || [ "$s4_total_rows" -ne 193 ]; then
+    printf 'FAIL s4-tables: table row total=%s expected=%s recorded=193\n' "$s4_total_rows" "$s4_total_expected" >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-tables: 24 recorded tables have exact 16-column headers, delimiters, 16-cell rows with nonempty source_harness and unit cells, and 193 rows matching heading counts\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-analysis: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-analysis h1-heading '**H1 `maxConnections` scales per-worker connection pool capacity and throughput.**'
+  require_s4_fact s4-facts-analysis h1-declared 'observed connections equal declared connections for every `n`/`maxConnections`: `n1` `1/2/4`, `n2` `2/4/8`, `n4` `4/8/16`, `n8` `8/16/32`'
+  require_s4_fact s4-facts-analysis h1-n4 '`n4` `req_s` is `9918`/`15810`/`20487` for `maxConnections` `1/2/4`'
+  require_s4_fact s4-facts-analysis h1-ratio1 '`req_s(mc2)/req_s(mc1) = 15810/9918 = 1.594x`'
+  require_s4_fact s4-facts-analysis h1-ratio2 '`req_s(mc4)/req_s(mc1) = 20487/9918 = 2.066x`'
+  require_s4_fact s4-facts-analysis h1-n8 '`n8` rises `14004`/`16852`/`18355` (`16852/14004 = 1.203x`, `18355/14004 = 1.311x`)'
+  require_s4_fact s4-facts-analysis h2-heading '**H2 multiplexed per-worker concurrency raises throughput.**'
+  require_s4_fact s4-facts-analysis h2-observed 'observed median/max equal workers at concurrency `8/32/64` (`n1` `1`, `n2` `2`, `n4` `4`, `n8` `8`; min `0`)'
+  require_s4_fact s4-facts-analysis h2-c1-observed 'every concurrency `1` row shows observed min/median/max `0/1/1` (`n1`/`n2`/`n4`/`n8`) because idle lanes have no open connection yet'
+  require_s4_fact s4-facts-analysis h2-n4 '`2978 -> 14078 -> 17549 -> 17734`'
+  require_s4_fact s4-facts-analysis h2-ratios '`14078/2978 = 4.727x`, `17549/2978 = 5.893x`, `17734/2978 = 5.955x`'
+  require_s4_fact s4-facts-analysis h2-n8 '`2109 -> 11093 -> 15265 -> 19448`'
+  require_s4_fact s4-facts-analysis h2-ratio8 '`19448/2109 = 9.221x`'
+  require_s4_fact s4-facts-analysis per-worker-scaling '**Per-worker client scaling and controls.** `core-bodyless-r2` at concurrency `8` shows `n1` to `n4` scaling of about `1.9-2.9x`'
+  require_s4_fact s4-facts-analysis n8-not-gain 'no `n8` result is treated as a scaling gain.'
+  require_s4_fact s4-facts-analysis anchors-heading '**Node cluster and hyper runtime-thread anchors scale on H1.**'
+  require_s4_fact s4-facts-analysis node-anchor '`node-h1` `21678` to `node-h1-cluster-c4` `66513` is `66513/21678 = 3.068x`'
+  require_s4_fact s4-facts-analysis hyper-anchor 'hyper `hyper-h1-single` `64442`/`57904` to `hyper-h1-multi-t4` `167177`/`168642` is `167177/64442 = 2.594x` (round 1) and `168642/57904 = 2.912x` (round 2), `~2.6-3.1x`'
+  require_s4_fact s4-facts-analysis node-h2 '`node-h2` `64206` to `node-h2-cluster-c4` `91631` is `1.427x`'
+  require_s4_fact s4-facts-analysis hyper-h2 '`hyper-h2-multi-t4` is below `hyper-h2-single` (`131665` vs `150392` round 1, `132065` vs `151890` round 2)'
+  require_s4_fact s4-facts-analysis node-all '`h1` rising `22831 -> 47226` from single to cluster `c8` (`47226/22831 = 2.069x`)'
+  require_s4_fact s4-facts-analysis cpu-wall '**Client CPU and wall.** For LeanIn driver-window rows (`cpu_construction=driver-window`; direct `source_harness=client-scaling-leanin-driver` rows), `n4` `client_cpu_s / wall_s` is about `1.6-3.6` cores (`1.640-3.559` observed) under the `4`-core quota'
+  require_s4_fact s4-facts-analysis cpu-wall-rounding 'e.g. `controls` `h1` `2.400/1.001 = 2.398`, `h2` `2.760/1.001 = 2.757`'
+  require_s4_fact s4-facts-analysis cpu-wall-lower 'lower `n4` rows include `core-h2-conc` concurrency `1` `1.640/1.000 = 1.640`, `core-bodyless-r2` round 2 `h1` `1.780/1.001 = 1.778` and `h2` `1.950/1.001 = 1.948`, and `workloads-h1` streaming `1.840/1.002 = 1.836`'
+  require_s4_fact s4-facts-analysis cpu-wall-n1 '`n1` driver-window rows use about `0.7-1.0` cores (`0.679-1.035` observed, with `workloads-h1` upload `0.680/1.002 = 0.679` low and `duplex-interpreted-leanin` `1.040/1.005 = 1.035` high).'
+  require_s4_fact s4-facts-analysis cpu-wall-proc 'Delegated C1 backpressure rows use `cpu_construction=proc-tree` instead, where `n1` process-tree `client_cpu_s / wall_s` is about `2.2-4.8` cores (`2.158-4.765` observed: `backpressure-leanin-h1` `lean-client-n1` `3.110/1.369 = 2.272`, `lean-originpool` `3.000/1.390 = 2.158`, `std-standalone` `2.180/0.857 = 2.544`, and `backpressure-leanin-h2` `lean-client-n1` `4.050/0.850 = 4.765`).'
+  require_s4_fact s4-facts-analysis no-bottleneck '**No exposed client serialization/contention bottleneck; no production client change.** The campaign evidence shows no LeanIn-specific serialization or contention bottleneck beyond usable CPU quota, shared-host load, and per-request cost; the shared `ClientState` mutex is not identified as a bottleneck. No production client, server, runtime, protocol, or package source changed, no C3 fast-path work and no unrelated serving optimization are included, and existing client contracts are preserved.'
+  require_s4_fact s4-facts-analysis superseded-intro '**Superseded rows.** The initial phase-1 delegated LeanIn rows under `bench/results/client-scaling/campaign/` used the investigation harness'"'"'s one sequential timed loop per worker lane (its LeanIn timing driver ignored offered concurrency for `lean-client-n*`, so observed connections stayed at `workers` regardless of declared `max_connections`).'
+  require_s4_fact s4-facts-analysis superseded-delegation 'Those phase-1 LeanIn sweep/bodyless rows are superseded by the direct driver rows recorded here and are not used as scaling evidence; the investigation driver, its scripts, and its contracts remain byte-unchanged, and delegation remains only for `std-standalone` timing and `run-client-perf.sh` backpressure.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-analysis: H1/H2 scaling ratios, per-worker and anchor observations, client CPU, no-production-change wording, and superseded rows present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-limits: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-limits limits-heading '**Limits recorded with the campaign.**'
+  require_s4_fact s4-facts-limits load-spikes 'Shared-host load from concurrent work was `~14-26` with spikes up to `48.98`'
+  require_s4_fact s4-facts-limits short-windows 'windows were short (`0.3` s warmup, `1.0` s measure; `0.5` s measure for delegated backpressure; `0.2` s warmup and `0.5` s measure for fast anchor backpressure) and `1-2` rounds, so small differences are within run noise and no cross-run causal attribution is claimed.'
+  require_s4_fact s4-facts-limits quota-streaming '`n8` rows exceed the `4`-core usable quota; `hyper-h1-multi-t4` H1 streaming at concurrency `8` and H1 backpressure at concurrency `4` failed with `h1 request: operation was canceled`'
+  require_s4_fact s4-facts-limits native-duplex 'Native LeanIn H2 duplex failed under issue #211 with `Http.H2.ProtocolError.unexpectedFrame (FrameType.data)` on the stable arms (`lean-standalone`, `lean-client-n1`, `lean-originpool`); no retry or masking was applied, stable-arm interpreted duplex rows at concurrency `2` are recorded separately, and `lean-client-n4`/`n8` duplex remains refused.'
+  require_s4_fact s4-facts-limits upload-limit 'The investigation harness'"'"'s H2 upload at concurrency `8` no-row limitation was not re-run; H2 upload is recorded at concurrency `1` for LeanIn and concurrency `4` for anchors.'
+  require_s4_fact s4-facts-limits backpressure-limit 'LeanIn H2 backpressure is a validated `98304`-byte prefix plus cancel below the production `1024`-frame response cap, not a full `256` KiB response; Node and hyper anchors validate the full `256` KiB response.'
+  require_s4_fact s4-facts-limits cold-handshake '(e.g. `handshake-h1-cold` `n4` declared `4` with observed min/median/max `0/5/152` and `n8` declared `8` with `0/5/7`; `handshake-h2-cold` `n1` declared `1` with `0/5/7`)'
+  require_s4_fact s4-facts-limits untracked 'Campaign outputs stay untracked under `bench/results/client-scaling/`; no raw artifact or native cache is committed. Values are recorded, never asserted.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-limits: campaign limits, #211 duplex, upload, backpressure prefix, cold-handshake, and untracked-output facts present\n'
+fi
+
+s4_expected_prepared_commands="$(
+  cat <<'EOF'
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8,lean-standalone,lean-originpool,node-h1,node-h2,node-h1-cluster-c1,node-h1-cluster-c2,node-h1-cluster-c4,node-h1-cluster-c8,node-h2-cluster-c1,node-h2-cluster-c2,node-h2-cluster-c4,node-h2-cluster-c8,hyper-h1-single,hyper-h1-single-c2,hyper-h1-single-c4,hyper-h1-single-c8,hyper-h1-multi-t1,hyper-h1-multi-t2,hyper-h1-multi-t4,hyper-h1-multi-t8,hyper-h2-single,hyper-h2-single-c2,hyper-h2-single-c4,hyper-h2-single-c8,hyper-h2-multi-t1,hyper-h2-multi-t2,hyper-h2-multi-t4,hyper-h2-multi-t8 --protocols h1,h2 --workloads bodyless --concurrency 8 --warmup-seconds 2 --measure-seconds 5 --rounds 3 --out bench/results/client-scaling-reference
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms std-standalone --protocols h1 --workloads bodyless --concurrency 8 --warmup-seconds 2 --measure-seconds 5 --rounds 3 --out bench/results/client-scaling-reference-std
+EOF
+)"
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-reference: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-reference pending-sentence 'No reference-instance rows are recorded here; canonical reference rows remain pending and are prepared for a later reference-instance run outside this documentation change.'
+  require_s4_fact s4-facts-reference local-not-canonical 'Local rows in this section are workstation development-loop measurements under the `4`-core scope quota on a shared host, not canonical reference figures.'
+  require_s4_fact s4-facts-reference split-selection 'The prepared bounded selection is split into a LeanIn+Node+hyper bodyless run and a separate `std-standalone` HTTP/1.1 run (the first omits `std-standalone` to keep its fixed HTTP/1.1 single-connection construction explicit; under a mixed `--protocols h1,h2` filter `std-standalone` is accepted on h1 only and is refused only when h1 is absent from the filter; both commands use the default declared `maxConnections` and `pending_limit`, three rounds, `2` s warmup, and `5` s measure, and write untracked output):'
+  s4_prepared_commands="$(printf '%s\n' "$s4_section" | awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {
+      if (index(buf, "--out bench/results/client-scaling-reference") > 0) printf "%s", buf
+      inblock=0; buf=""; next
+    }
+    inblock {buf=buf $0 "\n"}
+  ')"
+  s4_prepared_line_count="$(printf '%s\n' "$s4_prepared_commands" | grep -c . || true)"
+  if [ "${s4_prepared_line_count:-0}" -ne 2 ] || [ "$s4_prepared_commands" != "$s4_expected_prepared_commands" ]; then
+    printf 'FAIL s4-facts-reference: prepared reference command block does not match the two recorded commands (found %s nonempty lines)\n' "${s4_prepared_line_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  require_s4_fact s4-facts-reference needs 'Reference-instance needs: a `c4-highcpu-8` shape or documented equivalent (`8` vCPU, `16` GB RAM, e.g. `nproc=8`), no desktop or background load, the Lean `4.35.0` toolchain closure, materialized `leanin` at `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` at `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`), the Node `24`/cargo/rustc dev shell, a writable untracked output directory, and a bounded time budget for three rounds across the selected arms plus native scratch builds.'
+  require_s4_fact s4-facts-reference record-metadata 'Record the instance metadata, topology/quota/thread environment, load, client/server CPU, declared versus observed connections, and the exact commands with the resulting canonical rows; local rows remain development-loop history.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-reference: pending reference-instance rows, prepared split selection, both exact prepared commands, needs, and metadata recording present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL s4-facts-cadence: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  require_s4_fact s4-facts-cadence cadence 'Re-measure this section whenever the client facade, the LeanIn pin or runtime, the scaling driver or script, the anchors or Node cluster wrapper, the peer, `TransportStd.Client`, the host, topology, or the scope CPU quota changes; a later reference-instance run replaces these workstation development-loop rows only after its canonical rows are recorded.'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-facts-cadence: client scaling cadence and supersession condition present\n'
+fi
+
+group_fail=0
+if [ -z "$s4_section" ]; then
+  printf 'FAIL guards-s4: client scaling section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if s4_guard_section_process_vocab "$doc"; then
+    printf 'FAIL guards-s4: process or plan vocabulary in client scaling section\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if s4_guard_section_local_path "$doc"; then
+    printf 'FAIL guards-s4: machine-local path in client scaling section\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if s4_guard_section_escape "$doc"; then
+    printf 'FAIL guards-s4: escape artifact in client scaling section\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s4: client scaling section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
+
+group_fail=0
+s4_preserve_heading() {
+  local n
+  n="$(grep -cxF -- "$1" "$doc" || true)"
+  if [ "${n:-0}" -ne 1 ]; then
+    printf 'FAIL preservation-s4: existing heading %s appears %s times, expected exactly 1\n' "$1" "${n:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+s4_preserve_fact() {
+  if ! grep -qF -- "$1" "$doc"; then
+    printf 'FAIL preservation-s4: existing fact %s missing\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+s4_preserve_heading '## Focused client performance harness'
+s4_preserve_heading '## Client facade per-request performance investigation (LeanIn v0.26.1)'
+s4_preserve_heading '## Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)'
+s4_preserve_heading '## Final workstation development-loop H1 verification (LeanIn v0.26.0)'
+s4_preserve_fact 'bench/contracts/client-investigation-shape.sh'
+s4_preserve_fact 'bench/contracts/client-perf-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS preservation-s4: existing focused-client, investigation, inline-overhead, and H1 headings and shape-contract facts preserved\n'
+fi
+
+# --- S5 client fast-path implementation and paired measurements section ---
+s5_heading='## Client fast-path implementation and paired measurements (LeanIn v0.26.1)'
+s5_c2_heading='## Client facade per-request performance investigation (LeanIn v0.26.1)'
+s5_repro_heading='## Reproducing'
+s5_section() {
+  awk -v h="$s5_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+s5_flat_section() {
+  s5_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s5_repro_bullet() {
+  awk '
+    /^- Client fast-path implementation and paired measurements/ {on=1; started=1; print; next}
+    on && /^## / {exit}
+    on && /^- / {exit}
+    on {print}
+  ' "$1"
+}
+s5_flat_repro_bullet() {
+  s5_repro_bullet "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s5_check_headings() {
+  local path="$1" bad=0 c2_n s5_n repro_n c2_line s5_line repro_line intro
+  c2_n="$(grep -cFx -- "$s5_c2_heading" "$path" || true)"
+  s5_n="$(grep -cFx -- "$s5_heading" "$path" || true)"
+  repro_n="$(grep -cFx -- "$s5_repro_heading" "$path" || true)"
+  if [ "${c2_n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s5: C2 investigation heading appears %s times, expected 1\n' "${c2_n:-0}" >&2
+    bad=1
+  fi
+  if [ "${s5_n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s5: client fast-path implementation heading appears %s times, expected 1\n' "${s5_n:-0}" >&2
+    bad=1
+  fi
+  if [ "${repro_n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s5: Reproducing heading appears %s times, expected 1\n' "${repro_n:-0}" >&2
+    bad=1
+  fi
+  if [ "$bad" -eq 0 ]; then
+    c2_line="$(grep -nFx -- "$s5_c2_heading" "$path" | cut -d: -f1 | head -n1)"
+    s5_line="$(grep -nFx -- "$s5_heading" "$path" | cut -d: -f1 | head -n1)"
+    repro_line="$(grep -nFx -- "$s5_repro_heading" "$path" | cut -d: -f1 | head -n1)"
+    if ! [ "${c2_line:-0}" -lt "${s5_line:-0}" ] || ! [ "${s5_line:-0}" -lt "${repro_line:-0}" ]; then
+      printf 'FAIL headings-s5: heading order must be C2 investigation, then client fast-path implementation, then Reproducing (lines %s, %s, %s)\n' "${c2_line:-0}" "${s5_line:-0}" "${repro_line:-0}" >&2
+      bad=1
+    fi
+  fi
+  intro="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $intro != *'A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted.'* ]]; then
+    printf 'FAIL intro-s5: new intro pointer sentence missing or altered\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s5_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(s5_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-s5: client fast-path implementation section missing\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL facts-s5: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+host@@@Host `guanyin`, kernel `6.18.68`, architecture `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor` with `2` threads per core, `16` cores per socket, `1` socket, `1` NUMA node, CPU online `0-31`, governor `performance`
+bounded-invocation@@@`nproc=4` and `nproc_all=32`
+bounded-scope@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%
+wrapper-bounded-run@@@each wrapper run ran inside `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --`
+pinned-cpus@@@pinning=server=24;client=25-28`, `server_cpus=24`, `client_cpus=25-28`
+toolchain-lean@@@Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+toolchain-leanin@@@LeanIn `v0.26.1` at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+toolchain-sctls@@@sc_tls `v0.8.0` at revision `766d720d0cc55416b634772b192f807265c2e6c2`
+toolchain-others@@@Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, hyper `1.13.1`, tokio `1.54.2`, and valgrind `3.27.1`
+revisions@@@base revision `6d93a02c90156a0100655c9163800c4175270f0a`; optimized worktree `f7943cbf72b126f2ec15923365ac8f14750c9eb4` (containing the client code at revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`)
+pair-git-heads@@@Every paired file records `git_head_base=6d93a02c90156a0100655c9163800c4175270f0a` and `git_head_optimized=f7943cbf72b126f2ec15923365ac8f14750c9eb4`
+canonical-provenance@@@Canonical `cfab-meta` records `execution=interpreted`, `native_provenance_base=none`, `native_provenance_optimized=none`, and identical `binary_sha256_base`/`binary_sha256_optimized` `cb77ab561fc5352e78408bc69d2eebd098f15a73f9f04bdaf119d6fac87c4d09` (the `anchor-hyper` peer binary)
+native-provenance@@@Native timing `cfab-meta` records `execution=native` and `native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6` -> `native_provenance_optimized=c187e8ac758f6a1c2365d8d8f81f1e92aff825a03ffc1aff5df439dc821ef32c` with `binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b` -> `binary_sha256_optimized=776c120e9e6d56d0aff57d7424f776791c51c8f5e67db9fef841f720f1177e1d` for LeanIn rows
+std-provenance@@@`std-standalone` row records `native_provenance_base`/`optimized` `3b8dc6d93831e412d9b87f0709439a80daafe216d4e11258b417872202ed8984` and `binary_sha256_base`/`optimized` `780a9c8da0ce560ee3c3a348c11cbd9354c911113ecfd52470aa86e0ebc737f5` on both trees
+raw-root@@@Raw outputs stay untracked under `bench/results/client-fastpath-ab/`: the alternating paired campaign lives under `bench/results/client-fastpath-ab/paired/`
+raw-paired-canonical@@@paired/canonical.out` (34 `cfab-meta` keys, base-then-optimized `cfab-event` sequence, 405 `cfab-pair` rows = 81 variants x 5 metrics `req_s`/`p50_ns`/`p99_ns`/`client_cpu_s`/ `server_cpu_s`)
+raw-paired-canonical-dirs@@@paired/canonical/` and `paired/canonical/raw/canonical/r1/{base,optimized}/`
+raw-paired-timing@@@paired/timing-<arm>-<protocol>-<workload>.out` (34 `cfab-meta` keys, 39 `cfab-pair` rows = 13 metrics x 3 alternating rounds each
+raw-paired-timing-dirs@@@paired/timing-.../` directory
+raw-paired-logs@@@paired/campaign.log`, `paired/canonical.err`, and per-invocation `.err` logs
+raw-supersede@@@earlier separate-invocation captures under `baseline/` and `final/` are superseded for every paired table and retained only as unpaired raw reference
+raw-final-only-source@@@`final/timing-*.out` is used only for the three unpaired final-only rows and `final/timing-h2-handshake-cold-standalone.err` for the recorded ENOMEM limitation
+raw-uncommitted@@@No raw artifacts are committed.
+pairing-construction@@@each wrapper invocation extracts the base revision with `git archive`, unsets `GIT_*`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the base archive and optimized worktree sequentially, and runs the existing `run-client-perf.sh`/`run-client-investigation.sh` scripts as subprocesses in alternating base/optimized order per round
+pairing-canonical@@@Canonical mode ran one paired round with base then optimized (`--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8`, interpreted `lake env lean --run`)
+pairing-timing@@@Timing mode ran three paired rounds alternating base -> optimized in round 1, optimized -> base in round 2, and base -> optimized in round 3 (`--rounds 3 --warmup-seconds 1 --measure-seconds 2`, native compiled drivers)
+pairing-load@@@Canonical `cfab-meta` records load `8.92 -> 14.16`; the raw canonical `cperf` rows span load `5.20` to `14.54` on base and `6.47` to `41.32` on optimized
+pairing-timing-load@@@The timing `cfab-meta` load values are shown per row in the table below and in `paired/timing-*.out` (overall range `4.24` to `12.16`).
+pairing-profile@@@Native `profile` mode was optional and was not run for this campaign; no paired profile rows or profile claims are made, the **Client facade per-request performance investigation (LeanIn v0.26.1)** section remains the profile reference, and the wrapper `profile` mode is shape-covered only.
+ratio-multiplier-native@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; `1.000 = parity`): construction is optimized/base, computed as median optimized / median base.
+ratio-multiplier-canonical@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
+cmd-canonical-wrapper@@@run-client-fastpath-ab.sh canonical
+cmd-perf-flags@@@--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8
+cmd-perf-arms@@@--arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone
+cmd-perf-workloads@@@--workloads bodyless,small,upload,streaming,subscription,handshake
+cmd-perf-cpus@@@--server-cpus 24 --client-cpus 25-28
+cmd-canonical-out@@@--out bench/results/client-fastpath-ab/paired/canonical
+cmd-timing-rep@@@run-client-fastpath-ab.sh timing
+cmd-timing-rep-selection@@@--arm lean-standalone --protocol h2 --workload streaming
+cmd-timing-flags@@@--rounds 3 --warmup-seconds 1 --measure-seconds 2
+cmd-timing-options@@@--concurrency 1 --max-connections default --m 8
+cmd-timing-out-rep@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming
+cmd-timing-selection-list@@@full timing wrapper selection list (each invocation adds `--rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --server-cpus 24 --client-cpus 25-28` and its listed `--out` directory)
+cmd-timing-out-h1-bodyless@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless
+cmd-timing-out-h2-bodyless@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless
+cmd-timing-out-h1-upload@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload
+cmd-timing-out-n1-h1@@@--out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless
+cmd-timing-out-n1-h2@@@--out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless
+cmd-timing-out-std@@@--max-connections 1 --m 1 --out bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless
+native-paired-construction@@@Each of the seven rows below is computed from its `paired/timing-*.out` `cfab-pair` file (39 rows = 13 metrics x 3 alternating rounds).
+native-no-paired-final@@@No native paired timing rows exist for h2 subscription or h1 handshake.
+final-only-unpaired@@@These three rows come from the earlier optimized-only `final/timing-*.out` capture and are explicitly unpaired final-only rows: they were not part of the alternating wrapper campaign, have no baseline native comparison, and are recorded only as limitations (baseline native row not captured).
+canonical-paired-construction@@@Every row below is from `bench/results/client-fastpath-ab/paired/canonical.out` `cfab-pair` rows (one alternating paired round, base then optimized, interpreted `lake env lean --run`, warmup 0.2 s, measure 0.8 s, server CPU 24, client CPUs 25-28; 81 variants x 5 metrics = 405 pair rows).
+wrapper-shape-facts@@@which reports ten phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total) and never asserts measured values
+wrapper-shape-command@@@bench/contracts/client-fastpath-shape.sh
+fast-h2-buffered@@@adds the internal combined `runBufferedRequest` path (one completion latch, `OpenReq.latch?` and `autoConsume := true`)
+fast-h2-fallback@@@requests with `bodySource` or stream/handle kinds keep the existing `openStream`/`awaitResponse` fallback and typed outcomes
+fast-h2-wake@@@`notifyWorkState`/`fireWake` merge command enqueue and state/wake updates under one lock while preserving the `waitRead` / `readStop?` / `notifyWork` cancellation ordering exactly
+fast-h2-actions@@@`performActionsListFrom` coalesces consecutive byte-identical frame writes and flushes at `.publish` and error boundaries
+fast-policy@@@`observeRequestBody?`, allocating the body-started `IO.Ref` and wrapper only when `request.bodySource.isSome`
+fast-h1-pool@@@adds an inline `H1Pool.acquire` fast path that applies when the pool is open with no pending commands, no `actorBusy`, and no queued waiters, and either claims an idle slot directly or reserves an opening (`slots.size + opening < maxConnections`) through the owner-lane open path
+fast-h1-release@@@`H1Pool.release`'s inline fast path applies when `keep=true` and the pool is open with no pending commands or `actorBusy`, directly handing the slot to the oldest live queued waiter when one exists (creating a stop only for that handoff/lease) or marking the slot idle when none.
+fast-h1-fallback@@@Queueing, `pendingLimit` overflow typed `busy`, cancelled waiters, `closing` / `closed`, drain, non-reusable close, `keep=false`, `openNew` failures, and pending-command ordering keep the actor fallback.
+fast-h1-close@@@`opening` reservation accounting, `actorBusy`, and `closePreparing` make close wait for in-flight opens and late connections before resolving
+fast-h1-backend@@@`Client/Backend.lean` combines the H1 buffered start/drain/close-on-error/reusable check into one `binding.runAsync` action (`H1ExchangeOutcome`)
+fast-h1-stream@@@`Client/Stream.lean` combines the H1 await drain/close/reusable check into one action (`H1AwaitOutcome`)
+fast-h2-pull@@@(`ActiveStream.rawDataOffset`, `LaneState.bufferOffset`, `activeRawPush`, `activeRawTake?`, `popPullWaiter?`, `appendLaneBuffer`)
+fast-h2-granularity@@@one-frame-per-`next?` delivery, consumer-gated `WINDOW_UPDATE`, and `openStream` `autoConsume := false` until `await`
+fast-h2-order@@@No response frame is consumed ahead of a consumer pull.
+preserved-defaults@@@No public API, type, signature, configuration field, or observable default changed: `maxConnections := 1`, `pendingLimit := 64`, and `drainDeadlineMs := 5000` remain unchanged.
+preserved-surfaces@@@`TransportLeanin.Pool`, `TransportLeanin/Exchange.lean`, `Http/*`, package/root manifests, and LeanIn/sc_tls pins are unchanged.
+preserved-std@@@`TransportStd.Client` remains unchanged as the control arm
+preserved-std-reason@@@no std fast path was added
+preserved-211@@@The issue `#211` `waitRead` / `readStop?` / `notifyWork` cancellation semantics are untouched and unmasked
+preserved-duplex@@@duplex remains on the existing handle path and is excluded from the headline rows, and the wrapper refuses `lean-client-n4`/`n8` H2 duplex
+contract-count@@@reports 32 `PASS` rows and 0 `FAIL` on the optimized tree
+contract-rows@@@`CF1`-`CF17-preserve` (including the `CF11-client`, `CF13`/`CF13-h2`, `CF14`/`CF14-client`/`CF14-h2`, and `CF15-profile`/`CF15-signer`/`CF15-retry`/`CF15-retry-buffered` subrows)
+row-cf18@@@`CF18-fastpath-h2-buffered`
+row-cf19@@@`CF19-fastpath-h2-fallback`
+row-cf20@@@`CF20-fastpath-h2-failures`
+row-cf21@@@`CF21-fastpath-h1-pool`
+row-cf22@@@`CF22-fastpath-h1-stream-fallback`
+row-cf23@@@`CF23-fastpath-h1-close-ordering`
+row-cf24@@@`CF24-fastpath-h2-stream-pull`
+row-cf25@@@`CF25-fastpath-h2-stream-failures`
+control-preserved@@@`CF18`-`CF20` and `CF24`-`CF25` are behavior-preserving fast-path/fallback controls green on both the pre-change base overlay and the optimized tree
+control-buffered-count@@@three-row buffered/fallback contract reported 27 `PASS` / 0 `FAIL`
+control-stream-count@@@stream-pull contract reported 32 `PASS` / 0 `FAIL` on both trees
+control-fired@@@no executor `fired`-item counter assertion is retained because the base/final probe overlapped nondeterministically (base 57 across 20 samples; optimized 47-60 across 20 samples)
+d1-correction@@@`CF21` and `CF23` exposed and pin a pre-existing HTTP/1.1 pool behavior correction
+d1-opening@@@the pre-H1 base ignored in-flight opening reservations in capacity accounting, so pending overflow could open an extra connection and reach the peer instead of returning typed `busy`
+d1-close@@@close-during-connect allowed a late open/request instead of settling typed `closing`/`closed` with no request bytes
+d1-base@@@pre-H1 base archive the revised contract reported 28 `PASS` / 2 `FAIL` (`CF21` and `CF23` assertion failures, 60.99 s, no timeout) while `CF22` passed as the preserved control
+d1-final@@@optimized tree reports 30 `PASS` / 0 `FAIL` for those rows and 32 `PASS` / 0 `FAIL` overall
+cv@@@`ClientVerificationContract` reports `CV1`-`CV12` `PASS` with the documented `GAP CV11` limitation row
+csp@@@`ClientStreamPolicyContract` reports 17/17 `PASS`
+std-contracts@@@`ClientStandaloneContract` (`CL1`-`CL11`) and `ClientStandaloneVerification` (`SV1`-`SV5`) are unchanged and preserved as the unchanged control
+shape-contracts@@@Existing C1/C2 shape contracts `client-perf-shape.sh`, `client-investigation-shape.sh`, and `client-facade-bench.sh` are preserved
+doc-contracts@@@documentation and inventory contracts `performance-doc-shape.sh` and `agents-inventory.sh` cover this section and the `AGENTS.md` inventory facts
+fallback-coverage@@@body-source uploads (`upload`), await-only/subscription/duplex handles (`streaming`, `subscription`), and HTTP/1.1 queue/backpressure/busy/cancelled-waiter/closing/drain paths stay on the existing fallback paths
+fallback-typed@@@Typed outcomes for GOAWAY/drain/over-limit/transport loss/close/cancel/deadline, wire frame/byte order, consumer-gated `WINDOW_UPDATE`, and `#211` duplex behavior are unchanged
+measured-never@@@Measured values are never contract assertions.
+measured-doc-facts@@@all throughput, latency, and instruction counts in this document are recorded documentation facts, never asserted invariants
+out-http@@@`Http/*` wire/codec paths (including `isCrlfAt`/`repeat` allocation costs) are unchanged
+out-exchange@@@HTTP/1.1 head/body write coalescing in `TransportLeanin/Exchange.lean` is unchanged and remains an out-of-scope ask outside the client modules
+out-upstream@@@LeanIn upstream asks remain with the pin unchanged: `#261` B, pinned-entry/stop-item, `IO.Ref`/latch, machine-cell, timer, mutex, and awaited send/recv fast paths; no pin change or fork is included. The `#211` HTTP/2 duplex receive-cancellation race is not fixed.
+out-unchanged@@@`TransportLeanin.Pool` and `TransportStd.Client` are unchanged; default `maxConnections`/`pendingLimit`/`drainDeadlineMs` tuning is not changed; no reference-instance run or full 13-arm x 8-workload matrix is claimed
+limit-host@@@workstation development-loop loopback measurements on shared host `guanyin`; no reference-instance baseline is recorded here and no reference-instance claim is made
+limit-values@@@Values are recorded documentation facts and are never asserted in contracts.
+limit-native@@@All paired rows come from same-session alternating wrapper runs under `bench/results/client-fastpath-ab/paired/`: canonical mode ran one paired interpreted round (base then optimized, no paired median), and native timing ran three paired rounds with alternating base/optimized order per round.
+limit-native-supersede@@@The earlier separate-invocation captures are superseded for every paired table and retained only as unpaired raw reference
+limit-native-finalonly@@@the three final-only native rows (`h2` subscription, `h1` handshake cold/reuse) and the h2 handshake cold ENOMEM attempt remain unpaired with no baseline comparison
+limit-wrapper@@@The paired wrapper and its shape contract are the preferred re-measurement and regression route
+limit-interpreted@@@Interpreted canonical `cperf` rows use `lake env lean --run` and their `client_cpu_s` includes process startup and driver elaboration, so it is not per-request CPU; native compiled rows are the per-request timing evidence
+limit-enomem@@@`h2` `handshake` `cold` native timing failed with `ENOMEM (-12)` under load and `handshake` `reuse` was not completed
+limit-final-only@@@`h2` `subscription` and `h1` `handshake` native rows are final-only unpaired with no baseline native row
+provenance-after@@@**Provenance after measurement.** The paired campaign's optimized worktree `f7943cbf72b126f2ec15923365ac8f14750c9eb4` contained the client code at revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`. After that measured tree, final HEAD client code also includes commit `5d4703231bf5c7fe1eb2bdc53c5dc0e029bc5e76` (late-open close-error preservation in `H1Pool.lean`, no measured fast-path change), together with subsequent documentation and contract commits; measurements in this section were not re-run for `5d47032`.
+d4-limitation@@@**D4 limitation - late-open close errors.** In `H1Pool.openLeaseAsync` late-open `.closing` branch (`packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:407-413`, commit `5d47032`), `closeConnectionAsync`'s `Option Error` is bound and `recordCloseError` is called before `releaseOpening`/`finishCloseIfReady`, so pending close waiters observe failed late closes. Because the public `TransportLeanin.Client` surface cannot inject a failing `Connection`/`Link` close deterministically, this failure path has no dedicated injectable public contract row and is covered by focused source review and typecheck plus the normal-path `CF22`/`CF23` clean-close/no-leak/typed assertions; no test seam was added.
+limit-duplex@@@Duplex rows are excluded from the headline, `#211` remains untouched, and `lean-client-n4`/`n8` H2 duplex is refused by the wrapper
+cadence@@@Re-measure this section when the client facade, `TransportLeanin.Pool`, `Exchange`, `Http/*`, the LeanIn runtime or pin, the peer, or the client benchmark/investigation scripts change
+cadence-later@@@a later reference-instance run will be recorded separately and does not replace these workstation rows without its own recorded construction
+EOF
+  return "$bad"
+}
+s5_check_table() {
+  local path="$1" label="$2" s5_header="$3" s5_expected_rows="$4" expected_cols="$5" s5_requireds="$6"
+  local section hcount table
+  section="$(s5_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL tables-s5: %s section missing\n' "$label" >&2
+    return 1
+  fi
+  hcount="$(printf '%s\n' "$section" | grep -cF -- "$s5_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s5: %s header appears %s times, expected 1\n' "$label" "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(printf '%s\n' "$section" | awk -v h="$s5_header" '$0 == h {on=1} on {print} on && /^$/ {exit}')"
+  printf '%s\n' "$table" | awk -v rows="$s5_expected_rows" -v cols="$expected_cols" -v reqs="$s5_requireds" -v label="$label" -F'|' '
+    BEGIN { bad=0; data=0 }
+    NR==1 { next }
+    NR==2 {
+      if (NF != cols+2) {
+        print "FAIL tables-s5: " label " separator row has " (NF-2) " columns, expected " cols > "/dev/stderr"
+        bad=1
+      }
+      next
+    }
+    /^$/ { next }
+    {
+      data++
+      if (substr($0,1,1) != "|" || substr($0,length($0),1) != "|") {
+        print "FAIL tables-s5: " label " row " data " is not pipe-delimited" > "/dev/stderr"
+        bad=1
+        next
+      }
+      if (NF != cols+2) {
+        print "FAIL tables-s5: " label " row " data " has " (NF-2) " columns, expected " cols > "/dev/stderr"
+        bad=1
+        next
+      }
+      for (i=2; i<=NF-1; i++) {
+        cell=$i; gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        if (cell == "") {
+          print "FAIL tables-s5: " label " row " data " has empty cell " (i-1) > "/dev/stderr"
+          bad=1
+        }
+      }
+      cell=$(NF-1); gsub(/^[ \t]+|[ \t]+$/, "", cell)
+      n=split(reqs, parts, "|")
+      for (j=1; j<=n; j++) {
+        if (parts[j] != "" && index(cell, parts[j]) == 0) {
+          print "FAIL tables-s5: " label " row " data " construction cell missing " parts[j] > "/dev/stderr"
+          bad=1
+        }
+      }
+    }
+    END {
+      if (data != rows) {
+        print "FAIL tables-s5: " label " has " data " data rows, expected " rows > "/dev/stderr"
+        bad=1
+      }
+      exit bad
+    }
+  ' >&2
+}
+s5_check_tables() {
+  local path="$1" bad=0
+  local native_header='| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base; ratio unit = multiplier (x)) | p99 us base median (min-max) | p99 us optimized median (min-max) | p99 us ratio (optimized/base; ratio unit = multiplier (x)) | HTTP/2 stage p50 ns base -> optimized (ratio; ratio unit = multiplier (x)) | load before -> after (paired run) | Unit and construction |'
+  local final_header='| Row (arm, protocol, workload, handshake, concurrency, maxConnections, m) | req/s median (min-max) | p50 us median (min-max) | p99 us median (min-max) | HTTP/2 stage p50 us (median) | load before -> after | Unit and construction |'
+  local canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 us base | p50 us optimized | p50 us ratio (optimized/base; ratio unit = multiplier (x)) | p99 us base | p99 us optimized | p99 us ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+  s5_check_table "$path" native-paired "$native_header" 7 13 'paired 3-round median (min-max) over alternating rounds 1-3|ratio = optimized/base (median optimized / median base)|ratio unit = multiplier (x) (1.000 = parity)|stage = h2 stage p50 ns with optimized/base median ratio and ratio unit = multiplier (x)|load = paired `cfab-meta` load_before -> load_after' || bad=1
+  s5_check_table "$path" final-only "$final_header" 3 7 'unpaired final-only 3-round median (min-max) from `final/timing-*.out`|baseline native row not captured|no paired comparison' || bad=1
+  s5_check_table "$path" canonical "$canonical_header" 81 17 'single interpreted round (`cperf-client`), alternating base/optimized pair|ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity)|ratio unit = multiplier (x)|p50/p99 us = ns/1000' || bad=1
+  return "$bad"
+}
+s5_check_repro() {
+  local path="$1" bad=0 bullet flat bullet_count timing_count canonical_count profile_count shape_count
+  bullet_count="$(grep -c '^- Client fast-path implementation and paired measurements' "$path" || true)"
+  if [ "${bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: new Reproducing bullet appears %s times, expected 1\n' "${bullet_count:-0}" >&2
+    bad=1
+  fi
+  bullet="$(s5_repro_bullet "$path")"
+  if [ -z "$bullet" ]; then
+    printf 'FAIL reproducing-s5: new Reproducing bullet missing\n' >&2
+    return 1
+  fi
+  flat="$(s5_flat_repro_bullet "$path")"
+  for needle in \
+    'the paired wrapper `bench/scripts/run-client-fastpath-ab.sh` provides `canonical`, `timing`, and `profile` modes' \
+    'extracts the nominated base revision with `git archive`' \
+    'validates and materializes the pinned LeanIn/sc_tls dependencies' \
+    'builds the base and optimized trees sequentially' \
+    'runs `bench/scripts/run-client-perf.sh` and `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order per round' \
+    'prints fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows with row-local `unit`/`construction` and `ratio_opt_over_base`' \
+    'raw paired outputs stay untracked under `bench/results/client-fastpath-ab/`' \
+    'with the recorded alternating campaign under `bench/results/client-fastpath-ab/paired/`' \
+    'recorded rows and construction are in `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**' \
+    'measured values are recorded, never asserted'; do
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL reproducing-s5: missing %s\n' "$needle" >&2
+      bad=1
+    fi
+  done
+  timing_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/scripts/run-client-fastpath-ab.sh timing' || true)"
+  canonical_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/scripts/run-client-fastpath-ab.sh canonical' || true)"
+  profile_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/scripts/run-client-fastpath-ab.sh profile' || true)"
+  shape_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/contracts/client-fastpath-shape.sh' || true)"
+  if [ "${timing_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: timing command appears %s times, expected 1\n' "${timing_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${canonical_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: canonical command appears %s times, expected 1\n' "${canonical_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${profile_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: profile command appears %s times, expected 1\n' "${profile_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${shape_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: shape command appears %s times, expected 1\n' "${shape_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s5_check_traceability() {
+  local path="$1"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function fail(msg) { print "FAIL traceability-s5: " msg > "/dev/stderr"; bad=1 }
+    function strip_ticks(s) { gsub(/`/, "", s); return s }
+    function count_prefix(s, p,   pos,n,tmp) { n=0; tmp=s; while ((pos=index(tmp,p))>0) { n++; tmp=substr(tmp,pos+length(p)); } return n }
+    function extract_refs(s, arr,   pref,pos,rest,tok,i,c,n) {
+      pref="docs/PERFORMANCE.md:"; n=0; rest=s;
+      while ((pos=index(rest,pref))>0) {
+        rest=substr(rest,pos+length(pref)); tok="";
+        for (i=1;i<=length(rest);i++) { c=substr(rest,i,1); if (c ~ /[0-9]/) tok=tok c; else break }
+        n++; arr[n]=(tok=="" ? -1 : tok+0); rest=substr(rest,i);
+      }
+      return n;
+    }
+    function native_row_ok(ln, arm, proto, wl,   expected_mc, expected_m) {
+      if (!(ln in n_arm)) { fail("native summary reference line " ln " is not a native paired table row"); return 0 }
+      if (n_arm[ln] != arm) { fail("native reference line " ln " row arm " n_arm[ln] " does not match summary " arm); return 0 }
+      if (n_proto[ln] != proto) { fail("native reference line " ln " row protocol " n_proto[ln] " does not match summary " proto); return 0 }
+      if (n_wl[ln] != wl) { fail("native reference line " ln " row workload " n_wl[ln] " does not match summary " wl); return 0 }
+      if (n_conc[ln] != "c1") { fail("native reference line " ln " row concurrency " n_conc[ln] " expected c1"); return 0 }
+      expected_mc = (strip_ticks(arm)=="std-standalone" ? "mc1" : "mcdefault");
+      if (n_mc[ln] != expected_mc) { fail("native reference line " ln " row maxConnections " n_mc[ln] " expected " expected_mc); return 0 }
+      expected_m = (proto=="h2" ? "m8" : "m1");
+      if (n_m[ln] != expected_m) { fail("native reference line " ln " row m " n_m[ln] " expected " expected_m); return 0 }
+      return 1;
+    }
+    function canon_row_ok(ln, arm, proto, wl, has_default, conc_req, hs_req,   expected_m, expected_hs, count, i) {
+      if (!(ln in c_arm)) { fail("canonical summary reference line " ln " is not a canonical paired table row"); return 0 }
+      if (c_arm[ln] != arm) { fail("canonical reference line " ln " row arm " c_arm[ln] " does not match summary " arm); return 0 }
+      if (c_proto[ln] != proto) { fail("canonical reference line " ln " row protocol " c_proto[ln] " does not match summary " proto); return 0 }
+      if (c_wl[ln] != wl) { fail("canonical reference line " ln " row workload " c_wl[ln] " does not match summary " wl); return 0 }
+      expected_m = (proto=="h2" ? "8" : "1");
+      if (c_m[ln] != expected_m) { fail("canonical reference line " ln " row m " c_m[ln] " expected " expected_m); return 0 }
+      expected_hs = (hs_req != "" ? hs_req : "none");
+      if (c_hs[ln] != expected_hs) { fail("canonical reference line " ln " row handshake " c_hs[ln] " expected " expected_hs); return 0 }
+      if (has_default && c_mc[ln] != "default") { fail("canonical reference line " ln " row maxConnections " c_mc[ln] " expected default"); return 0 }
+      if (conc_req != "" && c_conc[ln] != conc_req) { fail("canonical reference line " ln " row concurrency " c_conc[ln] " expected " conc_req); return 0 }
+      count=0;
+      for (i=canon_first; i<=canon_last; i++) {
+        if ((i in c_arm) && c_arm[i]==arm && c_proto[i]==proto && c_wl[i]==wl && c_m[i]==expected_m && c_hs[i]==expected_hs && (!has_default || c_mc[i]=="default") && (conc_req=="" || c_conc[i]==conc_req)) count++;
+      }
+      if (count != 1) { fail("canonical reference line " ln " resolves in " count " matching rows"); return 0 }
+      return 1;
+    }
+    function check_native_bullet(b,   tmp, toks, nt, arm, proto, wl, refs, nrefs, k, ln, raw_n, raw, pos, rest, outc, expected_raw) {
+      bullets_native++;
+      tmp=substr(b,3);
+      nt=split(tmp,toks," ");
+      if (nt < 3) { fail("native summary bullet lacks arm/protocol/workload"); return }
+      arm=toks[1]; proto=toks[2]; wl=toks[3];
+      nrefs=extract_refs(b, refs);
+      refs_count += nrefs;
+      if (nrefs == 0) { fail("native summary bullet missing docs/PERFORMANCE.md line reference"); return }
+      for (k=1; k<=nrefs; k++) {
+        ln=refs[k];
+        if (ln < native_first || ln > native_last) { fail("native summary reference line " ln " outside native table range " native_first "-" native_last); continue }
+        if (native_row_ok(ln, arm, proto, wl)) seen_native[ln]++;
+      }
+      raw_n=0; raw=""; rest=b;
+      while ((pos=index(rest,"bench/results/client-fastpath-ab/paired/timing-"))>0) {
+        rest=substr(rest,pos); outc=index(rest,".out");
+        if (outc==0) break;
+        raw=substr(rest,1,outc+3); raw_n++; rest=substr(rest,outc+4);
+      }
+      expected_raw="bench/results/client-fastpath-ab/paired/timing-" strip_ticks(arm) "-" proto "-" wl ".out";
+      if (raw_n != 1) { fail("native summary bullet expected exactly one raw timing filename, got " raw_n); return }
+      if (raw != expected_raw) { fail("native summary raw filename " raw " does not match expected " expected_raw); return }
+    }
+    function check_canon_bullet(b,   tmp, toks, nt, idx, arm, proto, wl, i, tok, has_default, conc_req, hs_req, refs, nrefs, k, ln) {
+      bullets_canon++;
+      tmp=substr(b,3);
+      nt=split(tmp,toks," ");
+      idx=1;
+      if (toks[1]=="Negative") idx=2;
+      if (nt < idx+2) { fail("canonical summary bullet lacks arm/protocol/workload"); return }
+      arm=toks[idx]; proto=toks[idx+1]; wl=toks[idx+2]; idx=idx+3;
+      has_default=0; conc_req=""; hs_req="";
+      for (i=idx; i<=nt; i++) {
+        tok=toks[i];
+        if (substr(tok,1,1) == "(") break;
+        if (tok=="default") has_default=1;
+        else if (tok ~ /^c[0-9]+$/) conc_req=substr(tok,2);
+        else if (tok=="cold" || tok=="reuse") hs_req=tok;
+      }
+      nrefs=extract_refs(b, refs);
+      refs_count += nrefs;
+      if (nrefs == 0) { fail("canonical summary bullet missing docs/PERFORMANCE.md line reference"); return }
+      for (k=1; k<=nrefs; k++) {
+        ln=refs[k];
+        if (ln < canon_first || ln > canon_last) { fail("canonical summary reference line " ln " outside canonical table range " canon_first "-" canon_last); continue }
+        if (canon_row_ok(ln, arm, proto, wl, has_default, conc_req, hs_req)) seen_canon[ln]++;
+      }
+      if (index(b,"bench/results/client-fastpath-ab/paired/canonical.out") == 0) fail("canonical summary bullet missing raw canonical.out filename");
+    }
+    { lines[NR]=$0; total=NR }
+    END {
+      bad=0; refs_count=0; bullets_native=0; bullets_canon=0;
+      native_start=native_end=canon_start=canon_end=0;
+      for (i=1; i<=total; i++) {
+        if (lines[i]=="### Native paired timing rows") native_start=i;
+        if (lines[i]=="### Final-only native timing rows and limitations") native_end=i;
+        if (lines[i]=="### Canonical paired interpreted rows") canon_start=i;
+        if (lines[i]=="### Out-of-scope surfaces and upstream asks") canon_end=i;
+      }
+      if (!native_start || !native_end || !canon_start || !canon_end) { fail("table section headings missing"); exit 1 }
+      native_first=0; native_last=0; native_count=0; header_line=0;
+      for (i=native_start; i<native_end; i++) if (lines[i] ~ /^\| Row \(arm, protocol, workload, concurrency, maxConnections, m\) \|/) { header_line=i; break }
+      if (header_line > 0) {
+        j=header_line+2;
+        while (j < native_end && lines[j] ~ /^\|/) {
+          native_count++; native_line[native_count]=j;
+          split(lines[j], parts, "|"); cell=trim(parts[2]); split(cell, toks, /[ \t]+/);
+          n_arm[j]=toks[1]; n_proto[j]=toks[2]; n_wl[j]=toks[3]; n_conc[j]=toks[4]; n_mc[j]=toks[5]; n_m[j]=toks[6];
+          j++;
+        }
+      }
+      if (native_count != 7) fail("native table has " native_count " data rows, expected 7");
+      if (native_count>0) { native_first=native_line[1]; native_last=native_line[native_count]; }
+      canon_first=0; canon_last=0; canon_count=0; header_line=0;
+      for (i=canon_start; i<canon_end; i++) if (lines[i] ~ /^\| Arm \| protocol \| workload \| maxConnections \| m \| concurrency \| handshake \|/) { header_line=i; break }
+      if (header_line > 0) {
+        j=header_line+2;
+        while (j < canon_end && lines[j] ~ /^\|/) {
+          canon_count++; canon_line[canon_count]=j;
+          split(lines[j], parts, "|");
+          c_arm[j]=trim(parts[2]); c_proto[j]=trim(parts[3]); c_wl[j]=trim(parts[4]);
+          c_mc[j]=trim(parts[5]); c_m[j]=trim(parts[6]); c_conc[j]=trim(parts[7]); c_hs[j]=trim(parts[8]);
+          j++;
+        }
+      }
+      if (canon_count != 81) fail("canonical table has " canon_count " data rows, expected 81");
+      if (canon_count>0) { canon_first=canon_line[1]; canon_last=canon_line[canon_count]; }
+      native_summary=""; cur="";
+      for (i=native_last+1; i<native_end; i++) {
+        s=lines[i]; native_summary = native_summary " " trim(s);
+        if (s ~ /^- /) { if (cur != "") check_native_bullet(cur); cur=s; }
+        else if (cur != "") {
+          if (s ~ /^[ \t]*$/) { check_native_bullet(cur); cur=""; }
+          else cur = cur " " trim(s);
+        }
+      }
+      if (cur != "") check_native_bullet(cur);
+      if (index(native_summary,"ratio unit = multiplier (x)") == 0 || index(native_summary,"1.000 = parity") == 0 || index(native_summary,"optimized/base") == 0) fail("native summary missing multiplier wording (ratio unit = multiplier (x), optimized/base, 1.000 = parity)");
+      if (bullets_native != 7) fail("native summary has " bullets_native " bullets, expected 7");
+      if (native_count>0) for (i=1; i<=native_count; i++) { ln=native_line[i]; if (seen_native[ln] != 1) fail("native table row line " ln " cited " seen_native[ln]+0 " times in summary, expected once"); }
+      canon_summary=""; canon_pre=""; in_pre=1;
+      for (i=canon_last+1; i<canon_end; i++) {
+        s=lines[i]; canon_summary = canon_summary " " trim(s);
+        if (in_pre) { if (s ~ /^- /) in_pre=0; else canon_pre = canon_pre " " trim(s); }
+      }
+      if (index(canon_summary,"ratio unit = multiplier (x)") == 0 || index(canon_summary,"1.000 = parity") == 0 || index(canon_summary,"optimized/base") == 0) fail("canonical summary missing multiplier wording (ratio unit = multiplier (x), optimized/base, 1.000 = parity)");
+      if (index(canon_pre,"73 improved and 8 regressed") == 0) fail("canonical aggregate summary missing 73 improved and 8 regressed fact");
+      if (index(canon_pre,"bench/results/client-fastpath-ab/paired/canonical.out") == 0) fail("canonical aggregate summary missing raw canonical.out filename");
+      pref="docs/PERFORMANCE.md:"; pos=index(canon_pre,pref);
+      if (pos == 0) fail("canonical aggregate summary missing docs/PERFORMANCE.md range reference");
+      else {
+        rest=substr(canon_pre,pos+length(pref)); startnum=""; endnum="";
+        for (i=1;i<=length(rest);i++){ c=substr(rest,i,1); if (c ~ /[0-9]/) startnum=startnum c; else break }
+        if (substr(rest,i,1) != "-") fail("canonical aggregate summary line reference is not a range");
+        rest=substr(rest,i+1);
+        for (i=1;i<=length(rest);i++){ c=substr(rest,i,1); if (c ~ /[0-9]/) endnum=endnum c; else break }
+        refs_count++;
+        if (startnum+0 != canon_first || endnum+0 != canon_last) fail("canonical aggregate range " startnum "-" endnum " does not match canonical table range " canon_first "-" canon_last);
+      }
+      cur="";
+      for (i=canon_last+1; i<canon_end; i++) {
+        s=lines[i];
+        if (s ~ /^- /) { if (cur != "") check_canon_bullet(cur); cur=s; }
+        else if (cur != "") {
+          if (s ~ /^[ \t]*$/) { check_canon_bullet(cur); cur=""; }
+          else cur = cur " " trim(s);
+        }
+      }
+      if (cur != "") check_canon_bullet(cur);
+      if (bullets_canon != 15) fail("canonical summary has " bullets_canon " bullets, expected 15");
+      total_occ = count_prefix(native_summary,"docs/PERFORMANCE.md:") + count_prefix(canon_summary,"docs/PERFORMANCE.md:");
+      if (total_occ != refs_count) fail("summary docs/PERFORMANCE.md references count " total_occ " differs from resolved refs " refs_count);
+      if (refs_count != 23) fail("summary docs/PERFORMANCE.md reference count " refs_count ", expected 23");
+      exit bad;
+    }
+  ' "$path"
+}
+s5_check_guards() {
+  local path="$1" bad=0 section bullet text
+  section="$(s5_section "$path")"
+  bullet="$(s5_repro_bullet "$path")"
+  if [ -z "$section" ] || [ -z "$bullet" ]; then
+    printf 'FAIL guards-s5: new section or Reproducing bullet missing\n' >&2
+    return 1
+  fi
+  text="$section
+$bullet"
+  if printf '%s\n' "$text" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'; then
+    printf 'FAIL guards-s5: process vocabulary in new section or Reproducing bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'; then
+    printf 'FAIL guards-s5: local or scratch path in new section or Reproducing bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '\u2014' -e '\u2192'; then
+    printf 'FAIL guards-s5: escape artifact in new section or Reproducing bullet\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s5_check_all() {
+  local path="$1" bad=0
+  s5_check_headings "$path" || bad=1
+  s5_check_facts "$path" || bad=1
+  s5_check_tables "$path" || bad=1
+  s5_check_repro "$path" || bad=1
+  s5_check_traceability "$path" || bad=1
+  s5_check_guards "$path" || bad=1
+  return "$bad"
+}
+
+s5_real_ok=1
+group_fail=0
+s5_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s5: new client fast-path heading appears once after C2 investigation and before Reproducing with intro pointer\n'
+fi
+group_fail=0
+s5_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-s5: host, toolchain, pinned CPUs/revisions/provenance, paired raw outputs, wrapper commands/construction, fast paths, contracts, correction, final-only unpaired limits and cadence facts present\n'
+fi
+group_fail=0
+s5_check_tables "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS tables-s5: native paired 7-row, final-only 3-row and canonical 81-row tables have exact headers, columns, nonempty cells and row-local unit/construction/ratio facts\n'
+fi
+group_fail=0
+s5_check_repro "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-s5: paired wrapper timing/canonical/profile and shape commands appear once with pointer and construction facts\n'
+fi
+group_fail=0
+s5_check_traceability "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS traceability-s5: 23 summary docs/PERFORMANCE.md line references resolve to exact native/canonical table rows or aggregate range with matching raw filenames and multiplier wording\n'
+fi
+group_fail=0
+s5_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s5: new section and Reproducing bullet clean of process vocabulary, local paths and escape artifacts\n'
+fi
+
+s5_control_tmp="$(mktemp -d)"
+s5_control_fail=0
+s5_control_clean="$s5_control_tmp/clean.md"
+cp -- "$doc" "$s5_control_clean"
+s5_first_native_ref="$(awk '
+  /^Every native summary citation below/ {on=1}
+  on && match($0,/docs\/PERFORMANCE\.md:[0-9]+/) {
+    print substr($0,RSTART+length("docs/PERFORMANCE.md:"),RLENGTH-length("docs/PERFORMANCE.md:"))
+    exit
+  }
+' "$doc")"
+s5_wrong_target_ref="$((s5_first_native_ref + 1))"
+s5_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-s5: %s detector result unexpected\n' "$name" >&2
+    s5_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s5: %s\n' "$name"
+}
+# Positive clean copy controls for every new detector (real document must first pass).
+if [ "$s5_real_ok" -eq 1 ]; then
+  s5_control_check clean-headings s5_check_headings "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-facts s5_check_facts "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-tables s5_check_tables "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-repro s5_check_repro "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-traceability s5_check_traceability "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-guards s5_check_guards "$s5_control_clean" "$s5_control_clean" clean-pass
+fi
+# Missing heading.
+awk -v h="$s5_heading" '$0 == h {next} {print}' "$doc" >"$s5_control_tmp/dirty-missing-heading.md"
+s5_control_check missing-heading s5_check_headings "$s5_control_tmp/dirty-missing-heading.md" "$s5_control_clean" dirty-fail
+# Wrong heading order (move Reproducing before new section is not possible simply; swap C2/new heading markers).
+awk -v c2="$s5_c2_heading" -v s5="$s5_heading" '
+  $0 == c2 {print s5; next}
+  $0 == s5 {print c2; next}
+  {print}
+' "$doc" >"$s5_control_tmp/dirty-order-heading.md"
+s5_control_check wrong-heading-order s5_check_headings "$s5_control_tmp/dirty-order-heading.md" "$s5_control_clean" dirty-fail
+# Missing intro pointer sentence.
+awk 'index($0,"A paired client fast-path implementation and measurement run at LeanIn") > 0 {next} {print}' "$doc" >"$s5_control_tmp/dirty-intro.md"
+s5_control_check missing-intro-pointer s5_check_headings "$s5_control_tmp/dirty-intro.md" "$s5_control_clean" dirty-fail
+# Missing raw path fact.
+sed 's#paired/canonical.out#paired/removed.out#' "$doc" >"$s5_control_tmp/dirty-raw.md"
+s5_control_check missing-raw-path s5_check_facts "$s5_control_tmp/dirty-raw.md" "$s5_control_clean" dirty-fail
+# Missing corrected execution/provenance fact.
+sed 's#execution=interpreted#execution=native#' "$doc" >"$s5_control_tmp/dirty-command-fact.md"
+s5_control_check missing-command-fact s5_check_facts "$s5_control_tmp/dirty-command-fact.md" "$s5_control_clean" dirty-fail
+# Missing/wrong precision-correction facts: H1Pool guard split, profile claim, provenance, D4.
+sed 's#adds an inline `H1Pool.acquire` fast path that applies#adds inline `H1Pool.acquire` and `release` fast paths for an open pool with an idle slot or#' "$doc" >"$s5_control_tmp/dirty-h1pool-fact.md"
+s5_control_check wrong-h1pool-acquire-fact s5_check_facts "$s5_control_tmp/dirty-h1pool-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no paired profile rows#paired profile rows#' "$doc" >"$s5_control_tmp/dirty-profile-fact.md"
+s5_control_check missing-no-profile-claim s5_check_facts "$s5_control_tmp/dirty-profile-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no measured fast-path change#synthetic provenance change#' "$doc" >"$s5_control_tmp/dirty-provenance-fact.md"
+s5_control_check missing-provenance-after-fact s5_check_facts "$s5_control_tmp/dirty-provenance-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no test seam was added#a test seam was added#' "$doc" >"$s5_control_tmp/dirty-d4-fact.md"
+s5_control_check missing-d4-limitation-fact s5_check_facts "$s5_control_tmp/dirty-d4-fact.md" "$s5_control_clean" dirty-fail
+# Missing D1 correction fact.
+sed 's#28 `PASS` / 2 `FAIL`#99 `PASS` / 0 `FAIL`#' "$doc" >"$s5_control_tmp/dirty-d1.md"
+s5_control_check missing-d1-correction s5_check_facts "$s5_control_tmp/dirty-d1.md" "$s5_control_clean" dirty-fail
+# Missing D3 supersede-separate-captures fact.
+sed 's#superseded for every paired table#not-superseded for every paired table#' "$doc" >"$s5_control_tmp/dirty-supersede.md"
+s5_control_check missing-supersede-fact s5_check_facts "$s5_control_tmp/dirty-supersede.md" "$s5_control_clean" dirty-fail
+# Missing final-only-unpaired fact.
+sed 's#explicitly unpaired final-only rows#explicitly paired final-only rows#' "$doc" >"$s5_control_tmp/dirty-final-only-unpaired.md"
+s5_control_check missing-final-only-unpaired s5_check_facts "$s5_control_tmp/dirty-final-only-unpaired.md" "$s5_control_clean" dirty-fail
+# Missing #211/no-mask fact.
+sed 's#cancellation semantics are untouched and unmasked#cancellation semantics are synthetic and masked#' "$doc" >"$s5_control_tmp/dirty-211.md"
+s5_control_check missing-211-nomask s5_check_facts "$s5_control_tmp/dirty-211.md" "$s5_control_clean" dirty-fail
+# Missing out-of-scope fact.
+sed 's#run or full 13-arm x 8-workload matrix is claimed#run or full synthetic matrix is claimed#' "$doc" >"$s5_control_tmp/dirty-scope.md"
+s5_control_check missing-out-of-scope s5_check_facts "$s5_control_tmp/dirty-scope.md" "$s5_control_clean" dirty-fail
+# Missing limits fact.
+sed 's#ENOMEM (-12)#synthetic-limit-removed#' "$doc" >"$s5_control_tmp/dirty-limit.md"
+s5_control_check missing-limits s5_check_facts "$s5_control_tmp/dirty-limit.md" "$s5_control_clean" dirty-fail
+# Missing ratio/unit/construction cell facts in a table row.
+awk -F'|' 'BEGIN{OFS="|"} index($0,"lean-standalone` h1 bodyless c1 mcdefault") > 0 && !done {$(NF-1)=" removed construction "; done=1} {print}' "$doc" >"$s5_control_tmp/dirty-table-ratio.md"
+s5_control_check missing-table-ratio s5_check_tables "$s5_control_tmp/dirty-table-ratio.md" "$s5_control_clean" dirty-fail
+# Missing table data row.
+awk 'index($0,"lean-standalone` h2 subscription hs=none") > 0 {next} {print}' "$doc" >"$s5_control_tmp/dirty-table-row.md"
+s5_control_check missing-table-row s5_check_tables "$s5_control_tmp/dirty-table-row.md" "$s5_control_clean" dirty-fail
+# Missing table column (remove one cell from the canonical table).
+awk -F'|' 'BEGIN{OFS="|"} /^\| `lean-client-n1` \| h1 \| bodyless \| default \| 1 \| 8 \| none \|/ && !done {$(NF-1)=""; done=1} {print}' "$doc" >"$s5_control_tmp/dirty-table-col.md"
+s5_control_check missing-table-column s5_check_tables "$s5_control_tmp/dirty-table-col.md" "$s5_control_clean" dirty-fail
+# Missing Reproducing command in the new bullet.
+sed 's#nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh#nix develop "path:$PWD" -c bash bench/contracts/removed-shape.sh#' "$doc" >"$s5_control_tmp/dirty-repro-command.md"
+s5_control_check missing-repro-command s5_check_repro "$s5_control_tmp/dirty-repro-command.md" "$s5_control_clean" dirty-fail
+# Duplicate Reproducing shape command in the new bullet.
+awk '/nix develop "path:\$PWD" -c bash bench\/contracts\/client-fastpath-shape\.sh/ {print; print; next} {print}' "$doc" >"$s5_control_tmp/dirty-repro-duplicate.md"
+s5_control_check duplicate-repro-command s5_check_repro "$s5_control_tmp/dirty-repro-duplicate.md" "$s5_control_clean" dirty-fail
+# New-section process vocabulary, local path and escape artifact controls.
+awk -v h="$s5_heading" '$0 == h {print; print "synthetic coder note in the new section"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-vocab.md"
+s5_control_check new-section-vocab s5_check_guards "$s5_control_tmp/dirty-s5-vocab.md" "$s5_control_clean" dirty-fail
+awk -v h="$s5_heading" '$0 == h {print; print "synthetic path /home/maren/example"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-path.md"
+s5_control_check new-section-path s5_check_guards "$s5_control_tmp/dirty-s5-path.md" "$s5_control_clean" dirty-fail
+awk -v h="$s5_heading" '$0 == h {print; print "synthetic escape \\u2014 marker"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-escape.md"
+s5_control_check new-section-escape s5_check_guards "$s5_control_tmp/dirty-s5-escape.md" "$s5_control_clean" dirty-fail
+# Round-2 multiplier header/cell controls.
+sed 's#req/s ratio (optimized/base; ratio unit = multiplier (x))#req/s ratio (optimized/base; ratio unit = multiplier (y))#' "$doc" >"$s5_control_tmp/dirty-ratio-header.md"
+s5_control_check changed-ratio-multiplier-header s5_check_tables "$s5_control_tmp/dirty-ratio-header.md" "$s5_control_clean" dirty-fail
+awk 'index($0,"lean-standalone` h1 bodyless c1 mcdefault m1") > 0 && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-native-ratio-cell.md"
+s5_control_check changed-native-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-native-ratio-cell.md" "$s5_control_clean" dirty-fail
+awk '/^\| `lean-client-n1` \| h1 \| bodyless \| default \| 1 \| 8 \| none \|/ && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-canonical-ratio-cell.md"
+s5_control_check changed-canonical-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-canonical-ratio-cell.md" "$s5_control_clean" dirty-fail
+# Round-2 traceability negative controls (line refs derived from the current document).
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#removed-reference#" "$doc" >"$s5_control_tmp/dirty-deleted-ref.md"
+s5_control_check deleted-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-deleted-ref.md" "$s5_control_clean" dirty-fail
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#docs/PERFORMANCE.md:9999#" "$doc" >"$s5_control_tmp/dirty-wrong-line-ref.md"
+s5_control_check wrong-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-wrong-line-ref.md" "$s5_control_clean" dirty-fail
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#docs/PERFORMANCE.md:${s5_wrong_target_ref}#" "$doc" >"$s5_control_tmp/dirty-wrong-row-target.md"
+s5_control_check wrong-summary-row-target s5_check_traceability "$s5_control_tmp/dirty-wrong-row-target.md" "$s5_control_clean" dirty-fail
+sed 's#timing-lean-standalone-h1-bodyless.out#removed.out#' "$doc" >"$s5_control_tmp/dirty-missing-raw-filename.md"
+s5_control_check missing-summary-raw-filename s5_check_traceability "$s5_control_tmp/dirty-missing-raw-filename.md" "$s5_control_clean" dirty-fail
+sed 's#bench/results/client-fastpath-ab/paired/canonical.out#bench/results/client-fastpath-ab/paired/removed.out#g' "$doc" >"$s5_control_tmp/dirty-missing-canonical-raw.md"
+s5_control_check missing-canonical-raw-filenames s5_check_traceability "$s5_control_tmp/dirty-missing-canonical-raw.md" "$s5_control_clean" dirty-fail
+awk '
+  /^Every native summary citation below/ {in_summary=1}
+  in_summary && !done && index($0,"ratio unit = multiplier (x)") > 0 {
+    sub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1
+  }
+  {print}
+' "$doc" >"$s5_control_tmp/dirty-summary-multiplier.md"
+s5_control_check missing-summary-multiplier-wording s5_check_traceability "$s5_control_tmp/dirty-summary-multiplier.md" "$s5_control_clean" dirty-fail
+rm -rf -- "$s5_control_tmp"
+if [ "$s5_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s5: client fast-path section detector controls failed\n' >&2
+  fail=1
+fi
+
+# --- Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1) ---
+s2_heading='## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)'
+s2_prev_heading='## Client scaling and cluster anchors (LeanIn v0.26.1)'
+s2_hist_heading='## Historical benchmark naming'
+s2_repro_heading='## Reproducing'
+s2_intro_pointer='A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history.'
+s2_c3_sentence='A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted.'
+s2_c3_marker='A paired client fast-path implementation and measurement run at LeanIn'
+
+s2_oldshape_header='| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |'
+s2_shared_header='| Arm | req/s | p50 | p99 | completed | server_cpu_s | client_cpu_s | load before -> after | Unit and construction |'
+s2_h1cg_header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
+s2_h2cg_header='| Arm | timestamp | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | http (share) | runtime (share) | alloc (share) | system (share) | other (share) | Ir/req unit and construction | alloc Ir/req unit and construction |'
+s2_stage_header='| Mode | spawns / channel / outcome-awaits (mean) | route-span p50 (us) | response-encode-write-complete p50 (us) | read-decode p50 (us) | decode-stream-open p50 (ns) | stream-open-handler-start p50 (us) | handler-start-handler-done p50 (us) | handler-done-response-encode p50 (ns) | connection-setup p50 (us) | client p50 (us) | client p99 (us) | Unit and construction |'
+s2_canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+s2_timing_header='| Round | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 ns base | p50 ns optimized | p50 ns ratio (optimized/base; ratio unit = multiplier (x)) | p99 ns base | p99 ns optimized | p99 ns ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+s2_scaling_header='| Arm | Protocol | req_s | p50_us | p99_us | completed | failed | busy | client_cpu_s | server_cpu_s | wall_s | pinning | Unit and construction |'
+
+s2_oldshape_unit='req/s = requests * 1000 / elapsed_ms'
+s2_cg_ir_unit='Ir/request = Ir total / 200'
+s2_cg_alloc_unit='alloc Ir/request = alloc Ir / 200'
+s2_shared_unit='req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after'
+s2_stage_unit='400 requests, 1 pass, sample-rate 1; latency p50 as printed (us/ns); crossing mean values per request; client p50/p99 = bench-side observation; values recorded, never asserted'
+s2_canonical_unit='req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree'
+s2_timing_unit='req/s = requests per second; p50/p99 = printed ns; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); native alternating paired round'
+s2_scaling_unit='p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted'
+
+s2_subheadings='### Measured code state, host, topology, and cgroup construction
+### Exact commands and raw outputs
+### Final shared scaling rows — incomplete under issue #217
+### Final H1 old-shape and callgrind rows
+### Final H2 callgrind and stage attribution
+### Final client fast-path paired and scaling rows
+### Limitations, reference-instance status, and cadence'
+
+s2_section() {
+  awk -v h="$s2_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+s2_flat_section() {
+  s2_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s2_cmd_flat() {
+  s2_flat_section "$1" | sed 's/\\ / /g'
+}
+s2_count_exact() {
+  grep -cxF -- "$2" "$1" || true
+}
+s2_load_text_rows() {
+  s2_rows=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && s2_rows+=("$line")
+  done <<<"$1"
+}
+s2_parse_row() {
+  local row="$1"
+  row="${row#|}"
+  row="${row%|}"
+  s2_cells=()
+  IFS='|' read -r -a s2_cells <<<"$row"
+}
+s2_extract_table_text() {
+  printf '%s\n' "$1" | awk -v hdr="$2" -v want="${3:-1}" '
+    $0 == hdr { n++; if (n == want) { on=1; next } }
+    on && /^\|/ { print; next }
+    on { exit }
+  '
+}
+s2_is_separator_row() {
+  local row="$1" want_cols="$2" inner i cell
+  case "$row" in
+  \|*\|) ;;
+  *) return 1 ;;
+  esac
+  inner="${row#|}"
+  inner="${inner%|}"
+  s2_cells=()
+  IFS='|' read -r -a s2_cells <<<"$inner"
+  [ "${#s2_cells[@]}" -eq "$want_cols" ] || return 1
+  for ((i = 0; i < want_cols; i++)); do
+    cell="$(trim_cell "${s2_cells[$i]}")"
+    [[ $cell =~ ^:?-+:?$ ]] || return 1
+  done
+  return 0
+}
+
+s2_fact_needles() {
+  cat <<'S2_FACTS'
+sec1-heading@@@### Measured code state, host, topology, and cgroup construction
+code-state@@@Measured code state is `0537c9689093dd8d3f2acc62d62b2854545cb142` (production and bench code final)
+leanin-pin@@@LeanIn `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+docs-after@@@documentation edits follow measurement and do not change the bench binaries or production sources
+raw-untracked@@@raw outputs stay untracked under `bench/results/v2-final/`
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+nproc@@@host `nproc=32`/`nproc_all=32` and scope `nproc=4`
+cpu@@@CPU `AMD Ryzen 9 7950X3D 16-Core Processor`
+governor@@@CPU governor `performance`
+online-cpus@@@32 online CPUs `0-31`
+topology@@@1 socket/16 cores/2 threads per core/1 NUMA node
+cpus-allowed@@@`cpus_allowed_list=0-31`
+threads-env@@@`OMP_NUM_THREADS`/`LEAN_NUM_THREADS` are unset
+scope-command@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --
+memory-max@@@`memory.max=6442450944`
+cpu-max@@@`cpu.max=400000 100000`
+memory-swap@@@memory total 127907 MB, available 99863 MB at capture, swap 958/975 MB used
+shared-limitation@@@shared host and swap limitation
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+python-version@@@Python `3.14.7`
+h2load-version@@@h2load `nghttp2/1.70.0`
+valgrind-version@@@valgrind `3.27.1`
+taskset-version@@@taskset util-linux `2.42.4`
+cargo-version@@@cargo `1.98.0`
+rustc-version@@@rustc `1.98.1`
+sec2-heading@@@### Exact commands and raw outputs
+all-scope@@@All commands ran under the systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- scope.
+gate-exit@@@The full standard gate exited 0.
+contract-count@@@All 34 focused package, route, client, and HTTP/2 contract steps, run from the `AGENTS.md` check commands
+focused-contract-commands@@@The focused package, route, client, and HTTP/2 contract commands are listed in `AGENTS.md` under Checks.
+raw-shared@@@bench/results/v2-final/shared-scaling
+raw-shared-rerun@@@bench/results/v2-final/shared-scaling-rerun
+raw-oldshape@@@bench/results/v2-final/h1-old-shape
+raw-h1cg@@@bench/results/v2-final/h1-callgrind
+raw-h1cg-before@@@bench/results/v2-final/h1-callgrind-before
+raw-h2cg@@@bench/results/v2-final/h2-callgrind
+raw-stage@@@bench/results/v2-final/stage
+raw-canonical@@@bench/results/v2-final/client-fastpath-canonical
+raw-timing@@@bench/results/v2-final/client-fastpath-timing-h2-streaming
+raw-cscaling@@@bench/results/v2-final/client-scaling
+log-wrongcwd@@@One earlier before-tree callgrind attempt that ran from the wrong working directory was discarded and is not used.
+sec3-heading@@@### Final shared scaling rows — incomplete under issue #217
+issue217@@@scidonia/sc-http-lean#217
+incomplete@@@The final shared-scaling run is incomplete under production finding #217
+no-source@@@No source edits were made.
+no-stability@@@no stability claim is made
+no-clean@@@no clean-pass claim is made
+no-medians@@@no complete 17-arm median table is presented
+first-run-context@@@The first run's raw output is under `bench/results/v2-final/shared-scaling`.
+rerun-context@@@The rerun's raw output is under `bench/results/v2-final/shared-scaling-rerun`.
+first-fail@@@h1-single-queued-buffered-2 exited 139 after stdin EOF
+first-port@@@(port 37743)
+stress-timeout@@@The stress reproduction timed out in round 3: the server did not exit within 30s after stdin EOF.
+rerun-fail@@@The rerun failed h1-single-queued-buffered-2 with h2load completed zero requests.
+only-rerun@@@The bounded rerun was the only rerun and no further shared-scaling reruns were made.
+raw-10-files@@@the first-run raw directory has 10 files: the 9 completed rows plus the failed arm's h1-single-queued-buffered-2-r1.txt
+missing-arms1@@@h1-single-queued-buffered-2/4/8
+missing-arms2@@@h1-single-pinned-streaming-1
+missing-arms3@@@h2-carrier-group-pinned-streaming-inline-1/2/4/8
+no-final-rows@@@have no final-tree rows
+no-rounds23@@@no rounds 2/3 completed
+spread@@@The h1-single-queued-buffered-1 spread (70921.80 vs 9935.00 req/s) is recorded as a host/instability caveat, not a stability claim.
+sec4-heading@@@### Final H1 old-shape and callgrind rows
+before-tree@@@b6baef65a4f5a303dd19420b19807642d16de4d3
+before-leanin@@@LeanIn `v0.23.0` at commit `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`
+before-sctls@@@sc_tls `v0.7.0` at commit `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`
+all-errors@@@All 27 rows record `errors=0` in the raw log.
+rounding-note@@@The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+cg-requests@@@requests=200
+cg-path@@@path=/bench
+cg-server-cpu@@@server_cpu=2
+cg-client-cpu@@@client_cpu=3
+cg-pinning@@@pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-valgrind@@@valgrind_version=valgrind-3.27.1
+cg-instrumentation@@@callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-caveat@@@these are workstation development-loop baselines; values are recorded, never asserted
+cg-profile-after-shared@@@bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-profile-after-compat@@@bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-profile-before-shared@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-profile-before-compat@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-ts-before-shared@@@2026-12-20T08:03:07Z
+cg-ts-before-compat@@@2026-12-20T08:03:14Z
+cg-ts-after-shared@@@2026-12-20T07:58:48Z
+cg-ts-after-compat@@@2026-12-20T07:58:53Z
+legacy-alias@@@The before arm label h1-shared is the legacy accepted alias of h1-single-pinned-buffered.
+delta-shared-ir@@@-7,090,395 Ir (-34.3%)
+delta-shared-irreq@@@-35,452.0 Ir/req (-34.3%)
+delta-shared-calls@@@-40,750 alloc calls (-26.5%)
+delta-shared-alloc-ir@@@-649,606 alloc Ir (-25.9%, -3,248.0 Ir/req)
+delta-compat-ir@@@-12,312,621 Ir (-37.9%)
+delta-compat-irreq@@@-61,563.1 Ir/req (-37.9%)
+delta-compat-calls@@@-98,857 alloc calls (-32.6%)
+delta-compat-alloc-ir@@@-1,562,070 alloc Ir (-33.1%, -7,810.3 Ir/req)
+delta-formula@@@Deltas are computed as (after - before) / before * 100%
+h1-limits-single@@@single loopback connection
+h1-limits-200@@@200 sequential requests
+h1-limits-pair@@@one before/after pair
+h1-limits-host@@@shared host
+h1-limits-never@@@values are recorded, never asserted
+h1-cadence@@@Re-measure when the H1 serving path, LeanIn pin, or bench-serving changes; no canonical claim is made.
+sec5-heading@@@### Final H2 callgrind and stage attribution
+h2cg-profile-inline@@@bench/results/v2-final/h2-callgrind/callgrind.h2-carrier-group-pinned-streaming-inline.out
+h2cg-profile-dispatch@@@bench/results/v2-final/h2-callgrind/callgrind.h2-carrier-group-pinned-streaming-dispatch-inline.out
+h2cg-ts-inline@@@2026-12-20T08:00:55Z
+h2cg-ts-dispatch@@@2026-12-20T08:01:04Z
+stage-files@@@bench/results/v2-final/stage/h2-carrier-group-pinned-streaming-dispatch-inline-pass1.dump
+stage-construction@@@400 requests, 1 pass, sample-rate 1
+no-h2-before-tree@@@no same-session before tree is recorded for H2
+h2-historical-preserved@@@the historical H2R and H2C paired sections are preserved
+h2-workstation@@@workstation development-loop rows with reference-instance pending
+sec6-heading@@@### Final client fast-path paired and scaling rows
+canonical-base@@@base revision 6d93a02c90156a0100655c9163800c4175270f0a
+canonical-optimized@@@optimized revision 0537c9689093dd8d3f2acc62d62b2854545cb142
+canonical-exec@@@execution=interpreted
+canonical-meta-keys@@@34 cfab-meta keys
+canonical-pair-rows@@@405 cfab-pair rows = 81 variants x 5 metrics (req_s, p50_ns, p99_ns, client_cpu_s, server_cpu_s)
+canonical-pinning@@@pinning=server=24;client=25-28
+canonical-load@@@load 5.25 -> 3.59
+canonical-binary@@@binary sha256 2f5cf92869b085a339fa27f8d4136284e4642e2bb289e906cf06389b17128eca on both trees
+canonical-range@@@req_s ratio_opt_over_base range 0.8740-1.6239
+canonical-unit-fact@@@ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity)
+timing-exec@@@execution=native
+timing-pair-rows@@@39 cfab-pair rows = 13 metrics x 3 alternating rounds
+timing-prov-base@@@native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6
+timing-prov-opt@@@native_provenance_optimized=a7f4b86be6e4b4eb5bce683179fc001f41c7cda0f9f674e083fcf203be9526de
+timing-bin-base@@@binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b
+timing-bin-opt@@@binary_sha256_optimized=d20ace9aae6499b6196c374ed8fe49b0d153d676fabf0a8c5d71ac622b701106
+timing-load@@@load 3.72 -> 5.12
+timing-stage1@@@Round 1 records h2_open_p50_ns 90562 -> 106664 (ratio 1.1778, ratio unit = multiplier (x)) and h2_pull_p50_ns 504899 -> 361479 (ratio 0.7159, ratio unit = multiplier (x)).
+cscale-rows@@@19 cscale rows
+cscale-arms@@@13 declared arms
+cscale-timestamp@@@timestamp=2026-12-20T08:12:13Z
+cscale-host@@@host=guanyin
+cscale-kernel@@@kernel=6.18.68
+cscale-nproc@@@nproc=4 and nproc_all=32
+cscale-model@@@CPU `AMD Ryzen 9 7950X3D 16-Core Processor`
+cscale-governor@@@cpu_governor=performance
+cscale-quota@@@cpu_quota=400000/100000
+cscale-pinning@@@pinning=none
+cscale-node@@@node_version=v24.21.0
+cscale-hyper@@@hyper 1.13.1 and tokio 1.54.2
+cscale-githead@@@git_head=0537c9689093dd8d3f2acc62d62b2854545cb142
+cscale-leanin@@@leanin_pin=v0.26.1
+cscale-sctls@@@sc_tls_pin=v0.8.0
+cscale-load@@@load 4.65 -> 3.97
+cscale-duplex@@@duplex_211=stable-lean-arms:lean-standalone,lean-client-n1,lean-client-n2,lean-originpool;refused:lean-client-n4,lean-client-n8;node-hyper-anchors-unaffected
+cscale-arms-note@@@The declared hyper arms are hyper-h1-multi-t4 and hyper-h2-multi-t4.
+cscale-row-status@@@All 19 rows have failed=0, busy=0, and pinning=none.
+sec7-heading@@@### Limitations, reference-instance status, and cadence
+reference-pending@@@The status is reference-instance-pending: no reference-instance rows are recorded or claimed, and no worker was leased, created, stopped, or deleted.
+canonical-pending@@@canonical rows remain pending outside this verification
+workstation-scope@@@all new rows are workstation development-loop rows under the shared host, swap, and load and the 6G/400% scope quota
+limitation-211@@@The #211 production duplex receive-cancellation race is unchanged, with stable-arm exemptions, no masking, and no retry-as-pass.
+limitation-214@@@The #214 dynlib flag drift is left for #216 unless the final gate fails.
+no-new-changes@@@no new feature, bench, or pin changes are included
+no-full-matrix@@@the full default client matrix was not run
+values-recorded@@@measured values are recorded, never asserted in bench drivers
+cadence-triggers@@@Re-measure when the H1 or H2 serving paths, the client facade, Pool, Exchange, or Http, the LeanIn pin or runtime, the bench/anchor/harness/peer scripts or construction, or the host, topology, or quota changes; a later reference-instance run replaces workstation rows only when recorded canonical rows exist.
+S2_FACTS
+}
+
+s2_command_needles() {
+  cat <<'S2_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling
+bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling-rerun
+bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
+TREE_BEFORE="$(mktemp -d)"
+REPO="$PWD"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat')
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/v2-final/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/v2-final/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh canonical --arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone --workloads bodyless,small,upload,streaming,subscription,handshake --rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8 --server-cpus 24 --client-cpus 25-28 --out bench/results/v2-final/client-fastpath-canonical
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh timing --arm lean-standalone --protocol h2 --workload streaming --rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --max-connections default --m 8 --server-cpus 24 --client-cpus 25-28 --out bench/results/v2-final/client-fastpath-timing-h2-streaming
+nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8,lean-standalone,lean-originpool,std-standalone,node-h1,node-h2,hyper-h1-single,hyper-h1-multi-t4,hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads bodyless --concurrency 8 --warmup-seconds 0.2 --measure-seconds 0.8 --rounds 1 --out bench/results/v2-final/client-scaling
+S2_COMMANDS
+}
+
+s2_oldshape_meta_lines() {
+  cat <<'S2_META'
+oldshape-meta timestamp=2026-12-20T07:56:15Z
+oldshape-meta uname=Linux 6.18.68
+oldshape-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+oldshape-meta node_version=v24.21.0
+oldshape-meta nproc=4
+oldshape-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+oldshape-meta governor=performance
+oldshape-meta server_cpu=2
+oldshape-meta client_cpu=3
+oldshape-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+oldshape-meta duration_ms=5000
+oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta workloads=d1,p16,churn
+oldshape-meta connections=1,8,32
+oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+S2_META
+}
+
+s2_oldshape_rows() {
+  cat <<'S2_ROWS'
+h1-single-pinned-buffered|d1|1|180495|5000.4|36095.92
+h1-single-pinned-buffered|d1|8|428996|5002.9|85749.46
+h1-single-pinned-buffered|d1|32|442732|5005.1|88455.96
+h1-single-pinned-buffered|p16|1|359572|5001.4|71894.49
+h1-single-pinned-buffered|p16|8|597230|5003.5|119363.31
+h1-single-pinned-buffered|p16|32|640783|5011.5|127861.68
+h1-single-pinned-buffered|churn|1|50390|5000.1|10077.74
+h1-single-pinned-buffered|churn|8|84528|5000.5|16904.04
+h1-single-pinned-buffered|churn|32|89708|5001.1|17937.59
+h1-compat|d1|1|138986|5000.6|27793.98
+h1-compat|d1|8|151797|5001.5|30350.26
+h1-compat|d1|32|240017|5005.8|47948.21
+h1-compat|p16|1|203853|5004.0|40738.09
+h1-compat|p16|8|318921|5007.0|63694.52
+h1-compat|p16|32|366274|5013.0|73064.45
+h1-compat|churn|1|485|5010.0|96.81
+h1-compat|churn|8|3760|5004.1|751.38
+h1-compat|churn|32|12576|5013.0|2508.69
+node-h1|d1|1|246067|5000.0|49213.19
+node-h1|d1|8|427615|5000.5|85514.47
+node-h1|d1|32|454341|5005.1|90776.06
+node-h1|p16|1|564768|5000.5|112941.24
+node-h1|p16|8|566244|5003.9|113160.82
+node-h1|p16|32|549893|5011.2|109732.44
+node-h1|churn|1|48344|5000.2|9668.45
+node-h1|churn|8|46879|5000.6|9374.76
+node-h1|churn|32|75720|5001.0|15141.09
+S2_ROWS
+}
+
+s2_shared_first_rows() {
+  cat <<'S2_ROWS'
+h1-carrier-group-queued-buffered-1|98860.20|38us|71us|494301|5.680|4.685|8.17->7.91
+h1-carrier-group-queued-buffered-2|131960.00|27us|52us|659800|11.890|5.325|7.91->7.83
+h1-carrier-group-queued-buffered-4|143902.00|26us|41us|719510|15.160|5.310|7.83->7.69
+h1-carrier-group-queued-buffered-8|129320.80|29us|47us|646604|18.550|5.231|7.69->7.31
+h1-carrier-group-pinned-buffered-1|27064.80|146us|162us|135324|6.500|1.238|7.31->6.95
+h1-carrier-group-pinned-buffered-2|28121.00|139us|187us|140605|12.250|1.557|6.95->6.80
+h1-carrier-group-pinned-buffered-4|32215.20|113us|269us|161076|21.740|1.926|6.80->6.97
+h1-carrier-group-pinned-buffered-8|8220.80|332us|793us|41104|27.430|0.609|7.14->7.05
+h1-single-queued-buffered-1|70921.80|39us|87us|354609|8.040|3.233|7.05->6.80
+S2_ROWS
+}
+
+s2_shared_rerun_rows() {
+  cat <<'S2_ROWS'
+h1-carrier-group-queued-buffered-1|104611.40|37us|51us|523057|5.700|4.670|4.07->3.98
+h1-carrier-group-queued-buffered-2|148982.60|26us|32us|744913|12.110|5.404|3.98->4.31
+h1-carrier-group-queued-buffered-4|132769.80|29us|42us|663849|10.690|5.229|4.31->4.48
+h1-carrier-group-queued-buffered-8|143224.40|27us|40us|716122|15.150|5.341|4.48->4.60
+h1-carrier-group-pinned-buffered-1|26792.20|148us|161us|133961|6.500|1.200|4.60->4.44
+h1-carrier-group-pinned-buffered-2|28036.60|141us|179us|140183|12.140|1.616|4.44->4.40
+h1-carrier-group-pinned-buffered-4|27565.80|116us|316us|137829|21.700|1.611|4.40->4.89
+h1-carrier-group-pinned-buffered-8|10008.20|329us|592us|50041|26.410|0.760|4.89->5.30
+h1-single-queued-buffered-1|9935.00|79us|239us|49675|3.220|1.162|5.30->6.23
+S2_ROWS
+}
+
+s2_h1cg_rows() {
+  cat <<'S2_ROWS'
+h1-shared|before|20685351|103426.8|153752|2508858|12544.3
+h1-single-pinned-buffered|after|13594956|67974.8|113002|1859252|9296.3
+h1-compat|before|32455075|162275.4|303638|4720004|23600.0
+h1-compat|after|20142454|100712.3|204781|3157934|15789.7
+S2_ROWS
+}
+
+s2_h2cg_rows() {
+  cat <<'S2_ROWS'
+h2-carrier-group-pinned-streaming-inline|2026-12-20T08:00:55Z|65532519|327662.6|710935|11841433|59207.2|14053386 (21.4%)|32480294 (49.6%)|11841433 (18.1%)|3243335 (4.9%)|3914071 (6.0%)
+h2-carrier-group-pinned-streaming-dispatch-inline|2026-12-20T08:01:04Z|65765458|328827.3|713523|11881384|59406.9|14049657 (21.4%)|32595671 (49.6%)|11881384 (18.1%)|3284986 (5.0%)|3953760 (6.0%)
+S2_ROWS
+}
+
+s2_stage_rows() {
+  cat <<'S2_ROWS'
+h2-carrier-group-pinned-streaming-dispatch-inline|0.00 / 0.00 / 1.00|64.002|49.605|7.654|811|1.763|2.264|982|102.736|77.000|158.000
+h2-carrier-group-pinned-streaming-inline|0.00 / 0.00 / 1.00|59.924|46.018|7.485|792|1.774|2.274|982|81.114|73.000|143.000
+h2-carrier-group-pinned-streaming|4.00 / 6.00 / 1.00|72.929|51.659|8.656|2.706|6.402|501|1.583|128.374|134.000|304.000
+S2_ROWS
+}
+
+s2_canonical_rows() {
+  cat <<'S2_ROWS'
+lean-client-n1|h1|bodyless|default|1|8|none|881.250|1022.500|1.1603
+lean-client-n1|h1|bodyless|1|1|8|none|878.750|1001.250|1.1394
+lean-client-n1|h2|bodyless|default|8|8|none|605.000|630.000|1.0413
+lean-client-n1|h2|bodyless|default|8|64|none|461.250|427.500|0.9268
+lean-client-n4|h1|bodyless|default|1|8|none|2280.000|3236.250|1.4194
+lean-client-n4|h2|bodyless|default|8|8|none|1286.250|1573.750|1.2235
+lean-standalone|h1|bodyless|default|1|8|none|918.750|1005.000|1.0939
+S2_ROWS
+}
+
+s2_timing_rows() {
+  cat <<'S2_ROWS'
+1|1644.000|2081.500|1.2661|600994|472710|0.7865|662582|559245|0.8440
+2|1580.500|2051.000|1.2977|608689|473351|0.7777|905224|673984|0.7445
+3|1564.000|2087.000|1.3344|604231|469915|0.7777|1749632|541602|0.3096
+S2_ROWS
+}
+
+s2_scaling_rows() {
+  cat <<'S2_ROWS'
+lean-client-n1|h1|9726.250|818.238|969.817|7781|0|0|0.750|0.050|0.801|none
+lean-client-n1|h2|6518.750|1205.395|2134.875|5215|0|0|0.780|0.070|0.801|none
+lean-client-n2|h1|16421.250|482.078|578.181|13137|0|0|1.500|0.110|0.801|none
+lean-client-n2|h2|12750.000|615.893|999.654|10200|0|0|1.560|0.120|0.801|none
+lean-client-n4|h1|27167.500|289.942|534.327|21734|0|0|2.880|0.210|0.801|none
+lean-client-n4|h2|19313.750|409.159|752.242|15451|0|0|2.880|0.180|0.801|none
+lean-client-n8|h1|19922.500|228.115|403.318|15938|0|0|2.910|0.220|0.801|none
+lean-client-n8|h2|12780.000|381.336|823.158|10224|0|0|2.940|0.160|0.801|none
+lean-standalone|h1|9940.000|800.013|921.104|7952|0|0|0.760|0.050|0.801|none
+lean-standalone|h2|6600.000|1205.987|2053.941|5280|0|0|0.790|0.060|0.801|none
+lean-originpool|h1|9710.000|815.643|985.748|7768|0|0|0.760|0.050|0.801|none
+lean-originpool|h2|6606.250|1200.296|2068.079|5285|0|0|0.790|0.060|0.801|none
+std-standalone|h1|8111.250|121.442|32405.582|6489|0|0|1.370|0.050|0.801|none
+node-h1|h1|25522.500|292.858|530.510|20418|0|0|0.970|0.150|1.000|none
+node-h2|h2|68857.500|101.233|223.887|55086|0|0|1.510|0.430|1.000|none
+hyper-h1-single|h1|62876.250|122.583|170.174|50301|0|0|0.440|0.390|1.000|none
+hyper-h1-multi-t4|h1|158717.500|43.342|136.600|126974|0|0|1.440|1.100|1.001|none
+hyper-h2-single|h2|165463.750|47.390|82.998|132371|0|0|0.800|1.390|1.001|none
+hyper-h2-multi-t4|h2|168057.500|31.560|72.568|134446|0|0|2.160|1.780|1.029|none
+S2_ROWS
+}
+s2_check_headings() {
+  local path="$1" bad=0 count prev_line new_line hist_line repro_line intro marker_count section
+  local prev_sub=0 sub sub_count sub_line
+  count="$(s2_count_exact "$path" "$s2_heading")"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s2: final v0.26.0 verification heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$s2_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$s2_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$s2_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$s2_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-s2: required headings missing for line order (Client scaling, final verification, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-s2: heading line order invalid (Client scaling %s, final verification %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  section="$(s2_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL headings-s2: final v0.26.0 verification section is empty or missing\n' >&2
+    bad=1
+  else
+    while IFS= read -r sub; do
+      [ -z "$sub" ] && continue
+      sub_count="$(printf '%s\n' "$section" | grep -cxF -- "$sub" || true)"
+      if [ "${sub_count:-0}" -ne 1 ]; then
+        printf 'FAIL headings-s2: subsection heading %s appears %s times in section, expected exactly 1\n' "$sub" "${sub_count:-0}" >&2
+        bad=1
+      fi
+      sub_line="$(printf '%s\n' "$section" | awk -v h="$sub" '$0 == h {print NR; exit}')"
+      if [ -n "$sub_line" ]; then
+        if [ "$sub_line" -le "$prev_sub" ]; then
+          printf 'FAIL headings-s2: subsection heading %s out of recorded order\n' "$sub" >&2
+          bad=1
+        fi
+        prev_sub="$sub_line"
+      fi
+    done <<<"$s2_subheadings"
+  fi
+  intro="$(awk '/^## /{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if ! printf '%s' "$intro" | grep -qF -- "$s2_intro_pointer"; then
+    printf 'FAIL headings-s2: new intro pointer sentence missing or altered\n' >&2
+    bad=1
+  fi
+  if ! printf '%s' "$intro" | grep -qF -- "$s2_c3_sentence"; then
+    printf 'FAIL headings-s2: existing C3 client fast-path intro sentence missing or altered\n' >&2
+    bad=1
+  fi
+  marker_count="$(grep -cF -- "$s2_c3_marker" "$path" || true)"
+  if [ "${marker_count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s2: C3 marker sentence appears on %s lines, expected exactly 1\n' "${marker_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+s2_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(s2_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-s2: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(s2_fact_needles)"
+  return "$bad"
+}
+
+s2_check_commands() {
+  local path="$1" flat bad=0 needle
+  flat="$(s2_cmd_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL commands-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-s2: missing recorded command or path: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(s2_command_needles)"
+  return "$bad"
+}
+
+s2_validate_shared_tables() {
+  local section="$1" bad=0 hcount idx
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_shared_header" || true)"
+  if [ "${hcount:-0}" -ne 2 ]; then
+    printf 'FAIL tables-s2: shared-scaling table header appears %s times, expected 2\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  local table expected_rows expected_text
+  local -a row_lines=() exp_lines=()
+  local i j data_count unit_cell row arm_cell cell
+  for idx in 1 2; do
+    table="$(s2_extract_table_text "$section" "$s2_shared_header" "$idx")"
+    s2_load_text_rows "$table"
+    row_lines=("${s2_rows[@]}")
+    if [ "${#row_lines[@]}" -lt 2 ]; then
+      printf 'FAIL tables-s2: shared-scaling table %d body missing after header\n' "$idx" >&2
+      bad=1
+      continue
+    fi
+    if ! s2_is_separator_row "${row_lines[0]}" 9; then
+      printf 'FAIL tables-s2: shared-scaling table %d has malformed separator row\n' "$idx" >&2
+      bad=1
+    fi
+    data_count=$((${#row_lines[@]} - 1))
+    if [ "$data_count" -ne 9 ]; then
+      printf 'FAIL tables-s2: shared-scaling table %d has %d data rows, expected 9\n' "$idx" "$data_count" >&2
+      bad=1
+    fi
+    if [ "$idx" -eq 1 ]; then
+      expected_text="$(s2_shared_first_rows)"
+    else
+      expected_text="$(s2_shared_rerun_rows)"
+    fi
+    s2_load_text_rows "$expected_text"
+    exp_lines=("${s2_rows[@]}")
+    for ((i = 0; i < data_count; i++)); do
+      s2_parse_row "${row_lines[$((i + 1))]}"
+      if [ "${#s2_cells[@]}" -ne 9 ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d row %d has %d cells, expected 9\n' "$idx" "$((i + 1))" "${#s2_cells[@]}" >&2
+        bad=1
+        continue
+      fi
+      if [ "$i" -ge "${#exp_lines[@]}" ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d has extra row %d\n' "$idx" "$((i + 1))" >&2
+        bad=1
+        continue
+      fi
+      IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+      arm_cell="$(trim_cell "${s2_cells[0]}")"
+      arm_cell="$(printf '%s' "$arm_cell" | tr -d '`')"
+      if [ "$arm_cell" != "${exp_fields[0]}" ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d row %d arm %s, expected %s\n' "$idx" "$((i + 1))" "$arm_cell" "${exp_fields[0]}" >&2
+        bad=1
+      fi
+      for j in 1 2 3 4 5 6 7; do
+        cell="$(trim_cell "${s2_cells[$j]}")"
+        if [ "$cell" != "${exp_fields[$j]}" ]; then
+          printf 'FAIL tables-s2: shared-scaling table %d row %d cell %d is %s, expected %s\n' "$idx" "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+          bad=1
+        fi
+      done
+      unit_cell="$(trim_cell "${s2_cells[8]}")"
+      if [ "$unit_cell" != "$s2_shared_unit" ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d row %d unit/construction cell differs from recorded text\n' "$idx" "$((i + 1))" >&2
+        bad=1
+      fi
+    done
+  done
+  return "$bad"
+}
+
+s2_validate_oldshape_meta() {
+  local section="$1" actual expected bad=0 count
+  actual="$(printf '%s\n' "$section" | grep '^oldshape-meta ' || true)"
+  expected="$(s2_oldshape_meta_lines)"
+  if [ "$actual" != "$expected" ]; then
+    count="$(printf '%s\n' "$actual" | grep -c . || true)"
+    printf 'FAIL tables-s2: oldshape-meta block differs from the 15 recorded lines (found %s lines)\n' "${count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+s2_validate_oldshape_table() {
+  local section="$1" bad=0 hcount table data_count i j cell arm_cell
+  local -a row_lines=() exp_lines=() exp_fields=()
+  local requests_val elapsed_val req_s_val
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_oldshape_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H1 old-shape table header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_oldshape_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H1 old-shape table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 7; then
+    printf 'FAIL tables-s2: H1 old-shape table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 27 ]; then
+    printf 'FAIL tables-s2: H1 old-shape table has %d data rows, expected 27\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_oldshape_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 7 ]; then
+      printf 'FAIL tables-s2: H1 old-shape row %d has %d cells, expected 7\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H1 old-shape has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm_cell="$(trim_cell "${s2_cells[0]}")"
+    arm_cell="$(printf '%s' "$arm_cell" | tr -d '`')"
+    if [ "$arm_cell" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H1 old-shape row %d arm %s, expected %s\n' "$((i + 1))" "$arm_cell" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: H1 old-shape row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[6]}")"
+    if [ "$cell" != "$s2_oldshape_unit" ]; then
+      printf 'FAIL tables-s2: H1 old-shape row %d unit/construction cell is %s, expected %s\n' "$((i + 1))" "$cell" "$s2_oldshape_unit" >&2
+      bad=1
+    fi
+    requests_val="$(trim_cell "${s2_cells[3]}")"
+    elapsed_val="$(trim_cell "${s2_cells[4]}")"
+    req_s_val="$(trim_cell "${s2_cells[5]}")"
+    if [[ $requests_val =~ ^[0-9]+$ && $elapsed_val =~ ^[0-9]+(\.[0-9]+)?$ && $req_s_val =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v req_s="$req_s_val" -v requests="$requests_val" -v elapsed_ms="$elapsed_val" 'BEGIN { if (requests == 0 || elapsed_ms <= 0.05) exit 1; lo = requests * 1000 / (elapsed_ms + 0.05) - 0.0051; hi = requests * 1000 / (elapsed_ms - 0.05) + 0.0051; exit (req_s >= lo && req_s <= hi ? 0 : 1) }'; then
+        printf 'FAIL tables-s2: H1 old-shape row %d req_s %s outside rounding-aware interval (requests=%s elapsed_ms=%s)\n' "$((i + 1))" "$req_s_val" "$requests_val" "$elapsed_val" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s2: H1 old-shape row %d ratio fields not numeric (requests=%s elapsed_ms=%s req_s=%s)\n' "$((i + 1))" "$requests_val" "$elapsed_val" "$req_s_val" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_validate_h1cg_summary() {
+  local section="$1" bad=0 hcount table data_count i j cell arm side side_kind version
+  local -a row_lines=() exp_lines=() exp_fields=()
+  local num joined ir_total ir_req alloc_ir alloc_req ir_cell alloc_cell
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_h1cg_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H1 callgrind summary header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_h1cg_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H1 callgrind summary table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 9; then
+    printf 'FAIL tables-s2: H1 callgrind summary has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 4 ]; then
+    printf 'FAIL tables-s2: H1 callgrind summary has %d data rows, expected 4\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_h1cg_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 9 ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d has %d cells, expected 9\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    side="$(trim_cell "${s2_cells[1]}")"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    side_kind="${exp_fields[1]}"
+    if [ "$side_kind" = "before" ]; then
+      version='v0.23.0'
+    else
+      version='v0.26.1'
+    fi
+    case "$side" in
+    *"$side_kind"*"$version"*) ;;
+    *)
+      printf 'FAIL tables-s2: H1 callgrind summary row %d side %s, expected %s %s\n' "$((i + 1))" "$side" "$side_kind" "$version" >&2
+      bad=1
+      ;;
+    esac
+    joined="$arm|$side_kind"
+    for j in 2 3 4 5 6; do
+      num="$(trim_cell "${s2_cells[$j]}")"
+      num="${num//,/}"
+      joined="$joined|$num"
+    done
+    if [ "$joined" != "${exp_lines[$i]//,/}" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d is %s, expected %s\n' "$((i + 1))" "$joined" "${exp_lines[$i]}" >&2
+      bad=1
+    fi
+    ir_cell="$(trim_cell "${s2_cells[7]}")"
+    alloc_cell="$(trim_cell "${s2_cells[8]}")"
+    if [ "$ir_cell" != "$s2_cg_ir_unit" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$ir_cell" "$s2_cg_ir_unit" >&2
+      bad=1
+    fi
+    if [ "$alloc_cell" != "$s2_cg_alloc_unit" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d alloc Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$alloc_cell" "$s2_cg_alloc_unit" >&2
+      bad=1
+    fi
+    ir_total="$(trim_cell "${s2_cells[2]}")"
+    ir_total="${ir_total//,/}"
+    ir_req="$(trim_cell "${s2_cells[3]}")"
+    ir_req="${ir_req//,/}"
+    alloc_ir="$(trim_cell "${s2_cells[5]}")"
+    alloc_ir="${alloc_ir//,/}"
+    alloc_req="$(trim_cell "${s2_cells[6]}")"
+    alloc_req="${alloc_req//,/}"
+    if [[ $ir_total =~ ^[0-9]+$ && $ir_req =~ ^[0-9]+(\.[0-9]+)?$ && $alloc_ir =~ ^[0-9]+$ && $alloc_req =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v ir_req="$ir_req" -v ir_total="$ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s2: H1 callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051\n' "$((i + 1))" "$ir_req" >&2
+        bad=1
+      fi
+      if ! awk -v alloc_req="$alloc_req" -v alloc_ir="$alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s2: H1 callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051\n' "$((i + 1))" "$alloc_req" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s2: H1 callgrind summary row %d ratio fields not numeric\n' "$((i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_validate_h2cg_summary() {
+  local section="$1" bad=0 hcount table data_count i j cell arm
+  local -a row_lines=() exp_lines=() exp_fields=()
+  local ir_total ir_req alloc_ir alloc_req ir_cell alloc_cell
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_h2cg_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H2 callgrind summary header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_h2cg_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H2 callgrind summary table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 14; then
+    printf 'FAIL tables-s2: H2 callgrind summary has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 2 ]; then
+    printf 'FAIL tables-s2: H2 callgrind summary has %d data rows, expected 2\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_h2cg_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 14 ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d has %d cells, expected 14\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5 6 7 8 9 10 11; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      cell="${cell//,/}"
+      if [ "$cell" != "${exp_fields[$j]//,/}" ]; then
+        printf 'FAIL tables-s2: H2 callgrind summary row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    ir_cell="$(trim_cell "${s2_cells[12]}")"
+    alloc_cell="$(trim_cell "${s2_cells[13]}")"
+    if [ "$ir_cell" != "$s2_cg_ir_unit" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$ir_cell" "$s2_cg_ir_unit" >&2
+      bad=1
+    fi
+    if [ "$alloc_cell" != "$s2_cg_alloc_unit" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d alloc Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$alloc_cell" "$s2_cg_alloc_unit" >&2
+      bad=1
+    fi
+    ir_total="$(trim_cell "${s2_cells[2]}")"
+    ir_total="${ir_total//,/}"
+    ir_req="$(trim_cell "${s2_cells[3]}")"
+    ir_req="${ir_req//,/}"
+    alloc_ir="$(trim_cell "${s2_cells[5]}")"
+    alloc_ir="${alloc_ir//,/}"
+    alloc_req="$(trim_cell "${s2_cells[6]}")"
+    alloc_req="${alloc_req//,/}"
+    if ! awk -v ir_req="$ir_req" -v ir_total="$ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051\n' "$((i + 1))" "$ir_req" >&2
+      bad=1
+    fi
+    if ! awk -v alloc_req="$alloc_req" -v alloc_ir="$alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051\n' "$((i + 1))" "$alloc_req" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_validate_stage_table() {
+  local section="$1" bad=0 hcount table data_count i j cell mode
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_stage_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H2 stage attribution header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_stage_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H2 stage attribution table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 13; then
+    printf 'FAIL tables-s2: H2 stage attribution table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 3 ]; then
+    printf 'FAIL tables-s2: H2 stage attribution table has %d data rows, expected 3\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_stage_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 13 ]; then
+      printf 'FAIL tables-s2: H2 stage attribution row %d has %d cells, expected 13\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H2 stage attribution has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    mode="$(trim_cell "${s2_cells[0]}")"
+    mode="$(printf '%s' "$mode" | tr -d '`')"
+    if [ "$mode" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H2 stage attribution row %d mode %s, expected %s\n' "$((i + 1))" "$mode" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5 6 7 8 9 10 11; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: H2 stage attribution row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[12]}")"
+    if [ "$cell" != "$s2_stage_unit" ]; then
+      printf 'FAIL tables-s2: H2 stage attribution row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_check_ratio_relation() {
+  local label="$1" base="$2" optimized="$3" ratio="$4"
+  if [[ $base =~ ^[0-9]+(\.[0-9]+)?$ && $optimized =~ ^[0-9]+(\.[0-9]+)?$ && $ratio =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    if ! awk -v b="$base" -v o="$optimized" -v r="$ratio" 'BEGIN { if (b <= 0) exit 1; diff = r - o / b; if (diff < 0) diff = -diff; exit (diff <= 0.000051 ? 0 : 1) }'; then
+      printf 'FAIL tables-s2: %s ratio %s violates abs(ratio - optimized/base) <= 0.000051\n' "$label" "$ratio" >&2
+      return 1
+    fi
+  else
+    printf 'FAIL tables-s2: %s ratio operands not numeric (base=%s optimized=%s ratio=%s)\n' "$label" "$base" "$optimized" "$ratio" >&2
+    return 1
+  fi
+  return 0
+}
+
+s2_validate_canonical_table() {
+  local section="$1" bad=0 hcount table data_count i j cell arm
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_canonical_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: client fast-path canonical representative header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_canonical_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: client fast-path canonical table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 11; then
+    printf 'FAIL tables-s2: client fast-path canonical table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 7 ]; then
+    printf 'FAIL tables-s2: client fast-path canonical table has %d data rows, expected 7\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_canonical_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 11 ]; then
+      printf 'FAIL tables-s2: client fast-path canonical row %d has %d cells, expected 11\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: client fast-path canonical has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: client fast-path canonical row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5 6 7 8 9; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: client fast-path canonical row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[10]}")"
+    if [ "$cell" != "$s2_canonical_unit" ]; then
+      printf 'FAIL tables-s2: client fast-path canonical row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+    s2_check_ratio_relation "client fast-path canonical row $((i + 1))" \
+      "$(trim_cell "${s2_cells[7]}")" "$(trim_cell "${s2_cells[8]}")" "$(trim_cell "${s2_cells[9]}")" || bad=1
+  done
+  return "$bad"
+}
+
+s2_validate_timing_table() {
+  local section="$1" bad=0 hcount table data_count i j cell
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_timing_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: client fast-path timing header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_timing_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: client fast-path timing table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 11; then
+    printf 'FAIL tables-s2: client fast-path timing table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 3 ]; then
+    printf 'FAIL tables-s2: client fast-path timing table has %d data rows, expected 3\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_timing_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 11 ]; then
+      printf 'FAIL tables-s2: client fast-path timing row %d has %d cells, expected 11\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: client fast-path timing has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    for j in 0 1 2 3 4 5 6 7 8 9; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      cell="$(printf '%s' "$cell" | tr -d '`')"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: client fast-path timing row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[10]}")"
+    if [ "$cell" != "$s2_timing_unit" ]; then
+      printf 'FAIL tables-s2: client fast-path timing row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+    s2_check_ratio_relation "client fast-path timing row $((i + 1)) req/s" \
+      "$(trim_cell "${s2_cells[1]}")" "$(trim_cell "${s2_cells[2]}")" "$(trim_cell "${s2_cells[3]}")" || bad=1
+    s2_check_ratio_relation "client fast-path timing row $((i + 1)) p50" \
+      "$(trim_cell "${s2_cells[4]}")" "$(trim_cell "${s2_cells[5]}")" "$(trim_cell "${s2_cells[6]}")" || bad=1
+    s2_check_ratio_relation "client fast-path timing row $((i + 1)) p99" \
+      "$(trim_cell "${s2_cells[7]}")" "$(trim_cell "${s2_cells[8]}")" "$(trim_cell "${s2_cells[9]}")" || bad=1
+  done
+  return "$bad"
+}
+
+s2_validate_scaling_table() {
+  local section="$1" bad=0 hcount table data_count i j cell arm proto
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_scaling_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: client scaling table header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_scaling_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: client scaling table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 13; then
+    printf 'FAIL tables-s2: client scaling table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 19 ]; then
+    printf 'FAIL tables-s2: client scaling table has %d data rows, expected 19\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_scaling_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 13 ]; then
+      printf 'FAIL tables-s2: client scaling row %d has %d cells, expected 13\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: client scaling table has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    proto="$(trim_cell "${s2_cells[1]}")"
+    proto="$(printf '%s' "$proto" | tr -d '`')"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: client scaling row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    if [ "$proto" != "${exp_fields[1]}" ]; then
+      printf 'FAIL tables-s2: client scaling row %d protocol %s, expected %s\n' "$((i + 1))" "$proto" "${exp_fields[1]}" >&2
+      bad=1
+    fi
+    for j in 2 3 4 5 6 7 8 9 10 11; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: client scaling row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[12]}")"
+    if [ "$cell" != "$s2_scaling_unit" ]; then
+      printf 'FAIL tables-s2: client scaling row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_check_tables() {
+  local path="$1" section bad=0
+  section="$(s2_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL tables-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  s2_validate_oldshape_meta "$section" || bad=1
+  s2_validate_oldshape_table "$section" || bad=1
+  s2_validate_shared_tables "$section" || bad=1
+  s2_validate_h1cg_summary "$section" || bad=1
+  s2_validate_h2cg_summary "$section" || bad=1
+  s2_validate_stage_table "$section" || bad=1
+  s2_validate_canonical_table "$section" || bad=1
+  s2_validate_timing_table "$section" || bad=1
+  s2_validate_scaling_table "$section" || bad=1
+  return "$bad"
+}
+
+s2_check_stale_guards() {
+  local path="$1" bad=0 historical_heading count line
+  if grep -qF -- 'all seven HTTP bench-serving modes' "$path"; then
+    printf 'FAIL stale-s2: stale current-prose phrase "all seven HTTP bench-serving modes" is still present\n' >&2
+    bad=1
+  fi
+  if ! grep -qF -- 'all thirteen HTTP bench-serving modes' "$path"; then
+    printf 'FAIL stale-s2: required current-prose phrase "all thirteen HTTP bench-serving modes" is missing\n' >&2
+    bad=1
+  fi
+  if grep -qF -- 'all 16 arms' "$path"; then
+    printf 'FAIL stale-s2: stale current-prose phrase "all 16 arms" is still present\n' >&2
+    bad=1
+  fi
+  if ! grep -qF -- 'all twenty arms' "$path"; then
+    printf 'FAIL stale-s2: required current-prose phrase "all twenty arms" is missing\n' >&2
+    bad=1
+  fi
+  historical_heading='### Superseded 16-arm serving matrix (2026-12-18T13:06:31Z)'
+  count="$(grep -cxF -- "$historical_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL stale-s2: historical heading "%s" appears %s times, expected exactly 1\n' "$historical_heading" "${count:-0}" >&2
+    bad=1
+  fi
+  count="$(grep -cxF -- '### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)' "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL stale-s2: historical heading "### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)" appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if ! grep -qF -- "$line" "$path"; then
+      printf 'FAIL stale-s2: historical line missing or altered: %s\n' "$line" >&2
+      bad=1
+    fi
+  done <<'S2_HIST_LINES'
+This run replaces the 2026-12-18 16-arm serving-matrix run;
+the superseded 16-arm and 9-arm tables are retained below as recorded
+superseded first by the 16-arm run of
+ran the fifteen arms below in two interleaved rounds
+its raw rounds are the sixteen-arm matrix on the machine-line bytes.
+S2_HIST_LINES
+  return "$bad"
+}
+
+s2_guard_section_process_vocab() {
+  s2_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+s2_guard_section_local_path() {
+  s2_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+s2_guard_section_escape() {
+  s2_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+s2_guard_section_artifacts_v2() {
+  s2_flat_section "$1" | grep -qF -- 'artifacts/V2'
+}
+s2_guard_section_contract_runner() {
+  s2_flat_section "$1" | grep -qF -- 'contract runner'
+}
+s2_guard_section_tmp_path() {
+  s2_flat_section "$1" | grep -qF -- '/tmp/'
+}
+s2_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(s2_section "$path")" ]; then
+    printf 'FAIL guards-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  if s2_guard_section_process_vocab "$path"; then
+    printf 'FAIL guards-s2: process or plan vocabulary in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_local_path "$path"; then
+    printf 'FAIL guards-s2: machine-local path in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_escape "$path"; then
+    printf 'FAIL guards-s2: escape artifact in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_artifacts_v2 "$path"; then
+    printf 'FAIL guards-s2: run-artifact path in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_contract_runner "$path"; then
+    printf 'FAIL guards-s2: contract runner phrase in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_tmp_path "$path"; then
+    printf 'FAIL guards-s2: /tmp/ literal in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s2_emit_delim() {
+  local n="$1" i
+  printf '|'
+  for ((i = 0; i < n; i++)); do
+    printf ' --- |'
+  done
+  printf '\n'
+}
+s2_emit_simple_table() {
+  local header="$1" cols="$2" rows_text="$3" trailing_units="$4"
+  local -a rows=() units=()
+  local r u line
+  s2_load_text_rows "$rows_text"
+  rows=("${s2_rows[@]}")
+  IFS='|' read -r -a units <<<"$trailing_units"
+  printf '%s\n' "$header"
+  s2_emit_delim "$cols"
+  for r in "${rows[@]}"; do
+    line="$r"
+    for u in "${units[@]}"; do
+      line="$line|$u"
+    done
+    printf '| %s |\n' "$(printf '%s' "$line" | sed 's/|/ | /g')"
+  done
+}
+s2_emit_clean_fixture() {
+  local line needle side_cell
+  local -a fields=()
+  cat <<'S2_CLEAN_INTRO'
+# Performance
+
+Synthetic clean fixture for the final v0.26.0 verification section.
+S2_CLEAN_INTRO
+  printf '%s\n' "$s2_c3_sentence"
+  printf '%s\n\n' "$s2_intro_pointer"
+  cat <<'S2_CLEAN_REFS'
+## Construction
+
+## Client scaling and cluster anchors (LeanIn v0.26.1)
+
+all thirteen HTTP bench-serving modes
+all twenty arms
+This run replaces the 2026-12-18 16-arm serving-matrix run;
+the superseded 16-arm and 9-arm tables are retained below as recorded
+superseded first by the 16-arm run of
+ran the fifteen arms below in two interleaved rounds
+its raw rounds are the sixteen-arm matrix on the machine-line bytes.
+### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)
+### Superseded 16-arm serving matrix (2026-12-18T13:06:31Z)
+
+S2_CLEAN_REFS
+  printf '%s\n\n' "$s2_heading"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    printf '%s\n\n' "$line"
+  done <<<"$s2_subheadings"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    needle="${line#*@@@}"
+    case "$needle" in
+    '### '*) continue ;;
+    esac
+    printf '%s\n' "$needle"
+  done <<<"$(s2_fact_needles)"
+  printf '\n'
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    printf '%s\n' "$line"
+  done <<<"$(s2_command_needles)"
+  printf '\n'
+  s2_oldshape_meta_lines
+  printf '\n'
+  s2_emit_simple_table "$s2_shared_header" 9 "$(s2_shared_first_rows)" "$s2_shared_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_shared_header" 9 "$(s2_shared_rerun_rows)" "$s2_shared_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_oldshape_header" 7 "$(s2_oldshape_rows)" "$s2_oldshape_unit"
+  printf '\n'
+  printf '%s\n' "$s2_h1cg_header"
+  s2_emit_delim 9
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r -a fields <<<"$line"
+    if [ "${fields[1]}" = "before" ]; then
+      side_cell='before (v0.23.0)'
+    else
+      side_cell='after (v0.26.1)'
+    fi
+    printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+      "${fields[0]}" "$side_cell" "${fields[2]}" "${fields[3]}" "${fields[4]}" \
+      "${fields[5]}" "${fields[6]}" "$s2_cg_ir_unit" "$s2_cg_alloc_unit"
+  done <<<"$(s2_h1cg_rows)"
+  printf '\n'
+  s2_emit_simple_table "$s2_h2cg_header" 14 "$(s2_h2cg_rows)" "$s2_cg_ir_unit|$s2_cg_alloc_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_stage_header" 13 "$(s2_stage_rows)" "$s2_stage_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_canonical_header" 11 "$(s2_canonical_rows)" "$s2_canonical_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_timing_header" 11 "$(s2_timing_rows)" "$s2_timing_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_scaling_header" 13 "$(s2_scaling_rows)" "$s2_scaling_unit"
+  printf '\n## Historical benchmark naming\n\nHistorical.\n\n## Reproducing\n\nReproduce.\n'
+}
+
+s2_control_tmp="$(mktemp -d)"
+s2_control_clean="$s2_control_tmp/clean.md"
+s2_control_fail=0
+s2_emit_clean_fixture >"$s2_control_clean"
+s2_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-s2: %s detector result unexpected\n' "$name" >&2
+    s2_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s2: %s\n' "$name"
+}
+s2_control_check clean-headings s2_check_headings "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-facts s2_check_facts "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-commands s2_check_commands "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-tables s2_check_tables "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-stale-guards s2_check_stale_guards "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-guards s2_check_guards "$s2_control_clean" "$s2_control_clean" clean-pass
+
+awk -v h="$s2_heading" '$0 == h {next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-missing-heading.md"
+s2_control_check missing-heading s2_check_headings "$s2_control_tmp/dirty-missing-heading.md" "$s2_control_clean" dirty-fail
+awk -v prev="$s2_prev_heading" -v new="$s2_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-order-heading.md"
+s2_control_check wrong-heading-order s2_check_headings "$s2_control_tmp/dirty-order-heading.md" "$s2_control_clean" dirty-fail
+awk -v s="$s2_intro_pointer" '$0 == s {next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-intro.md"
+s2_control_check missing-intro-pointer s2_check_headings "$s2_control_tmp/dirty-intro.md" "$s2_control_clean" dirty-fail
+awk -v s="$s2_c3_sentence" '$0 == s {next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-c3.md"
+s2_control_check missing-c3-marker s2_check_headings "$s2_control_tmp/dirty-c3.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"production and bench code final") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-fact.md"
+s2_control_check missing-new-fact s2_check_facts "$s2_control_tmp/dirty-fact.md" "$s2_control_clean" dirty-fail
+sed 's/9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87/ffffffffffffffffffffffffffffffffffffffff/g' "$s2_control_clean" >"$s2_control_tmp/dirty-pin.md"
+s2_control_check altered-measured-pin s2_check_facts "$s2_control_tmp/dirty-pin.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"scidonia/sc-http-lean#217") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-217.md"
+s2_control_check missing-217-disclosure s2_check_facts "$s2_control_tmp/dirty-217.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"reference-instance-pending") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-refpending.md"
+s2_control_check missing-reference-pending s2_check_facts "$s2_control_tmp/dirty-refpending.md" "$s2_control_clean" dirty-fail
+sed 's#bench/scripts/run-client-scaling.sh --arms#bench/scripts/removed.sh --arms#' "$s2_control_clean" >"$s2_control_tmp/dirty-command.md"
+s2_control_check missing-recorded-command s2_check_commands "$s2_control_tmp/dirty-command.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"98860.20") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-row-count.md"
+s2_control_check wrong-shared-row-count s2_check_tables "$s2_control_tmp/dirty-row-count.md" "$s2_control_clean" dirty-fail
+sed 's#req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after#synthetic unit#' "$s2_control_clean" >"$s2_control_tmp/dirty-unit-cell.md"
+s2_control_check wrong-shared-unit-cell s2_check_tables "$s2_control_tmp/dirty-unit-cell.md" "$s2_control_clean" dirty-fail
+sed 's#oldshape-meta timestamp=2026-12-20T07:56:15Z#oldshape-meta timestamp=2026-12-20T07:56:16Z#' "$s2_control_clean" >"$s2_control_tmp/dirty-meta.md"
+s2_control_check wrong-oldshape-meta s2_check_tables "$s2_control_tmp/dirty-meta.md" "$s2_control_clean" dirty-fail
+sed 's#36095.92#36095.91#' "$s2_control_clean" >"$s2_control_tmp/dirty-oldshape-row.md"
+s2_control_check wrong-oldshape-row s2_check_tables "$s2_control_tmp/dirty-oldshape-row.md" "$s2_control_clean" dirty-fail
+sed 's#-7,090,395 Ir (-34.3%)#-7,090,395 Ir (-34.2%)#' "$s2_control_clean" >"$s2_control_tmp/dirty-delta.md"
+s2_control_check wrong-callgrind-delta s2_check_facts "$s2_control_tmp/dirty-delta.md" "$s2_control_clean" dirty-fail
+sed 's#65532519#65532520#' "$s2_control_clean" >"$s2_control_tmp/dirty-h2cg.md"
+s2_control_check wrong-h2-callgrind-value s2_check_tables "$s2_control_tmp/dirty-h2cg.md" "$s2_control_clean" dirty-fail
+sed 's#64.002#64.003#' "$s2_control_clean" >"$s2_control_tmp/dirty-stage.md"
+s2_control_check wrong-stage-p50 s2_check_tables "$s2_control_tmp/dirty-stage.md" "$s2_control_clean" dirty-fail
+sed 's#1.1603#1.1604#' "$s2_control_clean" >"$s2_control_tmp/dirty-canonical.md"
+s2_control_check wrong-canonical-ratio s2_check_tables "$s2_control_tmp/dirty-canonical.md" "$s2_control_clean" dirty-fail
+sed 's#1.2661#1.2662#' "$s2_control_clean" >"$s2_control_tmp/dirty-timing.md"
+s2_control_check wrong-timing-ratio s2_check_tables "$s2_control_tmp/dirty-timing.md" "$s2_control_clean" dirty-fail
+sed 's#9726.250#9726.251#' "$s2_control_clean" >"$s2_control_tmp/dirty-scaling.md"
+s2_control_check wrong-scaling-value s2_check_tables "$s2_control_tmp/dirty-scaling.md" "$s2_control_clean" dirty-fail
+sed 's#all thirteen HTTP bench-serving modes#all seven HTTP bench-serving modes#' "$s2_control_clean" >"$s2_control_tmp/dirty-stale-seven.md"
+s2_control_check stale-seven-phrase s2_check_stale_guards "$s2_control_tmp/dirty-stale-seven.md" "$s2_control_clean" dirty-fail
+sed 's#all twenty arms#all 16 arms#' "$s2_control_clean" >"$s2_control_tmp/dirty-stale-sixteen.md"
+s2_control_check stale-sixteen-arms s2_check_stale_guards "$s2_control_tmp/dirty-stale-sixteen.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"### Superseded 16-arm serving matrix") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-hist-heading.md"
+s2_control_check missing-historical-heading s2_check_stale_guards "$s2_control_tmp/dirty-hist-heading.md" "$s2_control_clean" dirty-fail
+sed 's#ran the fifteen arms below in two interleaved rounds#ran the fifteen arms#' "$s2_control_clean" >"$s2_control_tmp/dirty-hist-line.md"
+s2_control_check missing-historical-line s2_check_stale_guards "$s2_control_tmp/dirty-hist-line.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "planner"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-vocab.md"
+s2_control_check new-section-vocab s2_check_guards "$s2_control_tmp/dirty-vocab.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-path.md"
+s2_control_check new-section-local-path s2_check_guards "$s2_control_tmp/dirty-path.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-escape.md"
+s2_control_check new-section-escape s2_check_guards "$s2_control_tmp/dirty-escape.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "artifacts/V2/example.log"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-artifacts.md"
+s2_control_check new-section-artifacts-v2 s2_check_guards "$s2_control_tmp/dirty-artifacts.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "contract runner"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-contract-runner.md"
+s2_control_check new-section-contract-runner s2_check_guards "$s2_control_tmp/dirty-contract-runner.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-tmp.md"
+s2_control_check new-section-tmp-path s2_check_guards "$s2_control_tmp/dirty-tmp.md" "$s2_control_clean" dirty-fail
+sed 's#| Arm | req/s | p50 |#| Arm | req/s | latency |#' "$s2_control_clean" >"$s2_control_tmp/dirty-header.md"
+s2_control_check wrong-table-header s2_check_tables "$s2_control_tmp/dirty-header.md" "$s2_control_clean" dirty-fail
+rm -rf -- "$s2_control_tmp"
+if [ "$s2_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s2: final v0.26.0 verification section detector controls failed\n' >&2
+  fail=1
+fi
+group_fail=0
+s2_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s2: final v0.26.0 verification heading present once in required line order with intro pointer, C3 marker, and ordered subsection headings\n'
+fi
+group_fail=0
+s2_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-s2: measured code state, host/cgroup/tool facts, #217 disclosure, H1/H2 callgrind facts, paired/scaling metadata, and limits/cadence facts present\n'
+fi
+group_fail=0
+s2_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-s2: recorded gate/contract/shared-scaling/H1/H2/client commands and raw paths present\n'
+fi
+group_fail=0
+s2_check_tables "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS tables-s2: shared 9+9, oldshape 27, H1 callgrind 4, H2 callgrind 2, stage 3, canonical 7, timing 3, and scaling 19 tables have exact headers, values, units, and ratio relations\n'
+fi
+group_fail=0
+s2_check_stale_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS stale-s2: stale current-prose phrases replaced with affirmative current phrases and historical superseded tables preserved\n'
+fi
+group_fail=0
+s2_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s2: final v0.26.0 verification section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
+# --- S3 H1-VERIFICATION cross-document group ---
+s3_doc="bench/scripts/H1-VERIFICATION.md"
+s3_heading='## Recorded v0.26.0 final verification (LeanIn v0.26.1)'
+s3_prev_heading='## Recorded workstation development-loop final verification (LeanIn v0.26.0)'
+s3_next_heading='## Historical old LeanIn reference'
+s3_headings='# H1 verification fixture
+## Construction
+## Exact repo-root commands
+## Output grammar
+## Callgrind gate and instrumentation window
+## Recorded workstation development-loop baseline
+## Recorded workstation development-loop final verification (LeanIn v0.26.0)
+## Recorded v0.26.0 final verification (LeanIn v0.26.1)
+## Historical old LeanIn reference
+## Attribution
+## Limits'
+s3_intro_pointer='A final v0.26.0 verification at LeanIn `v0.26.1` is recorded under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; earlier sections are preserved as history.'
+s3_limits_pointer='The final v0.26.0 verification rows are recorded under **Recorded v0.26.0 final verification (LeanIn v0.26.1)** and in `docs/PERFORMANCE.md`.'
+s3_oldshape_header='| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |'
+s3_h1cg_header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
+
+s3_section() {
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+s3_flat_section() {
+  s3_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s3_cmd_flat() {
+  s3_flat_section "$1" | sed 's/\\ / /g'
+}
+s3_doc_flat() {
+  tr '\n' ' ' <"$1" | tr -s '[:space:]' ' '
+}
+
+s3_fact_needles() {
+  cat <<'S3_FACTS'
+measured-code-state@@@Measured code state is `0537c9689093dd8d3f2acc62d62b2854545cb142` (production and bench code final)
+docs-after@@@documentation edits follow measurement and do not change the bench binaries or production sources
+leanin-pin@@@LeanIn `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+before-tree@@@The historical before tree is `b6baef65a4f5a303dd19420b19807642d16de4d3` with LeanIn `v0.23.0` at commit `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and `sc_tls` `v0.7.0` at commit `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`.
+earlier-unchanged@@@Earlier sections are unchanged.
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+nproc@@@host `nproc=32`/`nproc_all=32` and scope `nproc=4`
+cpu-governor@@@CPU `AMD Ryzen 9 7950X3D 16-Core Processor` and CPU governor `performance`
+topology@@@32 online CPUs `0-31`, 1 socket/16 cores/2 threads per core/1 NUMA node, `cpus_allowed_list=0-31`, and `OMP_NUM_THREADS`/`LEAN_NUM_THREADS` are unset
+memory-load@@@memory total 127907 MB, available 99863 MB at capture, swap 958/975 MB used, and host load average 5.55 7.71 7.79 at environment capture on the shared host
+shared-limitation@@@shared host and swap limitation
+scope-command@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --
+memory-max@@@`memory.max=6442450944`
+cpu-max@@@`cpu.max=400000 100000`
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+python-version@@@Python `3.14.7`
+h2load-version@@@h2load `nghttp2/1.70.0`
+valgrind-version@@@valgrind `3.27.1`
+taskset-version@@@taskset util-linux `2.42.4`
+cargo-version@@@cargo `1.98.0`
+rustc-version@@@rustc `1.98.1`
+raw-untracked@@@raw outputs stay untracked under `bench/results/v2-final/`
+raw-oldshape@@@bench/results/v2-final/h1-old-shape
+raw-h1cg@@@bench/results/v2-final/h1-callgrind
+raw-h1cg-before@@@bench/results/v2-final/h1-callgrind-before
+log-wrongcwd@@@The printed metadata, rows, and cg-meta blocks below are copied from those raw outputs. One earlier before-tree callgrind attempt that ran from the wrong working directory was discarded and is not used.
+oldshape-rows-source@@@The 27 old-shape rows as printed in the raw output directory `bench/results/v2-final/h1-old-shape`
+before-tree-cwd@@@every before-tree command runs from the exported before tree in `$TREE_BEFORE`
+cg-requests@@@requests=200
+cg-path@@@path=/bench
+cg-server-cpu@@@server_cpu=2
+cg-client-cpu@@@client_cpu=3
+cg-pinning@@@pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-valgrind@@@valgrind_version=valgrind-3.27.1
+cg-instrumentation@@@callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-caveat@@@these are workstation development-loop baselines; values are recorded, never asserted
+cg-profile-after-shared@@@bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-profile-after-compat@@@bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-profile-before-shared@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-profile-before-compat@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-ts-before-shared@@@2026-12-20T08:03:07Z
+cg-ts-before-compat@@@2026-12-20T08:03:14Z
+cg-ts-after-shared@@@2026-12-20T07:58:48Z
+cg-ts-after-compat@@@2026-12-20T07:58:53Z
+oldshape-duration@@@duration_ms=5000
+oldshape-arms@@@arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-workloads@@@workloads=d1,p16,churn
+oldshape-connections@@@connections=1,8,32
+all-errors@@@All 27 rows record `errors=0` in the raw log.
+rounding-note@@@The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+legacy-alias@@@The before arm label h1-shared is the legacy accepted alias of h1-single-pinned-buffered.
+delta-shared-ir@@@-7,090,395 Ir (-34.3%)
+delta-shared-irreq@@@-35,452.0 Ir/req (-34.3%)
+delta-shared-calls@@@-40,750 alloc calls (-26.5%)
+delta-shared-alloc-ir@@@-649,606 alloc Ir (-25.9%, -3,248.0 Ir/req)
+delta-compat-ir@@@-12,312,621 Ir (-37.9%)
+delta-compat-irreq@@@-61,563.1 Ir/req (-37.9%)
+delta-compat-calls@@@-98,857 alloc calls (-32.6%)
+delta-compat-alloc-ir@@@-1,562,070 alloc Ir (-33.1%, -7,810.3 Ir/req)
+delta-formula@@@Deltas are computed as (after - before) / before * 100%
+limits-single@@@single loopback connection
+limits-200@@@200 sequential requests
+limits-pair@@@one before/after pair
+limits-host@@@shared host
+limits-never@@@values are recorded, never asserted
+limits-remeasure@@@Re-measure this section whenever the H1 serving path, the LeanIn pin, or bench-serving changes.
+limits-reference-pending@@@reference-instance-pending
+limits-no-ref@@@no reference-instance rows are recorded or claimed
+limits-no-canonical@@@no canonical claim is made
+limits-replaces@@@a later reference-instance run replaces these workstation baselines only when recorded canonical rows exist
+limits-no-causal@@@no timing or causal attribution
+limits-200-byte@@@200-byte
+limits-loopback@@@loopback
+S3_FACTS
+}
+
+s3_old_fact_needles() {
+  cat <<'S3_OLD_FACTS'
+intro-old-pin@@@The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`.
+intro-old-final@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
+intro-final-rerun@@@final re-run
+intro-history@@@history
+baseline-ts@@@oldshape-meta timestamp=2026-12-18T15:31:21Z
+baseline-shared@@@cg Ir total=49834517 requests=200 ir_per_req=249172.6
+baseline-compat@@@cg Ir total=47317231 requests=200 ir_per_req=236586.2
+old-leanin-compat@@@row above is 236586.2 Ir/req and `h1-shared` is 249172.6 Ir/req on this host.
+old-leanin-commit@@@obtain LeanIn at commit `554e3b0`
+old-leanin-figures@@@about 238.6k Ir/req versus 48.4k Ir/req
+old-final-code-state@@@5d6443d6fc0a3c42b9068834e38724ac36b1b2d4
+old-final-ts@@@oldshape-meta timestamp=2026-12-19T07:20:55Z
+old-final-row@@@| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |
+old-final-delta-shared@@@-7,072,443 Ir (-34.2%)
+old-final-delta-compat@@@-11,062,636 Ir (-34.9%)
+old-final-cg-ts@@@2026-12-19T07:23:24Z
+old-final-cmd-shared@@@nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
+old-final-cmd-compat@@@nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+old-baseline-row@@@| h1-shared | d1 | 1 | 68375 | 5000.5 | 13673.62 |
+old-history-heading@@@Historical benchmark naming
+old-route-matrix@@@packages/http-server-leanin/README.md
+old-limits-final-pointer@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
+old-limits-doc@@@docs/PERFORMANCE.md
+old-limits-sentence@@@Final measured rows and `AGENTS.md` entries are recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)** above and in `docs/PERFORMANCE.md`
+S3_OLD_FACTS
+}
+
+s3_command_needles() {
+  cat <<'S3_COMMANDS'
+TREE_BEFORE="$(mktemp -d)"
+REPO="$PWD"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat')
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
+S3_COMMANDS
+}
+
+s3_expected_cg_meta_blocks() {
+  cat <<'S3_CG_META'
+cg-meta timestamp=2026-12-20T08:03:07Z
+cg-meta arm=h1-shared
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+
+cg-meta timestamp=2026-12-20T08:03:14Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+
+cg-meta timestamp=2026-12-20T07:58:48Z
+cg-meta arm=h1-single-pinned-buffered
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+
+cg-meta timestamp=2026-12-20T07:58:53Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+S3_CG_META
+}
+s3_check_headings() {
+  local path="$1" bad=0 heading count line_no prev_line=0 new_line next_line
+  if [ ! -f "$path" ]; then
+    printf 'FAIL headings-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  while IFS= read -r heading; do
+    [ -z "$heading" ] && continue
+    count="$(grep -cxF -- "$heading" "$path" || true)"
+    if [ "${count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-s3: required heading %s appears %s times, expected exactly 1\n' "$heading" "${count:-0}" >&2
+      bad=1
+    fi
+    line_no="$(awk -v h="$heading" '$0 == h {print NR; exit}' "$path")"
+    if [ -n "$line_no" ]; then
+      if [ "$line_no" -le "$prev_line" ]; then
+        printf 'FAIL headings-s3: heading %s out of required order\n' "$heading" >&2
+        bad=1
+      fi
+      prev_line="$line_no"
+    fi
+  done <<<"$s3_headings"
+  prev_line="$(awk -v h="$s3_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$s3_heading" '$0 == h {print NR; exit}' "$path")"
+  next_line="$(awk -v h="$s3_next_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -n "$prev_line" ] && [ -n "$new_line" ] && [ -n "$next_line" ]; then
+    if ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$next_line" ]; }; then
+      printf 'FAIL headings-s3: new heading line order invalid (old final %s, new %s, historical old %s)\n' "$prev_line" "$new_line" "$next_line" >&2
+      bad=1
+    fi
+  fi
+  return "$bad"
+}
+
+s3_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(s3_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-s3: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(s3_fact_needles)"
+  return "$bad"
+}
+
+s3_check_commands() {
+  local path="$1" flat bad=0 needle
+  flat="$(s3_cmd_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL commands-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-s3: missing recorded H1 command or path: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(s3_command_needles)"
+  return "$bad"
+}
+
+s3_check_old_preserved() {
+  local path="$1" bad=0 intro limits doc_flat line label needle
+  if [ ! -f "$path" ]; then
+    printf 'FAIL preserved-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  intro="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  limits="$(awk -v h='## Limits' '$0 == h {on=1; next} on && /^## / {exit} on' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if ! printf '%s' "$intro" | grep -qF -- "$s3_intro_pointer"; then
+    printf 'FAIL preserved-s3: missing appended new intro pointer sentence\n' >&2
+    bad=1
+  fi
+  if ! printf '%s' "$limits" | grep -qF -- "$s3_limits_pointer"; then
+    printf 'FAIL preserved-s3: missing appended new Limits pointer sentence\n' >&2
+    bad=1
+  fi
+  doc_flat="$(s3_doc_flat "$path")"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$doc_flat" | grep -qF -- "$needle"; then
+      printf 'FAIL preserved-s3: old fact %s missing or altered\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(s3_old_fact_needles)"
+  return "$bad"
+}
+
+s3_load_lines() {
+  s3_lines=()
+  local s3_line
+  while IFS= read -r s3_line; do
+    [ -n "$s3_line" ] && s3_lines+=("$s3_line")
+  done <<<"$1"
+}
+
+s3_split_cg_blocks() {
+  local s3_text="$1" s3_line s3_block=""
+  s3_cg_blocks=()
+  while IFS= read -r s3_line; do
+    case "$s3_line" in
+    'cg-meta '*)
+      s3_block+="$s3_line"$'\n'
+      ;;
+    *)
+      if [ -n "$s3_block" ]; then
+        s3_cg_blocks+=("$s3_block")
+        s3_block=""
+      fi
+      ;;
+    esac
+  done <<<"$s3_text"
+  if [ -n "$s3_block" ]; then
+    s3_cg_blocks+=("$s3_block")
+  fi
+}
+
+s3_validate_oldshape_meta() {
+  local s3_section="$1" s3_actual s3_expected s3_count bad=0
+  s3_actual="$(printf '%s\n' "$s3_section" | grep '^oldshape-meta ' || true)"
+  s3_expected="$(s2_oldshape_meta_lines)"
+  if [ "$s3_actual" != "$s3_expected" ]; then
+    s3_count="$(printf '%s\n' "$s3_actual" | grep -c . || true)"
+    printf 'FAIL tables-s3: oldshape-meta block differs from the 15 recorded lines (found %s lines)\n' "${s3_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+s3_validate_oldshape_table() {
+  local s3_section="$1" s3_hcount s3_table s3_data_count s3_i s3_j s3_cell s3_arm_cell bad=0
+  local s3_requests s3_elapsed s3_req_s
+  local -a s3_row_lines=() s3_exp_lines=() s3_exp_fields=()
+  s3_hcount="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_oldshape_header" || true)"
+  if [ "${s3_hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s3: H1 old-shape table header appears %s times, expected exactly 1\n' "${s3_hcount:-0}" >&2
+    return 1
+  fi
+  s3_table="$(s2_extract_table_text "$s3_section" "$s3_oldshape_header" 1)"
+  s2_load_text_rows "$s3_table"
+  s3_row_lines=("${s2_rows[@]}")
+  if [ "${#s3_row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s3: H1 old-shape table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${s3_row_lines[0]}" 7; then
+    printf 'FAIL tables-s3: H1 old-shape table has malformed separator row\n' >&2
+    bad=1
+  fi
+  s3_data_count=$((${#s3_row_lines[@]} - 1))
+  if [ "$s3_data_count" -ne 27 ]; then
+    printf 'FAIL tables-s3: H1 old-shape table has %d data rows, expected 27\n' "$s3_data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_oldshape_rows)"
+  s3_exp_lines=("${s2_rows[@]}")
+  for ((s3_i = 0; s3_i < s3_data_count; s3_i++)); do
+    s2_parse_row "${s3_row_lines[$((s3_i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 7 ]; then
+      printf 'FAIL tables-s3: H1 old-shape row %d has %d cells, expected 7\n' "$((s3_i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$s3_i" -ge "${#s3_exp_lines[@]}" ]; then
+      printf 'FAIL tables-s3: H1 old-shape has extra row %d\n' "$((s3_i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a s3_exp_fields <<<"${s3_exp_lines[$s3_i]}"
+    s3_arm_cell="$(trim_cell "${s2_cells[0]}")"
+    s3_arm_cell="$(printf '%s' "$s3_arm_cell" | tr -d '`')"
+    if [ "$s3_arm_cell" != "${s3_exp_fields[0]}" ]; then
+      printf 'FAIL tables-s3: H1 old-shape row %d arm %s, expected %s\n' "$((s3_i + 1))" "$s3_arm_cell" "${s3_exp_fields[0]}" >&2
+      bad=1
+    fi
+    for s3_j in 1 2 3 4 5; do
+      s3_cell="$(trim_cell "${s2_cells[$s3_j]}")"
+      if [ "$s3_cell" != "${s3_exp_fields[$s3_j]}" ]; then
+        printf 'FAIL tables-s3: H1 old-shape row %d cell %d is %s, expected %s\n' "$((s3_i + 1))" "$((s3_j + 1))" "$s3_cell" "${s3_exp_fields[$s3_j]}" >&2
+        bad=1
+      fi
+    done
+    s3_cell="$(trim_cell "${s2_cells[6]}")"
+    if [ "$s3_cell" != "$s2_oldshape_unit" ]; then
+      printf 'FAIL tables-s3: H1 old-shape row %d unit/construction cell is %s, expected %s\n' "$((s3_i + 1))" "$s3_cell" "$s2_oldshape_unit" >&2
+      bad=1
+    fi
+    s3_requests="$(trim_cell "${s2_cells[3]}")"
+    s3_elapsed="$(trim_cell "${s2_cells[4]}")"
+    s3_req_s="$(trim_cell "${s2_cells[5]}")"
+    if [[ $s3_requests =~ ^[0-9]+$ && $s3_elapsed =~ ^[0-9]+(\.[0-9]+)?$ && $s3_req_s =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v req_s="$s3_req_s" -v requests="$s3_requests" -v elapsed_ms="$s3_elapsed" 'BEGIN { if (requests == 0 || elapsed_ms <= 0.05) exit 1; lo = requests * 1000 / (elapsed_ms + 0.05) - 0.0051; hi = requests * 1000 / (elapsed_ms - 0.05) + 0.0051; exit (req_s >= lo && req_s <= hi ? 0 : 1) }'; then
+        printf 'FAIL tables-s3: H1 old-shape row %d req_s %s outside rounding-aware interval (requests=%s elapsed_ms=%s)\n' "$((s3_i + 1))" "$s3_req_s" "$s3_requests" "$s3_elapsed" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s3: H1 old-shape row %d ratio fields not numeric (requests=%s elapsed_ms=%s req_s=%s)\n' "$((s3_i + 1))" "$s3_requests" "$s3_elapsed" "$s3_req_s" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s3_validate_cg_meta_blocks() {
+  local s3_section="$1" s3_expected_text s3_idx s3_line_no s3_actual_line s3_expected_line bad=0
+  local -a s3_act_blocks=() s3_exp_blocks=() s3_act_lines=() s3_exp_lines=()
+  s3_expected_text="$(s3_expected_cg_meta_blocks)"
+  s3_split_cg_blocks "$s3_expected_text"
+  s3_exp_blocks=("${s3_cg_blocks[@]}")
+  s3_split_cg_blocks "$s3_section"
+  s3_act_blocks=("${s3_cg_blocks[@]}")
+  if [ "${#s3_act_blocks[@]}" -ne 4 ]; then
+    printf 'FAIL tables-s3: found %d cg-meta blocks in the new section, expected 4\n' "${#s3_act_blocks[@]}" >&2
+    bad=1
+    return 1
+  fi
+  for ((s3_idx = 0; s3_idx < 4; s3_idx++)); do
+    s3_load_lines "${s3_act_blocks[$s3_idx]}"
+    s3_act_lines=("${s3_lines[@]}")
+    s3_load_lines "${s3_exp_blocks[$s3_idx]}"
+    s3_exp_lines=("${s3_lines[@]}")
+    if [ "${#s3_act_lines[@]}" -ne "${#s3_exp_lines[@]}" ]; then
+      printf 'FAIL tables-s3: cg-meta block %d has %d lines, expected %d\n' "$((s3_idx + 1))" "${#s3_act_lines[@]}" "${#s3_exp_lines[@]}" >&2
+      bad=1
+      continue
+    fi
+    for ((s3_line_no = 0; s3_line_no < ${#s3_exp_lines[@]}; s3_line_no++)); do
+      s3_actual_line="${s3_act_lines[$s3_line_no]}"
+      s3_expected_line="${s3_exp_lines[$s3_line_no]}"
+      if [ "$s3_actual_line" != "$s3_expected_line" ]; then
+        printf 'FAIL tables-s3: cg-meta block %d line %d is %s, expected %s\n' "$((s3_idx + 1))" "$((s3_line_no + 1))" "$s3_actual_line" "$s3_expected_line" >&2
+        bad=1
+      fi
+    done
+  done
+  return "$bad"
+}
+
+s3_validate_h1cg_summary() {
+  local s3_section="$1" s3_hcount s3_table s3_data_count s3_i s3_j s3_arm s3_side s3_side_kind s3_version bad=0
+  local s3_joined s3_num s3_ir_total s3_ir_req s3_alloc_ir s3_alloc_req s3_ir_cell s3_alloc_cell
+  local -a s3_row_lines=() s3_exp_lines=() s3_exp_fields=()
+  s3_hcount="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_h1cg_header" || true)"
+  if [ "${s3_hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s3: H1 callgrind summary header appears %s times, expected exactly 1\n' "${s3_hcount:-0}" >&2
+    return 1
+  fi
+  s3_table="$(s2_extract_table_text "$s3_section" "$s3_h1cg_header" 1)"
+  s2_load_text_rows "$s3_table"
+  s3_row_lines=("${s2_rows[@]}")
+  if [ "${#s3_row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s3: H1 callgrind summary table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${s3_row_lines[0]}" 9; then
+    printf 'FAIL tables-s3: H1 callgrind summary has malformed separator row\n' >&2
+    bad=1
+  fi
+  s3_data_count=$((${#s3_row_lines[@]} - 1))
+  if [ "$s3_data_count" -ne 4 ]; then
+    printf 'FAIL tables-s3: H1 callgrind summary has %d data rows, expected 4\n' "$s3_data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_h1cg_rows)"
+  s3_exp_lines=("${s2_rows[@]}")
+  for ((s3_i = 0; s3_i < s3_data_count; s3_i++)); do
+    s2_parse_row "${s3_row_lines[$((s3_i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 9 ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d has %d cells, expected 9\n' "$((s3_i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$s3_i" -ge "${#s3_exp_lines[@]}" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary has extra row %d\n' "$((s3_i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a s3_exp_fields <<<"${s3_exp_lines[$s3_i]}"
+    s3_arm="$(trim_cell "${s2_cells[0]}")"
+    s3_arm="$(printf '%s' "$s3_arm" | tr -d '`')"
+    s3_side="$(trim_cell "${s2_cells[1]}")"
+    if [ "$s3_arm" != "${s3_exp_fields[0]}" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d arm %s, expected %s\n' "$((s3_i + 1))" "$s3_arm" "${s3_exp_fields[0]}" >&2
+      bad=1
+    fi
+    s3_side_kind="${s3_exp_fields[1]}"
+    if [ "$s3_side_kind" = "before" ]; then
+      s3_version='v0.23.0'
+    else
+      s3_version='v0.26.1'
+    fi
+    case "$s3_side" in
+    *"$s3_side_kind"*"$s3_version"*) ;;
+    *)
+      printf 'FAIL tables-s3: H1 callgrind summary row %d side %s, expected %s %s\n' "$((s3_i + 1))" "$s3_side" "$s3_side_kind" "$s3_version" >&2
+      bad=1
+      ;;
+    esac
+    s3_joined="$s3_arm|$s3_side_kind"
+    for s3_j in 2 3 4 5 6; do
+      s3_num="$(trim_cell "${s2_cells[$s3_j]}")"
+      s3_num="${s3_num//,/}"
+      s3_joined="$s3_joined|$s3_num"
+    done
+    if [ "$s3_joined" != "${s3_exp_lines[$s3_i]//,/}" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d is %s, expected %s\n' "$((s3_i + 1))" "$s3_joined" "${s3_exp_lines[$s3_i]}" >&2
+      bad=1
+    fi
+    s3_ir_cell="$(trim_cell "${s2_cells[7]}")"
+    s3_alloc_cell="$(trim_cell "${s2_cells[8]}")"
+    if [ "$s3_ir_cell" != "$s2_cg_ir_unit" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d Ir/req unit cell is %s, expected %s\n' "$((s3_i + 1))" "$s3_ir_cell" "$s2_cg_ir_unit" >&2
+      bad=1
+    fi
+    if [ "$s3_alloc_cell" != "$s2_cg_alloc_unit" ]; then
+      printf 'FAIL tables-s3: H1 callgrind summary row %d alloc Ir/req unit cell is %s, expected %s\n' "$((s3_i + 1))" "$s3_alloc_cell" "$s2_cg_alloc_unit" >&2
+      bad=1
+    fi
+    s3_ir_total="$(trim_cell "${s2_cells[2]}")"
+    s3_ir_total="${s3_ir_total//,/}"
+    s3_ir_req="$(trim_cell "${s2_cells[3]}")"
+    s3_ir_req="${s3_ir_req//,/}"
+    s3_alloc_ir="$(trim_cell "${s2_cells[5]}")"
+    s3_alloc_ir="${s3_alloc_ir//,/}"
+    s3_alloc_req="$(trim_cell "${s2_cells[6]}")"
+    s3_alloc_req="${s3_alloc_req//,/}"
+    if [[ $s3_ir_total =~ ^[0-9]+$ && $s3_ir_req =~ ^[0-9]+(\.[0-9]+)?$ && $s3_alloc_ir =~ ^[0-9]+$ && $s3_alloc_req =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v ir_req="$s3_ir_req" -v ir_total="$s3_ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s3: H1 callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051\n' "$((s3_i + 1))" "$s3_ir_req" >&2
+        bad=1
+      fi
+      if ! awk -v alloc_req="$s3_alloc_req" -v alloc_ir="$s3_alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s3: H1 callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051\n' "$((s3_i + 1))" "$s3_alloc_req" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s3: H1 callgrind summary row %d ratio fields not numeric\n' "$((s3_i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s3_check_tables() {
+  local path="$1" section bad=0
+  if [ ! -f "$path" ]; then
+    printf 'FAIL tables-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  section="$(s3_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL tables-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  s3_validate_oldshape_meta "$section" || bad=1
+  s3_validate_oldshape_table "$section" || bad=1
+  s3_validate_cg_meta_blocks "$section" || bad=1
+  s3_validate_h1cg_summary "$section" || bad=1
+  return "$bad"
+}
+
+s3_guard_section_process_vocab() {
+  s3_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+s3_guard_section_local_path() {
+  s3_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+s3_guard_section_escape() {
+  s3_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+s3_guard_section_artifacts_v2() {
+  s3_flat_section "$1" | grep -qF -- 'artifacts/V2'
+}
+s3_guard_section_contract_runner() {
+  s3_flat_section "$1" | grep -qF -- 'contract runner'
+}
+s3_guard_section_tmp_path() {
+  s3_flat_section "$1" | grep -qF -- '/tmp/'
+}
+s3_check_guards() {
+  local path="$1" bad=0
+  if [ ! -f "$path" ]; then
+    printf 'FAIL guards-s3: %s does not exist\n' "$path" >&2
+    return 1
+  fi
+  if [ -z "$(s3_section "$path")" ]; then
+    printf 'FAIL guards-s3: recorded v0.26.0 final verification section missing or empty\n' >&2
+    return 1
+  fi
+  if s3_guard_section_process_vocab "$path"; then
+    printf 'FAIL guards-s3: process or plan vocabulary in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_local_path "$path"; then
+    printf 'FAIL guards-s3: machine-local path in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_escape "$path"; then
+    printf 'FAIL guards-s3: escape artifact in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_artifacts_v2 "$path"; then
+    printf 'FAIL guards-s3: run-artifact path in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_contract_runner "$path"; then
+    printf 'FAIL guards-s3: contract runner phrase in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  if s3_guard_section_tmp_path "$path"; then
+    printf 'FAIL guards-s3: /tmp/ literal in recorded v0.26.0 final verification section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s3_emit_clean_fixture() {
+  local s3_line s3_needle s3_side_cell
+  local -a s3_fields=()
+  cat <<'S3_CLEAN_INTRO'
+# H1 verification fixture
+
+The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
+S3_CLEAN_INTRO
+  printf '%s\n\n' "$s3_intro_pointer"
+  cat <<'S3_CLEAN_SECTIONS'
+## Construction
+
+Construction text.
+
+## Exact repo-root commands
+
+Command text.
+
+## Output grammar
+
+Output grammar text.
+
+## Callgrind gate and instrumentation window
+
+Callgrind gate text.
+
+## Recorded workstation development-loop baseline
+
+oldshape-meta timestamp=2026-12-18T15:31:21Z
+cg Ir total=49834517 requests=200 ir_per_req=249172.6
+cg Ir total=47317231 requests=200 ir_per_req=236586.2
+| h1-shared | d1 | 1 | 68375 | 5000.5 | 13673.62 |
+oldshape-meta arms=h1-shared,h1-compat,node-h1
+
+## Recorded workstation development-loop final verification (LeanIn v0.26.0)
+
+5d6443d6fc0a3c42b9068834e38724ac36b1b2d4
+oldshape-meta timestamp=2026-12-19T07:20:55Z
+| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |
+-7,072,443 Ir (-34.2%)
+-11,062,636 Ir (-34.9%)
+2026-12-19T07:23:24Z
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+
+S3_CLEAN_SECTIONS
+  printf '%s\n\n' "$s3_heading"
+  while IFS= read -r s3_line; do
+    [ -z "$s3_line" ] && continue
+    s3_needle="${s3_line#*@@@}"
+    printf '%s\n' "$s3_needle"
+  done <<<"$(s3_fact_needles)"
+  printf '\n'
+  while IFS= read -r s3_line; do
+    [ -z "$s3_line" ] && continue
+    printf '%s\n' "$s3_line"
+  done <<<"$(s3_command_needles)"
+  printf '\n'
+  s2_oldshape_meta_lines
+  printf '\n'
+  s2_emit_simple_table "$s3_oldshape_header" 7 "$(s2_oldshape_rows)" "$s2_oldshape_unit"
+  printf '\n'
+  s3_expected_cg_meta_blocks
+  printf '\n'
+  printf '%s\n' "$s3_h1cg_header"
+  s2_emit_delim 9
+  while IFS= read -r s3_line; do
+    [ -z "$s3_line" ] && continue
+    IFS='|' read -r -a s3_fields <<<"$s3_line"
+    if [ "${s3_fields[1]}" = "before" ]; then
+      s3_side_cell='before (v0.23.0)'
+    else
+      s3_side_cell='after (v0.26.1)'
+    fi
+    printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+      "${s3_fields[0]}" "$s3_side_cell" "${s3_fields[2]}" "${s3_fields[3]}" "${s3_fields[4]}" \
+      "${s3_fields[5]}" "${s3_fields[6]}" "$s2_cg_ir_unit" "$s2_cg_alloc_unit"
+  done <<<"$(s2_h1cg_rows)"
+  printf '\n'
+  cat <<'S3_CLEAN_TAIL'
+## Historical old LeanIn reference
+
+row above is 236586.2 Ir/req and `h1-shared` is 249172.6 Ir/req on this host. obtain LeanIn at commit `554e3b0`; about 238.6k Ir/req versus 48.4k Ir/req. packages/http-server-leanin/README.md
+
+## Attribution
+
+Attribution text.
+
+## Limits
+
+Final measured rows and `AGENTS.md` entries are recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)** above and in `docs/PERFORMANCE.md`; this fixture records the construction.
+S3_CLEAN_TAIL
+  printf '%s\n\n' "$s3_limits_pointer"
+  cat <<'S3_CLEAN_HIST'
+## Historical benchmark naming
+
+Historical benchmark naming text.
+S3_CLEAN_HIST
+}
+
+s3_control_tmp="$(mktemp -d)"
+s3_control_clean="$s3_control_tmp/clean.md"
+s3_control_fail=0
+s3_emit_clean_fixture >"$s3_control_clean"
+s3_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-s3: %s detector result unexpected\n' "$name" >&2
+    s3_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s3: %s\n' "$name"
+}
+s3_control_check clean-headings s3_check_headings "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-facts s3_check_facts "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-commands s3_check_commands "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-tables s3_check_tables "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-preserved s3_check_old_preserved "$s3_control_clean" "$s3_control_clean" clean-pass
+s3_control_check clean-guards s3_check_guards "$s3_control_clean" "$s3_control_clean" clean-pass
+
+awk -v h="$s3_heading" '$0 == h {next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-missing-heading.md"
+s3_control_check missing-new-heading s3_check_headings "$s3_control_tmp/dirty-missing-heading.md" "$s3_control_clean" dirty-fail
+awk -v prev="$s3_prev_heading" -v new="$s3_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-order-heading.md"
+s3_control_check wrong-heading-order s3_check_headings "$s3_control_tmp/dirty-order-heading.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"production and bench code final") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-fact.md"
+s3_control_check missing-new-fact s3_check_facts "$s3_control_tmp/dirty-fact.md" "$s3_control_clean" dirty-fail
+sed 's/766d720d0cc55416b634772b192f807265c2e6c2/0000000000000000000000000000000000000000/g' "$s3_control_clean" >"$s3_control_tmp/dirty-pin.md"
+s3_control_check altered-measured-pin s3_check_facts "$s3_control_tmp/dirty-pin.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"reference-instance-pending") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-refpending.md"
+s3_control_check missing-reference-pending s3_check_facts "$s3_control_tmp/dirty-refpending.md" "$s3_control_clean" dirty-fail
+awk -v s="$s3_intro_pointer" '$0 == s {next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-intro.md"
+s3_control_check missing-intro-pointer s3_check_old_preserved "$s3_control_tmp/dirty-intro.md" "$s3_control_clean" dirty-fail
+awk -v s="$s3_limits_pointer" '$0 == s {next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-limits.md"
+s3_control_check missing-limits-pointer s3_check_old_preserved "$s3_control_tmp/dirty-limits.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"180495") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-row-count.md"
+s3_control_check wrong-oldshape-row-count s3_check_tables "$s3_control_tmp/dirty-row-count.md" "$s3_control_clean" dirty-fail
+sed 's#36095.92#36095.91#' "$s3_control_clean" >"$s3_control_tmp/dirty-oldshape-row.md"
+s3_control_check wrong-oldshape-row-value s3_check_tables "$s3_control_tmp/dirty-oldshape-row.md" "$s3_control_clean" dirty-fail
+sed 's#req/s = requests \* 1000 / elapsed_ms#synthetic unit#' "$s3_control_clean" >"$s3_control_tmp/dirty-unit.md"
+s3_control_check wrong-oldshape-unit-cell s3_check_tables "$s3_control_tmp/dirty-unit.md" "$s3_control_clean" dirty-fail
+sed 's#-7,090,395 Ir (-34.3%)#-7,090,395 Ir (-34.2%)#' "$s3_control_clean" >"$s3_control_tmp/dirty-delta.md"
+s3_control_check wrong-callgrind-delta s3_check_facts "$s3_control_tmp/dirty-delta.md" "$s3_control_clean" dirty-fail
+sed 's#cg-meta timestamp=2026-12-20T08:03:07Z#cg-meta timestamp=2026-12-20T08:03:08Z#' "$s3_control_clean" >"$s3_control_tmp/dirty-cg-ts.md"
+s3_control_check wrong-cg-meta-timestamp s3_check_tables "$s3_control_tmp/dirty-cg-ts.md" "$s3_control_clean" dirty-fail
+sed 's#callgrind.h1-single-pinned-buffered.out#callgrind.synthetic.out#' "$s3_control_clean" >"$s3_control_tmp/dirty-cg-profile.md"
+s3_control_check wrong-cg-meta-profile s3_check_tables "$s3_control_tmp/dirty-cg-profile.md" "$s3_control_clean" dirty-fail
+sed 's#cg Ir total=49834517 requests=200 ir_per_req=249172.6#cg Ir total=49834517 requests=200 ir_per_req=249172.7#' "$s3_control_clean" >"$s3_control_tmp/dirty-old-fact.md"
+s3_control_check altered-old-fact s3_check_old_preserved "$s3_control_tmp/dirty-old-fact.md" "$s3_control_clean" dirty-fail
+sed 's#| h1-shared | d1 | 1 | 216820#| h1-shared | d1 | 1 | 216821#' "$s3_control_clean" >"$s3_control_tmp/dirty-old-row.md"
+s3_control_check altered-old-final-row s3_check_old_preserved "$s3_control_tmp/dirty-old-row.md" "$s3_control_clean" dirty-fail
+awk 'index($0,"The before arm label h1-shared is the legacy accepted alias") == 0 {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-legacy.md"
+s3_control_check missing-legacy-alias s3_check_facts "$s3_control_tmp/dirty-legacy.md" "$s3_control_clean" dirty-fail
+sed 's#| arm | side | Ir total |#| arm | side | Instructions |#' "$s3_control_clean" >"$s3_control_tmp/dirty-header.md"
+s3_control_check wrong-table-header s3_check_tables "$s3_control_tmp/dirty-header.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "planner"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-vocab.md"
+s3_control_check new-section-vocab s3_check_guards "$s3_control_tmp/dirty-vocab.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-path.md"
+s3_control_check new-section-local-path s3_check_guards "$s3_control_tmp/dirty-path.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-escape.md"
+s3_control_check new-section-escape s3_check_guards "$s3_control_tmp/dirty-escape.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "artifacts/V2/example.log"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-artifacts.md"
+s3_control_check new-section-artifacts-v2 s3_check_guards "$s3_control_tmp/dirty-artifacts.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "contract runner"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-contract-runner.md"
+s3_control_check new-section-contract-runner s3_check_guards "$s3_control_tmp/dirty-contract-runner.md" "$s3_control_clean" dirty-fail
+awk -v h="$s3_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$s3_control_clean" >"$s3_control_tmp/dirty-tmp.md"
+s3_control_check new-section-tmp-path s3_check_guards "$s3_control_tmp/dirty-tmp.md" "$s3_control_clean" dirty-fail
+rm -rf -- "$s3_control_tmp"
+if [ "$s3_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s3: H1 cross-document detector controls failed\n' >&2
+  fail=1
+fi
+group_fail=0
+if ! s3_check_headings "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3: H1-VERIFICATION headings present once in required order with new heading between old final and historical old LeanIn\n'
+fi
+group_fail=0
+if ! s3_check_facts "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-s3: new H1 verification section measured state, host/scope/tool facts, commands/raw paths, oldshape/callgrind facts, deltas, legacy alias, and limits/cadence facts present\n'
+fi
+group_fail=0
+if ! s3_check_commands "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-s3: H1 old-shape, before-tree, final callgrind, and shape-contract commands recorded\n'
+fi
+group_fail=0
+if ! s3_check_tables "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS tables-s3: oldshape 15-line meta and 27 rows, four cg-meta blocks, and 4-row callgrind summary with exact values/units/deltas present\n'
+fi
+group_fail=0
+if ! s3_check_old_preserved "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS preserved-s3: existing H1 headings/order, intro/Limits pointers, and old preserved facts remain present\n'
+fi
+group_fail=0
+if ! s3_check_guards "$s3_doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s3: new H1 verification section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
+# --- Recorded LeanIn v0.28.1 pin adoption and runtime verification ---
+nv_heading='## Recorded LeanIn v0.28.1 pin adoption and runtime verification'
+nv_prev_heading='## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)'
+nv_hist_heading='## Historical benchmark naming'
+nv_repro_heading='## Reproducing'
+nv_open_pin='The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`.'
+nv_open_sctls='The current `sc_tls` pin is `v0.8.0`'
+nv_open_pointer='**Recorded LeanIn v0.28.1 pin adoption and runtime verification**'
+nv_stale_open_pin='The current LeanIn pin is `v0.26.1`'
+nv_stale_measured_state='Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`'
+nv_stale_at_measured_state='at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`'
+
+nv_section() {
+  awk -v h="$nv_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+nv_flat_section() {
+  nv_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+nv_opening_flat() {
+  awk '/^## Construction$/{exit} {print}' "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+
+nv_fact_needles() {
+  cat <<'NV_FACTS'
+measured-state@@@Measured production and bench code state is `b6a3b1f02e3fa671f450d31ffcb4e405349f9807` (production and bench code final)
+measured-composition@@@base `e2d870c199b572aa557889b2492f2d1c3de44547` plus pin commit `6986787805eecc05e22e745daea75f9be8f21e99` and loader/contracts commit `b6a3b1f02e3fa671f450d31ffcb4e405349f9807`
+measured-docs@@@documentation was recorded at `23889a14d1b83684bdf8448ec42853c491eb9b94`
+leanin-pin@@@LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`
+sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+scope@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%
+scope-actual@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+stress-command@@@bash stress.sh <binary> 2 10 1 1
+eof-command@@@bash test_idle_eof2.sh
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+eof-iterations@@@4 iterations
+eof-workers@@@workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+eof-no-hang@@@no hang or core
+affected-http-server@@@http-server-leanin
+affected-transport-leanin@@@transport-leanin
+affected-transport-std@@@transport-std
+affected-websocket-leanin@@@websocket-leanin
+affected-suite@@@tests/suite
+affected-result@@@affected contracts exited 0
+full-gate-result@@@standard full gate exited 0
+import-closure-result@@@root Http import closure exited 0
+opaque-result@@@opaque-connection contract holds
+limits-workstation@@@workstation development-loop
+limits-host@@@shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@no release or canonical claim
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving changes.
+NV_FACTS
+}
+
+nv_command_needles() {
+  cat <<'NV_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+NV_COMMANDS
+}
+
+nv_check_opening() {
+  local path="$1" flat bad=0
+  flat="$(nv_opening_flat "$path")"
+  if [[ $flat != *"$nv_open_pin"* ]]; then
+    printf 'FAIL opening-nv: current LeanIn v0.28.1 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_sctls"* ]]; then
+    printf 'FAIL opening-nv: current sc_tls v0.8.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_pointer"* ]]; then
+    printf 'FAIL opening-nv: pointer to the recorded v0.28.1 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat == *"$nv_stale_open_pin"* ]]; then
+    printf 'FAIL opening-nv: stale current LeanIn v0.26.1 pin statement remains in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat == *"$nv_stale_at_measured_state"* ]]; then
+    printf 'FAIL opening-nv: stale measured code state e2d870c statement remains in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_check_headings() {
+  local path="$1" bad=0 count prev_line new_line hist_line repro_line
+  count="$(grep -cxF -- "$nv_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-nv: recorded v0.28.1 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$nv_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$nv_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$nv_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$nv_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-nv: required headings missing for line order (final verification, v0.28.1 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-nv: heading line order invalid (final verification %s, v0.28.1 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(nv_section "$path")" ]; then
+    printf 'FAIL headings-nv: recorded v0.28.1 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(nv_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-nv: recorded v0.28.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-nv: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(nv_fact_needles)"
+  if [[ $flat == *"$nv_stale_measured_state"* ]]; then
+    printf 'FAIL facts-nv: stale measured code state e2d870c sentence remains in PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  if [[ $flat == *"$nv_stale_at_measured_state"* ]]; then
+    printf 'FAIL facts-nv: stale at measured code state e2d870c phrase remains in PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(nv_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-nv: recorded v0.28.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-nv: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(nv_command_needles)"
+  return "$bad"
+}
+
+nv_guard_process_vocab() {
+  nv_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+nv_guard_local_path() {
+  nv_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+nv_guard_escape() {
+  nv_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+nv_guard_tmp_path() {
+  nv_section "$1" | grep -qF -- '/tmp/'
+}
+nv_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(nv_section "$path")" ]; then
+    printf 'FAIL guards-nv: recorded v0.28.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if nv_guard_process_vocab "$path"; then
+    printf 'FAIL guards-nv: process or plan vocabulary in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if nv_guard_local_path "$path"; then
+    printf 'FAIL guards-nv: machine-local or scratch path in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if nv_guard_escape "$path"; then
+    printf 'FAIL guards-nv: escape artifact in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if nv_guard_tmp_path "$path"; then
+    printf 'FAIL guards-nv: /tmp/ literal in recorded v0.28.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+nv_emit_clean_fixture() {
+  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer"
+  printf '## Construction\n\nConstruction text.\n\n'
+  printf '## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)\n\nPrevious section text.\n\n'
+  printf '%s\n\n' "$nv_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(nv_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(nv_command_needles)"
+  printf '```\n\n'
+  cat <<'NV_CLEAN_TAIL'
+## Historical benchmark naming
+
+Historical benchmark naming text.
+
+## Reproducing
+
+Reproduce text.
+NV_CLEAN_TAIL
+}
+
+nv_remove_literal() {
+  local needle="$1" src="$2" dst="$3"
+  awk -v needle="$needle" '
+    {
+      line = $0
+      out = ""
+      while ((idx = index(line, needle)) > 0) {
+        out = out substr(line, 1, idx - 1) "NV-MISSING"
+        line = substr(line, idx + length(needle))
+      }
+      print out line
+    }
+  ' "$src" >"$dst"
+}
+
+nv_control_tmp="$(mktemp -d)"
+nv_control_clean="$nv_control_tmp/clean.md"
+nv_control_fail=0
+nv_emit_clean_fixture >"$nv_control_clean"
+nv_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-nv: %s detector result unexpected\n' "$name" >&2
+    nv_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-nv: %s\n' "$name"
+}
+nv_control_check clean-opening nv_check_opening "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-headings nv_check_headings "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-facts nv_check_facts "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-commands nv_check_commands "$nv_control_clean" "$nv_control_clean" clean-pass
+nv_control_check clean-guards nv_check_guards "$nv_control_clean" "$nv_control_clean" clean-pass
+
+awk -v h="$nv_heading" '$0 == h {next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-missing-heading.md"
+nv_control_check missing-heading nv_check_headings "$nv_control_tmp/dirty-missing-heading.md" "$nv_control_clean" dirty-fail
+awk -v prev="$nv_prev_heading" -v new="$nv_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-order-heading.md"
+nv_control_check wrong-heading-order nv_check_headings "$nv_control_tmp/dirty-order-heading.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`' "$nv_control_clean" "$nv_control_tmp/dirty-fact.md"
+nv_control_check missing-pin-fact nv_check_facts "$nv_control_tmp/dirty-fact.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'Measured production and bench code state is `b6a3b1f02e3fa671f450d31ffcb4e405349f9807` (production and bench code final)' "$nv_control_clean" "$nv_control_tmp/dirty-measured-state.md"
+nv_control_check missing-measured-state nv_check_facts "$nv_control_tmp/dirty-measured-state.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'base `e2d870c199b572aa557889b2492f2d1c3de44547` plus pin commit `6986787805eecc05e22e745daea75f9be8f21e99` and loader/contracts commit `b6a3b1f02e3fa671f450d31ffcb4e405349f9807`' "$nv_control_clean" "$nv_control_tmp/dirty-measured-composition.md"
+nv_control_check missing-measured-composition nv_check_facts "$nv_control_tmp/dirty-measured-composition.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'documentation was recorded at `23889a14d1b83684bdf8448ec42853c491eb9b94`' "$nv_control_clean" "$nv_control_tmp/dirty-measured-docs.md"
+nv_control_check missing-measured-docs nv_check_facts "$nv_control_tmp/dirty-measured-docs.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$nv_control_clean" "$nv_control_tmp/dirty-command.md"
+nv_control_check missing-stress-command nv_check_commands "$nv_control_tmp/dirty-command.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.28.1`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
+nv_control_check stale-opening-pin nv_check_opening "$nv_control_tmp/dirty-stale-open-pin.md" "$nv_control_clean" dirty-fail
+awk '/^## Construction$/{print "at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`."; print; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-opening-measured-state.md"
+nv_control_check stale-opening-measured-state nv_check_opening "$nv_control_tmp/dirty-stale-opening-measured-state.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`."; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-section-measured-state.md"
+nv_control_check stale-section-measured-state nv_check_facts "$nv_control_tmp/dirty-stale-section-measured-state.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`."; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-section-at-measured-state.md"
+nv_control_check stale-section-at-measured-state nv_check_facts "$nv_control_tmp/dirty-stale-section-at-measured-state.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "planner"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-vocab.md"
+nv_control_check new-section-vocab nv_check_guards "$nv_control_tmp/dirty-vocab.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-path.md"
+nv_control_check new-section-local-path nv_check_guards "$nv_control_tmp/dirty-path.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-escape.md"
+nv_control_check new-section-escape nv_check_guards "$nv_control_tmp/dirty-escape.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-tmp.md"
+nv_control_check new-section-tmp-path nv_check_guards "$nv_control_tmp/dirty-tmp.md" "$nv_control_clean" dirty-fail
+rm -rf -- "$nv_control_tmp"
+if [ "$nv_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-nv: recorded v0.28.1 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+
+group_fail=0
+nv_check_opening "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.28.1 current pin, sc_tls v0.8.0 current pin, and pin-adoption pointer\n'
+fi
+group_fail=0
+nv_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-nv: recorded LeanIn v0.28.1 pin adoption heading appears once between final verification and Historical benchmark naming\n'
+fi
+group_fail=0
+nv_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-nv: measured state/pins, host/scope/tool facts, #217 outcomes, affected-contract/full-gate results, and limits/cadence facts present\n'
+fi
+group_fail=0
+nv_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-nv: build, #217 stress/idle-peer EOF, full-gate, and import-closure commands recorded\n'
+fi
+group_fail=0
+nv_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-nv: recorded v0.28.1 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+# --- Historical benchmark naming annotations and canonical current prose ---
+group_fail=0
+require_doc_fact() {
+  local name="$1" text="$2"
+  if ! grep -qF -- "$text" "$doc"; then
+    printf 'FAIL historical-annotations: missing %s (%s)\n' "$name" "$text" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_historical_annotation_fact() {
+  local name="$1" text="$2"
+  if ! grep -qF -- "$text" "$doc"; then
+    printf 'FAIL historical-annotations: missing %s (%s)\n' "$name" "$text" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_historical_annotation_same_line3() {
+  local name="$1" first="$2" second="$3" third="$4"
+  if ! awk -v a="$first" -v b="$second" -v c="$third" 'index($0, a) && index($0, b) && index($0, c) {found=1; exit} END {exit(found ? 0 : 1)}' "$doc"; then
+    printf 'FAIL historical-annotations: missing %s (line binding %s, %s and %s)\n' "$name" "$first" "$second" "$third" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_doc_same_line() {
+  local name="$1" first="$2" second="$3"
+  if ! awk -v a="$first" -v b="$second" 'index($0, a) && index($0, b) {found=1; exit} END {exit(found ? 0 : 1)}' "$doc"; then
+    printf 'FAIL historical-annotations: missing %s (line binding %s and %s)\n' "$name" "$first" "$second" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_doc_fact history-heading 'Historical benchmark naming'
+require_doc_fact route-matrix-pointer 'packages/http-server-leanin/README.md'
+require_historical_annotation_same_line3 disambiguation-matrix-arm '`h1-shared`' '`h1-single-pinned-buffered`' '`serveH1SinglePinnedBuffered`'
+require_historical_annotation_same_line3 disambiguation-focused-arm '`h1-shared-n`' '`h1-carrier-group-queued-buffered`' '`serveH1CarrierGroupQueuedBuffered`'
+require_doc_same_line legacy-alias-policy 'deprecated' 'input alias'
+require_doc_same_line legacy-alias-policy-legacy 'legacy' 'input alias'
+for canonical_route in \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedStreaming' \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade' \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedBuffered' \
+  'HttpServerLeanin.serveH1CarrierGroupQueuedBuffered' \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedDispatch' \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport' \
+  'HttpServerLeanin.serveH1SinglePinnedBuffered' \
+  'HttpServerLeanin.serveH1SinglePinnedStreaming' \
+  'HttpServerLeanin.serveH1SingleQueuedBuffered' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreaming' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline' \
+  'HttpServerLeanin.serveH2SinglePinnedStreaming' \
+  'HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming' \
+  'HttpServerLeanin.Compat.serveH1SinglePinnedBuffered' \
+  'HttpServerLeanin.serveGroupCarriersPinned'; do
+  require_doc_fact "canonical-route-$canonical_route" "$canonical_route"
+done
+for canonical_mode in \
+  'h1-carrier-group-pinned-streaming' \
+  'h1-single-pinned-buffered' \
+  'h1-carrier-group-queued-buffered' \
+  'h1-carrier-group-pinned-buffered' \
+  'h1-single-pinned-streaming' \
+  'h1-single-queued-buffered' \
+  'h1-carrier-group-pinned-dispatch-inline-1' \
+  'h1-carrier-group-pinned-dispatch-inline-4' \
+  'h1-carrier-group-pinned-dispatch-mailbox' \
+  'h2-carrier-group-pinned-streaming' \
+  'h2-carrier-group-pinned-streaming-dispatch-inline' \
+  'h2-carrier-group-pinned-streaming-inline' \
+  'h1-carrier-group-pinned-streaming-upgrade'; do
+  require_doc_fact "canonical-mode-$canonical_mode" "$canonical_mode"
+done
+for handler_type in \
+  'BufferedHandler' \
+  'PinnedStreamingHandler' \
+  'PinnedStreamingUpgradeHandler' \
+  'H2StreamingHandler' \
+  'ReadControls'; do
+  require_doc_fact "canonical-handler-$handler_type" "$handler_type"
+done
+require_doc_fact construction-ws-canonical 'bench-serving --mode h1-carrier-group-pinned-streaming-upgrade'
+require_doc_fact construction-lh-canonical 'bench-serving --mode h2-carrier-group-pinned-streaming --workers 4'
+require_doc_fact harness-current-route 'HttpServerLeanin.serveH1CarrierGroupQueuedBuffered'
+require_doc_fact harness-current-arm 'h1-carrier-group-queued-buffered-n'
+require_doc_fact historical-final-h1-row '| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |'
+require_doc_fact historical-final-h1-meta 'oldshape-meta arms=h1-shared,h1-compat,node-h1'
+require_doc_fact historical-final-h1-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_doc_fact historical-h2fp-heading '## Recorded workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)'
+require_doc_fact historical-h2fp-mode '--mode h2-shared --workers 4 --clients 4 --h2-streams 8'
+require_doc_fact historical-h2io-heading '## Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS historical-annotations: historical rows/headings/commands preserved with old-to-canonical annotations and canonical current prose\n'
 fi
 
 exit "$fail"

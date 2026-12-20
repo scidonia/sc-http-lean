@@ -1,17 +1,17 @@
 /-
   H2C5: the HTTP/2 route's failure policy — no fabricated response, no silent teardown.
 
-  Actor: a loopback peer speaking raw HTTP/2 to the public `serveH2` route — one connection whose
+  Actor: a loopback peer speaking raw HTTP/2 to the public `serveH2CarrierGroupPinnedStreaming` route — one connection whose
   scripted handler fails before any response byte, two whose frames deliberately violate
   connection-level rules, and one whose mailbox is filled under a gated handler — plus the
   check-owned register that observes the route's required `onFailure` callback.
 
-  Boundary: the public `HttpServerLeanin.serveH2` route with its required typed failure callback
+  Boundary: the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route with its required typed failure callback
   bound on `127.0.0.1`; every exchange is a real loopback TCP exchange. The doubles are the
   scripted failing/gated handlers, the check-owned gates, and the callback register. No external
   network, model, clock, or file is used; the gated cases run under an outer `timeout`.
 
-  Given: each scenario starts `serveH2` on its own executor with default options and a check-owned
+  Given: each scenario starts `serveH2CarrierGroupPinnedStreaming` on its own executor with default options and a check-owned
   failure register; requests, frame fragments, padding, trailers, and expected wire values are
   constructed by the check and the expected failure types are derived from the public pure server
   core by replaying the same constructed frames. The client's initial settings are the public
@@ -181,7 +181,7 @@ def scenario1BodyFor (path : String) : ByteArray :=
   ("response-for:" ++ path).toUTF8
 
 def scenario1Handler (register : Std.Mutex Scenario1RegisterState) :
-    HttpServerLeanin.H2Handler Unit :=
+    HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     eio (s1RecordStart register request.streamId request.head.path)
     if request.streamId == scenario1RequestFailed.streamId then
@@ -296,7 +296,7 @@ def activeRequest3 : RequestSpec :=
 
 def activeStreamIds : Array UInt32 := #[activeRequest1.streamId, activeRequest3.streamId]
 
-def gatedHandler (gate : Gate) : HttpServerLeanin.H2Handler Unit :=
+def gatedHandler (gate : Gate) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ _request => do
     Gate.wait gate
     pure (responseOf 200 "gated".toUTF8)
@@ -609,7 +609,7 @@ def pullAllBody (reader : HttpServerLeanin.H2BodyReader) :
   pure (bytes, observations)
 
 def scenario3Handler (register : Std.Mutex BodyRegisterState) (gate : Gate)
-    (gateEntered : Signal UInt32) : HttpServerLeanin.H2Handler Unit :=
+    (gateEntered : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     eio (bodyRecordStart register request.streamId request.head.path)
     if request.head.path == scenario3StalledPath then do

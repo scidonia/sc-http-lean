@@ -7,11 +7,20 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twelve benchmark contract commands (including the h1
-# decomposition shape command, the WebSocket shape command, and the focused
-# scaling shape command) appears
+# Outcome: each of the twenty-two benchmark contract commands (including the h1
+# decomposition shape command, the WebSocket shape command, the focused
+# scaling shape command, the paired HTTP/2 serving shape command, the gated
+# HTTP/2 callgrind shape command, the anchor workload contract, the focused
+# client performance harness shape command, the inline HTTP/2 connection
+# overhead shape command, the client facade performance investigation shape
+# command, the client scaling and cluster anchors shape command, the client
+# fast-path paired harness shape command, the route-matrix shape command, and
+# the inventory shape command)
+# appears
 # exactly once; the focused scaling shape command appears exactly once in the
-# document and in the advisory block; both paired shape contract commands (paired-serving-shape.sh
+# document and in the advisory block; the paired HTTP/2 serving and gated
+# HTTP/2 callgrind shape commands appear exactly once in the document and in
+# the advisory block; both paired shape contract commands (paired-serving-shape.sh
 # and paired-dispatcher-shape.sh) appear exactly once in the document and in
 # the advisory block; the advisory (non-gating) statement and the
 # PERFORMANCE.md pointer are present; the advisory block carries the WebSocket
@@ -19,16 +28,59 @@
 # `wsbench concurrent` lines and bindings, the new options and defaults, and
 # both pinned and ordinary connection tasks lane-bound), the serving-modes
 # ws-serve coverage statement, and the two paired driver shape bullets; the
+# anchor workload contract advisory bullet (workload modes, loopback/FIFO/PORT,
+# Node and hyper client anchors, keyed cperf-client row, stdin-EOF hold and
+# exit 0, parser controls and help/refusals, measured values never asserted,
+# and the unchanged fixed-body anchor server contract and Node server); the
+# focused client performance harness advisory bullet (script path, builds,
+# templates and cleanup, 13 arms, 8 workloads, fresh anchor-hyper peer and
+# max-streams 8, 40-key meta, 28/30-key cperf and suffix, 29-key headroom rows
+# with source_arm, raw 21/23-key rows, metadata.txt, alternating order,
+# CPU/load/pinning, subsets/help/dry-run/cleanup/controls, the pending
+# reference baseline and production 1024-frame/96 KiB prefix finding, the
+# historical client-facade smoke preservation, the dry-run and shape contract
+# commands, and the docs pointer); the client facade performance investigation
+# advisory bullet (script path, profile/timing/compare modes, the two owned
+# driver templates, the callgrind summarizer, fixed-order cinv row families,
+# interpreted lake env lean --run versus native compiled --native execution
+# with execution=interpreted|native metadata, shape-only output with measured
+# values never asserted, the report section pointer, the advisory non-gating
+# statement, and the shape contract command); the client scaling and cluster
+# anchors advisory bullet (script path, direct LeanIn driver with per-lane
+# offered-concurrency distribution, native scratch cache under untracked
+# bench/results/client-scaling/native-build/leanin/ with provenance, binary,
+# reuse and --no-build refusals, Node cluster wrapper, hyper single/multi
+# runtime parity, fixed-order cscale-meta/cscale/cscale-child 53/46/24-key
+# rows, declared versus observed connection distribution, delegated
+# std-standalone timing and C1 backpressure rows, option/validation and cache
+# refusals, issue #211 duplex refusal/stable-arm rules, raw campaign rows,
+# bounded dry-run/cleanup shape with measured values never asserted, docs
+# pointer under **Client scaling and cluster anchors (LeanIn v0.26.1)** and
+# pending reference-instance selection, the advisory statement, and the exact
+# shape contract command); the
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, the focused scaling
-# driver advisory bullet (fixed carrier-group arms, route/axis/count mapping,
-# defaults, metadata, dry-run overrides, bounded shape-only assertions, and
-# preserved historical matrix), the serving-modes and H2 serving shape updates,
-# the `serveSharedGroup` route and package check entries, and the inventory's
+# driver advisory bullet (fixed seventeen arms, queued buffered, pinned
+# buffered, single-acceptor queued, and single-acceptor pinned streaming
+# route/axis/count mappings, defaults, metadata, dry-run overrides, bounded
+# shape-only assertions, and preserved historical matrix), the serving-modes
+# and H2 serving shape updates, the `serveSharedGroup`,
+# `servePinnedBufferedGroup`, `serveSingleQueuedBuffered` and
+# `serveSinglePinnedStreaming` routes and package check entries, the
+# `http-server-leanin-h2-inline-fastpath-contract` route-contract inventory and
+# commands (its HTTP/2 route-contract build and timeout-exe lines in order, the
+# package build entry, the route-contract count, and the
+# `h2-inline-fastpath-contract` description facts), and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
-# pre-existing check command) are intact; and the document carries no process
-# or plan vocabulary, local paths, escape artifacts, or follow-on item names.
+# pre-existing check command) are intact; the advisory block carries the
+# inventory shape bullet, its scope facts, and its command exactly once; and
+# the document carries no process or plan vocabulary, local paths, escape
+# artifacts, or follow-on item names.
+# The inventory also requires the final v0.26.0 verification pointers in
+# AGENTS.md, README.md, and the package READMEs, and guards those documents
+# against stale current-prose phrases and the transport-std benchmark passage,
+# with same-run affirmative and negative detector controls.
 # Run from the repository root; an optional first argument names an alternative
 # document.
 set -u
@@ -74,7 +126,7 @@ guard_outbound_misses_lanehandoff() {
   fi
   ! printf '%s' "$para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'
 }
-guard_standalone_command_lanehandoff() {
+guard_standalone_command_old_dynlib() {
   local path="$1" contract="$2" block_text
   block_text="$(awk -v p="$contract" '
     /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
@@ -84,7 +136,106 @@ guard_standalone_command_lanehandoff() {
     }
     inblock {buf=buf $0 "\n"}
   ' "$path")"
-  printf '%s\n' "$block_text" | grep -qF -- 'liblane_handoff'
+  printf '%s\n' "$block_text" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'
+}
+guard_active_commands_old_dynlib() {
+  local path="$1"
+  awk '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {inblock=0; next}
+    inblock {print}
+  ' "$path" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'
+}
+guard_invocations_bad_loader() {
+  local path="$1"
+  awk -v doc="$path" '
+    function flat(s) {
+      gsub(/[[:space:]]+/, " ", s)
+      sub(/^ /, "", s)
+      sub(/ $/, "", s)
+      return s
+    }
+    function single_quote_count(s,   i, c, n) {
+      n = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == sprintf("%c", 39)) n++
+      }
+      return n
+    }
+    function emit(inv,   flags, pkg, suite, tmp) {
+      if (inv == "") return
+      tmp = inv
+      flags = gsub(/--load-dynlib/, "&", tmp)
+      if (flags == 0) return
+      tmp = inv
+      pkg = gsub(/--load-dynlib=\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", tmp)
+      tmp = inv
+      suite = gsub(/--load-dynlib=\.\.\/\.\.\/packages\/transport-leanin\/\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", tmp)
+      if (flags != 1 || pkg + suite != 1) {
+        print doc "\t" flags "\t" (pkg + suite) "\t" flat(inv)
+      }
+    }
+    /^[[:space:]]*```bash[[:space:]]*$/ {
+      if (inblock && inv != "") emit(inv)
+      inblock = 1; inv = ""; qopen = 0; next
+    }
+    /^[[:space:]]*```[[:space:]]*$/ {
+      if (inblock) {
+        if (inv != "") emit(inv)
+        inblock = 0; inv = ""; qopen = 0; next
+      }
+    }
+    !inblock { next }
+    {
+      line = $0
+      if (inv == "") {
+        if (line ~ /^[[:space:]]*$/) next
+        inv = line
+      } else {
+        inv = inv "\n" line
+      }
+      if (single_quote_count(line) % 2 == 1) qopen = !qopen
+      trimmed = line
+      sub(/[[:space:]]+$/, "", trimmed)
+      cont = (trimmed ~ /\\$/)
+      if (!qopen && !cont) {
+        emit(inv)
+        inv = ""
+      }
+    }
+    END {
+      if (inblock && inv != "") emit(inv)
+    }
+  ' "$path"
+}
+guard_command_blocks_bad_loader() {
+  local path="$1"
+  [ -n "$(guard_invocations_bad_loader "$path")" ]
+}
+guard_active_doc_old_dynlib() {
+  grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so' "$1"
+}
+report_active_doc_old_dynlib() {
+  local label="$1" path="$2" matches
+  matches="$(grep -nE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so' "$path" || true)"
+  if [ -z "$matches" ]; then
+    return 1
+  fi
+  printf 'FAIL active-doc-loader: %s: old LeanIn dynlib name present:\n%s\n' "$label" "$matches" >&2
+  return 0
+}
+report_active_doc_loader_bad() {
+  local label="$1" path="$2" out line flags exact inv
+  out="$(guard_invocations_bad_loader "$path")"
+  if [ -z "$out" ]; then
+    return 1
+  fi
+  while IFS=$'\t' read -r line flags exact inv; do
+    printf 'FAIL active-doc-loader: %s: offending invocation (%s --load-dynlib flags, %s accepted exact literals): %s\n' \
+      "$label" "$flags" "$exact" "$inv" >&2
+  done <<<"$out"
+  return 0
 }
 guard_forbidden_vocab() {
   # The upstream LeanIn issue label "(#232 S2)" is a repository fact, not a plan id.
@@ -151,15 +302,93 @@ check_absence_control outbound-paragraph-presence guard_outbound_misses_lanehand
 cp -- "$control_clean" "$control_tmp/dirty-standalone.md"
 {
   printf '\n```bash\n'
-  printf 'echo OwnerAffinityContract.lean liblane_handoff\n'
+  printf 'echo OwnerAffinityContract.lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so\n'
   printf '```\n'
 } >>"$control_tmp/dirty-standalone.md"
 {
   printf '```bash\n'
-  printf 'echo OwnerAffinityContract.lean\n'
+  printf 'echo OwnerAffinityContract.lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so\n'
   printf '```\n'
 } >"$control_tmp/clean-standalone.md"
-check_absence_control standalone-command-lanehandoff guard_standalone_command_lanehandoff "$control_tmp/dirty-standalone.md" "$control_tmp/clean-standalone.md" 'OwnerAffinityContract.lean'
+check_absence_control standalone-command-old-dynlib guard_standalone_command_old_dynlib "$control_tmp/dirty-standalone.md" "$control_tmp/clean-standalone.md" 'OwnerAffinityContract.lean'
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run Check.lean' '```' >"$control_tmp/dirty-active-old-dynlib.md"
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run Check.lean' '```' >"$control_tmp/clean-active-loader.md"
+check_absence_control active-command-old-dynlib guard_active_commands_old_dynlib "$control_tmp/dirty-active-old-dynlib.md" "$control_tmp/clean-active-loader.md"
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --run Check.lean' '```' >"$control_tmp/dirty-active-multiple-loader.md"
+check_absence_control active-command-single-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-multiple-loader.md" "$control_tmp/clean-active-loader.md"
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/sub/libleanin_LeanIn.so --run Check.lean' '```' >"$control_tmp/dirty-active-wrong-path-loader.md"
+check_absence_control active-command-exact-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-active-loader.md"
+
+printf '%s\n' '```bash' 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean' '```' >"$control_tmp/clean-active-relative-loader.md"
+check_absence_control active-command-relative-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-active-relative-loader.md"
+
+cat >"$control_tmp/clean-package-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --run check/ClientVerificationContract.lean'
+```
+EOF
+check_absence_control active-doc-clean-package-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-package-loader-invocation.md"
+
+cat >"$control_tmp/clean-suite-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+```
+EOF
+check_absence_control active-doc-clean-suite-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-suite-loader-invocation.md"
+
+cat >"$control_tmp/clean-multi-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --run check/ContractOne.lean'
+
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+```
+EOF
+check_absence_control active-doc-clean-multi-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-multi-loader-invocation.md"
+
+cat >"$control_tmp/dirty-old-dynlib-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --run check/ClientVerificationContract.lean'
+```
+EOF
+check_absence_control active-doc-old-dynlib guard_active_doc_old_dynlib "$control_tmp/dirty-old-dynlib-invocation.md" "$control_tmp/clean-package-loader-invocation.md"
+check_absence_control active-doc-loader-old-dynlib guard_command_blocks_bad_loader "$control_tmp/dirty-old-dynlib-invocation.md" "$control_tmp/clean-package-loader-invocation.md"
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run Check.lean' '```' >"$control_tmp/dirty-multiple-flags-loader.md"
+check_absence_control active-doc-dirty-multiple-flags guard_command_blocks_bad_loader "$control_tmp/dirty-multiple-flags-loader.md" "$control_tmp/clean-package-loader-invocation.md"
+
+check_absence_control active-doc-dirty-wrong-path guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-package-loader-invocation.md"
+
+cat >"$control_tmp/dirty-mixed-multi-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --run check/ContractOne.lean'
+
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/sub/libleanin_LeanIn.so \
+    --run check/ContractTwo.lean'
+```
+EOF
+check_absence_control active-doc-dirty-mixed-multi-loader guard_command_blocks_bad_loader "$control_tmp/dirty-mixed-multi-loader-invocation.md" "$control_tmp/clean-multi-loader-invocation.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -208,7 +437,17 @@ for cmd in \
   bench/contracts/paired-h2-serve-4-shape.sh \
   bench/contracts/h1-decomp-shape.sh \
   bench/contracts/websocket-shape.sh \
-  bench/contracts/shared-scaling-shape.sh; do
+  bench/contracts/shared-scaling-shape.sh \
+  bench/contracts/paired-h2-serving-shape.sh \
+  bench/contracts/h2-callgrind-shape.sh \
+  bench/contracts/anchor-workloads.sh \
+  bench/contracts/client-perf-shape.sh \
+  bench/contracts/h2-inline-overhead.sh \
+  bench/contracts/client-investigation-shape.sh \
+  'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' \
+  bench/contracts/client-fastpath-shape.sh \
+  bench/contracts/route-matrix-shape.sh \
+  bench/contracts/agents-inventory.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -246,8 +485,114 @@ if [ "${shared_scaling_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: shared-scaling-shape contract command appears %d times in the document, expected exactly 1\n' "${shared_scaling_doc_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+paired_h2_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh' || true)"
+if [ "${paired_h2_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: paired-h2-serving-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${paired_h2_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+paired_h2_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh' "$doc" || true)"
+if [ "${paired_h2_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: paired-h2-serving-shape contract command appears %d times in the document, expected exactly 1\n' "${paired_h2_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h2_callgrind_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh' || true)"
+if [ "${h2_callgrind_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-callgrind-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h2_callgrind_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h2_callgrind_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh' "$doc" || true)"
+if [ "${h2_callgrind_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-callgrind-shape contract command appears %d times in the document, expected exactly 1\n' "${h2_callgrind_doc_command_count:-0}" >&2
+  fail=1
+fi
+for cmd in \
+  bench/contracts/anchor-workloads.sh \
+  bench/contracts/client-perf-shape.sh \
+  bench/contracts/client-investigation-shape.sh; do
+  bn="$(printf '%s\n' "$block" | grep -cF -- "$cmd" || true)"
+  if [ "${bn:-0}" -ne 1 ]; then
+    printf 'FAIL inventory: %s appears %d times in the appended advisory block, expected exactly 1\n' "$cmd" "${bn:-0}" >&2
+    fail=1
+  fi
+done
+# shellcheck disable=SC2016
+h2_inline_overhead_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh' || true)"
+if [ "${h2_inline_overhead_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-inline-overhead contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h2_inline_overhead_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h2_inline_overhead_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh' "$doc" || true)"
+if [ "${h2_inline_overhead_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-inline-overhead contract command appears %d times in the document, expected exactly 1\n' "${h2_inline_overhead_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+client_investigation_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh' "$doc" || true)"
+if [ "${client_investigation_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-investigation-shape contract command appears %d times in the document, expected exactly 1\n' "${client_investigation_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+client_investigation_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh' || true)"
+if [ "${client_investigation_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-investigation-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${client_investigation_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+client_scaling_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' "$doc" || true)"
+if [ "${client_scaling_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-scaling-shape contract command appears %d times in the document, expected exactly 1\n' "${client_scaling_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+client_scaling_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' || true)"
+if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-scaling-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${client_scaling_block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twelve bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-two bench contract commands listed exactly once\n'
+fi
+
+route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
+if [ "${route_matrix_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: route-matrix-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${route_matrix_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+route_matrix_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' "$doc" || true)"
+if [ "${route_matrix_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: route-matrix-shape contract command appears %d times in the document, expected exactly 1\n' "${route_matrix_doc_command_count:-0}" >&2
+  fail=1
+fi
+
+# --- Route-matrix shape advisory bullet facts ---
+group_fail=0
+route_matrix_block_flat="$(printf '%s\n' "$block" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_route_matrix_block_fact() {
+  if ! printf '%s' "$route_matrix_block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL route-matrix-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_route_matrix_block_fact bullet '- Route matrix shape:'
+require_route_matrix_block_fact glossary 'route-matrix glossary'
+require_route_matrix_block_fact route-matrix 'canonical route matrix'
+require_route_matrix_block_fact counts 'count conventions'
+require_route_matrix_block_fact mapping 'old-to-new mapping'
+require_route_matrix_block_fact compat 'compatibility and deprecation'
+require_route_matrix_block_fact leanin 'LeanIn upstream mapping'
+require_route_matrix_block_fact upstream-decision 'upstream-issue decision'
+require_route_matrix_block_fact history-policy 'historical-name annotation policy'
+require_route_matrix_block_fact doc-pointers 'doc inventory pointers'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS route-matrix-advisory: route-matrix shape bullet and scope facts present\n'
 fi
 
 require_block_fact() {
@@ -257,14 +602,14 @@ require_block_fact() {
   fi
 }
 require_block_fact ws-bullet '- WebSocket shape: asserts the WebSocket bench driver builds and runs'
-require_block_fact ws-ws-serve '`bench-serving --mode ws-serve`'
+require_block_fact ws-ws-serve '`bench-serving --mode h1-carrier-group-pinned-streaming-upgrade`'
 require_block_fact ws-ceiling-peer '`bench/scripts/ws-ceiling-peer.c`'
 require_block_fact ws-meta '`wsbench-meta`'
 require_block_fact ws-validation '`wsbench validation <arm>=ok`'
 require_block_fact ws-shape-only 'while asserting output shape only and never'
 require_block_fact ws-executable '`bench-websocket`'
 require_block_fact ws-driver '`bench/scripts/run-websocket-bench.sh`'
-require_block_fact ws-serve-coverage 'the `ws-serve` upgrade mode is covered by the WebSocket shape contract'
+require_block_fact ws-serve-coverage 'the `h1-carrier-group-pinned-streaming-upgrade` upgrade mode is covered by the WebSocket shape contract'
 require_block_fact ws-arms 'covers 32 declared arms (22 existing plus 10 concurrent), the wrapper and driver options'
 require_block_fact ws-meta-connections 'the keyed `wsbench-meta` lines with required keys once (including `connections`, `in_flight`,'
 require_block_fact ws-meta-concurrent '`workers`, and `concurrent_construction`), one `wsbench validation <arm>=ok` line per declared'
@@ -272,7 +617,7 @@ require_block_fact ws-measured-concurrent 'arm, and the measured upgrade, echo, 
 require_block_fact ws-concurrent-lines 'order across rounds with their `peer` bindings (including the `wsbench concurrent` lines with'
 require_block_fact ws-concurrent-bindings 'their `size`, `connections`, `in_flight`, `messages`, and `peer` bindings), while asserting output shape only and never'
 require_block_fact ws-options '`--connections`, `--in-flight`, and `--workers` (each defaulting to `4`), both pinned and ordinary connection tasks'
-require_block_fact ws-lane-bound 'bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `ws-serve`'
+require_block_fact ws-lane-bound 'bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `h1-carrier-group-pinned-streaming-upgrade`'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
 fi
@@ -390,13 +735,15 @@ require_dispatch_fact dispatch-initial-numbers '6038.18 to 6087.64 req/s (+0.82%
 require_dispatch_fact dispatch-reverted-numbers '6547.75 to 6640.83 req/s (+1.42%, lower in 2/5 rounds)'
 require_dispatch_fact dispatch-h2-initial-numbers '8825.72 to 9448.67 req/s (+7.06%)'
 require_dispatch_fact dispatch-h2-reverted-numbers '10017.25 to 9961.20 req/s (-0.56%)'
+require_dispatch_fact dispatch-canonical-route 'serveH1CarrierGroupPinnedDispatch'
+require_dispatch_fact dispatch-canonical-with-report 'serveH1CarrierGroupPinnedDispatchWithReport'
 dispatch_para="$(awk '
-  /^- `serveDispatched` serves through a `DispatchSelection`/ {on=1; print; next}
+  /^- `serveH1CarrierGroupPinnedDispatch` serves through a `DispatchSelection`/ {on=1; print; next}
   on && /^- / {exit}
   on {print}
 ' "$doc")"
 if [ -z "$dispatch_para" ]; then
-  printf 'FAIL dispatch-behavior: dispatch paragraph anchor missing (bounds: "- serveDispatched serves through a DispatchSelection" through the next bullet)\n' >&2
+  printf 'FAIL dispatch-behavior: dispatch paragraph anchor missing (bounds: "- serveH1CarrierGroupPinnedDispatch serves through a DispatchSelection" through the next bullet)\n' >&2
   fail=1
   group_fail=1
 elif ! printf '%s' "$dispatch_para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'; then
@@ -482,27 +829,21 @@ require_outbound_contract_line 'trap "rm -rf \"$artifacts\"" EXIT &&'
 require_outbound_contract_line 'cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&'
 backslash="$(printf '\134')"
 require_outbound_contract_line "timeout --kill-after=1s 60s lake env lean ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so ${backslash}"
 require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so ${backslash}"
-require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so ${backslash}"
 require_outbound_contract_line "--run check/contracts/OutboundMailboxContract.lean \"\$artifacts/peer\"'"
-common_count="$(grep -oF -- 'liblane_handoff_common.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$common_count" -ne 7 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_common.so appears %s times, expected exactly 7 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key, client-stream-policy, client-verification commands)\n' "$common_count" >&2
+if guard_active_commands_old_dynlib "$doc"; then
+  printf 'FAIL outbound-contract: active AGENTS command block still names an old LeanIn dynlib (liblane_handoff/libsync_core/libnetuv/libpinned_cell)\n' >&2
   fail=1
   group_fail=1
 fi
-mpsc_count="$(grep -oF -- 'liblane_handoff_mpsc.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$mpsc_count" -ne 7 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_mpsc.so appears %s times, expected exactly 7 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key, client-stream-policy, client-verification commands)\n' "$mpsc_count" >&2
+if guard_command_blocks_bad_loader "$doc"; then
+  printf 'FAIL outbound-contract: an active AGENTS command block does not carry exactly one self-contained libleanin_LeanIn.so --load-dynlib flag\n' >&2
   fail=1
   group_fail=1
 fi
 require_standalone_command() {
-  local path="$1" with_lane="$2"
-  local block_text
+  local path="$1"
+  local block_text single_loader='--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so'
   block_text="$(awk -v p="$path" '
     /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
     inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -517,38 +858,30 @@ require_standalone_command() {
     group_fail=1
     return
   fi
-  for lib in \
-    '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so' \
-    '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so' \
-    '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so'; do
-    if ! printf '%s\n' "$block_text" | grep -qF -- "$lib"; then
-      printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$lib" >&2
-      fail=1
-      group_fail=1
-    fi
-  done
-  if [ "$with_lane" = "yes" ]; then
-    for lib in \
-      '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so' \
-      '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so'; do
-      if ! printf '%s\n' "$block_text" | grep -qF -- "$lib"; then
-        printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$lib" >&2
-        fail=1
-        group_fail=1
-      fi
-    done
-  elif guard_standalone_command_lanehandoff "$doc" "$path"; then
-    printf 'FAIL outbound-contract: standalone %s gained a liblane_handoff dynlib\n' "$path" >&2
+  if ! printf '%s\n' "$block_text" | grep -qF -- "$single_loader"; then
+    printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$single_loader" >&2
+    fail=1
+    group_fail=1
+  fi
+  local dynlib_count
+  dynlib_count="$(printf '%s\n' "$block_text" | grep -oF -- '--load-dynlib' | wc -l | tr -d ' ')"
+  if [ "$dynlib_count" -ne 1 ]; then
+    printf 'FAIL outbound-contract: standalone %s carries %s --load-dynlib flags, expected exactly 1\n' "$path" "$dynlib_count" >&2
+    fail=1
+    group_fail=1
+  fi
+  if printf '%s\n' "$block_text" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'; then
+    printf 'FAIL outbound-contract: standalone %s names an old LeanIn dynlib\n' "$path" >&2
     fail=1
     group_fail=1
   fi
 }
-require_standalone_command 'OutboundPinnedRecvContract.lean' yes
-require_standalone_command 'ConnectPlacementContract.lean' yes
-require_standalone_command 'ConnectWakeKeyContract.lean' yes
-require_standalone_command 'OwnerAffinityContract.lean' no
-require_standalone_command 'ClientStreamPolicyContract.lean' yes
-require_standalone_command 'ClientVerificationContract.lean' yes
+require_standalone_command 'OutboundPinnedRecvContract.lean'
+require_standalone_command 'ConnectPlacementContract.lean'
+require_standalone_command 'ConnectWakeKeyContract.lean'
+require_standalone_command 'OwnerAffinityContract.lean'
+require_standalone_command 'ClientStreamPolicyContract.lean'
+require_standalone_command 'ClientVerificationContract.lean'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS outbound-contract: outbound mailbox contract entry and command present\n'
 fi
@@ -577,6 +910,7 @@ require_lane_contract_line() {
 }
 require_lane_contract_line 'artifacts=$(mktemp -d /tmp/transport-leanin-lane-handoff.XXXXXX) &&'
 require_lane_contract_line 'cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&'
+require_lane_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so ${backslash}"
 require_lane_contract_line "--run check/H2OutboundLaneHandoffContract.lean \"\$artifacts/peer\"'"
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS lane-contract: outbound lane-handoff wake contract entry and command present\n'
@@ -612,8 +946,11 @@ require_dispatch_contract_fact dispatch-contract-timeout 'outer timeout'
 require_dispatch_contract_fact dispatch-contract-c1-preserved 'The `c1-mailbox-contract` covers'
 require_dispatch_contract_fact dispatch-contract-c3-preserved 'The `c3-mailbox-dispatch-contract` covers'
 require_dispatch_contract_fact dispatch-contract-d1-preserved 'The `d1-drain-contract` covers'
+require_dispatch_contract_fact route-matrix-api-contract 'canonical route and handler/contract names with deprecated legacy aliases'
 new_dispatch_build='lake build http-server-leanin-mailbox-lanehandoff-contract &&'
 new_dispatch_run='timeout --kill-after=1s 40s lake exe http-server-leanin-mailbox-lanehandoff-contract &&'
+api_build='lake build http-server-leanin-route-matrix-api-contract &&'
+api_run='timeout --kill-after=1s 40s lake exe http-server-leanin-route-matrix-api-contract &&'
 if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$new_dispatch_build"; then
   printf 'FAIL dispatch-contract: missing dispatch block build line for mailbox-lanehandoff\n' >&2
   fail=1
@@ -621,6 +958,28 @@ if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$new_dispatch_build"; then
 fi
 if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$new_dispatch_run"; then
   printf 'FAIL dispatch-contract: missing dispatch block run line for mailbox-lanehandoff\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$api_build"; then
+  printf 'FAIL dispatch-contract: missing dispatch block build line for route-matrix-api-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$api_run"; then
+  printf 'FAIL dispatch-contract: missing dispatch block run line for route-matrix-api-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+api_build_count="$(grep -cF -- "$api_build" "$doc" || true)"
+if [ "${api_build_count:-0}" -ne 1 ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract build line appears %s times in document, expected exactly 1\n' "${api_build_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+api_run_count="$(grep -cF -- "$api_run" "$doc" || true)"
+if [ "${api_run_count:-0}" -ne 1 ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract run line appears %s times in document, expected exactly 1\n' "${api_run_count:-0}" >&2
   fail=1
   group_fail=1
 fi
@@ -654,6 +1013,8 @@ server_line="$(block_line_no 'lake exe http-server-leanin-server-pinned-recv-con
 h2_line="$(block_line_no 'lake exe http-server-leanin-h2-pinned-recv-contract')"
 new_build_line="$(block_line_no "$new_dispatch_build")"
 new_run_line="$(block_line_no "$new_dispatch_run")"
+api_build_line="$(block_line_no "$api_build")"
+api_run_line="$(block_line_no "$api_run")"
 if [ -z "$d1_line" ] || [ -z "$server_line" ] || [ -z "$new_build_line" ] || [ -z "$new_run_line" ]; then
   printf 'FAIL dispatch-contract: cannot verify mailbox-lanehandoff command placement\n' >&2
   fail=1
@@ -663,14 +1024,23 @@ elif [ "$new_build_line" -le "$d1_line" ] || [ "$new_run_line" -le "$new_build_l
   fail=1
   group_fail=1
 fi
+if [ -z "$api_build_line" ] || [ -z "$api_run_line" ] || [ -z "$h2_line" ]; then
+  printf 'FAIL dispatch-contract: cannot verify route-matrix-api-contract command placement\n' >&2
+  fail=1
+  group_fail=1
+elif [ "$api_build_line" -le "$h2_line" ] || [ "$api_run_line" -le "$api_build_line" ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract lines not inserted after h2-pinned-recv with build before run\n' >&2
+  fail=1
+  group_fail=1
+fi
 last_exe_line="$(printf '%s\n' "$dispatch_block" | grep -nF -- 'lake exe ' | tail -n 1 | cut -d: -f1)"
-if [ -z "$h2_line" ] || [ "$last_exe_line" != "$h2_line" ]; then
-  printf 'FAIL dispatch-contract: h2-pinned-recv is not the last dispatch command\n' >&2
+if [ -z "$api_run_line" ] || [ "$last_exe_line" != "$api_run_line" ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract is not the last dispatch command\n' >&2
   fail=1
   group_fail=1
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS dispatch-contract: dispatch mailbox-lanehandoff contract entry and command present\n'
+  printf 'PASS dispatch-contract: dispatch mailbox-lanehandoff and route-matrix-api-contract entries and commands present\n'
 fi
 
 # --- Focused scaling driver advisory bullet and package route/check facts ---
@@ -683,22 +1053,144 @@ require_scaling_block_fact() {
   fi
 }
 require_scaling_block_fact scaling-bullet '- Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh`'
-require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
+require_scaling_block_fact scaling-arms '`h1-carrier-group-queued-buffered-1`, `h1-carrier-group-queued-buffered-2`, `h1-carrier-group-queued-buffered-4`, `h1-carrier-group-queued-buffered-8`, `h1-carrier-group-pinned-buffered-1`, `h1-carrier-group-pinned-buffered-2`, `h1-carrier-group-pinned-buffered-4`, `h1-carrier-group-pinned-buffered-8`, `h1-single-queued-buffered-1`, `h1-single-queued-buffered-2`, `h1-single-queued-buffered-4`, `h1-single-queued-buffered-8`, `h1-single-pinned-streaming-1`, `h2-carrier-group-pinned-streaming-inline-1`, `h2-carrier-group-pinned-streaming-inline-2`, `h2-carrier-group-pinned-streaming-inline-4`, `h2-carrier-group-pinned-streaming-inline-8`'
+require_scaling_block_fact scaling-sixteen-arms 'runs the fixed seventeen arms'
 require_scaling_block_fact scaling-odd-even 'odd rounds declared order, even rounds exact reverse'
-require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-shared-group --workers n` to `serveSharedGroup` (carrier-group/queued/buffered/h1)'
-require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-shared --workers n` to `serveH2Inline` (carrier-group/pinned/streaming/h2)'
+require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-carrier-group-queued-buffered --workers n` to `serveH1CarrierGroupQueuedBuffered` (carrier-group/queued/buffered/h1)'
+require_scaling_block_fact scaling-h1-pinned-buffered-map '`h1-carrier-group-pinned-buffered-n` through `bench-serving --mode h1-carrier-group-pinned-buffered --workers n` to `serveH1CarrierGroupPinnedBuffered` (carrier-group/pinned/buffered/h1)'
+require_scaling_block_fact scaling-h1-single-queued-map '`h1-single-queued-buffered-n` through `bench-serving --mode h1-single-queued-buffered --workers n` to `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, one dedicated acceptor on the caller-owned loop plus `n` queued pool workers, `acceptors = 1`)'
+require_scaling_block_fact scaling-h1-single-pinned-map '`h1-single-pinned-streaming-1` through `bench-serving --mode h1-single-pinned-streaming --workers 1` to `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop, `acceptors = 1`)'
+require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n` to `serveH2CarrierGroupPinnedStreamingInline` (carrier-group/pinned/streaming/h2)'
 require_scaling_block_fact scaling-count 'count convention `n` workers = `n` carriers = `n` acceptors with `workers` and `acceptors` fields'
+require_scaling_block_fact scaling-single-queued-count '`h1-single-queued-buffered-n` convention of 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers with `acceptors = 1`'
+require_scaling_block_fact scaling-single-pinned-count '`h1-single-pinned-streaming-1` convention of 1 acceptor on the caller-owned loop and worker 0 on that loop with `acceptors = 1`'
 require_scaling_block_fact scaling-defaults 'defaults to 5 rounds, 2 s discard warmup and 10 s measured window in h2load duration mode'
+require_scaling_block_fact scaling-defaults-80 '5 rounds across the seventeen arms = 85 measured runs'
 require_scaling_block_fact scaling-metadata 'runtime `nproc`/`nproc --all`/`lscpu`/online CPU mask/affinity/thread env, server/client CPU, load before and after, connection count and accepted-loop distribution rows, raw per-arm/round files and `metadata.txt`'
 require_scaling_block_fact scaling-dryrun 'bounded short-window dry-run with the documented overrides'
 require_scaling_block_fact scaling-shape-only 'while asserting output shape and bindings only and never measured values'
-require_scaling_block_fact scaling-historical '`h1-shared`/`serveShared` is preserved for the historical 20-arm matrix'
-require_scaling_block_fact scaling-h2shared-not-arm '`serveH2Shared` is not a scaling arm'
+require_scaling_block_fact scaling-historical '`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)'
+require_scaling_block_fact scaling-h2shared-not-arm '`serveH1SinglePinnedBuffered` and `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms'
 require_scaling_block_fact scaling-historical-matrix 'historical matrix driver, contract, and recorded rows remain unchanged'
-require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-shared-group` and `h1-shared-group --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for mode `h1-shared-group`'
-require_scaling_block_fact h2-shape-token 'with the usage/help line listing `h2-shared` and the `h1-shared-group` token'
+require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-carrier-group-queued-buffered` and `h1-carrier-group-queued-buffered --workers 4` rows and the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact serving-modes-h1-pinned-buffered 'the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows'
+require_scaling_block_fact serving-modes-h1-single-queued 'also the `h1-single-queued-buffered` and `h1-single-queued-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact serving-modes-h1-single-pinned 'the `h1-single-pinned-streaming` row with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact h2-shape-token 'with the usage/help line listing the thirteen supported mode tokens including `h2-carrier-group-pinned-streaming-inline`, `h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
+fi
+
+# --- Anchor workload contract advisory bullet facts ---
+group_fail=0
+require_anchor_workload_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL anchor-workload-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_anchor_workload_block_fact anchor-workload-bullet '- Anchor workload contract: asserts the `anchor-workloads.sh` contract exercises the'
+require_anchor_workload_block_fact anchor-workload-modes '`anchor-hyper` server workload modes (`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `backpressure`)'
+require_anchor_workload_block_fact anchor-workload-anchors 'the Node `bench/anchor-node/client.mjs` and `anchor-hyper --role client` single-process/single/multi-runtime anchors on loopback `127.0.0.1` with FIFO-held stdin, announced `PORT`, status/body/digest/chunk validation, H2 advertised max concurrent streams, one keyed `cperf-client` row per client run, stdin-EOF hold and exit 0, parser controls for malformed rows, refused arguments, and `--help`'
+require_anchor_workload_block_fact anchor-workload-never 'measured values are never asserted'
+require_anchor_workload_block_fact anchor-workload-unchanged 'the existing fixed-body anchor server contract and Node server remain unchanged'
+require_anchor_workload_block_fact anchor-workload-command 'nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS anchor-workload-advisory: Anchor workload contract bullet and facts present\n'
+fi
+
+# --- Focused client performance harness advisory bullet facts ---
+group_fail=0
+require_focused_client_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL client-perf-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_focused_client_block_fact client-perf-bullet '- Focused client performance harness: asserts `bench/scripts/run-client-perf.sh` runs from the'
+require_focused_client_block_fact client-perf-root-devshell 'runs from the repository root inside one dev-shell invocation'
+require_focused_client_block_fact client-perf-builds 'builds `TransportLeanin`, `TransportStd`, and the `anchor-hyper` release binary once, copies the owned templates `bench/scripts/client-perf-leanin-driver.lean` and `bench/scripts/client-perf-std-driver.lean` into the package `.lake/build/client-perf/` directories and removes them on exit'
+require_focused_client_block_fact client-perf-arms 'runs the declared 13 arms (`lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`, `std-standalone`, `node-h1`, `node-h2`, `hyper-h1-single`, `hyper-h1-multi`, `hyper-h2-single`, `hyper-h2-multi`)'
+require_focused_client_block_fact client-perf-workloads 'over the 8 workloads (`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`)'
+require_focused_client_block_fact client-perf-peer 'with one fresh `anchor-hyper` loopback `127.0.0.1` peer per job (FIFO-held stdin, `PORT`, workload modes, H2 `--max-streams 8`)'
+require_focused_client_block_fact client-perf-meta 'It validates the leading 40-key `cperf-meta` block, per-job 28-key `cperf` rows (30-key for LeanIn H2 backpressure with `backpressure_prefix_bytes=98304` and `backpressure_cancel=true`), 29-key `cperf-headroom` rows after each `hyper-h1-multi`/ `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi`, raw 21-key/23-key `cperf-client` rows in per-job `.row` files under `--out`, `metadata.txt`'
+require_focused_client_block_fact client-perf-runtime 'alternating round order, topology, process-tree client/server CPU, load before and after, pinning via `--server-cpus`/`--client-cpus`, `--arms`/`--workloads` subsets, `--help`, a bounded short-window dry-run, and prompt cleanup, with same-run parser controls and measured values never asserted'
+require_focused_client_block_fact client-perf-backpressure 'It documents the LeanIn H2 backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance baseline, and the final v0.26.0 workstation development-loop verification rows (including paired client fast-path and client scaling rows) in `docs/PERFORMANCE.md` under **Focused client performance harness** and **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**.'
+require_focused_client_block_fact client-perf-1024-frame '1024-frame'
+require_focused_client_block_fact client-perf-historical 'The historical `bench/contracts/client-facade-bench.sh` remains preserved as workstation development-loop smoke and history'
+require_focused_client_block_fact client-perf-dry-run-command '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry'
+require_focused_client_block_fact client-perf-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS client-perf-advisory: Focused client performance harness bullet and facts present\n'
+fi
+
+# --- Client facade performance investigation advisory bullet facts ---
+group_fail=0
+require_client_investigation_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL client-investigation-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_client_investigation_block_fact ci-bullet '- Client facade performance investigation: asserts the client investigation harness'
+require_client_investigation_block_fact ci-script '`bench/scripts/run-client-investigation.sh` with `profile`, `timing`, and `compare` modes'
+require_client_investigation_block_fact ci-drivers 'its owned templates `bench/scripts/client-investigation-leanin-driver.lean` and `bench/scripts/client-investigation-std-driver.lean`'
+require_client_investigation_block_fact ci-summarizer '`bench/scripts/client-callgrind-summarize.py`'
+require_client_investigation_block_fact ci-rows 'fixed-order `cinv-meta`/`cinv-event`/`cinv-client`/'
+require_client_investigation_block_fact ci-rows-rest '`cinv-timing`/`cinv-meter`/`cinv-cg` rows'
+require_client_investigation_block_fact ci-execution 'default interpreted `lake env lean --run` execution measured separately from native compiled `--native` execution'
+require_client_investigation_block_fact ci-metadata 'all metadata and rows record `execution=interpreted|native`'
+require_client_investigation_block_fact ci-shape-only 'asserting output shape only and never asserting measured values'
+require_client_investigation_block_fact ci-pointer 'in `docs/PERFORMANCE.md` under **Client facade per-request performance investigation (LeanIn v0.26.1)**'
+require_client_investigation_block_fact ci-advisory 'This is an advisory, non-gating benchmark entry consistent with the benchmark surface statement above:'
+require_client_investigation_block_fact ci-command 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS client-investigation-advisory: Client facade performance investigation bullet and facts present\n'
+fi
+
+# --- Client scaling and cluster anchors advisory bullet facts ---
+group_fail=0
+require_client_scaling_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL client-scaling-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_client_scaling_block_fact cs-bullet '- Client scaling and cluster anchors: asserts the client scaling harness'
+require_client_scaling_block_fact cs-script '`bench/scripts/run-client-scaling.sh`'
+require_client_scaling_block_fact cs-driver '`bench/scripts/client-scaling-leanin-driver.lean` with per-lane offered-concurrency distribution'
+require_client_scaling_block_fact cs-cache 'native scratch cache under untracked `bench/results/client-scaling/native-build/leanin/` (`Main.lean`, generated `lakefile.lean` and `lake-manifest.json`, `lean-toolchain`, materialized `leanin`/`sc_tls`, `.lake/cscale-provenance`, `.lake/build/bin/cscale_leanin_driver`, cache reuse, and `--no-build` provenance/binary/dependency refusals)'
+require_client_scaling_block_fact cs-node-cluster 'the Node cluster wrapper `bench/scripts/node-cluster-client.mjs`'
+require_client_scaling_block_fact cs-hyper 'hyper single/multi runtime parity'
+require_client_scaling_block_fact cs-rows 'fixed-order `cscale-meta` (53 keys), `cscale` (46 keys), and `cscale-child` (24 keys) rows'
+require_client_scaling_block_fact cs-declared 'declared versus observed connection distribution'
+require_client_scaling_block_fact cs-delegated 'delegated `std-standalone` timing and C1 backpressure rows'
+require_client_scaling_block_fact cs-options 'option/validation and cache provenance/binary/dependency refusals'
+require_client_scaling_block_fact cs-211 'issue #211 duplex refusal/stable-arm rules'
+require_client_scaling_block_fact cs-raw 'raw campaign rows under untracked `bench/results/client-scaling/`'
+require_client_scaling_block_fact cs-shape-only 'bounded dry-run/cleanup shape, asserting shape and construction only and never measured values'
+require_client_scaling_block_fact cs-pointer 'Construction, commands, recorded workstation rows, limits, and the pending reference-instance selection are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn v0.26.1)**.'
+require_client_scaling_block_fact cs-contract 'Its shape contract is `bench/contracts/client-scaling-shape.sh`.'
+require_client_scaling_block_fact cs-advisory 'This is an advisory, non-gating benchmark entry consistent with the benchmark surface statement above:'
+require_client_scaling_block_fact cs-command 'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh'
+client_scaling_bullet_count="$(grep -cF -- '- Client scaling and cluster anchors:' "$doc" || true)"
+if [ "${client_scaling_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL client-scaling-advisory: bullet appears %s times in document, expected exactly 1\n' "${client_scaling_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+client_scaling_block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- '- Client scaling and cluster anchors:' || true)"
+if [ "${client_scaling_block_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL client-scaling-advisory: bullet appears %s times in advisory block, expected exactly 1\n' "${client_scaling_block_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS client-scaling-advisory: Client scaling and cluster anchors bullet, facts, docs pointer, advisory statement, and command present once\n'
 fi
 
 group_fail=0
@@ -709,19 +1201,64 @@ require_package_route_fact() {
     group_fail=1
   fi
 }
-require_package_route_fact serve-shared-group-bullet '`serveSharedGroup` serves buffered HTTP/1 on LeanIn'"'"'s carrier-group route with queued connection placement'
+require_package_route_fact serve-shared-group-bullet '`serveH1CarrierGroupQueuedBuffered` serves buffered HTTP/1 on LeanIn'"'"'s carrier-group route with queued connection placement'
 require_package_route_fact serve-shared-group-topology 'Topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors'
 require_package_route_fact serve-shared-group-placement 'placement is `queued`'
 require_package_route_fact serve-shared-group-handler 'handler contract is `buffered`'
 require_package_route_fact serve-shared-group-protocol 'protocol is `h1`'
-require_package_route_fact serve-shared-group-alias '`SharedHandler Context`'
+require_package_route_fact serve-shared-group-alias '`BufferedHandler Context`'
 require_package_route_fact serve-shared-group-onbodyfailure 'required `onBodyFailure` callback'
 require_package_route_fact serve-shared-group-onaccepted 'optional `onAccepted?` observer'
 require_package_route_fact serve-shared-group-p1 '`p = 1` is one worker = one carrier = one acceptor'
-require_package_route_fact serve-shared-preserved 'Existing `serveShared` remains single/pinned/buffered/h1'
-require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveSharedGroup` route over check-owned loopback'
+require_package_route_fact serve-shared-preserved 'Existing `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1'
+require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` route over check-owned loopback'
 require_package_route_fact serve-shared-group-p1-instance '`p = 1` one-worker = one-carrier = one-acceptor instance'
 require_package_route_fact serve-shared-group-pass-rows '164 PASS across rows R1–R6'
+require_package_route_fact serve-pinned-buffered-bullet '`serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn'"'"'s pinned carrier-group route'
+require_package_route_fact serve-pinned-buffered-axes 'On the five axes it is carrier-group/pinned/buffered/h1'
+require_package_route_fact serve-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
+require_package_route_fact serve-pinned-buffered-pinned-placement 'no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
+require_package_route_fact serve-pinned-buffered-compiled '`PinnedConn.route.run`'
+require_package_route_fact serve-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_package_route_fact serve-pinned-buffered-no-direct 'has no raw `Conn`/direct-view slot table'
+require_package_route_fact serve-pinned-buffered-containment 'the exact `IO.Error` is reported once to the required `onBodyFailure`'
+require_package_route_fact serve-pinned-buffered-postsettlement 'becomes the route'"'"'s exact `.error` without calling `onBodyFailure`'
+require_package_route_fact serve-pinned-buffered-blocking-drain 'blocking response-body producer occupies its accepting carrier'
+require_package_route_fact serve-pinned-buffered-contract-row '`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` route over check-owned loopback'
+require_package_route_fact serve-pinned-buffered-pass-rows '178 PASS across rows R1–R7'
+require_package_route_fact serve-pinned-buffered-contract-bullet 'The contract `http-server-leanin-h1-pinned-buffered-group-contract` pins its behavior in 178 PASS assertions across rows R1–R7 with no measured values asserted.'
+require_package_route_fact serve-single-queued-bullet '`serveH1SingleQueuedBuffered` serves buffered HTTP/1 on the single-topology queued route'
+require_package_route_fact serve-single-queued-axes 'On the five axes it is single/queued/buffered/h1: topology is `single` with one dedicated acceptor on the caller-owned loop, placement is `queued`, handler contract is `buffered` (complete request body before dispatch, response body drained before the head declares its size), protocol is `h1`, and the count is `n` queued pool workers.'
+require_package_route_fact serve-single-queued-acceptor 'The acceptor is dedicated rather than one of the `n` pool workers because the caller-owned loop owner must keep driving the loop; running handler callbacks on the acceptor thread or parking the loop would stall it.'
+require_package_route_fact serve-single-queued-bind 'The route binds its listener on the caller-owned loop with `Listener.bind`, announces once, runs one accept loop on a route-owned single-worker acceptor executor through `Runtime.runOn`, starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor through `Runtime.startCarriersFrom`'
+require_package_route_fact serve-single-queued-spawn 'queues each accepted connection with `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the pool executor'"'"'s shared route on the connection before the body'"'"'s first step and closes it on exit'
+require_package_route_fact serve-single-queued-machine 'Request and response semantics reuse `serveH1SinglePinnedBuffered`'"'"'s `serveSharedConnectionMachine`/ `handleConnectionBuffered` machine'
+require_package_route_fact serve-single-queued-refusals 'machine: refusals (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding) close before the handler runs'
+require_package_route_fact serve-single-queued-101 'informational `101` refused before any response byte as a contained connection error reported once to `onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes'
+require_package_route_fact serve-single-queued-containment 'A per-connection failure (handler throw, response preparation failure, malformed body, transport failure) is contained to that connection: it closes with zero bytes when before a response, the exact `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by `onBodyFailure` becomes the route'"'"'s exact error and stops accepting'
+require_package_route_fact serve-single-queued-controls 'When `onAccepted?` is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once on its pool body worker; `none` performs no observation call and changes no serving semantics. `count?` bounds admits, `announce` reports the bound address and listener route once, and `n = 0`, `n` greater than the executor'"'"'s worker count, an absent carrier loop, or a loop owned by another thread are rejected with named `IO.userError`s before bind, announce or carrier start.'
+require_package_route_fact serve-single-queued-lifecycle 'The route stops and joins its pool carriers, stops the acceptor executor, drains every admitted body, closes its listener once, and returns the stopped `Carriers cap` capability with the serving outcome.'
+require_package_route_fact serve-single-queued-no-server-context 'No `ServerContext` or client pool is exposed: the handler uses the caller'"'"'s generic `Context` and may run on any pool worker, so a blocking handler occupies one pool worker rather than the acceptor (`n = 1` is one dedicated acceptor plus one pool worker; `n >= 2` distributes accepted connection bodies across the pool workers).'
+require_package_route_fact serve-single-queued-post-terminal 'Post-terminal raw throws are not separately claimed beyond the existing machine behavior.'
+require_package_route_fact serve-single-queued-contract-bullet 'The contract `http-server-leanin-h1-single-queued-contract` pins its behavior in 215 PASS assertions across rows R1–R7 with no measured values asserted.'
+require_package_route_fact serve-single-queued-contract-row 'The H1 single-queued contract drives the public `HttpServerLeanin.serveH1SingleQueuedBuffered` route over check-owned loopback for single/queued/buffered/h1'
+require_package_route_fact serve-single-queued-pass-rows '215 PASS across rows R1–R7'
+require_package_route_fact serve-single-pinned-bullet '`serveH1SinglePinnedStreaming` serves streaming HTTP/1 on the single-topology pinned route'
+require_package_route_fact serve-single-pinned-axes 'On the five axes it is single/pinned/streaming/h1: topology is `single` with one acceptor on the caller-owned loop and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional streamed response body source, and protocol is `h1`.'
+require_package_route_fact serve-single-pinned-runtime 'The route adopts LeanIn'"'"'s public `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is bound and announced on that loop, each accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`'"'"'s owner lane, and the runtime owns typed pre-start refusals (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`), stop-safe drain and listener close-once.'
+require_package_route_fact serve-single-pinned-no-group 'No carrier group, carriers, queued placement (`Runtime.spawnShared`, `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), `ServerContext` or caller client pool is created or exposed; the route starts no loop and stops no executor.'
+require_package_route_fact serve-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane while the response body source'"'"'s `openReader` and `next` pulls run on the route-owned width-4 blocking pool.'
+require_package_route_fact serve-single-pinned-refusals 'Request limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'"'"'s.'
+require_package_route_fact serve-single-pinned-containment 'A connection-scoped failure is contained to its connection: it writes no response byte before commitment, closes the connection through `PinnedConn.serve`'"'"'s close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the owner lane, and the route keeps serving with result `.ok ()`; a throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a throw from `onAccepted?` returns `.error (.failed observeError)`.'
+require_package_route_fact serve-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
+require_package_route_fact serve-single-pinned-pool 'Blocking-pool shutdown runs once after `Runtime.servePinned` returns or throws and its failure is never swallowed; with a successful shutdown the runtime'"'"'s result returns unchanged.'
+require_package_route_fact serve-single-pinned-controls '`count?` bounds accepts, `announce` reports the bound address and listener route once, `onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane (`none` makes no observation call), and `readControls` governs the head and live body reads with an empty default using the route'"'"'s own live clock, no per-read deadline and no stop arm.'
+require_package_route_fact serve-single-pinned-contract-bullet 'The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.'
+require_package_route_fact serve-single-pinned-check-description 'The H1 single-pinned streaming contract drives the public `HttpServerLeanin.serveH1SinglePinnedStreaming` route over check-owned loopback for single/pinned/streaming/h1'
+require_package_route_fact serve-single-pinned-pass-rows '282 PASS across rows R1–R7'
+require_package_route_fact import-closure-single-pinned 'the H1 single-queued contract, the H1 single-pinned streaming contract, the H1 fast-path adoption contract'
+require_package_route_fact route-count-eight-core 'the package'"'"'s nine core HTTP/1.1 routes'
+require_package_route_fact route-list-eight-core '(`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch` and `serveH1CarrierGroupPinnedDispatchWithReport`)'
 package_check_block="$(awk '
   /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
   inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -737,7 +1274,13 @@ if [ -z "$package_check_block" ]; then
 else
   for line in \
     'lake build http-server-leanin-h1-shared-group-contract &&' \
-    'lake exe http-server-leanin-h1-shared-group-contract &&'; do
+    'lake exe http-server-leanin-h1-shared-group-contract &&' \
+    'lake build http-server-leanin-h1-pinned-buffered-group-contract &&' \
+    'lake exe http-server-leanin-h1-pinned-buffered-group-contract &&' \
+    'lake build http-server-leanin-h1-single-queued-contract &&' \
+    'lake exe http-server-leanin-h1-single-queued-contract &&' \
+    'lake build http-server-leanin-h1-single-pinned-streaming-contract &&' \
+    'lake exe http-server-leanin-h1-single-pinned-streaming-contract &&'; do
     if ! printf '%s\n' "$package_check_block" | grep -qF -- "$line"; then
       printf 'FAIL package-check: missing line %s\n' "$line" >&2
       fail=1
@@ -746,7 +1289,286 @@ else
   done
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS package-route: serveSharedGroup route description and package check entries present\n'
+  printf 'PASS package-route: serveH1CarrierGroupQueuedBuffered route description and package check entries present\n'
+fi
+
+# --- Paired HTTP/2 serving and gated callgrind driver advisory facts ---
+group_fail=0
+require_h2fp_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h2fp-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2fp_block_fact paired-bullet '- Paired HTTP/2 serving driver shape: asserts `bench/scripts/run-paired-h2-serving.sh`'
+require_h2fp_block_fact paired-meta 'keyed `h2paired-meta` metadata bound to the inputs'
+require_h2fp_block_fact paired-rows 'alternating A/B `h2paired` rows for `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline`'
+require_h2fp_block_fact paired-fresh 'one fresh server process per arm per run (FIFO-held stdin)'
+require_h2fp_block_fact paired-warmup 'one discard warmup run per arm before round 1'
+require_h2fp_block_fact paired-h2load '`h2load -n <requests> -p h2c -m <streams> -c <clients>` on loopback'
+require_h2fp_block_fact paired-raw 'raw per-(round, arm) files'
+require_h2fp_block_fact paired-opt-mode '`--mode h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline`'
+require_h2fp_block_fact paired-opt-workers '`--workers N`'
+require_h2fp_block_fact paired-opt-clients '`--clients N`'
+require_h2fp_block_fact paired-opt-streams '`--h2-streams N`'
+require_h2fp_block_fact paired-opt-requests '`--requests N`'
+require_h2fp_block_fact paired-opt-warmup '`--warmup N`'
+require_h2fp_block_fact paired-opt-rounds '`--rounds N`'
+require_h2fp_block_fact paired-opt-server-a '`--server-a PATH`'
+require_h2fp_block_fact paired-opt-server-b '`--server-b PATH`'
+require_h2fp_block_fact paired-opt-git-a '`--git-head-a REV`'
+require_h2fp_block_fact paired-opt-git-b '`--git-head-b REV`'
+require_h2fp_block_fact paired-opt-leanin-a '`--leanin-a REV`'
+require_h2fp_block_fact paired-opt-leanin-b '`--leanin-b REV`'
+require_h2fp_block_fact paired-opt-out '`--out DIR`'
+require_h2fp_block_fact paired-defaults '`--mode h2-carrier-group-pinned-streaming-inline --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3`'
+require_h2fp_block_fact paired-shape-only 'shape only, with measured values never asserted'
+require_h2fp_block_fact callgrind-bullet '- Gated HTTP/2 callgrind driver shape: asserts `bench/scripts/run-h2-callgrind.sh`'
+require_h2fp_block_fact callgrind-gate 'refuses missing host `valgrind`, `callgrind_control`, `taskset`, `node` or `python3` tools before any build, run or output directory with exit status 2 and a named `callgrind-tooling-unavailable` diagnostic'
+require_h2fp_block_fact callgrind-entry-validation 'validates `--arm h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline` and `--workers` before the gate'
+require_h2fp_block_fact callgrind-valgrind '`valgrind --tool=callgrind --instr-atstart=no`'
+require_h2fp_block_fact callgrind-control '`callgrind_control -i on` before `GO` and `-i off` after `DONE` validated while the connection stays open'
+require_h2fp_block_fact callgrind-requests '200 sequential keep-alive `GET /bench` requests on one loopback connection with disjoint `taskset` CPUs'
+require_h2fp_block_fact callgrind-meta-events '20 ordered `cg-meta` keys, nine ordered monotonic `cg-event` boundary lines'
+require_h2fp_block_fact callgrind-rows 'summarizer `cg` rows (`Ir`, five categories, `alloc`, `call`, symbol rows)'
+require_h2fp_block_fact callgrind-opt-arm '`--arm`, `--workers`, `--requests`, `--path`, `--server-cpu`, `--client-cpu`, `--out`, `--server-bin`, `--valgrind`, `--callgrind-control`, and `--no-build`'
+require_h2fp_block_fact callgrind-shape-only 'shape only and never asserts measured values'
+require_h2fp_block_fact doc-shape-section 'recorded workstation development-loop HTTP/2 inline response fast-path measurement section before Reproducing'
+require_h2fp_block_fact doc-shape-facts 'paired throughput construction, raw rows, median/min-max/delta table, gated callgrind construction, Ir/alloc/category summary tables and ratio unit/construction cells, limits, and cadence facts'
+require_h2fp_block_fact driver-intro 'The paired HTTP/2 serving and gated callgrind drivers'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h2fp-advisory: paired HTTP/2 serving and gated callgrind driver bullets, usage, defaults, and doc-shape facts present\n'
+fi
+
+# --- HTTP/2 inline fast-path route-contract inventory and commands ---
+group_fail=0
+h2_inline_route_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "http-server-leanin-h2-inline-fastpath-contract") > 0 && index(buf, "timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract &&") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+h2_inline_build='lake build http-server-leanin-h2-inline-fastpath-contract &&'
+h2_inline_run='timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract &&'
+if [ -z "$h2_inline_route_block" ]; then
+  printf 'FAIL route-contract: HTTP/2 route-contract block containing h2-inline-fastpath-contract missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$h2_inline_route_block" | grep -qF -- "$h2_inline_build"; then
+  printf 'FAIL route-contract: HTTP/2 route-contract block missing build line for h2-inline-fastpath-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$h2_inline_route_block" | grep -qF -- "$h2_inline_run"; then
+  printf 'FAIL route-contract: HTTP/2 route-contract block missing timeout exe line for h2-inline-fastpath-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+h2_inline_build_line="$(printf '%s\n' "$h2_inline_route_block" | grep -nF -- "$h2_inline_build" | head -n 1 | cut -d: -f1)"
+h2_inline_run_line="$(printf '%s\n' "$h2_inline_route_block" | grep -nF -- "$h2_inline_run" | head -n 1 | cut -d: -f1)"
+if [ -z "$h2_inline_build_line" ] || [ -z "$h2_inline_run_line" ] || [ "$h2_inline_build_line" -ge "$h2_inline_run_line" ]; then
+  printf 'FAIL route-contract: h2-inline-fastpath-contract build line does not precede its timeout exe line in the route-contract block\n' >&2
+  fail=1
+  group_fail=1
+fi
+h2_inline_package_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "lake exe http-server-leanin-import-closure-check") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+if [ -z "$h2_inline_package_block" ]; then
+  printf 'FAIL route-contract: package build block containing import-closure check missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$h2_inline_package_block" | grep -qF -- "$h2_inline_build"; then
+  printf 'FAIL route-contract: package build block missing build line for h2-inline-fastpath-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_route_contract_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL route-contract: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_route_contract_fact server-core-nine 'The pure server-core contract and the nine route contracts'
+require_route_contract_fact nine-share 'The nine route contracts share the check-owned raw-HTTP/2'
+require_route_contract_fact inline-description 'The `h2-inline-fastpath-contract` covers the shared inline response fast path'
+require_route_contract_fact inline-limit '`h2InlineResponseBufferLimit`, 4096'
+require_route_contract_fact h2fp1 'H2FP1'
+require_route_contract_fact h2fp7 'H2FP7'
+require_route_contract_fact route-intro 'the HTTP/2 inline fast-path, shared-serve and caller-owned serve contracts'
+require_route_contract_fact outer-timeout 'credit, reset-drain, dispatch, inline fast-path, failure, shared-serve, caller-owned serve and pinned raw-op commands run under the outer `timeout`'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS route-contract: HTTP/2 inline fast-path route-contract inventory, commands, counts, and description facts present\n'
+fi
+
+# --- HTTP/2 inline response prefetch option and revised route/bench facts ---
+group_fail=0
+require_prefetch_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL prefetch: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_prefetch_fact option-h2 '`H2Options.inlineResponsePrefetch : Bool := false`'
+require_prefetch_fact option-h2inline '`H2InlineOptions.inlineResponsePrefetch : Bool := false`'
+require_prefetch_fact default-streaming 'With the default `false`, every inline response body source streams through the unchanged streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.'
+require_prefetch_fact opt-in-attestation '`true` is the caller'"'"'s attestation that response body sources on the route are safe to pre-read'
+require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is unchanged.'
+require_prefetch_fact mapping '`serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery'
+require_prefetch_fact signatures 'the public route signatures are unchanged except for the two additive option fields'
+require_prefetch_fact bench-arms '`h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`'
+require_prefetch_fact bench-default 'default routes (`inlineResponsePrefetch := false`) remain streaming'
+require_prefetch_fact bench-mailbox '`h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged'
+require_prefetch_fact contract-default-gated 'known-small sources gated at `openReader` or at first pull that deliver `HEADERS` while the gate is held then complete with terminal `.end`'
+require_prefetch_fact contract-mailbox 'the `serveH2CarrierGroupPinnedStreaming` `.mailbox` control with `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`'
+require_prefetch_fact doc-shape-opt-in 'its opt-in arm statement that `bench/ServeBench.lean`'"'"'s `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` while default routes remain streaming'
+require_prefetch_fact doc-shape-materialization 'per-tree `lake update` materialization, pinned checkout, rev-parse verification, and before/after build commands'
+require_prefetch_fact backpressure-bounded-fast-path 'Under peer flow-control backpressure, such as a zero or small initial stream send window, an eligible opted-in response remains on the bounded fast path: it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body order with no loss; core flow control is never bypassed.'
+require_prefetch_fact source-backpressure-streaming 'Source-side gated or backpressured sources stay on the streaming machine under the default `inlineResponsePrefetch := false` and in ineligible-shape fallback'
+require_prefetch_fact no-window-bypass 'no send window is bypassed'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS prefetch: H2 inline response prefetch option, default streaming, bench and contract facts present\n'
+fi
+
+# --- Inline HTTP/2 connection overhead advisory bullet ---
+group_fail=0
+require_inline_overhead_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_inline_overhead_block_fact bullet '- Inline HTTP/2 connection overhead shape: asserts the focused inline HTTP/2 structural contract'
+require_inline_overhead_block_fact root-invocation 'runs `bench-serving` from the repository root inside a dev-shell invocation with FIFO-held stdin and `H2_STAGE_INSTRUMENT=<dump>|1`'
+require_inline_overhead_block_fact h2load-sequence 'serves sequential `h2c` `h2load -n 10 -c 1` requests cleanly for every row'
+require_inline_overhead_block_fact h2-stage-records 'parses non-empty `h2-stage` request records'
+require_inline_overhead_block_fact inline-crossings '`inline-direct-read-crossings` rows (`--mode h2-carrier-group-pinned-streaming-inline` and `--mode h2-carrier-group-pinned-streaming-dispatch-inline`) report `spawns=0` and `channel=0`'
+require_inline_overhead_block_fact mailbox-control '`mailbox-fallback-control` row (`--mode h2-carrier-group-pinned-streaming`) reports `spawns>=1`'
+require_inline_overhead_block_fact structural-only 'asserting structural crossings only with no timing, throughput, or Ir assertion'
+h2io_inventory_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "bench/contracts/h2-inline-overhead.sh") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+if [ -z "$h2io_inventory_block" ]; then
+  printf 'FAIL inline-overhead-advisory: inline overhead bullet command block missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  # shellcheck disable=SC2016
+  if ! printf '%s\n' "$h2io_inventory_block" | grep -qF -- 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh'; then
+    printf 'FAIL inline-overhead-advisory: missing command line in inline overhead bullet command block\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-inline-overhead-bullet: inline overhead shape bullet, structural facts, and command present\n'
+fi
+
+# --- Paired harness options and performance doc-shape advisory facts ---
+group_fail=0
+require_paired_harness_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL paired-harness-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_paired_harness_block_fact paired-mode 'paired mode (`--server-a PATH` and `--server-b PATH` together, requiring both and skipping the build)'
+require_paired_harness_block_fact paired-accepts 'accepts `--arms CSV` (a subset of the fixed seventeen declared arms), `--git-head-a REV`, `--git-head-b REV`, `--leanin-a REV`, and `--leanin-b REV`'
+require_paired_harness_block_fact paired-fresh-rounds 'runs one fresh server process per (arm, side, round) with odd rounds side A then side B and even rounds side B then side A'
+require_paired_harness_block_fact paired-rows 'emits `scaling-pair` rows carrying `side=A|B` and `scaling-connection` rows carrying `side`'
+require_paired_harness_block_fact paired-raw-files 'names raw files `<arm>-<side>-r<round>.txt`'
+require_paired_harness_block_fact stage-options 'and the stage decomposition driver `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH`, `--no-build`, and `--git-head REV` with its defaults unchanged'
+require_paired_harness_block_fact doc-shape-inline-section 'and the recorded workstation development-loop HTTP/2 inline connection overhead measurement section before Reproducing with its host and `systemd-run` scope metadata'
+require_paired_harness_block_fact doc-shape-inline-facts 'callgrind/stage/ scaling construction and tables, ratio unit/construction cells, paired options, limits, cadence, and focused structural-contract facts'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-paired-harness-facts: paired scaling/stage options and performance doc-shape bullet facts present\n'
+fi
+
+# --- Advisory bullet counts and performance doc-shape facts ---
+group_fail=0
+for bullet in \
+  '- Inline HTTP/2 connection overhead shape:' \
+  '- Performance doc shape:'; do
+  doc_bullet_count="$(grep -cF -- "$bullet" "$doc" || true)"
+  if [ "${doc_bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL doc-shape-advisory: advisory bullet %s appears %s times in document, expected exactly 1\n' "$bullet" "${doc_bullet_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- "$bullet" || true)"
+  if [ "${block_bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL doc-shape-advisory: advisory bullet %s appears %s times in advisory block, expected exactly 1\n' "$bullet" "${block_bullet_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if ! printf '%s' "$block_flat" | grep -qF -- 'and the recorded workstation development-loop HTTP/2 inline connection overhead measurement section before Reproducing with its host and `systemd-run` scope metadata'; then
+  printf 'FAIL doc-shape-advisory: performance doc shape bullet missing inline overhead measurement section fact\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-doc-shape-facts: inline overhead and performance doc-shape bullets appear exactly once with the recorded section facts\n'
+fi
+
+# --- Inline HTTP/2 direct-read, stage-counter, and retained-limitation route facts ---
+group_fail=0
+require_inline_route_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-route: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2CarrierGroupPinnedStreaming\` with \`.inline\` dispatch, \`serveH2CarrierGroupPinnedStreamingInline\`, and \`serveH2SinglePinnedStreaming\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake, and the connection machine reads directly with \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its compiled reader child and event channel."
+require_inline_route_fact lazy-cursor 'The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
+require_inline_route_fact lazy-copies 'inline consumption advances by a head index without array copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed'
+require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request samples report `spawns=0` and `channel=0`, while `.mailbox` request samples report `spawns>=1` and their channel crossings.'
+require_inline_route_fact retained-limitations "The retained response path still runs response body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
+require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'"'"'s unchanged.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-route: direct-read inline path, lazy cursor/copy, stage-counter, and retained-limitation facts present\n'
+fi
+
+# --- H1 verification advisory canonical facts ---
+group_fail=0
+require_h1_advisory_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h1-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h1_advisory_fact canonical-arm 'h1-single-pinned-buffered'
+require_h1_advisory_fact canonical-route 'serveH1SinglePinnedBuffered'
+require_h1_advisory_fact canonical-callgrind '--arm h1-single-pinned-buffered'
+require_h1_advisory_fact canonical-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered'
+require_h1_advisory_fact legacy-alias-policy-deprecated 'deprecated'
+require_h1_advisory_fact legacy-alias-policy-legacy 'legacy'
+require_h1_advisory_fact legacy-alias-policy-input 'input alias'
+require_h1_advisory_fact h1-compat-kept 'h1-compat'
+require_h1_advisory_fact h1-compat-not-matrix 'not a matrix route cell'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h1-advisory: H1 verification canonical arm, route, command, and legacy alias facts present\n'
 fi
 
 # --- Whole-document guards ---
@@ -783,6 +1605,782 @@ if guard_follow_on_item_names "$doc"; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-lh: no forbidden vocabulary, local paths, or escape artifacts\n'
+fi
+
+# --- S5 client fast-path paired harness advisory, performance-doc-shape and ClientFacade facts ---
+ai_flat_doc() {
+  tr '\n' ' ' <"$1" | tr -s '[:space:]' ' '
+}
+ai_fastpath_bullet() {
+  awk '
+    /^- Client fast-path paired harness:/ {on=1; print; next}
+    on && /^## / {exit}
+    on && /^- / {exit}
+    on {print}
+  ' "$1"
+}
+ai_flat_fastpath_bullet() {
+  ai_fastpath_bullet "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+ai_perf_doc_bullet() {
+  awk '
+    /^- Performance doc shape:/ {on=1; print; next}
+    on && /^## / {exit}
+    on && /^- / {exit}
+    on {print}
+  ' "$1"
+}
+ai_flat_perf_doc_bullet() {
+  ai_perf_doc_bullet "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+ai_check_fastpath_command() {
+  local path="$1" block_text doc_n block_n bad=0
+  block_text="$(extract_block "$path")"
+  doc_n="$(grep -cF -- 'bench/contracts/client-fastpath-shape.sh' "$path" || true)"
+  block_n="$(printf '%s\n' "$block_text" | grep -cF -- 'bench/contracts/client-fastpath-shape.sh' || true)"
+  if [ "${doc_n:-0}" -ne 1 ]; then
+    printf 'FAIL inventory-fastpath-command: bench/contracts/client-fastpath-shape.sh appears %s times in document, expected 1\n' "${doc_n:-0}" >&2
+    bad=1
+  fi
+  if [ "${block_n:-0}" -ne 1 ]; then
+    printf 'FAIL inventory-fastpath-command: bench/contracts/client-fastpath-shape.sh appears %s times in advisory block, expected 1\n' "${block_n:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+ai_check_fastpath_bullet() {
+  local path="$1" flat bad=0 line label needle bullet_count cmd_count
+  bullet_count="$(grep -c '^- Client fast-path paired harness:' "$path" || true)"
+  if [ "${bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL fastpath-advisory: new advisory bullet appears %s times, expected 1\n' "${bullet_count:-0}" >&2
+    bad=1
+  fi
+  flat="$(ai_flat_fastpath_bullet "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL fastpath-advisory: new advisory bullet missing\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL fastpath-advisory: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+script-modes@@@`bench/scripts/run-client-fastpath-ab.sh` exposes `canonical`, `timing`, and `profile` modes
+archive-env@@@extracts the nominated base revision with `git archive`, unsets `GIT_*`
+deps@@@validates and materializes the pinned LeanIn/sc_tls dependencies
+trees@@@builds the base and optimized trees sequentially
+subprocess@@@invokes `bench/scripts/run-client-perf.sh` and `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order per round
+rows@@@emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows with row-local `unit`/`construction` and `ratio_opt_over_base` fields
+refusals@@@refuses invalid selections and `#211` `lean-client-n4`/`n8` H2 duplex
+raw-cleanup@@@writes raw logs/rows/metadata under `--out` while removing its temporary base tree
+shape-count@@@wrapper shape contract reports ten phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total)
+shape-controls@@@help/validation/host-gate/repository-base-dependency-provenance refusals, synthetic canonical/timing/profile parser controls, paired-row and metadata checks, cleanup, and same-run affirmative controls
+never-measured@@@while asserting output shape only and never asserting measured values
+docs-pointer@@@in `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**
+advisory-statement@@@This is an advisory, non-gating benchmark entry consistent with the benchmark surface statement above
+EOF
+  cmd_count="$(printf '%s\n' "$(ai_fastpath_bullet "$path")" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh' || true)"
+  if [ "${cmd_count:-0}" -ne 1 ]; then
+    printf 'FAIL fastpath-advisory: shape contract command appears %s times in new bullet, expected 1\n' "${cmd_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+ai_check_perf_doc_bullet() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(ai_flat_perf_doc_bullet "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL doc-shape-new-section: Performance doc shape bullet missing\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL doc-shape-new-section: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+section-pointer@@@the client fast-path implementation and paired measurements section before Reproducing with its host/toolchain/revision/raw-path/ command facts
+fastpaths-contracts@@@implemented fast paths and fallbacks, 32-row ClientFacadeContract and CV/CSP/std/shape contract preservation
+tables-limits@@@HTTP/1.1 behavior correction, native and canonical paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and cadence facts
+EOF
+  return "$bad"
+}
+ai_check_facade_rows() {
+  local path="$1" flat bad=0 line label needle name count
+  if grep -qF -- 'Its 24 rows are' "$path"; then
+    printf 'FAIL facade-rows: stale 24-row ClientFacadeContract count remains\n' >&2
+    bad=1
+  fi
+  flat="$(ai_flat_doc "$path")"
+  if [[ $flat != *'Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution'* ]]; then
+    printf 'FAIL facade-rows: updated 32-row count and CF1 description missing\n' >&2
+    bad=1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL facade-rows: missing preserved row fact %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+cf2@@@`CF2` HTTP/2 single connection and stream-limit queue
+cf3@@@`CF3` HTTP/1.1 default queue, typed `busy` and cancelled waiter
+cf4@@@`CF4` HTTP/1.1 lazy growth and reuse
+cf5@@@`CF5` HTTP/1.1 backpressure, body bound and stream laziness
+cf6@@@`CF6` per-standalone negotiation
+cf7@@@`CF7` HTTP/2 flow-control backpressure and consumer-gated `WINDOW_UPDATE`
+cf8@@@`CF8` default-retry GOAWAY replay and no-replay controls
+cf9@@@`CF9` GOAWAY drain deadline
+cf10@@@`CF10` default-retry transport loss and failed-open controls
+cf11@@@`CF11` HTTP/2 close lifecycle
+cf11-client@@@`CF11-client` multi-worker `Client.close` and worker-stop outcomes
+cf12@@@`CF12` `OriginPool` refcount, compatibility key and closing
+cf13@@@`CF13` and `CF13-h2` standalone worker binding and no registry
+cf14@@@`CF14`, `CF14-client` and `CF14-h2` owner-bound stream handles
+cf15-profile@@@`CF15-profile` defaults, redirects and body bound
+cf15-signer@@@`CF15-signer` signing per attempt and hop
+cf15-retry@@@`CF15-retry` retry policy semantics
+cf15-retry-buffered@@@`CF15-retry-buffered` buffered started-body retry/redirect control
+cf16@@@`CF16` owner observation and pinned lifecycle
+cf17@@@`CF17-preserve` a compile-time preservation control
+cf18-desc@@@`CF18-fastpath-h2-buffered` HTTP/2 buffered fast-path control
+cf19-desc@@@`CF19-fastpath-h2-fallback` HTTP/2 fallback body-source and stream controls
+cf20-desc@@@`CF20-fastpath-h2-failures` HTTP/2 buffered completion-latch failure and queue controls
+cf21-desc@@@`CF21-fastpath-h1-pool` HTTP/1.1 idle-slot reuse, non-reusable close, lazy growth, queueing, cancellation and opening-reservation controls
+cf22-desc@@@`CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback and body-source controls
+cf23-desc@@@`CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and queued-waiter FIFO controls
+cf24-desc@@@`CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation, interleaving and fallback controls
+cf25-desc@@@`CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset, GOAWAY and stream-queueing controls
+correction@@@`CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool boundary, with `CF22` as the preserved control
+unchanged@@@The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged
+EOF
+  for name in \
+    CF18-fastpath-h2-buffered \
+    CF19-fastpath-h2-fallback \
+    CF20-fastpath-h2-failures \
+    CF21-fastpath-h1-pool \
+    CF22-fastpath-h1-stream-fallback \
+    CF23-fastpath-h1-close-ordering \
+    CF24-fastpath-h2-stream-pull \
+    CF25-fastpath-h2-stream-failures; do
+    count="$(grep -oF -- "$name" "$path" | wc -l || true)"
+    if [ "${count:-0}" -ne 1 ]; then
+      printf 'FAIL facade-rows: %s appears %s times in AGENTS.md, expected exactly 1\n' "$name" "${count:-0}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+ai_check_fastpath_guards() {
+  local path="$1" text bad=0
+  text="$(ai_fastpath_bullet "$path")"
+  if [ -z "$text" ]; then
+    printf 'FAIL guards-fastpath: client fast-path advisory bullet missing\n' >&2
+    return 1
+  fi
+  if printf '%s\n' "$text" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'; then
+    printf 'FAIL guards-fastpath: process vocabulary in client fast-path advisory bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'; then
+    printf 'FAIL guards-fastpath: local or scratch path in client fast-path advisory bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '\u2014' -e '\u2192'; then
+    printf 'FAIL guards-fastpath: escape artifact in client fast-path advisory bullet\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+ai_real_ok=1
+group_fail=0
+ai_check_fastpath_command "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-fastpath-command: client-fastpath-shape.sh appears exactly once in AGENTS.md and the advisory block\n'
+fi
+group_fail=0
+ai_check_fastpath_bullet "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS fastpath-advisory: client fast-path paired harness bullet appears once with wrapper, shape, refusal, cleanup, 11-PASS, docs-pointer and never-measured facts\n'
+fi
+group_fail=0
+ai_check_perf_doc_bullet "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS doc-shape-new-section: Performance doc shape bullet records the new section pointer, fast-path/fallback contracts, tables, limits, scope and cadence facts\n'
+fi
+group_fail=0
+ai_check_facade_rows "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facade-rows: ClientFacadeContract 32-row count, preserved CF1-CF17 facts, CF18-CF25 names/descriptions and CF21/CF23 correction are recorded once\n'
+fi
+group_fail=0
+ai_check_fastpath_guards "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-fastpath: client fast-path advisory bullet clean of process vocabulary, local paths and escape artifacts\n'
+fi
+
+ai_control_tmp="$(mktemp -d)"
+ai_control_clean="$ai_control_tmp/clean.md"
+cp -- "$doc" "$ai_control_clean"
+ai_control_fail=0
+ai_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-fastpath: %s detector result unexpected\n' "$name" >&2
+    ai_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-fastpath: %s\n' "$name"
+}
+if [ "$ai_real_ok" -eq 1 ]; then
+  ai_control_check clean-facade-rows ai_check_facade_rows "$ai_control_clean" "$ai_control_clean" clean-pass
+  ai_control_check clean-fastpath-bullet ai_check_fastpath_bullet "$ai_control_clean" "$ai_control_clean" clean-pass
+  ai_control_check clean-perf-doc-bullet ai_check_perf_doc_bullet "$ai_control_clean" "$ai_control_clean" clean-pass
+  ai_control_check clean-fastpath-guards ai_check_fastpath_guards "$ai_control_clean" "$ai_control_clean" clean-pass
+fi
+sed 's/Its 32 rows are/Its 24 rows are/' "$doc" >"$ai_control_tmp/dirty-stale-24.md"
+ai_control_check stale-24-rows ai_check_facade_rows "$ai_control_tmp/dirty-stale-24.md" "$ai_control_clean" dirty-fail
+cp -- "$doc" "$ai_control_tmp/dirty-duplicate-cf18.md"
+printf '\nCF18-fastpath-h2-buffered duplicate row\n' >>"$ai_control_tmp/dirty-duplicate-cf18.md"
+ai_control_check duplicate-cf18-row ai_check_facade_rows "$ai_control_tmp/dirty-duplicate-cf18.md" "$ai_control_clean" dirty-fail
+sed '/CF20-fastpath-h2-failures/d' "$doc" >"$ai_control_tmp/dirty-missing-cf20.md"
+ai_control_check missing-cf20-row ai_check_facade_rows "$ai_control_tmp/dirty-missing-cf20.md" "$ai_control_clean" dirty-fail
+sed 's#\*\*Client fast-path implementation and paired measurements (LeanIn v0.26.1)\*\*#**Wrong client fast-path section heading**#' "$doc" >"$ai_control_tmp/dirty-wrong-pointer.md"
+ai_control_check wrong-docs-pointer ai_check_fastpath_bullet "$ai_control_tmp/dirty-wrong-pointer.md" "$ai_control_clean" dirty-fail
+awk '/^- Client fast-path paired harness:/ {print; print "synthetic planner note in advisory bullet"; next} {print}' "$doc" >"$ai_control_tmp/dirty-fastpath-vocab.md"
+ai_control_check fastpath-guard-vocab ai_check_fastpath_guards "$ai_control_tmp/dirty-fastpath-vocab.md" "$ai_control_clean" dirty-fail
+awk '/^- Client fast-path paired harness:/ {print; print "synthetic path /home/maren/example"; next} {print}' "$doc" >"$ai_control_tmp/dirty-fastpath-path.md"
+ai_control_check fastpath-guard-path ai_check_fastpath_guards "$ai_control_tmp/dirty-fastpath-path.md" "$ai_control_clean" dirty-fail
+awk '/^- Client fast-path paired harness:/ {print; print "synthetic escape \\u2014 marker"; next} {print}' "$doc" >"$ai_control_tmp/dirty-fastpath-escape.md"
+ai_control_check fastpath-guard-escape ai_check_fastpath_guards "$ai_control_tmp/dirty-fastpath-escape.md" "$ai_control_clean" dirty-fail
+rm -rf -- "$ai_control_tmp"
+if [ "$ai_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-fastpath: client fast-path advisory/facade detector controls failed\n' >&2
+  fail=1
+fi
+
+# --- S4 inventory shape, final v0.26.0 pointers, stale-prose and transport-std guards ---
+s4_flat() {
+  tr '\n' ' ' <"$1" | tr -s '[:space:]' ' '
+}
+s4_needle_list() {
+  case "$1" in
+  agents-final)
+    cat <<'EOF'
+final-heading@@@Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)
+recorded-heading@@@Recorded v0.26.0 final verification (LeanIn v0.26.1)
+measured-code-state@@@measured code state `0537c96`
+shared-scaling-incomplete@@@shared-scaling rows are incomplete under issue #217
+canonical-pending@@@canonical reference-instance rows remain pending
+client-facade-pointer@@@The final v0.26.0 workstation development-loop verification rows are recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+client-scaling-pointer@@@The final v0.26.0 workstation development-loop client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+h1-verification-fragment@@@the final v0.26.0 workstation development-loop verification rows at LeanIn `v0.26.1` are recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**
+perf-doc-shape-section@@@final v0.26.0 workstation development-loop verification section before Historical benchmark naming
+perf-doc-shape-scaling@@@incomplete shared-scaling rows under issue #217 (two 9-row round-1 tables, no complete 17-arm median or stability claim)
+perf-doc-shape-h1@@@27-row H1 old-shape and 4-row callgrind summary with deltas
+perf-doc-shape-h2@@@2-row H2 callgrind and 3-row stage attribution
+perf-doc-shape-client@@@7-row canonical representative and 3-round timing paired client tables with multiplier ratio units
+perf-doc-shape-cscale@@@19-row client scaling table
+perf-doc-shape-limits@@@limitations/reference-instance-pending/#211/#214 and cadence facts
+perf-doc-shape-stale-fixes@@@stale current-prose fixes with historical-table preservation
+EOF
+    ;;
+  readme-final)
+    cat <<'EOF'
+historical-eight-arm@@@The recorded reference-instance baseline rows cover only the historical eight-arm run.
+partial-round-one@@@partial round-1 rows for all four `h1-carrier-group-queued-buffered-n`, all four `h1-carrier-group-pinned-buffered-n`, and `h1-single-queued-buffered-1` arms
+incomplete-issue-217@@@incomplete under issue #217
+no-medians-claimed@@@no complete 17-arm medians are claimed
+canonical-pending@@@Canonical reference-instance rows remain pending.
+focused-client-driver@@@focused client measurement driver used for the pre-optimization baseline and the paired fast-path campaign
+bounded-selection@@@bounded canonical reference-instance baseline selection
+leased-instance-pending@@@remains pending on the leased reference instance and is not recorded by this verification
+verification-pointer@@@shared-scaling incomplete under issue #217, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows
+recorded-h1-pointer@@@under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+paired-client-pointer@@@The final v0.26.0 workstation development-loop paired client fast-path rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**
+preserved-glossary@@@Route-matrix glossary
+preserved-package-readme@@@packages/http-server-leanin/README.md
+EOF
+    ;;
+  httpserver-final)
+    cat <<'EOF'
+final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1`
+incomplete-shared-scaling@@@incomplete shared-scaling rows under issue #217
+recorded-h1-pointer@@@Recorded v0.26.0 final verification (LeanIn v0.26.1)
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+EOF
+    ;;
+  transport-leanin-final)
+    cat <<'EOF'
+final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1`, including paired client fast-path and client scaling rows, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+final-client-scaling-pointer@@@The final v0.26.0 workstation development-loop client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+canonical-baseline@@@canonical reference-instance baseline
+EOF
+    ;;
+  transport-std-final)
+    cat <<'EOF'
+final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1` is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+final-rows-pointer@@@The final v0.26.0 workstation development-loop rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+EOF
+    ;;
+  inventory-facts)
+    cat <<'EOF'
+inventory-inventory@@@`AGENTS.md`'s benchmark check inventory
+inventory-once@@@lists every benchmark contract command exactly once
+inventory-selected@@@selected commands in the appended advisory block
+inventory-advisory@@@advisory statement
+inventory-pointer@@@`docs/PERFORMANCE.md` pointer
+inventory-controls@@@same-run absence detector controls
+EOF
+    ;;
+  *)
+    printf 'FAIL self-control-s4: unknown needle list %s\n' "$1" >&2
+    return 1
+    ;;
+  esac
+}
+s4_check_flat_needles() {
+  local path="$1" tag="$2" list="$3" flat bad=0 line label needle
+  flat="$(s4_flat "$path")"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL %s: missing %s\n' "$tag" "$label" >&2
+      bad=1
+    fi
+  done < <(s4_needle_list "$list")
+  return "$bad"
+}
+s4_check_agents_final() {
+  s4_check_flat_needles "$1" s4-agents agents-final
+}
+s4_check_agents_inventory() {
+  local path="$1" block block_flat bad=0 bullet_count block_bullet_count
+  local doc_command_count block_command_count line label needle
+  block="$(extract_block "$path")"
+  block_flat="$(printf '%s\n' "$block" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  bullet_count="$(grep -cF -- '- Inventory shape:' "$path" || true)"
+  block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- '- Inventory shape:' || true)"
+  if [ "${bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: - Inventory shape: bullet appears %s times in document, expected 1\n' "${bullet_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${block_bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: - Inventory shape: bullet appears %s times in advisory block, expected 1\n' "${block_bullet_count:-0}" >&2
+    bad=1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$block_flat" | grep -qF -- "$needle"; then
+      printf 'FAIL s4-inventory-bullet: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done < <(s4_needle_list inventory-facts)
+  doc_command_count="$(grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' "$path" || true)"
+  block_command_count="$(printf '%s\n' "$block" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' || true)"
+  if [ "${doc_command_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: agents-inventory shape command appears %s times in document, expected 1\n' "${doc_command_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${block_command_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: agents-inventory shape command appears %s times in advisory block, expected 1\n' "${block_command_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s4_check_readme() {
+  s4_check_flat_needles "$1" s4-readme readme-final
+}
+s4_check_httpserver() {
+  local path="$1" bad=0 heading heading_count
+  if ! s4_check_flat_needles "$path" s4-httpserver httpserver-final; then
+    bad=1
+  fi
+  for heading in \
+    '### Serving-matrix arms (20 arms)' \
+    '### Focused scaling arms (17 arms)'; do
+    heading_count="$(grep -cF -- "$heading" "$path" || true)"
+    if [ "${heading_count:-0}" -ne 1 ]; then
+      printf 'FAIL s4-httpserver: heading %s appears %s times, expected 1\n' "$heading" "${heading_count:-0}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+s4_check_transport_leanin() {
+  s4_check_flat_needles "$1" s4-transport-leanin transport-leanin-final
+}
+s4_check_transport_std() {
+  s4_check_flat_needles "$1" s4-transport-std transport-std-final
+}
+s4_guard_readme_stale() {
+  local flat
+  flat="$(s4_flat "$1")"
+  printf '%s' "$flat" | grep -qF \
+    -e 'no baseline is recorded for the added' \
+    -e 'will be finalized and recorded with its canonical rows' \
+    -e 'later documentation commit' \
+    -e 'is the pre-optimization client measurement driver'
+}
+s4_guard_transport_leanin_stale() {
+  local flat
+  flat="$(s4_flat "$1")"
+  printf '%s' "$flat" | grep -qF -- 'pending canonical pre-optimization reference baseline'
+}
+s4_guard_transport_std_stale() {
+  local flat
+  flat="$(s4_flat "$1")"
+  printf '%s' "$flat" | grep -qF -- 'pending canonical pre-optimization reference baseline'
+}
+s4_guard_transport_std_bench() {
+  grep -qE 'bench-serving|--mode (h1|h2)-|h1-shared|h2-serve|h2-shared|h2-inline' "$1"
+}
+s4_remove_literal() {
+  local needle="$1" src="$2" dst="$3"
+  awk -v needle="$needle" '
+    {
+      line = $0
+      out = ""
+      while ((idx = index(line, needle)) > 0) {
+        out = out substr(line, 1, idx - 1) "S4-MISSING"
+        line = substr(line, idx + length(needle))
+      }
+      print out line
+    }
+  ' "$src" >"$dst"
+}
+s4_tmp="$(mktemp -d)"
+s4_clean="$s4_tmp/clean-s4.md"
+{
+  printf 'The benchmark surface has its own advisory (non-gating) checks synthetic fixture.\n'
+  cat <<'EOF'
+- Inventory shape: asserts `AGENTS.md`'s benchmark check inventory lists every benchmark contract command exactly once (with selected commands in the appended advisory block), keeps the advisory statement, `docs/PERFORMANCE.md` pointer, and route/check facts, and guards against forbidden vocabulary, local paths, escape artifacts, and follow-on item names, with same-run absence detector controls:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh
+```
+EOF
+  for list in \
+    agents-final \
+    readme-final \
+    httpserver-final \
+    transport-leanin-final \
+    transport-std-final; do
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      printf '%s\n' "${line#*@@@}"
+    done < <(s4_needle_list "$list")
+  done
+  printf '### Serving-matrix arms (20 arms)\n'
+  printf '### Focused scaling arms (17 arms)\n'
+  printf '## Dependencies\n'
+} >"$s4_clean"
+
+s4_control_fail=0
+s4_control_presence_clean() {
+  local detector="$1" name="$2"
+  if "$detector" "$s4_clean"; then
+    printf 'PASS self-control-s4: %s accepts clean fixture\n' "$name"
+  else
+    printf 'FAIL self-control-s4: %s rejected clean fixture\n' "$name" >&2
+    s4_control_fail=1
+  fi
+}
+s4_control_presence_list() {
+  local detector="$1" list="$2" clean="$3" dirty="$s4_tmp/dirty-presence.md" line label needle
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    s4_remove_literal "$needle" "$clean" "$dirty"
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      printf 'FAIL self-control-s4: %s did not reject missing %s\n' "$detector" "$label" >&2
+      s4_control_fail=1
+    else
+      printf 'PASS self-control-s4: %s rejects missing %s\n' "$detector" "$label"
+    fi
+  done < <(s4_needle_list "$list")
+}
+s4_control_presence_drop() {
+  local detector="$1" name="$2" needle="$3" clean="$4"
+  local dirty="$s4_tmp/dirty-presence.md"
+  s4_remove_literal "$needle" "$clean" "$dirty"
+  if "$detector" "$dirty" >/dev/null 2>&1; then
+    printf 'FAIL self-control-s4: %s did not reject missing %s\n' "$detector" "$name" >&2
+    s4_control_fail=1
+  else
+    printf 'PASS self-control-s4: %s rejects missing %s\n' "$detector" "$name"
+  fi
+}
+s4_control_presence_duplicate() {
+  local detector="$1" name="$2" text="$3" clean="$4"
+  local dirty="$s4_tmp/dirty-presence-duplicate.md"
+  cp -- "$clean" "$dirty"
+  printf '\n%s\n' "$text" >>"$dirty"
+  if "$detector" "$dirty" >/dev/null 2>&1; then
+    printf 'FAIL self-control-s4: %s did not reject duplicate %s\n' "$detector" "$name" >&2
+    s4_control_fail=1
+  else
+    printf 'PASS self-control-s4: %s rejects duplicate %s\n' "$detector" "$name"
+  fi
+}
+s4_check_absence_control() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
+  if ! "$detector" "$dirty"; then
+    printf 'FAIL self-control-s4: %s detector did not reject dirty text\n' "$name" >&2
+    ok=0
+  fi
+  if "$detector" "$clean"; then
+    printf 'FAIL self-control-s4: %s detector rejected clean text\n' "$name" >&2
+    ok=0
+  fi
+  if [ "$ok" -eq 0 ]; then
+    s4_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s4: %s detector rejects dirty and accepts clean\n' "$name"
+}
+
+s4_control_presence_clean s4_check_agents_final agents-final
+s4_control_presence_clean s4_check_agents_inventory agents-inventory
+s4_control_presence_clean s4_check_readme readme
+s4_control_presence_clean s4_check_httpserver httpserver
+s4_control_presence_clean s4_check_transport_leanin transport-leanin
+s4_control_presence_clean s4_check_transport_std transport-std
+s4_control_presence_list s4_check_agents_final agents-final "$s4_clean"
+s4_control_presence_list s4_check_agents_inventory inventory-facts "$s4_clean"
+s4_control_presence_list s4_check_readme readme-final "$s4_clean"
+s4_control_presence_list s4_check_httpserver httpserver-final "$s4_clean"
+s4_control_presence_list s4_check_transport_leanin transport-leanin-final "$s4_clean"
+s4_control_presence_list s4_check_transport_std transport-std-final "$s4_clean"
+s4_control_presence_drop s4_check_agents_inventory inventory-shape-bullet '- Inventory shape:' "$s4_clean"
+s4_control_presence_drop s4_check_agents_inventory inventory-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' "$s4_clean"
+s4_control_presence_drop s4_check_httpserver serving-matrix-heading '### Serving-matrix arms (20 arms)' "$s4_clean"
+s4_control_presence_drop s4_check_httpserver focused-scaling-heading '### Focused scaling arms (17 arms)' "$s4_clean"
+s4_control_presence_duplicate s4_check_agents_inventory inventory-shape-bullet '- Inventory shape:' "$s4_clean"
+s4_control_presence_duplicate s4_check_agents_inventory inventory-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' "$s4_clean"
+s4_control_presence_duplicate s4_check_httpserver serving-matrix-heading '### Serving-matrix arms (20 arms)' "$s4_clean"
+s4_control_presence_duplicate s4_check_httpserver focused-scaling-heading '### Focused scaling arms (17 arms)' "$s4_clean"
+
+for spec in \
+  'readme-stale-no-baseline@@@no baseline is recorded for the added' \
+  'readme-stale-finalized@@@will be finalized and recorded with its canonical rows' \
+  'readme-stale-later-commit@@@later documentation commit' \
+  'readme-stale-measurement-driver@@@is the pre-optimization client measurement driver'; do
+  name="${spec%%@@@*}"
+  phrase="${spec#*@@@}"
+  cp -- "$s4_clean" "$s4_tmp/dirty-absence.md"
+  printf '\n%s\n' "$phrase" >>"$s4_tmp/dirty-absence.md"
+  s4_check_absence_control "$name" s4_guard_readme_stale "$s4_tmp/dirty-absence.md" "$s4_clean"
+done
+cp -- "$s4_clean" "$s4_tmp/dirty-transport-leanin-stale.md"
+printf '\npending canonical pre-optimization reference baseline\n' >>"$s4_tmp/dirty-transport-leanin-stale.md"
+s4_check_absence_control transport-leanin-stale s4_guard_transport_leanin_stale "$s4_tmp/dirty-transport-leanin-stale.md" "$s4_clean"
+cp -- "$s4_clean" "$s4_tmp/dirty-transport-std-stale.md"
+printf '\npending canonical pre-optimization reference baseline\n' >>"$s4_tmp/dirty-transport-std-stale.md"
+s4_check_absence_control transport-std-stale s4_guard_transport_std_stale "$s4_tmp/dirty-transport-std-stale.md" "$s4_clean"
+for token in \
+  'bench-serving' \
+  '--mode h1-carrier' \
+  '--mode h2-carrier' \
+  'h1-shared' \
+  'h2-serve' \
+  'h2-shared' \
+  'h2-inline'; do
+  cp -- "$s4_clean" "$s4_tmp/dirty-transport-std-bench.md"
+  printf '\n%s\n' "$token" >>"$s4_tmp/dirty-transport-std-bench.md"
+  s4_check_absence_control "transport-std-bench-$token" s4_guard_transport_std_bench "$s4_tmp/dirty-transport-std-bench.md" "$s4_clean"
+done
+rm -rf -- "$s4_tmp"
+if [ "$s4_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s4: S4 presence/absence detector controls failed\n' >&2
+  fail=1
+fi
+
+s4_repo_root="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
+s4_readme="$s4_repo_root/README.md"
+s4_http_server_readme="$s4_repo_root/packages/http-server-leanin/README.md"
+s4_transport_leanin_readme="$s4_repo_root/packages/transport-leanin/README.md"
+s4_transport_std_readme="$s4_repo_root/packages/transport-std/README.md"
+s4_real_ok=1
+
+group_fail=0
+if s4_check_agents_final "$doc"; then
+  printf 'PASS s4-agents: final v0.26.0 inventory pointers and facts present\n'
+else
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+fi
+if s4_check_agents_inventory "$doc"; then
+  printf 'PASS s4-inventory-bullet: Inventory shape bullet, scope facts, and command appear once\n'
+else
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+fi
+if [ ! -f "$s4_readme" ]; then
+  printf 'FAIL s4-readme: missing %s\n' "$s4_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_readme "$s4_readme"; then
+    printf 'PASS s4-readme: final README current-prose pointers and facts present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_guard_readme_stale "$s4_readme"; then
+    printf 'FAIL s4-readme: stale current-prose phrase present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-readme-stale: stale current-prose phrases absent\n'
+  fi
+fi
+if [ ! -f "$s4_http_server_readme" ]; then
+  printf 'FAIL s4-httpserver: missing %s\n' "$s4_http_server_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_httpserver "$s4_http_server_readme"; then
+    printf 'PASS s4-httpserver: final pointer facts and unchanged 20/17-arm headings present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+fi
+if [ ! -f "$s4_transport_leanin_readme" ]; then
+  printf 'FAIL s4-transport-leanin: missing %s\n' "$s4_transport_leanin_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_transport_leanin "$s4_transport_leanin_readme"; then
+    printf 'PASS s4-transport-leanin: final pointers, client-scaling pointer, and baseline wording present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_guard_transport_leanin_stale "$s4_transport_leanin_readme"; then
+    printf 'FAIL s4-transport-leanin: stale canonical pre-optimization phrase present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-transport-leanin-stale: stale canonical pre-optimization phrase absent\n'
+  fi
+fi
+if [ ! -f "$s4_transport_std_readme" ]; then
+  printf 'FAIL s4-transport-std: missing %s\n' "$s4_transport_std_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_transport_std "$s4_transport_std_readme"; then
+    printf 'PASS s4-transport-std: final pointers and rows pointer present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_guard_transport_std_stale "$s4_transport_std_readme"; then
+    printf 'FAIL s4-transport-std: stale canonical pre-optimization phrase present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-transport-std-stale: stale canonical pre-optimization phrase absent\n'
+  fi
+  if s4_guard_transport_std_bench "$s4_transport_std_readme"; then
+    printf 'FAIL s4-transport-std: forbidden benchmark passage token present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-transport-std-guard: no forbidden benchmark token\n'
+  fi
+fi
+if [ "$s4_real_ok" -eq 1 ] && [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-inventory: final v0.26.0 inventory, README/package pointers, stale-prose and transport-std guards pass\n'
+fi
+
+# --- Active-document per-invocation loader and old-dynlib guards ---
+loader_repo_root="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
+loader_doc_fail=0
+for loader_spec in \
+  "$doc|$doc" \
+  "README.md|$loader_repo_root/README.md" \
+  "packages/transport-leanin/README.md|$loader_repo_root/packages/transport-leanin/README.md" \
+  "packages/transport-std/README.md|$loader_repo_root/packages/transport-std/README.md" \
+  "packages/http-server-leanin/README.md|$loader_repo_root/packages/http-server-leanin/README.md" \
+  "packages/websocket-leanin/README.md|$loader_repo_root/packages/websocket-leanin/README.md"; do
+  loader_label="${loader_spec%%|*}"
+  loader_path="${loader_spec#*|}"
+  if [ ! -f "$loader_path" ]; then
+    printf 'FAIL active-doc-loader: %s: missing document %s\n' "$loader_label" "$loader_path" >&2
+    loader_doc_fail=1
+    continue
+  fi
+  if report_active_doc_old_dynlib "$loader_label" "$loader_path"; then
+    loader_doc_fail=1
+  fi
+  if report_active_doc_loader_bad "$loader_label" "$loader_path"; then
+    loader_doc_fail=1
+  fi
+done
+if [ "$loader_doc_fail" -eq 0 ]; then
+  printf 'PASS active-doc-loader: all six active documents carry one accepted self-contained LeanIn loader per runner invocation and no old dynlib names\n'
+else
+  fail=1
 fi
 
 exit "$fail"

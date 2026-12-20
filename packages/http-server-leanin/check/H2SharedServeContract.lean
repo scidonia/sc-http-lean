@@ -1,16 +1,16 @@
 /-
-  H2S: `serveH2Inline`'s h2-shared route — a p-carrier accept with per-connection owner-lane inline
+  H2S: `serveH2CarrierGroupPinnedStreamingInline`'s h2-shared route — a p-carrier accept with per-connection owner-lane inline
   handling, its failure wiring, its read-control stop and default-control observation, and the
   public runtime prerequisite for the caller-owned/shared route.
 
   Actor: a check-owned raw-HTTP/2 loopback client and a public consumer of `HttpServerLeanin`.
-  The consumer creates a `LeanIn.Runtime.Executor`, calls `HttpServerLeanin.serveH2Inline` over
-  loopback with a scripted `H2Handler Unit`, a check-owned `onFailure` register, and public
+  The consumer creates a `LeanIn.Runtime.Executor`, calls `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` over
+  loopback with a scripted `H2StreamingHandler Unit`, a check-owned `onFailure` register, and public
   `H2InlineOptions`, and observes the returned `Carriers` capability and route outcome. The
   runtime-prerequisite row uses only public LeanIn runtime primitives (`Runtime.serveShared`,
   `Conn.servePinned`, `Listener.accept`, `Spawn.spawnCallerLane`).
 
-  Boundary: the public `serveH2Inline` route's bound loopback listener and announced address, the
+  Boundary: the public `serveH2CarrierGroupPinnedStreamingInline` route's bound loopback listener and announced address, the
   raw h2c wire exchange on `127.0.0.1`, the returned `(Carriers × Except IO.Error Unit)`, the
   `Carriers` capability (`count`, `tids`, `loopObservations`), the handler's check-owned event and
   TID registers and signal/gate latches, the `onFailure` register, and the public runtime refusal
@@ -154,7 +154,7 @@ structure InlineRun (α : Type) where
   routeOutcome? : Option (Except IO.Error Unit)
 
 def withInlineRoute {α : Type} (p connections : Nat)
-    (handler : H2Handler Unit)
+    (handler : H2StreamingHandler Unit)
     (onFailure : H2Failure → IO Unit)
     (options : H2InlineOptions := {})
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
@@ -167,7 +167,7 @@ def withInlineRoute {α : Type} (p connections : Nat)
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (carriers, outcome) ←
         try
-          serveH2Inline executor () p (LeanIn.Runtime.loopback 0) handler
+          serveH2CarrierGroupPinnedStreamingInline executor () p (LeanIn.Runtime.loopback 0) handler
             onFailure options
             (count? := some connections)
             (announce := fun address _ => do
@@ -268,7 +268,7 @@ def inlineRequestB3 : RequestSpec :=
   { streamId := 3, scheme := "http", authority := "h2.b", path := "/b/second" }
 
 def inlineP2Handler (register : Std.Mutex (Array HandlerEvent))
-    (enteredA : Signal UInt32) (gateA : Gate) : H2Handler Unit :=
+    (enteredA : Signal UInt32) (gateA : Gate) : H2StreamingHandler Unit :=
   fun _ request => do
     let tag :=
       if request.head.path == "/a/first" || request.head.path == "/a/second" then "a"
@@ -471,7 +471,7 @@ def failureRequest : RequestSpec :=
 def followupRequest : RequestSpec :=
   { streamId := 3, scheme := "http", authority := "h2.failure", path := "/fixed" }
 
-def inlineFailureHandler : H2Handler Unit :=
+def inlineFailureHandler : H2StreamingHandler Unit :=
   fun _ request => do
     if request.head.path == failureRequest.path then
       throw (IO.userError failureMessage)
@@ -612,7 +612,7 @@ def runReadControlStop : IO Bool := do
     fireStop stop
     let options : H2InlineOptions :=
       { serverSettings := inlineSettings, readControls := { stop? := some stop } }
-    let handler : H2Handler Unit := fun _ _ => do
+    let handler : H2StreamingHandler Unit := fun _ _ => do
       eio (invocations.modify fun count => count + 1)
       let response ← eio fixedResponse
       pure response
@@ -688,7 +688,7 @@ def runReadControlDefault : IO Bool := do
   try
     let failures ← Std.Mutex.new (#[] : Array FailureObservation)
     let invocations ← IO.mkRef (0 : Nat)
-    let handler : H2Handler Unit := fun _ _ => do
+    let handler : H2StreamingHandler Unit := fun _ _ => do
       eio (invocations.modify fun count => count + 1)
       let response ← eio fixedResponse
       pure response

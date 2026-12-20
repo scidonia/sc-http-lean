@@ -1,16 +1,16 @@
 /-
-  H2D: `serveH2`'s dispatch selection — the inline and mailbox arms serve the same fixed body,
+  H2D: `serveH2CarrierGroupPinnedStreaming`'s dispatch selection — the inline and mailbox arms serve the same fixed body,
   the inline arm runs without a per-stream mailbox (owner-lane serialization), the inline arm
   delivers a multi-piece request body in full, and its pre-response failure policy is unchanged.
 
-  Actor: a check-owned raw-HTTP/2 loopback client driving the public `HttpServerLeanin.serveH2`
+  Actor: a check-owned raw-HTTP/2 loopback client driving the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming`
   route in-process, with check-owned handlers, gates, signals, and registers.
 
-  Boundary: the public `serveH2` route's dispatch selection observed at the h2c wire exchange on
+  Boundary: the public `serveH2CarrierGroupPinnedStreaming` route's dispatch selection observed at the h2c wire exchange on
   `127.0.0.1` (ephemeral port); the client sends requests and reads responses. Nothing inside the
   route, the runtime, or the harness is reached.
 
-  Given: each arm starts `serveH2` on its own executor with `H2Options.dispatch` set and a
+  Given: each arm starts `serveH2CarrierGroupPinnedStreaming` on its own executor with `H2Options.dispatch` set and a
   check-owned handler register. Request frames, the fixed 200-byte body, the multi-piece body
   segments, the gate/signal cells, and all expected wire values are constructed by the check.
   No external network, model, clock, or fixture file is used.
@@ -81,7 +81,7 @@ def responseWithLength (status : Nat) (body : ByteArray) : IO Http.Server.Respon
 
 def fixedResponse : IO Http.Server.Response := responseWithLength 200 fixedBody
 
-def fixedHandler : HttpServerLeanin.H2Handler Unit :=
+def fixedHandler : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ _ => do
     let response ← eio fixedResponse
     pure response
@@ -213,7 +213,7 @@ def serializationRequest2 : RequestSpec :=
 /-- A handler that records its start, signals its entry, gates until released, records its
 completion, and returns the fixed response. -/
 def serializationHandler (register : Std.Mutex SerializationRegisterState)
-    (gate1 gate3 : Gate) (entered : Signal UInt32) : HttpServerLeanin.H2Handler Unit :=
+    (gate1 gate3 : Gate) (entered : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     eio (recordHandlerEvent register (.started request.streamId))
     Signal.send entered request.streamId
@@ -408,7 +408,7 @@ def bodyDataFrames : Array Frame :=
 
 /-- A handler that consumes the request body cursor to the end, records every received piece with
 its offset, and derives its response body from the concatenated received pieces. -/
-def bodyHandler (register : Std.Mutex BodyRegisterState) : HttpServerLeanin.H2Handler Unit :=
+def bodyHandler (register : Std.Mutex BodyRegisterState) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     let mut pieces : Array BodyPiece := #[]
     let mut errorDetail : Option String := none
@@ -543,7 +543,7 @@ def followupRequest : RequestSpec :=
   { streamId := 3, method := "GET", scheme := "http", authority := "h2.dispatch",
     path := "/fixed" }
 
-def failureHandler : HttpServerLeanin.H2Handler Unit :=
+def failureHandler : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     if request.head.path == failureRequest.path then
       throw failureError

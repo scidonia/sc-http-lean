@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Paired h2-serve-4 driver: runs two bench-serving binaries in alternation on
+# Paired h2-carrier-group-pinned-streaming-4 driver: runs two bench-serving binaries in alternation on
 # the same host in one session (or three when the optional C arm flags are
-# supplied), each fresh per run with --mode h2-serve --workers 4 under h2load
+# supplied), each fresh per run with --mode h2-carrier-group-pinned-streaming --workers 4 under h2load
 # -p h2c -m 8 -c 4, discards one warmup pass per arm, and prints keyed metadata
 # plus one paired line per measured run with the host load average before and
 # after load. Raw h2load output is kept per (round, arm) in the output
@@ -34,7 +34,7 @@ nrequests=4000
 warmup=1000
 out_dir="bench/results/paired-h2-serve-4"
 
-mode=h2-serve
+mode=h2-carrier-group-pinned-streaming
 workers=4
 fixed_clients=4
 h2_max_streams=8

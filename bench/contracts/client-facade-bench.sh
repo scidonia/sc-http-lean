@@ -7,14 +7,17 @@
 # Boundary: the process boundary - bench-serving stdout (`PORT <n>`) and exit
 # status, the generated driver's stdout rows and exit status, and the keyed
 # metadata the script prints. No private client or server state is named.
-# Outcome: one fresh bench-serving process per arm (h2-serve for h2 arms,
-# h1-shared for h1 arms, --workers 1, FIFO-held stdin) serves the arm's
-# requests; the run emits exactly one cfbench-meta line per metadata key in the
-# fixed order timestamp host kernel arch nproc cpu governor lean_version
-# lean_commit git_head leanin_pin pinning load_before load_after caveat, then
-# the cfbench rows in arm order: handshake workers=1,2,4; stream
-# mode=h2-concurrency concurrency=1,8,32; backpressure mode=h1-concurrency;
-# h1max mode=h1-shared max_connections=default,1,2,4. Measured values are
+# Outcome: one fresh bench-serving process per arm
+# (h2-carrier-group-pinned-streaming for h2 arms,
+# h1-single-pinned-buffered for h1 arms, --workers 1, FIFO-held stdin) serves
+# the arm's requests; legacy server-mode aliases h2-serve and h1-shared are
+# accepted and emit canonical serve-carrier mode labels; the run emits exactly
+# one cfbench-meta line per metadata key in the fixed order timestamp host
+# kernel arch nproc cpu governor lean_version lean_commit git_head leanin_pin
+# pinning load_before load_after caveat, then the cfbench rows in arm order:
+# handshake workers=1,2,4; stream mode=h2-concurrency concurrency=1,8,32;
+# backpressure mode=h1-concurrency; h1max
+# mode=h1-single-pinned-buffered max_connections=default,1,2,4. Measured values are
 # recorded raw and never asserted; only construction and shape relations are
 # checked (required keys once and in order, positive counts, p50 <= p99,
 # numeric formats, echoed arm values, clean exits).
@@ -46,8 +49,8 @@
 #
 # Temporary lifecycle: the generated Lean driver is written to
 # packages/transport-leanin/.lake/build/client-facade-bench/Driver.lean and run
-# from packages/transport-leanin with `lake env lean` and the five LeanIn
-# --load-dynlib flags. Per-arm FIFOs, server logs, driver captures and the
+# from packages/transport-leanin with `lake env lean` and the single
+# self-contained LeanIn libleanin_LeanIn.so --load-dynlib flag. Per-arm FIFOs, server logs, driver captures and the
 # generated driver all live under that untracked build directory and are
 # removed by the EXIT/INT/TERM trap; a live server is killed and waited on by
 # the same trap.
@@ -399,8 +402,8 @@ validate_file() {
       mode="${values[mode]}"
       maxc="${values[max_connections]}"
       def="${values[default]}"
-      if [ "$mode" != "h1-shared" ] || [ "${values[offered]}" != "8" ] || [ "$workers" != "1" ]; then
-        printf 'FAIL validate %s: h1max row %d expected mode=h1-shared offered=8 workers=1, got %s/%s/%s\n' \
+      if [ "$mode" != "h1-single-pinned-buffered" ] || [ "${values[offered]}" != "8" ] || [ "$workers" != "1" ]; then
+        printf 'FAIL validate %s: h1max row %d expected mode=h1-single-pinned-buffered offered=8 workers=1, got %s/%s/%s\n' \
           "$label" "$((r + 1))" "$mode" "${values[offered]}" "$workers" >&2
         return 1
       fi
@@ -474,10 +477,10 @@ cfbench stream mode=h2-concurrency concurrency=1 workers=1 iterations=5 warmup=1
 cfbench stream mode=h2-concurrency concurrency=8 workers=1 iterations=5 warmup=1 requests=40 req_s=2000.00 p50_ns=11 p99_ns=21
 cfbench stream mode=h2-concurrency concurrency=32 workers=1 iterations=5 warmup=1 requests=160 req_s=3000.00 p50_ns=12 p99_ns=22
 cfbench backpressure mode=h1-concurrency max_connections=1 offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=4000.00 p50_ns=13 p99_ns=23
-cfbench h1max mode=h1-shared max_connections=default default=true offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5000.00 p50_ns=14 p99_ns=24
-cfbench h1max mode=h1-shared max_connections=1 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5100.00 p50_ns=15 p99_ns=25
-cfbench h1max mode=h1-shared max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5200.00 p50_ns=16 p99_ns=26
-cfbench h1max mode=h1-shared max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5300.00 p50_ns=17 p99_ns=27
+cfbench h1max mode=h1-single-pinned-buffered max_connections=default default=true offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5000.00 p50_ns=14 p99_ns=24
+cfbench h1max mode=h1-single-pinned-buffered max_connections=1 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5100.00 p50_ns=15 p99_ns=25
+cfbench h1max mode=h1-single-pinned-buffered max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5200.00 p50_ns=16 p99_ns=26
+cfbench h1max mode=h1-single-pinned-buffered max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=5300.00 p50_ns=17 p99_ns=27
 EOF
 
 if validate_file "$good_sample" good-sample; then
@@ -855,7 +858,7 @@ def h1maxRow (maxConnectionsLabel defaultLabel : String) (offered iterations war
     (samples : Array Nat) (durationNanos : Nat) : String :=
   let sorted := samples.qsort (fun a b => a < b)
   let requests := iterations * offered
-  s!"cfbench h1max mode=h1-shared max_connections={maxConnectionsLabel} default={defaultLabel} offered={offered} workers=1 iterations={iterations} warmup={warmup} requests={requests} req_s={formatRate requests durationNanos} p50_ns={percentile sorted 50} p99_ns={percentile sorted 99}"
+  s!"cfbench h1max mode=h1-single-pinned-buffered max_connections={maxConnectionsLabel} default={defaultLabel} offered={offered} workers=1 iterations={iterations} warmup={warmup} requests={requests} req_s={formatRate requests durationNanos} p50_ns={percentile sorted 50} p99_ns={percentile sorted 99}"
 
 structure Options where
   arm : String := ""
@@ -1033,11 +1036,7 @@ run_arm() {
 
   (cd packages/transport-leanin && timeout --kill-after=5s "${driver_timeout_seconds}s" \
     lake env lean \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run .lake/build/client-facade-bench/Driver.lean --port "$port" "$@") \
     >"$row_file" 2>"$err_file"
   driver_rc=$?
@@ -1073,23 +1072,58 @@ run_arm() {
   printf 'PASS arm %s\n' "$label"
 }
 
+check_legacy_mode_alias() {
+  local legacy_mode="$1" canonical_mode="$2"
+  local fifo="$driver_dir/legacy-$legacy_mode.fifo"
+  local log="$driver_dir/legacy-$legacy_mode.server.log"
+  local port rc
+  mkfifo "$fifo" || fail "legacy-alias $legacy_mode: mkfifo failed"
+  "$server_bin" --mode "$legacy_mode" --workers 1 <"$fifo" >"$log" 2>&1 &
+  server_pid=$!
+  exec 3>"$fifo" || fail "legacy-alias $legacy_mode: could not open FIFO writer"
+  server_fd_open=1
+  if ! port="$(wait_for_port "$server_pid" "$log")" || [ -z "$port" ]; then
+    fail "legacy-alias $legacy_mode: no PORT line within ${port_wait_seconds}s"
+  fi
+  exec 3>&-
+  server_fd_open=0
+  if ! wait_for_exit "$server_pid"; then
+    fail "legacy-alias $legacy_mode: server did not exit within ${exit_wait_seconds}s after stdin EOF"
+  fi
+  wait "$server_pid" 2>/dev/null
+  rc=$?
+  server_pid=""
+  if [ "$rc" -ne 0 ]; then
+    fail "legacy-alias $legacy_mode: server exited $rc after stdin EOF"
+  fi
+  if ! grep -q "^serve-carrier mode=$canonical_mode " "$log" ||
+    grep -q "^serve-carrier mode=$legacy_mode " "$log"; then
+    fail "legacy-alias $legacy_mode: did not emit canonical serve-carrier mode=$canonical_mode"
+  fi
+  rm -f "$fifo"
+  printf 'PASS legacy-alias %s -> %s\n' "$legacy_mode" "$canonical_mode"
+}
+
 timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || fail "date -u failed"
 load_before="$(loadavg_three)"
 if ! [[ "$load_before" =~ ^[0-9]+(\.[0-9]+)?(,[0-9]+(\.[0-9]+)?){2}$ ]]; then
   fail "/proc/loadavg before the arms is not three nonnegative decimals: '$load_before'"
 fi
 
-run_arm "handshake-1" "h2-serve" --arm handshake --workers 1
-run_arm "handshake-2" "h2-serve" --arm handshake --workers 2
-run_arm "handshake-4" "h2-serve" --arm handshake --workers 4
-run_arm "stream-1" "h2-serve" --arm stream --concurrency 1
-run_arm "stream-8" "h2-serve" --arm stream --concurrency 8
-run_arm "stream-32" "h2-serve" --arm stream --concurrency 32
-run_arm "backpressure-8" "h1-shared" --arm backpressure --concurrency 8
-run_arm "h1max-default" "h1-shared" --arm h1max --max-connections default --concurrency 8
-run_arm "h1max-1" "h1-shared" --arm h1max --max-connections 1 --concurrency 8
-run_arm "h1max-2" "h1-shared" --arm h1max --max-connections 2 --concurrency 8
-run_arm "h1max-4" "h1-shared" --arm h1max --max-connections 4 --concurrency 8
+check_legacy_mode_alias "h2-serve" "h2-carrier-group-pinned-streaming"
+check_legacy_mode_alias "h1-shared" "h1-single-pinned-buffered"
+
+run_arm "handshake-1" "h2-carrier-group-pinned-streaming" --arm handshake --workers 1
+run_arm "handshake-2" "h2-carrier-group-pinned-streaming" --arm handshake --workers 2
+run_arm "handshake-4" "h2-carrier-group-pinned-streaming" --arm handshake --workers 4
+run_arm "stream-1" "h2-carrier-group-pinned-streaming" --arm stream --concurrency 1
+run_arm "stream-8" "h2-carrier-group-pinned-streaming" --arm stream --concurrency 8
+run_arm "stream-32" "h2-carrier-group-pinned-streaming" --arm stream --concurrency 32
+run_arm "backpressure-8" "h1-single-pinned-buffered" --arm backpressure --concurrency 8
+run_arm "h1max-default" "h1-single-pinned-buffered" --arm h1max --max-connections default --concurrency 8
+run_arm "h1max-1" "h1-single-pinned-buffered" --arm h1max --max-connections 1 --concurrency 8
+run_arm "h1max-2" "h1-single-pinned-buffered" --arm h1max --max-connections 2 --concurrency 8
+run_arm "h1max-4" "h1-single-pinned-buffered" --arm h1max --max-connections 4 --concurrency 8
 
 load_after="$(loadavg_three)"
 if ! [[ "$load_after" =~ ^[0-9]+(\.[0-9]+)?(,[0-9]+(\.[0-9]+)?){2}$ ]]; then

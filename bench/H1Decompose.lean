@@ -1,14 +1,16 @@
 /-
   HTTP/1.1 serving-cost decomposition instrument.
 
-  Actor: a benchmark driver that starts `bench-serving --mode h1-shared` with piped stdin
+  Actor: a benchmark driver that starts `bench-serving --mode h1-single-pinned-buffered` with
+  piped stdin
   (FIFO-held), reads its `PORT <n>` line, invokes this executable with `--port <n>`, and closes the
   peer's stdin to end the run.
 
   Boundary: the executable's stdout (keyed `h1-decomp-meta ...`, one `h1-decomp validation ...` line
   per component row, `h1-decomp component ...`, `h1-decomp cycle ...`, and
   `h1-decomp remainder ...` lines), its exit status, and the loopback TCP connections it opens: the
-  warm keep-alive client connection to the `h1-shared` peer and the per-pass loopback pair the
+  warm keep-alive client connection to the `h1-single-pinned-buffered` peer and the per-pass
+  loopback pair the
   `socket-write` row writes to.
 
   Measurement construction: four component rows, one op covering one request cycle's work in that
@@ -1018,8 +1020,8 @@ def run (options : Options) : IO UInt32 := do
   IO.println s!"h1-decomp-meta rows={rowNames}"
   IO.println s!"h1-decomp-meta passes={passes} iterations={componentIterations}"
   IO.println s!"h1-decomp-meta warmup={cycleWarmup}"
-  IO.println "h1-decomp-meta cycle=warm loopback keep-alive connection to h1-shared peer: sequential one outstanding request at a time; connection accept/connect and warmup requests excluded; ns/op is mean per-request duration, p50/p99 nearest-rank"
-  IO.println "h1-decomp-meta peer=bench-serving --mode h1-shared (1 carrier, fixed 200-byte body)"
+  IO.println "h1-decomp-meta cycle=warm loopback keep-alive connection to h1-single-pinned-buffered peer: sequential one outstanding request at a time; connection accept/connect and warmup requests excluded; ns/op is mean per-request duration, p50/p99 nearest-rank"
+  IO.println "h1-decomp-meta peer=bench-serving --mode h1-single-pinned-buffered (1 carrier, fixed 200-byte body)"
   IO.println "h1-decomp-meta remainder=cycle ns/op minus the in-memory component rows (parse-head, handler, response-encode) from the same pass; socket-write reported alongside, not subtracted"
   IO.println "h1-decomp-meta allocations=IO.getNumHeartbeats per-thread small-object allocation event count (Lean heartbeat counter); excludes lean_alloc_object allocations and exposes no allocation bytes; no complete allocation count or proxy is claimed"
   IO.println "h1-decomp-meta caveat=these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance"

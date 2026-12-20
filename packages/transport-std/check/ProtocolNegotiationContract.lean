@@ -55,11 +55,9 @@
   wall-clock reads, sleeps, public network or TLS bridge is used.
 
   Run from the `tests/suite` Lake directory so both adapter packages and the LeanIn native
-  libraries resolve:
+  library resolve:
     lake build && lake env lean \
       --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-      --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-      --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean
 -/
 import Http.Protocol

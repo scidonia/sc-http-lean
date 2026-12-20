@@ -1,15 +1,15 @@
 /-
-  C7: the pinned `serve` route and the caller-owned `serveShared` route reuse one HTTP/1.1
+  C7: the pinned `serveH1CarrierGroupPinnedStreaming` route and the caller-owned `serveH1SinglePinnedBuffered` route reuse one HTTP/1.1
   connection for successive requests, the
   caller-owned route refuses a malformed handler Content-Length before writing, and a handler
   response that names HTTP/1.0 ends its connection instead of being kept alive.
 
-  Actor: a package consumer that owns the pinned group-carrier executor for `serve`, and the
-  caller's loop, executor, and `ServerContext` for `serveShared`, together with a
+  Actor: a package consumer that owns the pinned group-carrier executor for `serveH1CarrierGroupPinnedStreaming`, and the
+  caller's loop, executor, and `ServerContext` for `serveH1SinglePinnedBuffered`, together with a
   repository-local loopback client.
 
-  Boundary: the public `HttpServerLeanin.serve` route on its own carrier group, and the public
-  `HttpServerLeanin.serveShared` route called on the owning thread of the same
+  Boundary: the public `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` route on its own carrier group, and the public
+  `HttpServerLeanin.serveH1SinglePinnedBuffered` route called on the owning thread of the same
   `Runtime.withCarrierLoop` continuation that created its context, with a harness recorder passed
   as `onBodyFailure`. The route binds and announces its listener; the check's client runs on a
   carrier loop of its own. Every observation is of a real TCP exchange on `127.0.0.1`; no
@@ -22,7 +22,7 @@
   route binds its own listener. The route's `onBodyFailure` reporter is recorded, so a scenario
   asserts it fired for the refusals that contain their failure and stayed quiet otherwise. The
   first request of a reuse exchange is a fixed-length, non-empty `POST` whose body the handler
-  never pulls; the `serve` route must complete that body's framing and the `serveShared` route
+  never pulls; the `serveH1CarrierGroupPinnedStreaming` route must complete that body's framing and the `serveH1SinglePinnedBuffered` route
   must buffer it before dispatch, so the close of response 1 is never mistaken for the framing
   end of the request. A distinct second request follows on the same socket only after response 1
   has been parsed to its framed end. The consumer owns every client it opens: it closes the
@@ -505,18 +505,18 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
         return (Except.error (.userError "the route startup wait woke without a state")))
 
 
-/-- Serve `handler` through the public group-carrier `serve` route on a fresh executor, run the
+/-- Serve `handler` through the public group-carrier `serveH1CarrierGroupPinnedStreaming` route on a fresh executor, run the
 client program on a carrier loop and executor of its own against the published address, and
 return the client's result once the route and the client have both finished. `connections` bounds
 the route's accepts, so every check-owned connection counts once. -/
 def withPinnedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.PinnedHandler Unit)
+    (handler : HttpServerLeanin.PinnedStreamingHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serve executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -564,7 +564,7 @@ def withPinnedRoute {α : Type} (connections : Nat)
 
 /-! ## One served route on a caller-owned loop -/
 
-/-- Serve `handler` through the public `serveShared` route on the calling thread's own
+/-- Serve `handler` through the public `serveH1SinglePinnedBuffered` route on the calling thread's own
 `withCarrierLoop` loop. The route binds and announces its listener, and a dedicated IO task runs
 `client` on a carrier loop and executor of its own once that address is published. `connections`
 bounds the route's accepts, so every check-owned connection counts once; the route returns once
@@ -572,7 +572,7 @@ it has admitted that many connections, and the client's result is returned once 
 finished. The returned pair is the client's value and the per-connection body failures the route
 contained. `requestLimits` is passed to the route unchanged. -/
 def withServedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α)
     (requestLimits : HttpServerLeanin.RequestLimits := {}) :
     IO (Except IO.Error (α × Array IO.Error)) := do
@@ -633,7 +633,7 @@ def withServedRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let served : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => Announce.publish announce address) handler requestLimits
           (fun error => bodyFailures.modify fun failures => failures.push error)
       catch error => pure (.error error)
@@ -666,7 +666,7 @@ def isClientErrorSentinel (error : IO.Error) : Bool :=
   | _ => false
 
 /-- The response the sentinel check's handler would serve if a request reached it. -/
-def sentinelHandler : HttpServerLeanin.PinnedHandler Unit :=
+def sentinelHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _ _ => pure { status := { code := 200 } }
 
 /-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/
@@ -1008,11 +1008,11 @@ def checkRouteOutcomes (scenario : String)
         pure false
   pure (firstOk && secondOk && requestCloseOk && handlerCloseOk && detectorOk)
 
-/-! ## C7a — the pinned `serve` route reuses one connection -/
+/-! ## C7a — the pinned `serveH1CarrierGroupPinnedStreaming` route reuses one connection -/
 
 def runC7a : IO Bool := do
   let responses ← buildRouteResponses c7aCases
-  let handler : HttpServerLeanin.PinnedHandler Unit :=
+  let handler : HttpServerLeanin.PinnedStreamingHandler Unit :=
     fun _context request =>
       match lookupResponse responses request.head.target with
       | some response => pure response
@@ -1025,11 +1025,11 @@ def runC7a : IO Bool := do
   | .ok outcomes =>
       checkRouteOutcomes "C7a" responses c7aCases outcomes
 
-/-! ## C7b — the caller-owned `serveShared` route reuses one connection -/
+/-! ## C7b — the caller-owned `serveH1SinglePinnedBuffered` route reuses one connection -/
 
 def runC7b : IO Bool := do
   let responses ← buildRouteResponses c7bCases
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       match lookupResponse responses request.head.target with
       | some response => pure response
@@ -1179,7 +1179,7 @@ def checkC7cValidControl (kind : String) (target : String)
 
 def runC7c : IO Bool := do
   let responses ← buildC7cResponses
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       match lookupResponse responses request.head.target with
       | some response => pure response
@@ -1298,7 +1298,7 @@ def checkVersionCloseControl (scenario : String) (response : Http.Server.Respons
 
 def runC7dServe : IO Bool := do
   let response := c7dResponse c7dServeTarget
-  let handler : HttpServerLeanin.PinnedHandler Unit :=
+  let handler : HttpServerLeanin.PinnedStreamingHandler Unit :=
     fun _context request =>
       if request.head.target == c7dServeTarget then pure response
       else pure { status := { code := 404 } }
@@ -1312,7 +1312,7 @@ def runC7dServe : IO Bool := do
 
 def runC7dShared : IO Bool := do
   let response := c7dResponse c7dSharedTarget
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       if request.head.target == c7dSharedTarget then pure response
       else pure { status := { code := 404 } }
@@ -1503,7 +1503,7 @@ def checkC7eNoFraming (responses : List (String × Http.Server.Response))
 
 def runC7e : IO Bool := do
   let responses ← buildC7eResponses
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       match lookupResponse responses request.head.target with
       | some response => pure response

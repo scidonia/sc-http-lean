@@ -47,7 +47,7 @@ The package depends on the root `http` package and pins the shared TLS session t
 
 ```lean
 require http from "../.."
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The `sc_tls` dependency provides the shared session and its OpenSSL bridge. TLS verification is
@@ -231,6 +231,31 @@ idempotent, closes any retained connection, returns a non-clean close as `some (
 and marks the client closed so later runs return `Failure.transport .closed` before any connection
 or write. `Client.newPerWorker` returns `.error .perWorkerUnsupported` before opening a socket.
 
+The focused client performance harness `bench/scripts/run-client-perf.sh` includes one
+`TransportStd.Client` arm, `std-standalone`: standalone HTTP/1.1 only (`workers=1`,
+`max_connections=1`, `m=1`, one serialized reusable connection with offered concurrency serialized
+behind it) over the `bodyless`, `small`, `upload`, `handshake` (cold/reuse), and `backpressure`
+workloads. `streaming`, `duplex`, and `subscription` are not applicable to this surface (no
+streaming, duplex, subscription, or source-body route) and the harness emits no row for them. Its
+focused shape contract is:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
+```
+
+Construction, workloads, commands, limits, and the pending canonical reference-instance baseline
+are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The final v0.26.0
+workstation development-loop verification at LeanIn `v0.26.1` is recorded under **Final v0.26.0
+workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows
+remain pending.
+
+The client scaling harness `bench/scripts/run-client-scaling.sh` records the `std-standalone`
+timing rows through the investigation harness alongside LeanIn, Node cluster, and hyper parity
+rows; construction, commands, and workstation rows are in `docs/PERFORMANCE.md` under **Client
+scaling and cluster anchors (LeanIn v0.26.1)**. The final v0.26.0 workstation development-loop
+rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn
+v0.26.1)**; canonical reference-instance rows remain pending.
+
 ## Streaming and event order
 
 The engine emits the final response head first, then body chunks, the trailer section, and
@@ -379,7 +404,7 @@ nix develop "path:$PWD" -c bash -c '
 The protocol negotiation contract `check/ProtocolNegotiationContract.lean` is a standalone Lean
 file with no `lake_exe` target; it imports both `TransportStd.Negotiation` and
 `TransportLeanin.Negotiation`, so it runs through `lake env lean --run` from the `tests/suite` Lake
-environment with the three LeanIn dynamic libraries loaded. It prints one `PASS <id>: ...` or
+environment with the self-contained LeanIn `libleanin_LeanIn.so` loaded. It prints one `PASS <id>: ...` or
 `FAIL <id>: ...` line per row and exits nonzero on failure; `cc` must be on `PATH` to compile the
 loopback peer. PN1–PN2 pin the pure `Http.Protocol`
 decision table and this adapter's defaults, capabilities, `plan`, and `configure` rows; PN3–PN6
@@ -392,7 +417,7 @@ directory under `packages/transport-std/.lake/build/protocol-negotiation-contrac
 that peer directory afterwards.
 
 ```bash
-nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
 ```
 
 The standalone client contract `check/ClientStandaloneContract.lean` is a standalone Lean file with

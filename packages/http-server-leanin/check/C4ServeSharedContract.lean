@@ -1,10 +1,10 @@
 /-
-  C4: the package-local `serveShared` route forwards its handler's response to a real client.
+  C4: the package-local `serveH1SinglePinnedBuffered` route forwards its handler's response to a real client.
 
   Actor: a consumer of `http-server-leanin` that owns a `ServerContext` and the caller thread's
   runtime loop.
 
-  Boundary: the public `HttpServerLeanin.serveShared` route, called on the owning thread of the
+  Boundary: the public `HttpServerLeanin.serveH1SinglePinnedBuffered` route, called on the owning thread of the
   caller's `Runtime.withCarrierLoop` continuation, with a harness recorder passed as
   `onBodyFailure`. The check passes `loopback 0`, the route binds that address and announces the
   bound one; one ordinary exchange crosses the announced address.
@@ -14,7 +14,7 @@
   context carries it; the handler never uses it. The handler returns a response with status 207
   whose body source is a finite, in-memory, one-piece source carrying the exact bytes
   `C4-shared-handler-result`. The consumer calls
-  `HttpServerLeanin.serveShared context address (some 1) announce handler {}
+  `HttpServerLeanin.serveH1SinglePinnedBuffered context address (some 1) announce handler {}
   (onBodyFailure := recorder)`; the client task runs once `announce` publishes the bound address.
   Each scenario asserts the recorder's contents: none for the all-success exchange, and the exact
   count of contained refusals otherwise.
@@ -257,7 +257,7 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
       | none =>
         return (Except.error (.userError "the route startup wait woke without a state")))
 
-/-- Serve `handler` through the public `serveShared` route on the calling thread's own
+/-- Serve `handler` through the public `serveH1SinglePinnedBuffered` route on the calling thread's own
 `withCarrierLoop` loop. The route binds and announces its listener, and a dedicated IO task runs
 `client` on a carrier loop and executor of its own once that address is published. `connections`
 bounds the route's accepts, so every check-owned connection counts once; the route returns once
@@ -265,7 +265,7 @@ it has admitted that many connections, and the client's result is returned once 
 finished. The returned pair is the client's value and the per-connection body failures the route
 contained. -/
 def withServedSharedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error (α × Array IO.Error)) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -325,7 +325,7 @@ def withServedSharedRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let served : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => Announce.publish announce address) handler {}
           (fun error => bodyFailures.modify fun failures => failures.push error)
       catch error => pure (.error error)
@@ -346,7 +346,7 @@ def withServedSharedRoute {α : Type} (connections : Nat)
 
 /-! ## One shared route for the response-status policy
 
-  The status cases below serve several fixed responses through the same public `serveShared`
+  The status cases below serve several fixed responses through the same public `serveH1SinglePinnedBuffered`
   route on one caller-owned loop and executor, so each assertive control and each refused result
   is observed under identical conditions. The context's clock is the harness clock and the pool's
   instant is fixed, so no assertion reads a wall clock. -/
@@ -376,7 +376,7 @@ def runCheck : IO Bool := do
     { length := some handlerBody.size, openReader := onePieceReader handlerBody }
   let handlerResponse : Http.Server.Response :=
     { status := { code := 207 }, body := some bodySource }
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context _request => pure handlerResponse
   -- The bytes the handler's own body source yields, not a retyped literal.
   let expectedBody ← drainSource bodySource
@@ -519,7 +519,7 @@ def declaredLengthHeader (length : Nat) :
 
 /-- The control result carries the marker with the source's computed length; the 205 results
 carry the same source under an absent, zero, and nonzero declared length. -/
-def bodylessHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+def bodylessHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
   fun _context request =>
     if request.head.target == bodylessControlTarget then
       pure { status := { code := 200 }, body := some markerSource }
@@ -638,7 +638,7 @@ def informationalSource : BodySource := finiteSource informationalControlBody
 
 /-- The core handler returns one final response: the control is a normal 200, and the two
 informational results are the statuses whose heads the route must never commit. -/
-def informationalHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+def informationalHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
   fun _context request =>
     if request.head.target == informationalControlTarget then
       pure { status := { code := 200 }, body := some informationalSource }

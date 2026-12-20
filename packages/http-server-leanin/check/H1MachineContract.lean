@@ -5,7 +5,7 @@
 
   Actor: a Lean caller driving the public `HttpServerLeanin.H1.serveConn` route on a
   caller-owned loop with a non-swept `HarnessClock` and a caller-supplied `StreamHandler`, and
-  a Lean caller driving the public `HttpServerLeanin.serveShared` route with a scripted
+  a Lean caller driving the public `HttpServerLeanin.serveH1SinglePinnedBuffered` route with a scripted
   throwing response body source.
 
   Boundary: the scheduled-branch outcomes at the public H1 route — deadline expiry closes the
@@ -24,7 +24,7 @@
   stall deadline with no request bytes; the bytes row sends one complete request after the
   deadline is armed; the eof row shuts down the client's write side after the deadline is
   armed. The capture row sends a control request and then the throwing request on two
-  connections through `HttpServerLeanin.serveShared`.
+  connections through `HttpServerLeanin.serveH1SinglePinnedBuffered`.
 
   Then: expiry leaves zero response bytes and one clock fire; bytes yield the handler's
   returned status and body; eof leaves zero response bytes; the capture row's control
@@ -398,7 +398,7 @@ def throwingSource (log : Log) (error : IO.Error) : BodySource :=
 /-- The buffered route's handler: the control target answers with the finite control source;
 the throw target answers with the throwing source. -/
 def captureHandler (controlSource throwingBodySource : BodySource) :
-    HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
   fun _context request => do
     if request.head.target == controlTarget then
       pure { status := { code := 200 }, body := some controlSource }
@@ -488,7 +488,7 @@ def runCaptureRow :
         catch error =>
           clientErrorRef.set (some (toString error))) _root_.Task.Priority.dedicated
     let served : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some 2)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some 2)
           (fun address _ => Announce.publish announce address) handler {}
           (fun error => do
             record log ("route-onBodyFailure:" ++ errorTag error)

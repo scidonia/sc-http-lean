@@ -1,12 +1,12 @@
 /-
-  C1: the pinned `serve` route delivers the request body to a consumer-owned `PinnedHandler`
+  C1: the pinned `serveH1CarrierGroupPinnedStreaming` route delivers the request body to a consumer-owned `PinnedStreamingHandler`
   on the accepting carrier's owner lane, and the handler can answer from exactly the bytes it
   pulled.
 
-  Actor: a package consumer that supplies its own application context and a `PinnedHandler`, and
+  Actor: a package consumer that supplies its own application context and a `PinnedStreamingHandler`, and
   a local loopback HTTP client.
 
-  Boundary: the public group-carrier `HttpServerLeanin.serve` route plus the parsed TCP response
+  Boundary: the public group-carrier `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` route plus the parsed TCP response
   the client reads.
 
   Given: one executor and the route's own carrier group bound on `127.0.0.1` at an ephemeral
@@ -130,7 +130,7 @@ def expectedStatus : Http.Status := { code := 202 }
 /-- The pinned handler: pull the request body through `.end`, build a finite in-memory status-202
 source from exactly those bytes, and record the exact source it returns. -/
 def pinnedHandler (returnedSource : IO.Ref (Option BodySource)) :
-    HttpServerLeanin.PinnedHandler AppContext :=
+    HttpServerLeanin.PinnedStreamingHandler AppContext :=
   fun _context request => do
     let body ← drainRequest request
     let source : BodySource :=
@@ -224,7 +224,7 @@ def runCheck : IO Bool := do
   -- runs to completion when its one accepted connection has drained.
   let server ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serve executor context 1 (LeanIn.Runtime.loopback 0)
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor context 1 (LeanIn.Runtime.loopback 0)
           (pinnedHandler returnedSource) (forceHandoff := true) (count? := some 1)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -287,7 +287,7 @@ def handlerErrorTarget : String := "/c1-handler-error"
 
 /-- The supplied handler: the control target answers a normal 204 with no body, the error target
 raises the fixed message before returning, and any other target is unexpected. -/
-def characterizationHandler : HttpServerLeanin.PinnedHandler AppContext :=
+def characterizationHandler : HttpServerLeanin.PinnedStreamingHandler AppContext :=
   fun _context request => do
     if request.head.target == controlTarget then
       pure { status := { code := 204 }, body := none }
@@ -324,7 +324,7 @@ def runHandlerErrorCharacterization : IO Bool := do
   -- is a task failure distinct from the handler error the route reports in its own result.
   let server ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serve executor context 1 (LeanIn.Runtime.loopback 0)
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor context 1 (LeanIn.Runtime.loopback 0)
           characterizationHandler (forceHandoff := true) (count? := some 2)
           (announce := fun address _ => Announce.publish announce address)
       pure outcome)

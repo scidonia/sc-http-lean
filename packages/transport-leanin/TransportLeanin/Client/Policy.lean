@@ -194,9 +194,16 @@ def observeRequestBody (request : Request) (started : IO.Ref Bool) : Request :=
   | some source => { request with bodySource := some (observedBodySource source started) }
   | none => request
 
+private def observeRequestBody? (request : Request)
+    (bodyStarted? : Option (IO.Ref Bool)) : Request :=
+  match bodyStarted? with
+  | some started => observeRequestBody request started
+  | none => request
+
 private partial def sendBufferedWithRetry (settings : PolicySettings)
     (send : Request → Nat → LeanIn.Task.Async (Except Error Response))
-    (hop : Nat) (base : Request) (limit : Nat) (bodyStarted : IO.Ref Bool) :
+    (hop : Nat) (base : Request) (limit : Nat)
+    (bodyStarted? : Option (IO.Ref Bool)) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) (Response × Request)) := do
   if settings.retry.maxAttempts == 0 then
     pure (.error .invalidRetryBudget)
@@ -214,7 +221,10 @@ private partial def sendBufferedWithRetry (settings : PolicySettings)
               | .error error => pure (.error (.transport error))
               | .ok response => pure (.ok (response, signed))
           | fuel + 1 => do
-              let started ← LeanIn.Task.Async.ofIO bodyStarted.get
+              let started ←
+                match bodyStarted? with
+                | some bodyStarted => LeanIn.Task.Async.ofIO bodyStarted.get
+                | none => pure false
               let failed : Http.Policy.Retry.Attempt Nat :=
                 match outcome with
                 | .error error =>
@@ -234,17 +244,17 @@ private partial def sendBufferedWithRetry (settings : PolicySettings)
                   match ← signAttempt settings hop (attempt + 1) base with
                   | .error signerFailure => pure (.error (.signer signerFailure))
                   | .ok nextSigned => do
-                      let nextRequest := observeRequestBody nextSigned bodyStarted
+                      let nextRequest := observeRequestBody? nextSigned bodyStarted?
                       let next ← send nextRequest limit
                       go (attempt + 1) fuel nextSigned next
-        let firstRequest := observeRequestBody signedFirst bodyStarted
+        let firstRequest := observeRequestBody? signedFirst bodyStarted?
         let first ← send firstRequest limit
         go 1 settings.retry.maxAttempts signedFirst first
 
 private partial def followBuffered (settings : PolicySettings)
     (send : Request → Nat → LeanIn.Task.Async (Except Error Response))
     (signed base : Request) (limit : Nat) (hops remaining : Nat) (response : Response)
-    (bodyStarted : IO.Ref Bool) :
+    (bodyStarted? : Option (IO.Ref Bool)) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
   match resolveRedirectStep settings base response hops with
   | .notFollowable => pure (.ok response)
@@ -254,7 +264,10 @@ private partial def followBuffered (settings : PolicySettings)
       match decision with
       | .notFollowed _ => pure (.ok response)
       | .follow next => do
-          let sourceStarted ← LeanIn.Task.Async.ofIO bodyStarted.get
+          let sourceStarted ←
+            match bodyStarted? with
+            | some bodyStarted => LeanIn.Task.Async.ofIO bodyStarted.get
+            | none => pure false
           let retainsStartedSource := next.request.bodySource.isSome && sourceStarted
           if retainsStartedSource then
             pure (.ok response)
@@ -262,13 +275,18 @@ private partial def followBuffered (settings : PolicySettings)
             match remaining with
             | 0 => pure (.ok response)
             | remaining + 1 => do
-                let nextStarted ← LeanIn.Task.Async.ofIO (IO.mkRef false)
+                let nextStarted? : Option (IO.Ref Bool) ←
+                  match next.request.bodySource with
+                  | some _ => do
+                      let started ← LeanIn.Task.Async.ofIO (IO.mkRef false)
+                      pure (some started)
+                  | none => pure none
                 match ← sendBufferedWithRetry settings send next.followed next.request limit
-                    nextStarted with
+                    nextStarted? with
                 | .error failure => pure (.error failure)
                 | .ok (nextResponse, nextSigned) =>
                     followBuffered settings send nextSigned next.request limit
-                      next.followed remaining nextResponse nextStarted
+                      next.followed remaining nextResponse nextStarted?
 
 /-- Run one request with the configured profile, signer, retry and redirect policy and the
 bounded response-body limit. The `send` callback performs a single attempt for the request's
@@ -284,11 +302,16 @@ def runBuffered (settings : PolicySettings)
     match Http.Client.prepareBaseRequest settings.profile request with
     | .error signerFailure => pure (.error (.signer signerFailure))
     | .ok base => do
-        let bodyStarted ← LeanIn.Task.Async.ofIO (IO.mkRef false)
-        match ← sendBufferedWithRetry settings send 0 base settings.maxBodyBytes bodyStarted with
+        let bodyStarted? : Option (IO.Ref Bool) ←
+          match base.bodySource with
+          | some _ =>
+              let started ← LeanIn.Task.Async.ofIO (IO.mkRef false)
+              pure (some started)
+          | none => pure none
+        match ← sendBufferedWithRetry settings send 0 base settings.maxBodyBytes bodyStarted? with
         | .error failure => pure (.error failure)
         | .ok (response, signed) =>
             followBuffered settings send signed base settings.maxBodyBytes 0
-              settings.redirectLimits.maxRedirects response bodyStarted
+              settings.redirectLimits.maxRedirects response bodyStarted?
 
 end TransportLeanin.Client.Internal

@@ -1,7 +1,8 @@
 /-
   WebSocket echo and throughput benchmark over the pinned upgrade route.
 
-  Actor: a benchmark driver that starts `bench-serving --mode ws-serve` and the raw TCP octet
+  Actor: a benchmark driver that starts
+  `bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` and the raw TCP octet
   echo peer `ws-ceiling-peer`, reads both announced ports, invokes this executable with
   `--port <n> --ceiling-port <n>`, and closes the serving peer's stdin to end the run.
 
@@ -856,7 +857,7 @@ def measureArm (options : Options) (round : Nat) (arm : Arm) : IO Unit := do
           (messagePassProgram kind options.port size options.warmup options.messages)
       let loadAfter ← readLoadField
       printLine
-        s!"wsbench echo arm={arm.name} round={round} size={size} messages={result.messages} msgs_s={formatRate result.messages result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos} load_before={loadBefore} load_after={loadAfter} peer=ws-serve"
+        s!"wsbench echo arm={arm.name} round={round} size={size} messages={result.messages} msgs_s={formatRate result.messages result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos} load_before={loadBefore} load_after={loadAfter} peer=h1-carrier-group-pinned-streaming-upgrade"
   | .concurrent kind size =>
       let result ←
         runBoundedConcurrentProgram label passTimeoutMs options.workers
@@ -864,14 +865,14 @@ def measureArm (options : Options) (round : Nat) (arm : Arm) : IO Unit := do
             options.messages options.connections options.inFlight)
       let loadAfter ← readLoadField
       printLine
-        s!"wsbench concurrent arm={arm.name} round={round} size={size} connections={options.connections} in_flight={options.inFlight} messages={result.messages} msgs_s={formatRate result.messages result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos} load_before={loadBefore} load_after={loadAfter} peer=ws-serve"
+        s!"wsbench concurrent arm={arm.name} round={round} size={size} connections={options.connections} in_flight={options.inFlight} messages={result.messages} msgs_s={formatRate result.messages result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos} load_before={loadBefore} load_after={loadAfter} peer=h1-carrier-group-pinned-streaming-upgrade"
   | .socket size =>
       let result ←
         runBoundedProgram label passTimeoutMs
           (socketPassProgram options.port size options.warmup options.messages)
       let loadAfter ← readLoadField
       printLine
-        s!"wsbench socket arm={arm.name} round={round} size={size} messages={result.messages} msgs_s={formatRate result.messages result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos} load_before={loadBefore} load_after={loadAfter} peer=ws-serve"
+        s!"wsbench socket arm={arm.name} round={round} size={size} messages={result.messages} msgs_s={formatRate result.messages result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos} load_before={loadBefore} load_after={loadAfter} peer=h1-carrier-group-pinned-streaming-upgrade"
   | .ceiling size =>
       let result ←
         runBoundedProgram label passTimeoutMs
@@ -897,7 +898,7 @@ def run (options : Options) : IO UInt32 := do
   printLine s!"wsbench-meta nproc={nproc}"
   printLine s!"wsbench-meta cpu_model={cpuModel}"
   printLine s!"wsbench-meta governor={governor}"
-  printLine "wsbench-meta peer=bench-serving --mode ws-serve"
+  printLine "wsbench-meta peer=bench-serving --mode h1-carrier-group-pinned-streaming-upgrade"
   printLine "wsbench-meta ceiling_peer=ws-ceiling-peer raw TCP octet echo on 127.0.0.1"
   printLine "wsbench-meta transport_modes=pinned ordinary"
   printLine s!"wsbench-meta sizes={sizesText}"

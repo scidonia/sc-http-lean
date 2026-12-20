@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Focused scaling driver for the carrier-group H1 and H2 serving arms.
+# Focused scaling driver for the H1 and H2 serving arms (carrier-group and single-topology).
 #
 # Actor: a caller running this driver from the repository root through the dev shell. The
 # driver builds bench-serving once and launches the built binary directly for one fresh
@@ -8,20 +8,42 @@
 # h2load's raw output and exit status, the raw h2load files and metadata written under --out,
 # and this driver's stdout and exit status. Nothing inside the routes or runtime is reached.
 #
-# Fixed arms (declared order):
-#   h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
-#   h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
-# Arm mapping (carrier-group: n workers = n carriers = n acceptors, one per carrier/worker):
-#   h1-shared-n -> bench-serving --mode h1-shared-group --workers n -> route serveSharedGroup
+# Fixed arms (declared order, 17 total):
+#   h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2
+#   h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8
+#   h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2
+#   h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8
+#   h1-single-queued-buffered-1 h1-single-queued-buffered-2
+#   h1-single-queued-buffered-4 h1-single-queued-buffered-8
+#   h1-single-pinned-streaming-1
+#   h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2
+#   h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8
+# Arm mapping (carrier-group arms: n workers = n carriers = n acceptors, one per carrier/worker;
+# h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool
+# workers; h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that
+# loop):
+#   h1-carrier-group-queued-buffered-n -> bench-serving --mode h1-carrier-group-queued-buffered --workers n
+#                  -> route serveH1CarrierGroupQueuedBuffered
 #                  topology=carrier-group placement=queued handler_contract=buffered protocol=h1
-#   h2-shared-n -> bench-serving --mode h2-shared --workers n -> route serveH2Inline
+#   h1-carrier-group-pinned-buffered-n -> bench-serving --mode h1-carrier-group-pinned-buffered --workers n
+#                  -> route serveH1CarrierGroupPinnedBuffered
+#                  topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
+#   h1-single-queued-buffered-n -> bench-serving --mode h1-single-queued-buffered --workers n
+#                  -> route serveH1SingleQueuedBuffered
+#                  topology=single placement=queued handler_contract=buffered protocol=h1
+#   h1-single-pinned-streaming-1 -> bench-serving --mode h1-single-pinned-streaming --workers 1
+#                  -> route serveH1SinglePinnedStreaming
+#                  topology=single placement=pinned handler_contract=streaming protocol=h1
+#   h2-carrier-group-pinned-streaming-inline-n -> bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n
+#                  -> route serveH2CarrierGroupPinnedStreamingInline
 #                  topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 #
-# The driver measures only these carrier-group shapes; the single shapes (`serveShared`:
-# single / pinned / buffered / h1, `serveH2Shared`: single / pinned / streaming / h2) and an
-# owner-pinned carrier-group buffered h1 shape are not arms of this driver.
+# Legacy arm tokens (h1-shared-n, h1-pinned-buffered-n, h1-single-queued-n, h1-single-pinned-1,
+# h2-shared-n) are accepted as deprecated input aliases and map to the same canonical arms.
+# The driver measures these carrier-group and single-topology shapes; the historical single
+# shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver.
 #
-# Each round runs all eight arms; odd rounds run the declared order, even rounds the exact
+# Each round runs all seventeen arms; odd rounds run the declared order, even rounds the exact
 # reverse order. Every run uses one h2load duration-mode invocation with a same-process
 # discard warmup (--warm-up-time) and fixed measured window (-D): h1 arms use
 # `--h1 -c <clients> -D <measure> --warm-up-time=<warmup>`, h2 arms use
@@ -37,6 +59,15 @@
 # `server_connections` is the sum of the server's observed accepted-connection rows.
 # Raw topology and thread-environment outputs are written to <out>/metadata.txt.
 #
+# Paired mode (`--server-a` and `--server-b` together): the driver skips the bench-serving
+# build, validates the two supplied binaries, and runs each selected arm with one fresh server
+# process per (arm, side, round) under the same h2load duration-mode construction. Odd rounds
+# run side A then side B; even rounds run side B then side A. Odd rounds run the selected arms in
+# the order given (the declared arm order when --arms is absent); even rounds run the exact
+# reverse. Paired rows are `scaling-pair` (carrying side=A|B), connection rows carry side, raw
+# files are named <out>/<arm>-<side>-r<round>.txt, and paired server/git/LeanIn facts are
+# recorded as extra `scaling-meta` keys.
+#
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh
 # Short-window local dry-run:
@@ -44,13 +75,31 @@
 #     --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out /tmp/shared-scaling-dry
 set -u
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8)
 rounds=5
 warmup_seconds=2
 measure_seconds=10
 clients=4
 h2_streams=8
 out_dir="bench/results/shared-scaling"
+
+server_a=""
+server_b=""
+server_a_set=0
+server_b_set=0
+arms_csv=""
+arms_set=0
+git_head_a=""
+git_head_b=""
+git_head_a_set=0
+git_head_b_set=0
+leanin_a="unknown"
+leanin_b="unknown"
+leanin_a_set=0
+leanin_b_set=0
+paired_mode=0
+selected_arms=()
+server_bin=""
 
 wait_tick_seconds=0.1
 port_wait_seconds=60
@@ -67,22 +116,31 @@ usage() {
   cat <<'EOF'
 usage: bash bench/scripts/run-shared-scaling.sh [OPTIONS]
 
-Focused scaling driver for the carrier-group H1 and H2 arms. Run from the repository root
-through the dev shell. The driver builds bench-serving once and launches the built binary
-directly.
+Focused scaling driver for the H1 and H2 arms (carrier-group and single-topology). Run from the
+repository root through the dev shell. The driver builds bench-serving once and launches the
+built binary directly.
 
-Fixed arms (declared order):
-  h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
-  h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
+Fixed arms (declared order, 17 total):
+  h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8
+  h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8
+  h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8
+  h1-single-pinned-streaming-1
+  h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8
 
-Arm mapping (carrier-group: n workers = n carriers = n acceptors, one per carrier/worker):
-  h1-shared-n  -> bench-serving --mode h1-shared-group --workers n -> route=serveSharedGroup
-                  topology=carrier-group placement=queued handler_contract=buffered protocol=h1
-  h2-shared-n  -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline
-                  topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
+Arm mapping (carrier-group arms: n workers = n carriers = n acceptors, one per carrier/worker;
+h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool
+workers; h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that
+loop):
+  h1-carrier-group-queued-buffered-n -> bench-serving --mode h1-carrier-group-queued-buffered --workers n -> route=serveH1CarrierGroupQueuedBuffered topology=carrier-group placement=queued handler_contract=buffered protocol=h1
+  h1-carrier-group-pinned-buffered-n -> bench-serving --mode h1-carrier-group-pinned-buffered --workers n -> route=serveH1CarrierGroupPinnedBuffered topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
+  h1-single-queued-buffered-n -> bench-serving --mode h1-single-queued-buffered --workers n -> route=serveH1SingleQueuedBuffered topology=single placement=queued handler_contract=buffered protocol=h1
+  h1-single-pinned-streaming-1 -> bench-serving --mode h1-single-pinned-streaming --workers 1 -> route=serveH1SinglePinnedStreaming topology=single placement=pinned handler_contract=streaming protocol=h1
+  h2-carrier-group-pinned-streaming-inline-n -> bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n -> route=serveH2CarrierGroupPinnedStreamingInline topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 
-Only these carrier-group shapes are measured; the single shapes (serveShared, serveH2Shared) and
-an owner-pinned carrier-group buffered h1 shape are not arms of this driver.
+Only these carrier-group and single-topology shapes are measured; the historical single shapes
+(serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver.
+Legacy arm tokens (h1-shared-n, h1-pinned-buffered-n, h1-single-queued-n, h1-single-pinned-1,
+h2-shared-n) are accepted as deprecated input aliases.
 
 Alternation: odd rounds run the declared arm order; even rounds run the exact reverse order.
 
@@ -94,6 +152,23 @@ Options (positive integers unless noted):
   --h2-streams N       h2load concurrent streams per h2 client (default: 8)
   --out DIR            output directory (default: bench/results/shared-scaling)
   -h, --help           print this usage and exit
+
+Paired mode options (every paired option requires both --server-a and --server-b; using any
+paired option without both binaries is rejected):
+  --server-a PATH      server binary for side A (paired mode; skips the bench-serving build)
+  --server-b PATH      server binary for side B (paired mode; skips the bench-serving build)
+  --arms CSV           comma-separated declared arm subset, no empty entries or duplicates
+                       (default: all declared arms)
+  --git-head-a REV     git revision recorded for side A (default: git rev-parse --short HEAD)
+  --git-head-b REV     git revision recorded for side B (default: git rev-parse --short HEAD)
+  --leanin-a REV       LeanIn revision recorded for side A (default: unknown)
+  --leanin-b REV       LeanIn revision recorded for side B (default: unknown)
+
+Paired mode runs a fresh server process per (arm, side, round) with FIFO-held stdin, writes
+`scaling-pair` rows carrying side=A|B, emits `scaling-connection` rows carrying side, and names
+raw h2load files <out>/<arm>-<side>-r<round>.txt. Odd rounds run side A then side B and the
+selected arms in the order given (the declared arm order when --arms is absent); even rounds run
+side B then side A and the exact reverse arm order.
 EOF
 }
 
@@ -130,6 +205,18 @@ cleanup_current() {
 fail() {
   printf 'FAIL %s\n' "$*" >&2
   exit 1
+}
+
+canonical_arm() {
+  # $1 = canonical arm or legacy arm alias; echoes the canonical arm name.
+  case "$1" in
+  h1-shared-[0-9]*) printf 'h1-carrier-group-queued-buffered-%s\n' "${1##*-}" ;;
+  h1-pinned-buffered-[0-9]*) printf 'h1-carrier-group-pinned-buffered-%s\n' "${1##*-}" ;;
+  h1-single-queued-[0-9]*) printf 'h1-single-queued-buffered-%s\n' "${1##*-}" ;;
+  h1-single-pinned-[0-9]*) printf 'h1-single-pinned-streaming-%s\n' "${1##*-}" ;;
+  h2-shared-[0-9]*) printf 'h2-carrier-group-pinned-streaming-inline-%s\n' "${1##*-}" ;;
+  *) printf '%s\n' "$1" ;;
+  esac
 }
 
 trap 'cleanup_current' EXIT
@@ -202,6 +289,83 @@ while [ "$#" -gt 0 ]; do
     out_dir="${1#--out=}"
     shift
     ;;
+  --server-a)
+    [ "$#" -ge 2 ] || fail "--server-a expects a path"
+    server_a="$2"
+    server_a_set=1
+    shift 2
+    ;;
+  --server-a=*)
+    server_a="${1#--server-a=}"
+    server_a_set=1
+    shift
+    ;;
+  --server-b)
+    [ "$#" -ge 2 ] || fail "--server-b expects a path"
+    server_b="$2"
+    server_b_set=1
+    shift 2
+    ;;
+  --server-b=*)
+    server_b="${1#--server-b=}"
+    server_b_set=1
+    shift
+    ;;
+  --arms)
+    [ "$#" -ge 2 ] || fail "--arms expects a comma-separated arm list"
+    arms_csv="$2"
+    arms_set=1
+    shift 2
+    ;;
+  --arms=*)
+    arms_csv="${1#--arms=}"
+    arms_set=1
+    shift
+    ;;
+  --git-head-a)
+    [ "$#" -ge 2 ] || fail "--git-head-a expects a revision"
+    git_head_a="$2"
+    git_head_a_set=1
+    shift 2
+    ;;
+  --git-head-a=*)
+    git_head_a="${1#--git-head-a=}"
+    git_head_a_set=1
+    shift
+    ;;
+  --git-head-b)
+    [ "$#" -ge 2 ] || fail "--git-head-b expects a revision"
+    git_head_b="$2"
+    git_head_b_set=1
+    shift 2
+    ;;
+  --git-head-b=*)
+    git_head_b="${1#--git-head-b=}"
+    git_head_b_set=1
+    shift
+    ;;
+  --leanin-a)
+    [ "$#" -ge 2 ] || fail "--leanin-a expects a revision"
+    leanin_a="$2"
+    leanin_a_set=1
+    shift 2
+    ;;
+  --leanin-a=*)
+    leanin_a="${1#--leanin-a=}"
+    leanin_a_set=1
+    shift
+    ;;
+  --leanin-b)
+    [ "$#" -ge 2 ] || fail "--leanin-b expects a revision"
+    leanin_b="$2"
+    leanin_b_set=1
+    shift 2
+    ;;
+  --leanin-b=*)
+    leanin_b="${1#--leanin-b=}"
+    leanin_b_set=1
+    shift
+    ;;
   -h | --help)
     usage
     exit 0
@@ -219,6 +383,68 @@ validate_positive --measure-seconds "$measure_seconds"
 validate_positive --clients "$clients"
 validate_positive --h2-streams "$h2_streams"
 [ -n "$out_dir" ] || fail "--out expects a non-empty directory"
+
+arm_is_declared() {
+  local candidate="$1" declared
+  for declared in "${declared_arms[@]}"; do
+    if [ "$candidate" = "$declared" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$server_a_set" -eq 1 ] || [ "$server_b_set" -eq 1 ] || [ "$arms_set" -eq 1 ] ||
+  [ "$git_head_a_set" -eq 1 ] || [ "$git_head_b_set" -eq 1 ] ||
+  [ "$leanin_a_set" -eq 1 ] || [ "$leanin_b_set" -eq 1 ]; then
+  paired_mode=1
+fi
+
+if [ "$paired_mode" -eq 1 ]; then
+  if [ "$server_a_set" -ne 1 ] || [ "$server_b_set" -ne 1 ]; then
+    usage >&2
+    fail "paired mode requires both --server-a and --server-b"
+  fi
+  [ -n "$server_a" ] || fail "--server-a expects a non-empty path"
+  [ -n "$server_b" ] || fail "--server-b expects a non-empty path"
+  [ -x "$server_a" ] || fail "--server-a binary missing or not executable: $server_a"
+  [ -x "$server_b" ] || fail "--server-b binary missing or not executable: $server_b"
+  if [ "$git_head_a_set" -eq 1 ] && [ -z "$git_head_a" ]; then
+    fail "--git-head-a expects a non-empty revision"
+  fi
+  if [ "$git_head_b_set" -eq 1 ] && [ -z "$git_head_b" ]; then
+    fail "--git-head-b expects a non-empty revision"
+  fi
+  if [ "$leanin_a_set" -eq 1 ] && [ -z "$leanin_a" ]; then
+    fail "--leanin-a expects a non-empty revision"
+  fi
+  if [ "$leanin_b_set" -eq 1 ] && [ -z "$leanin_b" ]; then
+    fail "--leanin-b expects a non-empty revision"
+  fi
+  if [ "$arms_set" -eq 1 ]; then
+    [ -n "$arms_csv" ] || fail "--arms expects a non-empty comma-separated arm list"
+    case "$arms_csv" in
+    ,* | *, | *,,*) fail "--arms contains an empty entry" ;;
+    esac
+    IFS=',' read -r -a parsed_arms <<<"$arms_csv"
+    [ "${#parsed_arms[@]}" -gt 0 ] || fail "--arms expects a non-empty comma-separated arm list"
+    declare -A seen_arms=()
+    for arm_entry in "${parsed_arms[@]}"; do
+      [ -n "$arm_entry" ] || fail "--arms contains an empty entry"
+      arm_entry="$(canonical_arm "$arm_entry")"
+      if ! arm_is_declared "$arm_entry"; then
+        fail "--arms entry is not a declared arm: '$arm_entry'"
+      fi
+      if [ -n "${seen_arms[$arm_entry]+x}" ]; then
+        fail "--arms contains duplicate arm: '$arm_entry'"
+      fi
+      seen_arms[$arm_entry]=1
+      selected_arms+=("$arm_entry")
+    done
+  else
+    selected_arms=("${declared_arms[@]}")
+  fi
+fi
 
 if ! [ -f bench/lakefile.lean ] || ! [ -f bench/ServeBench.lean ]; then
   fail "run from the repository root (bench/lakefile.lean and bench/ServeBench.lean not found under $PWD)"
@@ -259,6 +485,14 @@ if ! timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
 fi
 if ! git_head="$(git rev-parse --short HEAD 2>/dev/null)"; then
   fail "git rev-parse --short HEAD failed"
+fi
+if [ "$paired_mode" -eq 1 ]; then
+  if [ "$git_head_a_set" -eq 0 ]; then
+    git_head_a="$git_head"
+  fi
+  if [ "$git_head_b_set" -eq 0 ]; then
+    git_head_b="$git_head"
+  fi
 fi
 if ! uname_sr="$(uname -sr 2>/dev/null)"; then
   fail "uname -sr failed"
@@ -335,18 +569,20 @@ cpus_allowed_list="$(awk '/^Cpus_allowed_list:/ { print $2; exit }' "/proc/$$/st
 omp_num_threads="${OMP_NUM_THREADS:-unset}"
 lean_num_threads="${LEAN_NUM_THREADS:-unset}"
 
-server_bin="$PWD/bench/.lake/build/bin/bench-serving"
-build_log="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-build.XXXXXX")" || fail "could not create bench-serving build log"
-build_rc=0
-(cd bench && lake build bench-serving) >"$build_log" 2>&1 || build_rc=$?
-if [ "$build_rc" -ne 0 ]; then
-  cat "$build_log" >&2
-  fail "bench-serving build exited $build_rc"
-fi
-rm -f "$build_log"
-build_log=""
-if ! [ -x "$server_bin" ]; then
-  fail "bench-serving binary missing at $server_bin after build"
+if [ "$paired_mode" -eq 0 ]; then
+  server_bin="$PWD/bench/.lake/build/bin/bench-serving"
+  build_log="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-build.XXXXXX")" || fail "could not create bench-serving build log"
+  build_rc=0
+  (cd bench && lake build bench-serving) >"$build_log" 2>&1 || build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    cat "$build_log" >&2
+    fail "bench-serving build exited $build_rc"
+  fi
+  rm -f "$build_log"
+  build_log=""
+  if ! [ -x "$server_bin" ]; then
+    fail "bench-serving binary missing at $server_bin after build"
+  fi
 fi
 
 mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
@@ -365,6 +601,16 @@ mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
   printf 'OMP_NUM_THREADS=%s\n' "$omp_num_threads"
   printf 'LEAN_NUM_THREADS=%s\n' "$lean_num_threads"
   printf 'clk_tck=%s\n' "$clk_tck"
+  if [ "$paired_mode" -eq 1 ]; then
+    printf 'server_a=%s\n' "$server_a"
+    printf 'server_b=%s\n' "$server_b"
+    printf 'git_head_a=%s\n' "$git_head_a"
+    printf 'git_head_b=%s\n' "$git_head_b"
+    printf 'leanin_a=%s\n' "$leanin_a"
+    printf 'leanin_b=%s\n' "$leanin_b"
+    printf 'arms=%s\n' "${selected_arms[*]}"
+    printf 'side_alternation=%s\n' "odd rounds run server A then server B; even rounds run server B then server A"
+  fi
   printf '\n--- lscpu ---\n'
   if [ -n "$lscpu_raw" ]; then
     printf '%s\n' "$lscpu_raw"
@@ -377,16 +623,22 @@ mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
 
 arm_mode() {
   case "$1" in
-  h1-shared-*) printf 'h1-shared-group\n' ;;
-  h2-shared-*) printf 'h2-shared\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'h1-carrier-group-queued-buffered\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'h1-carrier-group-pinned-buffered\n' ;;
+  h1-single-queued-buffered-*) printf 'h1-single-queued-buffered\n' ;;
+  h1-single-pinned-streaming-*) printf 'h1-single-pinned-streaming\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_route() {
   case "$1" in
-  h1-shared-*) printf 'serveSharedGroup\n' ;;
-  h2-shared-*) printf 'serveH2Inline\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'serveH1CarrierGroupQueuedBuffered\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'serveH1CarrierGroupPinnedBuffered\n' ;;
+  h1-single-queued-buffered-*) printf 'serveH1SingleQueuedBuffered\n' ;;
+  h1-single-pinned-streaming-*) printf 'serveH1SinglePinnedStreaming\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'serveH2CarrierGroupPinnedStreamingInline\n' ;;
   *) return 1 ;;
   esac
 }
@@ -397,24 +649,49 @@ arm_workers() {
 
 arm_protocol() {
   case "$1" in
-  h1-shared-*) printf 'h1\n' ;;
-  h2-shared-*) printf 'h2\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'h1\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'h1\n' ;;
+  h1-single-queued-buffered-*) printf 'h1\n' ;;
+  h1-single-pinned-streaming-*) printf 'h1\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'h2\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_placement() {
   case "$1" in
-  h1-shared-*) printf 'queued\n' ;;
-  h2-shared-*) printf 'pinned\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'queued\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'pinned\n' ;;
+  h1-single-queued-buffered-*) printf 'queued\n' ;;
+  h1-single-pinned-streaming-*) printf 'pinned\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'pinned\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_handler_contract() {
   case "$1" in
-  h1-shared-*) printf 'buffered\n' ;;
-  h2-shared-*) printf 'streaming\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'buffered\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'buffered\n' ;;
+  h1-single-queued-buffered-*) printf 'buffered\n' ;;
+  h1-single-pinned-streaming-*) printf 'streaming\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'streaming\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+arm_topology() {
+  case "$1" in
+  h1-carrier-group-queued-buffered-* | h1-carrier-group-pinned-buffered-* | h2-carrier-group-pinned-streaming-inline-*) printf 'carrier-group\n' ;;
+  h1-single-queued-buffered-* | h1-single-pinned-streaming-*) printf 'single\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+arm_acceptors() {
+  case "$1" in
+  h1-carrier-group-queued-buffered-* | h1-carrier-group-pinned-buffered-* | h2-carrier-group-pinned-streaming-inline-*) printf '%s\n' "${1##*-}" ;;
+  h1-single-queued-buffered-* | h1-single-pinned-streaming-*) printf '1\n' ;;
   *) return 1 ;;
   esac
 }
@@ -430,12 +707,14 @@ for arm in "${declared_arms[@]}"; do
   placement="$(arm_placement "$arm")"
   handler_contract="$(arm_handler_contract "$arm")"
   protocol="$(arm_protocol "$arm")"
-  mode_entry="$arm=mode:$mode,topology:carrier-group,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$workers"
-  route_entry="$arm=route:$route,topology:carrier-group,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$workers"
+  topology="$(arm_topology "$arm")"
+  acceptors="$(arm_acceptors "$arm")"
+  mode_entry="$arm=mode:$mode,topology:$topology,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$acceptors"
+  route_entry="$arm=route:$route,topology:$topology,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$acceptors"
   mode_mapping_entries="${mode_mapping_entries:+$mode_mapping_entries }$mode_entry"
   route_mapping_entries="${route_mapping_entries:+$route_mapping_entries }$route_entry"
   workers_entries="${workers_entries:+$workers_entries,}$arm:$workers"
-  acceptors_entries="${acceptors_entries:+$acceptors_entries,}$arm:$workers"
+  acceptors_entries="${acceptors_entries:+$acceptors_entries,}$arm:$acceptors"
 done
 
 printf 'scaling-meta timestamp=%s\n' "$timestamp"
@@ -444,7 +723,11 @@ printf 'scaling-meta lean_version=%s\n' "$lean_version"
 printf 'scaling-meta git_head=%s\n' "$git_head"
 printf 'scaling-meta uname=%s\n' "$uname_sr"
 printf 'scaling-meta out_dir=%s\n' "$out_dir"
-printf 'scaling-meta arms=%s\n' "${declared_arms[*]}"
+if [ "$paired_mode" -eq 1 ]; then
+  printf 'scaling-meta arms=%s\n' "${selected_arms[*]}"
+else
+  printf 'scaling-meta arms=%s\n' "${declared_arms[*]}"
+fi
 printf 'scaling-meta rounds=%s\n' "$rounds"
 printf 'scaling-meta warmup_seconds=%s\n' "$warmup_seconds"
 printf 'scaling-meta measure_seconds=%s\n' "$measure_seconds"
@@ -453,7 +736,7 @@ printf 'scaling-meta h2_streams=%s\n' "$h2_streams"
 printf 'scaling-meta alternation=%s\n' "odd rounds run the declared arm order; even rounds run the exact reverse order"
 printf 'scaling-meta mode_mapping=%s\n' "$mode_mapping_entries"
 printf 'scaling-meta route_mapping=%s\n' "$route_mapping_entries"
-printf 'scaling-meta count_convention=%s\n' "carrier-group: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); single: 1 acceptor with worker 0 named"
+printf 'scaling-meta count_convention=%s\n' "carrier-group arms: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers; h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that loop; historical single shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver"
 printf 'scaling-meta workers=%s\n' "$workers_entries"
 printf 'scaling-meta acceptors=%s\n' "$acceptors_entries"
 printf 'scaling-meta nproc=%s\n' "$nproc_value"
@@ -471,6 +754,15 @@ printf 'scaling-meta cpu_online=%s\n' "$cpu_online"
 printf 'scaling-meta cpus_allowed_list=%s\n' "$cpus_allowed_list"
 printf 'scaling-meta OMP_NUM_THREADS=%s\n' "$omp_num_threads"
 printf 'scaling-meta LEAN_NUM_THREADS=%s\n' "$lean_num_threads"
+if [ "$paired_mode" -eq 1 ]; then
+  printf 'scaling-meta server_a=%s\n' "$server_a"
+  printf 'scaling-meta server_b=%s\n' "$server_b"
+  printf 'scaling-meta git_head_a=%s\n' "$git_head_a"
+  printf 'scaling-meta git_head_b=%s\n' "$git_head_b"
+  printf 'scaling-meta leanin_a=%s\n' "$leanin_a"
+  printf 'scaling-meta leanin_b=%s\n' "$leanin_b"
+  printf 'scaling-meta side_alternation=%s\n' "odd rounds run server A then server B; even rounds run server B then server A"
+fi
 
 read_loadavg() {
   local value
@@ -498,12 +790,12 @@ read_cpu_ticks() {
 }
 
 start_server() {
-  # $1 = mode, $2 = workers, $3 = capture path.
-  local mode="$1" workers="$2" capture="$3"
+  # $1 = server binary, $2 = mode, $3 = workers, $4 = capture path.
+  local binary="$1" mode="$2" workers="$3" capture="$4"
   server_capture="$capture"
   server_fifo="$(mktemp -u "${TMPDIR:-/tmp}/shared-scaling-in.XXXXXX")" || return 1
   mkfifo "$server_fifo" || return 1
-  "$server_bin" --mode "$mode" --workers "$workers" \
+  "$binary" --mode "$mode" --workers "$workers" \
     <"$server_fifo" >"$capture" 2>&1 &
   server_pid=$!
   exec 3>"$server_fifo" || return 1
@@ -615,10 +907,15 @@ is_latency() {
 h2load_timeout_seconds=$((warmup_seconds + measure_seconds + 60))
 
 run_measurement() {
-  # $1 = round, $2 = arm
-  local round="$1" arm="$2"
-  local label="round=$round arm=$arm"
-  local mode route topology placement handler_contract protocol workers acceptors
+  # Single mode: $1 = round, $2 = arm. Paired mode: $1 = round, $2 = arm, $3 = side (A|B).
+  local round="$1" arm="$2" side="${3:-}"
+  local label
+  if [ -n "$side" ]; then
+    label="round=$round arm=$arm side=$side"
+  else
+    label="round=$round arm=$arm"
+  fi
+  local binary mode route topology placement handler_contract protocol workers acceptors
   local capture port port_detail load_before load_after
   local ticks_before ticks_after delta_ticks server_cpu_s
   local raw_out wall_start_ns wall_end_ns wall_ns wall_s
@@ -627,7 +924,7 @@ run_measurement() {
   local carrier_row carrier_re carrier_seq=0
   local conn_line conn_re conn_total_re
   local loop sortkey conn server_connections=0 conn_total_count=0 conn_total_value=""
-  local sorted_entries line
+  local sorted_entries
   local -a load_args=()
   local -a carrier_rows=()
   local -a dist_entries=()
@@ -640,13 +937,23 @@ run_measurement() {
   handler_contract="$(arm_handler_contract "$arm")"
   protocol="$(arm_protocol "$arm")"
   workers="$(arm_workers "$arm")"
-  acceptors="$workers"
-  topology="carrier-group"
+  topology="$(arm_topology "$arm")"
+  acceptors="$(arm_acceptors "$arm")"
 
-  raw_out="$out_dir/$arm-r$round.txt"
+  case "$side" in
+  A) binary="$server_a" ;;
+  B) binary="$server_b" ;;
+  '') binary="$server_bin" ;;
+  *) fail "$label: unknown side $side" ;;
+  esac
+  if [ -n "$side" ]; then
+    raw_out="$out_dir/$arm-$side-r$round.txt"
+  else
+    raw_out="$out_dir/$arm-r$round.txt"
+  fi
   capture="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-server.XXXXXX")" ||
     fail "$label: mktemp failed for server capture"
-  if ! start_server "$mode" "$workers" "$capture"; then
+  if ! start_server "$binary" "$mode" "$workers" "$capture"; then
     fail "$label: could not start $mode --workers $workers with FIFO-held stdin"
   fi
 
@@ -813,31 +1120,65 @@ run_measurement() {
 
   cleanup_current
 
-  printf 'scaling round=%s arm=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s\n' \
-    "$round" "$arm" "$route" "$mode" "$topology" "$placement" "$handler_contract" "$protocol" \
-    "$workers" "$acceptors" "$port" "$req_s" "$p50" "$p99" "$succeeded" "$failed" "$errored" \
-    "$timed_out" "$wall_s" "$finished_s" "$warmup_seconds" "$measure_seconds" "$server_cpu_s" \
-    "$client_cpu_s" "$load_before" "$load_after" "$server_connections" "$clients"
+  local -a row_args=("$round" "$arm")
+  local row_format='scaling round=%s arm=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s'
+  if [ -n "$side" ]; then
+    row_format='scaling-pair round=%s arm=%s side=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s'
+    row_args+=("$side")
+  fi
+  row_args+=("$route" "$mode" "$topology" "$placement" "$handler_contract" "$protocol"
+    "$workers" "$acceptors" "$port" "$req_s" "$p50" "$p99" "$succeeded" "$failed" "$errored"
+    "$timed_out" "$wall_s" "$finished_s" "$warmup_seconds" "$measure_seconds" "$server_cpu_s"
+    "$client_cpu_s" "$load_before" "$load_after" "$server_connections" "$clients")
+  # shellcheck disable=SC2059 # row_format is an internal fixed %s template, never input
+  printf "$row_format\n" "${row_args[@]}"
 
   sorted_entries="$(printf '%s\n' "${dist_entries[@]}" | sort -k1,1n)" ||
     fail "$label: could not sort connection distribution"
+  local conn_format='scaling-connection round=%s arm=%s accepted_loop=%s connections=%s'
   while IFS=' ' read -r sortkey loop conn; do
     [ -n "${loop:-}" ] || continue
-    printf 'scaling-connection round=%s arm=%s accepted_loop=%s connections=%s\n' \
-      "$round" "$arm" "$loop" "$conn"
+    local -a conn_args=("$round" "$arm")
+    if [ -n "$side" ]; then
+      conn_format='scaling-connection round=%s arm=%s side=%s accepted_loop=%s connections=%s'
+      conn_args+=("$side")
+    fi
+    conn_args+=("$loop" "$conn")
+    # shellcheck disable=SC2059 # conn_format is an internal fixed %s template, never input
+    printf "$conn_format\n" "${conn_args[@]}"
   done <<<"$sorted_entries"
 }
 
-for ((round = 1; round <= rounds; round++)); do
-  round_arms=()
-  if [ $((round % 2)) -eq 1 ]; then
-    round_arms=("${declared_arms[@]}")
-  else
-    for ((i = ${#declared_arms[@]} - 1; i >= 0; i--)); do
-      round_arms+=("${declared_arms[$i]}")
+if [ "$paired_mode" -eq 1 ]; then
+  for ((round = 1; round <= rounds; round++)); do
+    round_arms=()
+    if [ $((round % 2)) -eq 1 ]; then
+      round_arms=("${selected_arms[@]}")
+      side_order=(A B)
+    else
+      for ((i = ${#selected_arms[@]} - 1; i >= 0; i--)); do
+        round_arms+=("${selected_arms[$i]}")
+      done
+      side_order=(B A)
+    fi
+    for arm in "${round_arms[@]}"; do
+      for side in "${side_order[@]}"; do
+        run_measurement "$round" "$arm" "$side"
+      done
     done
-  fi
-  for arm in "${round_arms[@]}"; do
-    run_measurement "$round" "$arm"
   done
-done
+else
+  for ((round = 1; round <= rounds; round++)); do
+    round_arms=()
+    if [ $((round % 2)) -eq 1 ]; then
+      round_arms=("${declared_arms[@]}")
+    else
+      for ((i = ${#declared_arms[@]} - 1; i >= 0; i--)); do
+        round_arms+=("${declared_arms[$i]}")
+      done
+    fi
+    for arm in "${round_arms[@]}"; do
+      run_measurement "$round" "$arm"
+    done
+  done
+fi

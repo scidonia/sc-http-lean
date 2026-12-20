@@ -5,7 +5,7 @@
   `LeanIn.Runtime.Listener` bound on `127.0.0.1`, the caller thread's runtime loop continuation,
   and one stock `Std.Http.Server.Handler` value for its own state.
 
-  Boundary: the public `HttpServerLeanin.Compat.serve` route, started with
+  Boundary: the public `HttpServerLeanin.Compat.serveH1SinglePinnedBuffered` route, started with
   `LeanIn.Runtime.runOn` on the caller-owned loop and executor and serving the caller's
   already-bound listener. The exchange is a real loopback TCP exchange between the check-owned
   client and that listener; no internal adapter call is asserted, and no external network,
@@ -255,7 +255,7 @@ partial def readHead (client : LeanIn.Net.Tcp.Client) (buf : ByteArray) :
 /-! ## One served `Compat` route on a caller-owned loop -/
 
 /-- Bind a listener on `127.0.0.1` and serve `state` through the public
-`HttpServerLeanin.Compat.serve` route on the caller-owned loop and executor, run the client
+`HttpServerLeanin.Compat.serveH1SinglePinnedBuffered` route on the caller-owned loop and executor, run the client
 program against that listener, then stop the executor and drain the serve task. -/
 def withServedCompatRoute {σ : Type} [Std.Http.Server.Handler σ] (state : σ)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
@@ -277,7 +277,7 @@ def withServedCompatRoute {σ : Type} [Std.Http.Server.Handler σ] (state : σ)
     let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
     let program : LeanIn.Task.EAsync IO.Error α := do
       let serveHandle ← LeanIn.Task.MonadAsync.spawn
-        (HttpServerLeanin.Compat.serve context listener state)
+        (HttpServerLeanin.Compat.serveH1SinglePinnedBuffered context listener state)
       let outcome : Except IO.Error α ← try
           let value ← client port
           pure (.ok value)

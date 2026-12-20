@@ -1,16 +1,21 @@
 # H1 verification fixture
 
 Reusable loopback-only fixture for the Gavin-shape H1 regression and gated callgrind A/B: the
-old-shape request-throughput table for the serving arms (`h1-shared`, `h1-compat`, `node-h1`)
-and a callgrind profile summary over 200 sequential keep-alive requests. Every figure below is a
+old-shape request-throughput table for the serving arms (`h1-single-pinned-buffered`, `h1-compat`,
+`node-h1`) and a callgrind profile summary over 200 sequential keep-alive requests. The canonical
+route-matrix glossary and old-to-canonical mapping live in `packages/http-server-leanin/README.md`
+and under **Historical benchmark naming** below. Every figure below is a
 workstation development-loop baseline recorded from an executed run; the fixture behavior checks
 and drivers assert output shapes only and never assert measured values, while the document-shape
-phase asserts recorded documentation facts only. The current LeanIn pin is `v0.26.0` at commit
-`8e75510b78165c89c7d1f1207c4e1de42dc093f8`. The recorded baseline rows below are historical
+phase asserts recorded documentation facts only. The current LeanIn pin is `v0.28.1` at commit
+`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`. The recorded baseline rows below are historical
 workstation development-loop baselines from an earlier pin, recorded and never asserted; the
-final re-run at the current pin is recorded under
+historical LeanIn `v0.26.0` final re-run at commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8` is recorded under
 **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier
-baselines remain as history.
+baselines remain as history. A final v0.26.0 verification at LeanIn `v0.26.1` is recorded under
+**Recorded v0.26.0 final verification (LeanIn v0.26.1)**; earlier sections are preserved as
+history.
 
 ## Construction
 
@@ -19,10 +24,13 @@ All traffic is loopback `127.0.0.1` on an ephemeral port announced by the server
 fixed 200-byte body.
 
 - **Serving arms.**
-  - `h1-shared`: `bench/.lake/build/bin/bench-serving --mode h1-shared`.
+  - `h1-single-pinned-buffered`: `bench/.lake/build/bin/bench-serving --mode h1-single-pinned-buffered`,
+    the single/pinned/buffered/h1 route `HttpServerLeanin.serveH1SinglePinnedBuffered` with the
+    `BufferedHandler Context` handler contract; legacy `h1-shared` remains accepted as a deprecated input alias.
   - `h1-compat`: `bench/.lake/build/bin/bench-h1-compat`, built from `bench/H1CompatBench.lean`
-    through the additive `bench-h1-compat` lake target. It binds `127.0.0.1` ephemeral through
-    the public `HttpServerLeanin.H1.serveConn` route with a direct `H1.StreamHandler` calling
+    through the additive `bench-h1-compat` lake target. It is the H1 compatibility-driver arm and
+    not a matrix route cell: it binds `127.0.0.1` ephemeral through the public
+    `HttpServerLeanin.H1.serveConn` route with a direct `H1.StreamHandler` calling
     `H1.respond`, raises `H1.Limits.maxMessages` to `1000000000` so one keep-alive connection
     serves a whole workload point, keeps `stallTimeout` at 12000, prints `PORT <n>`, and exits 0
     on stdin EOF. `--help` exits 0 with `usage: bench-h1-compat`; invalid arguments exit nonzero
@@ -39,7 +47,8 @@ fixed 200-byte body.
     200-byte response body by length (body bytes are not compared); any socket error, premature
     close, stall, malformed or non-200 response, or zero-completion run exits nonzero.
 - **Old-shape driver** (`bench/scripts/run-h1-old-shape.sh`): defaults are arms
-  `h1-shared,h1-compat,node-h1`, workloads `d1,p16,churn`, connections `1,8,32`, point duration
+  `h1-single-pinned-buffered,h1-compat,node-h1` (legacy `h1-shared` accepted as a deprecated input
+  alias), workloads `d1,p16,churn`, connections `1,8,32`, point duration
   5000 ms, server CPU 2, client CPU 3, output `bench/results/h1-old-shape`, binaries
   `bench/.lake/build/bin/bench-serving` and `bench/.lake/build/bin/bench-h1-compat`; `--no-build`
   skips the one-time build of both targets. Each point starts a fresh server process with
@@ -60,8 +69,9 @@ fixed 200-byte body.
   `DONE requests=<N> completed=<c> errors=1`, destroys the socket, and exits 1 immediately without
   waiting for stdin EOF; argument errors print usage to stderr and exit 1 without a `DONE` line. A
   successful or failed request run prints exactly one `DONE` line.
-- **Callgrind driver** (`bench/scripts/run-h1-callgrind.sh`): defaults are `--arm h1-shared`
-  (or `h1-compat`), `--requests 200`, `--path /bench`, server CPU 2, client CPU 3, output
+- **Callgrind driver** (`bench/scripts/run-h1-callgrind.sh`): defaults are
+  `--arm h1-single-pinned-buffered` (or `h1-compat`; legacy `h1-shared` accepted as a deprecated
+  input alias), `--requests 200`, `--path /bench`, server CPU 2, client CPU 3, output
   `bench/results/h1-callgrind`, `--valgrind valgrind`, `--callgrind-control callgrind_control`,
   `--server-bin bench/.lake/build/bin/bench-serving` and
   `--compat-bin bench/.lake/build/bin/bench-h1-compat`; `--no-build` skips the one-target build.
@@ -114,7 +124,7 @@ nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h
 nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
 
 # Gated callgrind 200-request workload, one arm at a time.
-nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
 nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
 
 # Fixture contract (builds both targets once, then runs bounded checks and both callgrind arms).
@@ -145,7 +155,7 @@ All meta and table rows are single keyed lines on stdout; errors go to stderr an
   `server_cpu`, `client_cpu`, `pinning`, `duration_ms`, `arms`, `workloads`, `connections`,
   `caveat`. `pinning` records `taskset -c <server_cpu> server; taskset -c <client_cpu> client (disjoint)`, and `caveat` records that values are workstation development-loop baselines,
   recorded, never asserted.
-- `oldshape arm=<h1-shared|h1-compat|node-h1> workload=<d1|p16|churn> connections=<C> requests=<n> elapsed_ms=<n.n> req_s=<n.nn> errors=0`
+- `oldshape arm=<h1-single-pinned-buffered|h1-compat|node-h1> workload=<d1|p16|churn> connections=<C> requests=<n> elapsed_ms=<n.n> req_s=<n.nn> errors=0`
   emits one row per point in arm-outer, workload-middle, connections-inner order.
 - Old-shape captures: `<point>.server.txt` carries exactly one `PORT <n>` line, and
   `<point>.client.txt` carries exactly one
@@ -609,6 +619,254 @@ pin, or `bench-serving` changes; a later run on the leased reference-instance re
 baselines as the canonical figures. The rows record observed instruction and allocation counts
 with no timing or causal attribution beyond the recorded counts.
 
+## Recorded v0.26.0 final verification (LeanIn v0.26.1)
+
+This section records the final v0.26.0 workstation development-loop H1 verification: the final
+old-shape request-throughput table for `h1-single-pinned-buffered`, `h1-compat`, and `node-h1`,
+and the same-session gated callgrind before/after comparison for the single pinned buffered route
+and `h1-compat`. Measured code state is `0537c9689093dd8d3f2acc62d62b2854545cb142` (production and
+bench code final); the documentation edits follow measurement and do not change the bench binaries
+or production sources. The final tree pins LeanIn `v0.26.1` at commit
+`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` and sc_tls `v0.8.0` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2`. The historical before tree is
+`b6baef65a4f5a303dd19420b19807642d16de4d3` with LeanIn `v0.23.0` at commit
+`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and `sc_tls` `v0.7.0` at commit
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. Earlier sections are unchanged.
+
+Host `guanyin`, Linux `6.18.68` x86_64, with host `nproc=32`/`nproc_all=32` and scope `nproc=4`;
+CPU `AMD Ryzen 9 7950X3D 16-Core Processor` and CPU governor `performance`; topology 32 online
+CPUs `0-31`, 1 socket/16 cores/2 threads per core/1 NUMA node, `cpus_allowed_list=0-31`, and
+`OMP_NUM_THREADS`/`LEAN_NUM_THREADS` are unset. The environment shows memory total 127907 MB,
+available 99863 MB at capture, swap 958/975 MB used, and host load average 5.55 7.71 7.79 at
+environment capture on the shared host. Every final-tree measurement ran inside
+`systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- ...`, with
+`memory.max=6442450944` and `cpu.max=400000 100000`; the scope limits CPU to four cores and memory
+to 6G with no swap, and the rows remain workstation development-loop baselines under the shared
+host and swap limitation. Tool versions: Lean 4.35.0 commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0`, Python `3.14.7`, h2load
+`nghttp2/1.70.0`, valgrind `3.27.1`, taskset util-linux `2.42.4`, cargo `1.98.0`, rustc `1.98.1`.
+
+The raw outputs stay untracked under `bench/results/v2-final/`: `bench/results/v2-final/h1-old-shape`,
+`bench/results/v2-final/h1-callgrind`, and `bench/results/v2-final/h1-callgrind-before`. The printed
+metadata, rows, and cg-meta blocks below are copied from those raw outputs. One earlier before-tree
+callgrind attempt that ran from the wrong working directory was discarded and is not used.
+
+Every callgrind run uses `requests=200` sequential keep-alive requests for the fixed `200-byte`
+body on a single loopback connection at `path=/bench`, with `server_cpu=2`, `client_cpu=3`, and
+`pinning=taskset -c 2 server; taskset -c 3 client (disjoint)`. The instrumentation window is:
+callgrind_control -i on before GO and -i off after DONE is validated while the connection is
+still open; server started with --instr-atstart=no; connection setup and shutdown excluded
+(setup before -i on; client close and server shutdown after -i off). The raw metadata caveat is
+`these are workstation development-loop baselines; values are recorded, never asserted`.
+
+Exact commands (run from the repository root through the flake; every before-tree command runs
+from the exported before tree in `$TREE_BEFORE`):
+
+```bash
+TREE_BEFORE="$(mktemp -d)"
+REPO="$PWD"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat')
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
+```
+
+The raw `oldshape-meta` block as printed (15 lines):
+
+```text
+oldshape-meta timestamp=2026-12-20T07:56:15Z
+oldshape-meta uname=Linux 6.18.68
+oldshape-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+oldshape-meta node_version=v24.21.0
+oldshape-meta nproc=4
+oldshape-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+oldshape-meta governor=performance
+oldshape-meta server_cpu=2
+oldshape-meta client_cpu=3
+oldshape-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+oldshape-meta duration_ms=5000
+oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta workloads=d1,p16,churn
+oldshape-meta connections=1,8,32
+oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+The 27 old-shape rows as printed in the raw output directory
+`bench/results/v2-final/h1-old-shape`:
+
+| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |
+| --- | --- | --- | --- | --- | --- | --- |
+| h1-single-pinned-buffered | d1 | 1 | 180495 | 5000.4 | 36095.92 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | d1 | 8 | 428996 | 5002.9 | 85749.46 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | d1 | 32 | 442732 | 5005.1 | 88455.96 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 1 | 359572 | 5001.4 | 71894.49 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 8 | 597230 | 5003.5 | 119363.31 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 32 | 640783 | 5011.5 | 127861.68 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 1 | 50390 | 5000.1 | 10077.74 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 8 | 84528 | 5000.5 | 16904.04 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 32 | 89708 | 5001.1 | 17937.59 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 1 | 138986 | 5000.6 | 27793.98 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 8 | 151797 | 5001.5 | 30350.26 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 32 | 240017 | 5005.8 | 47948.21 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 1 | 203853 | 5004.0 | 40738.09 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 8 | 318921 | 5007.0 | 63694.52 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 32 | 366274 | 5013.0 | 73064.45 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 1 | 485 | 5010.0 | 96.81 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 8 | 3760 | 5004.1 | 751.38 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 32 | 12576 | 5013.0 | 2508.69 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 1 | 246067 | 5000.0 | 49213.19 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 8 | 427615 | 5000.5 | 85514.47 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 32 | 454341 | 5005.1 | 90776.06 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 1 | 564768 | 5000.5 | 112941.24 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 8 | 566244 | 5003.9 | 113160.82 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 32 | 549893 | 5011.2 | 109732.44 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 1 | 48344 | 5000.2 | 9668.45 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 8 | 46879 | 5000.6 | 9374.76 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 32 | 75720 | 5001.0 | 15141.09 | req/s = requests * 1000 / elapsed_ms |
+
+All 27 rows record `errors=0` in the raw log. `req_s` is requests per second, computed as
+completed requests multiplied by 1000 divided by elapsed milliseconds:
+`requests * 1000 / elapsed_ms`. The table prints `elapsed_ms` to one decimal place while `req_s`
+is computed from the unrounded elapsed time and printed to two decimal places, so recomputing
+from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+
+The four raw `cg-meta` blocks as printed, in run order (before `h1-shared`, before `h1-compat`,
+after `h1-single-pinned-buffered`, after `h1-compat`). The before arm label h1-shared is the legacy
+accepted alias of h1-single-pinned-buffered.
+
+Before `h1-shared`:
+
+```text
+cg-meta timestamp=2026-12-20T08:03:07Z
+cg-meta arm=h1-shared
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+Before `h1-compat`:
+
+```text
+cg-meta timestamp=2026-12-20T08:03:14Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+After `h1-single-pinned-buffered`:
+
+```text
+cg-meta timestamp=2026-12-20T07:58:48Z
+cg-meta arm=h1-single-pinned-buffered
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+After `h1-compat`:
+
+```text
+cg-meta timestamp=2026-12-20T07:58:53Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=4
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+Callgrind summary (copied from the four runs above; the raw rows remain authoritative):
+
+| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h1-shared` | before (`v0.23.0`) | 20685351 | 103426.8 | 153752 | 2508858 | 12544.3 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-single-pinned-buffered` | after (`v0.26.1`) | 13594956 | 67974.8 | 113002 | 1859252 | 9296.3 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | before (`v0.23.0`) | 32455075 | 162275.4 | 303638 | 4720004 | 23600.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | after (`v0.26.1`) | 20142454 | 100712.3 | 204781 | 3157934 | 15789.7 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is
+allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind
+run used `requests=200`, so every row's `Ir/req` is `Ir total / 200` and its `alloc Ir/req` is
+`alloc Ir / 200`.
+
+Recorded deltas (after minus before): for `h1-single-pinned-buffered` versus the before
+`h1-shared` alias, `-7,090,395 Ir (-34.3%)`, `-35,452.0 Ir/req (-34.3%)`,
+`-40,750 alloc calls (-26.5%)`, and `-649,606 alloc Ir (-25.9%, -3,248.0 Ir/req)`; for
+`h1-compat`, `-12,312,621 Ir (-37.9%)`, `-61,563.1 Ir/req (-37.9%)`,
+`-98,857 alloc calls (-32.6%)`, and `-1,562,070 alloc Ir (-33.1%, -7,810.3 Ir/req)`. Deltas
+are computed as (after - before) / before * 100%, rounded to one decimal place.
+
+Limits and cadence: each callgrind pair covers 200 sequential requests over a single loopback
+connection with one 200-byte response body, one before/after pair on a shared host, and one run of
+each command; values are recorded, never asserted. The status is reference-instance-pending: no
+reference-instance rows are recorded or claimed, and no canonical claim is made; a later
+reference-instance run replaces these workstation baselines only when recorded canonical rows
+exist. Re-measure this section whenever the H1 serving path, the LeanIn pin, or bench-serving
+changes. The rows record observed instruction and allocation counts with no timing or causal
+attribution.
+
 ## Historical old LeanIn reference
 
 `ROADMAP.v025-now.md` records the project's historical A/B context: the old-codec H1-compat route
@@ -648,3 +906,21 @@ would be recorded in `THIRD_PARTY.md` first.
 - Final measured rows and `AGENTS.md` entries are recorded under **Recorded workstation
   development-loop final verification (LeanIn v0.26.0)** above and in `docs/PERFORMANCE.md`;
   this fixture records the construction, commands, grammar, and observed rows.
+- The final v0.26.0 verification rows are recorded under **Recorded v0.26.0 final verification
+  (LeanIn v0.26.1)** and in `docs/PERFORMANCE.md`.
+
+## Historical benchmark naming
+
+Historical benchmark records preserve measured values, row labels, host metadata, section
+headings, and command lines verbatim; those old labels are annotated here rather than rewritten.
+The canonical route-matrix glossary, axes, and full old-to-canonical mapping live in
+`packages/http-server-leanin/README.md` (the Route-matrix glossary).
+
+- Old mode/arm `h1-shared` maps to canonical `h1-single-pinned-buffered` (route `serveH1SinglePinnedBuffered`, the single pinned buffered route); legacy `h1-shared` remains accepted as a deprecated input alias; canonical tokens are emitted by current drivers.
+- The matrix arm `h1-shared` maps to `h1-single-pinned-buffered` and `serveH1SinglePinnedBuffered`
+  (single pinned buffered), while the focused-scaling arm `h1-shared-n` maps to
+  `h1-carrier-group-queued-buffered` and `serveH1CarrierGroupQueuedBuffered` (carrier-group queued
+  buffered).
+- `h1-compat` is kept and is not a matrix route cell.
+- Historical commands showing `nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared` and `oldshape-meta arms=h1-shared,h1-compat,node-h1` are preserved as records;
+  the current canonical command uses `--arm h1-single-pinned-buffered`.

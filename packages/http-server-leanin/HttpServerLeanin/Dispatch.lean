@@ -139,7 +139,7 @@ structure DispatchRequest where
   `Task.Cancel.watch`; existing handlers ignore it. -/
   cancel? : Option LeanIn.Task.Cancel := none
 
-/-- The inline-dispatched handler: runs on the connection's owner lane, exactly `serve`'s
+/-- The inline-dispatched handler: runs on the connection's owner lane, exactly `serveH1CarrierGroupPinnedStreaming`'s
 handler shape over the dispatched request. -/
 abbrev DispatchHandler (Context : Type) :=
   Context → DispatchRequest → LeanIn.Runtime.Pinned Http.Server.Response
@@ -499,7 +499,7 @@ abbrev MailboxHandler (Context : Type) :=
   Context → BufferedRequest → LeanIn.Task.EAsync IO.Error Http.Server.Response
 
 /-- One mailbox dispatch selection: the bounded mailboxes and the handler they run. The failure
-callback is required, so a caller names its failure policy, as `serveShared` requires
+callback is required, so a caller names its failure policy, as `serveH1SinglePinnedBuffered` requires
 `onBodyFailure`. -/
 structure RequestMailbox (Context : Type) where
   private mk ::
@@ -518,9 +518,9 @@ def RequestMailbox.new {cap : Nat} (Context : Type)
   let mailbox ← Mailbox.new (LeanIn.Task.Async Unit) executor mailboxes capacity
   pure { mailbox := mailbox, handler := handler, onHandlerFailure := onHandlerFailure }
 
-/-- The dispatch selection one `serveDispatched` call serves. `.inline` runs the handler on the
+/-- The dispatch selection one `serveH1CarrierGroupPinnedDispatch` call serves. `.inline` runs the handler on the
 connection's owner lane with the same pipeline, refusal, limits, framing, reuse and handler-error
-behavior `serve` has. `.mailbox` buffers the request body on the owner lane and offers the
+behavior `serveH1CarrierGroupPinnedStreaming` has. `.mailbox` buffers the request body on the owner lane and offers the
 handler computation to the selected mailbox, withholding the connection's progress until the
 job's outcome returns to the owner lane. -/
 inductive DispatchSelection (Context : Type) where

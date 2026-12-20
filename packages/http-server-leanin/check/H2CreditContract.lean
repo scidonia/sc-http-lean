@@ -3,7 +3,7 @@
 
   Actor: a loopback peer sending two request streams whose handler work is gated in-process.
 
-  Boundary: the public `HttpServerLeanin.serveH2` route with one stream's handler computation held
+  Boundary: the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route with one stream's handler computation held
   by a check-owned gate.
 
   Given: the client advertises a small `SETTINGS_INITIAL_WINDOW_SIZE`; the server's advertised
@@ -170,7 +170,7 @@ def pullAllBody (reader : HttpServerLeanin.H2BodyReader) :
 /-! ## Handler -/
 
 def handler (register : Std.Mutex RegisterState) (gate : Gate)
-    (gateEntered : Signal UInt32) : HttpServerLeanin.H2Handler Unit :=
+    (gateEntered : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     eio (recordStart register request.streamId)
     if request.head.path == request1.path then do

@@ -15,12 +15,17 @@
 # arms, and the five anchor-toolchain versions) plus exactly one summary line
 # per (arm, round) of the twenty declared arms and round count, arms appearing
 # in the declared order within each round, including the four added arms
-# (`h2-inline-4`, `h2-shared`, `h2-shared-m1`, `h2-shared-4`) and the added
-# `h2-shared` mode binding, each line matching `matrix <round>
+# (`h2-carrier-group-pinned-streaming-dispatch-inline-4`,
+# `h2-carrier-group-pinned-streaming-inline`,
+# `h2-carrier-group-pinned-streaming-inline-m1`,
+# `h2-carrier-group-pinned-streaming-inline-4`) and the added
+# `h2-carrier-group-pinned-streaming-inline` mode binding, each line matching
+# `matrix <round>
 # <arm> url_port=<digits> req_s=<number> p50=<number+unit> p99=<number+unit>`,
 # and a non-empty raw file per (arm, round). Each measured Lean arm's matrix
 # line is immediately followed by its `matrix-carrier` rows with round, arm,
-# mode (including `h2-shared`), worker-order carrier binding, and cadence
+# mode (including `h2-carrier-group-pinned-streaming-inline`), worker-order
+# carrier binding, and cadence
 # literal; anchor arms and the warmup emit none. The same single driver run
 # records exactly 41 non-`--version` h2load invocations in driver order (one
 # warmup `-n 1000 --h1 -c 4 http://127.0.0.1:<digits>/`, then rounds 1-2 over
@@ -77,10 +82,10 @@ declare -A round_order=()
 
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
-matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|h2-inline-4|h2-shared|h2-shared-m1|h2-shared-4|node-h1|node-h2|node-h2-m1|hyper-h1|hyper-h2|hyper-h2-m1) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
+matrix_line_re='^matrix ([1-9][0-9]*) (h1-carrier-group-pinned-streaming|h1-single-pinned-buffered|h1-carrier-group-pinned-dispatch-inline-1|h1-carrier-group-pinned-dispatch-inline-4|h1-carrier-group-pinned-dispatch-mailbox|h2-carrier-group-pinned-streaming|h2-carrier-group-pinned-streaming-m1|h2-carrier-group-pinned-streaming-4|h2-carrier-group-pinned-streaming-dispatch-inline|h2-carrier-group-pinned-streaming-dispatch-inline-m1|h2-carrier-group-pinned-streaming-dispatch-inline-4|h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-inline-m1|h2-carrier-group-pinned-streaming-inline-4|node-h1|node-h2|node-h2-m1|hyper-h1|hyper-h2|hyper-h2-m1) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
-carrier_line_re='^matrix-carrier round=([1-9][0-9]*) arm=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|h2-inline-4|h2-shared|h2-shared-m1|h2-shared-4) mode=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared) carrier=([0-9]+) worker_index=([0-9]+) park_count=[0-9]+ unpark_count=[0-9]+ queue_depth=[0-9]+ pinned_depth=[0-9]+ metered=false cadence=after-route-return-before-executor-stop$'
+carrier_line_re='^matrix-carrier round=([1-9][0-9]*) arm=(h1-carrier-group-pinned-streaming|h1-single-pinned-buffered|h1-carrier-group-pinned-dispatch-inline-1|h1-carrier-group-pinned-dispatch-inline-4|h1-carrier-group-pinned-dispatch-mailbox|h2-carrier-group-pinned-streaming|h2-carrier-group-pinned-streaming-m1|h2-carrier-group-pinned-streaming-4|h2-carrier-group-pinned-streaming-dispatch-inline|h2-carrier-group-pinned-streaming-dispatch-inline-m1|h2-carrier-group-pinned-streaming-dispatch-inline-4|h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-inline-m1|h2-carrier-group-pinned-streaming-inline-4) mode=(h1-carrier-group-pinned-streaming|h1-single-pinned-buffered|h1-carrier-group-pinned-dispatch-inline-1|h1-carrier-group-pinned-dispatch-inline-4|h1-carrier-group-pinned-dispatch-mailbox|h2-carrier-group-pinned-streaming|h2-carrier-group-pinned-streaming-dispatch-inline|h2-carrier-group-pinned-streaming-inline) carrier=([0-9]+) worker_index=([0-9]+) park_count=[0-9]+ unpark_count=[0-9]+ queue_depth=[0-9]+ pinned_depth=[0-9]+ metered=false cadence=after-route-return-before-executor-stop$'
 
 rc=0
 timeout --kill-after=10s 180s \
@@ -120,7 +125,7 @@ for key in timestamp h2load_version git_head uname caveat matched_concurrency ar
   fi
 done
 for key in node_version cargo_version rustc_version hyper_version tokio_version; do
-  if ! grep -q "^matrix-meta $key=.." "$driver_log"; then
+  if ! grep -q "^matrix-meta $key=..*" "$driver_log"; then
     printf 'FAIL meta: key %s has an empty value\n' "$key" >&2
     fail=1
   fi
@@ -129,13 +134,17 @@ if ! grep -q '^matrix-meta caveat=.*workstation development-loop baselines.*refe
   printf 'FAIL meta: caveat line does not carry the workstation-baseline requirement\n' >&2
   fail=1
 fi
-expected_arms='h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1'
+expected_arms='h1-carrier-group-pinned-streaming node-h1 h1-single-pinned-buffered hyper-h1 h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1'
 if ! grep -Fxq "matrix-meta arms=$expected_arms" "$driver_log"; then
   printf 'FAIL meta: arms line does not name the twenty declared arms in order\n' >&2
   fail=1
 fi
 if ! grep -q '^matrix-meta matched_concurrency=.*-m 1.*-m 8' "$driver_log"; then
   printf 'FAIL meta: matched_concurrency line does not state the matched -m 1/-m 8 construction\n' >&2
+  fail=1
+fi
+if ! grep -Fxq 'matrix-meta warmup_arm=h1-carrier-group-pinned-streaming' "$driver_log"; then
+  printf 'FAIL meta: warmup_arm line does not name canonical h1-carrier-group-pinned-streaming\n' >&2
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
@@ -168,7 +177,7 @@ if [ "$matrix_count" -ne 40 ]; then
   printf 'FAIL matrix: %d summary lines, expected exactly 40 (20 arms x 2 rounds)\n' "$matrix_count" >&2
   fail=1
 fi
-expected_order=" h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1"
+expected_order=" h1-carrier-group-pinned-streaming node-h1 h1-single-pinned-buffered hyper-h1 h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1"
 for rnd in 1 2; do
   if [ "${round_order[$rnd]:-}" != "$expected_order" ]; then
     printf 'FAIL matrix: round %s arm order %s, expected%s\n' \
@@ -277,7 +286,7 @@ if [ "$compare_upto" -ge 1 ]; then
   if [ "$warmup_record_ok" -eq 1 ]; then
     warmup_matched=1
   else
-    printf 'FAIL argv: invocation 1 (warmup h1-serve) expected argc=6 [-n 1000 --h1 -c 4 http://127.0.0.1:<digits>/], observed [%s]\n' \
+    printf 'FAIL argv: invocation 1 (warmup h1-carrier-group-pinned-streaming) expected argc=6 [-n 1000 --h1 -c 4 http://127.0.0.1:<digits>/], observed [%s]\n' \
       "${warmup_line:-<missing>}" >&2
     argv_ok=0
     argv_diverged=1
@@ -299,15 +308,15 @@ if [ "$argv_diverged" -eq 0 ]; then
         want_url="http://127.0.0.1:<no-matrix-url_port>/"
       fi
       case "$arm" in
-      h1-serve | node-h1 | h1-shared | hyper-h1 | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox)
+      h1-carrier-group-pinned-streaming | node-h1 | h1-single-pinned-buffered | hyper-h1 | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox)
         want=(-n 200 --h1 -c 4 "$want_url")
         class=h1
         ;;
-      h2-serve | h2-serve-4 | h2-inline | h2-inline-4 | h2-shared | h2-shared-4 | node-h2 | hyper-h2)
+      h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | hyper-h2)
         want=(-n 200 -p h2c -m 8 -c 4 "$want_url")
         class=h2_m8
         ;;
-      h2-serve-m1 | h2-inline-m1 | h2-shared-m1 | node-h2-m1 | hyper-h2-m1)
+      h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-inline-m1 | node-h2-m1 | hyper-h2-m1)
         want=(-n 200 -p h2c -m 1 -c 4 "$want_url")
         class=h2_m1
         ;;
@@ -376,9 +385,9 @@ while IFS= read -r line; do
       carrier_index="${BASH_REMATCH[4]}"
       worker_index="${BASH_REMATCH[5]}"
       case "$arm" in
-      h2-serve-m1 | h2-serve-4) want_mode=h2-serve ;;
-      h2-inline-m1 | h2-inline-4) want_mode=h2-inline ;;
-      h2-shared | h2-shared-m1 | h2-shared-4) want_mode=h2-shared ;;
+      h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4) want_mode=h2-carrier-group-pinned-streaming ;;
+      h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4) want_mode=h2-carrier-group-pinned-streaming-dispatch-inline ;;
+      h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4) want_mode=h2-carrier-group-pinned-streaming-inline ;;
       *) want_mode="$arm" ;;
       esac
       if [ "$mode" != "$want_mode" ]; then
@@ -405,11 +414,11 @@ while IFS= read -r line; do
   fi
 done <"$driver_log"
 
-lean_arms="h1-serve h1-shared h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4"
+lean_arms="h1-carrier-group-pinned-streaming h1-single-pinned-buffered h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4"
 for rnd in 1 2; do
   for arm in $lean_arms; do
     case "$arm" in
-    h1-dispatched-n | h2-serve-4 | h2-inline-4 | h2-shared-4) expected_n=4 ;;
+    h1-carrier-group-pinned-dispatch-inline-4 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline-4) expected_n=4 ;;
     *) expected_n=1 ;;
     esac
     gkey="$rnd:$arm"
@@ -481,7 +490,7 @@ if [ "$carrier_ok" -eq 1 ]; then
 fi
 
 # Phase: raw files — one non-empty file per (arm, round).
-for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1; do
+for arm in h1-carrier-group-pinned-streaming node-h1 h1-single-pinned-buffered hyper-h1 h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1; do
   for rnd in 1 2; do
     if [ "${cell_seen["$rnd:$arm"]:-0}" -ne 1 ]; then
       printf 'FAIL cells: (round %s, arm %s) seen %s times, expected exactly 1\n' \

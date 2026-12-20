@@ -1,13 +1,13 @@
 /-
-  H1 shared-loop contract: the public `HttpServerLeanin.serveShared` route serves requests
+  H1 shared-loop contract: the public `HttpServerLeanin.serveH1SinglePinnedBuffered` route serves requests
   through its compiled per-connection loop and preserves its loop, refusal, containment,
   lane and one-final-response behavior.
 
   Actor: a consumer of `http-server-leanin` that owns a `ServerContext` and the caller
-  thread's runtime loop, calling the public `serveShared` route over loopback with a
-  `SharedHandler` and an `onBodyFailure` callback.
+  thread's runtime loop, calling the public `serveH1SinglePinnedBuffered` route over loopback with a
+  `BufferedHandler` and an `onBodyFailure` callback.
 
-  Boundary: the public `serveShared` route, its announced loopback listener, the parsed wire
+  Boundary: the public `serveH1SinglePinnedBuffered` route, its announced loopback listener, the parsed wire
   bytes, and the handler and `onBodyFailure` callbacks. The check uses a two-worker executor
   with one carrier active at executor index 1, so the caller owns worker 0 while the route's
   carrier runs at index 1.
@@ -470,7 +470,7 @@ structure ServedRun (α : Type) where
   carrierTeardown : Except IO.Error Unit
 
 def withServedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α)
     (requestLimits : HttpServerLeanin.RequestLimits := {})
     (onBodyFailure? : Option (IO.Error → IO Unit) := none) :
@@ -530,7 +530,7 @@ def withServedRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let route : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => Announce.publish announce address) handler requestLimits onFailure
       catch error => pure (.error error)
     match route with
@@ -694,7 +694,7 @@ def runLoopReuse : IO Bool := do
   let postFixedSeen ← IO.mkRef (none : Option ByteArray)
   let postChunkedSeen ← IO.mkRef (none : Option ByteArray)
   let postError ← IO.mkRef (none : Option String)
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       let target := request.head.target
       if target == loopGet1Target || target == loopGet2Target then do
@@ -898,7 +898,7 @@ def checkRefusalPair (label : String) (expectedStatus : Nat)
 def runRefusals : IO Bool := do
   let expectedControlBody ← drainSource refusalControlSource
   let seen ← IO.mkRef (#[] : Array String)
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       monadLift (seen.modify (fun targets => targets.push request.head.target) : IO Unit)
       if request.head.target == refusalControlTarget then
@@ -985,7 +985,7 @@ def containmentClient (port : Nat) :
 
 def runContainment : IO Bool := do
   let expectedControlBody ← drainSource containControlSource
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       if request.head.target == containThrowTarget ||
           request.head.target == containCallbackTarget then
@@ -1034,7 +1034,7 @@ def runContainment : IO Bool := do
                 expectedControlBody.size parsed.headers
               pure (statusOk && bodyOk && lengthOk)
         pure (true, throwAbsent, controlPresent, controlOk)
-  let callbackHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let callbackHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       if request.head.target == containCallbackTarget then
         throw containHandlerError
@@ -1100,7 +1100,7 @@ def runLane : IO Bool := do
   let expectedOne ← drainSource laneOneSource
   let expectedTwo ← drainSource laneTwoSource
   let tidsRef ← IO.mkRef (#[] : Array (String × Nat))
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request => do
       let entryTid ← monadLift (show BaseIO UInt64 from IO.getTID)
       monadLift (tidsRef.modify
@@ -1169,7 +1169,7 @@ def finalClient (port : Nat) :
 
 def runFinalResponse : IO Bool := do
   let expectedNormalBody ← drainSource finalNormalSource
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       if request.head.target == finalInfoTarget then
         pure { status := { code := 101 } }
@@ -1228,11 +1228,11 @@ structure LateRawRun (α : Type) where
   client : Except IO.Error α
   failures : Array IO.Error
 
-/-- Serve through the public `serveShared` route on a one-worker executor with no carrier threads
+/-- Serve through the public `serveH1SinglePinnedBuffered` route on a one-worker executor with no carrier threads
 started, so the caller's `withCarrierLoop` thread drives worker 0 and queued route items fire on
 that driver. The client runs on a separate executor and loop. -/
 def withLateRawRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (LateRawRun α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -1284,7 +1284,7 @@ def withLateRawRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let route : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => Announce.publish announce address) handler {}
           (fun error => failuresRef.modify fun failures => failures.push error)
       catch error => pure (.error error)
@@ -1357,7 +1357,7 @@ def sendOnlyClient (request : ByteArray) (port : Nat) :
 
 def runLateRawFailure : IO Bool := do
   let expectedControlBody ← drainSource lateControlSource
-  let pendingHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let pendingHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context request =>
       if request.head.target == latePendingTarget then
         latePendingStep
@@ -1406,7 +1406,7 @@ def runLateRawFailure : IO Bool := do
                 parsed.headers
               pure (statusOk && bodyOk && lengthOk && closeOk)
         pure (true, failingAbsent, controlPresent, controlOk)
-  let directHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let directHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context _request => lateDirectStep
   let runDirect ← withLateRawRoute 1 directHandler (fun port => sendOnlyClient lateDirectRequest port)
   let directRouteOk ← checkThat
@@ -1419,7 +1419,7 @@ def runLateRawFailure : IO Bool := do
      | .ok () => false)
   let directFailuresOk ← checkNoFailures
     "late raw failure: the synchronous late raw throw reaches no onBodyFailure" runDirect.failures
-  let scheduledHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let scheduledHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun _context _request => lateScheduledStep
   let runScheduled ← withLateRawRoute 1 scheduledHandler
     (fun port => sendOnlyClient lateScheduledRequest port)

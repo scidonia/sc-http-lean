@@ -353,16 +353,23 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.28.1"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.26.0` release (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`), which contains
+check executable needs. LeanIn is the `v0.28.1` release (`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
-entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. It supplies the concurrency runtime and
+entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The `v0.28.1` release
+line from `v0.26.1` carries #286/#287 (raw callbacks marked MT before publication and
+carrier-loop raw/direct drain on abort/stop, fixing the #217 crash and idle-peer EOF hang), #279
+(one self-contained `libleanin_LeanIn.so` loaded through one `--load-dynlib` entry, with active
+commands updated), and additive or defaulted #280/#283/#284 changes (private inject-cell split,
+owner-lane `Submitted`/deadline/`selectOwner` arms, and defaulted `ConnectedStream`/`PinnedStream`
+`finish?`/`FinishError` and carrier `finish`), with no public API removal and no production
+source adoption of the new HTTP features. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
-`sc_tls` `v0.7.0` session above is this package's own direct dependency. The adapter keeps the
+`sc_tls` `v0.8.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
 
 ## API
@@ -534,7 +541,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.26.0` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.28.1` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
@@ -637,7 +644,7 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-client-facade-contract'
 ```
 
-Its 24 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
+Its 32 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
 resolution; `CF2` HTTP/2 single connection and stream-limit queue; `CF3` HTTP/1.1 default queue,
 typed `busy` and cancelled waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1
 backpressure, body bound and stream laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2
@@ -653,11 +660,23 @@ gating; `CF15-retry` retry policy semantics; `CF15-retry-buffered` buffered star
 retry/redirect control; `CF16` owner observation and pinned lifecycle; and `CF17-preserve` a
 compile-time preservation control that elaborates exact-signature bindings for the existing
 `TransportLeanin.pooledCarrier`/`pooledPool`/`sharedPooledPool`, `Connection`/`Stream`/`Takeover`/
-`Exchange` types and `H2`/`H2.Outbound` exports before printing its row.
+`Exchange` types and `H2`/`H2.Outbound` exports before printing its row. The additive rows are
+`CF18-fastpath-h2-buffered` HTTP/2 buffered fast-path control; `CF19-fastpath-h2-fallback`
+HTTP/2 fallback body-source and stream controls; `CF20-fastpath-h2-failures` HTTP/2 buffered
+completion-latch failure and queue controls; `CF21-fastpath-h1-pool` HTTP/1.1 idle-slot reuse,
+non-reusable close, lazy growth, queueing, cancellation and opening-reservation controls;
+`CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback and body-source controls;
+`CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and
+queued-waiter FIFO controls; `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation,
+interleaving and fallback controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame
+failure, loss, reset, GOAWAY and stream-queueing controls; `CF21` and `CF23` pin the corrected
+HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool
+boundary.
 
 The independent verification suite `check/ClientVerificationContract.lean` is ordinary
 non-`module` Lean with no `lake_exe` target; it runs from the package directory through the Lake
-environment after `lake build TransportLeanin` with the five LeanIn `--load-dynlib` flags. It
+environment after `lake build TransportLeanin` with the self-contained LeanIn `libleanin_LeanIn.so`
+`--load-dynlib` flag. It
 drives the public `TransportLeanin.Client` facade (`Client`, `Standalone`, `OriginPool`,
 `StreamHandle`, config values, `Negotiation.plan` and `Http.Protocol.decide`) through check-owned
 in-process loopback HTTP/1.1 and h2c peers bound to `127.0.0.1` ephemeral ports, with a
@@ -682,16 +701,18 @@ negotiation, and live TLS ALPN selection/refusal remains covered by the existing
 `transport-leanin-check` tls-alpn rows. Its focused command is in `AGENTS.md`:
 
 ```bash
-nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/ClientVerificationContract.lean'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
 ```
 
 The client facade benchmark `bench/contracts/client-facade-bench.sh` runs from the repository
 root inside one dev-shell invocation, builds `bench-serving` once with
 `(cd bench && lake build bench-serving)` and `TransportLeanin` once, starts one fresh
-`bench-serving` process per arm (`h2-serve` or `h1-shared`, `--workers 1`, FIFO-held stdin), and
-runs a generated temporary Lean driver under
+`bench-serving` process per arm (`--mode h2-carrier-group-pinned-streaming` or
+`--mode h1-single-pinned-buffered`, `--workers 1`, FIFO-held stdin; the legacy `h2-serve` and
+`h1-shared` tokens remain accepted as deprecated input aliases), and runs a generated temporary
+Lean driver under
 `packages/transport-leanin/.lake/build/client-facade-bench/` through the package `lake env lean`
-with the five LeanIn `--load-dynlib` flags. It asserts output shape and construction relations
+with the self-contained LeanIn `libleanin_LeanIn.so` `--load-dynlib` flag. It asserts output shape and construction relations
 only, never measured values, and prints keyed `cfbench-meta` and `cfbench` rows covering
 per-worker h2 connection/handshake overhead, h2 stream concurrency and h1.1 backpressure, and
 h1.1 `maxConnections` sizing. The recorded run, host metadata and raw rows are in
@@ -700,6 +721,41 @@ h1.1 `maxConnections` sizing. The recorded run, host metadata and raw rows are i
 ```bash
 nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 ```
+
+The focused client performance harness `bench/scripts/run-client-perf.sh` covers the
+`TransportLeanin.Client` surfaces as the per-worker `Client` arms `lean-client-n1`,
+`lean-client-n2`, `lean-client-n4`, `lean-client-n8`, the worker-bound `lean-standalone`, and
+the shared `lean-originpool` (`clients=2` on one worker entry). It measures those arms over the
+`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, and
+`backpressure` workloads against the common `anchor-hyper` loopback peer alongside Node
+`node:http`/`node:http2` and hyper single/multi-runtime anchors, with per-side client and server
+CPU, topology/pinning/load metadata, and peer headroom rows. The LeanIn H2 backpressure arm
+consumes and validates the fixed 98,304-byte (96 KiB) prefix and cancels because the production
+`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` response frame bound ends a full 256 KiB
+response in `tooManyFrames 1024` at the 64 KiB window and a cancelled stream fragments reuse on
+the next stream; its rows carry `backpressure_prefix_bytes=98304 backpressure_cancel=true`, a
+pre-optimization limit rather than full-body completion. The focused shape contract is:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
+```
+
+Construction, workloads, commands, limits, and the pending canonical reference-instance baseline
+are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The final v0.26.0
+workstation development-loop verification at LeanIn `v0.26.1`, including paired client fast-path
+and client scaling rows, is recorded under **Final v0.26.0 workstation development-loop
+verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending. The historical
+`bench/contracts/client-facade-bench.sh` rows remain preserved as workstation smoke history.
+
+The client scaling and cluster-anchor harness `bench/scripts/run-client-scaling.sh` and its
+direct LeanIn timing driver `bench/scripts/client-scaling-leanin-driver.lean` extend these
+client surfaces to per-worker `n=1,2,4,8` scaling, `maxConnections` and HTTP/2 concurrency
+sweeps, `Standalone`/`OriginPool` comparisons, and Node cluster/hyper runtime-thread anchors;
+construction, commands, and workstation rows are in `docs/PERFORMANCE.md` under **Client
+scaling and cluster anchors (LeanIn v0.26.1)**, with the shape contract
+`bench/contracts/client-scaling-shape.sh`. The final v0.26.0 workstation development-loop
+client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification
+(LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
 
 The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
 repository full gate is unchanged:
@@ -740,10 +796,11 @@ five under `check/contracts/` (`ConnectPlacementContract.lean`, `ConnectWakeKeyC
 `check/H2OutboundLaneHandoffContract.lean` and `check/ClientStreamPolicyContract.lean` also take
 a peer compiled into a temporary directory outside the repository, and those seven wrap their
 Lean program in a process timeout; `check/ClientVerificationContract.lean` wraps its run in a
-180-second timeout. All nine load the three LeanIn library `--load-dynlib` flags; the commands
-that import `TransportLeanin.H2.Outbound` (including `check/ClientStreamPolicyContract.lean`,
-which also takes three peer paths, and `check/ClientVerificationContract.lean`) also load the
-LaneHandoff common and Mpsc libraries, for five flags.
+180-second timeout. All nine load the self-contained LeanIn `libleanin_LeanIn.so`
+`--load-dynlib` flag, which bundles the LeanIn native libraries and the LaneHandoff common and Mpsc
+libraries used by the commands that import `TransportLeanin.H2.Outbound` (including
+`check/ClientStreamPolicyContract.lean`, which also takes three peer paths, and
+`check/ClientVerificationContract.lean`).
 
 `check/ClientStreamPolicyContract.lean` pins the unified session stream policy and its pool and H2
 adapter alignment in 17 rows. Its pure rows run in process over in-memory `Transport`/`RawStream`
@@ -761,7 +818,8 @@ The three loopback rows (`csp-loopback-duplex-unified-policy`,
 `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`.
 Each row prints `PASS <row-id>` or `FAIL <row-id>: <details>`; each missing loopback peer argument
 fails its row with a named `setup:` failure and makes the executable exit nonzero. The file header
-carries the focused command with the temporary peer builds and the five `--load-dynlib` flags.
+carries the focused command with the temporary peer builds and the self-contained LeanIn
+`libleanin_LeanIn.so` `--load-dynlib` flag.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
@@ -825,7 +883,7 @@ nix develop "path:$PWD" -c bash -c '
   artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
@@ -833,7 +891,7 @@ nix develop "path:$PWD" -c bash -c '
   artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
@@ -841,7 +899,7 @@ nix develop "path:$PWD" -c bash -c '
   artifacts=$(mktemp -d /tmp/transport-leanin-owner-affinity-pool.XXXXXX) &&
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
-  timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
+  timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
@@ -850,11 +908,7 @@ nix develop "path:$PWD" -c bash -c '
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
   timeout --kill-after=1s 60s lake env lean \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/contracts/OutboundPinnedRecvContract.lean "$artifacts/peer"'
 
 nix develop "path:$PWD" -c bash -c '
@@ -864,11 +918,7 @@ nix develop "path:$PWD" -c bash -c '
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
   timeout --kill-after=1s 60s lake env lean \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
 ```
 
@@ -895,11 +945,7 @@ nix develop "path:$PWD" -c bash -c '
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
   timeout --kill-after=1s 60s lake env lean \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/H2OutboundLaneHandoffContract.lean "$artifacts/peer"'
 ```
 
@@ -908,7 +954,7 @@ children through `TransportLeanin.InternalTesting.raceResolution`, with no socke
 sleep, peer, or external file: a raw `IO.Error` thrown from the resolution child's first step or
 from an item queued through its shared route settles that child's handle and the race outcome with
 the injected error, the cancelled deadline child settles with its token set, the winner's token is
-not set, and no exception escapes the run. It loads the three LeanIn library `--load-dynlib` flags
+not set, and no exception escapes the run. It loads the self-contained LeanIn `libleanin_LeanIn.so` `--load-dynlib` flag
 and runs in-process without a peer:
 
 ```bash
@@ -917,8 +963,6 @@ nix develop "path:$PWD" -c bash -c '
   lake build TransportLeanin &&
   lake env lean \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
-    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/SettleAsDataGuardContract.lean'
 ```
 
