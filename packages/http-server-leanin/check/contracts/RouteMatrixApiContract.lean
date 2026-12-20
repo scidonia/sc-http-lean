@@ -380,9 +380,11 @@ private def optParamSplit (type : Expr) : Expr × Option Expr :=
 private partial def compareTelescopes (typeA typeB : Expr) :
     MetaM (Except String Unit) := do
   match typeA, typeB with
-  | .forallE nameA domA bodyA _, .forallE nameB domB bodyB _ =>
+  | .forallE nameA domA bodyA infoA, .forallE nameB domB bodyB infoB =>
       if nameA != nameB then
         return .error s!"binder name mismatch: {nameA} vs {nameB}"
+      if infoA != infoB then
+        return .error s!"binder info mismatch at {nameA}"
       let (domA', defA?) := optParamSplit domA
       let (domB', defB?) := optParamSplit domB
       match defA?, defB? with
@@ -418,7 +420,11 @@ private partial def compareAppliedAlias (typeA typeB : Expr) (remaining : Nat)
         return .error "underlying type mismatch"
   | n + 1 =>
       match typeA, typeB with
-      | .forallE nameA domA bodyA _, .forallE _ domB bodyB _ =>
+      | .forallE nameA domA bodyA infoA, .forallE nameB domB bodyB infoB =>
+          if nameA != nameB then
+            return .error s!"type argument binder name mismatch: {nameA} vs {nameB}"
+          if infoA != infoB then
+            return .error s!"type argument binder info mismatch at {nameA}"
           let (domA', _) := optParamSplit domA
           let (domB', _) := optParamSplit domB
           if !(← withTransparency .all (isDefEq domA' domB')) then
