@@ -1,0 +1,372 @@
+# v0.27.0 next wave: server performance, LeanIn v0.29.0 adoption, and matched-thread reference verification
+
+v0.25/v0.26 shipped the H2 fast paths, client performance package, route rename, and LeanIn v0.28.1
+pin. The per-arm server investigation left two classes of work: route/HTTP-local optimizations
+that can start immediately, and runtime/API work that waits on the next LeanIn release. The next
+release clears both, with reference-instance numbers measured against matched server worker
+counts.
+
+## Decisions
+
+- **Not all work waits for LeanIn.** Local items `H1C`, `H2C`, and `B1` start immediately; `E1`
+  follows `H1C` and `B1`, and `H2R` follows `E1`. The upstream wait item `L29` is dispatched only
+  after LeanIn publishes **v0.29.0** (the active `release/0.29.0` PR #289 line, expected to carry
+  #290 owner-origin commits/targeted wake/TLS lane identity, #285, #278, and the filed netuv
+  wake/owner-submit, Pinned owner-lane, chosen-worker/rehome/direct-slot, and async/executor asks;
+  no fixed publish date). `H1P`, `H1Q`, and `H2A` stay undispatched until `L29` lands. If v0.29.0
+  scope splits, `L29` pins the published subset and a follow-up wait item is added before any
+  dependent item uses an unreleased API.
+- **Pinned streaming fast path is explicitly lock-free by owner-lane ownership.** On the
+  owner-lane fixed/eager streaming path there must be no per-request route or runtime mutex,
+  condvar, global registry/stop-table lock, or wake-all; the connection and its cursor/handler
+  state are single-writer owner-local. Off-owner or potentially blocking sources (gated, large,
+  unknown, cross-worker) keep a correct streaming fallback through a bounded, owner-targeted
+  handoff. Evidence must record per-request lock/wake/stop counts and the gated/fallback
+  contracts; removing locks only from the benchmark path is not acceptance.
+- **No stale benchmark comparisons; matched worker/thread count is a release requirement.** `B1`
+  fixes the serving matrix to record server worker/thread counts, maximum latency, and queued
+  connection distribution; adds Node cluster/worker-thread server anchors and hyper server
+  runtime/worker controls; and fixes `runH1Serve` silently forcing `p = 1` (`--workers` ignored).
+  Historical rows and annotations stay preserved; new reference rows compare Node, hyper, and
+  Lean at matched worker counts (1/2/4/8) on one machine and construction (#218). An
+  unmatched-thread comparison is diagnostic only and is not acceptance evidence or a headline
+  claim; `V` rejects any unmatched-thread Node/hyper claim from the final performance record.
+- **The route fast path uses one shared attested-body capability.** `E1` adds the attested
+  eager/fixed `BodySource` capability plus lazy bodyless request cursor and coalesced head+body
+  send for H1 routes; `H2R` consumes the same capability for H2 inline/mailbox responses and the
+  bodyless mailbox shortcut. `H1P`/`H2A` then adopt the LeanIn v0.29 owner-lane APIs on those
+  paths; `H1Q` addresses true queued placement and single-acceptor rehome/direct-slot limits.
+- **Issue mapping.** `H1C` closes #141 and contributes to #143; `H1P`/`H1Q` address #142/#143;
+  `B1` closes #218; `V` closes the performance trackers once their acceptance holds on final
+  bytes. Existing #211/#213 remain separate follow-ups unless their paths are touched.
+- **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
+  (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
+  `HttpServerLeanin/H2.lean`; docs/bench contracts are reconciled at `L29`/`V` acceptance with
+  historical rows preserved. H2 dispatch-inline is the same server path as H2 inline (no
+  separate item); H1 dispatch arms are covered by `E1`/`H1P`.
+
+## Work items
+
+```json
+{
+  "version": 2,
+  "collector": "dag/v027-next",
+  "base": "c0bc4a1693b22f3f020a51041179775111b5f444",
+  "merge": "merge",
+  "delivery": "pr",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run \"$f\"; done && cd tests/suite && lake build && lake exe http-suite'",
+  "items": [
+    {
+      "id": "H1C",
+      "title": "HTTP core fast paths: H1 parse/encode and attested eager body source",
+      "outcome": "Validated fused ASCII H1 request-head/field parsing using byte predicates and String.ofByteArray after validation; allocation-free header-name comparison and response-head encode fast paths; adds an attested eager/fixed-bytes BodySource capability for route response fast paths; preserves exact bounds, error precedence, transfer/connection/header validation, and the kernel-checked invariants; removes per-request List-Char/String and multi-pass scans; measured Ir/req and allocation counts drop on H1 arms.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/H1.lean",
+        "Http/Value.lean",
+        "tests/wire/",
+        "tests/server/",
+        "tests/engine/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Touches Http/H1.lean and Http/Value.lean; E1 follows on Value/route code, advisory; tests wire/server/engine are shared with no other active item.",
+      "evidence": [
+        "H1 request/response parse/encode parity, error-precedence/limits, and kernel-checked invariants green; allocation and Ir/req comparison recorded",
+        "standard full gate and H1/route contracts green on final bytes"
+      ],
+      "commit": "http: add H1 allocation-free parse and encode fast paths"
+    },
+    {
+      "id": "H2C",
+      "title": "H2 pure HTTP fast paths, indexed stream state, and Huffman decode",
+      "outcome": "Pure H2 core removes per-request string/List/Array and GMP churn: byte-range ASCII octet conversion and validators, byte-oriented HPACK integer masks and direct common static-table lookups, codec double-extract/copy removal, indexed stream map and drain of affected streams, and byte-oriented Huffman decode; preserves wire/error/ordering/flow-control semantics, declaration-level purity, and the H2 proof/axiom checks; measured Ir/req and allocations drop.",
+      "dependsOn": [
+        "H1C"
+      ],
+      "ownedPaths": [
+        "Http/H2.lean",
+        "Http/H2/",
+        "tests/h2/",
+        "packages/http-server-leanin/check/H2ServerCoreContract.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Pure Http/H2 core and tests/h2; H2R/H2A edit the server route H2.lean and route check contracts, disjoint at source level.",
+      "evidence": [
+        "H2 codec/HPACK/Huffman/purity/kernel checks and pure-core contract green; parity/error/order/flow-control invariants preserved",
+        "measured callgrind Ir/req and allocation reduction on H2 inline/mailbox profiles; standard full gate green"
+      ],
+      "commit": "http/h2: add pure HTTP fast paths and indexed stream state"
+    },
+    {
+      "id": "B1",
+      "title": "Matched-thread serving matrix and benchmark accuracy (#218)",
+      "outcome": "Serving benchmark adds hyper server-role runtime controls (current_thread plus explicit multi-thread worker counts 1/2/4/8) and Node cluster/worker-thread server anchors; produces matched-worker rows for Node, hyper, and Lean at 1/2/4/8 workers under the same h2load construction; fixes runH1Serve to honor --workers and records server worker/thread counts, maximum latency, and queued connection distribution; updates serving-shape/doc contracts and reference documentation to require/record worker counts while preserving historical rows/annotations; marks unmatched-thread comparisons diagnostic-only, never headline/acceptance evidence; closes #218.",
+      "dependsOn": [
+        "H1C"
+      ],
+      "ownedPaths": [
+        "bench/ServeBench.lean",
+        "bench/anchor-hyper/",
+        "bench/anchor-node/",
+        "bench/scripts/",
+        "bench/contracts/",
+        "bench/lakefile.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Owns bench harness/contracts and reference docs; E1/H2R add eager/fast response cases to serving harness, and L29/V update pin/final docs; reconcile additively with historical rows preserved.",
+      "evidence": [
+        "matched-thread Node cluster, hyper server controls, and Lean rows at 1/2/4/8 workers recorded with worker/thread counts and max latency; runH1Serve honors --workers; any unmatched-thread comparison is explicitly labelled diagnostic-only",
+        "serving-shape/doc-shape/inventory contracts and standard gate green; historical rows preserved"
+      ],
+      "commit": "bench: match server worker counts and record matrix latency"
+    },
+    {
+      "id": "E1",
+      "title": "Attested eager response body, lazy bodyless cursor, and H1 route fast paths",
+      "outcome": "Uses the attested eager/fixed-bytes BodySource capability added by H1C on H1 streaming/pinned/dispatch/buffered routes with a lazy request-body cursor for bodyless requests, one coalesced head+body send for eligible responses, and fused dispatch/mailbox bookkeeping leaves; gated/blocking sources keep the blocking-pool/head-first path and exact failure/trailer/backpressure/stop/cancel semantics; removes eligible response-body blocking-pool round trips and measured bookkeeping awaits/allocations; contracts cover fast/generic parity, fallback controls, and bodyful/error paths.",
+      "dependsOn": [
+        "H1C",
+        "B1"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H1RouteFastPathContract.lean",
+        "bench/ServeBench.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Depends H1C/B1; edits Server.lean and package check contracts before H1P/H1Q; bench/ServeBench.lean after B1; H2R consumes the BodySource capability.",
+      "evidence": [
+        "attested eager/lazy/coalesced fast path and gated/blocking fallback contracts green; byte/header/status/error/trailer/backpressure/stop parity preserved",
+        "paired Ir/throughput and lock/wake counts recorded; standard full gate green"
+      ],
+      "commit": "http-server-leanin: add attested eager response and H1 route fast path"
+    },
+    {
+      "id": "L29",
+      "title": "Wait for and pin LeanIn v0.29.0 runtime performance primitives",
+      "outcome": "External wait item: dispatch only after LeanIn publishes v0.29.0 (release/0.29.0 PR #289 line; expected #290 all-11 owner-origin commit/TLS lane identity/targeted wake, #285, #278, plus the filed netuv wake/owner-submit, Pinned owner-lane, chosen-worker/rehome/direct-slot, and async/executor asks; if scope slips, pin the published subset and add a follow-up wait item for missing APIs). Pins all LeanIn manifests/lakefiles and current-pin docs to v0.29.0 tag with rev read-back and sc_tls unchanged; audits/adapts downstream code and records which asks landed; runs full gate, #217 stress/idle-peer EOF, and focused wake/owner-origin/Pinned/lane regressions and contracts; preserves historical rows/annotations.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Externally blocked on LeanIn v0.29.0 tag; pin manifests and current-pin docs overlap B1/V docs and prior pin surfaces; preserve historical rows/annotations and reconcile at replay.",
+      "evidence": [
+        "LeanIn v0.29.0 tag pinned with materialized rev read-back across all manifests; sc_tls unchanged; landed upstream issues/APIs audited and recorded",
+        "full standard gate, #217 stress/idle-peer EOF, and focused wake/owner-origin/Pinned/lane contracts green on final bytes; current-pin docs accurate"
+      ],
+      "commit": "deps: pin LeanIn v0.29.0 and adopt performance runtime"
+    },
+    {
+      "id": "H1P",
+      "title": "Adopt LeanIn v0.29 owner-lane primitives in H1 pinned/streaming/dispatch routes (lock-free fast path)",
+      "outcome": "H1 pinned buffered/streaming and dispatch inline/mailbox routes use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch/mailbox bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
+      "dependsOn": [
+        "L29",
+        "E1"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H1FastPathAdoptionContract.lean",
+        "packages/http-server-leanin/check/H1MachineContract.lean",
+        "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
+        "packages/http-server-leanin/check/H1SharedLoopContract.lean",
+        "packages/http-server-leanin/check/H1SinglePinnedStreamingContract.lean",
+        "packages/http-server-leanin/check/H1PinnedBufferedGroupContract.lean",
+        "packages/http-server-leanin/check/contracts/C1MailboxContract.lean",
+        "packages/http-server-leanin/check/contracts/C2DispatchInlineContract.lean",
+        "packages/http-server-leanin/check/contracts/C3MailboxDispatchContract.lean",
+        "packages/http-server-leanin/check/contracts/D1DispatchDrainContract.lean",
+        "packages/http-server-leanin/check/contracts/MailboxLaneHandoffContract.lean",
+        "packages/http-server-leanin/check/contracts/ServerPinnedRecvContract.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Depends L29/E1; edits Server.lean and H1/dispatch contracts after E1 and before H1Q; contract files are H1-only, no H2/Http.H2 import.",
+      "evidence": [
+        "owner-lane fixed/eager streaming fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; gated/off-owner fallback contracts green",
+        "H1 streaming/pinned-buffered/dispatch inline/mailbox contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green"
+      ],
+      "commit": "http-server-leanin: adopt LeanIn owner-lane primitives in H1 pinned routes"
+    },
+    {
+      "id": "H1Q",
+      "title": "True lane placement and direct-slot rehome for H1 queued/single-queued routes",
+      "outcome": "Uses released LeanIn v0.29 chosen-worker/lane primitives, home-lane targeted delivery/wake, rehome plus body-on-owner-lane direct raw slots so carrier-group queued-buffered distributes accepted connections across idle carriers instead of staying acceptor-local, and single-queued-buffered removes double cross-thread hops and hidden 100ms poll stalls via event-ready/owner-submit wake; preserves admission/connection identity/keep-alive/backpressure/close/refusal semantics and existing contracts; records distribution, thread/max-latency, Ir, and throughput evidence.",
+      "dependsOn": [
+        "L29",
+        "H1P"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H1SharedGroupContract.lean",
+        "packages/http-server-leanin/check/H1SingleQueuedContract.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Depends L29/H1P; edits Server.lean after H1P and H1 queued contracts only.",
+      "evidence": [
+        "carrier-group queued connection distribution across carriers and fixed-work n2/n4/n8 scaling recorded; single-queued max latency no longer 100ms and double-hop CPU/request reduced",
+        "H1 queued/shared group contracts and standard full gate green; no regression to other H1 routes; paired/local/reference evidence recorded"
+      ],
+      "commit": "http-server-leanin: place H1 queued routes across chosen lanes"
+    },
+    {
+      "id": "H2R",
+      "title": "H2 inline/mailbox attested response fast path and bodyless mailbox shortcut",
+      "outcome": "Uses the shared attested eager/fixed BodySource capability for an H2 inline response prefetch/coalesced HEADERS+DATA batch on safe sources and an H2 mailbox response fast batch plus bodyless-request fast path; preserves gated-source fallback, flow control, trailers, reset/GOAWAY/stop/cancel/typed failures, window withholding, and body-cursor contracts; removes eligible blocking-pool/channel/spawn hops and unbounded buffering; contracts cover fast/generic parity, bodyful/credit/reset/fallback paths.",
+      "dependsOn": [
+        "H1C",
+        "H2C",
+        "E1"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H2BodyOrderContract.lean",
+        "packages/http-server-leanin/check/H2CallerOwnedServeContract.lean",
+        "packages/http-server-leanin/check/H2CreditContract.lean",
+        "packages/http-server-leanin/check/H2DispatchContract.lean",
+        "packages/http-server-leanin/check/H2FailureContract.lean",
+        "packages/http-server-leanin/check/H2InlineFastPathContract.lean",
+        "packages/http-server-leanin/check/H2OutboundSeamContract.lean",
+        "packages/http-server-leanin/check/H2Peer.lean",
+        "packages/http-server-leanin/check/H2PrefaceContract.lean",
+        "packages/http-server-leanin/check/H2ResetDrainContract.lean",
+        "packages/http-server-leanin/check/H2SeamContract.lean",
+        "packages/http-server-leanin/check/H2SharedServeContract.lean",
+        "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Depends H1C/H2C/E1; edits H2.lean and H2 route contracts before H2A; overlaps H2A on H2.lean and route contracts by dependency order.",
+      "evidence": [
+        "H2 inline/mailbox parity, gated fallback, bodyful/credit/reset/GOAWAY/failure contracts green; no unbounded buffering",
+        "paired Ir/throughput rows recorded on inline and mailbox; standard full gate green"
+      ],
+      "commit": "http-server-leanin: add H2 inline/mailbox response fast paths"
+    },
+    {
+      "id": "H2A",
+      "title": "Adopt LeanIn v0.29 owner-lane/async primitives in H2 inline and mailbox routes",
+      "outcome": "H2 inline/mailbox routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, native-ring stream job/mailbox, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving mailbox semantics, flow control, backpressure, reset/GOAWAY and failure contracts; the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; per-stream Task/Channel/spawn/await allocations are removed; lock/wake/Ir/throughput and p-scaling evidence recorded.",
+      "dependsOn": [
+        "L29",
+        "H2R",
+        "H2C"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H2BodyOrderContract.lean",
+        "packages/http-server-leanin/check/H2CallerOwnedServeContract.lean",
+        "packages/http-server-leanin/check/H2CreditContract.lean",
+        "packages/http-server-leanin/check/H2DispatchContract.lean",
+        "packages/http-server-leanin/check/H2FailureContract.lean",
+        "packages/http-server-leanin/check/H2InlineFastPathContract.lean",
+        "packages/http-server-leanin/check/H2OutboundSeamContract.lean",
+        "packages/http-server-leanin/check/H2Peer.lean",
+        "packages/http-server-leanin/check/H2PrefaceContract.lean",
+        "packages/http-server-leanin/check/H2ResetDrainContract.lean",
+        "packages/http-server-leanin/check/H2SeamContract.lean",
+        "packages/http-server-leanin/check/H2SharedServeContract.lean",
+        "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Depends L29/H2R/H2C; edits H2.lean and H2 route contracts after H2R; overlaps H2R on these paths by dependency order.",
+      "evidence": [
+        "H2 inline/mailbox bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
+        "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green"
+      ],
+      "commit": "http-server-leanin: adopt LeanIn async/owner-lane primitives in H2 routes"
+    },
+    {
+      "id": "V",
+      "title": "v0.27.0 final verification and matched-thread reference performance record",
+      "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor.",
+      "dependsOn": [
+        "H1C",
+        "H2C",
+        "B1",
+        "E1",
+        "L29",
+        "H1P",
+        "H1Q",
+        "H2R",
+        "H2A"
+      ],
+      "ownedPaths": [
+        "docs/PERFORMANCE.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Final verification after all items; owns final PERFORMANCE/AGENTS/README and doc-shape contracts, advisory with earlier B1/L29 doc edits; historical rows preserved.",
+      "evidence": [
+        "final standard full gate, relevant contracts/pin checks/import closure/doc-shape/inventory/treefmt green on exact final bytes with commands/host/construction recorded",
+        "matched-thread reference rows (worker/thread counts, max latency, queued distribution, lock/wake counts) recorded and are the only accepted Node/hyper comparison; unmatched-thread rows labelled diagnostic-only; docs accurate/historical preserved; issue closures/dispositions recorded"
+      ],
+      "commit": "docs: record v0.27.0 final verification and reference rows"
+    }
+  ]
+}
+```
