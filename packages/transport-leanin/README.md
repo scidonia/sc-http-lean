@@ -690,8 +690,10 @@ nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build T
 The client facade benchmark `bench/contracts/client-facade-bench.sh` runs from the repository
 root inside one dev-shell invocation, builds `bench-serving` once with
 `(cd bench && lake build bench-serving)` and `TransportLeanin` once, starts one fresh
-`bench-serving` process per arm (`h2-serve` or `h1-shared`, `--workers 1`, FIFO-held stdin), and
-runs a generated temporary Lean driver under
+`bench-serving` process per arm (`--mode h2-carrier-group-pinned-streaming` or
+`--mode h1-single-pinned-buffered`, `--workers 1`, FIFO-held stdin; the legacy `h2-serve` and
+`h1-shared` tokens remain accepted as deprecated input aliases), and runs a generated temporary
+Lean driver under
 `packages/transport-leanin/.lake/build/client-facade-bench/` through the package `lake env lean`
 with the five LeanIn `--load-dynlib` flags. It asserts output shape and construction relations
 only, never measured values, and prints keyed `cfbench-meta` and `cfbench` rows covering

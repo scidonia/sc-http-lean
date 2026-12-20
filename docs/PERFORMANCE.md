@@ -44,8 +44,7 @@ benchmark and verification run at LeanIn `v0.26.0`, covering the final client fa
 re-run and the final verification contracts, is recorded under **Final workstation development-loop
 client facade benchmark and verification (LeanIn v0.26.0)**; the historical client facade
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
-response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-shared` and `h2-inline`
-throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
+response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
 The current LeanIn pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`; the
 earlier `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` is preserved as history,
@@ -59,9 +58,8 @@ client measurement is documented under **Focused client performance harness**; i
 reference-instance rows yet, its focused shape contract is
 `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain
 preserved as workstation development-loop smoke and history. A recorded workstation
-development-loop HTTP/2 inline connection overhead measurement at LeanIn `v0.26.1`, covering
-paired `h2-shared` and `h2-inline` callgrind profiles, stage decomposition rows, and focused
-`h2-shared-n` scaling rows, is recorded under **Recorded workstation development-loop HTTP/2
+development-loop HTTP/2 inline connection overhead measurement at LeanIn `v0.26.1`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` callgrind profiles, stage decomposition rows, and focused
+`h2-carrier-group-pinned-streaming-inline-n` scaling rows, is recorded under **Recorded workstation development-loop HTTP/2
 inline connection overhead measurement (LeanIn v0.26.1)**. The current `sc_tls` pin is `v0.8.0`
 at commit `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming
 `v0.7.0`/`bc21224` are history and are not rewritten or re-measured.
@@ -84,21 +82,17 @@ What is measured, and what every row carries in common:
 
 - **Serving matrix rows (req/s).** Every arm is driven by `h2load` from the dev shell over
   loopback `127.0.0.1` on a fresh ephemeral port, one fresh server process per (arm, round), with
-  `-n 10000 -c 4`. HTTP/1.1 arms (`h1-serve`, `h1-shared`, `h1-dispatched-1`, `h1-dispatched-n`,
-  `h1-dispatched-mailbox`, `node-h1`, `hyper-h1`) use `--h1`. HTTP/2 arms use `-p h2c -m 8`:
+  `-n 10000 -c 4`. HTTP/1.1 arms (`h1-carrier-group-pinned-streaming`, `h1-single-pinned-buffered`, `h1-carrier-group-pinned-dispatch-inline-1`, `h1-carrier-group-pinned-dispatch-inline-4`, `h1-carrier-group-pinned-dispatch-mailbox`, `node-h1`, `hyper-h1`) use `--h1`. HTTP/2 arms use `-p h2c -m 8`:
   four client connections with up to eight concurrent streams each (at most 32 outstanding
   requests), the protocol's multiplexing behavior stated explicitly rather than pinned to one
-  request in flight. Five matched-concurrency variants — `h2-serve-m1`, `h2-inline-m1`,
-  `h2-shared-m1`, `node-h2-m1`, and `hyper-h2-m1` — drive the same server mode or anchor as their
+  request in flight. Five matched-concurrency variants — `h2-carrier-group-pinned-streaming-m1`, `h2-carrier-group-pinned-streaming-dispatch-inline-m1`, `h2-carrier-group-pinned-streaming-inline-m1`, `node-h2-m1`, and `hyper-h2-m1` — drive the same server mode or anchor as their
   `-m 8` twin at `-p h2c -m 1 -c 4`: four client connections with one concurrent stream each (at
-  most 4 outstanding requests), matching the h1 arms' `-c 4`. `h2-serve-4`, `h2-inline-4`, and
-  `h2-shared-4` are `-m 8`-only and run `bench-serving --mode h2-serve`, `--mode h2-inline`, and
-  `--mode h2-shared` with `--workers 4` (4 carriers); `h2-shared` is `-m 8`-only at 1 carrier.
-  `h1-dispatched-n` runs 4 carriers, `h1-dispatched-mailbox` runs 1 carrier and 1 mailbox of
+  most 4 outstanding requests), matching the h1 arms' `-c 4`. `h2-carrier-group-pinned-streaming-4`, `h2-carrier-group-pinned-streaming-dispatch-inline-4`, and `h2-carrier-group-pinned-streaming-inline-4` are `-m 8`-only and run `bench-serving --mode h2-carrier-group-pinned-streaming`, `--mode h2-carrier-group-pinned-streaming-dispatch-inline`, and `--mode h2-carrier-group-pinned-streaming-inline` with `--workers 4` (4 carriers); `h2-carrier-group-pinned-streaming-inline` is `-m 8`-only at 1 carrier.
+  `h1-carrier-group-pinned-dispatch-inline-4` runs 4 carriers, `h1-carrier-group-pinned-dispatch-mailbox` runs 1 carrier and 1 mailbox of
   capacity 64, and every other Lean arm runs 1 carrier. The driver states the matched-concurrency
   construction in its meta line
   `matched_concurrency=matched -m 1 beside -m 8 for h2 arms at 4 clients; h1 arms --h1 at 4 clients`.
-  One discard warmup round of 1000 requests runs against `h1-serve` before round 1. Connections
+  One discard warmup round of 1000 requests runs against `h1-carrier-group-pinned-streaming` before round 1. Connections
   are keep-alive, each request is a bodyless `GET /`, and `h2load` is the sole request generator.
   Rounds are shown raw and never averaged; the headline is the median across the three rounds with
   min–max. The two-column `h2-serve-4` pair recorded in the LeanIn `v0.20.0`/`v0.21.0` sections
@@ -113,7 +107,7 @@ What is measured, and what every row carries in common:
   `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` — are exported outside the repository with
   `git archive` and each built with its own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session alternates A then B for three rounds (A B A B A B) on
   the same host, with one discard 1000-request warmup on each arm before round 1. Every measured
-  run starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and
+  run starts a fresh server process `bench-serving --mode h2-carrier-group-pinned-streaming --workers 4` (4 carriers) and
   drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host
   load average (`/proc/loadavg`, first field) is read before and after every run and recorded with
   the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median
@@ -131,7 +125,7 @@ What is measured, and what every row carries in common:
   `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` — A and B are the existing exported factorial trees,
   exported outside the repository with `git archive`, and C is the W14 worktree at commit
   `4452bc993ea9e28e735420d2730e02fe8196d49d` built in place; each tree was built with its own
-  flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session rotates the three arms per round (round 1 A B C, round 2 B C A, round 3 C A B, repeating) for 10 measured rounds on the same host, with one discard 1000-request warmup on each arm before round 1. Every measured run starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median across the 10 rounds (the midpoint of the two central values) with min–max, and the figures are workstation development-loop baselines whose values are never asserted.
+  flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session rotates the three arms per round (round 1 A B C, round 2 B C A, round 3 C A B, repeating) for 10 measured rounds on the same host, with one discard 1000-request warmup on each arm before round 1. Every measured run starts a fresh server process `bench-serving --mode h2-carrier-group-pinned-streaming --workers 4` (4 carriers) and drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median across the 10 rounds (the midpoint of the two central values) with min–max, and the figures are workstation development-loop baselines whose values are never asserted.
 - **Paired LaneHandoff mailbox rows (req/s and streams/s).** Two exported repository trees — arm A
   base at commit `83a423e3ad321f13e5a42c25b731d78f18943d02`, and arm B at either the initial
   `ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb` (production commits
@@ -145,23 +139,23 @@ What is measured, and what every row carries in common:
   `git archive` and built with its own flake
   (`nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'`).
   The `h2-serve-4` guard uses `bench/scripts/run-paired-h2-serve-4.sh`, a fresh
-  `bench-serving --mode h2-serve --workers 4` server per run, `h2load -n 4000 -p h2c -m 8 -c 4`,
-  3 rounds alternating A then B, and one discard 1000-request warmup per arm. The
-  `h1-dispatched-mailbox` primary arm uses `bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1`, a fresh server per run with FIFO-held stdin,
+  `bench-serving --mode h2-carrier-group-pinned-streaming --workers 4` server per run, `h2load -n 4000 -p h2c -m 8 -c 4`,
+  3 rounds alternating A then B, and one discard 1000-request warmup per arm.
+  The `h1-carrier-group-pinned-dispatch-mailbox` primary arm uses `bench/scripts/run-paired-serving.sh --mode h1-carrier-group-pinned-dispatch-mailbox --workers 1`, a fresh server per run with FIFO-held stdin,
   `h2load --h1 -n 4000 -c 4`, 5 rounds alternating A then B, and one discard 1000-request warmup
   per arm. The dispatcher outbound guard uses `bench/scripts/run-paired-dispatcher.sh`, a fixed
-  base-built `bench-serving --mode h2-serve` peer per run, base-built versus after-built
+  base-built `bench-serving --mode h2-carrier-group-pinned-streaming` peer per run, base-built versus after-built
   `bench-dispatcher --streams 200`, one discard warmup plus two passes per arm in the order
   baseline pass 1, worker0-contention pass 1, baseline pass 2, worker0-contention pass 2, and 3
   paired rounds with tree order A then B, B then A, A then B. The host load average (`/proc/loadavg`, first field) is
   read before and after every measured run and recorded with the row; no CPU pinning is used.
   Rounds and pass rows are shown raw and never averaged; the headline is the 3-round median for
-  `h2-serve-4`, the 5-round median for `h1-dispatched-mailbox`, and the 6-pass-row median (the
+  `h2-carrier-group-pinned-streaming-4`, the 5-round median for `h1-carrier-group-pinned-dispatch-mailbox`, and the 6-pass-row median (the
   midpoint of the two central values) per dispatcher arm, each with min–max. These are workstation
   development-loop baselines whose values are never asserted. Path coverage:
-  `h1-dispatched-mailbox` exercises `Dispatch.Mailbox` through `RequestMailbox.new`/`Mailbox.new`
+  `h1-carrier-group-pinned-dispatch-mailbox` exercises `Dispatch.Mailbox` through `RequestMailbox.new`/`Mailbox.new`
   and not the outbound `CommandMailbox`; `bench-dispatcher` exercises the outbound
-  `CommandMailbox` and not `Dispatch.Mailbox`; `h2-serve-4` exercises the `serveH2` route's
+  `CommandMailbox` and not `Dispatch.Mailbox`; `h2-carrier-group-pinned-streaming-4` exercises the `serveH2CarrierGroupPinnedStreaming` route's
   separate per-stream `Task.Sync.Channel` mailbox and neither crossing. In the initial pair the
   base-to-`ba21375` production diff is limited to `Outbound.lean` and `Dispatch.lean`, while the
   reverted base-to-`599814a` production diff is limited to `Dispatch.lean` (outbound restored to
@@ -178,7 +172,7 @@ What is measured, and what every row carries in common:
   (`nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving'`). One session
   alternates A then B for 10 measured rounds on the same host, with one discard 1000-request
   warmup per arm before round 1. Every measured run starts a fresh server process
-  `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with
+  `bench-serving --mode h2-carrier-group-pinned-streaming --workers 4` (4 carriers) and drives it with
   `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average
   (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run
   row. All 20 measured runs were clean (4000 succeeded, 0 failed, 0 errored, 0 timeout, server
@@ -196,16 +190,16 @@ What is measured, and what every row carries in common:
   `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`, built with their own trees'
   `nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'`.
   The dispatcher pair uses `bench/scripts/run-paired-dispatcher.sh` with a fixed base-built
-  `bench-serving --mode h2-serve` peer per run and 10 paired rounds (20 pass rows per arm per
-  tree). The `h2-serve-4` guard uses `bench/scripts/run-paired-h2-serve-4.sh` for 3 rounds with
-  `bench-serving --mode h2-serve --workers 4` and `h2load -n 4000 -p h2c -m 8 -c 4`; the
-  `h1-dispatched-mailbox` guard uses `bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1` for 5 rounds with `h2load --h1 -n 4000 -c 4`. No CPU
+  `bench-serving --mode h2-carrier-group-pinned-streaming` peer per run and 10 paired rounds (20 pass rows per arm per
+  tree). The `h2-carrier-group-pinned-streaming-4` guard uses `bench/scripts/run-paired-h2-serve-4.sh` for 3 rounds with
+  `bench-serving --mode h2-carrier-group-pinned-streaming --workers 4` and `h2load -n 4000 -p h2c -m 8 -c 4`; the
+  `h1-carrier-group-pinned-dispatch-mailbox` guard uses `bench/scripts/run-paired-serving.sh --mode h1-carrier-group-pinned-dispatch-mailbox --workers 1` for 5 rounds with `h2load --h1 -n 4000 -c 4`. No CPU
   pinning is used and the host load average (`/proc/loadavg`, first field) is recorded before and
   after every measured run. Rounds and pass rows are shown raw and never averaged; the
-  dispatcher headline is the 20-pass-row median per arm, the `h2-serve-4` headline the 3-round
-  median, and the `h1-dispatched-mailbox` headline the 5-round median, each with min–max.
+  dispatcher headline is the 20-pass-row median per arm, the `h2-carrier-group-pinned-streaming-4` headline the 3-round
+  median, and the `h1-carrier-group-pinned-dispatch-mailbox` headline the 5-round median, each with min–max.
 - **Dispatcher rows (streams/s and per-stream latency).** One pass submits 200 bodyless `GET /`
-  requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-serve`
+  requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-carrier-group-pinned-streaming`
   peer serving the same fixed body. Submission is made from four dedicated non-owner OS threads,
   each with at most one stream outstanding, so at most four streams are in flight on the one
   pinned connection and every `Session.openStream` runs off the carrier loop's owning thread. The
@@ -228,7 +222,7 @@ What is measured, and what every row carries in common:
   nanoseconds divided by 10000. Passes are shown raw and never averaged; the headline is the
   median across the two passes (the midpoint of the two values) with min–max.
 - **Decomposition rows (ns/op, req/s, and p50/p99 latency).** The decomposition executable
-  mirrors the shipped `serveH2` route's per-request stage sequence in memory on one thread,
+  mirrors the shipped `serveH2CarrierGroupPinnedStreaming` route's per-request stage sequence in memory on one thread,
   timing six component rows, one op per request-cycle stage, at 10000 calls per pass with two
   separately timed passes per row; every timed call is checked and folded into a checksum that
   must equal the call count, and each row's output is validated against the fixed workload by a
@@ -245,7 +239,7 @@ What is measured, and what every row carries in common:
   calls per pass in two separately timed passes; every timed call is checked and folded into a
   checksum that must equal 10000, and each row's output is validated against the fixed workload
   by a precondition before each timed pass. The cycle row is a single warm persistent keep-alive
-  connection to a `bench-serving --mode h1-shared` peer, with 10 discard warmup requests
+  connection to a `bench-serving --mode h1-single-pinned-buffered` peer, with 10 discard warmup requests
   excluded and 1000 timed sequential requests, reporting mean ns/op and nearest-rank p50/p99;
   connect/accept and close are excluded. The remainder is computed per pass as that pass's
   cycle ns/op minus the same pass's in-memory `parse-head`, `handler`, and `response-encode`
@@ -256,7 +250,7 @@ What is measured, and what every row carries in common:
 - **Client facade rows (ns, req/s, and p50/p99 latency).** Every arm is driven by the public
   `TransportLeanin.Client` facade through a temporary Lean measurement driver generated inside
   the run and removed on exit, against one fresh `bench-serving` process per arm
-  (`--mode h2-serve` or `--mode h1-shared`, `--workers 1`, FIFO-held stdin) on loopback
+  (`--mode h2-carrier-group-pinned-streaming` or `--mode h1-single-pinned-buffered`, `--workers 1`, FIFO-held stdin) on loopback
   `127.0.0.1`; the script builds `bench-serving` once and never calls `nix develop` from inside
   the dev shell. The rows cover (a) per-worker HTTP/2 connection and handshake overhead,
   (b) HTTP/2 stream concurrency and HTTP/1.1 backpressure throughput and latency, and (c) HTTP/1.1
@@ -266,7 +260,7 @@ What is measured, and what every row carries in common:
   facade benchmark (LeanIn v0.26.0)** for the historical run and **Final workstation
   development-loop client facade benchmark and verification (LeanIn v0.26.0)** for the final run.
 - **WebSocket echo and throughput rows (msgs/s and p50/p99 latency).** The server peer is
-  `bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade` (1 pinned carrier, RFC 6455
+  `bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` over `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade` (1 pinned carrier, RFC 6455
   handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).
   `bench-websocket` drives the message arms through `WebSocketLeanin.connect`
   (`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket
@@ -275,7 +269,7 @@ What is measured, and what every row carries in common:
   connect-to-validated-handshake latency (1 discard warmup connection then 100 measured fresh
   connections per pass, clean close each), and the ceiling control through
   `bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same
-  masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`
+  masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveH1CarrierGroupPinnedStreamingUpgrade`
   route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 32 declared arms: the 22
   original upgrade, sequential message, socket, and ceiling arms plus 10 concurrent arms
   (`concurrent-pinned-16`, `concurrent-ordinary-16`, `concurrent-pinned-64`,
@@ -3569,54 +3563,53 @@ handler-contract axis, `streaming` means the handler runs with a live body curso
 means the complete request body is read before handler dispatch.
 
 For carrier-group shapes the count convention is `n` workers = `n` carriers = `n` acceptors,
-with one acceptor on each carrier/worker sharing one group-bound listener and port. For the
-historical single shapes `serveShared` and `serveH2Shared` the count convention is one acceptor
-and one worker, with the acceptor on worker 0 on the caller-owned loop. For the
-`h1-single-queued-n` arms the count convention is 1 dedicated acceptor on the caller-owned loop
-plus `n` queued pool workers: the dedicated acceptor is not one of the `n` pool workers, and the
-route starts `n` pool carriers at worker indices `0..n-1` on the caller's executor. For the
-`h1-single-pinned-1` arm the count convention is 1 acceptor on the caller-owned loop and worker 0
-on that loop. The driver's
-`scaling-meta` output records this convention in its `count_convention` line and records each
-arm's effective `workers` and `acceptors` fields.
+with one acceptor on each carrier/worker sharing one group-bound listener and port. For the single
+shapes `serveH1SinglePinnedBuffered` and `serveH2SinglePinnedStreaming` the count convention is
+one acceptor and one worker, with the acceptor on worker 0 on the caller-owned loop. For the
+`h1-single-queued-buffered-n` arms the count convention is 1 dedicated acceptor on the
+caller-owned loop plus `n` queued pool workers: the dedicated acceptor is not one of the `n` pool
+workers, and the route starts `n` pool carriers at worker indices `0..n-1` on the caller's
+executor. For the `h1-single-pinned-streaming-1` arm the count convention is 1 acceptor on the
+caller-owned loop and worker 0 on that loop. The driver's `scaling-meta` output records this
+convention in its `count_convention` line and records each arm's effective `workers` and
+`acceptors` fields.
 
 The driver runs only these seventeen fixed arms in this declared order:
 
 ```text
-h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
+h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8
 ```
 
 | Arm | bench-serving mode | Route | Topology | Placement | Handler contract | Protocol | Workers | Acceptors |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |
-| `h1-pinned-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-pinned-buffered --workers n` | `HttpServerLeanin.servePinnedBufferedGroup` | `carrier-group` | `pinned` | `buffered` | `h1` | `n` | `n` |
-| `h1-single-queued-n` (`n` in `{1,2,4,8}`) | `--mode h1-single-queued --workers n` | `HttpServerLeanin.serveSingleQueuedBuffered` | `single` | `queued` | `buffered` | `h1` | `n` | `1` |
-| `h1-single-pinned-1` | `--mode h1-single-pinned --workers 1` | `HttpServerLeanin.serveSinglePinnedStreaming` | `single` | `pinned` | `streaming` | `h1` | `1` | `1` |
-| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |
+| `h1-carrier-group-queued-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-carrier-group-queued-buffered --workers n` | `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |
+| `h1-carrier-group-pinned-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-carrier-group-pinned-buffered --workers n` | `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` | `carrier-group` | `pinned` | `buffered` | `h1` | `n` | `n` |
+| `h1-single-queued-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-single-queued-buffered --workers n` | `HttpServerLeanin.serveH1SingleQueuedBuffered` | `single` | `queued` | `buffered` | `h1` | `n` | `1` |
+| `h1-single-pinned-streaming-1` | `--mode h1-single-pinned-streaming --workers 1` | `HttpServerLeanin.serveH1SinglePinnedStreaming` | `single` | `pinned` | `streaming` | `h1` | `1` | `1` |
+| `h2-carrier-group-pinned-streaming-inline-n` (`n` in `{1,2,4,8}`) | `--mode h2-carrier-group-pinned-streaming-inline --workers n` | `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |
 
-`HttpServerLeanin.serveSharedGroup` is the carrier-group/queued/buffered/h1 route: `p` carriers
+`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` is the carrier-group/queued/buffered/h1 route: `p` carriers
 accept on one group-bound listener/port shared across the carriers, each accepted connection's
 buffered request is placed on the shared work pool, the handler is the generic
-`SharedHandler Context` alias (`Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response`; the identifier names the handler type, not a placement), and
-`onBodyFailure` contains per-connection failures while the route keeps serving. `h1-shared-n` for
-every `n` including `1` drives this route; `n = 1` is the one-worker = one-carrier =
-one-acceptor instance of `serveSharedGroup` and never uses `serveShared`.
+`BufferedHandler Context` alias (`Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response`; the identifier names the handler type, not a placement), and
+`onBodyFailure` contains per-connection failures while the route keeps serving. `h1-carrier-group-queued-buffered-n` for every `n` including `1` drives this route; `n = 1` is the one-worker = one-carrier =
+one-acceptor instance of `serveH1CarrierGroupQueuedBuffered` and never uses `serveH1SinglePinnedBuffered`.
 
-`HttpServerLeanin.servePinnedBufferedGroup` is the carrier-group/pinned/buffered/h1 route: `p`
+`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` is the carrier-group/pinned/buffered/h1 route: `p`
 workers = `p` carriers = `p` acceptors, one acceptor per carrier/worker sharing one group-bound
 listener/port (`p = 1` is its single-acceptor instance), each accepted connection a `PinnedConn`
 body on the accepting carrier's owner lane through LeanIn's pinned group route
 `Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`): request parsing, the buffered
 request-body read, handler computation, buffered response preparation/drain and response write
 stay on that owner lane, with no queued placement, no shared inject, no cross-carrier migration
-and no route-owned blocking pool. The handler is the generic `SharedHandler Context` alias
+and no route-owned blocking pool. The handler is the generic `BufferedHandler Context` alias
 (`Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response`), the
 compiled pinned-body connection machine runs through `PinnedConn.route.run`, reads through
-`PinnedConn.recvWith?` under the resolved `PinnedReadControls`, writes response chunks with
+`PinnedConn.recvWith?` under the resolved `ReadControls`, writes response chunks with
 owner-lane machine-await `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch, and
 steps the handler `EAsync` on the owner lane through `PinnedConn.route` operation context/owner
-push; unlike `serveShared` it has no raw `Conn`/direct-view slot table and every write goes
-through the pinned async send verbs. Buffered semantics match `serveShared`, including the
+push; unlike `serveH1SinglePinnedBuffered` it has no raw `Conn`/direct-view slot table and every write goes
+through the pinned async send verbs. Buffered semantics match `serveH1SinglePinnedBuffered`, including the
 head/trailer/framing/fixed-body/coding refusals before the handler, keep-alive reuse, at most one
 final response, informational `101` refusal before any response byte, no handover, and
 `204`/`205`/`HEAD`/no-body handling; `onBodyFailure` contains per-connection failures while the
@@ -3630,17 +3623,17 @@ its owner lane (`none` makes no observation call and changes no serving semantic
 group accepts, `forceHandoff` selects LeanIn's single-acceptor fallback, `announce` reports the
 bound address and listener route once, and `readControls` governs the head and buffered body reads
 with an empty default using the route's own live clock, no per-read deadline and no stop arm.
-`h1-pinned-buffered-n` for every `n` including `1` drives this route; `n = 1` is its
+`h1-carrier-group-pinned-buffered-n` for every `n` including `1` drives this route; `n = 1` is its
 one-worker = one-carrier = one-acceptor instance. Its behavior is pinned by
 `http-server-leanin-h1-pinned-buffered-group-contract` (178 PASS assertions across rows R1–R7,
 no measured values asserted).
 
-`HttpServerLeanin.serveSingleQueuedBuffered` is the single/queued/buffered/h1 route: topology is
+`HttpServerLeanin.serveH1SingleQueuedBuffered` is the single/queued/buffered/h1 route: topology is
 `single` with one dedicated acceptor on the caller-owned loop, not one of the `n` queued pool
 workers; placement is `queued`; handler contract is `buffered` over the generic
-`SharedHandler Context` alias; protocol is `h1`; and the count is `n` queued pool workers. The
+`BufferedHandler Context` alias; protocol is `h1`; and the count is `n` queued pool workers. The
 caller supplies the `CarrierLoop`, an `Executor cap` with at least `n` workers, its own generic
-handler `Context`, `n`, the address, a `SharedHandler Context` handler, optional `RequestLimits`,
+handler `Context`, `n`, the address, a `BufferedHandler Context` handler, optional `RequestLimits`,
 `count?`, `announce` and `onAccepted?`, the required `onBodyFailure : IO.Error → IO Unit`, and
 calls the route on the loop's owning thread inside `Runtime.withCarrierLoop`; it returns
 `IO (Carriers cap × Except IO.Error Unit)`. The acceptor is dedicated rather than one of the `n`
@@ -3652,9 +3645,8 @@ at worker indices `0..n-1` on the caller's executor through `Runtime.startCarrie
 accepted connection is queued on the pool executor's shared inject with
 `Runtime.spawnShared executor` and `Conn.serveBody`, so `Conn.serveBody` publishes the pool
 executor's shared route on the connection before the body's first step and closes the connection
-on exit; the buffered
-request and response semantics are `serveShared`'s own
-`serveSharedConnectionMachine`/`handleConnectionBuffered` machine. Refusals match `serveShared`
+on exit; the buffered request and response semantics are `serveH1SinglePinnedBuffered`'s own
+`serveSharedConnectionMachine`/`handleConnectionBuffered` machine. Refusals match `serveH1SinglePinnedBuffered`
 (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501`
 unsupported final coding), with keep-alive reuse, at most one final response, and an informational
 `101` refused before any response byte as a contained connection error reported once to
@@ -3673,21 +3665,21 @@ executor, drains every admitted body, closes its listener once, and returns the 
 the handler uses the caller's generic `Context` and may run on any pool worker, so a blocking
 handler occupies one pool worker rather than the acceptor (`n = 1` serializes handlers on the one
 pool worker; `n >= 2` lets another pool worker proceed). Post-terminal raw throws are not
-separately claimed beyond the existing machine behavior. `h1-single-queued-n` for every `n`
+separately claimed beyond the existing machine behavior. `h1-single-queued-buffered-n` for every `n`
 including `1` drives this route; `n = 1` is one dedicated acceptor plus one pool worker, and
 `n >= 2` distributes accepted connection bodies across the pool workers. Its behavior is pinned
 by `http-server-leanin-h1-single-queued-contract` (215 PASS assertions across rows R1–R7, no
-measured values asserted).
+measured values asserted). `h1-single-queued-buffered-n` and `serveH1SingleQueuedBuffered` name the single-topology queued-buffered arm and route directly.
 
-`HttpServerLeanin.serveSinglePinnedStreaming` is the single/pinned/streaming/h1 route: topology is
+`HttpServerLeanin.serveH1SinglePinnedStreaming` is the single/pinned/streaming/h1 route: topology is
 `single` with one acceptor on the caller-owned `CarrierLoop` and worker `0` on that same loop and
-thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional
+thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional
 streamed response body source over the route-owned width-4 blocking pool, and protocol is `h1`.
 The caller creates and owns the loop, executor and generic handler context with
 `Runtime.withCarrierLoop` on the loop's owning thread and calls the route there with the address,
-`PinnedHandler Context`, optional `RequestLimits`, `count?`, `announce`, required
+`PinnedStreamingHandler Context`, optional `RequestLimits`, `count?`, `announce`, required
 `onBodyFailure : IO.Error → IO Unit`, optional `onAccepted? : Option (Option Nat → IO Unit)` and
-optional trailing `(readControls : PinnedReadControls := {})`; it returns
+optional trailing `(readControls : ReadControls := {})`; it returns
 `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`. The route adopts LeanIn's public
 `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is
 bound and announced on that loop, every accepted connection launches non-blockingly as a
@@ -3699,7 +3691,7 @@ executor. Connection, request, body, handler, framing and send work stay on the 
 the response body source's `openReader` and `next` pulls run on the width-4 blocking pool.
 Request limits, refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed
 body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer
-caps), keep-alive reuse and response policy are `serve`'s. `count?` bounds accepts on the runtime
+caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'s. `count?` bounds accepts on the runtime
 listener, `announce` reports the bound address and listener route once, `onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane, and
 `readControls` governs the head and body reads with an empty default using the route's own live
 clock, no per-read deadline and no stop arm. A connection-scoped failure is contained: it writes
@@ -3711,32 +3703,26 @@ accepting and returns `.error (.failed callbackError)`, and a throw from `onAcce
 `.unregisteredThread`, `.stoppedLane`) pass through unchanged. When an executor stop closes an
 awaited operation in flight, that closed-settlement error is contained like any other
 connection-scoped failure and reported once to `onBodyFailure`, and the route still returns
-`.ok ()` after draining when no other error was recorded. After `Runtime.servePinned` returns or
-throws the route attempts its blocking pool's `shutdownAndWait` once; a shutdown failure is never
-swallowed (a throw becomes an outer `IO.userError` keeping the original failure primary, `.ok ()`
+`.ok ()` after draining when no other error was recorded. After `Runtime.servePinned` returns or throws the route attempts its blocking pool's `shutdownAndWait` once; a shutdown failure is never swallowed (a throw becomes an outer `IO.userError` keeping the original failure primary, `.ok ()`
 becomes `.error (.failed poolError)`, `.error (.failed cause)` becomes `.error (.failed ...)` with
 the pool context appended, and a `.error (.refused refusal)` becomes an outer `IO.userError`
 naming both the refusal and the shutdown failure), while with a successful shutdown the runtime's
-result returns unchanged. `h1-single-pinned-1` drives this route and is its single fixed arm. Its
+result returns unchanged. `h1-single-pinned-streaming-1` drives this route and is its single fixed arm. Its
 behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (282 PASS assertions
-across rows R1–R7, no measured values asserted).
+across rows R1–R7, no measured values asserted). `h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly.
 
-`HttpServerLeanin.serveShared` is the single/pinned/buffered/h1 route: one caller-owned loop with
+`HttpServerLeanin.serveH1SinglePinnedBuffered` is the single/pinned/buffered/h1 route: one caller-owned loop with
 1 acceptor and 1 worker, the acceptor being worker 0 on that loop, and the compiled connection
-body scheduled on worker 0's pinned lane. The existing `bench-serving --mode h1-shared` mode
-drives `serveShared` and is preserved for the historical 20-arm serving matrix; it is not a
-scaling arm of this driver.
+body scheduled on worker 0's pinned lane. The `bench-serving --mode h1-single-pinned-buffered` mode drives `serveH1SinglePinnedBuffered` and is preserved for the historical 20-arm serving matrix; it is not a scaling arm of this driver.
 
-`HttpServerLeanin.serveH2Inline` is the carrier-group/pinned/streaming/h2 route: `n` workers =
+`HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` is the carrier-group/pinned/streaming/h2 route: `n` workers =
 `n` carriers = `n` acceptors, each accepted `PinnedConn` body on its accepting owner lane, fixed
-inline dispatch, and an `H2Handler` that consumes the live `H2BodyReader` cursor.
-`HttpServerLeanin.serveH2Shared` is the single/pinned/streaming/h2 caller-owned route on one
+inline dispatch, and an `H2StreamingHandler` that consumes the live `H2BodyReader` cursor.
+`HttpServerLeanin.serveH2SinglePinnedStreaming` is the single/pinned/streaming/h2 caller-owned route on one
 `CarrierLoop` with 1 acceptor on the caller loop and worker 0; it is not a scaling arm.
-`servePinnedBufferedGroup` is the driver's carrier-group/pinned/buffered/h1 arm,
-`serveSingleQueuedBuffered` is the driver's single/queued/buffered/h1 arm, and
-`serveSinglePinnedStreaming` is the driver's single/pinned/streaming/h1 arm; the single shapes
-`serveShared` (single/pinned/buffered/h1) and `serveH2Shared` (single/pinned/streaming/h2) remain
-out of scope of this driver and are not scaling arms.
+`serveH1CarrierGroupPinnedBuffered` is the driver's carrier-group/pinned/buffered/h1 arm,
+`serveH1SingleQueuedBuffered` is the driver's single/queued/buffered/h1 arm, and
+`serveH1SinglePinnedStreaming` is the driver's single/pinned/streaming/h1 arm; the single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) remain out of scope of this driver and are not scaling arms.
 
 ### Default construction
 
@@ -3764,22 +3750,18 @@ The corrected reference baseline is the focused run of `2026-12-19T13:53:03Z` at
 `CPUQuota=750%` and `MemoryMax=14G`; server and h2load share that scope, and the 4 client
 connections mean n=8 cannot occupy all 8 acceptors simultaneously (each round's
 `scaling-connection` rows carry the accepted-loop distribution). All 40 measured runs completed
-with zero failed, errored, or timed-out requests. These baseline rows cover the historical
-eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n`,
-`h1-single-queued-n` and `h1-single-pinned-1` arms.
+with zero failed, errored, or timed-out requests. These baseline rows cover the historical eight-arm run; no baseline is claimed here for the added `h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms.
 
-The focused arm names `h1-shared-n`, `h1-pinned-buffered-n`, `h1-single-queued-n`,
-`h1-single-pinned-1` and `h2-shared-n`, route identifiers `serveSharedGroup`,
-`servePinnedBufferedGroup`, `serveSingleQueuedBuffered`, `serveSinglePinnedStreaming`,
-`serveShared` and `serveH2Shared`, handler type `SharedHandler`, and
-driver/mode/script names containing `shared` are the interface's names; `h1-pinned-buffered-n`
-and `servePinnedBufferedGroup` name the pinned-buffered arm and route directly,
-`h1-single-queued-n` and `serveSingleQueuedBuffered` name the single-topology queued-buffered arm
-and route directly, `h1-single-pinned-1` and `serveSinglePinnedStreaming` name the single-topology
-pinned-streaming arm and route directly, while the `shared` names are legacy identifiers retained
-for interface compatibility. The matrix axes (`topology`, `placement`, `handler contract`, `protocol`, count)
-name their actual shapes. In this section, `queued`/`pinned` describe placement and
-`buffered`/`streaming` describe the handler contract; `shared` is not a placement term.
+The canonical focused arm names are `h1-carrier-group-queued-buffered-n`,
+`h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n`,
+`h1-single-pinned-streaming-1` and `h2-carrier-group-pinned-streaming-inline-n`, with routes
+`serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`,
+`serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`,
+`serveH1SinglePinnedBuffered` and `serveH2SinglePinnedStreaming`, and handler type
+`BufferedHandler`. The historical baseline rows below keep their recorded old arm labels. The
+matrix axes (`topology`, `placement`, `handler contract`, `protocol`, count) name their actual
+shapes. In this section, `queued`/`pinned` describe placement and `buffered`/`streaming` describe
+the handler contract.
 
 | Arm | Median req/s (min-max) | Median p50 | Median p99 | Median server CPU | Median client CPU | vs n=1 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -3805,16 +3787,16 @@ Per-round `req_s` values (alternating arm order; raw files under the run output 
 | `h2-shared-4` | 6438.00 | 7066.40 | 6487.30 | 6463.80 | 6269.90 |
 | `h2-shared-8` | 4619.70 | 4666.60 | 5175.60 | 4482.70 | 3808.70 |
 
-The corrected baseline shows the expected carrier-group queued-buffered H1 scaling: `h1-shared-n`
+The corrected baseline shows the expected carrier-group queued-buffered H1 scaling: `h1-carrier-group-queued-buffered-n`
 rises from 80177.50 req/s at n=1 to 132041.30 at n=4 and 134531.70 at n=8 (1.65x and 1.68x over
 n=1), saturating at the 4 physical cores while n=8 adds little over n=4. `h1-shared-2` has one
 low outlier round (78692.80; median 114973.10, spread 42.9%) while n=4 and n=8 spreads are 4.6% and
-4.2%. In contrast `h2-shared-n` declines with n: 7824.40 at n=1, 7344.70 at n=2, 6463.80 at n=4,
+4.2%. In contrast `h2-carrier-group-pinned-streaming-inline-n` declines with n: 7824.40 at n=1, 7344.70 at n=2, 6463.80 at n=4,
 and 4619.70 at n=8 (0.59x n=1), while median server CPU rises from 14.02 s to 60.35 s and p50
 rises from 4020 us to 5610 us; with only 4 client connections this is contention/overhead rather
 than connection scaling and is the baseline for the following H2 investigation. Historical
 20-arm short-run rows and the single caller-loop `h1-shared` rows remain preserved as history and
-are not rewritten; `h1-shared-1` here is the carrier-group queued-buffered route, not the older
+are not rewritten; the recorded `h1-shared-1` baseline row here is the carrier-group queued-buffered route, not the older
 single caller-loop route.
 
 ### Recorded fields, metadata, and raw files
@@ -3823,7 +3805,7 @@ The driver prints keyed `scaling-meta`, `scaling`, and `scaling-connection` line
 per-arm/round h2load files (`<arm>-r<round>.txt`) plus `metadata.txt` under the output directory.
 Each `scaling` line records the round, arm, route, mode, axes (`topology`, `placement`,
 `handler_contract`, `protocol`), `workers = n` and `acceptors = n` on carrier-group arms or
-`acceptors = 1` on `h1-single-queued-n` and `h1-single-pinned-1` arms, announced `url_port`, actual
+`acceptors = 1` on `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms, announced `url_port`, actual
 measured-phase completed requests (`completed`), `req_s`, `p50`, `p99`, zero
 `failed`/`errored`/`timeout`, `wall_s`, `h2load_finished_s`, `warmup_s`, `measure_s`, server CPU
 seconds (`server_cpu_s`, from the server process's `/proc/<pid>/stat` utime+stime delta), client
@@ -3871,12 +3853,7 @@ nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
 
 `shared-scaling-shape.sh` checks the fixed seventeen arms, their route/axis/count mapping, the
 alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row
-shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now includes the
-`h1-shared-group`, `h1-shared-group --workers 4`, `h1-pinned-buffered`,
-`h1-pinned-buffered --workers 4`, `h1-single-queued`, `h1-single-queued --workers 4` and
-`h1-single-pinned` rows with their `serve-connection` rows, and `h2-serving-shape.sh` includes
-the `h1-pinned-buffered`, `h1-shared-group`, `h1-single-queued` and `h1-single-pinned` usage
-tokens among the thirteen supported mode tokens. The
+shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now includes the `h1-carrier-group-queued-buffered`, `h1-carrier-group-queued-buffered --workers 4`, `h1-carrier-group-pinned-buffered`, `h1-carrier-group-pinned-buffered --workers 4`, `h1-single-queued-buffered`, `h1-single-queued-buffered --workers 4` and `h1-single-pinned-streaming` rows with their `serve-connection` rows, and `h2-serving-shape.sh` includes the `h1-carrier-group-pinned-buffered`, `h1-carrier-group-queued-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming` usage tokens among the thirteen supported mode tokens. The
 historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.
 
 The driver remains a development-loop instrument on a shared host with no CPU pinning, loopback
@@ -5061,6 +5038,49 @@ every run; `h2-shared-2` has 2 loops (3+1 or 2+2) every run; `h2-shared-4` has 2
   LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance
   replaces these workstation development-loop baselines as the canonical figures.
 
+## Historical benchmark naming
+
+Historical benchmark records in this document preserve measured values, row labels, host
+metadata, section headings, and command lines verbatim: do not rewrite them. Legacy tokens shown
+in historical commands are a deprecated input alias; legacy invocations run the same bench shape
+and emit canonical tokens in rows and metadata. In current/prospective prose this document uses
+canonical tokens and canonical route names. The canonical route-matrix glossary, axes, count
+conventions, and full old-to-canonical mapping live in `packages/http-server-leanin/README.md`.
+
+Disambiguation of the old shared labels: the matrix arm `h1-shared` maps to `h1-single-pinned-buffered` (route `serveH1SinglePinnedBuffered`, single pinned buffered).
+The focused-scaling arm `h1-shared-n` maps to `h1-carrier-group-queued-buffered` (route `serveH1CarrierGroupQueuedBuffered`, carrier-group queued buffered).
+
+Legacy mode and arm tokens are a deprecated input alias; canonical tokens are emitted by current drivers.
+
+Canonical route functions: `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`,
+`HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade`,
+`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered`,
+`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered`,
+`HttpServerLeanin.serveH1CarrierGroupPinnedDispatch`,
+`HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport`,
+`HttpServerLeanin.serveH1SinglePinnedBuffered`,
+`HttpServerLeanin.serveH1SinglePinnedStreaming`,
+`HttpServerLeanin.serveH1SingleQueuedBuffered`,
+`HttpServerLeanin.serveH2CarrierGroupPinnedStreaming`,
+`HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline`,
+`HttpServerLeanin.serveH2SinglePinnedStreaming`,
+`HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming`,
+`HttpServerLeanin.Compat.serveH1SinglePinnedBuffered`, and the low-level helper
+`HttpServerLeanin.serveGroupCarriersPinned`.
+
+Canonical mode tokens: `h1-carrier-group-pinned-streaming`, `h1-single-pinned-buffered`,
+`h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered`,
+`h1-single-pinned-streaming`, `h1-single-queued-buffered`,
+`h1-carrier-group-pinned-dispatch-inline-1`, `h1-carrier-group-pinned-dispatch-inline-4`,
+`h1-carrier-group-pinned-dispatch-mailbox`, `h2-carrier-group-pinned-streaming`,
+`h2-carrier-group-pinned-streaming-dispatch-inline`, `h2-carrier-group-pinned-streaming-inline`,
+and `h1-carrier-group-pinned-streaming-upgrade` (the WebSocket upgrade mode
+`bench-serving --mode h1-carrier-group-pinned-streaming-upgrade`; the h2 paired mode
+`bench-serving --mode h2-carrier-group-pinned-streaming --workers 4`).
+
+Canonical handler and control type names: `BufferedHandler`, `PinnedStreamingHandler`,
+`PinnedStreamingUpgradeHandler`, `H2StreamingHandler`, and `ReadControls`.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -5201,7 +5221,7 @@ flake.
     --out bench/results/paired-h2-serve-4-lanehandoff-reverted
 
   nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh \
-    --mode h1-dispatched-mailbox --workers 1 \
+    --mode h1-carrier-group-pinned-dispatch-mailbox --workers 1 \
     --server-a "$TREE_BASE/bench/.lake/build/bin/bench-serving" \
     --server-b "$TREE_REVERTED/bench/.lake/build/bin/bench-serving" \
     --git-head-a 83a423e3ad321f13e5a42c25b731d78f18943d02 \
@@ -5275,7 +5295,7 @@ flake.
     --out bench/results/paired-h2-serve-4-outbound-wake
 
   nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh \
-    --mode h1-dispatched-mailbox --workers 1 \
+    --mode h1-carrier-group-pinned-dispatch-mailbox --workers 1 \
     --server-a "$TREE_BASE/bench/.lake/build/bin/bench-serving" \
     --server-b "$TREE_WAKE/bench/.lake/build/bin/bench-serving" \
     --git-head-a 0a6aff1ac51929781a62809c5b51fc71c39e4638 \
@@ -5288,7 +5308,7 @@ flake.
 
 - WebSocket echo and throughput run (builds `bench-serving` and `bench-websocket`, compiles
   `bench/scripts/ws-ceiling-peer.c` into a temporary directory, starts
-  `bench-serving --mode ws-serve` with FIFO-held stdin and the raw TCP octet echo peer on loopback,
+  `bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` with FIFO-held stdin and the raw TCP octet echo peer on loopback,
   and runs `bench-websocket` against both, printing keyed `wsbench-meta`, `wsbench validation`,
   and raw per-round measured lines while writing the output log under the `--out` directory):
 
@@ -5303,24 +5323,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent
   ```
 
-- Focused scaling harness (fixed arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`,
-  `h1-shared-8`, `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`,
-  `h1-pinned-buffered-8`, `h1-single-queued-1`, `h1-single-queued-2`, `h1-single-queued-4`,
-  `h1-single-queued-8`, `h1-single-pinned-1`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, and
-  `h2-shared-8`; default
-  5 alternating rounds with 2 s discard warmup and 10 s measured window; `h1-shared-n` drives
-  `serveSharedGroup` through `bench-serving --mode h1-shared-group`, `h1-pinned-buffered-n` drives
-  `servePinnedBufferedGroup` through `bench-serving --mode h1-pinned-buffered`,
-  `h1-single-queued-n` drives `serveSingleQueuedBuffered` through
-  `bench-serving --mode h1-single-queued --workers n` (one dedicated acceptor on the caller-owned
-  loop + `n` queued pool workers), `h1-single-pinned-1` drives `serveSinglePinnedStreaming` through
-  `bench-serving --mode h1-single-pinned --workers 1` (one acceptor on the caller-owned loop and
-  worker 0 on that loop), and `h2-shared-n` drives `serveH2Inline` through
-  `bench-serving --mode h2-shared`, while existing `h1-shared`/`serveShared` is preserved for the
-  historical 20-arm matrix and the single shapes `serveShared` and `serveH2Shared` are not scaling
-  arms; the corrected reference-instance baseline rows cover the historical eight-arm run and no
-  baseline is claimed for the added `h1-pinned-buffered-n`, `h1-single-queued-n` and
-  `h1-single-pinned-1` arms):
+- Focused scaling harness (fixed arms `h1-carrier-group-queued-buffered-1`, `h1-carrier-group-queued-buffered-2`, `h1-carrier-group-queued-buffered-4`, `h1-carrier-group-queued-buffered-8`, `h1-carrier-group-pinned-buffered-1`, `h1-carrier-group-pinned-buffered-2`, `h1-carrier-group-pinned-buffered-4`, `h1-carrier-group-pinned-buffered-8`, `h1-single-queued-buffered-1`, `h1-single-queued-buffered-2`, `h1-single-queued-buffered-4`, `h1-single-queued-buffered-8`, `h1-single-pinned-streaming-1`, `h2-carrier-group-pinned-streaming-inline-1`, `h2-carrier-group-pinned-streaming-inline-2`, `h2-carrier-group-pinned-streaming-inline-4`, `h2-carrier-group-pinned-streaming-inline-8`; default 5 alternating rounds with 2 s discard warmup and 10 s measured window; `h1-carrier-group-queued-buffered-n` drives `serveH1CarrierGroupQueuedBuffered` through `bench-serving --mode h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered-n` drives `serveH1CarrierGroupPinnedBuffered` through `bench-serving --mode h1-carrier-group-pinned-buffered`, `h1-single-queued-buffered-n` drives `serveH1SingleQueuedBuffered` through `bench-serving --mode h1-single-queued-buffered --workers n` (one dedicated acceptor on the caller-owned loop + `n` queued pool workers), `h1-single-pinned-streaming-1` drives `serveH1SinglePinnedStreaming` through `bench-serving --mode h1-single-pinned-streaming --workers 1` (one acceptor on the caller-owned loop and worker 0 on that loop), and `h2-carrier-group-pinned-streaming-inline-n` drives `serveH2CarrierGroupPinnedStreamingInline` through `bench-serving --mode h2-carrier-group-pinned-streaming-inline`, while existing `h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`) and the single shapes `serveH1SinglePinnedBuffered` and `serveH2SinglePinnedStreaming` are not scaling arms; the corrected reference-instance baseline rows cover the historical eight-arm run and no baseline is claimed for the added `h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh
@@ -5329,12 +5332,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
   ```
 
-- HTTP/2 inline response fast-path measurement (paired throughput for `h2-shared --workers 4`,
-  `h2-shared --workers 1`, and `h2-inline --workers 1` with one fresh server per arm per run and
-  FIFO-held stdin, one discard 1000-request warmup per arm before round 1, `h2load -n 4000 -p h2c -m 8 -c 4`, and 3 alternating rounds, plus gated before/after callgrind profiles for `h2-shared`
-  and `h2-inline` with `taskset -c 2 server; taskset -c 3 client (disjoint)`, `requests=200`,
-  `path=/bench`, `--instr-atstart=no`, and `callgrind_control -i on` before `GO` and `-i off`
-  after `DONE` while the connection is open; the before tree is exported with `git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92`, each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn
+- HTTP/2 inline response fast-path measurement (paired throughput for `h2-carrier-group-pinned-streaming-inline --workers 4`, `h2-carrier-group-pinned-streaming-inline --workers 1`, and `h2-carrier-group-pinned-streaming-dispatch-inline --workers 1` with one fresh server per arm per run and FIFO-held stdin, one discard 1000-request warmup per arm before round 1, `h2load -n 4000 -p h2c -m 8 -c 4`, and 3 alternating rounds, plus gated before/after callgrind profiles for `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` with `taskset -c 2 server; taskset -c 3 client (disjoint)`, `requests=200`, `path=/bench`, `--instr-atstart=no`, and `callgrind_control -i on` before `GO` and `-i off` after `DONE` while the connection is open; the before tree is exported with `git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92`, each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn
   `8e75510b78165c89c7d1f1207c4e1de42dc093f8` (`v0.26.0`) and `sc_tls`
   `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`), verified with `git rev-parse`, and both trees build `bench-serving` with
   their own flake; the recorded rows, host metadata, limits, and cadence are under **Recorded
@@ -5356,7 +5354,7 @@ flake.
   (cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving')
   nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving'
   nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
-    --mode h2-shared --workers 4 --clients 4 --h2-streams 8 \
+    --mode h2-carrier-group-pinned-streaming-inline --workers 4 --clients 4 --h2-streams 8 \
     --requests 4000 --warmup 1000 --rounds 3 \
     --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
     --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
@@ -5366,7 +5364,7 @@ flake.
     --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
     --out bench/results/paired-h2-serving-h2-shared-w4
   nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
-    --mode h2-shared --workers 1 --clients 4 --h2-streams 8 \
+    --mode h2-carrier-group-pinned-streaming-inline --workers 1 --clients 4 --h2-streams 8 \
     --requests 4000 --warmup 1000 --rounds 3 \
     --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
     --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
@@ -5376,7 +5374,7 @@ flake.
     --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
     --out bench/results/paired-h2-serving-h2-shared-w1
   nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
-    --mode h2-inline --workers 1 --clients 4 --h2-streams 8 \
+    --mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --clients 4 --h2-streams 8 \
     --requests 4000 --warmup 1000 --rounds 3 \
     --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
     --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
@@ -5386,19 +5384,19 @@ flake.
     --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
     --out bench/results/paired-h2-serving-h2-inline-w1
   nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-    --arm h2-shared --workers 1 --requests 200 --path /bench \
+    --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench \
     --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-before \
     --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
   nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-    --arm h2-inline --workers 1 --requests 200 --path /bench \
+    --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench \
     --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-before \
     --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
   nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-    --arm h2-shared --workers 1 --requests 200 --path /bench \
+    --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench \
     --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-after \
     --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
   nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-    --arm h2-inline --workers 1 --requests 200 --path /bench \
+    --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench \
     --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-after \
     --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
   nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh
@@ -5420,9 +5418,9 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh
   ```
 
-- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
+- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-carrier-group-pinned-streaming`;
   `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
-  recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-serve-4` for the head that recorded that arm separately):
+  recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-carrier-group-pinned-streaming-4` for the head that recorded that arm separately):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh
@@ -5431,14 +5429,14 @@ flake.
   The driver prints `matrix-meta ...` lines and one `matrix <round> <arm> ...` line per (arm,
   round), and writes raw per-(arm, round) h2load output to `bench/results/`.
 
-- Outbound dispatcher at the recorded size, against a `bench-serving --mode h2-serve` peer started
+- Outbound dispatcher at the recorded size, against a `bench-serving --mode h2-carrier-group-pinned-streaming` peer started
   with FIFO-held stdin:
 
   ```bash
   peer_out="$(mktemp)"
   peer_fifo="$(mktemp -u)"
   mkfifo "$peer_fifo"
-  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-serve' \
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-carrier-group-pinned-streaming' \
     <"$peer_fifo" >"$peer_out" 2>&1 &
   peer_pid=$!
   exec 3>"$peer_fifo"
@@ -5450,14 +5448,14 @@ flake.
   rm -f "$peer_fifo" "$peer_out"
   ```
 
-- Serving-cost decomposition, against a `bench-serving --mode h2-serve` peer started with
+- Serving-cost decomposition, against a `bench-serving --mode h2-carrier-group-pinned-streaming` peer started with
   FIFO-held stdin:
 
   ```bash
   peer_out="$(mktemp)"
   peer_fifo="$(mktemp -u)"
   mkfifo "$peer_fifo"
-  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-serve' \
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-carrier-group-pinned-streaming' \
     <"$peer_fifo" >"$peer_out" 2>&1 &
   peer_pid=$!
   exec 3>"$peer_fifo"
@@ -5472,14 +5470,14 @@ flake.
   The instrument prints `decomp-meta ...` lines, keyed `decomp validation`, `decomp component`,
   `decomp cycle`, `decomp throughput`, and `decomp remainder` lines.
 
-- HTTP/1.1 serving-cost decomposition, against a `bench-serving --mode h1-shared` peer started
+- HTTP/1.1 serving-cost decomposition, against a `bench-serving --mode h1-single-pinned-buffered` peer started
   with FIFO-held stdin:
 
   ```bash
   peer_out="$(mktemp)"
   peer_fifo="$(mktemp -u)"
   mkfifo "$peer_fifo"
-  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-shared' \
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-single-pinned-buffered' \
     <"$peer_fifo" >"$peer_out" 2>&1 &
   peer_pid=$!
   exec 3>"$peer_fifo"
@@ -5495,7 +5493,7 @@ flake.
   `h1-decomp component`, `h1-decomp cycle`, and `h1-decomp remainder` lines.
 
 - Client facade benchmark (builds `bench-serving` and `TransportLeanin` once inside the dev
-  shell, starts one fresh `bench-serving --mode h2-serve` or `--mode h1-shared --workers 1`
+  shell, starts one fresh `bench-serving --mode h2-carrier-group-pinned-streaming` or `--mode h1-single-pinned-buffered --workers 1`
   server per arm with FIFO-held stdin, generates a temporary Lean driver under
   `packages/transport-leanin/.lake/build/client-facade-bench` that is removed on exit, and prints
   keyed `cfbench-meta` and `cfbench` rows while asserting output shape only and never asserting
@@ -5524,10 +5522,10 @@ flake.
   git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
   git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
   nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
-  nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+  nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
   nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
-  nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
   nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
   ```
@@ -5587,18 +5585,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```
 
-- HTTP/2 inline connection overhead measurement (paired callgrind profiles for `h2-shared` and
-  `h2-inline`, stage decomposition for `h2-inline`, `h2-shared`, and `h2-serve`, and focused
-  `h2-shared-n` n=1,2,4,8 scaling rows under the `MemoryMax=6G`, `MemorySwapMax=0`, and
-  `CPUQuota=400%` scope; the before tree is exported with `git archive a26530314985d48f1e318b790d381ffb8439464a` and each tree materializes its dependencies with
-  `lake update` in its own `bench` workspace at LeanIn
-  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` (`v0.26.1`) and `sc_tls`
-  `766d720d0cc55416b634772b192f807265c2e6c2` (`v0.8.0`), verified with `git rev-parse`, and both
-  trees build `bench-serving` and `bench-h2-stage` with their own flake; paired scaling options
-  are `--arms`, `--server-a`, `--server-b`, `--git-head-a`, `--git-head-b`, `--leanin-a`, and
-  `--leanin-b`, and `run-stage-decomposition.sh` accepts `--server-bin`, `--no-build`, and
-  `--git-head`; the recorded rows, host metadata, limits, and cadence are under **Recorded
-  workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**):
+- HTTP/2 inline connection overhead measurement (paired callgrind profiles for `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline`, stage decomposition for `h2-carrier-group-pinned-streaming-dispatch-inline`, `h2-carrier-group-pinned-streaming-inline`, and `h2-carrier-group-pinned-streaming`, and focused `h2-carrier-group-pinned-streaming-inline-n` n=1,2,4,8 scaling rows under the `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` scope; the before tree is exported with `git archive a26530314985d48f1e318b790d381ffb8439464a` and each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` (`v0.26.1`) and `sc_tls` `766d720d0cc55416b634772b192f807265c2e6c2` (`v0.8.0`), verified with `git rev-parse`, and both trees build `bench-serving` and `bench-h2-stage` with their own flake; paired scaling options are `--arms`, `--server-a`, `--server-b`, `--git-head-a`, `--git-head-b`, `--leanin-a`, and `--leanin-b`, and `run-stage-decomposition.sh` accepts `--server-bin`, `--no-build`, and `--git-head`; the recorded rows, host metadata, limits, and cadence are under **Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**):
 
   ```bash
   TREE_BEFORE="$(mktemp -d)"
@@ -5617,63 +5604,63 @@ flake.
   nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-      --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
       --out bench/results/h2c-callgrind-before \
       --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-      --arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
       --out bench/results/h2c-callgrind-before \
       --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-      --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
       --out bench/results/h2c-callgrind-after \
       --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
-      --arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
       --out bench/results/h2c-callgrind-after \
       --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-      --mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
       --out bench/results/h2c-stage-before \
       --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
       --git-head a26530314985d48f1e318b790d381ffb8439464a
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-      --mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
       --out bench/results/h2c-stage-after \
       --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
       --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-      --mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --mode h2-carrier-group-pinned-streaming-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
       --out bench/results/h2c-stage-before \
       --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
       --git-head a26530314985d48f1e318b790d381ffb8439464a
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-      --mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --mode h2-carrier-group-pinned-streaming-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
       --out bench/results/h2c-stage-after \
       --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
       --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-      --mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --mode h2-carrier-group-pinned-streaming --workers 1 --requests 400 --passes 1 --sample-rate 1 \
       --out bench/results/h2c-stage-before \
       --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
       --git-head a26530314985d48f1e318b790d381ffb8439464a
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-      --mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --mode h2-carrier-group-pinned-streaming --workers 1 --requests 400 --passes 1 --sample-rate 1 \
       --out bench/results/h2c-stage-after \
       --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
       --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
     nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
-      --arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8 \
+      --arms h2-carrier-group-pinned-streaming-inline-1,h2-carrier-group-pinned-streaming-inline-2,h2-carrier-group-pinned-streaming-inline-4,h2-carrier-group-pinned-streaming-inline-8 \
       --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 \
       --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
       --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
