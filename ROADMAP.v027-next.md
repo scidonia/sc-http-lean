@@ -39,6 +39,11 @@ counts.
 - **Issue mapping.** `H1C` closes #141 and contributes to #143; `H1P`/`H1Q` address #142/#143;
   `B1` closes #218; `V` closes the performance trackers once their acceptance holds on final
   bytes. Existing #211/#213 remain separate follow-ups unless their paths are touched.
+- **H1C documentation amendment (revision 2).** H1C adds `README.md` and `docs/PERFORMANCE.md`
+  to its ownership for minimal doc-only reconciliation of the new public `BodySource` API
+  (README module overview row and a historical-scope/current-limitation note at the recorded
+  section), under planner approval and delta-scoped verification; no E1 route-adoption claim is
+  included.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; docs/bench contracts are reconciled at `L29`/`V` acceptance with
@@ -50,6 +55,37 @@ counts.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "H1C wiki found the new public BodySource capability contradicted a present-tense PERFORMANCE limitation and was missing from the README API overview; grant minimal doc-only edits under planner approval and delta verification.",
+      "changes": [
+        {
+          "item": "H1C",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/H1.lean",
+            "Http/Value.lean",
+            "tests/wire",
+            "tests/server",
+            "tests/engine"
+          ],
+          "to": [
+            "Http/H1.lean",
+            "Http/Value.lean",
+            "tests/wire",
+            "tests/server",
+            "tests/engine",
+            "README.md",
+            "docs/PERFORMANCE.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/v027-next",
   "base": "c0bc4a1693b22f3f020a51041179775111b5f444",
   "merge": "merge",
@@ -65,9 +101,11 @@ counts.
       "ownedPaths": [
         "Http/H1.lean",
         "Http/Value.lean",
-        "tests/wire/",
-        "tests/server/",
-        "tests/engine/"
+        "tests/wire",
+        "tests/server",
+        "tests/engine",
+        "README.md",
+        "docs/PERFORMANCE.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
