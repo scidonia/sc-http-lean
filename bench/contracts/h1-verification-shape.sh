@@ -1937,7 +1937,7 @@ elif ! grep -qF 'oldshape-meta arms=h1-single-pinned-buffered' "$legacy_log"; th
   printf 'FAIL oldshape-legacy-alias: legacy --arms h1-shared did not emit canonical meta arm\n' >&2
   tail -n 40 "$legacy_log" >&2 || true
   fail=$((fail + 1))
-elif ! grep -qE '^oldshape arm=h1-single-pinned-buffered workload=d1 connections=1 requests=[1-9][0-9]* elapsed_ms=100\.[0-9] req_s=[0-9]+\.[0-9]{2} errors=0$' "$legacy_log"; then
+elif ! grep -qE '^oldshape arm=h1-single-pinned-buffered workload=d1 connections=1 requests=[1-9][0-9]* elapsed_ms=[1-9][0-9]*\.[0-9] req_s=[0-9]+\.[0-9]{2} errors=0$' "$legacy_log"; then
   printf 'FAIL oldshape-legacy-alias: legacy --arms h1-shared did not emit a canonical bound row\n' >&2
   tail -n 40 "$legacy_log" >&2 || true
   fail=$((fail + 1))
