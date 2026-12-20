@@ -405,7 +405,8 @@ private def openLeaseAsync (shared : PoolShared) (stop : LeanIn.Task.Task Unit) 
           pure (.ok { slotId := id, connection := conn,
                       stop := stop, stopPush := shared.push })
       | .closing =>
-          let _ ← closeConnectionAsync shared conn
+          let err? ← closeConnectionAsync shared conn
+          LeanIn.Task.Async.ofIO (recordCloseError shared err?)
           let _ ← LeanIn.Task.Async.ofIO (shared.state.atomically do
             modify fun st => releaseOpening st)
           finishCloseIfReady shared
