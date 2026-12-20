@@ -7,24 +7,40 @@
 # Boundary: the process boundary — the executable's stdout, its exit status,
 # and h2load's report bound to the announced port. Nothing inside the routes,
 # the runtime, or the harness is reached.
-# Outcome: for each mode invocation (including the `h1-shared-group`,
-# `h1-shared-group --workers 4`, `h1-pinned-buffered`,
-# `h1-pinned-buffered --workers 4`, `h1-single-pinned`, `h1-single-queued`, and
-# `h1-single-queued --workers 4` rows, plus the `h1-serve`, `h1-shared`,
-# `h1-dispatched-1`, `h1-dispatched-n`, `h1-dispatched-mailbox`,
-# `h2-serve`, `h2-serve --workers 4`, `h2-inline`, `h2-inline --workers 4`,
-# `h2-shared`, and `h2-shared --workers 4` rows)
+# Outcome: for each mode invocation (including the
+# `h1-carrier-group-queued-buffered`,
+# `h1-carrier-group-queued-buffered --workers 4`,
+# `h1-carrier-group-pinned-buffered`,
+# `h1-carrier-group-pinned-buffered --workers 4`,
+# `h1-single-pinned-streaming`, `h1-single-queued-buffered`, and
+# `h1-single-queued-buffered --workers 4` rows, plus the
+# `h1-carrier-group-pinned-streaming`, `h1-single-pinned-buffered`,
+# `h1-carrier-group-pinned-dispatch-inline-1`,
+# `h1-carrier-group-pinned-dispatch-inline-4`,
+# `h1-carrier-group-pinned-dispatch-mailbox`,
+# `h2-carrier-group-pinned-streaming`,
+# `h2-carrier-group-pinned-streaming --workers 4`,
+# `h2-carrier-group-pinned-streaming-dispatch-inline`,
+# `h2-carrier-group-pinned-streaming-dispatch-inline --workers 4`,
+# `h2-carrier-group-pinned-streaming-inline`, and
+# `h2-carrier-group-pinned-streaming-inline --workers 4` rows, plus legacy
+# mode-alias rows for every renamed non-WebSocket mode, whose canonical emitted
+# `mode=` labels are asserted; the `ws-serve` legacy alias, whose canonical
+# emitted label is `h1-carrier-group-pinned-streaming-upgrade`, is covered by
+# bench/contracts/websocket-shape.sh)
 # the executable prints one `PORT <n>` line, serves a small h2load run against
 # exactly the announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx),
 # and exits 0 within a bounded wait after its stdin closes. After the route
 # returns it prints one `serve-carrier` row per carrier, in worker order, with
-# the exact keys and cadence literal; the `h1-shared-group`,
-# `h1-shared-group --workers 4`, `h1-pinned-buffered`,
-# `h1-pinned-buffered --workers 4`, `h1-single-pinned`, `h1-single-queued`, and
-# `h1-single-queued --workers 4` rows also print sorted `serve-connection`
-# rows and one `serve-connection-total` row for the row's mode after the PORT
-# and carrier rows, with per-loop connections summing to the total, and the
-# metered `h2-serve --metered`
+# the exact keys and cadence literal; the `h1-carrier-group-queued-buffered`,
+# `h1-carrier-group-queued-buffered --workers 4`,
+# `h1-carrier-group-pinned-buffered`,
+# `h1-carrier-group-pinned-buffered --workers 4`,
+# `h1-single-pinned-streaming`, `h1-single-queued-buffered`, and
+# `h1-single-queued-buffered --workers 4` rows also print sorted
+# `serve-connection` rows and one `serve-connection-total` row for the row's
+# mode after the PORT and carrier rows, with per-loop connections summing to
+# the total, and the metered `h2-carrier-group-pinned-streaming --metered`
 # invocation emits its `serve-carrier` row beside the existing `serve-metrics`
 # lines. Throughput, latency, and snapshot values are deliberately never
 # asserted.
@@ -213,32 +229,65 @@ check_serve_connections() {
   fi
 }
 
+canonical_mode() {
+  case "$1" in
+  h1-serve) printf 'h1-carrier-group-pinned-streaming\n' ;;
+  h1-shared) printf 'h1-single-pinned-buffered\n' ;;
+  h1-shared-group) printf 'h1-carrier-group-queued-buffered\n' ;;
+  h1-pinned-buffered) printf 'h1-carrier-group-pinned-buffered\n' ;;
+  h1-single-pinned) printf 'h1-single-pinned-streaming\n' ;;
+  h1-single-queued) printf 'h1-single-queued-buffered\n' ;;
+  h1-dispatched-1) printf 'h1-carrier-group-pinned-dispatch-inline-1\n' ;;
+  h1-dispatched-n) printf 'h1-carrier-group-pinned-dispatch-inline-4\n' ;;
+  h1-dispatched-mailbox) printf 'h1-carrier-group-pinned-dispatch-mailbox\n' ;;
+  h2-serve) printf 'h2-carrier-group-pinned-streaming\n' ;;
+  h2-inline) printf 'h2-carrier-group-pinned-streaming-dispatch-inline\n' ;;
+  h2-shared) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
+  ws-serve) printf 'h1-carrier-group-pinned-streaming-upgrade\n' ;;
+  *) printf '%s\n' "$1" ;;
+  esac
+}
+
 for row in \
+  h1-carrier-group-pinned-streaming \
+  h1-single-pinned-buffered \
+  h1-carrier-group-queued-buffered \
+  "h1-carrier-group-queued-buffered --workers 4" \
+  h1-carrier-group-pinned-buffered \
+  "h1-carrier-group-pinned-buffered --workers 4" \
+  h1-single-pinned-streaming \
+  h1-single-queued-buffered \
+  "h1-single-queued-buffered --workers 4" \
+  h1-carrier-group-pinned-dispatch-inline-1 \
+  h1-carrier-group-pinned-dispatch-inline-4 \
+  h1-carrier-group-pinned-dispatch-mailbox \
+  h2-carrier-group-pinned-streaming \
+  "h2-carrier-group-pinned-streaming --workers 4" \
+  h2-carrier-group-pinned-streaming-dispatch-inline \
+  "h2-carrier-group-pinned-streaming-dispatch-inline --workers 4" \
+  h2-carrier-group-pinned-streaming-inline \
+  "h2-carrier-group-pinned-streaming-inline --workers 4" \
+  "h2-carrier-group-pinned-streaming --metered" \
   h1-serve \
   h1-shared \
   h1-shared-group \
-  "h1-shared-group --workers 4" \
   h1-pinned-buffered \
-  "h1-pinned-buffered --workers 4" \
   h1-single-pinned \
   h1-single-queued \
-  "h1-single-queued --workers 4" \
   h1-dispatched-1 \
   h1-dispatched-n \
   h1-dispatched-mailbox \
   h2-serve \
-  "h2-serve --workers 4" \
   h2-inline \
-  "h2-inline --workers 4" \
-  h2-shared \
-  "h2-shared --workers 4" \
-  "h2-serve --metered"; do
+  h2-shared; do
   read -r -a mode_args <<< "$row"
-  mode="${mode_args[0]}"
+  input_mode="${mode_args[0]}"
+  mode="$(canonical_mode "$input_mode")"
+  canonical_row="${mode}${row#"$input_mode"}"
   expected_n=1
   metered_flag=false
-  case "$row" in
-  h1-dispatched-n | "h1-shared-group --workers 4" | "h1-pinned-buffered --workers 4" | "h1-single-queued --workers 4" | "h2-serve --workers 4" | "h2-inline --workers 4" | "h2-shared --workers 4") expected_n=4 ;;
+  case "$canonical_row" in
+  h1-carrier-group-pinned-dispatch-inline-4 | "h1-carrier-group-queued-buffered --workers 4" | "h1-carrier-group-pinned-buffered --workers 4" | "h1-single-queued-buffered --workers 4" | "h2-carrier-group-pinned-streaming --workers 4" | "h2-carrier-group-pinned-streaming-dispatch-inline --workers 4" | "h2-carrier-group-pinned-streaming-inline --workers 4") expected_n=4 ;;
   esac
   case "$row" in
   *--metered*) metered_flag=true ;;
@@ -263,7 +312,7 @@ for row in \
   fi
 
   case "$mode" in
-  h2-serve | h2-inline | h2-shared) proto_args=(-p h2c) ;;
+  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-inline) proto_args=(-p h2c) ;;
   *) proto_args=(--h1) ;;
   esac
   if ! load_out="$(h2load -n 10 -c 1 "${proto_args[@]}" "http://127.0.0.1:$port/" 2>&1)"; then
@@ -314,11 +363,11 @@ for row in \
     else
       printf 'PASS %s: port %s, h2load 10/0 2xx, clean exit\n' "$row" "$port"
       check_serve_carriers "$row" "$out_file" "$mode" "$expected_n" "$metered_flag"
-      case "$row" in
-      h1-shared-group* | h1-pinned-buffered* | h1-single-pinned* | h1-single-queued*) check_serve_connections "$row" "$out_file" "$mode" ;;
+      case "$canonical_row" in
+      h1-carrier-group-queued-buffered* | h1-carrier-group-pinned-buffered* | h1-single-pinned-streaming* | h1-single-queued-buffered*) check_serve_connections "$row" "$out_file" "$mode" ;;
       esac
       if [ "$metered_flag" = true ]; then
-        if ! grep -Eq '^serve-metrics mode=h2-serve ready=[0-9]+ parked=[0-9]+ carrier_count=[0-9]+ metered=true cadence=after-route-return-before-executor-stop$' "$out_file"; then
+        if ! grep -Eq '^serve-metrics mode=h2-carrier-group-pinned-streaming ready=[0-9]+ parked=[0-9]+ carrier_count=[0-9]+ metered=true cadence=after-route-return-before-executor-stop$' "$out_file"; then
           printf 'FAIL %s: serve-metrics summary line missing from the metered capture\n' "$row" >&2
           fail=1
         else

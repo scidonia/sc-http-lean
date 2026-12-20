@@ -13,7 +13,10 @@
 # pairsrv-meta lines exactly once with their values bound to the inputs, prints
 # exactly 2*rounds pairsrv lines alternating A then B per round with the keyed
 # shape and numeric load/latency fields, emits no pairsrv line for the warmup,
-# and writes one non-empty raw file per (round, arm). Observed
+# and writes one non-empty raw file per (round, arm). Its default canonical
+# mode is `h1-carrier-group-pinned-dispatch-mailbox`; the legacy mode alias
+# `h1-dispatched-mailbox` is accepted as input and emits the canonical mode
+# label and shape. Observed
 # throughput/latency/load values and host metadata values are never asserted.
 # Invalid inputs and a missing server binary exit nonzero quickly under the
 # same interface. Run from the repository root.
@@ -24,7 +27,8 @@ rounds=2
 nrequests=200
 warmup=50
 clients=4
-mode_value=h1-dispatched-mailbox
+mode_value=h1-carrier-group-pinned-dispatch-mailbox
+legacy_mode_value=h1-dispatched-mailbox
 workers_value=1
 git_head_a_value=contract-arm-a
 git_head_b_value=contract-arm-b
@@ -245,7 +249,7 @@ check_reject() {
 }
 
 common_args=(
-  --mode "$mode_value" --workers "$workers_value"
+  --workers "$workers_value"
   --server-a "$server_bin" --server-b "$server_bin"
   --git-head-a "$git_head_a_value" --git-head-b "$git_head_b_value"
   --leanin-a "$leanin_a_value" --leanin-b "$leanin_b_value"
@@ -284,6 +288,40 @@ if check_raw "$out_dir" driver; then
   printf 'PASS raw: %d non-empty files under the scenario out dir\n' "$((2 * rounds))"
 else
   fail=1
+fi
+
+# Phase: legacy mode alias acceptance maps to the canonical emitted label and
+# the same keyed shape.
+legacy_out="$(mktemp -d "${TMPDIR:-/tmp}/bench-paired-serving-legacy-out.XXXXXX")"
+legacy_log="$(mktemp "${TMPDIR:-/tmp}/bench-paired-serving-legacy-log.XXXXXX")"
+trap 'rm -rf "$out_dir" "$driver_log" "$control_dir" "$legacy_out" "$legacy_log"' EXIT
+legacy_args=("${common_args[@]}" --mode "$legacy_mode_value")
+legacy_rc=0
+timeout --kill-after=10s 240s \
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh \
+  "${legacy_args[@]}" --out "$legacy_out" >"$legacy_log" 2>&1 || legacy_rc=$?
+if [ "$legacy_rc" -ne 0 ]; then
+  printf 'FAIL legacy-alias: driver exited %d within the 240s bound\n' "$legacy_rc" >&2
+  tail -n 20 "$legacy_log" >&2
+  fail=1
+else
+  if ! check_meta "$legacy_log" legacy-alias; then
+    fail=1
+  fi
+  if ! check_pairsrv "$legacy_log" legacy-alias; then
+    fail=1
+  fi
+  if ! check_raw "$legacy_out" legacy-alias; then
+    fail=1
+  fi
+  if grep -Fq "pairsrv-meta mode=$legacy_mode_value" "$legacy_log"; then
+    printf 'FAIL legacy-alias: legacy mode %s appeared in emitted meta\n' \
+      "$legacy_mode_value" >&2
+    fail=1
+  else
+    printf 'PASS legacy-alias: --mode %s accepted and emits canonical %s labels\n' \
+      "$legacy_mode_value" "$mode_value"
+  fi
 fi
 
 # Negative controls: invalid inputs and a missing binary refuse with a fast

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Contract: the bench serving executable exposes the H2 serving shapes over
 # loopback and exits cleanly when its stdin closes, and its usage text names
-# every supported mode, including `h1-shared-group`, `h1-pinned-buffered`,
-# `h1-single-pinned`, `h1-single-queued`, and `h2-shared`, as the exact
-# 13-token set.
+# every supported mode, including `h1-carrier-group-queued-buffered`,
+# `h1-carrier-group-pinned-buffered`, `h1-single-pinned-streaming`,
+# `h1-single-queued-buffered`, and
+# `h2-carrier-group-pinned-streaming-inline`, as the exact canonical 13-token
+# set.
 #
 # Actor: a caller invoking bench-serving from the repository root through the
 # dev shell with piped stdin (and, for the usage row, with no mode or an
@@ -12,22 +14,28 @@
 # `serve-carrier ...` rows, `usage:` text), its exit status, and the
 # 127.0.0.1 ephemeral listener it binds. Nothing inside the routes, the
 # runtime, or the harness is reached.
-# Outcome: `h2-inline` serves with a default of 1 carrier and with `--workers
-# 4` serves on 4; `h2-shared` serves with a default of 1 carrier and with
-# `--workers 4` serves on 4; `h2-serve` keeps its default 1-carrier and
-# `--workers 4` 4-carrier shapes. Each serving row prints one `PORT <n>` line,
+# Outcome: `h2-carrier-group-pinned-streaming-dispatch-inline` serves with a
+# default of 1 carrier and with `--workers 4` serves on 4;
+# `h2-carrier-group-pinned-streaming-inline` serves with a default of 1 carrier
+# and with `--workers 4` serves on 4;
+# `h2-carrier-group-pinned-streaming` keeps its default 1-carrier and
+# `--workers 4` 4-carrier shapes; legacy mode-alias rows `h2-inline`,
+# `h2-shared`, `h2-serve`, and `h2-serve --workers 4` are accepted and emit
+# their canonical `mode=` labels. Each serving row prints one `PORT <n>` line,
 # serves a small h2load h2c run against exactly the announced port (10
 # succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx), exits 0 within a bounded
 # wait after stdin closes, and prints exactly the expected number of bound
-# `serve-carrier` rows after the PORT line with the mode literal, worker
-# order, `metered=false`, and the cadence literal. The usage row invokes with
-# no mode and with an unknown mode, expects a nonzero exit and a `usage:` line
-# whose mode alternation contains the exact supported 13-token set (including
-# `h1-shared-group`, `h1-pinned-buffered`, `h1-single-pinned`, and
-# `h1-single-queued`), with
-# existing `h2-serve` and `h2-inline` tokens as affirmative controls on the
-# same detector. Throughput, latency, and snapshot values are deliberately
-# never asserted.
+# `serve-carrier` rows after the PORT line with the canonical mode literal,
+# worker order, `metered=false`, and the cadence literal. The usage row
+# invokes with no mode and with an unknown mode, expects a nonzero exit and a
+# `usage:` line whose mode alternation contains the exact supported canonical
+# 13-token set (including `h1-carrier-group-queued-buffered`,
+# `h1-carrier-group-pinned-buffered`, `h1-single-pinned-streaming`, and
+# `h1-single-queued-buffered`), with
+# `h2-carrier-group-pinned-streaming` and
+# `h2-carrier-group-pinned-streaming-dispatch-inline` tokens as affirmative
+# controls on the same detector. Throughput, latency, and snapshot values are
+# deliberately never asserted.
 # Run from the repository root.
 set -u
 
@@ -63,9 +71,13 @@ check_usage_tokens() {
   # $1 = invocation label, $2 = usage line.
   local label="$1" usage_line="$2"
   local alt got_count expected_count=0 missing=0 unexpected=0
-  local expected_tokens=(h1-serve h1-shared h1-shared-group h1-pinned-buffered h1-single-pinned \
-    h1-single-queued h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-inline \
-    h2-shared ws-serve)
+  local expected_tokens=(h1-carrier-group-pinned-streaming h1-single-pinned-buffered \
+    h1-carrier-group-queued-buffered h1-carrier-group-pinned-buffered \
+    h1-single-pinned-streaming h1-single-queued-buffered \
+    h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 \
+    h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming \
+    h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-inline \
+    h1-carrier-group-pinned-streaming-upgrade)
   local got_tokens=() token
   local controls_ok=1
 
@@ -87,7 +99,7 @@ check_usage_tokens() {
     done
     return 1
   }
-  for token in h2-serve h2-inline; do
+  for token in h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-dispatch-inline; do
     if ! token_has "$token"; then
       printf 'FAIL usage (%s): affirmative control token %s missing\n' "$label" "$token" >&2
       controls_ok=0
@@ -95,7 +107,7 @@ check_usage_tokens() {
     fi
   done
   if [ "$controls_ok" -eq 1 ]; then
-    printf 'PASS usage (%s): affirmative control tokens h2-serve and h2-inline present\n' "$label"
+    printf 'PASS usage (%s): affirmative control tokens h2-carrier-group-pinned-streaming and h2-carrier-group-pinned-streaming-dispatch-inline present\n' "$label"
   fi
 
   for token in "${expected_tokens[@]}"; do
@@ -211,20 +223,35 @@ check_serve_carriers() {
   fi
 }
 
+canonical_mode() {
+  case "$1" in
+  h2-serve) printf 'h2-carrier-group-pinned-streaming\n' ;;
+  h2-inline) printf 'h2-carrier-group-pinned-streaming-dispatch-inline\n' ;;
+  h2-shared) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
+  *) printf '%s\n' "$1" ;;
+  esac
+}
+
 check_usage
 
 for row in \
+  h2-carrier-group-pinned-streaming-dispatch-inline \
+  "h2-carrier-group-pinned-streaming-dispatch-inline --workers 4" \
+  h2-carrier-group-pinned-streaming-inline \
+  "h2-carrier-group-pinned-streaming-inline --workers 4" \
+  h2-carrier-group-pinned-streaming \
+  "h2-carrier-group-pinned-streaming --workers 4" \
   h2-inline \
-  "h2-inline --workers 4" \
   h2-shared \
-  "h2-shared --workers 4" \
   h2-serve \
   "h2-serve --workers 4"; do
   read -r -a mode_args <<< "$row"
-  mode="${mode_args[0]}"
+  input_mode="${mode_args[0]}"
+  mode="$(canonical_mode "$input_mode")"
+  canonical_row="${mode}${row#"$input_mode"}"
   expected_n=1
-  case "$row" in
-  "h2-inline --workers 4" | "h2-shared --workers 4" | "h2-serve --workers 4") expected_n=4 ;;
+  case "$canonical_row" in
+  "h2-carrier-group-pinned-streaming-dispatch-inline --workers 4" | "h2-carrier-group-pinned-streaming-inline --workers 4" | "h2-carrier-group-pinned-streaming --workers 4") expected_n=4 ;;
   esac
   metered_flag=false
   out_file="$(mktemp "${TMPDIR:-/tmp}/bench-serving-h2-out.XXXXXX")"

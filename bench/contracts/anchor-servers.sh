@@ -62,7 +62,7 @@ body_digest() {
 ref_out="$(mktemp "${TMPDIR:-/tmp}/bench-ref-out.XXXXXX")"
 ref_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-ref-in.XXXXXX")"
 mkfifo "$ref_fifo"
-nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-serve' \
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-carrier-group-pinned-streaming' \
   <"$ref_fifo" >"$ref_out" 2>&1 &
 ref_pid=$!
 exec 3>"$ref_fifo"

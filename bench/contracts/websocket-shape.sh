@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Contract: the WebSocket bench driver runs a small two-round measurement
-# against a loopback `bench-serving --mode ws-serve` peer and a raw TCP octet
+# against a loopback `bench-serving --mode
+# h1-carrier-group-pinned-streaming-upgrade` peer and a raw TCP octet
 # echo peer, and emits keyed `wsbench-meta`, `wsbench validation`, and
 # measured `wsbench upgrade|echo|concurrent|socket|ceiling` lines in declared
 # order.
@@ -10,7 +11,9 @@
 # bench/scripts/run-websocket-bench.sh with --rounds 2 --messages 10
 # --upgrades 3 --warmup 2 --out <tmp> (no new option flags, so the driver's
 # default connections=4, in_flight=4, workers=4 are pinned), and the driver
-# starts the real ws-serve and ceiling peers on loopback.
+# starts the real h1-carrier-group-pinned-streaming-upgrade and ceiling peers
+# on loopback; the legacy --mode ws-serve alias is accepted and emits the
+# canonical serve-carrier mode label.
 # Boundary: the driver's exit status within a bounded wait, its stdout, and
 # the --out copy at <out_dir>/websocket.log; nothing inside the server routes,
 # the runtime, the codec, the client library, or the harness is reached.
@@ -22,7 +25,8 @@
 # lines appear in declared arm order before every measured line, the 64
 # measured lines appear in exact round and declared arm order with exact key
 # tuples and peer/input bindings (concurrent lines bind size, connections=4,
-# in_flight=4, messages=40, peer=ws-serve), the wsbench lines of stdout and the
+# in_flight=4, messages=40, peer=h1-carrier-group-pinned-streaming-upgrade),
+# the wsbench lines of stdout and the
 # --out log are byte-identical, and the vocabulary guard finds no restricted
 # wording in the captured output.
 # Measured figures and host metadata values are deliberately never asserted.
@@ -86,7 +90,7 @@ check_meta() {
   local fixed_keys=(peer ceiling_peer transport_modes sizes arms rounds messages upgrades warmup connections in_flight workers concurrent_construction socket_path ceiling_construction)
   # shellcheck disable=SC2016
   local fixed_lines=(
-    "wsbench-meta peer=bench-serving --mode ws-serve"
+    "wsbench-meta peer=bench-serving --mode h1-carrier-group-pinned-streaming-upgrade"
     "wsbench-meta ceiling_peer=ws-ceiling-peer raw TCP octet echo on 127.0.0.1"
     "wsbench-meta transport_modes=pinned ordinary"
     "wsbench-meta sizes=${sizes[*]}"
@@ -292,7 +296,7 @@ report_malformed_measured() {
     fi
   fi
   case "$kind" in
-  echo | concurrent | socket) expected_peer=ws-serve ;;
+  echo | concurrent | socket) expected_peer=h1-carrier-group-pinned-streaming-upgrade ;;
   ceiling) expected_peer=raw-echo ;;
   esac
   if [ -n "$expected_peer" ]; then
@@ -332,11 +336,11 @@ check_measured() {
   # shellcheck disable=SC2016
   local upgrade_re='^wsbench upgrade arm=(upgrade-pinned|upgrade-ordinary) round=([1-9][0-9]*) upgrades=([0-9]+) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+)$'
   # shellcheck disable=SC2016
-  local echo_re='^wsbench echo arm=((pinned|ordinary)-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=ws-serve$'
+  local echo_re='^wsbench echo arm=((pinned|ordinary)-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=h1-carrier-group-pinned-streaming-upgrade$'
   # shellcheck disable=SC2016
-  local concurrent_re='^wsbench concurrent arm=(concurrent-(pinned|ordinary)-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) connections=([0-9]+) in_flight=([0-9]+) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=ws-serve$'
+  local concurrent_re='^wsbench concurrent arm=(concurrent-(pinned|ordinary)-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) connections=([0-9]+) in_flight=([0-9]+) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=h1-carrier-group-pinned-streaming-upgrade$'
   # shellcheck disable=SC2016
-  local socket_re='^wsbench socket arm=(socket-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=ws-serve$'
+  local socket_re='^wsbench socket arm=(socket-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=h1-carrier-group-pinned-streaming-upgrade$'
   # shellcheck disable=SC2016
   local ceiling_re='^wsbench ceiling arm=(ceiling-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=raw-echo$'
   for a in "${arms[@]}"; do
@@ -708,7 +712,7 @@ write_positive_control() {
     printf 'wsbench-meta nproc=1\n'
     printf 'wsbench-meta cpu_model=control-cpu\n'
     printf 'wsbench-meta governor=control\n'
-    printf 'wsbench-meta peer=bench-serving --mode ws-serve\n'
+    printf 'wsbench-meta peer=bench-serving --mode h1-carrier-group-pinned-streaming-upgrade\n'
     printf 'wsbench-meta ceiling_peer=ws-ceiling-peer raw TCP octet echo on 127.0.0.1\n'
     printf 'wsbench-meta transport_modes=pinned ordinary\n'
     printf 'wsbench-meta sizes=%s\n' "${sizes[*]}"
@@ -737,17 +741,17 @@ write_positive_control() {
           ;;
         pinned-* | ordinary-*)
           size="${arm##*-}"
-          printf 'wsbench echo arm=%s round=%s size=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=ws-serve\n' \
+          printf 'wsbench echo arm=%s round=%s size=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=h1-carrier-group-pinned-streaming-upgrade\n' \
             "$arm" "$round" "$size" "$messages"
           ;;
         concurrent-*)
           size="${arm##*-}"
-          printf 'wsbench concurrent arm=%s round=%s size=%s connections=%s in_flight=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=ws-serve\n' \
+          printf 'wsbench concurrent arm=%s round=%s size=%s connections=%s in_flight=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=h1-carrier-group-pinned-streaming-upgrade\n' \
             "$arm" "$round" "$size" "$connections" "$in_flight" "$((messages * connections))"
           ;;
         socket-*)
           size="${arm##*-}"
-          printf 'wsbench socket arm=%s round=%s size=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=ws-serve\n' \
+          printf 'wsbench socket arm=%s round=%s size=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=h1-carrier-group-pinned-streaming-upgrade\n' \
             "$arm" "$round" "$size" "$messages"
           ;;
         ceiling-*)
@@ -889,7 +893,7 @@ awk '
 expect_rejection 11 measured "$neg" "expected round 1 arm pinned-16"
 
 neg="$controls_dir/control-12.log"
-sed '/^wsbench echo arm=pinned-16 round=1 /s/ peer=ws-serve$/ peer=raw-echo/' "$positive" >"$neg"
+sed '/^wsbench echo arm=pinned-16 round=1 /s/ peer=h1-carrier-group-pinned-streaming-upgrade$/ peer=raw-echo/' "$positive" >"$neg"
 expect_rejection 12 measured "$neg" peer
 
 neg="$controls_dir/control-13.log"
@@ -987,7 +991,69 @@ if [ "$driver_rc" -ne 0 ]; then
 fi
 printf 'PASS driver: exit 0 within the 600s bound\n'
 
+# Phase: legacy mode alias maps to canonical emitted serve-carrier label.
+legacy_out="$work_dir/legacy-ws-peer.out"
+legacy_fifo="$work_dir/legacy-ws-peer.fifo"
+legacy_server="$PWD/bench/.lake/build/bin/bench-serving"
+legacy_ok=1
+if ! mkfifo "$legacy_fifo"; then
+  printf 'FAIL legacy-alias: mkfifo failed\n' >&2
+  legacy_ok=0
+else
+"$legacy_server" --mode ws-serve <"$legacy_fifo" >"$legacy_out" 2>&1 &
+legacy_pid=$!
+exec 3>"$legacy_fifo"
+i=0
+legacy_port=""
+while [ "$i" -lt 300 ]; do
+  kill -0 "$legacy_pid" 2>/dev/null || break
+  legacy_port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$legacy_out" | head -n 1)"
+  if [ -n "$legacy_port" ]; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+legacy_ok=1
+if [ -z "$legacy_port" ]; then
+  printf 'FAIL legacy-alias: legacy --mode ws-serve printed no PORT line\n' >&2
+  exec 3>&- 2>/dev/null
+  kill "$legacy_pid" 2>/dev/null
+  wait "$legacy_pid" 2>/dev/null
+  legacy_ok=0
+else
+  exec 3>&-
+  i=0
+  while [ "$i" -lt 300 ] && kill -0 "$legacy_pid" 2>/dev/null; do
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if kill -0 "$legacy_pid" 2>/dev/null; then
+    printf 'FAIL legacy-alias: legacy --mode ws-serve did not exit after stdin EOF\n' >&2
+    kill "$legacy_pid" 2>/dev/null
+    wait "$legacy_pid" 2>/dev/null
+    legacy_ok=0
+  else
+    wait "$legacy_pid" 2>/dev/null
+    legacy_rc=$?
+    if [ "$legacy_rc" -ne 0 ]; then
+      printf 'FAIL legacy-alias: legacy --mode ws-serve exited %d after stdin EOF\n' "$legacy_rc" >&2
+      legacy_ok=0
+    elif ! grep -q '^serve-carrier mode=h1-carrier-group-pinned-streaming-upgrade ' "$legacy_out" ||
+      grep -q '^serve-carrier mode=ws-serve ' "$legacy_out"; then
+      printf 'FAIL legacy-alias: legacy --mode ws-serve did not emit canonical serve-carrier mode=h1-carrier-group-pinned-streaming-upgrade\n' >&2
+      legacy_ok=0
+    else
+      printf 'PASS legacy-alias: legacy --mode ws-serve maps to canonical serve-carrier mode=h1-carrier-group-pinned-streaming-upgrade\n'
+    fi
+  fi
+fi
+fi
+
 fail=0
+if [ "$legacy_ok" -ne 1 ]; then
+  fail=1
+fi
 meta_ok=1
 if ! check_meta "$driver_log" log; then
   meta_ok=0

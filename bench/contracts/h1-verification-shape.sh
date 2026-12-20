@@ -240,6 +240,69 @@ else
     printf 'PASS doc-shape-historical: historical baseline, old LeanIn reference, header wording, and limits pointers present\n'
   fi
 
+  doc_construction_heading='## Construction'
+  doc_construction_section="$(awk -v h="$doc_construction_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+  doc_construction_flat="$(printf '%s\n' "$doc_construction_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  doc_exact_heading='## Exact repo-root commands'
+  doc_exact_section="$(awk -v h="$doc_exact_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+  doc_exact_flat="$(printf '%s\n' "$doc_exact_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  doc_grammar_heading='## Output grammar'
+  doc_grammar_section="$(awk -v h="$doc_grammar_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+  doc_grammar_flat="$(printf '%s\n' "$doc_grammar_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  doc_group_fail=0
+  require_doc_construction_fact() {
+    if ! printf '%s' "$doc_construction_flat" | grep -qF -- "$2"; then
+      printf 'FAIL doc-shape-current: missing %s in Construction\n' "$1" >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+  }
+  require_doc_exact_fact() {
+    if ! printf '%s' "$doc_exact_flat" | grep -qF -- "$2"; then
+      printf 'FAIL doc-shape-current: missing %s in Exact repo-root commands\n' "$1" >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+  }
+  require_doc_grammar_fact() {
+    if ! printf '%s' "$doc_grammar_flat" | grep -qF -- "$2"; then
+      printf 'FAIL doc-shape-current: missing %s in Output grammar\n' "$1" >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+  }
+  require_doc_document_fact() {
+    if ! grep -qF -- "$2" "$doc"; then
+      printf 'FAIL doc-shape-current: missing %s in document\n' "$1" >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+  }
+  require_doc_construction_fact canonical-arm 'h1-single-pinned-buffered'
+  require_doc_construction_fact canonical-route 'serveH1SinglePinnedBuffered'
+  require_doc_construction_fact canonical-handler 'BufferedHandler'
+  require_doc_construction_fact h1-compat-kept 'h1-compat'
+  require_doc_construction_fact h1-compat-not-matrix 'not a matrix route cell'
+  require_doc_construction_fact canonical-callgrind '--arm h1-single-pinned-buffered'
+  require_doc_construction_fact legacy-alias-policy-deprecated 'deprecated'
+  require_doc_construction_fact legacy-alias-policy-legacy 'legacy'
+  require_doc_construction_fact legacy-alias-policy-input 'input alias'
+  require_doc_exact_fact callgrind-canonical-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered'
+  require_doc_exact_fact callgrind-compat-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
+  require_doc_grammar_fact emitted-canonical-arm 'oldshape arm=<h1-single-pinned-buffered|h1-compat|node-h1> workload='
+  require_doc_document_fact history-heading 'Historical benchmark naming'
+  require_doc_document_fact route-matrix-pointer 'packages/http-server-leanin/README.md'
+  require_doc_document_fact historical-old-row '| h1-shared | d1 | 1 | 68375 | 5000.5 | 13673.62 |'
+  require_doc_document_fact historical-old-meta 'oldshape-meta arms=h1-shared,h1-compat,node-h1'
+  require_doc_baseline_fact baseline-old-command 'run-h1-old-shape.sh'
+  require_doc_baseline_fact baseline-old-callgrind-command 'run-h1-callgrind.sh --arm h1-shared'
+  require_doc_document_fact old-to-canonical-mapping 'h1-shared'
+  require_doc_document_fact old-to-canonical-target 'h1-single-pinned-buffered'
+  require_doc_document_fact old-to-canonical-route 'serveH1SinglePinnedBuffered'
+  if [ "$doc_group_fail" -eq 0 ]; then
+    printf 'PASS doc-shape-current: canonical current arm/route/command prose, historical annotations, and old-row anchors present\n'
+  fi
+
   doc_final_heading='## Recorded workstation development-loop final verification (LeanIn v0.26.0)'
   doc_final_section="$(awk -v h="$doc_final_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
   doc_final_flat="$(printf '%s\n' "$doc_final_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
@@ -988,7 +1051,7 @@ meta_key() {
 oldshape_fields() {
   # $1 = candidate oldshape table row; echoes 7 fields.
   local line="$1"
-  local re='^oldshape arm=(h1-shared|h1-compat|node-h1) workload=(d1|p16|churn) connections=([1-9][0-9]*) requests=([1-9][0-9]*) elapsed_ms=([0-9]+\.[0-9]) req_s=([0-9]+\.[0-9]{2}) errors=([0-9]+)$'
+  local re='^oldshape arm=(h1-single-pinned-buffered|h1-compat|node-h1) workload=(d1|p16|churn) connections=([1-9][0-9]*) requests=([1-9][0-9]*) elapsed_ms=([0-9]+\.[0-9]) req_s=([0-9]+\.[0-9]{2}) errors=([0-9]+)$'
   if [[ $line =~ $re ]]; then
     printf '%s %s %s %s %s %s %s\n' \
       "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" \
@@ -1313,35 +1376,35 @@ if meta_key oldshape-meta "cg-meta arm=h1-shared" >/dev/null 2>&1; then
   fail=$((fail + 1))
 fi
 
-if [ "$(oldshape_fields "oldshape arm=h1-shared workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0")" != "h1-shared d1 2 100 250.0 400.00 0" ]; then
+if [ "$(oldshape_fields "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0")" != "h1-single-pinned-buffered d1 2 100 250.0 400.00 0" ]; then
   printf 'FAIL parser: oldshape_fields positive control failed\n' >&2
   fail=$((fail + 1))
 fi
-if oldshape_fields "oldshape workload=d1 arm=h1-shared connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0" >/dev/null 2>&1; then
+if oldshape_fields "oldshape workload=d1 arm=h1-single-pinned-buffered connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0" >/dev/null 2>&1; then
   printf 'FAIL parser: oldshape_fields negative control accepted swapped fields\n' >&2
   fail=$((fail + 1))
 fi
-if oldshape_fields "oldshape arm=h1-shared workload=d1 connections=2 requests=0 elapsed_ms=250.0 req_s=400.00 errors=0" >/dev/null 2>&1; then
+if oldshape_fields "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=0 elapsed_ms=250.0 req_s=400.00 errors=0" >/dev/null 2>&1; then
   printf 'FAIL parser: oldshape_fields negative control accepted zero requests\n' >&2
   fail=$((fail + 1))
 fi
-if oldshape_fields "oldshape arm=h1-shared workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0 extra" >/dev/null 2>&1; then
+if oldshape_fields "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0 extra" >/dev/null 2>&1; then
   printf 'FAIL parser: oldshape_fields negative control accepted an extra field\n' >&2
   fail=$((fail + 1))
 fi
-if ! valid_oldshape_row "oldshape arm=h1-shared workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0"; then
+if ! valid_oldshape_row "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=0"; then
   printf 'FAIL parser: valid_oldshape_row positive control rejected a valid row\n' >&2
   fail=$((fail + 1))
 fi
-if valid_oldshape_row "oldshape arm=h1-shared workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.50 errors=0"; then
+if valid_oldshape_row "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.50 errors=0"; then
   printf 'FAIL parser: valid_oldshape_row negative control accepted a broken req_s relation\n' >&2
   fail=$((fail + 1))
 fi
-if valid_oldshape_row "oldshape arm=h1-shared workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=1"; then
+if valid_oldshape_row "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=100 elapsed_ms=250.0 req_s=400.00 errors=1"; then
   printf 'FAIL parser: valid_oldshape_row negative control accepted errors=1\n' >&2
   fail=$((fail + 1))
 fi
-if valid_oldshape_row "oldshape arm=h1-shared workload=d1 connections=2 requests=100 elapsed_ms=0.0 req_s=400.00 errors=0"; then
+if valid_oldshape_row "oldshape arm=h1-single-pinned-buffered workload=d1 connections=2 requests=100 elapsed_ms=0.0 req_s=400.00 errors=0"; then
   printf 'FAIL parser: valid_oldshape_row negative control accepted zero elapsed_ms\n' >&2
   fail=$((fail + 1))
 fi
@@ -1611,7 +1674,7 @@ fi
 oldshape_log="$tmp_dir/oldshape.log"
 run_captured "$oldshape_log" 300 nix develop "path:$PWD" -c bash \
   bench/scripts/run-h1-old-shape.sh \
-  --arms h1-shared,h1-compat,node-h1 --workloads d1,p16,churn \
+  --arms h1-single-pinned-buffered,h1-compat,node-h1 --workloads d1,p16,churn \
   --connections 1,2 --duration-ms 250 --server-cpu 2 --client-cpu 3 \
   --out "$tmp_dir/oldshape" --no-build
 
@@ -1686,7 +1749,7 @@ else
   oldshape_meta_keys="timestamp uname lean_version node_version nproc cpu_model governor server_cpu client_cpu pinning duration_ms arms workloads connections caveat"
   collect_meta oldshape-meta "$oldshape_log"
   check_meta_exact oldshape-meta "$oldshape_meta_keys"
-  require_meta_value oldshape-meta arms "h1-shared,h1-compat,node-h1"
+  require_meta_value oldshape-meta arms "h1-single-pinned-buffered,h1-compat,node-h1"
   require_meta_value oldshape-meta workloads "d1,p16,churn"
   require_meta_value oldshape-meta connections "1,2"
   require_meta_value oldshape-meta duration_ms "250"
@@ -1713,7 +1776,7 @@ else
 
   # Rows: shape, order, bindings, numeric relations.
   rows_before=$fail
-  arms_list=(h1-shared h1-compat node-h1)
+  arms_list=(h1-single-pinned-buffered h1-compat node-h1)
   workloads_list=(d1 p16 churn)
   conns_list=(1 2)
   declare -A row_requests=()
@@ -1860,6 +1923,28 @@ else
   pass_if_phase_clean "$caps_before" "oldshape-captures: 18 points have non-empty server/client captures, one PORT, one bound client row matching the table"
 fi
 
+legacy_before=$fail
+legacy_log="$tmp_dir/oldshape-legacy.log"
+run_captured "$legacy_log" 120 nix develop "path:$PWD" -c bash \
+  bench/scripts/run-h1-old-shape.sh \
+  --arms h1-shared --workloads d1 --connections 1 --duration-ms 100 \
+  --server-cpu 2 --client-cpu 3 --out "$tmp_dir/oldshape-legacy" --no-build
+if [ "$run_rc" -ne 0 ]; then
+  printf 'FAIL oldshape-legacy-alias: driver exited %d within the 120s bound\n' "$run_rc" >&2
+  tail -n 40 "$legacy_log" >&2 || true
+  fail=$((fail + 1))
+elif ! grep -qF 'oldshape-meta arms=h1-single-pinned-buffered' "$legacy_log"; then
+  printf 'FAIL oldshape-legacy-alias: legacy --arms h1-shared did not emit canonical meta arm\n' >&2
+  tail -n 40 "$legacy_log" >&2 || true
+  fail=$((fail + 1))
+elif ! grep -qE '^oldshape arm=h1-single-pinned-buffered workload=d1 connections=1 requests=[1-9][0-9]* elapsed_ms=100\.[0-9] req_s=[0-9]+\.[0-9]{2} errors=0$' "$legacy_log"; then
+  printf 'FAIL oldshape-legacy-alias: legacy --arms h1-shared did not emit a canonical bound row\n' >&2
+  tail -n 40 "$legacy_log" >&2 || true
+  fail=$((fail + 1))
+else
+  pass_if_phase_clean "$legacy_before" "oldshape-legacy-alias: --arms h1-shared accepted as an input alias and emits canonical h1-single-pinned-buffered"
+fi
+
 oldshape_refusal() {
   # $1 = label, $2 = expected diagnostic substring, remaining args = script args.
   local label="$1" expected="$2"
@@ -1897,7 +1982,7 @@ oldshape_refusal duration "FAIL --duration-ms must be at least 1, got 0" \
 oldshape_refusal cpus "FAIL --server-cpu and --client-cpu must be distinct, both 2" \
   --no-build --server-cpu 2 --client-cpu 2 --out "$tmp_dir/neg-cpus"
 oldshape_refusal missing-bin "FAIL missing bench-serving binary at /nonexistent/bench-serving" \
-  --no-build --arms h1-shared --server-bin /nonexistent/bench-serving --out "$tmp_dir/neg-missing"
+  --no-build --arms h1-single-pinned-buffered --server-bin /nonexistent/bench-serving --out "$tmp_dir/neg-missing"
 
 # ---------------------------------------------------------------------------
 # Phase 3: bench-h1-compat CLI, direct health, keep-alive cap, clean EOF exit,
@@ -2436,7 +2521,7 @@ if [ "$run_rc" -eq 0 ] || [ "$run_rc" -eq 124 ] || [ "$run_rc" -eq 137 ]; then
     "$run_rc" >&2
   tail -n 20 "$tmp_dir/gate-bad-arm.log" >&2 || true
   fail=$((fail + 1))
-elif ! grep -Fq "FAIL --arm expects h1-shared or h1-compat, got 'bogus'" "$tmp_dir/gate-bad-arm.log" ||
+elif ! grep -Fqx -- "FAIL --arm expects h1-single-pinned-buffered or h1-compat, got 'bogus'" "$tmp_dir/gate-bad-arm.log" ||
   ! grep -Fq 'usage: bash bench/scripts/run-h1-callgrind.sh' "$tmp_dir/gate-bad-arm.log"; then
   printf 'FAIL callgrind-gate-bad-arm: missing usage or arm refusal diagnostic\n' >&2
   tail -n 20 "$tmp_dir/gate-bad-arm.log" >&2 || true
@@ -2451,7 +2536,36 @@ else
   printf 'PASS callgrind-gate-bad-arm: nonzero usage refusal before the tool gate\n'
 fi
 
-pass_if_phase_clean "$gate_before" "callgrind-gate-controls: missing valgrind and callgrind_control exit 2 before build/run; unknown arm refused first"
+for arm_spec in \
+  'h1-single-pinned-buffered:canonical' \
+  'h1-shared:legacy'; do
+  arm_token="${arm_spec%%:*}"
+  arm_label="${arm_spec#*:}"
+  arm_gate_log="$tmp_dir/gate-arm-$arm_label.log"
+  run_captured "$arm_gate_log" 60 nix develop "path:$PWD" -c bash \
+    bench/scripts/run-h1-callgrind.sh --arm "$arm_token" \
+    --valgrind /nonexistent/valgrind --no-build --out "$tmp_dir/gate-arm-$arm_label"
+  if [ "$run_rc" -ne 2 ]; then
+    printf 'FAIL callgrind-arm-gate-%s: exited %d, expected 2\n' "$arm_label" "$run_rc" >&2
+    tail -n 20 "$arm_gate_log" >&2 || true
+    fail=$((fail + 1))
+  elif grep -Fq 'FAIL --arm expects' "$arm_gate_log"; then
+    printf 'FAIL callgrind-arm-gate-%s: arm %s was refused before the tool gate\n' "$arm_label" "$arm_token" >&2
+    tail -n 20 "$arm_gate_log" >&2 || true
+    fail=$((fail + 1))
+  elif ! grep -Fq 'FAIL callgrind-tooling-unavailable: valgrind not found (/nonexistent/valgrind)' "$arm_gate_log"; then
+    printf 'FAIL callgrind-arm-gate-%s: missing tool-gate refusal for arm %s\n' "$arm_label" "$arm_token" >&2
+    tail -n 20 "$arm_gate_log" >&2 || true
+    fail=$((fail + 1))
+  elif [ -e "$tmp_dir/gate-arm-$arm_label" ]; then
+    printf 'FAIL callgrind-arm-gate-%s: created an output directory before the gate refusal\n' "$arm_label" >&2
+    fail=$((fail + 1))
+  else
+    printf 'PASS callgrind-arm-gate-%s: arm %s accepted past option validation and refused at the tool gate\n' "$arm_label" "$arm_token"
+  fi
+done
+
+pass_if_phase_clean "$gate_before" "callgrind-gate-controls: missing valgrind and callgrind_control exit 2 before build/run; unknown arm refused first; canonical and legacy arms reach the tool gate"
 
 # ---------------------------------------------------------------------------
 # Phase 6: actual gated callgrind recipe when host tools are present, or the
@@ -2501,8 +2615,8 @@ with open(LOG_PATH, "a", encoding="utf-8") as handle:
 os.execv(REAL, [REAL] + args)
 EOF
   chmod +x "$wrapper_script"
-  for arm in h1-shared h1-compat; do
-    if [ "$arm" = "h1-shared" ]; then
+  for arm in h1-single-pinned-buffered h1-compat; do
+    if [ "$arm" = "h1-single-pinned-buffered" ]; then
       cg_out="$tmp_dir/cg-shared"
       expected_server_bin="bench/.lake/build/bin/bench-serving"
     else

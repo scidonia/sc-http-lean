@@ -3,7 +3,8 @@
 # passes against a loopback peer and reports keyed structure only.
 #
 # Actor: a caller running bench-dispatcher against a loopback peer started as
-# in the serving contract (bench-serving --mode h2-serve, piped stdin); the
+# in the serving contract (bench-serving --mode
+# h2-carrier-group-pinned-streaming, piped stdin); the
 # dispatcher itself connects the pinned session and submits streams from
 # non-owner threads.
 # Boundary: the dispatcher's stdout (keyed meta and summary lines), its exit
@@ -254,9 +255,63 @@ declare -A meta_seen=()
 declare -A cell_seen=()
 run_order=""
 
-# Phase: peer up — bench-serving --mode h2-serve, FIFO-held stdin, bounded wait.
-mkfifo "$peer_fifo"
+# Phase: legacy mode alias maps to canonical emitted serve-carrier label.
+legacy_out="$(mktemp "${TMPDIR:-/tmp}/bench-dispatcher-legacy-peer.XXXXXX")"
+legacy_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-dispatcher-legacy-peer-in.XXXXXX")"
+mkfifo "$legacy_fifo"
 nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-serve' \
+  <"$legacy_fifo" >"$legacy_out" 2>&1 &
+legacy_pid=$!
+exec 3>"$legacy_fifo"
+i=0
+legacy_port=""
+while [ "$i" -lt 300 ]; do
+  kill -0 "$legacy_pid" 2>/dev/null || break
+  legacy_port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$legacy_out" | head -n 1)"
+  if [ -n "$legacy_port" ]; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+if [ -z "$legacy_port" ]; then
+  printf 'FAIL legacy-alias: legacy --mode h2-serve printed no PORT line\n' >&2
+  exec 3>&- 2>/dev/null
+  kill "$legacy_pid" 2>/dev/null
+  wait "$legacy_pid" 2>/dev/null
+  fail=1
+else
+  exec 3>&-
+  i=0
+  while [ "$i" -lt 300 ] && kill -0 "$legacy_pid" 2>/dev/null; do
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if kill -0 "$legacy_pid" 2>/dev/null; then
+    printf 'FAIL legacy-alias: legacy --mode h2-serve did not exit after stdin EOF\n' >&2
+    kill "$legacy_pid" 2>/dev/null
+    wait "$legacy_pid" 2>/dev/null
+    fail=1
+  else
+    wait "$legacy_pid" 2>/dev/null
+    legacy_rc=$?
+    if [ "$legacy_rc" -ne 0 ]; then
+      printf 'FAIL legacy-alias: legacy --mode h2-serve exited %d after stdin EOF\n' "$legacy_rc" >&2
+      fail=1
+    elif ! grep -q '^serve-carrier mode=h2-carrier-group-pinned-streaming ' "$legacy_out" ||
+      grep -q '^serve-carrier mode=h2-serve ' "$legacy_out"; then
+      printf 'FAIL legacy-alias: legacy --mode h2-serve did not emit canonical serve-carrier mode=h2-carrier-group-pinned-streaming\n' >&2
+      fail=1
+    else
+      printf 'PASS legacy-alias: legacy --mode h2-serve maps to canonical serve-carrier mode=h2-carrier-group-pinned-streaming\n'
+    fi
+  fi
+fi
+rm -f "$legacy_fifo" "$legacy_out"
+
+# Phase: peer up — bench-serving --mode h2-carrier-group-pinned-streaming, FIFO-held stdin, bounded wait.
+mkfifo "$peer_fifo"
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-carrier-group-pinned-streaming' \
   <"$peer_fifo" >"$peer_out" 2>&1 &
 peer_pid=$!
 exec 3>"$peer_fifo"
@@ -405,7 +460,7 @@ fi
 # Phase: metered dispatcher run — carrier rows carry metered=true beside
 # dispatcher-metrics lines on a fresh loopback peer.
 mkfifo "$metered_peer_fifo"
-nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-serve' \
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-carrier-group-pinned-streaming' \
   <"$metered_peer_fifo" >"$metered_peer_out" 2>&1 &
 metered_peer_pid=$!
 exec 3>"$metered_peer_fifo"

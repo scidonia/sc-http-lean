@@ -237,7 +237,8 @@ for cmd in \
   bench/contracts/h2-callgrind-shape.sh \
   bench/contracts/anchor-workloads.sh \
   bench/contracts/client-perf-shape.sh \
-  bench/contracts/h2-inline-overhead.sh; do
+  bench/contracts/h2-inline-overhead.sh \
+  bench/contracts/route-matrix-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -320,8 +321,44 @@ if [ "${h2_inline_overhead_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: h2-inline-overhead contract command appears %d times in the document, expected exactly 1\n' "${h2_inline_overhead_doc_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
+if [ "${route_matrix_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: route-matrix-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${route_matrix_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+route_matrix_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' "$doc" || true)"
+if [ "${route_matrix_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: route-matrix-shape contract command appears %d times in the document, expected exactly 1\n' "${route_matrix_doc_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all fifteen bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all benchmark contract commands including route-matrix-shape listed exactly once\n'
+fi
+
+# --- Route-matrix shape advisory bullet facts ---
+group_fail=0
+route_matrix_block_flat="$(printf '%s\n' "$block" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_route_matrix_block_fact() {
+  if ! printf '%s' "$route_matrix_block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL route-matrix-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_route_matrix_block_fact bullet '- Route matrix shape:'
+require_route_matrix_block_fact glossary 'route-matrix glossary'
+require_route_matrix_block_fact route-matrix 'canonical route matrix'
+require_route_matrix_block_fact counts 'count conventions'
+require_route_matrix_block_fact mapping 'old-to-new mapping'
+require_route_matrix_block_fact compat 'compatibility and deprecation'
+require_route_matrix_block_fact leanin 'LeanIn upstream mapping'
+require_route_matrix_block_fact upstream-decision 'upstream-issue decision'
+require_route_matrix_block_fact history-policy 'historical-name annotation policy'
+require_route_matrix_block_fact doc-pointers 'doc inventory pointers'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS route-matrix-advisory: route-matrix shape bullet and scope facts present\n'
 fi
 
 require_block_fact() {
@@ -331,14 +368,14 @@ require_block_fact() {
   fi
 }
 require_block_fact ws-bullet '- WebSocket shape: asserts the WebSocket bench driver builds and runs'
-require_block_fact ws-ws-serve '`bench-serving --mode ws-serve`'
+require_block_fact ws-ws-serve '`bench-serving --mode h1-carrier-group-pinned-streaming-upgrade`'
 require_block_fact ws-ceiling-peer '`bench/scripts/ws-ceiling-peer.c`'
 require_block_fact ws-meta '`wsbench-meta`'
 require_block_fact ws-validation '`wsbench validation <arm>=ok`'
 require_block_fact ws-shape-only 'while asserting output shape only and never'
 require_block_fact ws-executable '`bench-websocket`'
 require_block_fact ws-driver '`bench/scripts/run-websocket-bench.sh`'
-require_block_fact ws-serve-coverage 'the `ws-serve` upgrade mode is covered by the WebSocket shape contract'
+require_block_fact ws-serve-coverage 'the `h1-carrier-group-pinned-streaming-upgrade` upgrade mode is covered by the WebSocket shape contract'
 require_block_fact ws-arms 'covers 32 declared arms (22 existing plus 10 concurrent), the wrapper and driver options'
 require_block_fact ws-meta-connections 'the keyed `wsbench-meta` lines with required keys once (including `connections`, `in_flight`,'
 require_block_fact ws-meta-concurrent '`workers`, and `concurrent_construction`), one `wsbench validation <arm>=ok` line per declared'
@@ -346,7 +383,7 @@ require_block_fact ws-measured-concurrent 'arm, and the measured upgrade, echo, 
 require_block_fact ws-concurrent-lines 'order across rounds with their `peer` bindings (including the `wsbench concurrent` lines with'
 require_block_fact ws-concurrent-bindings 'their `size`, `connections`, `in_flight`, `messages`, and `peer` bindings), while asserting output shape only and never'
 require_block_fact ws-options '`--connections`, `--in-flight`, and `--workers` (each defaulting to `4`), both pinned and ordinary connection tasks'
-require_block_fact ws-lane-bound 'bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `ws-serve`'
+require_block_fact ws-lane-bound 'bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `h1-carrier-group-pinned-streaming-upgrade`'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
 fi
@@ -464,13 +501,15 @@ require_dispatch_fact dispatch-initial-numbers '6038.18 to 6087.64 req/s (+0.82%
 require_dispatch_fact dispatch-reverted-numbers '6547.75 to 6640.83 req/s (+1.42%, lower in 2/5 rounds)'
 require_dispatch_fact dispatch-h2-initial-numbers '8825.72 to 9448.67 req/s (+7.06%)'
 require_dispatch_fact dispatch-h2-reverted-numbers '10017.25 to 9961.20 req/s (-0.56%)'
+require_dispatch_fact dispatch-canonical-route 'serveH1CarrierGroupPinnedDispatch'
+require_dispatch_fact dispatch-canonical-with-report 'serveH1CarrierGroupPinnedDispatchWithReport'
 dispatch_para="$(awk '
-  /^- `serveDispatched` serves through a `DispatchSelection`/ {on=1; print; next}
+  /^- `serveH1CarrierGroupPinnedDispatch` serves through a `DispatchSelection`/ {on=1; print; next}
   on && /^- / {exit}
   on {print}
 ' "$doc")"
 if [ -z "$dispatch_para" ]; then
-  printf 'FAIL dispatch-behavior: dispatch paragraph anchor missing (bounds: "- serveDispatched serves through a DispatchSelection" through the next bullet)\n' >&2
+  printf 'FAIL dispatch-behavior: dispatch paragraph anchor missing (bounds: "- serveH1CarrierGroupPinnedDispatch serves through a DispatchSelection" through the next bullet)\n' >&2
   fail=1
   group_fail=1
 elif ! printf '%s' "$dispatch_para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'; then
@@ -686,8 +725,11 @@ require_dispatch_contract_fact dispatch-contract-timeout 'outer timeout'
 require_dispatch_contract_fact dispatch-contract-c1-preserved 'The `c1-mailbox-contract` covers'
 require_dispatch_contract_fact dispatch-contract-c3-preserved 'The `c3-mailbox-dispatch-contract` covers'
 require_dispatch_contract_fact dispatch-contract-d1-preserved 'The `d1-drain-contract` covers'
+require_dispatch_contract_fact route-matrix-api-contract 'canonical route and handler/contract names with deprecated legacy aliases'
 new_dispatch_build='lake build http-server-leanin-mailbox-lanehandoff-contract &&'
 new_dispatch_run='timeout --kill-after=1s 40s lake exe http-server-leanin-mailbox-lanehandoff-contract &&'
+api_build='lake build http-server-leanin-route-matrix-api-contract &&'
+api_run='timeout --kill-after=1s 40s lake exe http-server-leanin-route-matrix-api-contract &&'
 if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$new_dispatch_build"; then
   printf 'FAIL dispatch-contract: missing dispatch block build line for mailbox-lanehandoff\n' >&2
   fail=1
@@ -695,6 +737,28 @@ if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$new_dispatch_build"; then
 fi
 if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$new_dispatch_run"; then
   printf 'FAIL dispatch-contract: missing dispatch block run line for mailbox-lanehandoff\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$api_build"; then
+  printf 'FAIL dispatch-contract: missing dispatch block build line for route-matrix-api-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$dispatch_block" | grep -qF -- "$api_run"; then
+  printf 'FAIL dispatch-contract: missing dispatch block run line for route-matrix-api-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+api_build_count="$(grep -cF -- "$api_build" "$doc" || true)"
+if [ "${api_build_count:-0}" -ne 1 ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract build line appears %s times in document, expected exactly 1\n' "${api_build_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+api_run_count="$(grep -cF -- "$api_run" "$doc" || true)"
+if [ "${api_run_count:-0}" -ne 1 ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract run line appears %s times in document, expected exactly 1\n' "${api_run_count:-0}" >&2
   fail=1
   group_fail=1
 fi
@@ -728,6 +792,8 @@ server_line="$(block_line_no 'lake exe http-server-leanin-server-pinned-recv-con
 h2_line="$(block_line_no 'lake exe http-server-leanin-h2-pinned-recv-contract')"
 new_build_line="$(block_line_no "$new_dispatch_build")"
 new_run_line="$(block_line_no "$new_dispatch_run")"
+api_build_line="$(block_line_no "$api_build")"
+api_run_line="$(block_line_no "$api_run")"
 if [ -z "$d1_line" ] || [ -z "$server_line" ] || [ -z "$new_build_line" ] || [ -z "$new_run_line" ]; then
   printf 'FAIL dispatch-contract: cannot verify mailbox-lanehandoff command placement\n' >&2
   fail=1
@@ -737,14 +803,23 @@ elif [ "$new_build_line" -le "$d1_line" ] || [ "$new_run_line" -le "$new_build_l
   fail=1
   group_fail=1
 fi
+if [ -z "$api_build_line" ] || [ -z "$api_run_line" ] || [ -z "$h2_line" ]; then
+  printf 'FAIL dispatch-contract: cannot verify route-matrix-api-contract command placement\n' >&2
+  fail=1
+  group_fail=1
+elif [ "$api_build_line" -le "$h2_line" ] || [ "$api_run_line" -le "$api_build_line" ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract lines not inserted after h2-pinned-recv with build before run\n' >&2
+  fail=1
+  group_fail=1
+fi
 last_exe_line="$(printf '%s\n' "$dispatch_block" | grep -nF -- 'lake exe ' | tail -n 1 | cut -d: -f1)"
-if [ -z "$h2_line" ] || [ "$last_exe_line" != "$h2_line" ]; then
-  printf 'FAIL dispatch-contract: h2-pinned-recv is not the last dispatch command\n' >&2
+if [ -z "$api_run_line" ] || [ "$last_exe_line" != "$api_run_line" ]; then
+  printf 'FAIL dispatch-contract: route-matrix-api-contract is not the last dispatch command\n' >&2
   fail=1
   group_fail=1
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS dispatch-contract: dispatch mailbox-lanehandoff contract entry and command present\n'
+  printf 'PASS dispatch-contract: dispatch mailbox-lanehandoff and route-matrix-api-contract entries and commands present\n'
 fi
 
 # --- Focused scaling driver advisory bullet and package route/check facts ---
@@ -757,30 +832,30 @@ require_scaling_block_fact() {
   fi
 }
 require_scaling_block_fact scaling-bullet '- Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh`'
-require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`, `h1-pinned-buffered-8`, `h1-single-queued-1`, `h1-single-queued-2`, `h1-single-queued-4`, `h1-single-queued-8`, `h1-single-pinned-1`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
+require_scaling_block_fact scaling-arms '`h1-carrier-group-queued-buffered-1`, `h1-carrier-group-queued-buffered-2`, `h1-carrier-group-queued-buffered-4`, `h1-carrier-group-queued-buffered-8`, `h1-carrier-group-pinned-buffered-1`, `h1-carrier-group-pinned-buffered-2`, `h1-carrier-group-pinned-buffered-4`, `h1-carrier-group-pinned-buffered-8`, `h1-single-queued-buffered-1`, `h1-single-queued-buffered-2`, `h1-single-queued-buffered-4`, `h1-single-queued-buffered-8`, `h1-single-pinned-streaming-1`, `h2-carrier-group-pinned-streaming-inline-1`, `h2-carrier-group-pinned-streaming-inline-2`, `h2-carrier-group-pinned-streaming-inline-4`, `h2-carrier-group-pinned-streaming-inline-8`'
 require_scaling_block_fact scaling-sixteen-arms 'runs the fixed seventeen arms'
 require_scaling_block_fact scaling-odd-even 'odd rounds declared order, even rounds exact reverse'
-require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-shared-group --workers n` to `serveSharedGroup` (carrier-group/queued/buffered/h1)'
-require_scaling_block_fact scaling-h1-pinned-buffered-map '`h1-pinned-buffered-n` through `bench-serving --mode h1-pinned-buffered --workers n` to `servePinnedBufferedGroup` (carrier-group/pinned/buffered/h1)'
-require_scaling_block_fact scaling-h1-single-queued-map '`h1-single-queued-n` through `bench-serving --mode h1-single-queued --workers n` to `serveSingleQueuedBuffered` (single/queued/buffered/h1, one dedicated acceptor on the caller-owned loop plus `n` queued pool workers, `acceptors = 1`)'
-require_scaling_block_fact scaling-h1-single-pinned-map '`h1-single-pinned-1` through `bench-serving --mode h1-single-pinned --workers 1` to `serveSinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop, `acceptors = 1`)'
-require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-shared --workers n` to `serveH2Inline` (carrier-group/pinned/streaming/h2)'
+require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-carrier-group-queued-buffered --workers n` to `serveH1CarrierGroupQueuedBuffered` (carrier-group/queued/buffered/h1)'
+require_scaling_block_fact scaling-h1-pinned-buffered-map '`h1-carrier-group-pinned-buffered-n` through `bench-serving --mode h1-carrier-group-pinned-buffered --workers n` to `serveH1CarrierGroupPinnedBuffered` (carrier-group/pinned/buffered/h1)'
+require_scaling_block_fact scaling-h1-single-queued-map '`h1-single-queued-buffered-n` through `bench-serving --mode h1-single-queued-buffered --workers n` to `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, one dedicated acceptor on the caller-owned loop plus `n` queued pool workers, `acceptors = 1`)'
+require_scaling_block_fact scaling-h1-single-pinned-map '`h1-single-pinned-streaming-1` through `bench-serving --mode h1-single-pinned-streaming --workers 1` to `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop, `acceptors = 1`)'
+require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n` to `serveH2CarrierGroupPinnedStreamingInline` (carrier-group/pinned/streaming/h2)'
 require_scaling_block_fact scaling-count 'count convention `n` workers = `n` carriers = `n` acceptors with `workers` and `acceptors` fields'
-require_scaling_block_fact scaling-single-queued-count '`h1-single-queued-n` convention of 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers with `acceptors = 1`'
-require_scaling_block_fact scaling-single-pinned-count '`h1-single-pinned-1` convention of 1 acceptor on the caller-owned loop and worker 0 on that loop with `acceptors = 1`'
+require_scaling_block_fact scaling-single-queued-count '`h1-single-queued-buffered-n` convention of 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers with `acceptors = 1`'
+require_scaling_block_fact scaling-single-pinned-count '`h1-single-pinned-streaming-1` convention of 1 acceptor on the caller-owned loop and worker 0 on that loop with `acceptors = 1`'
 require_scaling_block_fact scaling-defaults 'defaults to 5 rounds, 2 s discard warmup and 10 s measured window in h2load duration mode'
 require_scaling_block_fact scaling-defaults-80 '5 rounds across the seventeen arms = 85 measured runs'
 require_scaling_block_fact scaling-metadata 'runtime `nproc`/`nproc --all`/`lscpu`/online CPU mask/affinity/thread env, server/client CPU, load before and after, connection count and accepted-loop distribution rows, raw per-arm/round files and `metadata.txt`'
 require_scaling_block_fact scaling-dryrun 'bounded short-window dry-run with the documented overrides'
 require_scaling_block_fact scaling-shape-only 'while asserting output shape and bindings only and never measured values'
-require_scaling_block_fact scaling-historical '`h1-shared`/`serveShared` is preserved for the historical 20-arm matrix'
-require_scaling_block_fact scaling-h2shared-not-arm '`serveShared` and `serveH2Shared` are single shapes and are not scaling arms'
+require_scaling_block_fact scaling-historical '`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)'
+require_scaling_block_fact scaling-h2shared-not-arm '`serveH1SinglePinnedBuffered` and `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms'
 require_scaling_block_fact scaling-historical-matrix 'historical matrix driver, contract, and recorded rows remain unchanged'
-require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-shared-group` and `h1-shared-group --workers 4` rows and the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
-require_scaling_block_fact serving-modes-h1-pinned-buffered 'the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows'
-require_scaling_block_fact serving-modes-h1-single-queued 'also the `h1-single-queued` and `h1-single-queued --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
-require_scaling_block_fact serving-modes-h1-single-pinned 'the `h1-single-pinned` row with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
-require_scaling_block_fact h2-shape-token 'with the usage/help line listing the thirteen supported mode tokens including `h2-shared`, `h1-shared-group`, `h1-pinned-buffered`, `h1-single-queued` and `h1-single-pinned`'
+require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-carrier-group-queued-buffered` and `h1-carrier-group-queued-buffered --workers 4` rows and the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact serving-modes-h1-pinned-buffered 'the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows'
+require_scaling_block_fact serving-modes-h1-single-queued 'also the `h1-single-queued-buffered` and `h1-single-queued-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact serving-modes-h1-single-pinned 'the `h1-single-pinned-streaming` row with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact h2-shape-token 'with the usage/help line listing the thirteen supported mode tokens including `h2-carrier-group-pinned-streaming-inline`, `h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
 fi
@@ -838,20 +913,20 @@ require_package_route_fact() {
     group_fail=1
   fi
 }
-require_package_route_fact serve-shared-group-bullet '`serveSharedGroup` serves buffered HTTP/1 on LeanIn'"'"'s carrier-group route with queued connection placement'
+require_package_route_fact serve-shared-group-bullet '`serveH1CarrierGroupQueuedBuffered` serves buffered HTTP/1 on LeanIn'"'"'s carrier-group route with queued connection placement'
 require_package_route_fact serve-shared-group-topology 'Topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors'
 require_package_route_fact serve-shared-group-placement 'placement is `queued`'
 require_package_route_fact serve-shared-group-handler 'handler contract is `buffered`'
 require_package_route_fact serve-shared-group-protocol 'protocol is `h1`'
-require_package_route_fact serve-shared-group-alias '`SharedHandler Context`'
+require_package_route_fact serve-shared-group-alias '`BufferedHandler Context`'
 require_package_route_fact serve-shared-group-onbodyfailure 'required `onBodyFailure` callback'
 require_package_route_fact serve-shared-group-onaccepted 'optional `onAccepted?` observer'
 require_package_route_fact serve-shared-group-p1 '`p = 1` is one worker = one carrier = one acceptor'
-require_package_route_fact serve-shared-preserved 'Existing `serveShared` remains single/pinned/buffered/h1'
-require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveSharedGroup` route over check-owned loopback'
+require_package_route_fact serve-shared-preserved 'Existing `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1'
+require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` route over check-owned loopback'
 require_package_route_fact serve-shared-group-p1-instance '`p = 1` one-worker = one-carrier = one-acceptor instance'
 require_package_route_fact serve-shared-group-pass-rows '164 PASS across rows R1–R6'
-require_package_route_fact serve-pinned-buffered-bullet '`servePinnedBufferedGroup` serves buffered HTTP/1 on LeanIn'"'"'s pinned carrier-group route'
+require_package_route_fact serve-pinned-buffered-bullet '`serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn'"'"'s pinned carrier-group route'
 require_package_route_fact serve-pinned-buffered-axes 'On the five axes it is carrier-group/pinned/buffered/h1'
 require_package_route_fact serve-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
 require_package_route_fact serve-pinned-buffered-pinned-placement 'no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
@@ -861,15 +936,15 @@ require_package_route_fact serve-pinned-buffered-no-direct 'has no raw `Conn`/di
 require_package_route_fact serve-pinned-buffered-containment 'the exact `IO.Error` is reported once to the required `onBodyFailure`'
 require_package_route_fact serve-pinned-buffered-postsettlement 'becomes the route'"'"'s exact `.error` without calling `onBodyFailure`'
 require_package_route_fact serve-pinned-buffered-blocking-drain 'blocking response-body producer occupies its accepting carrier'
-require_package_route_fact serve-pinned-buffered-contract-row '`HttpServerLeanin.servePinnedBufferedGroup` route over check-owned loopback'
+require_package_route_fact serve-pinned-buffered-contract-row '`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` route over check-owned loopback'
 require_package_route_fact serve-pinned-buffered-pass-rows '178 PASS across rows R1–R7'
 require_package_route_fact serve-pinned-buffered-contract-bullet 'The contract `http-server-leanin-h1-pinned-buffered-group-contract` pins its behavior in 178 PASS assertions across rows R1–R7 with no measured values asserted.'
-require_package_route_fact serve-single-queued-bullet '`serveSingleQueuedBuffered` serves buffered HTTP/1 on the single-topology queued route'
+require_package_route_fact serve-single-queued-bullet '`serveH1SingleQueuedBuffered` serves buffered HTTP/1 on the single-topology queued route'
 require_package_route_fact serve-single-queued-axes 'On the five axes it is single/queued/buffered/h1: topology is `single` with one dedicated acceptor on the caller-owned loop, placement is `queued`, handler contract is `buffered` (complete request body before dispatch, response body drained before the head declares its size), protocol is `h1`, and the count is `n` queued pool workers.'
 require_package_route_fact serve-single-queued-acceptor 'The acceptor is dedicated rather than one of the `n` pool workers because the caller-owned loop owner must keep driving the loop; running handler callbacks on the acceptor thread or parking the loop would stall it.'
 require_package_route_fact serve-single-queued-bind 'The route binds its listener on the caller-owned loop with `Listener.bind`, announces once, runs one accept loop on a route-owned single-worker acceptor executor through `Runtime.runOn`, starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor through `Runtime.startCarriersFrom`'
 require_package_route_fact serve-single-queued-spawn 'queues each accepted connection with `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the pool executor'"'"'s shared route on the connection before the body'"'"'s first step and closes it on exit'
-require_package_route_fact serve-single-queued-machine 'Request and response semantics reuse `serveShared`'"'"'s `serveSharedConnectionMachine`/ `handleConnectionBuffered` machine'
+require_package_route_fact serve-single-queued-machine 'Request and response semantics reuse `serveH1SinglePinnedBuffered`'"'"'s `serveSharedConnectionMachine`/ `handleConnectionBuffered` machine'
 require_package_route_fact serve-single-queued-refusals 'machine: refusals (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding) close before the handler runs'
 require_package_route_fact serve-single-queued-101 'informational `101` refused before any response byte as a contained connection error reported once to `onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes'
 require_package_route_fact serve-single-queued-containment 'A per-connection failure (handler throw, response preparation failure, malformed body, transport failure) is contained to that connection: it closes with zero bytes when before a response, the exact `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by `onBodyFailure` becomes the route'"'"'s exact error and stops accepting'
@@ -878,24 +953,24 @@ require_package_route_fact serve-single-queued-lifecycle 'The route stops and jo
 require_package_route_fact serve-single-queued-no-server-context 'No `ServerContext` or client pool is exposed: the handler uses the caller'"'"'s generic `Context` and may run on any pool worker, so a blocking handler occupies one pool worker rather than the acceptor (`n = 1` is one dedicated acceptor plus one pool worker; `n >= 2` distributes accepted connection bodies across the pool workers).'
 require_package_route_fact serve-single-queued-post-terminal 'Post-terminal raw throws are not separately claimed beyond the existing machine behavior.'
 require_package_route_fact serve-single-queued-contract-bullet 'The contract `http-server-leanin-h1-single-queued-contract` pins its behavior in 215 PASS assertions across rows R1–R7 with no measured values asserted.'
-require_package_route_fact serve-single-queued-contract-row 'The H1 single-queued contract drives the public `HttpServerLeanin.serveSingleQueuedBuffered` route over check-owned loopback for single/queued/buffered/h1'
+require_package_route_fact serve-single-queued-contract-row 'The H1 single-queued contract drives the public `HttpServerLeanin.serveH1SingleQueuedBuffered` route over check-owned loopback for single/queued/buffered/h1'
 require_package_route_fact serve-single-queued-pass-rows '215 PASS across rows R1–R7'
-require_package_route_fact serve-single-pinned-bullet '`serveSinglePinnedStreaming` serves streaming HTTP/1 on the single-topology pinned route'
-require_package_route_fact serve-single-pinned-axes 'On the five axes it is single/pinned/streaming/h1: topology is `single` with one acceptor on the caller-owned loop and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional streamed response body source, and protocol is `h1`.'
+require_package_route_fact serve-single-pinned-bullet '`serveH1SinglePinnedStreaming` serves streaming HTTP/1 on the single-topology pinned route'
+require_package_route_fact serve-single-pinned-axes 'On the five axes it is single/pinned/streaming/h1: topology is `single` with one acceptor on the caller-owned loop and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional streamed response body source, and protocol is `h1`.'
 require_package_route_fact serve-single-pinned-runtime 'The route adopts LeanIn'"'"'s public `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is bound and announced on that loop, each accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`'"'"'s owner lane, and the runtime owns typed pre-start refusals (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`), stop-safe drain and listener close-once.'
 require_package_route_fact serve-single-pinned-no-group 'No carrier group, carriers, queued placement (`Runtime.spawnShared`, `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), `ServerContext` or caller client pool is created or exposed; the route starts no loop and stops no executor.'
 require_package_route_fact serve-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane while the response body source'"'"'s `openReader` and `next` pulls run on the route-owned width-4 blocking pool.'
-require_package_route_fact serve-single-pinned-refusals 'Request limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer caps), keep-alive reuse and response policy are `serve`'"'"'s.'
+require_package_route_fact serve-single-pinned-refusals 'Request limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'"'"'s.'
 require_package_route_fact serve-single-pinned-containment 'A connection-scoped failure is contained to its connection: it writes no response byte before commitment, closes the connection through `PinnedConn.serve`'"'"'s close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the owner lane, and the route keeps serving with result `.ok ()`; a throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a throw from `onAccepted?` returns `.error (.failed observeError)`.'
 require_package_route_fact serve-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
 require_package_route_fact serve-single-pinned-pool 'Blocking-pool shutdown runs once after `Runtime.servePinned` returns or throws and its failure is never swallowed; with a successful shutdown the runtime'"'"'s result returns unchanged.'
 require_package_route_fact serve-single-pinned-controls '`count?` bounds accepts, `announce` reports the bound address and listener route once, `onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane (`none` makes no observation call), and `readControls` governs the head and live body reads with an empty default using the route'"'"'s own live clock, no per-read deadline and no stop arm.'
 require_package_route_fact serve-single-pinned-contract-bullet 'The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.'
-require_package_route_fact serve-single-pinned-check-description 'The H1 single-pinned streaming contract drives the public `HttpServerLeanin.serveSinglePinnedStreaming` route over check-owned loopback for single/pinned/streaming/h1'
+require_package_route_fact serve-single-pinned-check-description 'The H1 single-pinned streaming contract drives the public `HttpServerLeanin.serveH1SinglePinnedStreaming` route over check-owned loopback for single/pinned/streaming/h1'
 require_package_route_fact serve-single-pinned-pass-rows '282 PASS across rows R1–R7'
 require_package_route_fact import-closure-single-pinned 'the H1 single-queued contract, the H1 single-pinned streaming contract, the H1 fast-path adoption contract'
 require_package_route_fact route-count-eight-core 'the package'"'"'s nine core HTTP/1.1 routes'
-require_package_route_fact route-list-eight-core '(`serve`, `serveUpgrade`, `serveShared`, `serveSharedGroup`, `servePinnedBufferedGroup`, `serveSingleQueuedBuffered`, `serveSinglePinnedStreaming`, `serveDispatched` and `serveDispatchedWithReport`)'
+require_package_route_fact route-list-eight-core '(`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch` and `serveH1CarrierGroupPinnedDispatchWithReport`)'
 package_check_block="$(awk '
   /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
   inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -926,7 +1001,7 @@ else
   done
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS package-route: serveSharedGroup route description and package check entries present\n'
+  printf 'PASS package-route: serveH1CarrierGroupQueuedBuffered route description and package check entries present\n'
 fi
 
 # --- Paired HTTP/2 serving and gated callgrind driver advisory facts ---
@@ -940,12 +1015,12 @@ require_h2fp_block_fact() {
 }
 require_h2fp_block_fact paired-bullet '- Paired HTTP/2 serving driver shape: asserts `bench/scripts/run-paired-h2-serving.sh`'
 require_h2fp_block_fact paired-meta 'keyed `h2paired-meta` metadata bound to the inputs'
-require_h2fp_block_fact paired-rows 'alternating A/B `h2paired` rows for `h2-shared` and `h2-inline`'
+require_h2fp_block_fact paired-rows 'alternating A/B `h2paired` rows for `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline`'
 require_h2fp_block_fact paired-fresh 'one fresh server process per arm per run (FIFO-held stdin)'
 require_h2fp_block_fact paired-warmup 'one discard warmup run per arm before round 1'
 require_h2fp_block_fact paired-h2load '`h2load -n <requests> -p h2c -m <streams> -c <clients>` on loopback'
 require_h2fp_block_fact paired-raw 'raw per-(round, arm) files'
-require_h2fp_block_fact paired-opt-mode '`--mode h2-shared|h2-inline`'
+require_h2fp_block_fact paired-opt-mode '`--mode h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline`'
 require_h2fp_block_fact paired-opt-workers '`--workers N`'
 require_h2fp_block_fact paired-opt-clients '`--clients N`'
 require_h2fp_block_fact paired-opt-streams '`--h2-streams N`'
@@ -959,11 +1034,11 @@ require_h2fp_block_fact paired-opt-git-b '`--git-head-b REV`'
 require_h2fp_block_fact paired-opt-leanin-a '`--leanin-a REV`'
 require_h2fp_block_fact paired-opt-leanin-b '`--leanin-b REV`'
 require_h2fp_block_fact paired-opt-out '`--out DIR`'
-require_h2fp_block_fact paired-defaults '`--mode h2-shared --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3`'
+require_h2fp_block_fact paired-defaults '`--mode h2-carrier-group-pinned-streaming-inline --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3`'
 require_h2fp_block_fact paired-shape-only 'shape only, with measured values never asserted'
 require_h2fp_block_fact callgrind-bullet '- Gated HTTP/2 callgrind driver shape: asserts `bench/scripts/run-h2-callgrind.sh`'
 require_h2fp_block_fact callgrind-gate 'refuses missing host `valgrind`, `callgrind_control`, `taskset`, `node` or `python3` tools before any build, run or output directory with exit status 2 and a named `callgrind-tooling-unavailable` diagnostic'
-require_h2fp_block_fact callgrind-entry-validation 'validates `--arm h2-shared|h2-inline` and `--workers` before the gate'
+require_h2fp_block_fact callgrind-entry-validation 'validates `--arm h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline` and `--workers` before the gate'
 require_h2fp_block_fact callgrind-valgrind '`valgrind --tool=callgrind --instr-atstart=no`'
 require_h2fp_block_fact callgrind-control '`callgrind_control -i on` before `GO` and `-i off` after `DONE` validated while the connection stays open'
 require_h2fp_block_fact callgrind-requests '200 sequential keep-alive `GET /bench` requests on one loopback connection with disjoint `taskset` CPUs'
@@ -1063,14 +1138,14 @@ require_prefetch_fact option-h2inline '`H2InlineOptions.inlineResponsePrefetch :
 require_prefetch_fact default-streaming 'With the default `false`, every inline response body source streams through the unchanged streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.'
 require_prefetch_fact opt-in-attestation '`true` is the caller'"'"'s attestation that response body sources on the route are safe to pre-read'
 require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is unchanged.'
-require_prefetch_fact mapping '`serveH2Inline` and `serveH2Shared` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery'
+require_prefetch_fact mapping '`serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery'
 require_prefetch_fact signatures 'the public route signatures are unchanged except for the two additive option fields'
-require_prefetch_fact bench-arms '`h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`'
+require_prefetch_fact bench-arms '`h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`'
 require_prefetch_fact bench-default 'default routes (`inlineResponsePrefetch := false`) remain streaming'
-require_prefetch_fact bench-mailbox '`h2-serve` keeps `.mailbox` dispatch unchanged'
+require_prefetch_fact bench-mailbox '`h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged'
 require_prefetch_fact contract-default-gated 'known-small sources gated at `openReader` or at first pull that deliver `HEADERS` while the gate is held then complete with terminal `.end`'
-require_prefetch_fact contract-mailbox 'the `serveH2` `.mailbox` control with `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`'
-require_prefetch_fact doc-shape-opt-in 'its opt-in arm statement that `bench/ServeBench.lean`'"'"'s `h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` while default routes remain streaming'
+require_prefetch_fact contract-mailbox 'the `serveH2CarrierGroupPinnedStreaming` `.mailbox` control with `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`'
+require_prefetch_fact doc-shape-opt-in 'its opt-in arm statement that `bench/ServeBench.lean`'"'"'s `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` while default routes remain streaming'
 require_prefetch_fact doc-shape-materialization 'per-tree `lake update` materialization, pinned checkout, rev-parse verification, and before/after build commands'
 require_prefetch_fact backpressure-bounded-fast-path 'Under peer flow-control backpressure, such as a zero or small initial stream send window, an eligible opted-in response remains on the bounded fast path: it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body order with no loss; core flow control is never bypassed.'
 require_prefetch_fact source-backpressure-streaming 'Source-side gated or backpressured sources stay on the streaming machine under the default `inlineResponsePrefetch := false` and in ineligible-shape fallback'
@@ -1092,8 +1167,8 @@ require_inline_overhead_block_fact bullet '- Inline HTTP/2 connection overhead s
 require_inline_overhead_block_fact root-invocation 'runs `bench-serving` from the repository root inside a dev-shell invocation with FIFO-held stdin and `H2_STAGE_INSTRUMENT=<dump>|1`'
 require_inline_overhead_block_fact h2load-sequence 'serves sequential `h2c` `h2load -n 10 -c 1` requests cleanly for every row'
 require_inline_overhead_block_fact h2-stage-records 'parses non-empty `h2-stage` request records'
-require_inline_overhead_block_fact inline-crossings '`inline-direct-read-crossings` rows (`--mode h2-shared` and `--mode h2-inline`) report `spawns=0` and `channel=0`'
-require_inline_overhead_block_fact mailbox-control '`mailbox-fallback-control` row (`--mode h2-serve`) reports `spawns>=1`'
+require_inline_overhead_block_fact inline-crossings '`inline-direct-read-crossings` rows (`--mode h2-carrier-group-pinned-streaming-inline` and `--mode h2-carrier-group-pinned-streaming-dispatch-inline`) report `spawns=0` and `channel=0`'
+require_inline_overhead_block_fact mailbox-control '`mailbox-fallback-control` row (`--mode h2-carrier-group-pinned-streaming`) reports `spawns>=1`'
 require_inline_overhead_block_fact structural-only 'asserting structural crossings only with no timing, throughput, or Ir assertion'
 h2io_inventory_block="$(awk '
   /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
@@ -1176,14 +1251,36 @@ require_inline_route_fact() {
     group_fail=1
   fi
 }
-require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2\` with \`.inline\` dispatch, \`serveH2Inline\`, and \`serveH2Shared\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake, and the connection machine reads directly with \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its compiled reader child and event channel."
+require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2CarrierGroupPinnedStreaming\` with \`.inline\` dispatch, \`serveH2CarrierGroupPinnedStreamingInline\`, and \`serveH2SinglePinnedStreaming\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake, and the connection machine reads directly with \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its compiled reader child and event channel."
 require_inline_route_fact lazy-cursor 'The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
 require_inline_route_fact lazy-copies 'inline consumption advances by a head index without array copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed'
 require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request samples report `spawns=0` and `channel=0`, while `.mailbox` request samples report `spawns>=1` and their channel crossings.'
 require_inline_route_fact retained-limitations "The retained response path still runs response body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
-require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage instrument and startup controls are `serveH2`'"'"'s unchanged.'
+require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'"'"'s unchanged.'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS inline-overhead-route: direct-read inline path, lazy cursor/copy, stage-counter, and retained-limitation facts present\n'
+fi
+
+# --- H1 verification advisory canonical facts ---
+group_fail=0
+require_h1_advisory_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h1-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h1_advisory_fact canonical-arm 'h1-single-pinned-buffered'
+require_h1_advisory_fact canonical-route 'serveH1SinglePinnedBuffered'
+require_h1_advisory_fact canonical-callgrind '--arm h1-single-pinned-buffered'
+require_h1_advisory_fact canonical-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered'
+require_h1_advisory_fact legacy-alias-policy-deprecated 'deprecated'
+require_h1_advisory_fact legacy-alias-policy-legacy 'legacy'
+require_h1_advisory_fact legacy-alias-policy-input 'input alias'
+require_h1_advisory_fact h1-compat-kept 'h1-compat'
+require_h1_advisory_fact h1-compat-not-matrix 'not a matrix route cell'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h1-advisory: H1 verification canonical arm, route, command, and legacy alias facts present\n'
 fi
 
 # --- Whole-document guards ---

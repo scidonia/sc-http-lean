@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Contract: the paired h2-serve-4 driver runs two server binaries in
+# Contract: the paired h2-carrier-group-pinned-streaming-4 driver runs two
+# server binaries in
 # alternation on one host and reports keyed structure only. With the optional
 # third-arm flags it rotates three arms and reports the same keyed structure
 # with the C arm metadata included.
@@ -104,7 +105,7 @@ for key in timestamp h2load_version lean_version uname nproc cpu_model governor;
   fi
 done
 for exact in \
-  'paired-meta mode=h2-serve' \
+  'paired-meta mode=h2-carrier-group-pinned-streaming' \
   'paired-meta workers=4' \
   "paired-meta requests=$nrequests" \
   "paired-meta warmup=$warmup" \
@@ -264,7 +265,7 @@ check_meta_3arm() {
     fi
   done
   for exact in \
-    'paired-meta mode=h2-serve' \
+    'paired-meta mode=h2-carrier-group-pinned-streaming' \
     'paired-meta workers=4' \
     "paired-meta requests=$nrequests" \
     "paired-meta warmup=$warmup" \
@@ -410,7 +411,7 @@ paired-meta leanin_c=$leanin_c_value
 paired-meta server_a=$server_bin
 paired-meta server_b=$server_bin
 paired-meta server_c=$server_bin
-paired-meta mode=h2-serve
+paired-meta mode=h2-carrier-group-pinned-streaming
 paired-meta workers=4
 paired-meta requests=$nrequests
 paired-meta warmup=$warmup
