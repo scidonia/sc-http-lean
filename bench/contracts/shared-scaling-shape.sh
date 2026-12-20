@@ -303,10 +303,10 @@ fi
 phase_before=$fail
 fail=0
 prebuild_rc=0
-nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving' \
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage' \
   >"$prebuild_log" 2>&1 || prebuild_rc=$?
 if [ "$prebuild_rc" -ne 0 ]; then
-  printf 'FAIL prebuild: bench-serving build exited %d\n' "$prebuild_rc" >&2
+  printf 'FAIL prebuild: bench-serving and bench-h2-stage build exited %d\n' "$prebuild_rc" >&2
   tail -n 20 "$prebuild_log" >&2
   exit 1
 fi

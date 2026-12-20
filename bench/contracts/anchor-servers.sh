@@ -58,6 +58,58 @@ body_digest() {
   timeout 10s node -e "$probe" "$1" 2>/dev/null | head -n 1
 }
 
+# Build prerequisites when their binaries are absent, capturing each build log.
+bench_serving_bin='bench/.lake/build/bin/bench-serving'
+anchor_hyper_bin='bench/anchor-hyper/target/release/anchor-hyper'
+bench_build_log="$(mktemp "${TMPDIR:-/tmp}/bench-serving-build.XXXXXX")"
+hyper_build_log="$(mktemp "${TMPDIR:-/tmp}/anchor-hyper-build.XXXXXX")"
+cleanup_build_logs() {
+  rm -f -- "$bench_build_log" "$hyper_build_log"
+}
+trap cleanup_build_logs EXIT
+
+if [ ! -x "$bench_serving_bin" ]; then
+  bench_build_rc=0
+  timeout --kill-after=10s 3600s \
+    nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving' \
+    >"$bench_build_log" 2>&1 || bench_build_rc=$?
+  if [ "$bench_build_rc" -ne 0 ]; then
+    if [ "$bench_build_rc" -eq 124 ] || [ "$bench_build_rc" -eq 137 ]; then
+      printf 'FAIL setup: bench-serving build timed out within the 3600s bound\n' >&2
+    else
+      printf 'FAIL setup: bench-serving build exited %d\n' "$bench_build_rc" >&2
+    fi
+    tail -n 20 "$bench_build_log" >&2
+    exit 1
+  fi
+fi
+if [ ! -x "$bench_serving_bin" ]; then
+  printf 'FAIL setup: built bench-serving missing or not executable at %s\n' "$bench_serving_bin" >&2
+  tail -n 20 "$bench_build_log" >&2
+  exit 1
+fi
+
+if [ ! -x "$anchor_hyper_bin" ]; then
+  hyper_build_rc=0
+  timeout --kill-after=10s 3600s \
+    nix develop "path:$PWD" -c bash -c 'cd bench/anchor-hyper && cargo build --release --locked' \
+    >"$hyper_build_log" 2>&1 || hyper_build_rc=$?
+  if [ "$hyper_build_rc" -ne 0 ]; then
+    if [ "$hyper_build_rc" -eq 124 ] || [ "$hyper_build_rc" -eq 137 ]; then
+      printf 'FAIL setup: anchor-hyper build timed out within the 3600s bound\n' >&2
+    else
+      printf 'FAIL setup: anchor-hyper build exited %d\n' "$hyper_build_rc" >&2
+    fi
+    tail -n 20 "$hyper_build_log" >&2
+    exit 1
+  fi
+fi
+if [ ! -x "$anchor_hyper_bin" ]; then
+  printf 'FAIL setup: built anchor-hyper missing or not executable at %s\n' "$anchor_hyper_bin" >&2
+  tail -n 20 "$hyper_build_log" >&2
+  exit 1
+fi
+
 # Reference body digest from bench-serving itself.
 ref_out="$(mktemp "${TMPDIR:-/tmp}/bench-ref-out.XXXXXX")"
 ref_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-ref-in.XXXXXX")"

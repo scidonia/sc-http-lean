@@ -209,6 +209,588 @@ require_same_line_ident() {
   fi
 }
 
+# --- Markdown table parser and table-cell assertions ---
+table_dir="$control_tmp/tables"
+mkdir -p "$table_dir"
+
+md_table_extract() {
+  # $1 = file, $2 = header labels joined by `|`, $3 = output TSV.
+  # Splits header/separator/rows on pipes outside inline code, maps columns by
+  # header cell label, normalizes whitespace, and emits rows in label order.
+  local file="$1" labels="$2" out="$3"
+  awk -v labels="$labels" '
+    function trim_norm(s) {
+      gsub(/^[ \t\r]+|[ \t\r]+$/, "", s)
+      gsub(/[ \t\r]+/, " ", s)
+      return s
+    }
+    function split_md_row(line, cells,   i, ch, cur, in_code, n) {
+      n = 0; cur = ""; in_code = 0
+      for (i = 1; i <= length(line); i++) {
+        ch = substr(line, i, 1)
+        if (ch == "`") { in_code = !in_code; cur = cur ch; continue }
+        if (ch == "|" && !in_code) { n++; cells[n] = trim_norm(cur); cur = ""; continue }
+        cur = cur ch
+      }
+      n++; cells[n] = trim_norm(cur)
+      if (n > 0 && cells[1] == "") { for (i = 1; i < n; i++) cells[i] = cells[i + 1]; n-- }
+      if (n > 0 && cells[n] == "") n--
+      return n
+    }
+    BEGIN {
+      nlab = split(labels, lab, "|")
+      for (i = 1; i <= nlab; i++) lab[i] = trim_norm(lab[i])
+      state = 0; found = 0
+    }
+    {
+      line = $0
+      if (state == 0) {
+        if (line !~ /^\|/) next
+        n = split_md_row(line, c)
+        if (n != nlab) next
+        ok = 1
+        for (i = 1; i <= nlab; i++) {
+          hits = 0
+          for (j = 1; j <= n; j++) {
+            if (trim_norm(c[j]) == lab[i]) { colmap[i] = j; hits++ }
+          }
+          if (hits != 1) ok = 0
+        }
+        if (ok) state = 1
+        next
+      }
+      if (state == 1) {
+        if (line !~ /^\|/) { state = 0; next }
+        n = split_md_row(line, c)
+        if (n != nlab) { state = 0; next }
+        sep = 1
+        for (i = 1; i <= n; i++) if (c[i] !~ /^:?-+:?$/) sep = 0
+        if (!sep) { state = 0; next }
+        state = 2; found = 1
+        next
+      }
+      if (state == 2) {
+        if (line !~ /^\|/) { state = 3; next }
+        n = split_md_row(line, c)
+        out = ""
+        for (i = 1; i <= nlab; i++) {
+          v = (colmap[i] <= n) ? c[colmap[i]] : ""
+          out = (i == 1) ? v : out "\t" v
+        }
+        print out
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$file" >"$out"
+}
+
+cell_scalar() {
+  local s="$1"
+  if [ "${#s}" -ge 2 ] && [ "${s:0:1}" = '`' ] && [ "${s: -1}" = '`' ]; then
+    local inner="${s:1:${#s}-2}"
+    if [[ "$inner" != *'`'* ]]; then
+      s="$inner"
+    fi
+  fi
+  printf '%s' "$s"
+}
+
+table_find_unique_row() {
+  local tsv="$1" col="$2" value="$3"
+  awk -F'\t' -v col="$col" -v val="$value" '
+    function scalar(s) {
+      gsub(/^[ \t]+|[ \t]+$/, "", s)
+      if (s ~ /^`[^`]*`$/) s = substr(s, 2, length(s) - 2)
+      return s
+    }
+    scalar($col) == val { count++; line = $0 }
+    END { if (count == 1) { print line; exit 0 } exit 1 }
+  ' "$tsv"
+}
+
+table_row_cell() {
+  local tsv="$1" key_col="$2" key_val="$3" val_col="$4" row
+  row="$(table_find_unique_row "$tsv" "$key_col" "$key_val")" || return 1
+  printf '%s' "$row" | awk -F'\t' -v c="$val_col" '{print $c}'
+}
+
+cell_has_ident() {
+  awk -v hay="$1" -v needle="$2" 'BEGIN {
+    if (needle == "") exit 1
+    n = length(needle)
+    start = 1
+    while (start <= length(hay)) {
+      p = index(substr(hay, start), needle)
+      if (p == 0) exit 1
+      pos = start + p - 1
+      before = (pos == 1) ? "" : substr(hay, pos - 1, 1)
+      after = substr(hay, pos + n, 1)
+      if (before !~ /[A-Za-z0-9_.-]/ && after !~ /[A-Za-z0-9_.-]/) exit 0
+      start = pos + 1
+    }
+    exit 1
+  }'
+}
+
+table_col_unique_ok() {
+  local tsv="$1" col="$2"
+  awk -F'\t' -v col="$col" '
+    function scalar(s) {
+      gsub(/^[ \t]+|[ \t]+$/, "", s)
+      if (s ~ /^`[^`]*`$/) s = substr(s, 2, length(s) - 2)
+      return s
+    }
+    { v = scalar($col); if (v == "" || v in seen) bad = 1; seen[v] = 1 }
+    END { exit(bad ? 1 : 0) }
+  ' "$tsv"
+}
+
+table_relation_ok() {
+  local tsv="$1" key_col="$2" key_val="$3" val_col="$4" val_val="$5" cell
+  cell="$(table_row_cell "$tsv" "$key_col" "$key_val" "$val_col")" || return 1
+  [ "$(cell_scalar "$cell")" = "$val_val" ]
+}
+
+table_cell_ident_ok() {
+  local tsv="$1" key_col="$2" key_val="$3" val_col="$4" token="$5" cell
+  cell="$(table_row_cell "$tsv" "$key_col" "$key_val" "$val_col")" || return 1
+  cell_has_ident "$cell" "$token"
+}
+
+table_cell_text_ok() {
+  local tsv="$1" key_col="$2" key_val="$3" val_col="$4" text="$5" cell
+  cell="$(table_row_cell "$tsv" "$key_col" "$key_val" "$val_col")" || return 1
+  [[ "$cell" == *"$text"* ]]
+}
+
+table_axes_ok() {
+  local tsv="$1" key_val="$2" expected="$3" cell i seg e
+  cell="$(table_row_cell "$tsv" 1 "$key_val" 2)" || return 1
+  local -a segs=() exp=()
+  IFS='/' read -r -a segs <<<"$cell"
+  read -r -a exp <<<"$expected"
+  [ "${#exp[@]}" -eq 4 ] || return 1
+  [ "${#segs[@]}" -ge 4 ] || return 1
+  for ((i = 0; i < 4; i++)); do
+    seg="${segs[$i]}"
+    seg="${seg#"${seg%%[![:space:]]*}"}"
+    seg="${seg%"${seg##*[![:space:]]}"}"
+    while [[ "$seg" == *'  '* ]]; do seg="${seg//  / }"; done
+    if [ "$i" -lt 3 ]; then
+      [ "$(cell_scalar "$seg")" = "${exp[$i]}" ] || return 1
+    else
+      e="${exp[$i]}"
+      [[ "$seg" == "$e" || "$seg" == "$e "* || "$seg" == "$e+"* ]] || return 1
+    fi
+  done
+  return 0
+}
+
+require_table_cell_equals() {
+  local tsv="$1" group="$2" name="$3" key_col="$4" key_val="$5" val_col="$6" val_val="$7"
+  if ! table_relation_ok "$tsv" "$key_col" "$key_val" "$val_col" "$val_val"; then
+    printf 'FAIL %s: table cell relation %s in %s (col %s = %s requires col %s = %s)\n' \
+      "$group" "$name" "$tsv" "$key_col" "$key_val" "$val_col" "$val_val" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+
+require_table_cell_ident() {
+  local tsv="$1" group="$2" name="$3" key_col="$4" key_val="$5" val_col="$6" token="$7"
+  if ! table_cell_ident_ok "$tsv" "$key_col" "$key_val" "$val_col" "$token"; then
+    printf 'FAIL %s: table cell ident %s in %s (col %s = %s requires token %s in col %s)\n' \
+      "$group" "$name" "$tsv" "$key_col" "$key_val" "$token" "$val_col" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+
+require_table_cell_text() {
+  local tsv="$1" group="$2" name="$3" key_col="$4" key_val="$5" val_col="$6" text="$7"
+  if ! table_cell_text_ok "$tsv" "$key_col" "$key_val" "$val_col" "$text"; then
+    printf 'FAIL %s: table cell text %s in %s (col %s = %s requires %s in col %s)\n' \
+      "$group" "$name" "$tsv" "$key_col" "$key_val" "$text" "$val_col" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+
+require_table_axes() {
+  local tsv="$1" group="$2" name="$3" key_val="$4" expected="$5"
+  if ! table_axes_ok "$tsv" "$key_val" "$expected"; then
+    printf 'FAIL %s: table axes %s in %s (row %s requires ordered axes %s)\n' \
+      "$group" "$name" "$tsv" "$key_val" "$expected" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+
+require_table_col_unique() {
+  local tsv="$1" group="$2" name="$3" col="$4"
+  if ! table_col_unique_ok "$tsv" "$col"; then
+    printf 'FAIL %s: table column %s not unique or nonempty in %s (%s)\n' \
+      "$group" "$col" "$tsv" "$name" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+
+# --- Same-run Markdown table parser controls ---
+parser_control_fail=0
+pc_fail=0
+expect_parser_control() {
+  local desc="$1" expectation="$2" status="$3"
+  if [ "$expectation" = pass ]; then
+    if [ "$status" -ne 0 ]; then
+      printf 'FAIL self-control: %s expected pass but failed\n' "$desc" >&2
+      pc_fail=1
+    fi
+  else
+    if [ "$status" -eq 0 ]; then
+      printf 'FAIL self-control: %s expected rejection but passed\n' "$desc" >&2
+      pc_fail=1
+    fi
+  fi
+}
+
+# Route-matrix table class: clean, swapped canonical/old cells, wrong axis order,
+# and an old alias moved out of the old-name cell.
+pc_fail=0
+cat >"$table_dir/routes-clean.md" <<'EOF'
+| Canonical route | Axes (protocol / topology / placement / contract) | Count / acceptor convention | Old name (alias) |
+| --- | --- | --- | --- |
+| `HttpServerLeanin.serveH1SinglePinnedStreaming` | h1 / single / pinned / streaming | 1 acceptor on the caller-owned `CarrierLoop` + worker `0` on that same loop; n = 1 | `HttpServerLeanin.serveSinglePinnedStreaming` |
+| `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` | h1 / carrier-group / pinned / streaming | p workers = p carriers = p acceptors; one acceptor on each worker/carrier | `HttpServerLeanin.serve` |
+EOF
+if md_table_extract "$table_dir/routes-clean.md" \
+  'Canonical route|Axes (protocol / topology / placement / contract)|Count / acceptor convention|Old name (alias)' \
+  "$table_dir/routes-clean.tsv"; then
+  table_relation_ok "$table_dir/routes-clean.tsv" 1 \
+    'HttpServerLeanin.serveH1SinglePinnedStreaming' 4 'HttpServerLeanin.serveSinglePinnedStreaming'
+  expect_parser_control route-matrix-clean-relation pass "$?"
+  table_axes_ok "$table_dir/routes-clean.tsv" \
+    'HttpServerLeanin.serveH1SinglePinnedStreaming' 'h1 single pinned streaming'
+  expect_parser_control route-matrix-clean-axes pass "$?"
+  table_cell_text_ok "$table_dir/routes-clean.tsv" 1 \
+    'HttpServerLeanin.serveH1SinglePinnedStreaming' 3 '1 acceptor on the caller-owned `CarrierLoop`'
+  expect_parser_control route-matrix-clean-count pass "$?"
+else
+  printf 'FAIL self-control: route-matrix clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/routes-swapped.md" <<'EOF'
+| Canonical route | Axes (protocol / topology / placement / contract) | Count / acceptor convention | Old name (alias) |
+| --- | --- | --- | --- |
+| `HttpServerLeanin.serveSinglePinnedStreaming` | h1 / single / pinned / streaming | 1 acceptor on the caller-owned `CarrierLoop` + worker `0` on that same loop; n = 1 | `HttpServerLeanin.serveH1SinglePinnedStreaming` |
+EOF
+if md_table_extract "$table_dir/routes-swapped.md" \
+  'Canonical route|Axes (protocol / topology / placement / contract)|Count / acceptor convention|Old name (alias)' \
+  "$table_dir/routes-swapped.tsv"; then
+  table_relation_ok "$table_dir/routes-swapped.tsv" 1 \
+    'HttpServerLeanin.serveH1SinglePinnedStreaming' 4 'HttpServerLeanin.serveSinglePinnedStreaming'
+  expect_parser_control route-matrix-swapped-cells fail "$?"
+else
+  printf 'FAIL self-control: route-matrix swapped fixture did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/routes-axis-order.md" <<'EOF'
+| Canonical route | Axes (protocol / topology / placement / contract) | Count / acceptor convention | Old name (alias) |
+| --- | --- | --- | --- |
+| `HttpServerLeanin.serveH1SinglePinnedStreaming` | h1 / pinned / single / streaming | 1 acceptor on the caller-owned `CarrierLoop` + worker `0` on that same loop; n = 1 | `HttpServerLeanin.serveSinglePinnedStreaming` |
+EOF
+if md_table_extract "$table_dir/routes-axis-order.md" \
+  'Canonical route|Axes (protocol / topology / placement / contract)|Count / acceptor convention|Old name (alias)' \
+  "$table_dir/routes-axis-order.tsv"; then
+  table_axes_ok "$table_dir/routes-axis-order.tsv" \
+    'HttpServerLeanin.serveH1SinglePinnedStreaming' 'h1 single pinned streaming'
+  expect_parser_control route-matrix-wrong-axis-order fail "$?"
+else
+  printf 'FAIL self-control: route-matrix axis-order fixture did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/routes-old-cell.md" <<'EOF'
+| Canonical route | Axes (protocol / topology / placement / contract) | Count / acceptor convention | Old name (alias) |
+| --- | --- | --- | --- |
+| `HttpServerLeanin.serveH1SinglePinnedStreaming` | h1 / single / pinned / streaming | old alias `HttpServerLeanin.serveSinglePinnedStreaming` | `HttpServerLeanin.serveWrongName` |
+EOF
+if md_table_extract "$table_dir/routes-old-cell.md" \
+  'Canonical route|Axes (protocol / topology / placement / contract)|Count / acceptor convention|Old name (alias)' \
+  "$table_dir/routes-old-cell.tsv"; then
+  table_relation_ok "$table_dir/routes-old-cell.tsv" 1 \
+    'HttpServerLeanin.serveH1SinglePinnedStreaming' 4 'HttpServerLeanin.serveSinglePinnedStreaming'
+  expect_parser_control route-matrix-wrong-old-cell fail "$?"
+else
+  printf 'FAIL self-control: route-matrix old-cell fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: route-matrix table parser accepts clean rows and rejects swapped, wrong-order, and wrong-cell mutations\n'
+else
+  parser_control_fail=1
+fi
+
+# Handler/type table class.
+pc_fail=0
+cat >"$table_dir/handlers-clean.md" <<'EOF'
+| Handler / contract type | Old name (alias) | Notes |
+| --- | --- | --- |
+| `BufferedHandler` | `SharedHandler` | buffered handler alias |
+| `ReadControls` | `PinnedReadControls` | optional controls |
+EOF
+if md_table_extract "$table_dir/handlers-clean.md" \
+  'Handler / contract type|Old name (alias)|Notes' "$table_dir/handlers-clean.tsv"; then
+  table_relation_ok "$table_dir/handlers-clean.tsv" 1 'BufferedHandler' 2 'SharedHandler'
+  expect_parser_control handler-table-clean pass "$?"
+else
+  printf 'FAIL self-control: handler clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/handlers-swapped.md" <<'EOF'
+| Handler / contract type | Old name (alias) | Notes |
+| --- | --- | --- |
+| `SharedHandler` | `BufferedHandler` | swapped cells |
+EOF
+if md_table_extract "$table_dir/handlers-swapped.md" \
+  'Handler / contract type|Old name (alias)|Notes' "$table_dir/handlers-swapped.tsv"; then
+  table_relation_ok "$table_dir/handlers-swapped.tsv" 1 'BufferedHandler' 2 'SharedHandler'
+  expect_parser_control handler-table-swapped-cells fail "$?"
+else
+  printf 'FAIL self-control: handler swapped fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: handler/type table parser accepts clean rows and rejects swapped cells\n'
+else
+  parser_control_fail=1
+fi
+
+# Serving-mode table class.
+pc_fail=0
+cat >"$table_dir/modes-clean.md" <<'EOF'
+| Legacy token (deprecated input alias) | Canonical token | Route driven |
+| --- | --- | --- |
+| `h1-shared` | `h1-single-pinned-buffered` | `serveH1SinglePinnedBuffered` |
+EOF
+if md_table_extract "$table_dir/modes-clean.md" \
+  'Legacy token (deprecated input alias)|Canonical token|Route driven' "$table_dir/modes-clean.tsv"; then
+  table_relation_ok "$table_dir/modes-clean.tsv" 1 'h1-shared' 2 'h1-single-pinned-buffered'
+  expect_parser_control mode-table-clean-relation pass "$?"
+  table_cell_ident_ok "$table_dir/modes-clean.tsv" 1 'h1-shared' 3 'serveH1SinglePinnedBuffered'
+  expect_parser_control mode-table-clean-route pass "$?"
+else
+  printf 'FAIL self-control: mode clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/modes-swapped.md" <<'EOF'
+| Legacy token (deprecated input alias) | Canonical token | Route driven |
+| --- | --- | --- |
+| `h1-single-pinned-buffered` | `h1-shared` | `serveH1SinglePinnedBuffered` |
+EOF
+if md_table_extract "$table_dir/modes-swapped.md" \
+  'Legacy token (deprecated input alias)|Canonical token|Route driven' "$table_dir/modes-swapped.tsv"; then
+  table_relation_ok "$table_dir/modes-swapped.tsv" 1 'h1-shared' 2 'h1-single-pinned-buffered'
+  expect_parser_control mode-table-swapped-cells fail "$?"
+else
+  printf 'FAIL self-control: mode swapped fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: serving-mode table parser accepts clean rows and rejects swapped cells\n'
+else
+  parser_control_fail=1
+fi
+
+# Serving-matrix-arm table class.
+pc_fail=0
+cat >"$table_dir/matrix-arms-clean.md" <<'EOF'
+| Legacy arm | Canonical arm |
+| --- | --- |
+| `h1-shared` | `h1-single-pinned-buffered` |
+| `h1-serve` | `h1-carrier-group-pinned-streaming` |
+EOF
+if md_table_extract "$table_dir/matrix-arms-clean.md" \
+  'Legacy arm|Canonical arm' "$table_dir/matrix-arms-clean.tsv"; then
+  table_relation_ok "$table_dir/matrix-arms-clean.tsv" 1 'h1-shared' 2 'h1-single-pinned-buffered'
+  expect_parser_control matrix-arm-table-clean pass "$?"
+else
+  printf 'FAIL self-control: matrix-arm clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/matrix-arms-swapped.md" <<'EOF'
+| Legacy arm | Canonical arm |
+| --- | --- |
+| `h1-single-pinned-buffered` | `h1-shared` |
+EOF
+if md_table_extract "$table_dir/matrix-arms-swapped.md" \
+  'Legacy arm|Canonical arm' "$table_dir/matrix-arms-swapped.tsv"; then
+  table_relation_ok "$table_dir/matrix-arms-swapped.tsv" 1 'h1-shared' 2 'h1-single-pinned-buffered'
+  expect_parser_control matrix-arm-table-swapped-cells fail "$?"
+else
+  printf 'FAIL self-control: matrix-arm swapped fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: serving-matrix-arm table parser accepts clean rows and rejects swapped cells\n'
+else
+  parser_control_fail=1
+fi
+
+# Focused-scaling-arm table class.
+pc_fail=0
+cat >"$table_dir/focused-arms-clean.md" <<'EOF'
+| Legacy arm pattern | Canonical arm pattern | Route / axes |
+| --- | --- | --- |
+| `h1-shared-1/2/4/8` | `h1-carrier-group-queued-buffered-1/2/4/8` | `serveH1CarrierGroupQueuedBuffered` (`h1` carrier-group queued buffered; n workers = carriers = acceptors) |
+EOF
+if md_table_extract "$table_dir/focused-arms-clean.md" \
+  'Legacy arm pattern|Canonical arm pattern|Route / axes' "$table_dir/focused-arms-clean.tsv"; then
+  table_relation_ok "$table_dir/focused-arms-clean.tsv" 1 \
+    'h1-shared-1/2/4/8' 2 'h1-carrier-group-queued-buffered-1/2/4/8'
+  expect_parser_control focused-arm-table-clean-relation pass "$?"
+  table_cell_ident_ok "$table_dir/focused-arms-clean.tsv" 1 \
+    'h1-shared-1/2/4/8' 3 'serveH1CarrierGroupQueuedBuffered'
+  expect_parser_control focused-arm-table-clean-route pass "$?"
+else
+  printf 'FAIL self-control: focused-arm clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/focused-arms-swapped.md" <<'EOF'
+| Legacy arm pattern | Canonical arm pattern | Route / axes |
+| --- | --- | --- |
+| `h1-carrier-group-queued-buffered-1/2/4/8` | `h1-shared-1/2/4/8` | `serveH1CarrierGroupQueuedBuffered` |
+EOF
+if md_table_extract "$table_dir/focused-arms-swapped.md" \
+  'Legacy arm pattern|Canonical arm pattern|Route / axes' "$table_dir/focused-arms-swapped.tsv"; then
+  table_relation_ok "$table_dir/focused-arms-swapped.tsv" 1 \
+    'h1-shared-1/2/4/8' 2 'h1-carrier-group-queued-buffered-1/2/4/8'
+  expect_parser_control focused-arm-table-swapped-cells fail "$?"
+else
+  printf 'FAIL self-control: focused-arm swapped fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: focused-scaling-arm table parser accepts clean rows and rejects swapped cells\n'
+else
+  parser_control_fail=1
+fi
+
+# Focused-driver table class.
+pc_fail=0
+cat >"$table_dir/drivers-clean.md" <<'EOF'
+| Driver | Canonical tokens / policy |
+| --- | --- |
+| `run-paired-serving.sh` | default mode `h1-carrier-group-pinned-dispatch-mailbox`; legacy and canonical modes accepted |
+| `run-websocket-bench.sh` | mode `h1-carrier-group-pinned-streaming-upgrade`; legacy `ws-serve` accepted as input alias |
+EOF
+if md_table_extract "$table_dir/drivers-clean.md" \
+  'Driver|Canonical tokens / policy' "$table_dir/drivers-clean.tsv"; then
+  table_cell_ident_ok "$table_dir/drivers-clean.tsv" 1 \
+    'run-paired-serving.sh' 2 'h1-carrier-group-pinned-dispatch-mailbox'
+  expect_parser_control driver-table-clean-ident pass "$?"
+  table_cell_text_ok "$table_dir/drivers-clean.tsv" 1 'run-paired-serving.sh' 2 'default mode'
+  expect_parser_control driver-table-clean-text pass "$?"
+else
+  printf 'FAIL self-control: driver clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/drivers-swapped.md" <<'EOF'
+| Driver | Canonical tokens / policy |
+| --- | --- |
+| default mode `h1-carrier-group-pinned-dispatch-mailbox`; legacy and canonical modes accepted | `run-paired-serving.sh` |
+EOF
+if md_table_extract "$table_dir/drivers-swapped.md" \
+  'Driver|Canonical tokens / policy' "$table_dir/drivers-swapped.tsv"; then
+  table_cell_ident_ok "$table_dir/drivers-swapped.tsv" 1 \
+    'run-paired-serving.sh' 2 'h1-carrier-group-pinned-dispatch-mailbox'
+  expect_parser_control driver-table-swapped-cells fail "$?"
+else
+  printf 'FAIL self-control: driver swapped fixture did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/drivers-misplaced.md" <<'EOF'
+| Driver | Canonical tokens / policy |
+| --- | --- |
+| `run-paired-serving.sh` | legacy and canonical modes accepted |
+| `run-websocket-bench.sh` | token `h1-carrier-group-pinned-dispatch-mailbox` belongs elsewhere; legacy `ws-serve` accepted as input alias |
+EOF
+if md_table_extract "$table_dir/drivers-misplaced.md" \
+  'Driver|Canonical tokens / policy' "$table_dir/drivers-misplaced.tsv"; then
+  table_cell_ident_ok "$table_dir/drivers-misplaced.tsv" 1 \
+    'run-paired-serving.sh' 2 'h1-carrier-group-pinned-dispatch-mailbox'
+  expect_parser_control driver-table-misplaced-token fail "$?"
+else
+  printf 'FAIL self-control: driver misplaced fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: focused-driver table parser accepts clean rows and rejects swapped or misplaced tokens\n'
+else
+  parser_control_fail=1
+fi
+
+# LeanIn mapping table class.
+pc_fail=0
+cat >"$table_dir/leanin-clean.md" <<'EOF'
+| Package route | LeanIn upstream primitive / semantics |
+| --- | --- |
+| `serveH1SinglePinnedStreaming` | `Runtime.servePinned` caller-owned single pinned route |
+| `serveH1SinglePinnedBuffered` | `Runtime.serveSingleOwner` single-owner direct route |
+EOF
+if md_table_extract "$table_dir/leanin-clean.md" \
+  'Package route|LeanIn upstream primitive / semantics' "$table_dir/leanin-clean.tsv"; then
+  table_cell_ident_ok "$table_dir/leanin-clean.tsv" 1 \
+    'serveH1SinglePinnedStreaming' 2 'Runtime.servePinned'
+  expect_parser_control leanin-table-clean-route pass "$?"
+  table_cell_ident_ok "$table_dir/leanin-clean.tsv" 1 \
+    'serveH1SinglePinnedBuffered' 2 'Runtime.serveSingleOwner'
+  expect_parser_control leanin-table-clean-single-owner pass "$?"
+else
+  printf 'FAIL self-control: LeanIn clean table did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/leanin-misplaced.md" <<'EOF'
+Prose mention of Runtime.servePinned outside the table.
+
+| Package route | LeanIn upstream primitive / semantics |
+| --- | --- |
+| `serveH1SinglePinnedStreaming` | `Runtime.serveSingleOwner` single-owner direct route |
+| `serveH1SinglePinnedBuffered` | `Runtime.servePinned` caller-owned single pinned route |
+EOF
+if md_table_extract "$table_dir/leanin-misplaced.md" \
+  'Package route|LeanIn upstream primitive / semantics' "$table_dir/leanin-misplaced.tsv"; then
+  table_cell_ident_ok "$table_dir/leanin-misplaced.tsv" 1 \
+    'serveH1SinglePinnedStreaming' 2 'Runtime.servePinned'
+  expect_parser_control leanin-table-misplaced-row fail "$?"
+else
+  printf 'FAIL self-control: LeanIn misplaced fixture did not parse\n' >&2
+  pc_fail=1
+fi
+cat >"$table_dir/leanin-wrong-cell.md" <<'EOF'
+| Package route | LeanIn upstream primitive / semantics |
+| --- | --- |
+| `serveH1SinglePinnedStreaming` `Runtime.servePinned` | `Runtime.serveSingleOwner` single-owner direct route |
+EOF
+if md_table_extract "$table_dir/leanin-wrong-cell.md" \
+  'Package route|LeanIn upstream primitive / semantics' "$table_dir/leanin-wrong-cell.tsv"; then
+  table_cell_ident_ok "$table_dir/leanin-wrong-cell.tsv" 1 \
+    'serveH1SinglePinnedStreaming' 2 'Runtime.servePinned'
+  expect_parser_control leanin-table-wrong-cell fail "$?"
+else
+  printf 'FAIL self-control: LeanIn wrong-cell fixture did not parse\n' >&2
+  pc_fail=1
+fi
+if [ "$pc_fail" -eq 0 ]; then
+  printf 'PASS self-control: LeanIn mapping table parser accepts clean rows and rejects misplaced primitives across rows, cells, and prose\n'
+else
+  parser_control_fail=1
+fi
+
+if [ "$parser_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: Markdown table parser controls failed\n' >&2
+  exit 1
+fi
+
 # --- Route-matrix glossary and count conventions (package README) ---
 group_fail=0
 require_file_fact "$package_readme" matrix-glossary glossary-heading 'Route-matrix glossary'
@@ -283,35 +865,78 @@ route_matrix_pairs=(
   'HttpServerLeanin.Compat.serveH1SinglePinnedBuffered|HttpServerLeanin.Compat.serve'
   'HttpServerLeanin.serveGroupCarriersPinned|HttpServerLeanin.servePinned'
 )
-for pair in "${route_matrix_pairs[@]}"; do
-  canonical="${pair%%|*}"
-  old="${pair#*|}"
-  require_file_fact "$package_readme" matrix-routes "route-${canonical##*.}" "$canonical"
-  require_same_line "$package_readme" matrix-routes "route-row-${canonical##*.}" "$canonical" "\`$old\`"
-done
-route_axes=(
-  'serveH1CarrierGroupPinnedStreaming|h1 carrier-group pinned streaming'
-  'serveH1CarrierGroupPinnedStreamingUpgrade|h1 carrier-group pinned streaming'
-  'serveH1CarrierGroupPinnedBuffered|h1 carrier-group pinned buffered'
-  'serveH1CarrierGroupQueuedBuffered|h1 carrier-group queued buffered'
-  'serveH1CarrierGroupPinnedDispatch|h1 carrier-group pinned'
-  'serveH1CarrierGroupPinnedDispatchWithReport|h1 carrier-group pinned'
-  'serveH1SinglePinnedBuffered|h1 single pinned buffered'
-  'serveH1SinglePinnedStreaming|h1 single pinned streaming'
-  'serveH1SingleQueuedBuffered|h1 single queued buffered'
-  'serveH2CarrierGroupPinnedStreaming|h2 carrier-group pinned streaming'
-  'serveH2CarrierGroupPinnedStreamingInline|h2 carrier-group pinned streaming'
-  'serveH2SinglePinnedStreaming|h2 single pinned streaming'
-  'StdHandler.serveH1SinglePinnedStreaming|h1 single pinned streaming'
-  'Compat.serveH1SinglePinnedBuffered|h1 single pinned buffered'
-)
-for spec in "${route_axes[@]}"; do
-  route="${spec%%|*}"
-  axes="${spec#*|}"
-  for axis in $axes; do
-    require_same_line_ident "$package_readme" matrix-routes "axes-$route-$axis" "$route" "$axis"
+route_table="$table_dir/routes.tsv"
+if ! md_table_extract "$package_readme" \
+  'Canonical route|Axes (protocol / topology / placement / contract)|Count / acceptor convention|Old name (alias)' \
+  "$route_table"; then
+  printf 'FAIL matrix-routes: route matrix table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$route_table" matrix-routes route-canonical-unique 1
+  require_table_col_unique "$route_table" matrix-routes route-old-unique 4
+  for pair in "${route_matrix_pairs[@]}"; do
+    canonical="${pair%%|*}"
+    old="${pair#*|}"
+    require_file_fact "$package_readme" matrix-routes "route-${canonical##*.}" "$canonical"
+    require_table_cell_equals "$route_table" matrix-routes "route-row-${canonical##*.}" 1 "$canonical" 4 "$old"
   done
-done
+  route_axes=(
+    'serveH1CarrierGroupPinnedStreaming|h1 carrier-group pinned streaming'
+    'serveH1CarrierGroupPinnedStreamingUpgrade|h1 carrier-group pinned streaming'
+    'serveH1CarrierGroupPinnedBuffered|h1 carrier-group pinned buffered'
+    'serveH1CarrierGroupQueuedBuffered|h1 carrier-group queued buffered'
+    'serveH1CarrierGroupPinnedDispatch|h1 carrier-group pinned dispatch-selected'
+    'serveH1CarrierGroupPinnedDispatchWithReport|h1 carrier-group pinned dispatch-selected'
+    'serveH1SinglePinnedBuffered|h1 single pinned buffered'
+    'serveH1SinglePinnedStreaming|h1 single pinned streaming'
+    'serveH1SingleQueuedBuffered|h1 single queued buffered'
+    'serveH2CarrierGroupPinnedStreaming|h2 carrier-group pinned streaming'
+    'serveH2CarrierGroupPinnedStreamingInline|h2 carrier-group pinned streaming'
+    'serveH2SinglePinnedStreaming|h2 single pinned streaming'
+    'StdHandler.serveH1SinglePinnedStreaming|h1 single pinned streaming'
+    'Compat.serveH1SinglePinnedBuffered|h1 single pinned buffered'
+  )
+  for spec in "${route_axes[@]}"; do
+    route="${spec%%|*}"
+    axes="${spec#*|}"
+    case "$route" in
+    StdHandler.*) canonical="HttpServerLeanin.$route" ;;
+    Compat.*) canonical="HttpServerLeanin.$route" ;;
+    *) canonical="HttpServerLeanin.$route" ;;
+    esac
+    require_table_axes "$route_table" matrix-routes "axes-order-$route" "$canonical" "$axes"
+  done
+  route_count_specs=(
+    'HttpServerLeanin.serveH1CarrierGroupPinnedStreaming|p workers = p carriers = p acceptors|one acceptor on each worker/carrier'
+    'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade|same p workers = carriers = acceptors'
+    'HttpServerLeanin.serveH1CarrierGroupPinnedBuffered|same p workers = carriers = acceptors'
+    'HttpServerLeanin.serveH1CarrierGroupQueuedBuffered|same p workers = carriers = acceptors'
+    'HttpServerLeanin.serveH1CarrierGroupPinnedDispatch|dispatch-adjacent|p workers = carriers = acceptors|DispatchBody.live|mailbox buffered request body'
+    'HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport|dispatch-adjacent|same p|DispatchReport'
+    'HttpServerLeanin.serveH1SinglePinnedBuffered|1 acceptor and 1 worker|worker `0`|ServerContext'
+    'HttpServerLeanin.serveH1SinglePinnedStreaming|1 acceptor on the caller-owned `CarrierLoop`|worker `0`|n = 1'
+    'HttpServerLeanin.serveH1SingleQueuedBuffered|1 dedicated acceptor|n queued pool workers|not one of the pool workers|indices 0..n-1'
+    'HttpServerLeanin.serveH2CarrierGroupPinnedStreaming|p workers = carriers = acceptors|`H2Options.dispatch`|default `.mailbox`'
+    'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline|p workers = carriers = acceptors|fixed `.inline` dispatch|`H2InlineOptions`'
+    'HttpServerLeanin.serveH2SinglePinnedStreaming|1 acceptor on the caller-owned loop|worker `0`|n = 1|fixed `.inline` dispatch|`H2InlineOptions`'
+    'HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming|1 acceptor on the caller-bound listener|worker `0`'
+    'HttpServerLeanin.Compat.serveH1SinglePinnedBuffered|1 acceptor on the caller-bound listener|worker `0`'
+    'HttpServerLeanin.serveGroupCarriersPinned|wraps `LeanIn.Runtime.serveGroupCarriers`|ReadControls'
+  )
+  for spec in "${route_count_specs[@]}"; do
+    IFS='|' read -r -a parts <<<"$spec"
+    route="${parts[0]}"
+    for ((i = 1; i < ${#parts[@]}; i++)); do
+      require_table_cell_text "$route_table" matrix-routes "count-$route-${parts[$i]}" \
+        1 "$route" 3 "${parts[$i]}"
+    done
+  done
+  require_table_cell_text "$route_table" matrix-routes helper-not-route-cell \
+    1 'HttpServerLeanin.serveGroupCarriersPinned' 2 'not a matrix route'
+  require_table_cell_text "$route_table" matrix-routes helper-low-level-cell \
+    1 'HttpServerLeanin.serveGroupCarriersPinned' 2 'low-level'
+fi
 require_file_fact "$package_readme" matrix-routes handover-variant 'handover'
 require_file_fact "$package_readme" matrix-routes dispatch-report-variant '`DispatchReport`'
 require_file_fact "$package_readme" matrix-routes h2-default-dispatch '`H2Options.dispatch`'
@@ -357,11 +982,22 @@ handler_type_pairs=(
   'H2StreamingHandler|H2Handler'
   'ReadControls|PinnedReadControls'
 )
-for pair in "${handler_type_pairs[@]}"; do
-  canonical="${pair%%|*}"
-  old="${pair#*|}"
-  require_same_line "$package_readme" matrix-dispatch "handler-row-$canonical" "\`$canonical\`" "\`$old\`"
-done
+handler_table="$table_dir/handlers.tsv"
+if ! md_table_extract "$package_readme" \
+  'Handler / contract type|Old name (alias)|Notes' "$handler_table"; then
+  printf 'FAIL matrix-dispatch: handler/contract type table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$handler_table" matrix-dispatch handler-canonical-unique 1
+  require_table_col_unique "$handler_table" matrix-dispatch handler-old-unique 2
+  for pair in "${handler_type_pairs[@]}"; do
+    canonical="${pair%%|*}"
+    old="${pair#*|}"
+    require_table_cell_equals "$handler_table" matrix-dispatch \
+      "handler-row-$canonical" 1 "$canonical" 2 "$old"
+  done
+fi
 for unchanged_type in \
   '`RequestLimits`' \
   '`PinnedRequest`' \
@@ -401,11 +1037,24 @@ mode_pairs=(
   'h2-shared|h2-carrier-group-pinned-streaming-inline'
   'ws-serve|h1-carrier-group-pinned-streaming-upgrade'
 )
-for pair in "${mode_pairs[@]}"; do
-  old="${pair%%|*}"
-  canonical="${pair#*|}"
-  require_same_line "$package_readme" matrix-mapping "mode-row-$old" "\`$old\`" "\`$canonical\`"
-done
+mode_table="$table_dir/modes.tsv"
+if ! md_table_extract "$package_readme" \
+  'Legacy token (deprecated input alias)|Canonical token|Route driven' "$mode_table"; then
+  printf 'FAIL matrix-mapping: serving-mode table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$mode_table" matrix-mapping mode-old-unique 1
+  require_table_col_unique "$mode_table" matrix-mapping mode-canonical-unique 2
+  for pair in "${mode_pairs[@]}"; do
+    old="${pair%%|*}"
+    canonical="${pair#*|}"
+    require_table_cell_equals "$mode_table" matrix-mapping \
+      "mode-row-$old" 1 "$old" 2 "$canonical"
+  done
+  require_table_cell_ident "$mode_table" matrix-mapping disambiguation-mode-route \
+    1 'h1-shared' 3 'serveH1SinglePinnedBuffered'
+fi
 focused_pairs=(
   'h1-carrier-group-queued-buffered|serveH1CarrierGroupQueuedBuffered'
   'h1-carrier-group-pinned-buffered|serveH1CarrierGroupPinnedBuffered'
@@ -449,8 +1098,127 @@ for arm_token in \
   'h2-carrier-group-pinned-streaming-inline-1'; do
   require_file_fact "$package_readme" matrix-mapping "arm-$arm_token" "$arm_token"
 done
-require_same_line3 "$package_readme" matrix-mapping disambiguation-matrix-arm '`h1-shared`' '`h1-single-pinned-buffered`' '`serveH1SinglePinnedBuffered`'
-require_same_line3 "$package_readme" matrix-mapping disambiguation-focused-arm '`h1-shared-n`' '`h1-carrier-group-queued-buffered`' '`serveH1CarrierGroupQueuedBuffered`'
+matrix_arm_table="$table_dir/matrix-arms.tsv"
+if ! md_table_extract "$package_readme" \
+  'Legacy arm|Canonical arm' "$matrix_arm_table"; then
+  printf 'FAIL matrix-mapping: serving-matrix-arm table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$matrix_arm_table" matrix-mapping matrix-arm-old-unique 1
+  require_table_col_unique "$matrix_arm_table" matrix-mapping matrix-arm-canonical-unique 2
+  matrix_arm_pairs=(
+    'h1-serve|h1-carrier-group-pinned-streaming'
+    'h1-shared|h1-single-pinned-buffered'
+    'h1-dispatched-1|h1-carrier-group-pinned-dispatch-inline-1'
+    'h1-dispatched-n|h1-carrier-group-pinned-dispatch-inline-4'
+    'h1-dispatched-mailbox|h1-carrier-group-pinned-dispatch-mailbox'
+    'h2-serve|h2-carrier-group-pinned-streaming'
+    'h2-serve-m1|h2-carrier-group-pinned-streaming-m1'
+    'h2-serve-4|h2-carrier-group-pinned-streaming-4'
+    'h2-inline|h2-carrier-group-pinned-streaming-dispatch-inline'
+    'h2-inline-m1|h2-carrier-group-pinned-streaming-dispatch-inline-m1'
+    'h2-inline-4|h2-carrier-group-pinned-streaming-dispatch-inline-4'
+    'h2-shared|h2-carrier-group-pinned-streaming-inline'
+    'h2-shared-m1|h2-carrier-group-pinned-streaming-inline-m1'
+    'h2-shared-4|h2-carrier-group-pinned-streaming-inline-4'
+  )
+  for pair in "${matrix_arm_pairs[@]}"; do
+    old="${pair%%|*}"
+    canonical="${pair#*|}"
+    require_table_cell_equals "$matrix_arm_table" matrix-mapping \
+      "matrix-arm-row-$old" 1 "$old" 2 "$canonical"
+  done
+  for token in node-h1 hyper-h1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1; do
+    require_table_cell_ident "$matrix_arm_table" matrix-mapping \
+      "anchor-arm-$token" 2 'unchanged anchor arms' 1 "$token"
+  done
+fi
+focused_arm_table="$table_dir/focused-arms.tsv"
+if ! md_table_extract "$package_readme" \
+  'Legacy arm pattern|Canonical arm pattern|Route / axes' "$focused_arm_table"; then
+  printf 'FAIL matrix-mapping: focused-scaling-arm table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$focused_arm_table" matrix-mapping focused-arm-old-unique 1
+  require_table_col_unique "$focused_arm_table" matrix-mapping focused-arm-canonical-unique 2
+  focused_arm_pairs=(
+    'h1-shared-1/2/4/8|h1-carrier-group-queued-buffered-1/2/4/8|serveH1CarrierGroupQueuedBuffered'
+    'h1-pinned-buffered-1/2/4/8|h1-carrier-group-pinned-buffered-1/2/4/8|serveH1CarrierGroupPinnedBuffered'
+    'h1-single-queued-1/2/4/8|h1-single-queued-buffered-1/2/4/8|serveH1SingleQueuedBuffered'
+    'h1-single-pinned-1|h1-single-pinned-streaming-1|serveH1SinglePinnedStreaming'
+    'h2-shared-1/2/4/8|h2-carrier-group-pinned-streaming-inline-1/2/4/8|serveH2CarrierGroupPinnedStreamingInline'
+  )
+  for spec in "${focused_arm_pairs[@]}"; do
+    IFS='|' read -r old canonical route <<<"$spec"
+    require_table_cell_equals "$focused_arm_table" matrix-mapping \
+      "focused-arm-row-$old" 1 "$old" 2 "$canonical"
+    require_table_cell_ident "$focused_arm_table" matrix-mapping \
+      "focused-arm-route-$old" 1 "$old" 3 "$route"
+  done
+fi
+driver_table="$table_dir/drivers.tsv"
+if ! md_table_extract "$package_readme" \
+  'Driver|Canonical tokens / policy' "$driver_table"; then
+  printf 'FAIL matrix-mapping: focused-driver table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$driver_table" matrix-mapping driver-cell-unique 1
+  for token in h1-single-pinned-buffered h1-compat node-h1 h1-shared; do
+    require_table_cell_ident "$driver_table" matrix-mapping \
+      "driver-h1-old-shape-$token" 1 'run-h1-old-shape.sh' 2 "$token"
+  done
+  require_table_cell_text "$driver_table" matrix-mapping driver-h1-old-shape-compat-cell \
+    1 'run-h1-old-shape.sh' 2 'not a matrix route cell'
+  require_table_cell_text "$driver_table" matrix-mapping driver-h1-old-shape-legacy-policy \
+    1 'run-h1-old-shape.sh' 2 'input alias'
+  for token in h1-single-pinned-buffered h1-compat h1-shared; do
+    require_table_cell_ident "$driver_table" matrix-mapping \
+      "driver-h1-callgrind-$token" 1 'run-h1-callgrind.sh' 2 "$token"
+  done
+  for token in h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-dispatch-inline; do
+    require_table_cell_ident "$driver_table" matrix-mapping \
+      "driver-h2-callgrind-$token" 1 'run-h2-callgrind.sh' 2 "$token"
+    require_table_cell_ident "$driver_table" matrix-mapping \
+      "driver-paired-h2-$token" 1 'run-paired-h2-serving.sh' 2 "$token"
+  done
+  require_table_cell_text "$driver_table" matrix-mapping driver-h2-callgrind-legacy-policy \
+    1 'run-h2-callgrind.sh' 2 'legacy aliases accepted'
+  require_table_cell_text "$driver_table" matrix-mapping driver-paired-h2-legacy-policy \
+    1 'run-paired-h2-serving.sh' 2 'legacy aliases accepted'
+  require_table_cell_text "$driver_table" matrix-mapping driver-paired-serving-default-label \
+    1 'run-paired-serving.sh' 2 'default mode'
+  require_table_cell_ident "$driver_table" matrix-mapping driver-paired-serving-default \
+    1 'run-paired-serving.sh' 2 'h1-carrier-group-pinned-dispatch-mailbox'
+  require_table_cell_text "$driver_table" matrix-mapping driver-paired-serving-policy \
+    1 'run-paired-serving.sh' 2 'legacy and canonical modes accepted'
+  require_table_cell_ident "$driver_table" matrix-mapping driver-paired-h2-serve-4-mode \
+    1 'run-paired-h2-serve-4.sh' 2 'h2-carrier-group-pinned-streaming'
+  require_table_cell_text "$driver_table" matrix-mapping driver-paired-h2-serve-4-legacy-policy \
+    1 'run-paired-h2-serve-4.sh' 2 'legacy accepted'
+  require_table_cell_text "$driver_table" matrix-mapping driver-peer-scripts-policy \
+    1 '`run-cpu-split.sh`, `run-stage-decomposition.sh`, `run-metered-diagnostics.sh`, `run-paired-dispatcher.sh`' \
+    2 'canonical peer mode tokens'
+  require_table_cell_text "$driver_table" matrix-mapping driver-peer-scripts-legacy-policy \
+    1 '`run-cpu-split.sh`, `run-stage-decomposition.sh`, `run-metered-diagnostics.sh`, `run-paired-dispatcher.sh`' \
+    2 'legacy accepted'
+  for token in h1-carrier-group-pinned-streaming-upgrade ws-serve; do
+    require_table_cell_ident "$driver_table" matrix-mapping \
+      "driver-websocket-$token" 1 'run-websocket-bench.sh' 2 "$token"
+  done
+  require_table_cell_text "$driver_table" matrix-mapping driver-websocket-legacy-policy \
+    1 'run-websocket-bench.sh' 2 'legacy'
+  for token in h2-carrier-group-pinned-streaming h1-single-pinned-buffered; do
+    require_table_cell_ident "$driver_table" matrix-mapping \
+      "driver-client-facade-$token" 1 'client-facade-bench.sh' 2 "$token"
+  done
+  require_table_cell_text "$driver_table" matrix-mapping driver-client-facade-legacy-policy \
+    1 'client-facade-bench.sh' 2 'legacy accepted'
+  require_table_cell_text "$driver_table" matrix-mapping driver-client-perf-out-of-scope \
+    1 '`run-client-perf.sh` and `client-perf-*.lean`' 2 'out of scope'
+fi
 require_file_fact "$package_readme" matrix-mapping h1-old-shape-driver 'run-h1-old-shape.sh'
 require_file_fact "$package_readme" matrix-mapping h1-compat-driver 'not a matrix route cell'
 require_file_fact "$package_readme" matrix-mapping h1-callgrind-driver 'run-h1-callgrind.sh'
@@ -511,30 +1279,41 @@ done
 require_same_line_ident "$package_readme" matrix-leanin package-serve-pinned-distinction 'servePinned' 'Runtime.servePinned'
 require_same_line_ident "$package_readme" matrix-leanin old-helper-wrapped 'servePinned' 'Runtime.serveGroupCarriers'
 require_same_line "$package_readme" matrix-leanin canonical-helper-wrapped 'serveGroupCarriersPinned' 'Runtime.serveGroupCarriers'
-leanin_route_pairs=(
-  'serveH1SinglePinnedBuffered|Runtime.serveSingleOwner'
-  'serveH1SinglePinnedStreaming|Runtime.servePinned'
-  'serveH2SinglePinnedStreaming|Runtime.servePinned'
-  'serveH1CarrierGroupPinnedStreaming|Runtime.serveGroupCarriers'
-  'serveH1CarrierGroupPinnedStreamingUpgrade|Runtime.serveGroupCarriers'
-  'serveH1CarrierGroupPinnedBuffered|Runtime.serveGroupCarriers'
-  'serveH1CarrierGroupPinnedDispatch|Runtime.serveGroupCarriersWithReport'
-  'serveH1CarrierGroupPinnedDispatchWithReport|serveGroupCarriersWithReport'
-  'serveH2CarrierGroupPinnedStreaming|Runtime.serveGroupCarriers'
-  'serveH2CarrierGroupPinnedStreamingInline|Runtime.serveGroupCarriers'
-  'serveH1CarrierGroupQueuedBuffered|serveGroupCarriersShared'
-  'StdHandler|Runtime.serveUntilStopped'
-  'Compat|Runtime.serveUntilStopped'
-)
-for pair in "${leanin_route_pairs[@]}"; do
-  route="${pair%%|*}"
-  primitive="${pair#*|}"
-  require_same_line_ident "$package_readme" matrix-leanin "leanin-map-$route" "$route" "$primitive"
-done
-queued_single_route='serveH1SingleQueuedBuffered'
-for primitive in 'Listener.bind' 'startCarriersFrom' 'spawnShared' 'Conn.serveBody'; do
-  require_same_line_ident "$package_readme" matrix-leanin "leanin-map-$queued_single_route-$primitive" "$queued_single_route" "$primitive"
-done
+leanin_table="$table_dir/leanin.tsv"
+if ! md_table_extract "$package_readme" \
+  'Package route|LeanIn upstream primitive / semantics' "$leanin_table"; then
+  printf 'FAIL matrix-leanin: LeanIn mapping table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$leanin_table" matrix-leanin leanin-route-unique 1
+  leanin_route_pairs=(
+    'serveH1SinglePinnedBuffered|Runtime.serveSingleOwner'
+    'serveH1SinglePinnedStreaming|Runtime.servePinned'
+    'serveH2SinglePinnedStreaming|Runtime.servePinned'
+    'serveH1CarrierGroupPinnedStreaming|Runtime.serveGroupCarriers'
+    'serveH1CarrierGroupPinnedStreamingUpgrade|Runtime.serveGroupCarriers'
+    'serveH1CarrierGroupPinnedBuffered|Runtime.serveGroupCarriers'
+    'serveH1CarrierGroupPinnedDispatch|Runtime.serveGroupCarriersWithReport'
+    'serveH1CarrierGroupPinnedDispatchWithReport|serveGroupCarriersWithReport'
+    'serveH2CarrierGroupPinnedStreaming|Runtime.serveGroupCarriers'
+    'serveH2CarrierGroupPinnedStreamingInline|Runtime.serveGroupCarriers'
+    'serveH1CarrierGroupQueuedBuffered|serveGroupCarriersShared'
+    'StdHandler|Runtime.serveUntilStopped'
+    'Compat|Runtime.serveUntilStopped'
+  )
+  for pair in "${leanin_route_pairs[@]}"; do
+    route="${pair%%|*}"
+    primitive="${pair#*|}"
+    require_table_cell_ident "$leanin_table" matrix-leanin \
+      "leanin-map-$route" 1 "$route" 2 "$primitive"
+  done
+  queued_single_route='serveH1SingleQueuedBuffered'
+  for primitive in 'Listener.bind' 'startCarriersFrom' 'spawnShared' 'Conn.serveBody'; do
+    require_table_cell_ident "$leanin_table" matrix-leanin \
+      "leanin-map-$queued_single_route-$primitive" 1 "$queued_single_route" 2 "$primitive"
+  done
+fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-leanin: LeanIn upstream primitive mapping and issue decision present\n'
 fi
