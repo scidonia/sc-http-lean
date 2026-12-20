@@ -15,25 +15,32 @@
 # loopback 127.0.0.1 peer and child process exits, synthetic fixture files, and
 # temporary directory/process cleanup. No client, server, or runtime private
 # state is reached and no data-path relay is inserted.
-# Outcome: --help exits 0 without building or spawning peers/children; harness
-# and wrapper refusals exit nonzero before any build, output directory, peer,
-# child, or row; fixed-order 53-key cscale-meta, 46-key cscale (optional
-# LeanIn H2 delegated backpressure suffix after source_row), and 24-key
-# cscale-child grammar; metadata.txt headings and raw per-backend file sets;
-# construction, vocabulary, declared vs observed, source_row, pinning, sweep,
-# alternating round order, and Node cluster aggregate/child arithmetic
-# relations; bounded loopback dry-runs for Node/hyper anchors, delegated C2
-# timing, handshake cold/reuse, sweeps, delegated C1 backpressure, and a
-# standalone Node cluster wrapper accept and failure-propagation control;
-# synthetic positive/negative parser and relation controls. Live LeanIn H2
-# duplex execution is not required because the known receive-cancellation race
-# (#211) makes it nondeterministic; the contract asserts the n4/n8 refusal
-# wording with stable-arm names and delegated C2 interpreted timing provenance.
-# No leftover temp directories or run-scoped processes remain. Measured
-# throughput, percentile, CPU, and observed connection counts are never
-# asserted. LeanIn H2 backpressure rows preserve handshake=cold and the
-# 96 KiB prefix/cancel suffix from the pinned C1 source row while their raw
-# file base ends in -none. Run from the repository root inside the dev shell:
+# Outcome: --help exits 0 without building or spawning peers/children and
+# advertises the direct LeanIn backend, source_harness label, scratch cache and
+# no-build refusal; harness and wrapper refusals exit nonzero before any build,
+# output directory, peer, child, or row; fixed-order 53-key cscale-meta,
+# 46-key cscale (optional LeanIn H2 delegated backpressure suffix after
+# source_row), and 24-key cscale-child grammar; metadata.txt headings and raw
+# per-backend file sets; construction, vocabulary, declared vs observed,
+# source_row, pinning, sweep, alternating round order, and Node cluster
+# aggregate/child arithmetic relations; bounded loopback dry-runs for Node and
+# hyper anchors, direct interpreted/native LeanIn timing, delegated C2
+# std-standalone timing, handshake cold/reuse, sweeps, delegated C1
+# backpressure, and a standalone Node cluster wrapper accept and
+# failure-propagation control; direct LeanIn raw client row and normalized
+# cinv-timing grammar/bindings; native scratch cache shape, Main.lean identity,
+# provenance, materialized dependency pins and build reuse; trap-restored
+# --no-build refusal controls (provenance, binary, materialized dependency)
+# before --out creation or peer start; synthetic positive/negative parser,
+# relation, label and raw-file controls. Live LeanIn H2 duplex execution is not
+# required because the known receive-cancellation race (#211) makes it
+# nondeterministic; the contract asserts the n4/n8 refusal wording with
+# stable-arm names and direct interpreted timing provenance. No leftover temp
+# directories or run-scoped processes remain. Measured throughput, percentile,
+# CPU, and observed connection counts are never asserted. LeanIn H2
+# backpressure rows preserve handshake=cold and the 96 KiB prefix/cancel suffix
+# from the pinned C1 source row while their raw file base ends in -none. Run
+# from the repository root inside the dev shell:
 #   nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh
 set -u
 
@@ -44,7 +51,38 @@ tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/client-scaling-shape.XXXXXX")" || {
   exit 1
 }
 tmp_dir="$(cd "$tmp_dir" && pwd -P)"
+NATIVE_CACHE_DIR="bench/results/client-scaling/native-build/leanin"
+NATIVE_PROVENANCE_FILE="$NATIVE_CACHE_DIR/.lake/cscale-provenance"
+NATIVE_BINARY_FILE="$NATIVE_CACHE_DIR/.lake/build/bin/cscale_leanin_driver"
+NATIVE_DEP_DIR="$NATIVE_CACHE_DIR/.lake/packages/sc_tls"
+CACHE_HIDDEN_HOLD=""
+PROVENANCE_HOLD=""
+BINARY_HOLD=""
+DEP_HOLD=""
+restore_native_cache_holds() {
+  if [ -n "${DEP_HOLD:-}" ] && [ -e "$DEP_HOLD" ]; then
+    if [ -e "$NATIVE_DEP_DIR" ]; then rm -rf -- "$NATIVE_DEP_DIR" 2>/dev/null || true; fi
+    mv "$DEP_HOLD" "$NATIVE_DEP_DIR" 2>/dev/null || true
+    DEP_HOLD=""
+  fi
+  if [ -n "${BINARY_HOLD:-}" ] && [ -e "$BINARY_HOLD" ]; then
+    if [ -e "$NATIVE_BINARY_FILE" ]; then rm -f -- "$NATIVE_BINARY_FILE" 2>/dev/null || true; fi
+    mv "$BINARY_HOLD" "$NATIVE_BINARY_FILE" 2>/dev/null || true
+    BINARY_HOLD=""
+  fi
+  if [ -n "${PROVENANCE_HOLD:-}" ] && [ -e "$PROVENANCE_HOLD" ]; then
+    if [ -e "$NATIVE_PROVENANCE_FILE" ]; then rm -f -- "$NATIVE_PROVENANCE_FILE" 2>/dev/null || true; fi
+    mv "$PROVENANCE_HOLD" "$NATIVE_PROVENANCE_FILE" 2>/dev/null || true
+    PROVENANCE_HOLD=""
+  fi
+  if [ -n "${CACHE_HIDDEN_HOLD:-}" ] && [ -e "$CACHE_HIDDEN_HOLD" ]; then
+    if [ -e "$NATIVE_CACHE_DIR" ]; then rm -rf -- "$NATIVE_CACHE_DIR" 2>/dev/null || true; fi
+    mv "$CACHE_HIDDEN_HOLD" "$NATIVE_CACHE_DIR" 2>/dev/null || true
+    CACHE_HIDDEN_HOLD=""
+  fi
+}
 cleanup_tmp() {
+  restore_native_cache_holds
   if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then
     rm -rf -- "$tmp_dir" 2>/dev/null || true
   fi
@@ -95,6 +133,19 @@ declare -a CHILD_KEYS=(round arm slot pid status connections max_connections m
   concurrency handshake warmup_s measure_s wall_s completed failed busy req_s
   p50_ns p99_ns observed_connections_samples observed_connections_min
   observed_connections_median observed_connections_max start_offset_ms)
+declare -a CINV_CLIENT_KEYS=(client mode execution protocol workload arm runtime
+  workers declared_workers connections max_connections m concurrency
+  pending_limit handshake warmup_s measure_s requests wall_s completed failed
+  busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
+  h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns
+  run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns)
+declare -a CINV_TIMING_KEYS=(round arm client mode execution protocol workload
+  runtime workers declared_workers connections max_connections m concurrency
+  pending_limit handshake warmup_s measure_s requests wall_s completed failed
+  busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
+  h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns
+  run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns
+  server_cpu_s load_before load_after peer_port pinning)
 
 in_array() {
   local needle="$1" candidate
@@ -129,7 +180,7 @@ for file in bench/scripts/run-client-scaling.sh \
 done
 for tool in bash node timeout awk sed grep sort head tail tr cut paste getconf nproc \
   hostname date uname sleep mkdir rm cp mv touch seq wc cat mktemp find taskset cargo \
-  lake lean git cmp; do
+  lake lean git cmp sha256sum stat; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     printf 'FAIL required tool not found: %s\n' "$tool" >&2
     exit 1
@@ -223,6 +274,190 @@ parse_cscale_line() {
 parse_child_line() {
   local line="$1"
   parse_keyed_line "$line" cscale-child 25 "${CHILD_KEYS[@]}"
+}
+
+declare -A CSC=()
+declare -A RAW_CLIENT=()
+
+manifest_field() {
+  local file="$1" pkg="$2" field="$3"
+  awk -v want="$pkg" -v field="$field" '
+    BEGIN { RS = "}" }
+    $0 ~ "\"name\": \"" want "\"" {
+      if (match($0, "\"" field "\": \"[^\"]*\"")) {
+        value = substr($0, RSTART, RLENGTH)
+        sub("^\"" field "\": \"", "", value)
+        sub(/"$/, "", value)
+        print value
+        exit
+      }
+    }
+  ' "$file" 2>/dev/null
+}
+
+validate_cinv_driver_fields() {
+  local label="$1" key
+  [ "${KV[client]:-}" = leanin ] || { ERR="$label: client=${KV[client]:-} expected leanin"; return 1; }
+  [ "${KV[mode]:-}" = timing ] || { ERR="$label: mode=${KV[mode]:-} expected timing"; return 1; }
+  case "${KV[execution]:-}" in native | interpreted) ;; *)
+    ERR="$label: execution invalid: ${KV[execution]:-}"; return 1 ;;
+  esac
+  case "${KV[protocol]:-}" in h1 | h2) ;; *)
+    ERR="$label: protocol invalid: ${KV[protocol]:-}"; return 1 ;;
+  esac
+  [ -n "${KV[workload]:-}" ] || { ERR="$label: workload empty"; return 1; }
+  [ -n "${KV[arm]:-}" ] || { ERR="$label: arm empty"; return 1; }
+  [ "${KV[runtime]:-}" = leanin ] || { ERR="$label: runtime=${KV[runtime]:-} expected leanin"; return 1; }
+  for key in workers declared_workers connections m concurrency pending_limit requests \
+    completed failed busy p50_ns p99_ns h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns \
+    h2_pull_total_ns run_p50_ns run_total_ns source_open_calls source_next_calls \
+    source_open_ns source_next_ns; do
+    if ! is_uint "${KV[$key]:-}"; then
+      ERR="$label: $key not unsigned integer: ${KV[$key]:-}"
+      return 1
+    fi
+  done
+  for key in workers declared_workers connections m concurrency pending_limit; do
+    if ! is_pos_uint "${KV[$key]:-}"; then
+      ERR="$label: $key not positive integer: ${KV[$key]:-}"
+      return 1
+    fi
+  done
+  [ "${KV[workers]}" = "${KV[declared_workers]}" ] ||
+    { ERR="$label: workers != declared_workers"; return 1; }
+  if [ "${KV[max_connections]:-}" != default ] && ! is_pos_uint "${KV[max_connections]:-}"; then
+    ERR="$label: max_connections invalid: ${KV[max_connections]:-}"
+    return 1
+  fi
+  if [ "${KV[protocol]}" = h1 ] && [ "${KV[m]}" -ne 1 ]; then
+    ERR="$label: h1 m must be 1"
+    return 1
+  fi
+  case "${KV[handshake]:-}" in cold | reuse | none) ;; *)
+    ERR="$label: handshake invalid: ${KV[handshake]:-}"; return 1 ;;
+  esac
+  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s; do
+    if ! is_num3 "${KV[$key]:-}"; then
+      ERR="$label: $key not three decimals: ${KV[$key]:-}"
+      return 1
+    fi
+  done
+  [ "$((10#${KV[completed]}))" -gt 0 ] || { ERR="$label: completed must be > 0"; return 1; }
+  [ "$((10#${KV[failed]}))" -eq 0 ] || { ERR="$label: failed must be 0: ${KV[failed]}"; return 1; }
+  [ "$((10#${KV[busy]}))" -eq 0 ] || { ERR="$label: busy must be 0: ${KV[busy]}"; return 1; }
+  [ "$((10#${KV[p50_ns]}))" -le "$((10#${KV[p99_ns]}))" ] ||
+    { ERR="$label: p50_ns > p99_ns"; return 1; }
+  local attempted=$((10#${KV[completed]} + 10#${KV[failed]} + 10#${KV[busy]}))
+  [ "$((10#${KV[requests]}))" -eq "$attempted" ] ||
+    { ERR="$label: requests=${KV[requests]} != completed+failed+busy $attempted"; return 1; }
+  return 0
+}
+
+validate_cinv_against_cscale() {
+  local label="$1" key
+  for key in client execution protocol workload arm runtime workers declared_workers \
+    connections max_connections m concurrency pending_limit handshake warmup_s measure_s \
+    wall_s completed failed busy req_s p50_ns p99_ns; do
+    if [ "${KV[$key]:-}" != "${CSC[$key]:-}" ]; then
+      ERR="$label: $key=${KV[$key]:-} expected ${CSC[$key]:-}"
+      return 1
+    fi
+  done
+  if [ "${KV[window_cpu_s]:-}" != "${CSC[client_cpu_s]:-}" ]; then
+    ERR="$label: window_cpu_s=${KV[window_cpu_s]:-} expected ${CSC[client_cpu_s]:-}"
+    return 1
+  fi
+  return 0
+}
+
+validate_cinv_client_line() {
+  local line="$1"
+  parse_keyed_line "$line" cinv-client 39 "${CINV_CLIENT_KEYS[@]}" || return 1
+  validate_cinv_driver_fields "cinv-client" || return 1
+  validate_cinv_against_cscale "cinv-client" || return 1
+  return 0
+}
+
+validate_cinv_timing_line() {
+  local line="$1" key
+  parse_keyed_line "$line" cinv-timing 45 "${CINV_TIMING_KEYS[@]}" || return 1
+  validate_cinv_driver_fields "cinv-timing" || return 1
+  [ "${KV[round]:-}" = 1 ] || { ERR="cinv-timing: round=${KV[round]:-} expected 1"; return 1; }
+  is_num3 "${KV[server_cpu_s]:-}" ||
+    { ERR="cinv-timing: server_cpu_s not three decimals: ${KV[server_cpu_s]:-}"; return 1; }
+  for key in load_before load_after; do
+    is_num "${KV[$key]:-}" || { ERR="cinv-timing: $key not numeric: ${KV[$key]:-}"; return 1; }
+  done
+  if ! is_pos_uint "${KV[peer_port]:-}" || [ "$((10#${KV[peer_port]}))" -gt 65535 ]; then
+    ERR="cinv-timing: peer_port invalid: ${KV[peer_port]:-}"
+    return 1
+  fi
+  [[ ${KV[pinning]:-} =~ $PINNING_RE ]] ||
+    { ERR="cinv-timing: pinning malformed: ${KV[pinning]:-}"; return 1; }
+  validate_cinv_against_cscale "cinv-timing" || return 1
+  for key in round server_cpu_s load_before load_after peer_port pinning; do
+    if [ "${KV[$key]:-}" != "${CSC[$key]:-}" ]; then
+      ERR="cinv-timing: $key=${KV[$key]:-} expected ${CSC[$key]:-}"
+      return 1
+    fi
+  done
+  return 0
+}
+
+validate_direct_raw_presence() {
+  local base="$1" ext srcdir
+  for ext in row client.out client.err peer.out peer.err; do
+    [ -f "$base.$ext" ] || { ERR="missing $base.$ext"; return 1; }
+  done
+  [ -s "$base.row" ] || { ERR="$base.row empty"; return 1; }
+  [ -s "$base.client.out" ] || { ERR="$base.client.out empty"; return 1; }
+  [ -s "$base.connections.samples" ] ||
+    { ERR="$base.connections.samples missing or empty"; return 1; }
+  for ext in source.out source.err children.row pidfile; do
+    if [ -e "$base.$ext" ]; then
+      ERR="unexpected $base.$ext for direct LeanIn row"
+      return 1
+    fi
+  done
+  srcdir="$(dirname "$base")/source/$(basename "$base")"
+  if [ -d "$srcdir" ]; then
+    ERR="unexpected delegated source directory $srcdir for direct LeanIn row"
+    return 1
+  fi
+  return 0
+}
+
+validate_direct_leanin_raw_pair() {
+  local base="$1" key
+  validate_direct_raw_presence "$base" || return 1
+  local -a clines=() tlines=()
+  mapfile -t clines <"$base.client.out" || { ERR="could not read $base.client.out"; return 1; }
+  if [ "${#clines[@]}" -ne 1 ]; then
+    ERR="$base.client.out expected exactly 1 line, got ${#clines[@]}"
+    return 1
+  fi
+  if ! validate_cinv_client_line "${clines[0]}"; then
+    ERR="client.out: $ERR"
+    return 1
+  fi
+  RAW_CLIENT=()
+  for key in "${CINV_CLIENT_KEYS[@]}"; do RAW_CLIENT[$key]="${KV[$key]}"; done
+  mapfile -t tlines <"$base.row" || { ERR="could not read $base.row"; return 1; }
+  if [ "${#tlines[@]}" -ne 1 ]; then
+    ERR="$base.row expected exactly 1 line, got ${#tlines[@]}"
+    return 1
+  fi
+  if ! validate_cinv_timing_line "${tlines[0]}"; then
+    ERR="row: $ERR"
+    return 1
+  fi
+  for key in "${CINV_CLIENT_KEYS[@]}"; do
+    if [ "${RAW_CLIENT[$key]:-}" != "${KV[$key]:-}" ]; then
+      ERR="row/client.out mismatch for $key: ${KV[$key]:-} vs ${RAW_CLIENT[$key]:-}"
+      return 1
+    fi
+  done
+  return 0
 }
 
 load_meta_file() {
@@ -543,7 +778,7 @@ validate_cscale_semantics() {
   case "${KV[observation_window]}" in client-run | peer-active | child-run) ;; *) ERR="observation_window invalid"; return 1 ;; esac
   case "${KV[duplex_211]}" in not-applicable | stable-arm | anchor-unaffected) ;; *) ERR="duplex_211 invalid"; return 1 ;; esac
   case "${KV[backpressure_construction]}" in none | delegated-c1 | anchor-full-256KiB) ;; *) ERR="backpressure_construction invalid"; return 1 ;; esac
-  case "${KV[source_harness]}" in run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *) ERR="source_harness invalid"; return 1 ;; esac
+  case "${KV[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *) ERR="source_harness invalid"; return 1 ;; esac
   for key in load_before load_after; do
     if ! is_num "${KV[$key]}"; then ERR="$key not numeric: ${KV[$key]}"; return 1; fi
   done
@@ -580,7 +815,10 @@ validate_cscale_semantics() {
     if [ "${KV[runtime]}" = multi-process ]; then exp_harness=node-cluster-client; else exp_harness=anchor-node-client; fi
     ;;
   hyper) exp_harness=anchor-hyper-client ;;
-  *)
+  leanin)
+    if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness=client-scaling-leanin-driver; fi
+    ;;
+  std)
     if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness=run-client-investigation; fi
     ;;
   esac
@@ -670,14 +908,17 @@ validate_cscale_semantics() {
   if [ "${KV[source_harness]}" = node-cluster-client ]; then exp_p50agg=completed_weighted_mean; fi
   if [ "${KV[p50_agg]}" != "$exp_p50agg" ]; then ERR="p50_agg=${KV[p50_agg]} expected $exp_p50agg"; return 1; fi
   local exp_cpu=proc-tree
-  if [ "${KV[source_harness]}" = run-client-investigation ]; then exp_cpu=driver-window; fi
+  if [ "${KV[source_harness]}" = run-client-investigation ] ||
+    [ "${KV[source_harness]}" = client-scaling-leanin-driver ]; then
+    exp_cpu=driver-window
+  fi
   if [ "${KV[cpu_construction]}" != "$exp_cpu" ]; then ERR="cpu_construction=${KV[cpu_construction]} expected $exp_cpu"; return 1; fi
   local exp_source exp_window exp_pending
   exp_source=proc-net-tcp
   exp_window=client-run
   case "${KV[source_harness]}" in
   node-cluster-client) exp_source=node-cluster-client-proc; exp_window=child-run ;;
-  run-client-investigation | run-client-perf) exp_window=peer-active ;;
+  run-client-investigation | run-client-perf | client-scaling-leanin-driver) exp_window=peer-active ;;
   esac
   if [ "${KV[observation_source]}" != "$exp_source" ]; then ERR="observation_source=${KV[observation_source]} expected $exp_source"; return 1; fi
   if [ "${KV[observation_window]}" != "$exp_window" ]; then ERR="observation_window=${KV[observation_window]} expected $exp_window"; return 1; fi
@@ -690,7 +931,8 @@ validate_cscale_semantics() {
     ERR="pending_limit=${KV[pending_limit]} expected $exp_pending"
     return 1
   fi
-  if [ "${KV[source_harness]}" = run-client-investigation ]; then
+  if [ "${KV[source_harness]}" = run-client-investigation ] ||
+    [ "${KV[source_harness]}" = client-scaling-leanin-driver ]; then
     if [ "$((10#${KV[pending_limit]}))" -lt "$((10#${KV[concurrency]}))" ]; then
       ERR="pending_limit below concurrency"
       return 1
@@ -967,6 +1209,68 @@ make_syn_bp() {
   SYN[duplex_211]=not-applicable SYN[backpressure_construction]=delegated-c1 SYN[source_harness]=run-client-perf
   SYN[source_row]="synthetic/bp-${proto}.row"
 }
+make_syn_direct_leanin() {
+  SYN=() SYN_BP_SUFFIX=0
+  SYN[round]=1 SYN[arm]=lean-client-n1 SYN[client]=leanin SYN[execution]=interpreted SYN[protocol]=h1
+  SYN[workload]=bodyless SYN[runtime]=leanin SYN[workers]=1 SYN[declared_workers]=1 SYN[processes]=1
+  SYN[clients]=1 SYN[connections]=1 SYN[max_connections]=default SYN[m]=1 SYN[concurrency]=1
+  SYN[pending_limit]=64 SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400
+  SYN[completed]=100 SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000
+  SYN[p50_agg]=single SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
+  SYN[cpu_construction]=driver-window SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345
+  SYN[pinning]=none SYN[declared_construction]=leanin-h1-workers-x-effective-max-connections
+  SYN[observed_connections_samples]=3 SYN[observed_connections_min]=0 SYN[observed_connections_median]=1
+  SYN[observed_connections_max]=1 SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active
+  SYN[duplex_211]=not-applicable SYN[backpressure_construction]=none
+  SYN[source_harness]=client-scaling-leanin-driver SYN[source_row]=synthetic/direct.row
+}
+make_syn_std_timing() {
+  SYN=() SYN_BP_SUFFIX=0
+  SYN[round]=1 SYN[arm]=std-standalone SYN[client]=std SYN[execution]=interpreted SYN[protocol]=h1
+  SYN[workload]=bodyless SYN[runtime]=std SYN[workers]=1 SYN[declared_workers]=1 SYN[processes]=1
+  SYN[clients]=1 SYN[connections]=1 SYN[max_connections]=1 SYN[m]=1 SYN[concurrency]=1
+  SYN[pending_limit]=64 SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400
+  SYN[completed]=100 SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000
+  SYN[p50_agg]=single SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
+  SYN[cpu_construction]=driver-window SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12346
+  SYN[pinning]=none SYN[declared_construction]=std-standalone-single-h1
+  SYN[observed_connections_samples]=3 SYN[observed_connections_min]=0 SYN[observed_connections_median]=1
+  SYN[observed_connections_max]=1 SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active
+  SYN[duplex_211]=not-applicable SYN[backpressure_construction]=none
+  SYN[source_harness]=run-client-investigation SYN[source_row]=synthetic/std.row
+}
+emit_syn_cinv_client() {
+  local requests=$((10#${SYN[completed]} + 10#${SYN[failed]} + 10#${SYN[busy]}))
+  printf 'cinv-client client=leanin mode=timing execution=%s protocol=%s workload=%s arm=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0\n' \
+    "${SYN[execution]}" "${SYN[protocol]}" "${SYN[workload]}" "${SYN[arm]}" \
+    "${SYN[workers]}" "${SYN[declared_workers]}" "${SYN[connections]}" \
+    "${SYN[max_connections]}" "${SYN[m]}" "${SYN[concurrency]}" "${SYN[pending_limit]}" \
+    "${SYN[handshake]}" "${SYN[warmup_s]}" "${SYN[measure_s]}" "$requests" "${SYN[wall_s]}" \
+    "${SYN[completed]}" "${SYN[failed]}" "${SYN[busy]}" "${SYN[req_s]}" \
+    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}"
+}
+emit_syn_cinv_timing() {
+  local requests=$((10#${SYN[completed]} + 10#${SYN[failed]} + 10#${SYN[busy]}))
+  printf 'cinv-timing round=1 arm=%s client=leanin mode=timing execution=%s protocol=%s workload=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 server_cpu_s=%s load_before=%s load_after=%s peer_port=%s pinning=%s\n' \
+    "${SYN[arm]}" "${SYN[execution]}" "${SYN[protocol]}" "${SYN[workload]}" \
+    "${SYN[workers]}" "${SYN[declared_workers]}" "${SYN[connections]}" \
+    "${SYN[max_connections]}" "${SYN[m]}" "${SYN[concurrency]}" "${SYN[pending_limit]}" \
+    "${SYN[handshake]}" "${SYN[warmup_s]}" "${SYN[measure_s]}" "$requests" "${SYN[wall_s]}" \
+    "${SYN[completed]}" "${SYN[failed]}" "${SYN[busy]}" "${SYN[req_s]}" \
+    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" "${SYN[server_cpu_s]}" \
+    "${SYN[load_before]}" "${SYN[load_after]}" "${SYN[peer_port]}" "${SYN[pinning]}"
+}
+
+seed_syn_direct_raw() {
+  local base="$1" client_line="$2" timing_line="$3"
+  printf '%s\n' "$client_line" >"$base.client.out"
+  printf '%s\n' "$timing_line" >"$base.row"
+  printf 'PORT 12345\n' >"$base.peer.out"
+  : >"$base.peer.err"
+  : >"$base.client.err"
+  printf '1\n' >"$base.connections.samples"
+}
+
 make_syn_cluster_agg() {
   SYN=() SYN_BP_SUFFIX=0
   SYN[round]=1 SYN[arm]=node-h1-cluster-c2 SYN[client]=node SYN[execution]=anchor SYN[protocol]=h1
@@ -1066,6 +1370,14 @@ run_synthetic_controls() {
   make_syn_bp h2
   local bp_h2_line
   bp_h2_line="$(emit_syn_cscale)"
+  make_syn_direct_leanin
+  local direct_line direct_client_line direct_timing_line
+  direct_line="$(emit_syn_cscale)"
+  direct_client_line="$(emit_syn_cinv_client)"
+  direct_timing_line="$(emit_syn_cinv_timing)"
+  make_syn_std_timing
+  local std_line
+  std_line="$(emit_syn_cscale)"
   make_syn_cluster_agg
   local cluster_agg_line
   cluster_agg_line="$(emit_syn_cscale)"
@@ -1080,8 +1392,10 @@ run_synthetic_controls() {
   if ! syn_cscale_accepted "$anchor_line"; then log_fail "synthetic anchor positive: $ERR"; fi
   if ! syn_cscale_accepted "$bp_h1_line"; then log_fail "synthetic h1 backpressure positive: $ERR"; fi
   if ! syn_cscale_accepted "$bp_h2_line"; then log_fail "synthetic h2 backpressure positive: $ERR"; fi
+  if ! syn_cscale_accepted "$direct_line"; then log_fail "synthetic direct LeanIn timing positive: $ERR"; fi
+  if ! syn_cscale_accepted "$std_line"; then log_fail "synthetic delegated std timing positive: $ERR"; fi
   if ! syn_cscale_accepted "$cluster_agg_line"; then log_fail "synthetic cluster aggregate positive: $ERR"; fi
-  phase_done "$before" "synthetic cscale positive controls: anchor, delegated h1/h2 backpressure, cluster aggregate accepted"
+  phase_done "$before" "synthetic cscale positive controls: anchor, delegated h1/h2 backpressure, direct LeanIn timing, delegated std timing, cluster aggregate accepted"
 
   before=$fail
   CLUSTER_CHILDREN=("$child1" "$child2")
@@ -1102,11 +1416,14 @@ run_synthetic_controls() {
   neg_names+=(wrong-suffix handshake-cold-anchor handshake-cold-h1bp derived-connections p50-agg-mismatch p50-gt-p99 observed-order bad-construction bad-source-harness bad-execution bad-observation bad-cpu-construction bad-runtime)
   neg_lines+=("${bp_h2_line/backpressure_prefix_bytes=98304/backpressure_prefix_bytes=4096}" "${anchor_line/ handshake=none/ handshake=cold}" "${bp_h1_line/ handshake=none/ handshake=cold}" "$derived_line" "${cluster_agg_line/ p50_agg=completed_weighted_mean/ p50_agg=single}" "${anchor_line/ p50_ns=1000/ p50_ns=3000}" "${anchor_line/ observed_connections_min=0/ observed_connections_min=2}" "${anchor_line/ declared_construction=node-single-h1-effective-max-connections/ declared_construction=node-cluster-h1-sum-of-child-connections}" "${anchor_line/ source_harness=anchor-node-client/ source_harness=anchor-hyper-client}" "${anchor_line/ execution=anchor/ execution=interpreted}" "${cluster_agg_line/ observation_source=node-cluster-client-proc/ observation_source=proc-net-tcp}" "${anchor_line/ cpu_construction=proc-tree/ cpu_construction=driver-window}" "${anchor_line/ runtime=single/ runtime=multi}")
   neg_frags+=("backpressure_prefix_bytes must be 98304" "must be none for workload bodyless" "must be none for workload backpressure" "connections=" "p50_agg" "p50_ns > p99_ns" "observed connections min/median/max out of order" "declared_construction=" "source_harness=" "execution" "observation_source=" "cpu_construction=" "runtime=")
+  neg_names+=(direct-label-investigation std-label-direct)
+  neg_lines+=("${direct_line/ source_harness=client-scaling-leanin-driver/ source_harness=run-client-investigation}" "${std_line/ source_harness=run-client-investigation/ source_harness=client-scaling-leanin-driver}")
+  neg_frags+=("source_harness=" "source_harness=")
   for i in "${!neg_names[@]}"; do
     label="${neg_names[$i]}"
     line="${neg_lines[$i]}"
     # Verify the mutation actually changed the fixture so the detector is exercised.
-    if [ "$line" = "$anchor_line" ] || [ "$line" = "$bp_h1_line" ] || [ "$line" = "$bp_h2_line" ] || [ "$line" = "$cluster_agg_line" ]; then
+    if [ "$line" = "$anchor_line" ] || [ "$line" = "$bp_h1_line" ] || [ "$line" = "$bp_h2_line" ] || [ "$line" = "$direct_line" ] || [ "$line" = "$std_line" ] || [ "$line" = "$cluster_agg_line" ]; then
       log_fail "synthetic cscale negative $label: fixture mutation did not apply"
       continue
     fi
@@ -1119,6 +1436,86 @@ run_synthetic_controls() {
     fi
   done
   phase_done "$before" "synthetic cscale negative controls: ${#neg_names[@]} malformed/reordered/relation rows rejected"
+
+  before=$fail
+  if ! parse_cscale_line "$direct_line"; then
+    log_fail "synthetic direct raw setup: could not parse direct cscale row: $ERR"
+  else
+    CSC=()
+    local ck
+    for ck in "${CSCALE_KEYS[@]}"; do CSC[$ck]="${KV[$ck]}"; done
+    local raw_dir="$syn_dir/raw-direct" rbase
+    mkdir -p "$raw_dir"
+    rbase="$raw_dir/ok"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    if ! validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw pair positive: $ERR"
+    fi
+
+    rbase="$raw_dir/missing-client-out"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    rm -f "$rbase.client.out"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative missing-client-out: accepted"
+    elif [[ $ERR != *client.out* ]]; then
+      log_fail "synthetic direct raw negative missing-client-out: unexpected error: $ERR"
+    fi
+
+    rbase="$raw_dir/unexpected-source-out"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    : >"$rbase.source.out"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative unexpected-source-out: accepted"
+    elif [[ $ERR != *unexpected*source.out* ]]; then
+      log_fail "synthetic direct raw negative unexpected-source-out: unexpected error: $ERR"
+    fi
+
+    rbase="$raw_dir/source-dir"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    mkdir -p "$raw_dir/source/source-dir"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative source-dir: accepted"
+    elif [[ $ERR != *"source directory"* ]]; then
+      log_fail "synthetic direct raw negative source-dir: unexpected error: $ERR"
+    fi
+
+    rbase="$raw_dir/reordered-client"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    printf '%s\n' "${direct_client_line/ client=leanin mode=timing/ mode=timing client=leanin}" >"$rbase.client.out"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative reordered-client: accepted"
+    elif [[ $ERR != *position* ]]; then
+      log_fail "synthetic direct raw negative reordered-client: unexpected error: $ERR"
+    fi
+
+    rbase="$raw_dir/requests-relation"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    printf '%s\n' "${direct_client_line/ requests=100 / requests=99 }" >"$rbase.client.out"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative requests-relation: accepted"
+    elif [[ $ERR != *requests* ]]; then
+      log_fail "synthetic direct raw negative requests-relation: unexpected error: $ERR"
+    fi
+
+    rbase="$raw_dir/timing-binding"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    printf '%s\n' "${direct_timing_line/ peer_port=12345 / peer_port=12346 }" >"$rbase.row"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative timing-binding: accepted"
+    elif [[ $ERR != *peer_port* ]]; then
+      log_fail "synthetic direct raw negative timing-binding: unexpected error: $ERR"
+    fi
+
+    rbase="$raw_dir/mismatch-row-client"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    printf '%s\n' "${direct_timing_line/ wall_s=0.400 / wall_s=0.401 }" >"$rbase.row"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative mismatch-row-client: accepted"
+    elif [[ $ERR != *wall_s* ]]; then
+      log_fail "synthetic direct raw negative mismatch-row-client: unexpected error: $ERR"
+    fi
+  fi
+  phase_done "$before" "synthetic direct LeanIn raw controls: valid pair accepted; missing/extra files, token order, relation and binding negatives rejected"
 
   before=$fail
   local cl_names=(agg-completed-sum agg-connections-sum agg-concurrency-sum agg-wall-not-max agg-req-sum agg-weighted-p50 agg-weighted-p99 child-slot-order child-handshake-cold child-status-failed child-missing-key child-observed-order)
@@ -1257,12 +1654,17 @@ run_help_checks() {
   done
   for tok in 'bodyless small upload streaming duplex subscription handshake backpressure' \
     '--arms' '--protocols' '--workloads' '--out' '--rounds' '--warmup-seconds' \
-    '--measure-seconds' '--no-build' '--execution' 'cscale-meta' 'cscale' 'cscale-child'; do
+    '--measure-seconds' '--no-build' '--execution' 'cscale-meta' 'cscale' 'cscale-child' \
+    'client-scaling-leanin-driver' 'bench/results/client-scaling/native-build/leanin' \
+    '.lake/cscale-provenance' '.lake/build/bin/cscale_leanin_driver' \
+    '--no-build direct native rows require matching provenance' \
+    'executable binary' 'materialized dependencies' \
+    'refuse before --out creation/peer start'; do
     if ! grep -Fq -- "$tok" "$LAST_STDOUT"; then log_fail "help scaling: missing token $tok"; fi
   done
   if grep -Fq 'PORT ' "$LAST_STDOUT"; then log_fail "help scaling: emitted PORT (started a peer)"; fi
   check_dir_empty "help scaling" "$rt" || true
-  phase_done "$before" "help scaling: exit 0 with declared arms/workloads/options/schema and no build or peer"
+  phase_done "$before" "help scaling: exit 0 with declared arms/workloads/options/schema, direct LeanIn backend/cache/no-build refusal advertisement, and no build or peer"
 
   before=$fail
   rt="$tmp_dir/tmp-help-wrapper"
@@ -1508,16 +1910,19 @@ make_expected_spec() {
   case "$A_CLIENT" in
   node) if [ "$A_RUNTIME" = multi-process ]; then harness=node-cluster-client; else harness=anchor-node-client; fi ;;
   hyper) harness=anchor-hyper-client ;;
-  *) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness=run-client-investigation; fi ;;
+  leanin) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness=client-scaling-leanin-driver; fi ;;
+  std) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness=run-client-investigation; fi ;;
   esac
   local p50agg=single
   if [ "$harness" = node-cluster-client ]; then p50agg=completed_weighted_mean; fi
   local cpu_construct=proc-tree
-  if [ "$harness" = run-client-investigation ]; then cpu_construct=driver-window; fi
+  if [ "$harness" = run-client-investigation ] || [ "$harness" = client-scaling-leanin-driver ]; then
+    cpu_construct=driver-window
+  fi
   local obs_source=proc-net-tcp obs_window=client-run
   case "$harness" in
   node-cluster-client) obs_source=node-cluster-client-proc; obs_window=child-run ;;
-  run-client-investigation | run-client-perf) obs_window=peer-active ;;
+  run-client-investigation | run-client-perf | client-scaling-leanin-driver) obs_window=peer-active ;;
   esac
   local duplex=not-applicable
   if [ "$workload" = duplex ]; then
@@ -1640,6 +2045,16 @@ check_raw_files() {
     if [ ! -f "$base.client.err" ]; then log_fail "$label raw: missing $base.client.err"; ok=1; fi
     if [ ! -s "$base.connections.samples" ]; then log_fail "$label raw: $base.connections.samples missing or empty"; ok=1; fi
     ;;
+  client-scaling-leanin-driver)
+    if [ "$first_tok" != cinv-timing ]; then
+      log_fail "$label raw: direct LeanIn .row first token $first_tok expected cinv-timing"
+      ok=1
+    fi
+    if ! validate_direct_raw_presence "$base"; then
+      log_fail "$label raw: $ERR"
+      ok=1
+    fi
+    ;;
   run-client-investigation | run-client-perf)
     if [ "$harness" = run-client-investigation ] && [ "$first_tok" != cinv-timing ]; then
       log_fail "$label raw: delegated timing .row first token $first_tok expected cinv-timing"
@@ -1700,6 +2115,15 @@ check_raw_files() {
     fi
   fi
   return "$ok"
+}
+
+check_direct_leanin_raw() {
+  local label="$1" base="$2"
+  if ! validate_direct_leanin_raw_pair "$base"; then
+    log_fail "$label raw direct LeanIn: $ERR"
+    return 1
+  fi
+  return 0
 }
 
 verify_run_rows() {
@@ -1854,6 +2278,14 @@ verify_run_rows() {
       if ! check_raw_files "$label round $round seq $seq $arm" "$base_path" "${exp_fields[24]}" "$row_line" "${RV[peer_port]}" "$child_file"; then
         row_errs=1
       fi
+      if [ "${exp_fields[24]}" = client-scaling-leanin-driver ]; then
+        CSC=()
+        local ck_direct
+        for ck_direct in "${CSCALE_KEYS[@]}"; do CSC[$ck_direct]="${RV[$ck_direct]}"; done
+        if ! check_direct_leanin_raw "$label round $round seq $seq $arm" "$base_path"; then
+          row_errs=1
+        fi
+      fi
       if [ "$row_errs" -eq 0 ]; then
         pass "$label row round $round seq $seq $arm: schema, relations, raw files"
       fi
@@ -1871,6 +2303,198 @@ verify_run_rows() {
     # Individual per-row PASS lines were printed; record group summary only via existing count.
     :
   fi
+}
+
+git_clean() {
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR git "$@"
+}
+
+hide_native_cache() {
+  if [ -e "$NATIVE_CACHE_DIR" ]; then
+    local hold="${NATIVE_CACHE_DIR}.contract-hold.$$"
+    if [ -e "$hold" ]; then
+      log_fail "cache hide: hold path already exists: $hold"
+      return 1
+    fi
+    if ! mv -- "$NATIVE_CACHE_DIR" "$hold"; then
+      log_fail "cache hide: could not move $NATIVE_CACHE_DIR to $hold"
+      return 1
+    fi
+    CACHE_HIDDEN_HOLD="$hold"
+  fi
+  return 0
+}
+
+restore_hidden_cache() {
+  local hold="${CACHE_HIDDEN_HOLD:-}"
+  if [ -z "$hold" ]; then
+    if [ -e "$NATIVE_CACHE_DIR" ]; then
+      log_fail "cache restore: no held cache but $NATIVE_CACHE_DIR exists"
+    fi
+    return 0
+  fi
+  if [ -e "$NATIVE_CACHE_DIR" ]; then
+    local aside="$tmp_dir/cache-recreated.$$"
+    rm -rf -- "$aside" 2>/dev/null || true
+    if ! mv -- "$NATIVE_CACHE_DIR" "$aside"; then
+      log_fail "cache restore: could not move recreated $NATIVE_CACHE_DIR aside"
+      return 1
+    fi
+  fi
+  if [ ! -e "$hold" ]; then
+    log_fail "cache restore: held cache missing at $hold"
+    CACHE_HIDDEN_HOLD=""
+    return 1
+  fi
+  if ! mv -- "$hold" "$NATIVE_CACHE_DIR"; then
+    log_fail "cache restore: could not restore $NATIVE_CACHE_DIR from $hold"
+    return 1
+  fi
+  CACHE_HIDDEN_HOLD=""
+  return 0
+}
+
+cache_refusal_case() {
+  local label="$1"
+  shift
+  local rt="$tmp_dir/ref-cache-$label"
+  mkdir -p "$rt"
+  local out="$rt/out"
+  local stdout="$tmp_dir/ref-cache-$label.stdout" stderr="$tmp_dir/ref-cache-$label.stderr"
+  local rc=0
+  env TMPDIR="$rt" timeout --kill-after=2s 60s bash bench/scripts/run-client-scaling.sh \
+    --execution native --no-build --arms lean-client-n2 --protocols h1 --workloads bodyless \
+    --warmup-seconds 0.1 --measure-seconds 0.3 --rounds 1 --out "$out" \
+    >"$stdout" 2>"$stderr" || rc=$?
+  if [ "$rc" -ne 1 ]; then
+    log_fail "cache refusal $label: exit $rc expected 1"
+  fi
+  if [ -s "$stdout" ]; then
+    log_fail "cache refusal $label: stdout not empty"
+  fi
+  local first
+  first="$(sed -n '1p' "$stderr")"
+  if [[ $first != "FAIL run-client-scaling: "* ]]; then
+    log_fail "cache refusal $label: stderr first line lacks FAIL run-client-scaling prefix: $first"
+  fi
+  local frag
+  for frag in "$@"; do
+    if ! grep -Fq -- "$frag" "$stderr"; then
+      log_fail "cache refusal $label: stderr lacks '$frag': $first"
+    fi
+  done
+  if [ -e "$out" ]; then
+    log_fail "cache refusal $label: --out directory was created"
+  fi
+  check_dir_empty "cache refusal $label" "$rt" || true
+  check_env_processes_gone "cache refusal $label" "$rt" || true
+}
+
+run_native_direct_once() {
+  local label="$1" tmo="$2" run_tmp="$3" out_dir="$4"
+  shift 4
+  mkdir -p "$run_tmp"
+  run_harness_cmd "$label" "$tmo" "$run_tmp" \
+    --execution native --arms lean-client-n2 --protocols h1 --workloads bodyless \
+    --warmup-seconds 0.1 --measure-seconds 0.3 --rounds 1 "$@" --out "$out_dir"
+  if [ "$LAST_RC" -ne 0 ]; then
+    log_fail "$label: exit $LAST_RC"
+    tail -n 10 "$LAST_STDERR" >&2 || true
+  else
+    verify_meta_block "$label" "$LAST_STDOUT" "$out_dir" 1 0.1 0.3 \
+      lean-client-n2 bodyless h1 native none none none 50
+    local native_specs=("lean-client-n2|h1|bodyless|default|unset|none")
+    verify_run_rows "$label" "$LAST_STDOUT" "$out_dir" 1 0.100 0.300 native none "${native_specs[@]}"
+  fi
+  check_dir_empty "$label work dir" "$run_tmp" || true
+  check_env_processes_gone "$label" "$run_tmp" || true
+}
+
+check_native_cache_shape() {
+  local label="$1" file dep dir rev head status prov
+  local before=$fail
+  for file in Main.lean lakefile.lean lake-manifest.json lean-toolchain \
+    .lake/cscale-provenance .lake/build/bin/cscale_leanin_driver; do
+    if [ ! -e "$NATIVE_CACHE_DIR/$file" ]; then
+      log_fail "$label cache: missing $NATIVE_CACHE_DIR/$file"
+    fi
+  done
+  if [ -f "$NATIVE_CACHE_DIR/Main.lean" ] &&
+    ! cmp -s bench/scripts/client-scaling-leanin-driver.lean "$NATIVE_CACHE_DIR/Main.lean"; then
+    log_fail "$label cache: Main.lean is not byte-identical to bench/scripts/client-scaling-leanin-driver.lean"
+  fi
+  for file in lakefile.lean lake-manifest.json lean-toolchain; do
+    if [ -f "$NATIVE_CACHE_DIR/$file" ] && [ ! -s "$NATIVE_CACHE_DIR/$file" ]; then
+      log_fail "$label cache: $file empty"
+    fi
+  done
+  if [ -f lean-toolchain ] && [ -f "$NATIVE_CACHE_DIR/lean-toolchain" ] &&
+    ! cmp -s lean-toolchain "$NATIVE_CACHE_DIR/lean-toolchain"; then
+    log_fail "$label cache: lean-toolchain does not match repository lean-toolchain"
+  fi
+  if [ -e "$NATIVE_BINARY_FILE" ] && [ ! -x "$NATIVE_BINARY_FILE" ]; then
+    log_fail "$label cache: native driver binary not executable: $NATIVE_BINARY_FILE"
+  fi
+  if [ -f "$NATIVE_PROVENANCE_FILE" ]; then
+    prov="$(tr -d '[:space:]' <"$NATIVE_PROVENANCE_FILE" 2>/dev/null || true)"
+    if [[ ! $prov =~ ^[0-9a-f]{64}$ ]]; then
+      log_fail "$label cache: provenance is not 64 lowercase hex digits: ${prov:-<empty>}"
+    fi
+  fi
+  for dep in leanin sc_tls; do
+    dir="$NATIVE_CACHE_DIR/.lake/packages/$dep"
+    if [ ! -d "$dir" ]; then
+      log_fail "$label cache: materialized dependency missing: $dir"
+      continue
+    fi
+    rev="$(manifest_field packages/transport-leanin/lake-manifest.json "$dep" rev)"
+    if [ -z "$rev" ]; then
+      log_fail "$label cache: could not read manifest rev for $dep"
+      continue
+    fi
+    head="$(git_clean -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$head" != "$rev" ]; then
+      log_fail "$label cache: materialized dependency $dep HEAD ${head:-unreadable} does not match manifest rev $rev"
+    fi
+    status="$(git_clean -C "$dir" status --porcelain --untracked-files=no 2>/dev/null || true)"
+    if [ -n "$status" ]; then
+      log_fail "$label cache: materialized dependency $dep has modified tracked files: $status"
+    fi
+  done
+  phase_done "$before" "$label cache shape: Main.lean identity, lake files, executable, provenance and materialized dependency pins"
+}
+
+snapshot_native_cache_identity() {
+  SNAP_PROV_SHA="$(sha256sum "$NATIVE_PROVENANCE_FILE" | awk '{print $1}')"
+  SNAP_BIN_SHA="$(sha256sum "$NATIVE_BINARY_FILE" | awk '{print $1}')"
+  SNAP_BIN_MTIME="$(stat -c '%y' "$NATIVE_BINARY_FILE")"
+}
+
+check_native_cache_identity() {
+  local label="$1" prov now_bin_sha now_bin_mtime
+  local before=$fail
+  if [ ! -f "$NATIVE_PROVENANCE_FILE" ]; then
+    log_fail "$label cache identity: provenance file missing"
+  else
+    prov="$(sha256sum "$NATIVE_PROVENANCE_FILE" | awk '{print $1}')"
+    if [ "$prov" != "$SNAP_PROV_SHA" ]; then
+      log_fail "$label cache identity: provenance content changed"
+    fi
+  fi
+  if [ ! -x "$NATIVE_BINARY_FILE" ]; then
+    log_fail "$label cache identity: binary missing or not executable"
+  else
+    now_bin_sha="$(sha256sum "$NATIVE_BINARY_FILE" | awk '{print $1}')"
+    now_bin_mtime="$(stat -c '%y' "$NATIVE_BINARY_FILE")"
+    if [ "$now_bin_sha" != "$SNAP_BIN_SHA" ]; then
+      log_fail "$label cache identity: binary content changed"
+    fi
+    if [ "$now_bin_mtime" != "$SNAP_BIN_MTIME" ]; then
+      log_fail "$label cache identity: binary executable mtime changed: $now_bin_mtime vs $SNAP_BIN_MTIME"
+    fi
+  fi
+  phase_done "$before" "$label cache reuse: provenance/binary content and executable mtime unchanged"
 }
 
 # ---------------------------------------------------------------------------
@@ -1915,19 +2539,33 @@ check_dir_empty "main dry-run" "$run_main" || true
 check_env_processes_gone "main dry-run" "$run_main" || true
 phase_done "$before" "main dry-run: node single/cluster + hyper single/multi h1+h2, two alternating rounds, raw files and cleanup"
 
-# Heavy dry-run 2: delegated C2 interpreted timing with CPU pinning.
+# Heavy dry-run 2: direct LeanIn interpreted timing and delegated C2 std timing with
+# CPU pinning, with the native scratch cache absent so no cache is required.
 out_cinv="$tmp_dir/out-cinv"
 run_cinv="$tmp_dir/tmp-cinv"
 mkdir -p "$run_cinv"
 before=$fail
 pin_arg="$pin_cpu"
 if [ -z "$pin_arg" ]; then pin_arg=0; fi
+cinv_cache_present=0
+cinv_prov_sha=""
+cinv_bin_sha=""
+cinv_bin_mtime=""
+if [ -e "$NATIVE_CACHE_DIR" ]; then cinv_cache_present=1; fi
+if [ -f "$NATIVE_PROVENANCE_FILE" ]; then
+  cinv_prov_sha="$(sha256sum "$NATIVE_PROVENANCE_FILE" | awk '{print $1}')"
+fi
+if [ -x "$NATIVE_BINARY_FILE" ]; then
+  cinv_bin_sha="$(sha256sum "$NATIVE_BINARY_FILE" | awk '{print $1}')"
+  cinv_bin_mtime="$(stat -c '%y' "$NATIVE_BINARY_FILE")"
+fi
+hide_native_cache || true
 run_harness_cmd cinv 600 "$run_cinv" \
   --arms lean-client-n1,lean-standalone,std-standalone --protocol h1 --workloads bodyless \
   --warmup-seconds 0.1 --measure-seconds 0.3 --execution interpreted --rounds 1 \
   --server-cpus "$pin_arg" --client-cpus "$pin_arg" --out "$out_cinv"
 if [ "$LAST_RC" -ne 0 ]; then
-  log_fail "delegated timing dry-run: exit $LAST_RC"
+  log_fail "interpreted timing dry-run: exit $LAST_RC"
   tail -n 10 "$LAST_STDERR" >&2 || true
 else
   verify_meta_block cinv "$LAST_STDOUT" "$out_cinv" 1 0.1 0.3 \
@@ -1940,11 +2578,222 @@ else
   )
   verify_run_rows cinv "$LAST_STDOUT" "$out_cinv" 1 0.100 0.300 interpreted "server=${pin_arg};client=${pin_arg}" "${cinv_specs[@]}"
 fi
-check_dir_empty "delegated timing dry-run" "$run_cinv" || true
-check_env_processes_gone "delegated timing dry-run" "$run_cinv" || true
-phase_done "$before" "delegated timing dry-run: interpreted C2 rows, cpu pinning, source dirs, raw files and cleanup"
+if [ -e "$NATIVE_CACHE_DIR" ]; then
+  log_fail "interpreted timing dry-run: native cache appeared at $NATIVE_CACHE_DIR (interpreted path must not require or create it)"
+fi
+restore_hidden_cache || true
+if [ "$cinv_cache_present" -eq 1 ]; then
+  if [ ! -d "$NATIVE_CACHE_DIR" ]; then
+    log_fail "interpreted timing dry-run: original native cache not restored"
+  else
+    if [ -n "$cinv_prov_sha" ]; then
+      now="$(sha256sum "$NATIVE_PROVENANCE_FILE" 2>/dev/null | awk '{print $1}')"
+      [ "$now" = "$cinv_prov_sha" ] || log_fail "interpreted timing dry-run: restored provenance changed"
+    fi
+    if [ -n "$cinv_bin_sha" ]; then
+      now_sha="$(sha256sum "$NATIVE_BINARY_FILE" 2>/dev/null | awk '{print $1}')"
+      now_mtime="$(stat -c '%y' "$NATIVE_BINARY_FILE" 2>/dev/null || true)"
+      [ "$now_sha" = "$cinv_bin_sha" ] || log_fail "interpreted timing dry-run: restored binary changed"
+      [ "$now_mtime" = "$cinv_bin_mtime" ] || log_fail "interpreted timing dry-run: restored binary mtime changed"
+    fi
+  fi
+fi
+check_dir_empty "interpreted timing dry-run" "$run_cinv" || true
+check_env_processes_gone "interpreted timing dry-run" "$run_cinv" || true
+phase_done "$before" "interpreted timing dry-run: direct LeanIn driver + delegated C2 std rows, cpu pinning, raw sets, no native cache, cleanup"
 
-# Heavy dry-run 3: handshake cold (default) and reuse.
+# Heavy dry-run 3: direct native LeanIn timing, cache shape, build reuse and
+# trap-restored --no-build provenance/binary/materialized-dependency refusals.
+before=$fail
+out_native1="$tmp_dir/out-native1"
+run_native1="$tmp_dir/tmp-native1"
+run_native_direct_once native1 900 "$run_native1" "$out_native1"
+phase_done "$before" "native LeanIn dry-run: direct native row, raw files/source_harness, cache build/reuse, cleanup"
+
+check_native_cache_shape native-initial
+
+have_native_identity=0
+if [ -f "$NATIVE_PROVENANCE_FILE" ] && [ -x "$NATIVE_BINARY_FILE" ]; then
+  snapshot_native_cache_identity
+  have_native_identity=1
+else
+  log_fail "native cache: provenance or executable binary missing before reuse controls"
+fi
+
+before=$fail
+out_native2="$tmp_dir/out-native2"
+run_native2="$tmp_dir/tmp-native2"
+run_native_direct_once native2 300 "$run_native2" "$out_native2" --no-build
+if [ "$have_native_identity" -eq 1 ]; then
+  check_native_cache_identity native-no-build
+fi
+phase_done "$before" "native --no-build reuse: direct row green, cache provenance/binary/mtime unchanged"
+
+before=$fail
+out_native3="$tmp_dir/out-native3"
+run_native3="$tmp_dir/tmp-native3"
+run_native_direct_once native3 600 "$run_native3" "$out_native3"
+if [ "$have_native_identity" -eq 1 ]; then
+  check_native_cache_identity native-default-repeat
+fi
+phase_done "$before" "native default repeat: direct row green, cache provenance/binary/mtime unchanged"
+
+# Refusal control 1: temporarily remove provenance, --no-build must refuse before
+# --out/peer, then restore identical bytes/metadata and verify green.
+before=$fail
+if [ ! -f "$NATIVE_PROVENANCE_FILE" ]; then
+  log_fail "provenance refusal control: native provenance file missing"
+else
+  prov_sha_before="$(sha256sum "$NATIVE_PROVENANCE_FILE" | awk '{print $1}')"
+  prov_mtime_before="$(stat -c '%y' "$NATIVE_PROVENANCE_FILE")"
+  prov_hold="$NATIVE_PROVENANCE_FILE.contract-hold.$$"
+  if [ -e "$prov_hold" ]; then
+    log_fail "provenance refusal control: hold path already exists: $prov_hold"
+  elif mv -- "$NATIVE_PROVENANCE_FILE" "$prov_hold"; then
+    PROVENANCE_HOLD="$prov_hold"
+  else
+    log_fail "provenance refusal control: could not move provenance to hold path"
+  fi
+  if [ -n "${PROVENANCE_HOLD:-}" ]; then
+    cache_refusal_case provenance 'native driver provenance does not match' 'rerun without --no-build'
+    if [ -e "$NATIVE_PROVENANCE_FILE" ]; then
+      log_fail "provenance refusal control: refusal created a provenance file"
+      rm -f -- "$NATIVE_PROVENANCE_FILE" || true
+    fi
+    if mv -- "$PROVENANCE_HOLD" "$NATIVE_PROVENANCE_FILE"; then
+      PROVENANCE_HOLD=""
+    else
+      log_fail "provenance refusal control: failed to restore provenance"
+    fi
+  fi
+  if [ -f "$NATIVE_PROVENANCE_FILE" ]; then
+    prov_sha_after="$(sha256sum "$NATIVE_PROVENANCE_FILE" | awk '{print $1}')"
+    prov_mtime_after="$(stat -c '%y' "$NATIVE_PROVENANCE_FILE")"
+    [ "$prov_sha_after" = "$prov_sha_before" ] ||
+      log_fail "provenance refusal control: restored bytes differ"
+    [ "$prov_mtime_after" = "$prov_mtime_before" ] ||
+      log_fail "provenance refusal control: restored mtime differs"
+  else
+    log_fail "provenance refusal control: provenance file not restored"
+  fi
+fi
+phase_done "$before" "provenance refusal control: --no-build exits 1 before --out/peer with provenance diagnostic; original file restored"
+
+before=$fail
+out_prov_green="$tmp_dir/out-native-prov-green"
+run_prov_green="$tmp_dir/tmp-native-prov-green"
+run_native_direct_once native-prov-green 300 "$run_prov_green" "$out_prov_green" --no-build
+phase_done "$before" "provenance refusal restore: --no-build direct row green after restoration"
+
+# Refusal control 2: temporarily move the executable binary.
+before=$fail
+if [ ! -x "$NATIVE_BINARY_FILE" ]; then
+  log_fail "binary refusal control: native binary missing before control"
+else
+  bin_sha_before="$(sha256sum "$NATIVE_BINARY_FILE" | awk '{print $1}')"
+  bin_mtime_before="$(stat -c '%y' "$NATIVE_BINARY_FILE")"
+  bin_hold="$NATIVE_BINARY_FILE.contract-hold.$$"
+  if [ -e "$bin_hold" ]; then
+    log_fail "binary refusal control: hold path already exists: $bin_hold"
+  elif mv -- "$NATIVE_BINARY_FILE" "$bin_hold"; then
+    BINARY_HOLD="$bin_hold"
+  else
+    log_fail "binary refusal control: could not move binary to hold path"
+  fi
+  if [ -n "${BINARY_HOLD:-}" ]; then
+    cache_refusal_case binary-missing 'native driver binary missing' "$NATIVE_CACHE_DIR/.lake/build/bin/cscale_leanin_driver"
+    if [ -e "$NATIVE_BINARY_FILE" ]; then
+      log_fail "binary refusal control: refusal created a binary"
+      rm -f -- "$NATIVE_BINARY_FILE" || true
+    fi
+    if mv -- "$BINARY_HOLD" "$NATIVE_BINARY_FILE"; then
+      BINARY_HOLD=""
+    else
+      log_fail "binary refusal control: failed to restore binary"
+    fi
+  fi
+  if [ -x "$NATIVE_BINARY_FILE" ]; then
+    bin_sha_after="$(sha256sum "$NATIVE_BINARY_FILE" | awk '{print $1}')"
+    bin_mtime_after="$(stat -c '%y' "$NATIVE_BINARY_FILE")"
+    [ "$bin_sha_after" = "$bin_sha_before" ] ||
+      log_fail "binary refusal control: restored binary bytes differ"
+    [ "$bin_mtime_after" = "$bin_mtime_before" ] ||
+      log_fail "binary refusal control: restored binary mtime differs"
+  else
+    log_fail "binary refusal control: binary not restored"
+  fi
+fi
+phase_done "$before" "binary refusal control: --no-build exits 1 before --out/peer with missing-binary diagnostic; original binary restored"
+
+before=$fail
+out_bin_green="$tmp_dir/out-native-bin-green"
+run_bin_green="$tmp_dir/tmp-native-bin-green"
+run_native_direct_once native-bin-green 300 "$run_bin_green" "$out_bin_green" --no-build
+phase_done "$before" "binary refusal restore: --no-build direct row green after restoration"
+
+# Refusal control 3: temporarily move the materialized sc_tls dependency.
+before=$fail
+if [ ! -d "$NATIVE_DEP_DIR" ]; then
+  log_fail "dependency refusal control: materialized sc_tls dependency missing before control"
+else
+  dep_rev="$(manifest_field packages/transport-leanin/lake-manifest.json sc_tls rev)"
+  dep_hold="$NATIVE_DEP_DIR.contract-hold.$$"
+  if [ -e "$dep_hold" ]; then
+    log_fail "dependency refusal control: hold path already exists: $dep_hold"
+  elif mv -- "$NATIVE_DEP_DIR" "$dep_hold"; then
+    DEP_HOLD="$dep_hold"
+  else
+    log_fail "dependency refusal control: could not move dependency to hold path"
+  fi
+  if [ -n "${DEP_HOLD:-}" ]; then
+    cache_refusal_case dependency-missing 'materialized dependency' 'sc_tls' '--no-build'
+    if [ -e "$NATIVE_DEP_DIR" ]; then
+      log_fail "dependency refusal control: refusal created a dependency directory"
+      rm -rf -- "$NATIVE_DEP_DIR" || true
+    fi
+    if mv -- "$DEP_HOLD" "$NATIVE_DEP_DIR"; then
+      DEP_HOLD=""
+    else
+      log_fail "dependency refusal control: failed to restore dependency"
+    fi
+  fi
+  if [ -d "$NATIVE_DEP_DIR" ]; then
+    dep_head="$(git_clean -C "$NATIVE_DEP_DIR" rev-parse HEAD 2>/dev/null || true)"
+    [ "$dep_head" = "$dep_rev" ] ||
+      log_fail "dependency refusal control: restored HEAD ${dep_head:-unreadable} != manifest rev $dep_rev"
+    dep_status="$(git_clean -C "$NATIVE_DEP_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)"
+    [ -z "$dep_status" ] ||
+      log_fail "dependency refusal control: restored dependency has modified tracked files: $dep_status"
+  else
+    log_fail "dependency refusal control: dependency directory not restored"
+  fi
+fi
+phase_done "$before" "dependency refusal control: --no-build exits 1 before --out/peer with materialized-dependency diagnostic; original dependency restored"
+
+before=$fail
+out_dep_green="$tmp_dir/out-native-dep-green"
+run_dep_green="$tmp_dir/tmp-native-dep-green"
+run_native_direct_once native-dep-green 300 "$run_dep_green" "$out_dep_green" --no-build
+phase_done "$before" "dependency refusal restore: --no-build direct row green after restoration"
+
+before=$fail
+check_native_cache_shape native-cache-final
+tracked_results="$(git_clean ls-files -- bench/results 2>/dev/null || true)"
+if [ -n "$tracked_results" ]; then
+  log_fail "cache control: tracked files under bench/results: $tracked_results"
+fi
+if ! git_clean check-ignore -q "$NATIVE_CACHE_DIR"; then
+  log_fail "cache control: $NATIVE_CACHE_DIR is not gitignored"
+fi
+phase_done "$before" "cache provenance: cache valid after controls, no tracked files under bench/results, cache path ignored"
+
+before=$fail
+out_final="$tmp_dir/out-native-final"
+run_final="$tmp_dir/tmp-native-final"
+run_native_direct_once native-final 300 "$run_final" "$out_final" --no-build
+phase_done "$before" "final --no-build direct row green with restored cache"
+
+# Heavy dry-run 4: handshake cold (default) and reuse.
 for hs_label in cold reuse; do
   out_hs="$tmp_dir/out-hs-$hs_label"
   run_hs="$tmp_dir/tmp-hs-$hs_label"
@@ -2315,7 +3164,8 @@ rmdir "$probe_tmp" 2>/dev/null || true
 phase_done "$before" "cleanup controls: no generated driver run dirs; env-process detector positive/negative control"
 
 before=$fail
-for label in main cinv hs-cold hs-reuse sweep bp-h1 bp-h2; do
+for label in main cinv native1 native2 native3 native-prov-green native-bin-green \
+  native-dep-green native-final hs-cold hs-reuse sweep bp-h1 bp-h2; do
   rt="$tmp_dir/tmp-$label"
   if [ -d "$rt" ]; then
     check_dir_empty "final $label" "$rt" || true

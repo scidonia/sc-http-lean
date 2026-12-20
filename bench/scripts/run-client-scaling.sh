@@ -19,15 +19,33 @@
 # state is named and no data-path relay is inserted.
 #
 # Backends and construction:
-#   * LeanIn/Std timing rows (lean-client-n1/n2/n4/n8, lean-standalone,
-#     lean-originpool, std-standalone; workloads bodyless/small/upload/streaming/
-#     duplex/subscription/handshake) delegate to
+#   * LeanIn timing rows (lean-client-n1/n2/n4/n8, lean-standalone, lean-originpool;
+#     workloads bodyless/small/upload/streaming/duplex/subscription/handshake) run the
+#     owned driver template `bench/scripts/client-scaling-leanin-driver.lean` directly
+#     against the per-row anchor-hyper peer. lean-client-n* distributes offered
+#     concurrency across pinned worker lanes with workerCountFor(concurrency, workers, w)
+#     concurrent timed loops per lane (standalone/originpool keep offered-concurrency
+#     drive); native rows build a persistent scratch executable under untracked
+#     `bench/results/client-scaling/native-build/leanin/` with Main.lean byte-copied
+#     from the template, a generated lakefile/manifest, copied lean-toolchain and
+#     materialized .lake/packages/{leanin,sc_tls} verified against manifest pins, and a
+#     64-hex provenance fingerprint at .lake/cscale-provenance; matching provenance and
+#     an executable binary reuse the cache without running lake build. Interpreted rows
+#     run the template via `lake env lean --run` and need no native cache. --no-build
+#     direct native rows require matching provenance, an executable binary and valid
+#     materialized dependencies, and otherwise refuse before --out creation/peer start.
+#     Raw outputs are .row (normalized cinv-timing), .client.out (driver stdout with one
+#     cinv-client row), .client.err, .peer.out, .peer.err and .connections.samples, with
+#     no .source.*, .children.row, .pidfile or <out>/source/<row-base>/ directory.
+#     Worker threads of one LeanIn process share one process; per-worker connection
+#     distribution is declared by construction (H1 workers*effective maxConnections, H2
+#     one connection per worker; standalone/originpool one shared entry per worker) and
+#     externally observed only at process/server total.
+#   * std-standalone timing rows delegate to
 #     `bench/scripts/run-client-investigation.sh timing [--native]` through its public
-#     CLI and normalize the emitted cinv-timing row. Worker threads of one LeanIn
-#     process share one process; per-worker connection distribution is declared by
-#     construction (H1 workers*effective maxConnections, H2 one connection per worker;
-#     standalone/originpool one shared entry per worker) and externally observed only
-#     at process/server total.
+#     CLI and normalize the emitted cinv-timing row (source_harness=
+#     run-client-investigation, delegated raw files with .source.out/.source.err and
+#     source/<row-base>/).
 #   * LeanIn/Std backpressure rows delegate to
 #     `bench/scripts/run-client-perf.sh --workloads backpressure` with its fixed
 #     bounded construction (H1 max_connections=1 concurrency=8; H2 max_connections=
@@ -84,8 +102,12 @@
 #     round<r>-s<seq>-<arm>-<proto>-<workload>-mc<mc>-m<m>-c<conc>-<handshake>:
 #     anchor rows: .row (cperf-client) .client.out .client.err .peer.out .peer.err
 #       .connections.samples (no .source.*)
-#     delegated rows: .row (cinv-timing/cperf) .source.out .source.err .peer.out
-#       .peer.err .connections.samples plus source/ under <out>/source/
+#     direct LeanIn timing rows: .row (cinv-timing) .client.out .client.err .peer.out
+#       .peer.err .connections.samples (no .source.*, no .children.row, no .pidfile,
+#       no source/ under <out>/source/)
+#     delegated rows (std-standalone timing and C1 backpressure): .row
+#       (cinv-timing/cperf) .source.out .source.err .peer.out .peer.err
+#       .connections.samples plus source/ under <out>/source/
 #     Node cluster rows: .row (wrapper cscale) .children.row .source.out .source.err
 #       .peer.out .peer.err .pidfile (no .connections.samples)
 #   metadata.txt under --out carries the cscale-meta lines plus raw topology,
@@ -117,11 +139,15 @@
 #   --server-cpus LIST             taskset CPU list for peers
 #   --client-cpus LIST             taskset CPU list for clients
 #   --out DIR                      raw output directory (default bench/results/client-scaling)
-#   --no-build                     skip anchor/package builds (delegated native rows
-#                                  require an existing native cache/provenance)
+#   --no-build                     skip anchor/package/direct native cache builds
+#                                  (direct native LeanIn rows require an existing cache
+#                                  with matching provenance, executable binary and
+#                                  materialized dependencies; delegated std native rows
+#                                  require the C2 native cache/provenance)
 #   --native | --execution <native|interpreted>
-#                                  LeanIn/Std delegated timing execution mode
-#                                  (default native; anchors are always prebuilt binaries)
+#                                  LeanIn direct and delegated std timing execution
+#                                  mode (default native; anchors are always prebuilt
+#                                  binaries)
 #   --observe-interval-ms N        connection sample interval ms (default 50)
 #   -h, --help                     print this usage and exit 0
 #
@@ -169,6 +195,23 @@ child_keys=(round arm slot pid status connections max_connections m concurrency
   observed_connections_samples observed_connections_min
   observed_connections_median observed_connections_max start_offset_ms)
 
+row_keys=(client mode execution protocol workload arm runtime workers declared_workers
+  connections max_connections m concurrency pending_limit handshake warmup_s measure_s
+  requests wall_s completed failed busy req_s p50_ns p99_ns window_cpu_s
+  pre_window_cpu_s total_cpu_s h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns
+  h2_pull_total_ns run_p50_ns run_total_ns source_open_calls source_next_calls
+  source_open_ns source_next_ns)
+
+leanin_dynlibs=(
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_spsc.so
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libsync_core.so
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so
+  --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so
+)
+
 usage() {
   cat <<'EOF'
 usage: bash bench/scripts/run-client-scaling.sh [OPTIONS]
@@ -215,16 +258,32 @@ Construction:
     hyper-h1-explicit-connection-pool hyper-h2-explicit-connection-pool
   observation_source: proc-net-tcp or node-cluster-client-proc;
   observation_window: client-run, peer-active or child-run;
-  cpu_construction: driver-window (delegated LeanIn/Std timing client CPU) or
+  cpu_construction: driver-window (direct LeanIn and delegated std timing client CPU) or
     proc-tree (anchor/backpressure client and peer CPU);
   duplex_211: not-applicable, stable-arm or anchor-unaffected;
   backpressure_construction: none, delegated-c1 or anchor-full-256KiB;
-  source_harness: run-client-investigation, run-client-perf,
-    anchor-node-client, anchor-hyper-client or node-cluster-client.
+  source_harness: client-scaling-leanin-driver, run-client-investigation,
+    run-client-perf, anchor-node-client, anchor-hyper-client or
+    node-cluster-client.
   lean-client-nK: workers=K; h1 connections=K*effective max_connections, h2 one
-    connection per worker; lean-standalone/lean-originpool: shared per-worker entry
-    (h1 pool effective max_connections, h2 one connection; originpool clients=2).
+    connection per worker; offered concurrency is distributed across pinned worker
+    lanes with workerCountFor(concurrency, workers, w) concurrent timed loops per lane
+    (standalone/originpool keep offered-concurrency drive);
+    lean-standalone/lean-originpool: shared per-worker entry (h1 pool effective
+    max_connections, h2 one connection; originpool clients=2).
   std-standalone: one h1 connection, max_connections=1.
+  Direct LeanIn timing: lean-client-n1/n2/n4/n8, lean-standalone and lean-originpool
+    run bench/scripts/client-scaling-leanin-driver.lean directly against the per-row
+    peer (source_harness=client-scaling-leanin-driver). native builds/reuses a scratch
+    executable under bench/results/client-scaling/native-build/leanin/ with Main.lean
+    copied from the template, generated lakefile.lean/lake-manifest.json, copied
+    lean-toolchain, materialized .lake/packages/{leanin,sc_tls} verified against the
+    manifest pins and a 64-hex provenance fingerprint at .lake/cscale-provenance;
+    interpreted runs the template via lake env lean --run and needs no native cache.
+    --no-build direct native rows require matching provenance, executable binary
+    .lake/build/bin/cscale_leanin_driver and valid materialized dependencies, or
+    refuse before --out creation/peer start. std-standalone timing rows remain
+    delegated to run-client-investigation.sh (source_harness=run-client-investigation).
   node-h1/node-h2: one process; h1 connections=effective max_connections, h2 1.
   node-*-cluster-cN: N child processes; --concurrency is split floor/remainder across
     children and defaults to N (must be >= N); per-child connections default h1
@@ -261,12 +320,15 @@ Options:
   --server-cpus LIST              taskset CPU list for peers
   --client-cpus LIST              taskset CPU list for clients
   --out DIR                       raw output directory (default bench/results/client-scaling)
-  --no-build                      skip anchor/package builds (delegated native rows
-                                  need existing native cache/provenance; refused for
-                                  delegated backpressure rows)
+  --no-build                      skip anchor/package/direct native cache builds
+                                  (direct native LeanIn rows require existing matching
+                                  provenance, executable binary and materialized
+                                  dependencies; delegated std native rows need the C2
+                                  native cache/provenance; refused for delegated
+                                  backpressure rows)
   --native | --execution <native|interpreted>
-                                  LeanIn/Std delegated timing execution mode
-                                  (default native; anchor rows are prebuilt binaries)
+                                  LeanIn direct and delegated std timing execution
+                                  mode (default native; anchor rows are prebuilt binaries)
   --observe-interval-ms N         connection sample interval ms (default 50)
   -h, --help                      print this usage and exit 0
 
@@ -309,8 +371,13 @@ Raw outputs under --out per row base
   round<r>-s<seq>-<arm>-<proto>-<workload>-mc<mc>-m<m>-c<conc>-<handshake>:
   - anchor rows: .row (cperf-client) .client.out .client.err .peer.out .peer.err
     .connections.samples (no .source.*).
-  - delegated rows: .row (cinv-timing/cperf) .source.out .source.err .peer.out
-    .peer.err .connections.samples plus a source directory under <out>/source/.
+  - direct LeanIn timing rows: .row (normalized cinv-timing) .client.out (driver
+    stdout with exactly one cinv-client row) .client.err .peer.out .peer.err
+    .connections.samples (no .source.*, no .children.row, no .pidfile, no source/
+    directory under <out>/source/).
+  - delegated rows (std-standalone timing and C1 backpressure): .row
+    (cinv-timing/cperf) .source.out .source.err .peer.out .peer.err
+    .connections.samples plus a source directory under <out>/source/.
   - Node cluster rows: .row (wrapper cscale) .children.row .source.out .source.err
     .peer.out .peer.err .pidfile (no .connections.samples).
   metadata.txt carries the cscale-meta lines plus raw topology/affinity/cgroup/
@@ -326,8 +393,8 @@ Connection and CPU observations:
   socket inodes in the wrapper. LeanIn worker threads share one process, so
   per-worker distribution is declared and observed only at process/server total; no
   data-path relay is used. client_cpu_s is the driver's in-window self CPU for
-  delegated LeanIn/Std timing rows (cpu_construction=driver-window) and the process
-  tree client CPU for anchor/backpressure rows (cpu_construction=proc-tree);
+  direct LeanIn and delegated std timing rows (cpu_construction=driver-window) and the
+  process tree client CPU for anchor/backpressure rows (cpu_construction=proc-tree);
   server_cpu_s is the peer process-tree CPU. Load uses the first field of
   /proc/loadavg. Values are local development-loop observations under the active
   affinity and cgroup CPU quota, not canonical reference-instance rows; re-measure
@@ -462,6 +529,335 @@ proc_tree_ticks() {
 }
 
 # ---------------------------------------------------------------------------
+# Native LeanIn scratch cache helpers
+# ---------------------------------------------------------------------------
+
+manifest_field() {
+  local file="$1" pkg="$2" field="$3"
+  awk -v want="$pkg" -v field="$field" '
+    BEGIN { RS = "}" }
+    $0 ~ "\"name\": \"" want "\"" {
+      if (match($0, "\"" field "\": \"[^\"]*\"")) {
+        value = substr($0, RSTART, RLENGTH)
+        sub("^\"" field "\": \"", "", value)
+        sub(/"$/, "", value)
+        print value
+        exit
+      }
+    }
+  ' "$file" 2>/dev/null
+}
+
+native_write_if_changed() {
+  local target="$1" tmp
+  tmp="$(mktemp "$leanin_native_dir/.lake/cscale-write.XXXXXX")" ||
+    fail "could not create a temporary native write file under $leanin_native_dir/.lake"
+  cat >"$tmp" || { rm -f "$tmp"; fail "could not buffer $target"; }
+  if ! cmp -s "$tmp" "$target" 2>/dev/null; then
+    cp "$tmp" "$target" || { rm -f "$tmp"; fail "could not write $target"; }
+  fi
+  rm -f "$tmp"
+}
+
+git_head_rev() {
+  local dir="$1"
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+    git -C "$dir" rev-parse HEAD 2>/dev/null || true
+}
+
+git_dirty_tracked() {
+  local dir="$1" status_output
+  if ! status_output="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+    git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)"; then
+    return 2
+  fi
+  if [ -n "$status_output" ]; then
+    return 1
+  fi
+  return 0
+}
+
+ensure_materialized_dep() {
+  local label="$1" src="$2" dst="$3" want_rev="$4"
+  [ -d "$src" ] ||
+    fail "missing materialized dependency $label at $src for native build (expected manifest rev $want_rev)"
+  local git_ok=0
+  if command -v git >/dev/null 2>&1; then git_ok=1; fi
+  if [ "$git_ok" -eq 1 ]; then
+    local src_head
+    src_head="$(git_head_rev "$src")"
+    [[ $src_head =~ ^[0-9a-f]{40}$ ]] ||
+      fail "materialized dependency $label at $src has no readable git HEAD (expected manifest rev $want_rev)"
+    if [ "$src_head" != "$want_rev" ]; then
+      fail "materialized dependency $label at $src HEAD $src_head does not match manifest rev $want_rev"
+    fi
+    local src_status
+    git_dirty_tracked "$src"
+    src_status=$?
+    if [ "$src_status" -eq 2 ]; then
+      fail "could not inspect tracked-file status of materialized dependency $label at $src (expected clean at manifest rev $want_rev)"
+    fi
+    if [ "$src_status" -ne 0 ]; then
+      fail "materialized dependency $label at $src has modified tracked files (expected clean at manifest rev $want_rev)"
+    fi
+  fi
+  if [ -d "$dst" ] && [ "$git_ok" -eq 1 ]; then
+    local cached_head cached_status
+    cached_head="$(git_head_rev "$dst")"
+    if [ "$cached_head" != "$want_rev" ]; then
+      rm -rf "$dst" ||
+        fail "could not remove stale cached dependency $label at $dst (cached HEAD ${cached_head:-unreadable}, expected $want_rev)"
+    else
+      git_dirty_tracked "$dst"
+      cached_status=$?
+      if [ "$cached_status" -ne 0 ]; then
+        rm -rf "$dst" ||
+          fail "could not remove dirty cached dependency $label at $dst (expected clean tracked files at $want_rev)"
+      fi
+    fi
+  fi
+  if [ ! -d "$dst" ]; then
+    mkdir -p "$(dirname "$dst")" || fail "could not create native scratch packages directory"
+    cp -a "$src" "$dst" ||
+      fail "could not copy materialized dependency $label from $src into native scratch package"
+  fi
+  if [ "$git_ok" -eq 1 ]; then
+    local final_head final_status
+    final_head="$(git_head_rev "$dst")"
+    if [ "$final_head" != "$want_rev" ]; then
+      fail "cached dependency $label at $dst HEAD ${final_head:-unreadable} does not match manifest rev $want_rev after refresh"
+    fi
+    git_dirty_tracked "$dst"
+    final_status=$?
+    if [ "$final_status" -eq 2 ]; then
+      fail "could not inspect tracked-file status of cached dependency $label at $dst after refresh"
+    fi
+    if [ "$final_status" -ne 0 ]; then
+      fail "cached dependency $label at $dst has modified tracked files after refresh (expected clean at manifest rev $want_rev)"
+    fi
+  fi
+}
+
+verify_materialized_dep() {
+  local label="$1" dst="$2" want_rev="$3"
+  if [ ! -d "$dst" ]; then
+    fail "missing materialized dependency $label at $dst for --no-build (expected manifest rev $want_rev; rerun without --no-build)"
+  fi
+  if command -v git >/dev/null 2>&1; then
+    local head
+    head="$(git_head_rev "$dst")"
+    if [ "$head" != "$want_rev" ]; then
+      fail "materialized dependency $label at $dst HEAD ${head:-unreadable} does not match manifest rev $want_rev (rerun without --no-build)"
+    fi
+    local status
+    git_dirty_tracked "$dst"
+    status=$?
+    if [ "$status" -eq 2 ]; then
+      fail "could not inspect tracked-file status of materialized dependency $label at $dst (expected clean at manifest rev $want_rev)"
+    fi
+    if [ "$status" -ne 0 ]; then
+      fail "materialized dependency $label at $dst has modified tracked files (expected clean at manifest rev $want_rev; rerun without --no-build)"
+    fi
+  fi
+}
+
+leanin_native_provenance_fingerprint() {
+  local pkg_dir="packages/transport-leanin"
+  local transport_dir="$pkg_dir/TransportLeanin"
+  local pkg_manifest="$pkg_dir/lake-manifest.json"
+  local template="bench/scripts/client-scaling-leanin-driver.lean"
+  local sc_tls_rev sc_tls_irev leanin_rev leanin_irev
+  sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
+  sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
+  leanin_rev="$(manifest_field "$pkg_manifest" leanin rev)"
+  leanin_irev="$(manifest_field "$pkg_manifest" leanin inputRev)"
+  [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] &&
+    [ -n "$leanin_rev" ] && [ -n "$leanin_irev" ] ||
+    fail "could not read native provenance dependency pins from $pkg_manifest"
+  [ -d "$transport_dir" ] || fail "native provenance input missing: $transport_dir"
+  [ -f "$pkg_dir/lakefile.lean" ] || fail "native provenance input missing: $pkg_dir/lakefile.lean"
+  [ -f "$pkg_manifest" ] || fail "native provenance input missing: $pkg_manifest"
+  [ -d Http ] || fail "native provenance input missing: Http"
+  [ -f lakefile.lean ] || fail "native provenance input missing: lakefile.lean"
+  [ -f lake-manifest.json ] || fail "native provenance input missing: lake-manifest.json"
+  [ -f lean-toolchain ] || fail "native provenance input missing: lean-toolchain"
+  [ -f "$leanin_native_dir/Main.lean" ] || fail "native provenance input missing: $leanin_native_dir/Main.lean"
+  [ -f "$leanin_native_dir/lakefile.lean" ] || fail "native provenance input missing: $leanin_native_dir/lakefile.lean"
+  [ -f "$leanin_native_dir/lake-manifest.json" ] || fail "native provenance input missing: $leanin_native_dir/lake-manifest.json"
+  [ -f "$leanin_native_dir/lean-toolchain" ] || fail "native provenance input missing: $leanin_native_dir/lean-toolchain"
+  cmp -s "$template" "$leanin_native_dir/Main.lean" ||
+    fail "native scratch Main.lean does not match $template"
+  {
+    printf 'schema=cscale-native-provenance-v1\n'
+    printf 'build_recipe=cscale-native-lake-build-v1\n'
+    printf 'kind=leanin\n'
+    printf 'adapter=transport-leanin\n'
+    printf 'template_sha256=%s\n' "$(sha256sum "$template" | awk '{print $1}')"
+    printf 'main_sha256=%s\n' "$(sha256sum "$leanin_native_dir/Main.lean" | awk '{print $1}')"
+    printf 'lean_toolchain_sha256=%s\n' "$(sha256sum lean-toolchain | awk '{print $1}')"
+    printf 'root_lakefile_sha256=%s\n' "$(sha256sum lakefile.lean | awk '{print $1}')"
+    printf 'root_manifest_sha256=%s\n' "$(sha256sum lake-manifest.json | awk '{print $1}')"
+    printf 'root_lean_toolchain_sha256=%s\n' "$(sha256sum lean-toolchain | awk '{print $1}')"
+    printf 'scratch_lean_toolchain_sha256=%s\n' "$(sha256sum "$leanin_native_dir/lean-toolchain" | awk '{print $1}')"
+    printf 'scratch_lakefile_sha256=%s\n' "$(sha256sum "$leanin_native_dir/lakefile.lean" | awk '{print $1}')"
+    printf 'scratch_manifest_sha256=%s\n' "$(sha256sum "$leanin_native_dir/lake-manifest.json" | awk '{print $1}')"
+    printf 'pin:sc_tls:rev=%s\n' "$sc_tls_rev"
+    printf 'pin:sc_tls:inputRev=%s\n' "$sc_tls_irev"
+    printf 'pin:leanin:rev=%s\n' "$leanin_rev"
+    printf 'pin:leanin:inputRev=%s\n' "$leanin_irev"
+    {
+      find "$transport_dir" -type f -name '*.lean' -print
+      printf '%s\n' "$pkg_dir/lakefile.lean" "$pkg_manifest"
+      if [ -f Http.lean ]; then printf '%s\n' Http.lean; fi
+      find Http -type f -name '*.lean' -print
+    } | LC_ALL=C sort -u | while IFS= read -r path; do
+      sha256sum "$path"
+    done
+  } | sha256sum | awk '{print $1}'
+}
+
+prepare_leanin_native_driver() {
+  leanin_native_dir="$leanin_native_build_root"
+  leanin_native_bin="$leanin_native_dir/.lake/build/bin/cscale_leanin_driver"
+  mkdir -p "$leanin_native_dir/.lake" ||
+    fail "could not create native scratch directory $leanin_native_dir"
+
+  if ! cmp -s lean-toolchain "$leanin_native_dir/lean-toolchain" 2>/dev/null; then
+    cp lean-toolchain "$leanin_native_dir/lean-toolchain" ||
+      fail "could not copy lean-toolchain into native scratch package"
+  fi
+
+  local template="bench/scripts/client-scaling-leanin-driver.lean"
+  if ! cmp -s "$template" "$leanin_native_dir/Main.lean" 2>/dev/null; then
+    cp "$template" "$leanin_native_dir/Main.lean" ||
+      fail "could not copy $template into native scratch package"
+  fi
+
+  local pkg_manifest="packages/transport-leanin/lake-manifest.json"
+  local adapter_path="../../../../../packages/transport-leanin"
+  local sc_tls_rev sc_tls_irev leanin_rev leanin_irev
+  sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
+  sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
+  leanin_rev="$(manifest_field "$pkg_manifest" leanin rev)"
+  leanin_irev="$(manifest_field "$pkg_manifest" leanin inputRev)"
+  [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] &&
+    [ -n "$leanin_rev" ] && [ -n "$leanin_irev" ] ||
+    fail "could not read leanin/sc_tls pin revisions from $pkg_manifest"
+
+  native_write_if_changed "$leanin_native_dir/lakefile.lean" <<'EOF'
+import Lake
+open Lake DSL
+
+package cscale_native_leanin where
+  fixedToolchain := true
+
+require «transport-leanin» from "../../../../../packages/transport-leanin"
+
+lean_exe cscale_leanin_driver where
+  root := `Main
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+EOF
+  native_write_if_changed "$leanin_native_dir/lake-manifest.json" <<EOF
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "«transport-leanin»",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "$adapter_path",
+   "copy": false,
+   "configFile": "lakefile.lean"},
+  {"type": "path",
+   "scope": "",
+   "name": "http",
+   "manifestFile": "lake-manifest.json",
+   "inherited": true,
+   "dir": "../../../../../",
+   "copy": false,
+   "configFile": "lakefile.lean"},
+  {"url": "https://github.com/scidonia/sc-tls-lean.git",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "$sc_tls_rev",
+   "name": "sc_tls",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "$sc_tls_irev",
+   "inherited": true,
+   "configFile": "lakefile.lean"},
+  {"url": "https://github.com/scidonia/leanin",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "$leanin_rev",
+   "name": "leanin",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "$leanin_irev",
+   "inherited": true,
+   "configFile": "lakefile.lean"}],
+ "name": "cscale_native_leanin",
+ "lakeDir": ".lake",
+ "fixedToolchain": true}
+EOF
+
+  if [ "$no_build" -eq 0 ]; then
+    ensure_materialized_dep leanin "packages/transport-leanin/.lake/packages/leanin" \
+      "$leanin_native_dir/.lake/packages/leanin" "$leanin_rev"
+    ensure_materialized_dep sc_tls "packages/transport-leanin/.lake/packages/sc_tls" \
+      "$leanin_native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
+  fi
+
+  local current_provenance provenance_file stored_provenance provenance_tmp
+  current_provenance="$(leanin_native_provenance_fingerprint)" ||
+    fail "could not compute native provenance fingerprint for leanin"
+  [[ $current_provenance =~ ^[0-9a-f]{64}$ ]] ||
+    fail "native provenance fingerprint is not 64 lowercase hex digits: '$current_provenance'"
+  provenance_file="$leanin_native_dir/.lake/cscale-provenance"
+  if [ "$no_build" -eq 0 ]; then
+    stored_provenance=""
+    if [ -f "$provenance_file" ]; then
+      stored_provenance="$(tr -d '[:space:]' <"$provenance_file" 2>/dev/null || true)"
+    fi
+    if [ "$stored_provenance" = "$current_provenance" ] && [ -x "$leanin_native_bin" ]; then
+      leanin_native_provenance="$current_provenance"
+      return 0
+    fi
+    (cd "$leanin_native_dir" && timeout 600s lake build cscale_leanin_driver) >&2 ||
+      fail "failed to build native LeanIn scaling driver under $leanin_native_dir"
+    [ -x "$leanin_native_bin" ] ||
+      fail "native driver binary missing at $leanin_native_bin after build"
+    provenance_tmp="$(mktemp "$leanin_native_dir/.lake/cscale-provenance.XXXXXX")" ||
+      fail "could not create temporary native provenance file"
+    printf '%s\n' "$current_provenance" >"$provenance_tmp" || {
+      rm -f "$provenance_tmp"
+      fail "could not write native provenance file for leanin"
+    }
+    mv "$provenance_tmp" "$provenance_file" || {
+      rm -f "$provenance_tmp"
+      fail "could not persist native provenance file for leanin"
+    }
+    leanin_native_provenance="$current_provenance"
+  else
+    stored_provenance=""
+    if [ -f "$provenance_file" ]; then
+      stored_provenance="$(tr -d '[:space:]' <"$provenance_file" 2>/dev/null || true)"
+    fi
+    if [ "$stored_provenance" != "$current_provenance" ]; then
+      fail "native driver provenance does not match current template/toolchain/adapter/dependency inputs; rerun without --no-build"
+    fi
+    verify_materialized_dep leanin "$leanin_native_dir/.lake/packages/leanin" "$leanin_rev"
+    verify_materialized_dep sc_tls "$leanin_native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
+    [ -x "$leanin_native_bin" ] ||
+      fail "native driver binary missing at $leanin_native_bin (build without --no-build or remove $leanin_native_dir for a clean rebuild)"
+    leanin_native_provenance="$current_provenance"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Global state and cleanup
 # ---------------------------------------------------------------------------
 
@@ -499,6 +895,10 @@ no_build=0
 execution="native"
 observe_interval_ms="50"
 help_requested=0
+leanin_native_build_root="bench/results/client-scaling/native-build/leanin"
+leanin_native_dir=""
+leanin_native_bin=""
+leanin_native_provenance=""
 
 work_dir=""
 out_dir_abs=""
@@ -881,7 +1281,7 @@ for arm in "${selected_arms[@]}"; do
           backend="c1bp"
           row_exec="interpreted"
         else
-          backend="cinv"
+          if [ "$client" = "leanin" ]; then backend="leanin"; else backend="cinv"; fi
           row_exec="$execution"
         fi
       elif [ "$client" = "node" ]; then
@@ -1053,12 +1453,15 @@ for file in bench/lakefile.lean packages/transport-leanin/lakefile.lean \
   bench/scripts/run-client-investigation.sh bench/scripts/run-client-perf.sh \
   bench/scripts/client-investigation-leanin-driver.lean \
   bench/scripts/client-investigation-std-driver.lean \
+  bench/scripts/client-scaling-leanin-driver.lean \
   bench/scripts/client-perf-leanin-driver.lean \
   bench/scripts/client-perf-std-driver.lean; do
   [ -f "$file" ] || fail "required file missing: $file (run from the repository root)"
 done
 
 need_cinv=0
+need_leanin_direct=0
+need_leanin_native=0
 need_c1bp=0
 need_node=0
 need_hyper=0
@@ -1068,6 +1471,10 @@ for spec in "${jobs[@]}"; do
     j_hs j_tokio j_backend <<<"$spec"
   case "$j_backend" in
   cinv) need_cinv=1 ;;
+  leanin)
+    need_leanin_direct=1
+    if [ "$j_exec" = "native" ]; then need_leanin_native=1; fi
+    ;;
   c1bp) need_c1bp=1 ;;
   node-single | node-cluster) need_node=1 ;;
   hyper) need_hyper=1 ;;
@@ -1078,7 +1485,7 @@ if [ "$no_build" -eq 1 ] && [ "$need_c1bp" -eq 1 ]; then
 fi
 
 for tool in bash env node lake lean git timeout mkfifo sed awk grep sort head tail tr cut paste \
-  getconf nproc hostname date uname sleep mkdir rm cp mv touch seq wc cat mktemp; do
+  getconf nproc hostname date uname sleep mkdir rm cp mv cmp touch seq wc cat mktemp find sha256sum; do
   command -v "$tool" >/dev/null 2>&1 || fail "required tool not found: $tool"
 done
 if [ -n "$server_cpus" ] || [ -n "$client_cpus" ]; then
@@ -1095,11 +1502,16 @@ if [ "$no_build" -eq 0 ]; then
 fi
 [ -x "$anchor_bin" ] ||
   fail "anchor-hyper binary missing at $anchor_bin (build without --no-build)"
-if [ "$no_build" -eq 0 ] && { [ "$need_cinv" -eq 1 ] || [ "$need_c1bp" -eq 1 ]; }; then
+if [ "$no_build" -eq 0 ] && { [ "$need_cinv" -eq 1 ] || [ "$need_c1bp" -eq 1 ] || [ "$need_leanin_direct" -eq 1 ]; }; then
   (cd packages/transport-leanin && lake build TransportLeanin) >&2 ||
     fail "failed to build TransportLeanin"
+fi
+if [ "$no_build" -eq 0 ] && { [ "$need_cinv" -eq 1 ] || [ "$need_c1bp" -eq 1 ]; }; then
   (cd packages/transport-std && lake build TransportStd) >&2 ||
     fail "failed to build TransportStd"
+fi
+if [ "$need_leanin_native" -eq 1 ]; then
+  prepare_leanin_native_driver
 fi
 
 mkdir -p "$out_dir" || fail "failed to create --out directory: $out_dir"
@@ -1385,7 +1797,7 @@ validate_cscale_row() {
   case "${ROW[observation_window]}" in client-run | peer-active | child-run) ;; *) fail "$label: observation_window invalid" ;; esac
   case "${ROW[duplex_211]}" in not-applicable | stable-arm | anchor-unaffected) ;; *) fail "$label: duplex_211 invalid" ;; esac
   case "${ROW[backpressure_construction]}" in none | delegated-c1 | anchor-full-256KiB) ;; *) fail "$label: backpressure_construction invalid" ;; esac
-  case "${ROW[source_harness]}" in run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *) fail "$label: source_harness invalid" ;; esac
+  case "${ROW[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *) fail "$label: source_harness invalid" ;; esac
   [ -n "${ROW[source_row]}" ] || fail "$label: source_row empty"
   [[ ${ROW[source_row]} =~ [[:space:]] ]] && fail "$label: source_row contains whitespace"
   [ -f "${ROW[source_row]}" ] || fail "$label: source_row file missing: ${ROW[source_row]}"
@@ -1636,6 +2048,316 @@ run_cinv_row() {
   ROW[duplex_211]="$(duplex_211_label "$workload" "$client" "$arm")"
   ROW[backpressure_construction]="$(backpressure_construction_label "$workload" "$client")"
   ROW[source_harness]="run-client-investigation"
+  ROW[source_row]="$base.row"
+  append_cscale_row "$label"
+}
+
+# ---------------------------------------------------------------------------
+# Backend: direct LeanIn timing row via bench/scripts/client-scaling-leanin-driver.lean
+# ---------------------------------------------------------------------------
+
+validate_raw_leanin_row() {
+  local row="$1" label="$2"
+  local exp_execution="$3" exp_arm="$4" exp_proto="$5" exp_workload="$6"
+  local exp_handshake="$7" exp_workers="$8" exp_declared="$9" exp_connections="${10}"
+  local exp_maxconn="${11}" exp_m="${12}" exp_concurrency="${13}" exp_pending="${14}"
+  local exp_warmup3="${15}" exp_measure3="${16}"
+  local -a tokens
+  read -r -a tokens <<<"$row"
+  local joined="${tokens[*]}"
+  if [[ $row != cinv-client\ * ]]; then
+    fail "$label: raw driver row does not start with cinv-client"
+  fi
+  if [ "$row" != "$joined" ]; then
+    fail "$label: raw driver row has leading, trailing or repeated whitespace"
+  fi
+  local expected_tokens=$((1 + ${#row_keys[@]}))
+  if [ "${#tokens[@]}" -ne "$expected_tokens" ]; then
+    fail "$label: raw driver row expected $expected_tokens tokens, got ${#tokens[@]}"
+  fi
+  local idx key token
+  for ((idx = 0; idx < ${#row_keys[@]}; idx++)); do
+    key="${row_keys[$idx]}"
+    token="${tokens[$((idx + 1))]}"
+    if [[ $token != "$key="* ]]; then
+      fail "$label: raw driver row position $((idx + 2)) expected $key=<value>, got $token"
+    fi
+    if [ -z "${token#*=}" ]; then
+      fail "$label: raw driver row empty value for $key"
+    fi
+  done
+  parse_kv_line "$row" "$label raw driver row"
+  [ "${KV[client]}" = "leanin" ] || fail "$label: raw client=${KV[client]} expected leanin"
+  [ "${KV[mode]}" = "timing" ] || fail "$label: raw mode=${KV[mode]} expected timing"
+  [ "${KV[execution]}" = "$exp_execution" ] || fail "$label: raw execution=${KV[execution]} expected $exp_execution"
+  [ "${KV[arm]}" = "$exp_arm" ] || fail "$label: raw arm=${KV[arm]} expected $exp_arm"
+  [ "${KV[protocol]}" = "$exp_proto" ] || fail "$label: raw protocol=${KV[protocol]} expected $exp_proto"
+  [ "${KV[workload]}" = "$exp_workload" ] || fail "$label: raw workload=${KV[workload]} expected $exp_workload"
+  [ "${KV[runtime]}" = "leanin" ] || fail "$label: raw runtime=${KV[runtime]} expected leanin"
+  [ "${KV[workers]}" = "$exp_workers" ] || fail "$label: raw workers=${KV[workers]} expected $exp_workers"
+  [ "${KV[declared_workers]}" = "$exp_declared" ] || fail "$label: raw declared_workers=${KV[declared_workers]} expected $exp_declared"
+  [ "${KV[connections]}" = "$exp_connections" ] || fail "$label: raw connections=${KV[connections]} expected $exp_connections"
+  [ "${KV[max_connections]}" = "$exp_maxconn" ] || fail "$label: raw max_connections=${KV[max_connections]} expected $exp_maxconn"
+  [ "${KV[m]}" = "$exp_m" ] || fail "$label: raw m=${KV[m]} expected $exp_m"
+  [ "${KV[concurrency]}" = "$exp_concurrency" ] || fail "$label: raw concurrency=${KV[concurrency]} expected $exp_concurrency"
+  [ "${KV[pending_limit]}" = "$exp_pending" ] || fail "$label: raw pending_limit=${KV[pending_limit]} expected $exp_pending"
+  [ "${KV[handshake]}" = "$exp_handshake" ] || fail "$label: raw handshake=${KV[handshake]} expected $exp_handshake"
+  local field
+  for field in workers declared_workers connections m concurrency pending_limit requests \
+    completed failed busy p50_ns p99_ns h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns \
+    h2_pull_total_ns run_p50_ns run_total_ns source_open_calls source_next_calls \
+    source_open_ns source_next_ns; do
+    [[ ${KV[$field]} =~ ^[0-9]+$ ]] ||
+      fail "$label: raw $field is not an unsigned integer: ${KV[$field]}"
+  done
+  for field in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s; do
+    [[ ${KV[$field]} =~ ^[0-9]+\.[0-9]{3}$ ]] ||
+      fail "$label: raw $field is not a three-decimal number: ${KV[$field]}"
+  done
+  [ "${KV[warmup_s]}" = "$exp_warmup3" ] || fail "$label: raw warmup_s=${KV[warmup_s]} expected $exp_warmup3"
+  [ "${KV[measure_s]}" = "$exp_measure3" ] || fail "$label: raw measure_s=${KV[measure_s]} expected $exp_measure3"
+  [ "$((10#${KV[completed]}))" -gt 0 ] || fail "$label: raw completed must be > 0"
+  [ "$((10#${KV[failed]}))" -eq 0 ] || fail "$label: raw failed must be 0: ${KV[failed]}"
+  [ "$((10#${KV[p50_ns]}))" -le "$((10#${KV[p99_ns]}))" ] ||
+    fail "$label: raw p50_ns > p99_ns: ${KV[p50_ns]} > ${KV[p99_ns]}"
+  local attempted=$((10#${KV[completed]} + 10#${KV[failed]} + 10#${KV[busy]}))
+  [ "$((10#${KV[requests]}))" -eq "$attempted" ] ||
+    fail "$label: raw requests=${KV[requests]} != completed+failed+busy $attempted"
+}
+
+run_leanin_row() {
+  local round="$1" seq="$2" spec="$3"
+  local arm proto workload server_wl client execution runtime workers declared \
+    processes clients connections unit_connections maxconn m concurrency pending_limit \
+    handshake tokio backend
+  IFS='|' read -r arm proto workload server_wl client execution runtime workers declared \
+    processes clients connections unit_connections maxconn m concurrency pending_limit \
+    handshake tokio backend <<<"$spec"
+  local name="round${round}-s${seq}-${arm}-${proto}-${workload}-mc${maxconn}-m${m}-c${concurrency}-${handshake}"
+  local base="$out_dir_abs/$name"
+  rm -f "$base.row" "$base.client.out" "$base.client.err" "$base.peer.out" \
+    "$base.peer.err" "$base.connections.samples" "$base.source.out" "$base.source.err" \
+    "$base.children.row" "$base.pidfile"
+  local peer_out="$base.peer.out" peer_err="$base.peer.err"
+  local client_out="$base.client.out" client_err="$base.client.err"
+  local row_file="$base.row"
+  local load_before load_after
+  load_before="$(loadavg_one)" || fail "could not read /proc/loadavg before $name"
+  start_peer "$proto" "$server_wl" "$m" "$peer_out" "$peer_err"
+  local peer_ticks_before peer_ticks_after
+  peer_ticks_before="$(proc_tree_ticks "$server_pid")"
+  peer_ticks_before="${peer_ticks_before:-0}"
+
+  local client_fifo="$work_dir/client.fifo"
+  rm -f "$client_fifo"
+  mkfifo "$client_fifo" || fail "mkfifo failed for client"
+  local -a driver_args=(
+    --mode timing --execution "$execution" --arm "$arm" --port "$peer_port"
+    --protocol "$proto" --workload "$workload" --workers "$workers"
+    --max-connections "$maxconn" --m "$m" --concurrency "$concurrency"
+    --handshake "$handshake" --clients "$clients" --pending-limit "$pending_limit"
+    --warmup-seconds "$warmup_seconds" --measure-seconds "$measure_seconds"
+  )
+  local wait_seconds wait_ticks client_timeout
+  wait_seconds="$(awk -v w="$warmup_seconds" -v m="$measure_seconds" 'BEGIN { printf "%d", int(w + m + 60 + 0.999) }')"
+  client_timeout="$wait_seconds"
+  if [ "$execution" = "native" ]; then
+    if [ -n "$client_cpus" ]; then
+      timeout --kill-after=5s "${client_timeout}s" taskset -c "$client_cpus" \
+        "$leanin_native_bin" "${driver_args[@]}" \
+        <"$client_fifo" >"$client_out" 2>"$client_err" &
+    else
+      timeout --kill-after=5s "${client_timeout}s" "$leanin_native_bin" \
+        "${driver_args[@]}" <"$client_fifo" >"$client_out" 2>"$client_err" &
+    fi
+  else
+    (
+      cd packages/transport-leanin || exit 1
+      if [ -n "$client_cpus" ]; then
+        exec timeout --kill-after=5s "${client_timeout}s" lake env \
+          taskset -c "$client_cpus" lean "${leanin_dynlibs[@]}" \
+          --run ../../bench/scripts/client-scaling-leanin-driver.lean \
+          "${driver_args[@]}"
+      else
+        exec timeout --kill-after=5s "${client_timeout}s" lake env \
+          lean "${leanin_dynlibs[@]}" \
+          --run ../../bench/scripts/client-scaling-leanin-driver.lean \
+          "${driver_args[@]}"
+      fi
+    ) <"$client_fifo" >"$client_out" 2>"$client_err" &
+  fi
+  client_pid=$!
+  exec 4>"$client_fifo"
+  client_fd_open=1
+  start_sampler "$peer_port"
+
+  wait_ticks=$((wait_seconds * 20))
+  local i found=0
+  for ((i = 0; i < wait_ticks; i++)); do
+    if grep -q '^cinv-client ' "$client_out" 2>/dev/null; then found=1; break; fi
+    if ! kill -0 "$client_pid" 2>/dev/null; then break; fi
+    sleep 0.05
+  done
+  if [ "$found" -ne 1 ]; then
+    printf 'driver stderr:\n' >&2
+    tail -n 20 "$client_err" >&2 || true
+    fail "$name: direct LeanIn driver did not print a cinv-client row within ${wait_seconds}s"
+  fi
+  peer_ticks_after="$(proc_tree_ticks "$server_pid")"
+  stop_sampler
+  cp "$sampler_file" "$base.connections.samples" 2>/dev/null || true
+  exec 4>&-
+  client_fd_open=0
+  local client_rc=0
+  if wait_for_exit_ticks "$client_pid" 600; then
+    wait "$client_pid" || client_rc=$?
+  else
+    kill "$client_pid" 2>/dev/null || true
+    wait "$client_pid" 2>/dev/null || true
+    client_rc=124
+  fi
+  client_pid=""
+  if [ "$client_rc" -ne 0 ]; then
+    printf 'driver stderr:\n' >&2
+    tail -n 20 "$client_err" >&2 || true
+    fail "$name: direct LeanIn driver exited with status $client_rc"
+  fi
+  if ! stop_peer; then
+    printf 'peer stderr:\n' >&2
+    tail -n 5 "$peer_err" >&2 || true
+    fail "$name: peer exited nonzero"
+  fi
+  load_after="$(loadavg_one)" || fail "could not read /proc/loadavg after $name"
+
+  local row_count raw_line
+  row_count="$(grep -c '^cinv-client ' "$client_out" 2>/dev/null || true)"
+  [ "$row_count" -eq 1 ] || fail "$name: expected one cinv-client row, got $row_count"
+  raw_line="$(grep '^cinv-client ' "$client_out" | head -n 1)"
+  validate_raw_leanin_row "$raw_line" "row $name" "$execution" "$arm" "$proto" \
+    "$workload" "$handshake" "$workers" "$declared" "$connections" "$maxconn" \
+    "$m" "$concurrency" "$pending_limit" "$expected_warmup3" "$expected_measure3"
+
+  local -a toks=()
+  read -r -a toks <<<"$raw_line"
+  local arm_value="" tok
+  local -a field_tokens=()
+  for tok in "${toks[@]:1}"; do
+    if [[ $tok == arm=* ]]; then
+      arm_value="${tok#arm=}"
+    else
+      field_tokens+=("$tok")
+    fi
+  done
+  [ -n "$arm_value" ] || fail "$name: raw driver row missing arm field"
+  if [ "$peer_ticks_after" -lt "$peer_ticks_before" ]; then
+    peer_ticks_after="$peer_ticks_before"
+  fi
+  local server_cpu_s
+  server_cpu_s="$(cpu_seconds_from_ticks "$peer_ticks_before" "$peer_ticks_after")"
+  local timing_line="cinv-timing round=1 arm=$arm_value ${field_tokens[*]} server_cpu_s=$server_cpu_s load_before=$load_before load_after=$load_after peer_port=$peer_port pinning=$pin_val"
+  printf '%s\n' "$timing_line" >"$row_file" || fail "could not write $row_file"
+
+  local label="row $name"
+  parse_kv_line "$timing_line" "$label"
+  for key in round arm client mode execution protocol workload runtime workers declared_workers \
+    connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s \
+    completed failed busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s \
+    requests h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns \
+    run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns \
+    server_cpu_s load_before load_after peer_port pinning; do
+    kv_req "$key" "$label"
+  done
+  for key in round workers declared_workers connections m concurrency pending_limit completed \
+    failed busy p50_ns p99_ns requests peer_port h2_open_p50_ns h2_open_total_ns \
+    h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns source_open_calls \
+    source_next_calls source_open_ns source_next_ns; do
+    kv_uint "$key" "$label"
+  done
+  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s server_cpu_s; do
+    kv_3dec "$key" "$label"
+  done
+  kv_num load_before "$label"
+  kv_num load_after "$label"
+  [ "${KV[round]}" = "1" ] || fail "$label: round=${KV[round]} expected 1"
+  [ "${KV[arm]}" = "$arm" ] || fail "$label: arm mismatch"
+  [ "${KV[client]}" = "$client" ] || fail "$label: client mismatch"
+  [ "${KV[mode]}" = "timing" ] || fail "$label: mode mismatch"
+  [ "${KV[execution]}" = "$execution" ] || fail "$label: execution mismatch"
+  [ "${KV[protocol]}" = "$proto" ] || fail "$label: protocol mismatch"
+  [ "${KV[workload]}" = "$workload" ] || fail "$label: workload mismatch"
+  [ "${KV[runtime]}" = "$runtime" ] || fail "$label: runtime mismatch"
+  [ "${KV[workers]}" = "$workers" ] || fail "$label: workers mismatch"
+  [ "${KV[declared_workers]}" = "$declared" ] || fail "$label: declared_workers mismatch"
+  [ "${KV[connections]}" = "$connections" ] || fail "$label: connections mismatch"
+  [ "${KV[max_connections]}" = "$maxconn" ] || fail "$label: max_connections mismatch"
+  [ "${KV[m]}" = "$m" ] || fail "$label: m mismatch"
+  [ "${KV[concurrency]}" = "$concurrency" ] || fail "$label: concurrency mismatch"
+  [ "${KV[pending_limit]}" = "$pending_limit" ] || fail "$label: pending_limit mismatch"
+  [ "${KV[handshake]}" = "$handshake" ] || fail "$label: handshake mismatch"
+  [ "${KV[warmup_s]}" = "$expected_warmup3" ] || fail "$label: warmup_s mismatch"
+  [ "${KV[measure_s]}" = "$expected_measure3" ] || fail "$label: measure_s mismatch"
+  [ "${KV[peer_port]}" = "$peer_port" ] || fail "$label: peer_port mismatch"
+  [ "${KV[pinning]}" = "$pin_val" ] || fail "$label: pinning mismatch"
+  [ "${KV[failed]}" -eq 0 ] || fail "$label: failed=${KV[failed]}"
+  [ "${KV[busy]}" -eq 0 ] || fail "$label: busy=${KV[busy]}"
+  [ "$((10#${KV[completed]}))" -gt 0 ] || fail "$label: completed must be > 0"
+  [ "$((10#${KV[p50_ns]}))" -le "$((10#${KV[p99_ns]}))" ] || fail "$label: p50_ns > p99_ns"
+  local attempted=$((10#${KV[completed]} + 10#${KV[failed]} + 10#${KV[busy]}))
+  [ "$((10#${KV[requests]}))" -eq "$attempted" ] ||
+    fail "$label: requests=${KV[requests]} != completed+failed+busy $attempted"
+  validate_pinning_pattern "${KV[pinning]}" || fail "$label: malformed pinning"
+
+  local obs
+  obs="$(sampler_summary "$sampler_file")"
+  read -r obs_samples obs_min obs_med obs_max <<<"$obs"
+  [ "$obs_samples" -ge 1 ] || fail "$label: no connection samples"
+  ROW=()
+  ROW_BP_SUFFIX=0
+  ROW[round]="$round"
+  ROW[arm]="$arm"
+  ROW[client]="$client"
+  ROW[execution]="$execution"
+  ROW[protocol]="$proto"
+  ROW[workload]="$workload"
+  ROW[runtime]="$runtime"
+  ROW[workers]="$workers"
+  ROW[declared_workers]="$declared"
+  ROW[processes]=1
+  ROW[clients]="$clients"
+  ROW[connections]="$connections"
+  ROW[max_connections]="$maxconn"
+  ROW[m]="$m"
+  ROW[concurrency]="$concurrency"
+  ROW[pending_limit]="$pending_limit"
+  ROW[handshake]="$handshake"
+  ROW[warmup_s]="$expected_warmup3"
+  ROW[measure_s]="$expected_measure3"
+  ROW[wall_s]="${KV[wall_s]}"
+  ROW[completed]="${KV[completed]}"
+  ROW[failed]="${KV[failed]}"
+  ROW[busy]="${KV[busy]}"
+  ROW[req_s]="${KV[req_s]}"
+  ROW[p50_ns]="${KV[p50_ns]}"
+  ROW[p99_ns]="${KV[p99_ns]}"
+  ROW[p50_agg]=single
+  ROW[p99_agg]=single
+  ROW[client_cpu_s]="${KV[window_cpu_s]}"
+  ROW[server_cpu_s]="${KV[server_cpu_s]}"
+  ROW[cpu_construction]="driver-window"
+  ROW[load_before]="${KV[load_before]}"
+  ROW[load_after]="${KV[load_after]}"
+  ROW[peer_port]="$peer_port"
+  ROW[pinning]="$pin_val"
+  ROW[declared_construction]="$(declared_construction_label "$arm" "$client" "$proto" "$runtime")"
+  ROW[observed_connections_samples]="$obs_samples"
+  ROW[observed_connections_min]="$obs_min"
+  ROW[observed_connections_median]="$obs_med"
+  ROW[observed_connections_max]="$obs_max"
+  ROW[observation_source]="proc-net-tcp"
+  ROW[observation_window]="peer-active"
+  ROW[duplex_211]="$(duplex_211_label "$workload" "$client" "$arm")"
+  ROW[backpressure_construction]="$(backpressure_construction_label "$workload" "$client")"
+  ROW[source_harness]="client-scaling-leanin-driver"
   ROW[source_row]="$base.row"
   append_cscale_row "$label"
 }
@@ -2339,6 +3061,7 @@ run_row() {
   sampler_file=""
   case "$backend" in
   cinv) run_cinv_row "$round" "$seq" "$spec" ;;
+  leanin) run_leanin_row "$round" "$seq" "$spec" ;;
   c1bp) run_c1bp_row "$round" "$seq" "$spec" ;;
   node-single | hyper) run_anchor_row "$round" "$seq" "$spec" ;;
   node-cluster) run_cluster_row "$round" "$seq" "$spec" ;;
@@ -2349,22 +3072,6 @@ run_row() {
 # ---------------------------------------------------------------------------
 # Metadata
 # ---------------------------------------------------------------------------
-
-manifest_field() {
-  local file="$1" pkg="$2" field="$3"
-  awk -v want="$pkg" -v field="$field" '
-    BEGIN { RS = "}" }
-    $0 ~ "\"name\": \"" want "\"" {
-      if (match($0, "\"" field "\": \"[^\"]*\"")) {
-        value = substr($0, RSTART, RLENGTH)
-        sub("^\"" field "\": \"", "", value)
-        sub(/"$/, "", value)
-        print value
-        exit
-      }
-    }
-  ' "$file" 2>/dev/null
-}
 
 lock_version() {
   local pkg="$1"
