@@ -68,13 +68,7 @@ covering native compiled client execution beside interpreted `lake env lean --ru
 rows, callgrind attribution, and Node/hyper comparisons, is recorded under **Client facade
 per-request performance investigation (LeanIn v0.26.1)**; native compiled clients are measured
 separately from interpreted `lake env lean --run` rows.
-A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering
-HTTP/2 buffered and lane fast paths, HTTP/1.1
-pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and
-canonical interpreted rows with preserved contracts and fallback controls, is recorded under
-**Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs
-stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never
-asserted. The current `sc_tls` pin is `v0.8.0`
+A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted. The current `sc_tls` pin is `v0.8.0`
 at commit `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming
 `v0.7.0`/`bc21224` are history and are not rewritten or re-measured.
 A recorded workstation development-loop client scaling and cluster-anchor campaign at LeanIn
@@ -83,6 +77,8 @@ standalone and origin-pool comparisons, `TransportStd.Client`, Node cluster and 
 runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded backpressure, is
 recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is
 `bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet.
+
+A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history.
 
 ## Construction
 
@@ -319,7 +315,7 @@ What is measured, and what every row carries in common:
 - **Payload.** Every HTTP serving arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
-  across every HTTP serving arm: all seven HTTP bench-serving modes and both anchors on both
+  across every HTTP serving arm: all thirteen HTTP bench-serving modes and both anchors on both
   protocols. `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against
   the bench-serving reference digest.
 - **Carrier snapshot rows (diagnostic, never asserted).** `bench-serving`, `bench-dispatcher`,
@@ -6262,28 +6258,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6253`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6249`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6254`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6250`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6255`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6251`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6256`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6252`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6257`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6253`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6258`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6254`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6259`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6255`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6409,54 +6405,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6329-6409`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6325-6405`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6329`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6325`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6348`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6344`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6367`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6363`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6372`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6368`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6382`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6378`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6383`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6379`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6333`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6329`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6338`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6334`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6341`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6337`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6378`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6374`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6379`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6375`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6398`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6394`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6404`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6400`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6407`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6403`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6408`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6404`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -7198,6 +7194,234 @@ driver or script, the anchors or Node cluster wrapper, the peer, `TransportStd.C
 host, topology, or the scope CPU quota changes; a later reference-instance run replaces these
 workstation development-loop rows only after its canonical rows are recorded.
 
+## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)
+
+This section records the final workstation development-loop verification at measured code state `0537c9689093dd8d3f2acc62d62b2854545cb142` with LeanIn `v0.26.1` and sc_tls `v0.8.0`. All figures are recorded as printed and never asserted in bench drivers.
+
+### Measured code state, host, topology, and cgroup construction
+
+Measured code state is `0537c9689093dd8d3f2acc62d62b2854545cb142` (production and bench code final), with LeanIn `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` and sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`; documentation edits follow measurement and do not change the bench binaries or production sources, and raw outputs stay untracked under `bench/results/v2-final/`.
+Host `guanyin`, Linux `6.18.68` x86_64, with host `nproc=32`/`nproc_all=32` and scope `nproc=4`; CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, CPU governor `performance`, 32 online CPUs `0-31`, 1 socket/16 cores/2 threads per core/1 NUMA node, `cpus_allowed_list=0-31`; `OMP_NUM_THREADS`/`LEAN_NUM_THREADS` are unset.
+Construction used the exact scope `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --`, with observed `memory.max=6442450944` and `cpu.max=400000 100000`; memory total 127907 MB, available 99863 MB at capture, swap 958/975 MB used, a shared host and swap limitation.
+Printed tool versions: Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0`, Python `3.14.7`, h2load `nghttp2/1.70.0`, valgrind `3.27.1`, taskset util-linux `2.42.4`, cargo `1.98.0`, rustc `1.98.1`.
+
+### Exact commands and raw outputs
+
+All commands ran under the systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- scope.
+The full standard gate exited 0. Separately, the 34-step contract runner at `artifacts/V2/run-contracts-0537c96.sh` exited 0 with summary `artifacts/V2/contracts-0537c96-summary.log`.
+Environment, gate, contract, and campaign logs are `artifacts/V2/env-0537c96.txt`, `artifacts/V2/gate-run-0537c96.out`, `artifacts/V2/run-contracts-0537c96.sh`, `artifacts/V2/contracts-0537c96-summary.log`, `artifacts/V2/shared-scaling-0537c96.log`, `artifacts/V2/shared-scaling-rerun-0537c96.log`, `artifacts/V2/repro-single-queued-2-stress.log`, `artifacts/V2/h1-old-shape-0537c96.log`, `artifacts/V2/h1-callgrind-before-0537c96.log`, `artifacts/V2/h1-callgrind-final-0537c96.log`, `artifacts/V2/h2-callgrind-stage-0537c96.log`, `artifacts/V2/client-fastpath-canonical-0537c96.log`, `artifacts/V2/client-fastpath-timing-0537c96.log`, and `artifacts/V2/client-scaling-0537c96.log`.
+Raw outputs stay untracked under `bench/results/v2-final/`: `bench/results/v2-final/shared-scaling`, `bench/results/v2-final/shared-scaling-rerun`, `bench/results/v2-final/h1-old-shape`, `bench/results/v2-final/h1-callgrind`, `bench/results/v2-final/h1-callgrind-before`, `bench/results/v2-final/h2-callgrind`, `bench/results/v2-final/stage`, `bench/results/v2-final/client-fastpath-canonical`, `bench/results/v2-final/client-fastpath-timing-h2-streaming`, and `bench/results/v2-final/client-scaling`.
+The discarded wrong-cwd before-tree callgrind attempt is recorded in artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+
+Commands run from the repository root (`$PWD`) and from the before-tree directory (`$TREE_BEFORE`):
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+bash artifacts/V2/run-contracts-0537c96.sh
+nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling
+nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling-rerun
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
+TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+REPO="$PWD"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat')
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/v2-final/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/v2-final/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh canonical --arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone --workloads bodyless,small,upload,streaming,subscription,handshake --rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8 --server-cpus 24 --client-cpus 25-28 --out bench/results/v2-final/client-fastpath-canonical
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh timing --arm lean-standalone --protocol h2 --workload streaming --rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --max-connections default --m 8 --server-cpus 24 --client-cpus 25-28 --out bench/results/v2-final/client-fastpath-timing-h2-streaming
+nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8,lean-standalone,lean-originpool,std-standalone,node-h1,node-h2,hyper-h1-single,hyper-h1-multi-t4,hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads bodyless --concurrency 8 --warmup-seconds 0.2 --measure-seconds 0.8 --rounds 1 --out bench/results/v2-final/client-scaling
+```
+
+### Final shared scaling rows — incomplete under issue #217
+
+The final shared-scaling run is incomplete under production finding #217 (`scidonia/sc-http-lean#217`). No source edits were made. The documentation states no stability claim is made, no clean-pass claim is made, and no complete 17-arm median table is presented; no median comparison against n=1 is presented.
+The first run log is `artifacts/V2/shared-scaling-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling`. The first run failed with `h1-single-queued-buffered-2 exited 139 after stdin EOF` (port 37743). The raw directory listing records that the first-run raw directory has 10 files: the 9 completed rows plus the failed arm's h1-single-queued-buffered-2-r1.txt h2load output.
+The stress reproduction log is `artifacts/V2/repro-single-queued-2-stress.log`. The stress reproduction timed out in round 3 with did not exit within 30s after stdin EOF.
+The rerun log is `artifacts/V2/shared-scaling-rerun-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling-rerun`. The rerun failed h1-single-queued-buffered-2 with h2load completed zero requests. The bounded rerun was the only rerun and no further shared-scaling reruns were made. There are no rounds 2/3 completed.
+The remaining arms `h1-single-queued-buffered-2/4/8`, `h1-single-pinned-streaming-1`, and `h2-carrier-group-pinned-streaming-inline-1/2/4/8` have no final-tree rows. The h1-single-queued-buffered-1 spread (70921.80 vs 9935.00 req/s) is recorded as a host/instability caveat, not a stability claim.
+
+The first run emitted these 9 round-1 rows:
+
+| Arm | req/s | p50 | p99 | completed | server_cpu_s | client_cpu_s | load before -> after | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| h1-carrier-group-queued-buffered-1 | 98860.20 | 38us | 71us | 494301 | 5.680 | 4.685 | 8.17->7.91 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-queued-buffered-2 | 131960.00 | 27us | 52us | 659800 | 11.890 | 5.325 | 7.91->7.83 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-queued-buffered-4 | 143902.00 | 26us | 41us | 719510 | 15.160 | 5.310 | 7.83->7.69 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-queued-buffered-8 | 129320.80 | 29us | 47us | 646604 | 18.550 | 5.231 | 7.69->7.31 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-1 | 27064.80 | 146us | 162us | 135324 | 6.500 | 1.238 | 7.31->6.95 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-2 | 28121.00 | 139us | 187us | 140605 | 12.250 | 1.557 | 6.95->6.80 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-4 | 32215.20 | 113us | 269us | 161076 | 21.740 | 1.926 | 6.80->6.97 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-8 | 8220.80 | 332us | 793us | 41104 | 27.430 | 0.609 | 7.14->7.05 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-single-queued-buffered-1 | 70921.80 | 39us | 87us | 354609 | 8.040 | 3.233 | 7.05->6.80 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+
+The rerun emitted these 9 round-1 rows:
+
+| Arm | req/s | p50 | p99 | completed | server_cpu_s | client_cpu_s | load before -> after | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| h1-carrier-group-queued-buffered-1 | 104611.40 | 37us | 51us | 523057 | 5.700 | 4.670 | 4.07->3.98 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-queued-buffered-2 | 148982.60 | 26us | 32us | 744913 | 12.110 | 5.404 | 3.98->4.31 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-queued-buffered-4 | 132769.80 | 29us | 42us | 663849 | 10.690 | 5.229 | 4.31->4.48 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-queued-buffered-8 | 143224.40 | 27us | 40us | 716122 | 15.150 | 5.341 | 4.48->4.60 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-1 | 26792.20 | 148us | 161us | 133961 | 6.500 | 1.200 | 4.60->4.44 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-2 | 28036.60 | 141us | 179us | 140183 | 12.140 | 1.616 | 4.44->4.40 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-4 | 27565.80 | 116us | 316us | 137829 | 21.700 | 1.611 | 4.40->4.89 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-carrier-group-pinned-buffered-8 | 10008.20 | 329us | 592us | 50041 | 26.410 | 0.760 | 4.89->5.30 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+| h1-single-queued-buffered-1 | 9935.00 | 79us | 239us | 49675 | 3.220 | 1.162 | 5.30->6.23 | req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after |
+
+### Final H1 old-shape and callgrind rows
+
+The before tree is historical commit `b6baef65a4f5a303dd19420b19807642d16de4d3` with LeanIn `v0.23.0` at commit `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and sc_tls `v0.7.0` at commit `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`.
+The H1 old-shape run printed this 15-line metadata block:
+
+```text
+oldshape-meta timestamp=2026-12-20T07:56:15Z
+oldshape-meta uname=Linux 6.18.68
+oldshape-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+oldshape-meta node_version=v24.21.0
+oldshape-meta nproc=4
+oldshape-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+oldshape-meta governor=performance
+oldshape-meta server_cpu=2
+oldshape-meta client_cpu=3
+oldshape-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+oldshape-meta duration_ms=5000
+oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta workloads=d1,p16,churn
+oldshape-meta connections=1,8,32
+oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+The old-shape table records all 27 rows with `errors=0`: All 27 rows record `errors=0` in the raw log. The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+
+| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |
+| --- | --- | --- | --- | --- | --- | --- |
+| h1-single-pinned-buffered | d1 | 1 | 180495 | 5000.4 | 36095.92 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | d1 | 8 | 428996 | 5002.9 | 85749.46 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | d1 | 32 | 442732 | 5005.1 | 88455.96 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 1 | 359572 | 5001.4 | 71894.49 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 8 | 597230 | 5003.5 | 119363.31 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 32 | 640783 | 5011.5 | 127861.68 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 1 | 50390 | 5000.1 | 10077.74 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 8 | 84528 | 5000.5 | 16904.04 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 32 | 89708 | 5001.1 | 17937.59 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 1 | 138986 | 5000.6 | 27793.98 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 8 | 151797 | 5001.5 | 30350.26 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 32 | 240017 | 5005.8 | 47948.21 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 1 | 203853 | 5004.0 | 40738.09 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 8 | 318921 | 5007.0 | 63694.52 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 32 | 366274 | 5013.0 | 73064.45 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 1 | 485 | 5010.0 | 96.81 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 8 | 3760 | 5004.1 | 751.38 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 32 | 12576 | 5013.0 | 2508.69 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 1 | 246067 | 5000.0 | 49213.19 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 8 | 427615 | 5000.5 | 85514.47 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 32 | 454341 | 5005.1 | 90776.06 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 1 | 564768 | 5000.5 | 112941.24 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 8 | 566244 | 5003.9 | 113160.82 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 32 | 549893 | 5011.2 | 109732.44 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 1 | 48344 | 5000.2 | 9668.45 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 8 | 46879 | 5000.6 | 9374.76 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 32 | 75720 | 5001.0 | 15141.09 | req/s = requests * 1000 / elapsed_ms |
+
+Callgrind metadata records `requests=200`, `path=/bench`, `server_cpu=2`, `client_cpu=3`, `pinning=taskset -c 2 server; taskset -c 3 client (disjoint)`, and `valgrind_version=valgrind-3.27.1`; callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off); these are workstation development-loop baselines; values are recorded, never asserted.
+Before-tree profiles are `bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out` and `bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out`; final profiles are `bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out` and `bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out`. Raw metadata timestamps are `2026-12-20T08:03:07Z`, `2026-12-20T08:03:14Z`, `2026-12-20T07:58:48Z`, and `2026-12-20T07:58:53Z`.
+The before arm label h1-shared is the legacy accepted alias of h1-single-pinned-buffered.
+
+| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| h1-shared | before (v0.23.0) | 20685351 | 103426.8 | 153752 | 2508858 | 12544.3 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| h1-single-pinned-buffered | after (v0.26.1) | 13594956 | 67974.8 | 113002 | 1859252 | 9296.3 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| h1-compat | before (v0.23.0) | 32455075 | 162275.4 | 303638 | 4720004 | 23600.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| h1-compat | after (v0.26.1) | 20142454 | 100712.3 | 204781 | 3157934 | 15789.7 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+Deltas are computed as (after - before) / before * 100%.
+
+- h1-single-pinned-buffered versus before h1-shared: -7,090,395 Ir (-34.3%), -35,452.0 Ir/req (-34.3%), -40,750 alloc calls (-26.5%), and -649,606 alloc Ir (-25.9%, -3,248.0 Ir/req).
+- h1-compat: -12,312,621 Ir (-37.9%), -61,563.1 Ir/req (-37.9%), -98,857 alloc calls (-32.6%), and -1,562,070 alloc Ir (-33.1%, -7,810.3 Ir/req).
+
+Limits and cadence: single loopback connection, 200 sequential requests, one before/after pair, shared host, values are recorded, never asserted. Re-measure when the H1 serving path, LeanIn pin, or bench-serving changes; no canonical claim is made.
+
+### Final H2 callgrind and stage attribution
+
+H2 callgrind profiles are `bench/results/v2-final/h2-callgrind/callgrind.h2-carrier-group-pinned-streaming-inline.out` (timestamp `2026-12-20T08:00:55Z`) and `bench/results/v2-final/h2-callgrind/callgrind.h2-carrier-group-pinned-streaming-dispatch-inline.out` (timestamp `2026-12-20T08:01:04Z`), with the same 200-request, `/bench`, `server_cpu=2`, `client_cpu=3`, disjoint-pinning construction and caveat as the H1 callgrind rows; no same-session before tree is recorded for H2, and the historical H2R and H2C paired sections are preserved; these are workstation development-loop rows with reference-instance pending.
+
+| Arm | timestamp | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | http (share) | runtime (share) | alloc (share) | system (share) | other (share) | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| h2-carrier-group-pinned-streaming-inline | 2026-12-20T08:00:55Z | 65532519 | 327662.6 | 710935 | 11841433 | 59207.2 | 14053386 (21.4%) | 32480294 (49.6%) | 11841433 (18.1%) | 3243335 (4.9%) | 3914071 (6.0%) | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| h2-carrier-group-pinned-streaming-dispatch-inline | 2026-12-20T08:01:04Z | 65765458 | 328827.3 | 713523 | 11881384 | 59406.9 | 14049657 (21.4%) | 32595671 (49.6%) | 11881384 (18.1%) | 3284986 (5.0%) | 3953760 (6.0%) | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+Stage decomposition raw output is `bench/results/v2-final/stage/h2-carrier-group-pinned-streaming-dispatch-inline-pass1.dump`; all three rows use 400 requests, 1 pass, sample-rate 1; values are recorded, never asserted.
+
+| Mode | spawns / channel / outcome-awaits (mean) | route-span p50 (us) | response-encode-write-complete p50 (us) | read-decode p50 (us) | decode-stream-open p50 (ns) | stream-open-handler-start p50 (us) | handler-start-handler-done p50 (us) | handler-done-response-encode p50 (ns) | connection-setup p50 (us) | client p50 (us) | client p99 (us) | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| h2-carrier-group-pinned-streaming-dispatch-inline | 0.00 / 0.00 / 1.00 | 64.002 | 49.605 | 7.654 | 811 | 1.763 | 2.264 | 982 | 102.736 | 77.000 | 158.000 | 400 requests, 1 pass, sample-rate 1; latency p50 as printed (us/ns); crossing mean values per request; client p50/p99 = bench-side observation; values recorded, never asserted |
+| h2-carrier-group-pinned-streaming-inline | 0.00 / 0.00 / 1.00 | 59.924 | 46.018 | 7.485 | 792 | 1.774 | 2.274 | 982 | 81.114 | 73.000 | 143.000 | 400 requests, 1 pass, sample-rate 1; latency p50 as printed (us/ns); crossing mean values per request; client p50/p99 = bench-side observation; values recorded, never asserted |
+| h2-carrier-group-pinned-streaming | 4.00 / 6.00 / 1.00 | 72.929 | 51.659 | 8.656 | 2.706 | 6.402 | 501 | 1.583 | 128.374 | 134.000 | 304.000 | 400 requests, 1 pass, sample-rate 1; latency p50 as printed (us/ns); crossing mean values per request; client p50/p99 = bench-side observation; values recorded, never asserted |
+
+### Final client fast-path paired and scaling rows
+
+Canonical paired measurements: base revision 6d93a02c90156a0100655c9163800c4175270f0a, optimized revision 0537c9689093dd8d3f2acc62d62b2854545cb142, execution=interpreted, 34 cfab-meta keys, 405 cfab-pair rows = 81 variants x 5 metrics (req_s, p50_ns, p99_ns, client_cpu_s, server_cpu_s), pinning=server=24;client=25-28, load 5.25 -> 3.59, binary sha256 2f5cf92869b085a339fa27f8d4136284e4642e2bb289e906cf06389b17128eca on both trees, req_s ratio_opt_over_base range 0.8740-1.6239; raw outputs stay untracked under `bench/results/v2-final/client-fastpath-canonical/`.
+Representative canonical rows (`ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity)`):
+
+| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lean-client-n1 | h1 | bodyless | default | 1 | 8 | none | 881.250 | 1022.500 | 1.1603 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+| lean-client-n1 | h1 | bodyless | 1 | 1 | 8 | none | 878.750 | 1001.250 | 1.1394 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+| lean-client-n1 | h2 | bodyless | default | 8 | 8 | none | 605.000 | 630.000 | 1.0413 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+| lean-client-n1 | h2 | bodyless | default | 8 | 64 | none | 461.250 | 427.500 | 0.9268 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+| lean-client-n4 | h1 | bodyless | default | 1 | 8 | none | 2280.000 | 3236.250 | 1.4194 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+| lean-client-n4 | h2 | bodyless | default | 8 | 8 | none | 1286.250 | 1573.750 | 1.2235 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+| lean-standalone | h1 | bodyless | default | 1 | 8 | none | 918.750 | 1005.000 | 1.0939 | req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree |
+
+Native paired timing: execution=native, 39 cfab-pair rows = 13 metrics x 3 alternating rounds, base revision 6d93a02c90156a0100655c9163800c4175270f0a, optimized revision 0537c9689093dd8d3f2acc62d62b2854545cb142, native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6, native_provenance_optimized=a7f4b86be6e4b4eb5bce683179fc001f41c7cda0f9f674e083fcf203be9526de, binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b, binary_sha256_optimized=d20ace9aae6499b6196c374ed8fe49b0d153d676fabf0a8c5d71ac622b701106, load 3.72 -> 5.12; raw outputs stay untracked under `bench/results/v2-final/client-fastpath-timing-h2-streaming/`. Round 1 records h2_open_p50_ns 90562 -> 106664 (ratio 1.1778, ratio unit = multiplier (x)) and h2_pull_p50_ns 504899 -> 361479 (ratio 0.7159, ratio unit = multiplier (x)).
+
+| Round | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 ns base | p50 ns optimized | p50 ns ratio (optimized/base; ratio unit = multiplier (x)) | p99 ns base | p99 ns optimized | p99 ns ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1644.000 | 2081.500 | 1.2661 | 600994 | 472710 | 0.7865 | 662582 | 559245 | 0.8440 | req/s = requests per second; p50/p99 = printed ns; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); native alternating paired round |
+| 2 | 1580.500 | 2051.000 | 1.2977 | 608689 | 473351 | 0.7777 | 905224 | 673984 | 0.7445 | req/s = requests per second; p50/p99 = printed ns; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); native alternating paired round |
+| 3 | 1564.000 | 2087.000 | 1.3344 | 604231 | 469915 | 0.7777 | 1749632 | 541602 | 0.3096 | req/s = requests per second; p50/p99 = printed ns; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); native alternating paired round |
+
+Client scaling: 19 cscale rows from 13 declared arms, timestamp=2026-12-20T08:12:13Z, host=guanyin, kernel=6.18.68, nproc=4 and nproc_all=32, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, cpu_governor=performance, cpu_quota=400000/100000, pinning=none, node_version=v24.21.0, hyper 1.13.1 and tokio 1.54.2, git_head=0537c9689093dd8d3f2acc62d62b2854545cb142, leanin_pin=v0.26.1, sc_tls_pin=v0.8.0, load 4.65 -> 3.97, duplex_211=stable-lean-arms:lean-standalone,lean-client-n1,lean-client-n2,lean-originpool;refused:lean-client-n4,lean-client-n8;node-hyper-anchors-unaffected. The declared hyper arms are hyper-h1-multi-t4 and hyper-h2-multi-t4. All 19 rows have failed=0, busy=0, and pinning=none.
+
+| Arm | Protocol | req_s | p50_us | p99_us | completed | failed | busy | client_cpu_s | server_cpu_s | wall_s | pinning | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| lean-client-n1 | h1 | 9726.250 | 818.238 | 969.817 | 7781 | 0 | 0 | 0.750 | 0.050 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n1 | h2 | 6518.750 | 1205.395 | 2134.875 | 5215 | 0 | 0 | 0.780 | 0.070 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n2 | h1 | 16421.250 | 482.078 | 578.181 | 13137 | 0 | 0 | 1.500 | 0.110 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n2 | h2 | 12750.000 | 615.893 | 999.654 | 10200 | 0 | 0 | 1.560 | 0.120 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n4 | h1 | 27167.500 | 289.942 | 534.327 | 21734 | 0 | 0 | 2.880 | 0.210 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n4 | h2 | 19313.750 | 409.159 | 752.242 | 15451 | 0 | 0 | 2.880 | 0.180 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n8 | h1 | 19922.500 | 228.115 | 403.318 | 15938 | 0 | 0 | 2.910 | 0.220 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-client-n8 | h2 | 12780.000 | 381.336 | 823.158 | 10224 | 0 | 0 | 2.940 | 0.160 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-standalone | h1 | 9940.000 | 800.013 | 921.104 | 7952 | 0 | 0 | 0.760 | 0.050 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-standalone | h2 | 6600.000 | 1205.987 | 2053.941 | 5280 | 0 | 0 | 0.790 | 0.060 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-originpool | h1 | 9710.000 | 815.643 | 985.748 | 7768 | 0 | 0 | 0.760 | 0.050 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| lean-originpool | h2 | 6606.250 | 1200.296 | 2068.079 | 5285 | 0 | 0 | 0.790 | 0.060 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| std-standalone | h1 | 8111.250 | 121.442 | 32405.582 | 6489 | 0 | 0 | 1.370 | 0.050 | 0.801 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| node-h1 | h1 | 25522.500 | 292.858 | 530.510 | 20418 | 0 | 0 | 0.970 | 0.150 | 1.000 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| node-h2 | h2 | 68857.500 | 101.233 | 223.887 | 55086 | 0 | 0 | 1.510 | 0.430 | 1.000 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| hyper-h1-single | h1 | 62876.250 | 122.583 | 170.174 | 50301 | 0 | 0 | 0.440 | 0.390 | 1.000 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| hyper-h1-multi-t4 | h1 | 158717.500 | 43.342 | 136.600 | 126974 | 0 | 0 | 1.440 | 1.100 | 1.001 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| hyper-h2-single | h2 | 165463.750 | 47.390 | 82.998 | 132371 | 0 | 0 | 0.800 | 1.390 | 1.001 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+| hyper-h2-multi-t4 | h2 | 168057.500 | 31.560 | 72.568 | 134446 | 0 | 0 | 2.160 | 1.780 | 1.029 | none | p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted |
+
+### Limitations, reference-instance status, and cadence
+
+The status is reference-instance-pending: no reference-instance rows are recorded or claimed, and no worker was leased, created, stopped, or deleted. No reference-instance rows are recorded for this verification and canonical rows remain pending outside this verification; all new rows are workstation development-loop rows under the shared host, swap, and load and the 6G/400% scope quota.
+The incomplete shared-scaling rows under issue #217 are disclosed as incomplete above, with no stable result and no clean-pass claim.
+The #211 production duplex receive-cancellation race is unchanged, with stable-arm exemptions, no masking, and no retry-as-pass. The #214 dynlib flag drift is left for #216 unless the final gate fails. For this change, no new feature, bench, or pin changes are included, and the full default client matrix was not run. All measured values are recorded, never asserted in bench drivers. Re-measure when the H1 or H2 serving paths, the client facade, Pool, Exchange, or Http, the LeanIn pin or runtime, the bench/anchor/harness/peer scripts or construction, or the host, topology, or quota changes; a later reference-instance run replaces workstation rows only when recorded canonical rows exist.
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
@@ -7616,7 +7840,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh
   ```
 
-- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-carrier-group-pinned-streaming`;
+- Serving matrix (defaults: 3 rounds, 10000 requests, all twenty arms, warmup on `h1-carrier-group-pinned-streaming`;
   `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
   recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-carrier-group-pinned-streaming-4` for the head that recorded that arm separately):
 

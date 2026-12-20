@@ -100,6 +100,17 @@
 # reference-instance selection and exact prepared commands, and cadence, plus
 # section-scoped guards for forbidden vocabulary, machine-local paths, and
 # escape artifacts and a preservation check for existing sections.
+# It also carries the Final v0.26.0 workstation development-loop verification
+# (LeanIn v0.26.1) section ordered after Client scaling and before Historical
+# benchmark naming with its intro pointer, measured code state/host/cgroup and
+# tool facts, exact commands and raw output paths, the incomplete shared-scaling
+# #217 disclosure with two 9-row round-1 tables, the 27-row H1 old-shape table
+# and 4-row H1 callgrind summary with deltas and ratio units, the 2-row H2
+# callgrind summary and 3-row stage table, the 7-row canonical representative
+# table and 3-round native timing table with ratio multipliers, the 19-row
+# client scaling table, limitations/reference-instance-pending/#211/#214/cadence
+# facts, stale current-prose fixes with affirmative controls, historical
+# superseded-table preservation, and section-scoped guards.
 # Run from the repository root.
 set -u
 
@@ -6080,7 +6091,7 @@ s5_check_headings() {
     fi
   fi
   intro="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
-  if [[ "$intro" != *'A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted.'* ]]; then
+  if [[ $intro != *'A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted.'* ]]; then
     printf 'FAIL intro-s5: new intro pointer sentence missing or altered\n' >&2
     bad=1
   fi
@@ -6097,7 +6108,7 @@ s5_check_facts() {
     [ -z "$line" ] && continue
     label="${line%%@@@*}"
     needle="${line#*@@@}"
-    if [[ "$flat" != *"$needle"* ]]; then
+    if [[ $flat != *"$needle"* ]]; then
       printf 'FAIL facts-s5: missing %s\n' "$label" >&2
       bad=1
     fi
@@ -6227,20 +6238,20 @@ EOF
   return "$bad"
 }
 s5_check_table() {
-  local path="$1" label="$2" header="$3" expected_rows="$4" expected_cols="$5" requireds="$6"
+  local path="$1" label="$2" s5_header="$3" s5_expected_rows="$4" expected_cols="$5" s5_requireds="$6"
   local section hcount table
   section="$(s5_section "$path")"
   if [ -z "$section" ]; then
     printf 'FAIL tables-s5: %s section missing\n' "$label" >&2
     return 1
   fi
-  hcount="$(printf '%s\n' "$section" | grep -cF -- "$header" || true)"
+  hcount="$(printf '%s\n' "$section" | grep -cF -- "$s5_header" || true)"
   if [ "${hcount:-0}" -ne 1 ]; then
     printf 'FAIL tables-s5: %s header appears %s times, expected 1\n' "$label" "${hcount:-0}" >&2
     return 1
   fi
-  table="$(printf '%s\n' "$section" | awk -v h="$header" '$0 == h {on=1} on {print} on && /^$/ {exit}')"
-  printf '%s\n' "$table" | awk -v rows="$expected_rows" -v cols="$expected_cols" -v reqs="$requireds" -v label="$label" -F'|' '
+  table="$(printf '%s\n' "$section" | awk -v h="$s5_header" '$0 == h {on=1} on {print} on && /^$/ {exit}')"
+  printf '%s\n' "$table" | awk -v rows="$s5_expected_rows" -v cols="$expected_cols" -v reqs="$s5_requireds" -v label="$label" -F'|' '
     BEGIN { bad=0; data=0 }
     NR==1 { next }
     NR==2 {
@@ -6322,7 +6333,7 @@ s5_check_repro() {
     'with the recorded alternating campaign under `bench/results/client-fastpath-ab/paired/`' \
     'recorded rows and construction are in `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**' \
     'measured values are recorded, never asserted'; do
-    if [[ "$flat" != *"$needle"* ]]; then
+    if [[ $flat != *"$needle"* ]]; then
       printf 'FAIL reproducing-s5: missing %s\n' "$needle" >&2
       bad=1
     fi
@@ -6570,32 +6581,56 @@ s5_check_all() {
 
 s5_real_ok=1
 group_fail=0
-s5_check_headings "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+s5_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS headings-s5: new client fast-path heading appears once after C2 investigation and before Reproducing with intro pointer\n'
 fi
 group_fail=0
-s5_check_facts "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+s5_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS facts-s5: host, toolchain, pinned CPUs/revisions/provenance, paired raw outputs, wrapper commands/construction, fast paths, contracts, correction, final-only unpaired limits and cadence facts present\n'
 fi
 group_fail=0
-s5_check_tables "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+s5_check_tables "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS tables-s5: native paired 7-row, final-only 3-row and canonical 81-row tables have exact headers, columns, nonempty cells and row-local unit/construction/ratio facts\n'
 fi
 group_fail=0
-s5_check_repro "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+s5_check_repro "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-s5: paired wrapper timing/canonical/profile and shape commands appear once with pointer and construction facts\n'
 fi
 group_fail=0
-s5_check_traceability "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+s5_check_traceability "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS traceability-s5: 23 summary docs/PERFORMANCE.md line references resolve to exact native/canonical table rows or aggregate range with matching raw filenames and multiplier wording\n'
 fi
 group_fail=0
-s5_check_guards "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+s5_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+  s5_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-s5: new section and Reproducing bullet clean of process vocabulary, local paths and escape artifacts\n'
 fi
@@ -6735,6 +6770,1490 @@ if [ "$s5_control_fail" -ne 0 ]; then
   fail=1
 fi
 
+# --- Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1) ---
+s2_heading='## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)'
+s2_prev_heading='## Client scaling and cluster anchors (LeanIn v0.26.1)'
+s2_hist_heading='## Historical benchmark naming'
+s2_repro_heading='## Reproducing'
+s2_intro_pointer='A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history.'
+s2_c3_sentence='A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted.'
+s2_c3_marker='A paired client fast-path implementation and measurement run at LeanIn'
+
+s2_oldshape_header='| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |'
+s2_shared_header='| Arm | req/s | p50 | p99 | completed | server_cpu_s | client_cpu_s | load before -> after | Unit and construction |'
+s2_h1cg_header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
+s2_h2cg_header='| Arm | timestamp | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | http (share) | runtime (share) | alloc (share) | system (share) | other (share) | Ir/req unit and construction | alloc Ir/req unit and construction |'
+s2_stage_header='| Mode | spawns / channel / outcome-awaits (mean) | route-span p50 (us) | response-encode-write-complete p50 (us) | read-decode p50 (us) | decode-stream-open p50 (ns) | stream-open-handler-start p50 (us) | handler-start-handler-done p50 (us) | handler-done-response-encode p50 (ns) | connection-setup p50 (us) | client p50 (us) | client p99 (us) | Unit and construction |'
+s2_canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+s2_timing_header='| Round | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 ns base | p50 ns optimized | p50 ns ratio (optimized/base; ratio unit = multiplier (x)) | p99 ns base | p99 ns optimized | p99 ns ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+s2_scaling_header='| Arm | Protocol | req_s | p50_us | p99_us | completed | failed | busy | client_cpu_s | server_cpu_s | wall_s | pinning | Unit and construction |'
+
+s2_oldshape_unit='req/s = requests * 1000 / elapsed_ms'
+s2_cg_ir_unit='Ir/request = Ir total / 200'
+s2_cg_alloc_unit='alloc Ir/request = alloc Ir / 200'
+s2_shared_unit='req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after'
+s2_stage_unit='400 requests, 1 pass, sample-rate 1; latency p50 as printed (us/ns); crossing mean values per request; client p50/p99 = bench-side observation; values recorded, never asserted'
+s2_canonical_unit='req/s = requests per second; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); interpreted canonical pair; base archive vs optimized worktree'
+s2_timing_unit='req/s = requests per second; p50/p99 = printed ns; ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity); native alternating paired round'
+s2_scaling_unit='p50_us = p50_ns / 1000; p99_us = p99_ns / 1000; req_s = cscale printed requests per second; client_cpu_s and server_cpu_s = CPU seconds; wall_s = measured wall window seconds; values recorded, never asserted'
+
+s2_subheadings='### Measured code state, host, topology, and cgroup construction
+### Exact commands and raw outputs
+### Final shared scaling rows — incomplete under issue #217
+### Final H1 old-shape and callgrind rows
+### Final H2 callgrind and stage attribution
+### Final client fast-path paired and scaling rows
+### Limitations, reference-instance status, and cadence'
+
+s2_section() {
+  awk -v h="$s2_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+s2_flat_section() {
+  s2_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s2_cmd_flat() {
+  s2_flat_section "$1" | sed 's/\\ / /g'
+}
+s2_count_exact() {
+  grep -cxF -- "$2" "$1" || true
+}
+s2_load_text_rows() {
+  s2_rows=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && s2_rows+=("$line")
+  done <<<"$1"
+}
+s2_parse_row() {
+  local row="$1"
+  row="${row#|}"
+  row="${row%|}"
+  s2_cells=()
+  IFS='|' read -r -a s2_cells <<<"$row"
+}
+s2_extract_table_text() {
+  printf '%s\n' "$1" | awk -v hdr="$2" -v want="${3:-1}" '
+    $0 == hdr { n++; if (n == want) { on=1; next } }
+    on && /^\|/ { print; next }
+    on { exit }
+  '
+}
+s2_is_separator_row() {
+  local row="$1" want_cols="$2" inner i cell
+  case "$row" in
+  \|*\|) ;;
+  *) return 1 ;;
+  esac
+  inner="${row#|}"
+  inner="${inner%|}"
+  s2_cells=()
+  IFS='|' read -r -a s2_cells <<<"$inner"
+  [ "${#s2_cells[@]}" -eq "$want_cols" ] || return 1
+  for ((i = 0; i < want_cols; i++)); do
+    cell="$(trim_cell "${s2_cells[$i]}")"
+    [[ $cell =~ ^:?-+:?$ ]] || return 1
+  done
+  return 0
+}
+
+s2_fact_needles() {
+  cat <<'S2_FACTS'
+sec1-heading@@@### Measured code state, host, topology, and cgroup construction
+code-state@@@Measured code state is `0537c9689093dd8d3f2acc62d62b2854545cb142` (production and bench code final)
+leanin-pin@@@LeanIn `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+docs-after@@@documentation edits follow measurement and do not change the bench binaries or production sources
+raw-untracked@@@raw outputs stay untracked under `bench/results/v2-final/`
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+nproc@@@host `nproc=32`/`nproc_all=32` and scope `nproc=4`
+cpu@@@CPU `AMD Ryzen 9 7950X3D 16-Core Processor`
+governor@@@CPU governor `performance`
+online-cpus@@@32 online CPUs `0-31`
+topology@@@1 socket/16 cores/2 threads per core/1 NUMA node
+cpus-allowed@@@`cpus_allowed_list=0-31`
+threads-env@@@`OMP_NUM_THREADS`/`LEAN_NUM_THREADS` are unset
+scope-command@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --
+memory-max@@@`memory.max=6442450944`
+cpu-max@@@`cpu.max=400000 100000`
+memory-swap@@@memory total 127907 MB, available 99863 MB at capture, swap 958/975 MB used
+shared-limitation@@@shared host and swap limitation
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+python-version@@@Python `3.14.7`
+h2load-version@@@h2load `nghttp2/1.70.0`
+valgrind-version@@@valgrind `3.27.1`
+taskset-version@@@taskset util-linux `2.42.4`
+cargo-version@@@cargo `1.98.0`
+rustc-version@@@rustc `1.98.1`
+sec2-heading@@@### Exact commands and raw outputs
+all-scope@@@All commands ran under the systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- scope.
+gate-exit@@@The full standard gate exited 0.
+contract-count@@@the 34-step contract runner
+raw-shared@@@bench/results/v2-final/shared-scaling
+raw-shared-rerun@@@bench/results/v2-final/shared-scaling-rerun
+raw-oldshape@@@bench/results/v2-final/h1-old-shape
+raw-h1cg@@@bench/results/v2-final/h1-callgrind
+raw-h1cg-before@@@bench/results/v2-final/h1-callgrind-before
+raw-h2cg@@@bench/results/v2-final/h2-callgrind
+raw-stage@@@bench/results/v2-final/stage
+raw-canonical@@@bench/results/v2-final/client-fastpath-canonical
+raw-timing@@@bench/results/v2-final/client-fastpath-timing-h2-streaming
+raw-cscaling@@@bench/results/v2-final/client-scaling
+log-gate@@@artifacts/V2/gate-run-0537c96.out
+log-contracts@@@artifacts/V2/run-contracts-0537c96.sh
+log-contracts-summary@@@artifacts/V2/contracts-0537c96-summary.log
+log-env@@@artifacts/V2/env-0537c96.txt
+log-shared@@@artifacts/V2/shared-scaling-0537c96.log
+log-shared-rerun@@@artifacts/V2/shared-scaling-rerun-0537c96.log
+log-stress@@@artifacts/V2/repro-single-queued-2-stress.log
+log-oldshape@@@artifacts/V2/h1-old-shape-0537c96.log
+log-h1cgbefore@@@artifacts/V2/h1-callgrind-before-0537c96.log
+log-h1cgfinal@@@artifacts/V2/h1-callgrind-final-0537c96.log
+log-h2cgstage@@@artifacts/V2/h2-callgrind-stage-0537c96.log
+log-canonical@@@artifacts/V2/client-fastpath-canonical-0537c96.log
+log-timing@@@artifacts/V2/client-fastpath-timing-0537c96.log
+log-cscaling@@@artifacts/V2/client-scaling-0537c96.log
+log-wrongcwd@@@The discarded wrong-cwd before-tree callgrind attempt is recorded in artifacts/V2/h1-callgrind-before-0537c96.wrong-cwd.log and is not used.
+sec3-heading@@@### Final shared scaling rows — incomplete under issue #217
+issue217@@@scidonia/sc-http-lean#217
+incomplete@@@The final shared-scaling run is incomplete under production finding #217
+no-source@@@No source edits were made.
+no-stability@@@no stability claim is made
+no-clean@@@no clean-pass claim is made
+no-medians@@@no complete 17-arm median table is presented
+first-run-context@@@The first run log is `artifacts/V2/shared-scaling-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling`.
+rerun-context@@@The rerun log is `artifacts/V2/shared-scaling-rerun-0537c96.log` and its raw output is under `bench/results/v2-final/shared-scaling-rerun`.
+stress-log@@@The stress reproduction log is `artifacts/V2/repro-single-queued-2-stress.log`.
+first-fail@@@h1-single-queued-buffered-2 exited 139 after stdin EOF
+first-port@@@(port 37743)
+stress-timeout@@@The stress reproduction timed out in round 3 with did not exit within 30s after stdin EOF.
+rerun-fail@@@The rerun failed h1-single-queued-buffered-2 with h2load completed zero requests.
+only-rerun@@@The bounded rerun was the only rerun and no further shared-scaling reruns were made.
+raw-10-files@@@the first-run raw directory has 10 files: the 9 completed rows plus the failed arm's h1-single-queued-buffered-2-r1.txt
+missing-arms1@@@h1-single-queued-buffered-2/4/8
+missing-arms2@@@h1-single-pinned-streaming-1
+missing-arms3@@@h2-carrier-group-pinned-streaming-inline-1/2/4/8
+no-final-rows@@@have no final-tree rows
+no-rounds23@@@no rounds 2/3 completed
+spread@@@The h1-single-queued-buffered-1 spread (70921.80 vs 9935.00 req/s) is recorded as a host/instability caveat, not a stability claim.
+sec4-heading@@@### Final H1 old-shape and callgrind rows
+before-tree@@@b6baef65a4f5a303dd19420b19807642d16de4d3
+before-leanin@@@LeanIn `v0.23.0` at commit `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`
+before-sctls@@@sc_tls `v0.7.0` at commit `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`
+all-errors@@@All 27 rows record `errors=0` in the raw log.
+rounding-note@@@The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+cg-requests@@@requests=200
+cg-path@@@path=/bench
+cg-server-cpu@@@server_cpu=2
+cg-client-cpu@@@client_cpu=3
+cg-pinning@@@pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-valgrind@@@valgrind_version=valgrind-3.27.1
+cg-instrumentation@@@callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-caveat@@@these are workstation development-loop baselines; values are recorded, never asserted
+cg-profile-after-shared@@@bench/results/v2-final/h1-callgrind/callgrind.h1-single-pinned-buffered.out
+cg-profile-after-compat@@@bench/results/v2-final/h1-callgrind/callgrind.h1-compat.out
+cg-profile-before-shared@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-shared.out
+cg-profile-before-compat@@@bench/results/v2-final/h1-callgrind-before/callgrind.h1-compat.out
+cg-ts-before-shared@@@2026-12-20T08:03:07Z
+cg-ts-before-compat@@@2026-12-20T08:03:14Z
+cg-ts-after-shared@@@2026-12-20T07:58:48Z
+cg-ts-after-compat@@@2026-12-20T07:58:53Z
+legacy-alias@@@The before arm label h1-shared is the legacy accepted alias of h1-single-pinned-buffered.
+delta-shared-ir@@@-7,090,395 Ir (-34.3%)
+delta-shared-irreq@@@-35,452.0 Ir/req (-34.3%)
+delta-shared-calls@@@-40,750 alloc calls (-26.5%)
+delta-shared-alloc-ir@@@-649,606 alloc Ir (-25.9%, -3,248.0 Ir/req)
+delta-compat-ir@@@-12,312,621 Ir (-37.9%)
+delta-compat-irreq@@@-61,563.1 Ir/req (-37.9%)
+delta-compat-calls@@@-98,857 alloc calls (-32.6%)
+delta-compat-alloc-ir@@@-1,562,070 alloc Ir (-33.1%, -7,810.3 Ir/req)
+delta-formula@@@Deltas are computed as (after - before) / before * 100%
+h1-limits-single@@@single loopback connection
+h1-limits-200@@@200 sequential requests
+h1-limits-pair@@@one before/after pair
+h1-limits-host@@@shared host
+h1-limits-never@@@values are recorded, never asserted
+h1-cadence@@@Re-measure when the H1 serving path, LeanIn pin, or bench-serving changes; no canonical claim is made.
+sec5-heading@@@### Final H2 callgrind and stage attribution
+h2cg-profile-inline@@@bench/results/v2-final/h2-callgrind/callgrind.h2-carrier-group-pinned-streaming-inline.out
+h2cg-profile-dispatch@@@bench/results/v2-final/h2-callgrind/callgrind.h2-carrier-group-pinned-streaming-dispatch-inline.out
+h2cg-ts-inline@@@2026-12-20T08:00:55Z
+h2cg-ts-dispatch@@@2026-12-20T08:01:04Z
+stage-files@@@bench/results/v2-final/stage/h2-carrier-group-pinned-streaming-dispatch-inline-pass1.dump
+stage-construction@@@400 requests, 1 pass, sample-rate 1
+no-h2-before-tree@@@no same-session before tree is recorded for H2
+h2-historical-preserved@@@the historical H2R and H2C paired sections are preserved
+h2-workstation@@@workstation development-loop rows with reference-instance pending
+sec6-heading@@@### Final client fast-path paired and scaling rows
+canonical-base@@@base revision 6d93a02c90156a0100655c9163800c4175270f0a
+canonical-optimized@@@optimized revision 0537c9689093dd8d3f2acc62d62b2854545cb142
+canonical-exec@@@execution=interpreted
+canonical-meta-keys@@@34 cfab-meta keys
+canonical-pair-rows@@@405 cfab-pair rows = 81 variants x 5 metrics (req_s, p50_ns, p99_ns, client_cpu_s, server_cpu_s)
+canonical-pinning@@@pinning=server=24;client=25-28
+canonical-load@@@load 5.25 -> 3.59
+canonical-binary@@@binary sha256 2f5cf92869b085a339fa27f8d4136284e4642e2bb289e906cf06389b17128eca on both trees
+canonical-range@@@req_s ratio_opt_over_base range 0.8740-1.6239
+canonical-unit-fact@@@ratio = optimized/base (ratio unit = multiplier (x); 1.000 = parity)
+timing-exec@@@execution=native
+timing-pair-rows@@@39 cfab-pair rows = 13 metrics x 3 alternating rounds
+timing-prov-base@@@native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6
+timing-prov-opt@@@native_provenance_optimized=a7f4b86be6e4b4eb5bce683179fc001f41c7cda0f9f674e083fcf203be9526de
+timing-bin-base@@@binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b
+timing-bin-opt@@@binary_sha256_optimized=d20ace9aae6499b6196c374ed8fe49b0d153d676fabf0a8c5d71ac622b701106
+timing-load@@@load 3.72 -> 5.12
+timing-stage1@@@Round 1 records h2_open_p50_ns 90562 -> 106664 (ratio 1.1778, ratio unit = multiplier (x)) and h2_pull_p50_ns 504899 -> 361479 (ratio 0.7159, ratio unit = multiplier (x)).
+cscale-rows@@@19 cscale rows
+cscale-arms@@@13 declared arms
+cscale-timestamp@@@timestamp=2026-12-20T08:12:13Z
+cscale-host@@@host=guanyin
+cscale-kernel@@@kernel=6.18.68
+cscale-nproc@@@nproc=4 and nproc_all=32
+cscale-model@@@CPU `AMD Ryzen 9 7950X3D 16-Core Processor`
+cscale-governor@@@cpu_governor=performance
+cscale-quota@@@cpu_quota=400000/100000
+cscale-pinning@@@pinning=none
+cscale-node@@@node_version=v24.21.0
+cscale-hyper@@@hyper 1.13.1 and tokio 1.54.2
+cscale-githead@@@git_head=0537c9689093dd8d3f2acc62d62b2854545cb142
+cscale-leanin@@@leanin_pin=v0.26.1
+cscale-sctls@@@sc_tls_pin=v0.8.0
+cscale-load@@@load 4.65 -> 3.97
+cscale-duplex@@@duplex_211=stable-lean-arms:lean-standalone,lean-client-n1,lean-client-n2,lean-originpool;refused:lean-client-n4,lean-client-n8;node-hyper-anchors-unaffected
+cscale-arms-note@@@The declared hyper arms are hyper-h1-multi-t4 and hyper-h2-multi-t4.
+cscale-row-status@@@All 19 rows have failed=0, busy=0, and pinning=none.
+sec7-heading@@@### Limitations, reference-instance status, and cadence
+reference-pending@@@The status is reference-instance-pending: no reference-instance rows are recorded or claimed, and no worker was leased, created, stopped, or deleted.
+canonical-pending@@@canonical rows remain pending outside this verification
+workstation-scope@@@all new rows are workstation development-loop rows under the shared host, swap, and load and the 6G/400% scope quota
+limitation-211@@@The #211 production duplex receive-cancellation race is unchanged, with stable-arm exemptions, no masking, and no retry-as-pass.
+limitation-214@@@The #214 dynlib flag drift is left for #216 unless the final gate fails.
+no-new-changes@@@no new feature, bench, or pin changes are included
+no-full-matrix@@@the full default client matrix was not run
+values-recorded@@@measured values are recorded, never asserted in bench drivers
+cadence-triggers@@@Re-measure when the H1 or H2 serving paths, the client facade, Pool, Exchange, or Http, the LeanIn pin or runtime, the bench/anchor/harness/peer scripts or construction, or the host, topology, or quota changes; a later reference-instance run replaces workstation rows only when recorded canonical rows exist.
+S2_FACTS
+}
+
+s2_command_needles() {
+  cat <<'S2_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+artifacts/V2/run-contracts-0537c96.sh
+bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling
+bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 --out bench/results/v2-final/shared-scaling-rerun
+bench/scripts/run-h1-old-shape.sh --out bench/results/v2-final/h1-old-shape
+TREE_BEFORE=/tmp/v2-h1-before.hVfrsj
+REPO="$PWD"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat')
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out "$REPO/bench/results/v2-final/h1-callgrind-before")
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --out bench/results/v2-final/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/v2-final/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/v2-final/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming --workers 1 --requests 400 --passes 1 --sample-rate 1 --out bench/results/v2-final/stage
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh canonical --arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone --workloads bodyless,small,upload,streaming,subscription,handshake --rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8 --server-cpus 24 --client-cpus 25-28 --out bench/results/v2-final/client-fastpath-canonical
+nix develop "path:$PWD" -c bash bench/scripts/run-client-fastpath-ab.sh timing --arm lean-standalone --protocol h2 --workload streaming --rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --max-connections default --m 8 --server-cpus 24 --client-cpus 25-28 --out bench/results/v2-final/client-fastpath-timing-h2-streaming
+nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --arms lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8,lean-standalone,lean-originpool,std-standalone,node-h1,node-h2,hyper-h1-single,hyper-h1-multi-t4,hyper-h2-single,hyper-h2-multi-t4 --protocols h1,h2 --workloads bodyless --concurrency 8 --warmup-seconds 0.2 --measure-seconds 0.8 --rounds 1 --out bench/results/v2-final/client-scaling
+S2_COMMANDS
+}
+
+s2_oldshape_meta_lines() {
+  cat <<'S2_META'
+oldshape-meta timestamp=2026-12-20T07:56:15Z
+oldshape-meta uname=Linux 6.18.68
+oldshape-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+oldshape-meta node_version=v24.21.0
+oldshape-meta nproc=4
+oldshape-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+oldshape-meta governor=performance
+oldshape-meta server_cpu=2
+oldshape-meta client_cpu=3
+oldshape-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+oldshape-meta duration_ms=5000
+oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta workloads=d1,p16,churn
+oldshape-meta connections=1,8,32
+oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+S2_META
+}
+
+s2_oldshape_rows() {
+  cat <<'S2_ROWS'
+h1-single-pinned-buffered|d1|1|180495|5000.4|36095.92
+h1-single-pinned-buffered|d1|8|428996|5002.9|85749.46
+h1-single-pinned-buffered|d1|32|442732|5005.1|88455.96
+h1-single-pinned-buffered|p16|1|359572|5001.4|71894.49
+h1-single-pinned-buffered|p16|8|597230|5003.5|119363.31
+h1-single-pinned-buffered|p16|32|640783|5011.5|127861.68
+h1-single-pinned-buffered|churn|1|50390|5000.1|10077.74
+h1-single-pinned-buffered|churn|8|84528|5000.5|16904.04
+h1-single-pinned-buffered|churn|32|89708|5001.1|17937.59
+h1-compat|d1|1|138986|5000.6|27793.98
+h1-compat|d1|8|151797|5001.5|30350.26
+h1-compat|d1|32|240017|5005.8|47948.21
+h1-compat|p16|1|203853|5004.0|40738.09
+h1-compat|p16|8|318921|5007.0|63694.52
+h1-compat|p16|32|366274|5013.0|73064.45
+h1-compat|churn|1|485|5010.0|96.81
+h1-compat|churn|8|3760|5004.1|751.38
+h1-compat|churn|32|12576|5013.0|2508.69
+node-h1|d1|1|246067|5000.0|49213.19
+node-h1|d1|8|427615|5000.5|85514.47
+node-h1|d1|32|454341|5005.1|90776.06
+node-h1|p16|1|564768|5000.5|112941.24
+node-h1|p16|8|566244|5003.9|113160.82
+node-h1|p16|32|549893|5011.2|109732.44
+node-h1|churn|1|48344|5000.2|9668.45
+node-h1|churn|8|46879|5000.6|9374.76
+node-h1|churn|32|75720|5001.0|15141.09
+S2_ROWS
+}
+
+s2_shared_first_rows() {
+  cat <<'S2_ROWS'
+h1-carrier-group-queued-buffered-1|98860.20|38us|71us|494301|5.680|4.685|8.17->7.91
+h1-carrier-group-queued-buffered-2|131960.00|27us|52us|659800|11.890|5.325|7.91->7.83
+h1-carrier-group-queued-buffered-4|143902.00|26us|41us|719510|15.160|5.310|7.83->7.69
+h1-carrier-group-queued-buffered-8|129320.80|29us|47us|646604|18.550|5.231|7.69->7.31
+h1-carrier-group-pinned-buffered-1|27064.80|146us|162us|135324|6.500|1.238|7.31->6.95
+h1-carrier-group-pinned-buffered-2|28121.00|139us|187us|140605|12.250|1.557|6.95->6.80
+h1-carrier-group-pinned-buffered-4|32215.20|113us|269us|161076|21.740|1.926|6.80->6.97
+h1-carrier-group-pinned-buffered-8|8220.80|332us|793us|41104|27.430|0.609|7.14->7.05
+h1-single-queued-buffered-1|70921.80|39us|87us|354609|8.040|3.233|7.05->6.80
+S2_ROWS
+}
+
+s2_shared_rerun_rows() {
+  cat <<'S2_ROWS'
+h1-carrier-group-queued-buffered-1|104611.40|37us|51us|523057|5.700|4.670|4.07->3.98
+h1-carrier-group-queued-buffered-2|148982.60|26us|32us|744913|12.110|5.404|3.98->4.31
+h1-carrier-group-queued-buffered-4|132769.80|29us|42us|663849|10.690|5.229|4.31->4.48
+h1-carrier-group-queued-buffered-8|143224.40|27us|40us|716122|15.150|5.341|4.48->4.60
+h1-carrier-group-pinned-buffered-1|26792.20|148us|161us|133961|6.500|1.200|4.60->4.44
+h1-carrier-group-pinned-buffered-2|28036.60|141us|179us|140183|12.140|1.616|4.44->4.40
+h1-carrier-group-pinned-buffered-4|27565.80|116us|316us|137829|21.700|1.611|4.40->4.89
+h1-carrier-group-pinned-buffered-8|10008.20|329us|592us|50041|26.410|0.760|4.89->5.30
+h1-single-queued-buffered-1|9935.00|79us|239us|49675|3.220|1.162|5.30->6.23
+S2_ROWS
+}
+
+s2_h1cg_rows() {
+  cat <<'S2_ROWS'
+h1-shared|before|20685351|103426.8|153752|2508858|12544.3
+h1-single-pinned-buffered|after|13594956|67974.8|113002|1859252|9296.3
+h1-compat|before|32455075|162275.4|303638|4720004|23600.0
+h1-compat|after|20142454|100712.3|204781|3157934|15789.7
+S2_ROWS
+}
+
+s2_h2cg_rows() {
+  cat <<'S2_ROWS'
+h2-carrier-group-pinned-streaming-inline|2026-12-20T08:00:55Z|65532519|327662.6|710935|11841433|59207.2|14053386 (21.4%)|32480294 (49.6%)|11841433 (18.1%)|3243335 (4.9%)|3914071 (6.0%)
+h2-carrier-group-pinned-streaming-dispatch-inline|2026-12-20T08:01:04Z|65765458|328827.3|713523|11881384|59406.9|14049657 (21.4%)|32595671 (49.6%)|11881384 (18.1%)|3284986 (5.0%)|3953760 (6.0%)
+S2_ROWS
+}
+
+s2_stage_rows() {
+  cat <<'S2_ROWS'
+h2-carrier-group-pinned-streaming-dispatch-inline|0.00 / 0.00 / 1.00|64.002|49.605|7.654|811|1.763|2.264|982|102.736|77.000|158.000
+h2-carrier-group-pinned-streaming-inline|0.00 / 0.00 / 1.00|59.924|46.018|7.485|792|1.774|2.274|982|81.114|73.000|143.000
+h2-carrier-group-pinned-streaming|4.00 / 6.00 / 1.00|72.929|51.659|8.656|2.706|6.402|501|1.583|128.374|134.000|304.000
+S2_ROWS
+}
+
+s2_canonical_rows() {
+  cat <<'S2_ROWS'
+lean-client-n1|h1|bodyless|default|1|8|none|881.250|1022.500|1.1603
+lean-client-n1|h1|bodyless|1|1|8|none|878.750|1001.250|1.1394
+lean-client-n1|h2|bodyless|default|8|8|none|605.000|630.000|1.0413
+lean-client-n1|h2|bodyless|default|8|64|none|461.250|427.500|0.9268
+lean-client-n4|h1|bodyless|default|1|8|none|2280.000|3236.250|1.4194
+lean-client-n4|h2|bodyless|default|8|8|none|1286.250|1573.750|1.2235
+lean-standalone|h1|bodyless|default|1|8|none|918.750|1005.000|1.0939
+S2_ROWS
+}
+
+s2_timing_rows() {
+  cat <<'S2_ROWS'
+1|1644.000|2081.500|1.2661|600994|472710|0.7865|662582|559245|0.8440
+2|1580.500|2051.000|1.2977|608689|473351|0.7777|905224|673984|0.7445
+3|1564.000|2087.000|1.3344|604231|469915|0.7777|1749632|541602|0.3096
+S2_ROWS
+}
+
+s2_scaling_rows() {
+  cat <<'S2_ROWS'
+lean-client-n1|h1|9726.250|818.238|969.817|7781|0|0|0.750|0.050|0.801|none
+lean-client-n1|h2|6518.750|1205.395|2134.875|5215|0|0|0.780|0.070|0.801|none
+lean-client-n2|h1|16421.250|482.078|578.181|13137|0|0|1.500|0.110|0.801|none
+lean-client-n2|h2|12750.000|615.893|999.654|10200|0|0|1.560|0.120|0.801|none
+lean-client-n4|h1|27167.500|289.942|534.327|21734|0|0|2.880|0.210|0.801|none
+lean-client-n4|h2|19313.750|409.159|752.242|15451|0|0|2.880|0.180|0.801|none
+lean-client-n8|h1|19922.500|228.115|403.318|15938|0|0|2.910|0.220|0.801|none
+lean-client-n8|h2|12780.000|381.336|823.158|10224|0|0|2.940|0.160|0.801|none
+lean-standalone|h1|9940.000|800.013|921.104|7952|0|0|0.760|0.050|0.801|none
+lean-standalone|h2|6600.000|1205.987|2053.941|5280|0|0|0.790|0.060|0.801|none
+lean-originpool|h1|9710.000|815.643|985.748|7768|0|0|0.760|0.050|0.801|none
+lean-originpool|h2|6606.250|1200.296|2068.079|5285|0|0|0.790|0.060|0.801|none
+std-standalone|h1|8111.250|121.442|32405.582|6489|0|0|1.370|0.050|0.801|none
+node-h1|h1|25522.500|292.858|530.510|20418|0|0|0.970|0.150|1.000|none
+node-h2|h2|68857.500|101.233|223.887|55086|0|0|1.510|0.430|1.000|none
+hyper-h1-single|h1|62876.250|122.583|170.174|50301|0|0|0.440|0.390|1.000|none
+hyper-h1-multi-t4|h1|158717.500|43.342|136.600|126974|0|0|1.440|1.100|1.001|none
+hyper-h2-single|h2|165463.750|47.390|82.998|132371|0|0|0.800|1.390|1.001|none
+hyper-h2-multi-t4|h2|168057.500|31.560|72.568|134446|0|0|2.160|1.780|1.029|none
+S2_ROWS
+}
+s2_check_headings() {
+  local path="$1" bad=0 count prev_line new_line hist_line repro_line intro marker_count section
+  local prev_sub=0 sub sub_count sub_line
+  count="$(s2_count_exact "$path" "$s2_heading")"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s2: final v0.26.0 verification heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$s2_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$s2_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$s2_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$s2_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-s2: required headings missing for line order (Client scaling, final verification, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-s2: heading line order invalid (Client scaling %s, final verification %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  section="$(s2_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL headings-s2: final v0.26.0 verification section is empty or missing\n' >&2
+    bad=1
+  else
+    while IFS= read -r sub; do
+      [ -z "$sub" ] && continue
+      sub_count="$(printf '%s\n' "$section" | grep -cxF -- "$sub" || true)"
+      if [ "${sub_count:-0}" -ne 1 ]; then
+        printf 'FAIL headings-s2: subsection heading %s appears %s times in section, expected exactly 1\n' "$sub" "${sub_count:-0}" >&2
+        bad=1
+      fi
+      sub_line="$(printf '%s\n' "$section" | awk -v h="$sub" '$0 == h {print NR; exit}')"
+      if [ -n "$sub_line" ]; then
+        if [ "$sub_line" -le "$prev_sub" ]; then
+          printf 'FAIL headings-s2: subsection heading %s out of recorded order\n' "$sub" >&2
+          bad=1
+        fi
+        prev_sub="$sub_line"
+      fi
+    done <<<"$s2_subheadings"
+  fi
+  intro="$(awk '/^## /{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if ! printf '%s' "$intro" | grep -qF -- "$s2_intro_pointer"; then
+    printf 'FAIL headings-s2: new intro pointer sentence missing or altered\n' >&2
+    bad=1
+  fi
+  if ! printf '%s' "$intro" | grep -qF -- "$s2_c3_sentence"; then
+    printf 'FAIL headings-s2: existing C3 client fast-path intro sentence missing or altered\n' >&2
+    bad=1
+  fi
+  marker_count="$(grep -cF -- "$s2_c3_marker" "$path" || true)"
+  if [ "${marker_count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s2: C3 marker sentence appears on %s lines, expected exactly 1\n' "${marker_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+s2_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(s2_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-s2: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(s2_fact_needles)"
+  return "$bad"
+}
+
+s2_check_commands() {
+  local path="$1" flat bad=0 needle
+  flat="$(s2_cmd_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL commands-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-s2: missing recorded command or path: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(s2_command_needles)"
+  return "$bad"
+}
+
+s2_validate_shared_tables() {
+  local section="$1" bad=0 hcount idx
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_shared_header" || true)"
+  if [ "${hcount:-0}" -ne 2 ]; then
+    printf 'FAIL tables-s2: shared-scaling table header appears %s times, expected 2\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  local table expected_rows expected_text
+  local -a row_lines=() exp_lines=()
+  local i j data_count unit_cell row arm_cell cell
+  for idx in 1 2; do
+    table="$(s2_extract_table_text "$section" "$s2_shared_header" "$idx")"
+    s2_load_text_rows "$table"
+    row_lines=("${s2_rows[@]}")
+    if [ "${#row_lines[@]}" -lt 2 ]; then
+      printf 'FAIL tables-s2: shared-scaling table %d body missing after header\n' "$idx" >&2
+      bad=1
+      continue
+    fi
+    if ! s2_is_separator_row "${row_lines[0]}" 9; then
+      printf 'FAIL tables-s2: shared-scaling table %d has malformed separator row\n' "$idx" >&2
+      bad=1
+    fi
+    data_count=$((${#row_lines[@]} - 1))
+    if [ "$data_count" -ne 9 ]; then
+      printf 'FAIL tables-s2: shared-scaling table %d has %d data rows, expected 9\n' "$idx" "$data_count" >&2
+      bad=1
+    fi
+    if [ "$idx" -eq 1 ]; then
+      expected_text="$(s2_shared_first_rows)"
+    else
+      expected_text="$(s2_shared_rerun_rows)"
+    fi
+    s2_load_text_rows "$expected_text"
+    exp_lines=("${s2_rows[@]}")
+    for ((i = 0; i < data_count; i++)); do
+      s2_parse_row "${row_lines[$((i + 1))]}"
+      if [ "${#s2_cells[@]}" -ne 9 ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d row %d has %d cells, expected 9\n' "$idx" "$((i + 1))" "${#s2_cells[@]}" >&2
+        bad=1
+        continue
+      fi
+      if [ "$i" -ge "${#exp_lines[@]}" ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d has extra row %d\n' "$idx" "$((i + 1))" >&2
+        bad=1
+        continue
+      fi
+      IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+      arm_cell="$(trim_cell "${s2_cells[0]}")"
+      arm_cell="$(printf '%s' "$arm_cell" | tr -d '`')"
+      if [ "$arm_cell" != "${exp_fields[0]}" ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d row %d arm %s, expected %s\n' "$idx" "$((i + 1))" "$arm_cell" "${exp_fields[0]}" >&2
+        bad=1
+      fi
+      for j in 1 2 3 4 5 6 7; do
+        cell="$(trim_cell "${s2_cells[$j]}")"
+        if [ "$cell" != "${exp_fields[$j]}" ]; then
+          printf 'FAIL tables-s2: shared-scaling table %d row %d cell %d is %s, expected %s\n' "$idx" "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+          bad=1
+        fi
+      done
+      unit_cell="$(trim_cell "${s2_cells[8]}")"
+      if [ "$unit_cell" != "$s2_shared_unit" ]; then
+        printf 'FAIL tables-s2: shared-scaling table %d row %d unit/construction cell differs from recorded text\n' "$idx" "$((i + 1))" >&2
+        bad=1
+      fi
+    done
+  done
+  return "$bad"
+}
+
+s2_validate_oldshape_meta() {
+  local section="$1" actual expected bad=0 count
+  actual="$(printf '%s\n' "$section" | grep '^oldshape-meta ' || true)"
+  expected="$(s2_oldshape_meta_lines)"
+  if [ "$actual" != "$expected" ]; then
+    count="$(printf '%s\n' "$actual" | grep -c . || true)"
+    printf 'FAIL tables-s2: oldshape-meta block differs from the 15 recorded lines (found %s lines)\n' "${count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+s2_validate_oldshape_table() {
+  local section="$1" bad=0 hcount table data_count i j cell arm_cell
+  local -a row_lines=() exp_lines=() exp_fields=()
+  local requests_val elapsed_val req_s_val
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_oldshape_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H1 old-shape table header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_oldshape_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H1 old-shape table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 7; then
+    printf 'FAIL tables-s2: H1 old-shape table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 27 ]; then
+    printf 'FAIL tables-s2: H1 old-shape table has %d data rows, expected 27\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_oldshape_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 7 ]; then
+      printf 'FAIL tables-s2: H1 old-shape row %d has %d cells, expected 7\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H1 old-shape has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm_cell="$(trim_cell "${s2_cells[0]}")"
+    arm_cell="$(printf '%s' "$arm_cell" | tr -d '`')"
+    if [ "$arm_cell" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H1 old-shape row %d arm %s, expected %s\n' "$((i + 1))" "$arm_cell" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: H1 old-shape row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[6]}")"
+    if [ "$cell" != "$s2_oldshape_unit" ]; then
+      printf 'FAIL tables-s2: H1 old-shape row %d unit/construction cell is %s, expected %s\n' "$((i + 1))" "$cell" "$s2_oldshape_unit" >&2
+      bad=1
+    fi
+    requests_val="$(trim_cell "${s2_cells[3]}")"
+    elapsed_val="$(trim_cell "${s2_cells[4]}")"
+    req_s_val="$(trim_cell "${s2_cells[5]}")"
+    if [[ $requests_val =~ ^[0-9]+$ && $elapsed_val =~ ^[0-9]+(\.[0-9]+)?$ && $req_s_val =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v req_s="$req_s_val" -v requests="$requests_val" -v elapsed_ms="$elapsed_val" 'BEGIN { if (requests == 0 || elapsed_ms <= 0.05) exit 1; lo = requests * 1000 / (elapsed_ms + 0.05) - 0.0051; hi = requests * 1000 / (elapsed_ms - 0.05) + 0.0051; exit (req_s >= lo && req_s <= hi ? 0 : 1) }'; then
+        printf 'FAIL tables-s2: H1 old-shape row %d req_s %s outside rounding-aware interval (requests=%s elapsed_ms=%s)\n' "$((i + 1))" "$req_s_val" "$requests_val" "$elapsed_val" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s2: H1 old-shape row %d ratio fields not numeric (requests=%s elapsed_ms=%s req_s=%s)\n' "$((i + 1))" "$requests_val" "$elapsed_val" "$req_s_val" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_validate_h1cg_summary() {
+  local section="$1" bad=0 hcount table data_count i j cell arm side side_kind version
+  local -a row_lines=() exp_lines=() exp_fields=()
+  local num joined ir_total ir_req alloc_ir alloc_req ir_cell alloc_cell
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_h1cg_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H1 callgrind summary header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_h1cg_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H1 callgrind summary table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 9; then
+    printf 'FAIL tables-s2: H1 callgrind summary has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 4 ]; then
+    printf 'FAIL tables-s2: H1 callgrind summary has %d data rows, expected 4\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_h1cg_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 9 ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d has %d cells, expected 9\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    side="$(trim_cell "${s2_cells[1]}")"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    side_kind="${exp_fields[1]}"
+    if [ "$side_kind" = "before" ]; then
+      version='v0.23.0'
+    else
+      version='v0.26.1'
+    fi
+    case "$side" in
+    *"$side_kind"*"$version"*) ;;
+    *)
+      printf 'FAIL tables-s2: H1 callgrind summary row %d side %s, expected %s %s\n' "$((i + 1))" "$side" "$side_kind" "$version" >&2
+      bad=1
+      ;;
+    esac
+    joined="$arm|$side_kind"
+    for j in 2 3 4 5 6; do
+      num="$(trim_cell "${s2_cells[$j]}")"
+      num="${num//,/}"
+      joined="$joined|$num"
+    done
+    if [ "$joined" != "${exp_lines[$i]//,/}" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d is %s, expected %s\n' "$((i + 1))" "$joined" "${exp_lines[$i]}" >&2
+      bad=1
+    fi
+    ir_cell="$(trim_cell "${s2_cells[7]}")"
+    alloc_cell="$(trim_cell "${s2_cells[8]}")"
+    if [ "$ir_cell" != "$s2_cg_ir_unit" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$ir_cell" "$s2_cg_ir_unit" >&2
+      bad=1
+    fi
+    if [ "$alloc_cell" != "$s2_cg_alloc_unit" ]; then
+      printf 'FAIL tables-s2: H1 callgrind summary row %d alloc Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$alloc_cell" "$s2_cg_alloc_unit" >&2
+      bad=1
+    fi
+    ir_total="$(trim_cell "${s2_cells[2]}")"
+    ir_total="${ir_total//,/}"
+    ir_req="$(trim_cell "${s2_cells[3]}")"
+    ir_req="${ir_req//,/}"
+    alloc_ir="$(trim_cell "${s2_cells[5]}")"
+    alloc_ir="${alloc_ir//,/}"
+    alloc_req="$(trim_cell "${s2_cells[6]}")"
+    alloc_req="${alloc_req//,/}"
+    if [[ $ir_total =~ ^[0-9]+$ && $ir_req =~ ^[0-9]+(\.[0-9]+)?$ && $alloc_ir =~ ^[0-9]+$ && $alloc_req =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      if ! awk -v ir_req="$ir_req" -v ir_total="$ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s2: H1 callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051\n' "$((i + 1))" "$ir_req" >&2
+        bad=1
+      fi
+      if ! awk -v alloc_req="$alloc_req" -v alloc_ir="$alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+        printf 'FAIL tables-s2: H1 callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051\n' "$((i + 1))" "$alloc_req" >&2
+        bad=1
+      fi
+    else
+      printf 'FAIL tables-s2: H1 callgrind summary row %d ratio fields not numeric\n' "$((i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_validate_h2cg_summary() {
+  local section="$1" bad=0 hcount table data_count i j cell arm
+  local -a row_lines=() exp_lines=() exp_fields=()
+  local ir_total ir_req alloc_ir alloc_req ir_cell alloc_cell
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_h2cg_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H2 callgrind summary header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_h2cg_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H2 callgrind summary table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 14; then
+    printf 'FAIL tables-s2: H2 callgrind summary has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 2 ]; then
+    printf 'FAIL tables-s2: H2 callgrind summary has %d data rows, expected 2\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_h2cg_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 14 ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d has %d cells, expected 14\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5 6 7 8 9 10 11; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      cell="${cell//,/}"
+      if [ "$cell" != "${exp_fields[$j]//,/}" ]; then
+        printf 'FAIL tables-s2: H2 callgrind summary row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    ir_cell="$(trim_cell "${s2_cells[12]}")"
+    alloc_cell="$(trim_cell "${s2_cells[13]}")"
+    if [ "$ir_cell" != "$s2_cg_ir_unit" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$ir_cell" "$s2_cg_ir_unit" >&2
+      bad=1
+    fi
+    if [ "$alloc_cell" != "$s2_cg_alloc_unit" ]; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d alloc Ir/req unit cell is %s, expected %s\n' "$((i + 1))" "$alloc_cell" "$s2_cg_alloc_unit" >&2
+      bad=1
+    fi
+    ir_total="$(trim_cell "${s2_cells[2]}")"
+    ir_total="${ir_total//,/}"
+    ir_req="$(trim_cell "${s2_cells[3]}")"
+    ir_req="${ir_req//,/}"
+    alloc_ir="$(trim_cell "${s2_cells[5]}")"
+    alloc_ir="${alloc_ir//,/}"
+    alloc_req="$(trim_cell "${s2_cells[6]}")"
+    alloc_req="${alloc_req//,/}"
+    if ! awk -v ir_req="$ir_req" -v ir_total="$ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051\n' "$((i + 1))" "$ir_req" >&2
+      bad=1
+    fi
+    if ! awk -v alloc_req="$alloc_req" -v alloc_ir="$alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+      printf 'FAIL tables-s2: H2 callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051\n' "$((i + 1))" "$alloc_req" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_validate_stage_table() {
+  local section="$1" bad=0 hcount table data_count i j cell mode
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_stage_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: H2 stage attribution header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_stage_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: H2 stage attribution table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 13; then
+    printf 'FAIL tables-s2: H2 stage attribution table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 3 ]; then
+    printf 'FAIL tables-s2: H2 stage attribution table has %d data rows, expected 3\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_stage_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 13 ]; then
+      printf 'FAIL tables-s2: H2 stage attribution row %d has %d cells, expected 13\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: H2 stage attribution has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    mode="$(trim_cell "${s2_cells[0]}")"
+    mode="$(printf '%s' "$mode" | tr -d '`')"
+    if [ "$mode" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: H2 stage attribution row %d mode %s, expected %s\n' "$((i + 1))" "$mode" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5 6 7 8 9 10 11; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: H2 stage attribution row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[12]}")"
+    if [ "$cell" != "$s2_stage_unit" ]; then
+      printf 'FAIL tables-s2: H2 stage attribution row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_check_ratio_relation() {
+  local label="$1" base="$2" optimized="$3" ratio="$4"
+  if [[ $base =~ ^[0-9]+(\.[0-9]+)?$ && $optimized =~ ^[0-9]+(\.[0-9]+)?$ && $ratio =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    if ! awk -v b="$base" -v o="$optimized" -v r="$ratio" 'BEGIN { if (b <= 0) exit 1; diff = r - o / b; if (diff < 0) diff = -diff; exit (diff <= 0.000051 ? 0 : 1) }'; then
+      printf 'FAIL tables-s2: %s ratio %s violates abs(ratio - optimized/base) <= 0.000051\n' "$label" "$ratio" >&2
+      return 1
+    fi
+  else
+    printf 'FAIL tables-s2: %s ratio operands not numeric (base=%s optimized=%s ratio=%s)\n' "$label" "$base" "$optimized" "$ratio" >&2
+    return 1
+  fi
+  return 0
+}
+
+s2_validate_canonical_table() {
+  local section="$1" bad=0 hcount table data_count i j cell arm
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_canonical_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: client fast-path canonical representative header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_canonical_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: client fast-path canonical table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 11; then
+    printf 'FAIL tables-s2: client fast-path canonical table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 7 ]; then
+    printf 'FAIL tables-s2: client fast-path canonical table has %d data rows, expected 7\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_canonical_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 11 ]; then
+      printf 'FAIL tables-s2: client fast-path canonical row %d has %d cells, expected 11\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: client fast-path canonical has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: client fast-path canonical row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    for j in 1 2 3 4 5 6 7 8 9; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: client fast-path canonical row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[10]}")"
+    if [ "$cell" != "$s2_canonical_unit" ]; then
+      printf 'FAIL tables-s2: client fast-path canonical row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+    s2_check_ratio_relation "client fast-path canonical row $((i + 1))" \
+      "$(trim_cell "${s2_cells[7]}")" "$(trim_cell "${s2_cells[8]}")" "$(trim_cell "${s2_cells[9]}")" || bad=1
+  done
+  return "$bad"
+}
+
+s2_validate_timing_table() {
+  local section="$1" bad=0 hcount table data_count i j cell
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_timing_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: client fast-path timing header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_timing_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: client fast-path timing table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 11; then
+    printf 'FAIL tables-s2: client fast-path timing table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 3 ]; then
+    printf 'FAIL tables-s2: client fast-path timing table has %d data rows, expected 3\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_timing_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 11 ]; then
+      printf 'FAIL tables-s2: client fast-path timing row %d has %d cells, expected 11\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: client fast-path timing has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    for j in 0 1 2 3 4 5 6 7 8 9; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      cell="$(printf '%s' "$cell" | tr -d '`')"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: client fast-path timing row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[10]}")"
+    if [ "$cell" != "$s2_timing_unit" ]; then
+      printf 'FAIL tables-s2: client fast-path timing row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+    s2_check_ratio_relation "client fast-path timing row $((i + 1)) req/s" \
+      "$(trim_cell "${s2_cells[1]}")" "$(trim_cell "${s2_cells[2]}")" "$(trim_cell "${s2_cells[3]}")" || bad=1
+    s2_check_ratio_relation "client fast-path timing row $((i + 1)) p50" \
+      "$(trim_cell "${s2_cells[4]}")" "$(trim_cell "${s2_cells[5]}")" "$(trim_cell "${s2_cells[6]}")" || bad=1
+    s2_check_ratio_relation "client fast-path timing row $((i + 1)) p99" \
+      "$(trim_cell "${s2_cells[7]}")" "$(trim_cell "${s2_cells[8]}")" "$(trim_cell "${s2_cells[9]}")" || bad=1
+  done
+  return "$bad"
+}
+
+s2_validate_scaling_table() {
+  local section="$1" bad=0 hcount table data_count i j cell arm proto
+  local -a row_lines=() exp_lines=() exp_fields=()
+  hcount="$(printf '%s\n' "$section" | grep -cxF -- "$s2_scaling_header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s2: client scaling table header appears %s times, expected exactly 1\n' "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(s2_extract_table_text "$section" "$s2_scaling_header" 1)"
+  s2_load_text_rows "$table"
+  row_lines=("${s2_rows[@]}")
+  if [ "${#row_lines[@]}" -lt 2 ]; then
+    printf 'FAIL tables-s2: client scaling table body missing after header\n' >&2
+    return 1
+  fi
+  if ! s2_is_separator_row "${row_lines[0]}" 13; then
+    printf 'FAIL tables-s2: client scaling table has malformed separator row\n' >&2
+    bad=1
+  fi
+  data_count=$((${#row_lines[@]} - 1))
+  if [ "$data_count" -ne 19 ]; then
+    printf 'FAIL tables-s2: client scaling table has %d data rows, expected 19\n' "$data_count" >&2
+    bad=1
+  fi
+  s2_load_text_rows "$(s2_scaling_rows)"
+  exp_lines=("${s2_rows[@]}")
+  for ((i = 0; i < data_count; i++)); do
+    s2_parse_row "${row_lines[$((i + 1))]}"
+    if [ "${#s2_cells[@]}" -ne 13 ]; then
+      printf 'FAIL tables-s2: client scaling row %d has %d cells, expected 13\n' "$((i + 1))" "${#s2_cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    if [ "$i" -ge "${#exp_lines[@]}" ]; then
+      printf 'FAIL tables-s2: client scaling table has extra row %d\n' "$((i + 1))" >&2
+      bad=1
+      continue
+    fi
+    IFS='|' read -r -a exp_fields <<<"${exp_lines[$i]}"
+    arm="$(trim_cell "${s2_cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    proto="$(trim_cell "${s2_cells[1]}")"
+    proto="$(printf '%s' "$proto" | tr -d '`')"
+    if [ "$arm" != "${exp_fields[0]}" ]; then
+      printf 'FAIL tables-s2: client scaling row %d arm %s, expected %s\n' "$((i + 1))" "$arm" "${exp_fields[0]}" >&2
+      bad=1
+    fi
+    if [ "$proto" != "${exp_fields[1]}" ]; then
+      printf 'FAIL tables-s2: client scaling row %d protocol %s, expected %s\n' "$((i + 1))" "$proto" "${exp_fields[1]}" >&2
+      bad=1
+    fi
+    for j in 2 3 4 5 6 7 8 9 10 11; do
+      cell="$(trim_cell "${s2_cells[$j]}")"
+      if [ "$cell" != "${exp_fields[$j]}" ]; then
+        printf 'FAIL tables-s2: client scaling row %d cell %d is %s, expected %s\n' "$((i + 1))" "$((j + 1))" "$cell" "${exp_fields[$j]}" >&2
+        bad=1
+      fi
+    done
+    cell="$(trim_cell "${s2_cells[12]}")"
+    if [ "$cell" != "$s2_scaling_unit" ]; then
+      printf 'FAIL tables-s2: client scaling row %d unit/construction cell differs from recorded text\n' "$((i + 1))" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+s2_check_tables() {
+  local path="$1" section bad=0
+  section="$(s2_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL tables-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  s2_validate_oldshape_meta "$section" || bad=1
+  s2_validate_oldshape_table "$section" || bad=1
+  s2_validate_shared_tables "$section" || bad=1
+  s2_validate_h1cg_summary "$section" || bad=1
+  s2_validate_h2cg_summary "$section" || bad=1
+  s2_validate_stage_table "$section" || bad=1
+  s2_validate_canonical_table "$section" || bad=1
+  s2_validate_timing_table "$section" || bad=1
+  s2_validate_scaling_table "$section" || bad=1
+  return "$bad"
+}
+
+s2_check_stale_guards() {
+  local path="$1" bad=0 historical_heading count line
+  if grep -qF -- 'all seven HTTP bench-serving modes' "$path"; then
+    printf 'FAIL stale-s2: stale current-prose phrase "all seven HTTP bench-serving modes" is still present\n' >&2
+    bad=1
+  fi
+  if ! grep -qF -- 'all thirteen HTTP bench-serving modes' "$path"; then
+    printf 'FAIL stale-s2: required current-prose phrase "all thirteen HTTP bench-serving modes" is missing\n' >&2
+    bad=1
+  fi
+  if grep -qF -- 'all 16 arms' "$path"; then
+    printf 'FAIL stale-s2: stale current-prose phrase "all 16 arms" is still present\n' >&2
+    bad=1
+  fi
+  if ! grep -qF -- 'all twenty arms' "$path"; then
+    printf 'FAIL stale-s2: required current-prose phrase "all twenty arms" is missing\n' >&2
+    bad=1
+  fi
+  historical_heading='### Superseded 16-arm serving matrix (2026-12-18T13:06:31Z)'
+  count="$(grep -cxF -- "$historical_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL stale-s2: historical heading "%s" appears %s times, expected exactly 1\n' "$historical_heading" "${count:-0}" >&2
+    bad=1
+  fi
+  count="$(grep -cxF -- '### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)' "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL stale-s2: historical heading "### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)" appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if ! grep -qF -- "$line" "$path"; then
+      printf 'FAIL stale-s2: historical line missing or altered: %s\n' "$line" >&2
+      bad=1
+    fi
+  done <<'S2_HIST_LINES'
+This run replaces the 2026-12-18 16-arm serving-matrix run;
+the superseded 16-arm and 9-arm tables are retained below as recorded
+superseded first by the 16-arm run of
+ran the fifteen arms below in two interleaved rounds
+its raw rounds are the sixteen-arm matrix on the machine-line bytes.
+S2_HIST_LINES
+  return "$bad"
+}
+
+s2_guard_section_process_vocab() {
+  s2_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+s2_guard_section_local_path() {
+  s2_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+s2_guard_section_escape() {
+  s2_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+s2_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(s2_section "$path")" ]; then
+    printf 'FAIL guards-s2: final v0.26.0 verification section missing or empty\n' >&2
+    return 1
+  fi
+  if s2_guard_section_process_vocab "$path"; then
+    printf 'FAIL guards-s2: process or plan vocabulary in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_local_path "$path"; then
+    printf 'FAIL guards-s2: machine-local path in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  if s2_guard_section_escape "$path"; then
+    printf 'FAIL guards-s2: escape artifact in final v0.26.0 verification section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s2_emit_delim() {
+  local n="$1" i
+  printf '|'
+  for ((i = 0; i < n; i++)); do
+    printf ' --- |'
+  done
+  printf '\n'
+}
+s2_emit_simple_table() {
+  local header="$1" cols="$2" rows_text="$3" trailing_units="$4"
+  local -a rows=() units=()
+  local r u line
+  s2_load_text_rows "$rows_text"
+  rows=("${s2_rows[@]}")
+  IFS='|' read -r -a units <<<"$trailing_units"
+  printf '%s\n' "$header"
+  s2_emit_delim "$cols"
+  for r in "${rows[@]}"; do
+    line="$r"
+    for u in "${units[@]}"; do
+      line="$line|$u"
+    done
+    printf '| %s |\n' "$(printf '%s' "$line" | sed 's/|/ | /g')"
+  done
+}
+s2_emit_clean_fixture() {
+  local line needle side_cell
+  local -a fields=()
+  cat <<'S2_CLEAN_INTRO'
+# Performance
+
+Synthetic clean fixture for the final v0.26.0 verification section.
+S2_CLEAN_INTRO
+  printf '%s\n' "$s2_c3_sentence"
+  printf '%s\n\n' "$s2_intro_pointer"
+  cat <<'S2_CLEAN_REFS'
+## Construction
+
+## Client scaling and cluster anchors (LeanIn v0.26.1)
+
+all thirteen HTTP bench-serving modes
+all twenty arms
+This run replaces the 2026-12-18 16-arm serving-matrix run;
+the superseded 16-arm and 9-arm tables are retained below as recorded
+superseded first by the 16-arm run of
+ran the fifteen arms below in two interleaved rounds
+its raw rounds are the sixteen-arm matrix on the machine-line bytes.
+### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)
+### Superseded 16-arm serving matrix (2026-12-18T13:06:31Z)
+
+S2_CLEAN_REFS
+  printf '%s\n\n' "$s2_heading"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    printf '%s\n\n' "$line"
+  done <<<"$s2_subheadings"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    needle="${line#*@@@}"
+    case "$needle" in
+    '### '*) continue ;;
+    esac
+    printf '%s\n' "$needle"
+  done <<<"$(s2_fact_needles)"
+  printf '\n'
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    printf '%s\n' "$line"
+  done <<<"$(s2_command_needles)"
+  printf '\n'
+  s2_oldshape_meta_lines
+  printf '\n'
+  s2_emit_simple_table "$s2_shared_header" 9 "$(s2_shared_first_rows)" "$s2_shared_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_shared_header" 9 "$(s2_shared_rerun_rows)" "$s2_shared_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_oldshape_header" 7 "$(s2_oldshape_rows)" "$s2_oldshape_unit"
+  printf '\n'
+  printf '%s\n' "$s2_h1cg_header"
+  s2_emit_delim 9
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    IFS='|' read -r -a fields <<<"$line"
+    if [ "${fields[1]}" = "before" ]; then
+      side_cell='before (v0.23.0)'
+    else
+      side_cell='after (v0.26.1)'
+    fi
+    printf '| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+      "${fields[0]}" "$side_cell" "${fields[2]}" "${fields[3]}" "${fields[4]}" \
+      "${fields[5]}" "${fields[6]}" "$s2_cg_ir_unit" "$s2_cg_alloc_unit"
+  done <<<"$(s2_h1cg_rows)"
+  printf '\n'
+  s2_emit_simple_table "$s2_h2cg_header" 14 "$(s2_h2cg_rows)" "$s2_cg_ir_unit|$s2_cg_alloc_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_stage_header" 13 "$(s2_stage_rows)" "$s2_stage_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_canonical_header" 11 "$(s2_canonical_rows)" "$s2_canonical_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_timing_header" 11 "$(s2_timing_rows)" "$s2_timing_unit"
+  printf '\n'
+  s2_emit_simple_table "$s2_scaling_header" 13 "$(s2_scaling_rows)" "$s2_scaling_unit"
+  printf '\n## Historical benchmark naming\n\nHistorical.\n\n## Reproducing\n\nReproduce.\n'
+}
+
+s2_control_tmp="$(mktemp -d)"
+s2_control_clean="$s2_control_tmp/clean.md"
+s2_control_fail=0
+s2_emit_clean_fixture >"$s2_control_clean"
+s2_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-s2: %s detector result unexpected\n' "$name" >&2
+    s2_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s2: %s\n' "$name"
+}
+s2_control_check clean-headings s2_check_headings "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-facts s2_check_facts "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-commands s2_check_commands "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-tables s2_check_tables "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-stale-guards s2_check_stale_guards "$s2_control_clean" "$s2_control_clean" clean-pass
+s2_control_check clean-guards s2_check_guards "$s2_control_clean" "$s2_control_clean" clean-pass
+
+awk -v h="$s2_heading" '$0 == h {next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-missing-heading.md"
+s2_control_check missing-heading s2_check_headings "$s2_control_tmp/dirty-missing-heading.md" "$s2_control_clean" dirty-fail
+awk -v prev="$s2_prev_heading" -v new="$s2_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-order-heading.md"
+s2_control_check wrong-heading-order s2_check_headings "$s2_control_tmp/dirty-order-heading.md" "$s2_control_clean" dirty-fail
+awk -v s="$s2_intro_pointer" '$0 == s {next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-intro.md"
+s2_control_check missing-intro-pointer s2_check_headings "$s2_control_tmp/dirty-intro.md" "$s2_control_clean" dirty-fail
+awk -v s="$s2_c3_sentence" '$0 == s {next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-c3.md"
+s2_control_check missing-c3-marker s2_check_headings "$s2_control_tmp/dirty-c3.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"production and bench code final") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-fact.md"
+s2_control_check missing-new-fact s2_check_facts "$s2_control_tmp/dirty-fact.md" "$s2_control_clean" dirty-fail
+sed 's/9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87/ffffffffffffffffffffffffffffffffffffffff/g' "$s2_control_clean" >"$s2_control_tmp/dirty-pin.md"
+s2_control_check altered-measured-pin s2_check_facts "$s2_control_tmp/dirty-pin.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"scidonia/sc-http-lean#217") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-217.md"
+s2_control_check missing-217-disclosure s2_check_facts "$s2_control_tmp/dirty-217.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"reference-instance-pending") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-refpending.md"
+s2_control_check missing-reference-pending s2_check_facts "$s2_control_tmp/dirty-refpending.md" "$s2_control_clean" dirty-fail
+sed 's#bench/scripts/run-client-scaling.sh --arms#bench/scripts/removed.sh --arms#' "$s2_control_clean" >"$s2_control_tmp/dirty-command.md"
+s2_control_check missing-recorded-command s2_check_commands "$s2_control_tmp/dirty-command.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"98860.20") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-row-count.md"
+s2_control_check wrong-shared-row-count s2_check_tables "$s2_control_tmp/dirty-row-count.md" "$s2_control_clean" dirty-fail
+sed 's#req/s = h2load printed requests/s over the 5 s measured window excluding 2 s warmup; p50/p99 = h2load printed latency; server_cpu_s = server process /proc/<pid>/stat utime+stime seconds; client_cpu_s = h2load invocation user+system time reported by bash time; load = first /proc/loadavg field before -> after#synthetic unit#' "$s2_control_clean" >"$s2_control_tmp/dirty-unit-cell.md"
+s2_control_check wrong-shared-unit-cell s2_check_tables "$s2_control_tmp/dirty-unit-cell.md" "$s2_control_clean" dirty-fail
+sed 's#oldshape-meta timestamp=2026-12-20T07:56:15Z#oldshape-meta timestamp=2026-12-20T07:56:16Z#' "$s2_control_clean" >"$s2_control_tmp/dirty-meta.md"
+s2_control_check wrong-oldshape-meta s2_check_tables "$s2_control_tmp/dirty-meta.md" "$s2_control_clean" dirty-fail
+sed 's#36095.92#36095.91#' "$s2_control_clean" >"$s2_control_tmp/dirty-oldshape-row.md"
+s2_control_check wrong-oldshape-row s2_check_tables "$s2_control_tmp/dirty-oldshape-row.md" "$s2_control_clean" dirty-fail
+sed 's#-7,090,395 Ir (-34.3%)#-7,090,395 Ir (-34.2%)#' "$s2_control_clean" >"$s2_control_tmp/dirty-delta.md"
+s2_control_check wrong-callgrind-delta s2_check_facts "$s2_control_tmp/dirty-delta.md" "$s2_control_clean" dirty-fail
+sed 's#65532519#65532520#' "$s2_control_clean" >"$s2_control_tmp/dirty-h2cg.md"
+s2_control_check wrong-h2-callgrind-value s2_check_tables "$s2_control_tmp/dirty-h2cg.md" "$s2_control_clean" dirty-fail
+sed 's#64.002#64.003#' "$s2_control_clean" >"$s2_control_tmp/dirty-stage.md"
+s2_control_check wrong-stage-p50 s2_check_tables "$s2_control_tmp/dirty-stage.md" "$s2_control_clean" dirty-fail
+sed 's#1.1603#1.1604#' "$s2_control_clean" >"$s2_control_tmp/dirty-canonical.md"
+s2_control_check wrong-canonical-ratio s2_check_tables "$s2_control_tmp/dirty-canonical.md" "$s2_control_clean" dirty-fail
+sed 's#1.2661#1.2662#' "$s2_control_clean" >"$s2_control_tmp/dirty-timing.md"
+s2_control_check wrong-timing-ratio s2_check_tables "$s2_control_tmp/dirty-timing.md" "$s2_control_clean" dirty-fail
+sed 's#9726.250#9726.251#' "$s2_control_clean" >"$s2_control_tmp/dirty-scaling.md"
+s2_control_check wrong-scaling-value s2_check_tables "$s2_control_tmp/dirty-scaling.md" "$s2_control_clean" dirty-fail
+sed 's#all thirteen HTTP bench-serving modes#all seven HTTP bench-serving modes#' "$s2_control_clean" >"$s2_control_tmp/dirty-stale-seven.md"
+s2_control_check stale-seven-phrase s2_check_stale_guards "$s2_control_tmp/dirty-stale-seven.md" "$s2_control_clean" dirty-fail
+sed 's#all twenty arms#all 16 arms#' "$s2_control_clean" >"$s2_control_tmp/dirty-stale-sixteen.md"
+s2_control_check stale-sixteen-arms s2_check_stale_guards "$s2_control_tmp/dirty-stale-sixteen.md" "$s2_control_clean" dirty-fail
+awk 'index($0,"### Superseded 16-arm serving matrix") == 0 {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-hist-heading.md"
+s2_control_check missing-historical-heading s2_check_stale_guards "$s2_control_tmp/dirty-hist-heading.md" "$s2_control_clean" dirty-fail
+sed 's#ran the fifteen arms below in two interleaved rounds#ran the fifteen arms#' "$s2_control_clean" >"$s2_control_tmp/dirty-hist-line.md"
+s2_control_check missing-historical-line s2_check_stale_guards "$s2_control_tmp/dirty-hist-line.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "planner"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-vocab.md"
+s2_control_check new-section-vocab s2_check_guards "$s2_control_tmp/dirty-vocab.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-path.md"
+s2_control_check new-section-local-path s2_check_guards "$s2_control_tmp/dirty-path.md" "$s2_control_clean" dirty-fail
+awk -v h="$s2_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$s2_control_clean" >"$s2_control_tmp/dirty-escape.md"
+s2_control_check new-section-escape s2_check_guards "$s2_control_tmp/dirty-escape.md" "$s2_control_clean" dirty-fail
+sed 's#| Arm | req/s | p50 |#| Arm | req/s | latency |#' "$s2_control_clean" >"$s2_control_tmp/dirty-header.md"
+s2_control_check wrong-table-header s2_check_tables "$s2_control_tmp/dirty-header.md" "$s2_control_clean" dirty-fail
+rm -rf -- "$s2_control_tmp"
+if [ "$s2_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s2: final v0.26.0 verification section detector controls failed\n' >&2
+  fail=1
+fi
+group_fail=0
+s2_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s2: final v0.26.0 verification heading present once in required line order with intro pointer, C3 marker, and ordered subsection headings\n'
+fi
+group_fail=0
+s2_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-s2: measured code state, host/cgroup/tool facts, #217 disclosure, H1/H2 callgrind facts, paired/scaling metadata, and limits/cadence facts present\n'
+fi
+group_fail=0
+s2_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-s2: recorded gate/contract/shared-scaling/H1/H2/client commands and raw paths present\n'
+fi
+group_fail=0
+s2_check_tables "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS tables-s2: shared 9+9, oldshape 27, H1 callgrind 4, H2 callgrind 2, stage 3, canonical 7, timing 3, and scaling 19 tables have exact headers, values, units, and ratio relations\n'
+fi
+group_fail=0
+s2_check_stale_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS stale-s2: stale current-prose phrases replaced with affirmative current phrases and historical superseded tables preserved\n'
+fi
+group_fail=0
+s2_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s2: final v0.26.0 verification section clean of process vocabulary, machine-local paths, and escape artifacts\n'
+fi
 # --- Historical benchmark naming annotations and canonical current prose ---
 group_fail=0
 require_doc_fact() {
