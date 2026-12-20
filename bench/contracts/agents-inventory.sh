@@ -7,14 +7,15 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twenty-one benchmark contract commands (including the h1
+# Outcome: each of the twenty-two benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
 # HTTP/2 callgrind shape command, the anchor workload contract, the focused
 # client performance harness shape command, the inline HTTP/2 connection
 # overhead shape command, the client facade performance investigation shape
-# command, the client scaling and cluster anchors shape command, and the client
-# fast-path paired harness shape command, and the route-matrix shape command)
+# command, the client scaling and cluster anchors shape command, the client
+# fast-path paired harness shape command, the route-matrix shape command, and
+# the inventory shape command)
 # appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
@@ -72,8 +73,14 @@
 # package build entry, the route-contract count, and the
 # `h2-inline-fastpath-contract` description facts), and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
-# pre-existing check command) are intact; and the document carries no process
-# or plan vocabulary, local paths, escape artifacts, or follow-on item names.
+# pre-existing check command) are intact; the advisory block carries the
+# inventory shape bullet, its scope facts, and its command exactly once; and
+# the document carries no process or plan vocabulary, local paths, escape
+# artifacts, or follow-on item names.
+# The inventory also requires the final v0.26.0 verification pointers in
+# AGENTS.md, README.md, and the package READMEs, and guards those documents
+# against stale current-prose phrases and the transport-std benchmark passage,
+# with same-run affirmative and negative detector controls.
 # Run from the repository root; an optional first argument names an alternative
 # document.
 set -u
@@ -262,7 +269,8 @@ for cmd in \
   bench/contracts/client-investigation-shape.sh \
   'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' \
   bench/contracts/client-fastpath-shape.sh \
-  bench/contracts/route-matrix-shape.sh; do
+  bench/contracts/route-matrix-shape.sh \
+  bench/contracts/agents-inventory.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -371,7 +379,7 @@ if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twenty-one bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-two bench contract commands listed exactly once\n'
 fi
 
 route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
@@ -945,7 +953,7 @@ require_focused_client_block_fact client-perf-workloads 'over the 8 workloads (`
 require_focused_client_block_fact client-perf-peer 'with one fresh `anchor-hyper` loopback `127.0.0.1` peer per job (FIFO-held stdin, `PORT`, workload modes, H2 `--max-streams 8`)'
 require_focused_client_block_fact client-perf-meta 'It validates the leading 40-key `cperf-meta` block, per-job 28-key `cperf` rows (30-key for LeanIn H2 backpressure with `backpressure_prefix_bytes=98304` and `backpressure_cancel=true`), 29-key `cperf-headroom` rows after each `hyper-h1-multi`/ `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi`, raw 21-key/23-key `cperf-client` rows in per-job `.row` files under `--out`, `metadata.txt`'
 require_focused_client_block_fact client-perf-runtime 'alternating round order, topology, process-tree client/server CPU, load before and after, pinning via `--server-cpus`/`--client-cpus`, `--arms`/`--workloads` subsets, `--help`, a bounded short-window dry-run, and prompt cleanup, with same-run parser controls and measured values never asserted'
-require_focused_client_block_fact client-perf-backpressure 'It documents the LeanIn H2 backpressure validated 96 KiB prefix plus cancel finding and the pending canonical pre-optimization reference baseline in `docs/PERFORMANCE.md` under **Focused client performance harness**.'
+require_focused_client_block_fact client-perf-backpressure 'It documents the LeanIn H2 backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance baseline, and the final v0.26.0 workstation development-loop verification rows (including paired client fast-path and client scaling rows) in `docs/PERFORMANCE.md` under **Focused client performance harness** and **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**.'
 require_focused_client_block_fact client-perf-1024-frame '1024-frame'
 require_focused_client_block_fact client-perf-historical 'The historical `bench/contracts/client-facade-bench.sh` remains preserved as workstation development-loop smoke and history'
 require_focused_client_block_fact client-perf-dry-run-command '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry'
@@ -1492,7 +1500,7 @@ ai_check_fastpath_bullet() {
     [ -z "$line" ] && continue
     label="${line%%@@@*}"
     needle="${line#*@@@}"
-    if [[ "$flat" != *"$needle"* ]]; then
+    if [[ $flat != *"$needle"* ]]; then
       printf 'FAIL fastpath-advisory: missing %s\n' "$label" >&2
       bad=1
     fi
@@ -1529,7 +1537,7 @@ ai_check_perf_doc_bullet() {
     [ -z "$line" ] && continue
     label="${line%%@@@*}"
     needle="${line#*@@@}"
-    if [[ "$flat" != *"$needle"* ]]; then
+    if [[ $flat != *"$needle"* ]]; then
       printf 'FAIL doc-shape-new-section: missing %s\n' "$label" >&2
       bad=1
     fi
@@ -1547,7 +1555,7 @@ ai_check_facade_rows() {
     bad=1
   fi
   flat="$(ai_flat_doc "$path")"
-  if [[ "$flat" != *'Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution'* ]]; then
+  if [[ $flat != *'Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution'* ]]; then
     printf 'FAIL facade-rows: updated 32-row count and CF1 description missing\n' >&2
     bad=1
   fi
@@ -1555,7 +1563,7 @@ ai_check_facade_rows() {
     [ -z "$line" ] && continue
     label="${line%%@@@*}"
     needle="${line#*@@@}"
-    if [[ "$flat" != *"$needle"* ]]; then
+    if [[ $flat != *"$needle"* ]]; then
       printf 'FAIL facade-rows: missing preserved row fact %s\n' "$label" >&2
       bad=1
     fi
@@ -1632,27 +1640,47 @@ ai_check_fastpath_guards() {
 
 ai_real_ok=1
 group_fail=0
-ai_check_fastpath_command "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+ai_check_fastpath_command "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS inventory-fastpath-command: client-fastpath-shape.sh appears exactly once in AGENTS.md and the advisory block\n'
 fi
 group_fail=0
-ai_check_fastpath_bullet "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+ai_check_fastpath_bullet "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS fastpath-advisory: client fast-path paired harness bullet appears once with wrapper, shape, refusal, cleanup, 11-PASS, docs-pointer and never-measured facts\n'
 fi
 group_fail=0
-ai_check_perf_doc_bullet "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+ai_check_perf_doc_bullet "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS doc-shape-new-section: Performance doc shape bullet records the new section pointer, fast-path/fallback contracts, tables, limits, scope and cadence facts\n'
 fi
 group_fail=0
-ai_check_facade_rows "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+ai_check_facade_rows "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS facade-rows: ClientFacadeContract 32-row count, preserved CF1-CF17 facts, CF18-CF25 names/descriptions and CF21/CF23 correction are recorded once\n'
 fi
 group_fail=0
-ai_check_fastpath_guards "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+ai_check_fastpath_guards "$doc" || {
+  fail=1
+  group_fail=1
+  ai_real_ok=0
+}
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-fastpath: client fast-path advisory bullet clean of process vocabulary, local paths and escape artifacts\n'
 fi
@@ -1700,6 +1728,465 @@ rm -rf -- "$ai_control_tmp"
 if [ "$ai_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-fastpath: client fast-path advisory/facade detector controls failed\n' >&2
   fail=1
+fi
+
+# --- S4 inventory shape, final v0.26.0 pointers, stale-prose and transport-std guards ---
+s4_flat() {
+  tr '\n' ' ' <"$1" | tr -s '[:space:]' ' '
+}
+s4_needle_list() {
+  case "$1" in
+  agents-final)
+    cat <<'EOF'
+final-heading@@@Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)
+recorded-heading@@@Recorded v0.26.0 final verification (LeanIn v0.26.1)
+measured-code-state@@@measured code state `0537c96`
+shared-scaling-incomplete@@@shared-scaling rows are incomplete under issue #217
+canonical-pending@@@canonical reference-instance rows remain pending
+client-facade-pointer@@@The final v0.26.0 workstation development-loop verification rows are recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+client-scaling-pointer@@@The final v0.26.0 workstation development-loop client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+h1-verification-fragment@@@the final v0.26.0 workstation development-loop verification rows at LeanIn `v0.26.1` are recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**
+perf-doc-shape-section@@@final v0.26.0 workstation development-loop verification section before Historical benchmark naming
+perf-doc-shape-scaling@@@incomplete shared-scaling rows under issue #217 (two 9-row round-1 tables, no complete 17-arm median or stability claim)
+perf-doc-shape-h1@@@27-row H1 old-shape and 4-row callgrind summary with deltas
+perf-doc-shape-h2@@@2-row H2 callgrind and 3-row stage attribution
+perf-doc-shape-client@@@7-row canonical representative and 3-round timing paired client tables with multiplier ratio units
+perf-doc-shape-cscale@@@19-row client scaling table
+perf-doc-shape-limits@@@limitations/reference-instance-pending/#211/#214 and cadence facts
+perf-doc-shape-stale-fixes@@@stale current-prose fixes with historical-table preservation
+EOF
+    ;;
+  readme-final)
+    cat <<'EOF'
+historical-eight-arm@@@The recorded reference-instance baseline rows cover only the historical eight-arm run.
+partial-round-one@@@partial round-1 rows for all four `h1-carrier-group-queued-buffered-n`, all four `h1-carrier-group-pinned-buffered-n`, and `h1-single-queued-buffered-1` arms
+incomplete-issue-217@@@incomplete under issue #217
+no-medians-claimed@@@no complete 17-arm medians are claimed
+canonical-pending@@@Canonical reference-instance rows remain pending.
+focused-client-driver@@@focused client measurement driver used for the pre-optimization baseline and the paired fast-path campaign
+bounded-selection@@@bounded canonical reference-instance baseline selection
+leased-instance-pending@@@remains pending on the leased reference instance and is not recorded by this verification
+verification-pointer@@@shared-scaling incomplete under issue #217, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows
+recorded-h1-pointer@@@under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+paired-client-pointer@@@The final v0.26.0 workstation development-loop paired client fast-path rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**
+preserved-glossary@@@Route-matrix glossary
+preserved-package-readme@@@packages/http-server-leanin/README.md
+EOF
+    ;;
+  httpserver-final)
+    cat <<'EOF'
+final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1`
+incomplete-shared-scaling@@@incomplete shared-scaling rows under issue #217
+recorded-h1-pointer@@@Recorded v0.26.0 final verification (LeanIn v0.26.1)
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+EOF
+    ;;
+  transport-leanin-final)
+    cat <<'EOF'
+final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1`, including paired client fast-path and client scaling rows, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+final-client-scaling-pointer@@@The final v0.26.0 workstation development-loop client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+canonical-baseline@@@canonical reference-instance baseline
+EOF
+    ;;
+  transport-std-final)
+    cat <<'EOF'
+final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1` is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**
+canonical-rows-pending@@@canonical reference-instance rows remain pending
+final-rows-pointer@@@The final v0.26.0 workstation development-loop rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
+EOF
+    ;;
+  inventory-facts)
+    cat <<'EOF'
+inventory-inventory@@@`AGENTS.md`'s benchmark check inventory
+inventory-once@@@lists every benchmark contract command exactly once
+inventory-selected@@@selected commands in the appended advisory block
+inventory-advisory@@@advisory statement
+inventory-pointer@@@`docs/PERFORMANCE.md` pointer
+inventory-controls@@@same-run absence detector controls
+EOF
+    ;;
+  *)
+    printf 'FAIL self-control-s4: unknown needle list %s\n' "$1" >&2
+    return 1
+    ;;
+  esac
+}
+s4_check_flat_needles() {
+  local path="$1" tag="$2" list="$3" flat bad=0 line label needle
+  flat="$(s4_flat "$path")"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL %s: missing %s\n' "$tag" "$label" >&2
+      bad=1
+    fi
+  done < <(s4_needle_list "$list")
+  return "$bad"
+}
+s4_check_agents_final() {
+  s4_check_flat_needles "$1" s4-agents agents-final
+}
+s4_check_agents_inventory() {
+  local path="$1" block block_flat bad=0 bullet_count block_bullet_count
+  local doc_command_count block_command_count line label needle
+  block="$(extract_block "$path")"
+  block_flat="$(printf '%s\n' "$block" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  bullet_count="$(grep -cF -- '- Inventory shape:' "$path" || true)"
+  block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- '- Inventory shape:' || true)"
+  if [ "${bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: - Inventory shape: bullet appears %s times in document, expected 1\n' "${bullet_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${block_bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: - Inventory shape: bullet appears %s times in advisory block, expected 1\n' "${block_bullet_count:-0}" >&2
+    bad=1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$block_flat" | grep -qF -- "$needle"; then
+      printf 'FAIL s4-inventory-bullet: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done < <(s4_needle_list inventory-facts)
+  doc_command_count="$(grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' "$path" || true)"
+  block_command_count="$(printf '%s\n' "$block" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' || true)"
+  if [ "${doc_command_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: agents-inventory shape command appears %s times in document, expected 1\n' "${doc_command_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${block_command_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-inventory-bullet: agents-inventory shape command appears %s times in advisory block, expected 1\n' "${block_command_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s4_check_readme() {
+  s4_check_flat_needles "$1" s4-readme readme-final
+}
+s4_check_httpserver() {
+  local path="$1" bad=0 heading heading_count
+  if ! s4_check_flat_needles "$path" s4-httpserver httpserver-final; then
+    bad=1
+  fi
+  for heading in \
+    '### Serving-matrix arms (20 arms)' \
+    '### Focused scaling arms (17 arms)'; do
+    heading_count="$(grep -cF -- "$heading" "$path" || true)"
+    if [ "${heading_count:-0}" -ne 1 ]; then
+      printf 'FAIL s4-httpserver: heading %s appears %s times, expected 1\n' "$heading" "${heading_count:-0}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+s4_check_transport_leanin() {
+  s4_check_flat_needles "$1" s4-transport-leanin transport-leanin-final
+}
+s4_check_transport_std() {
+  s4_check_flat_needles "$1" s4-transport-std transport-std-final
+}
+s4_guard_readme_stale() {
+  local flat
+  flat="$(s4_flat "$1")"
+  printf '%s' "$flat" | grep -qF \
+    -e 'no baseline is recorded for the added' \
+    -e 'will be finalized and recorded with its canonical rows' \
+    -e 'later documentation commit' \
+    -e 'is the pre-optimization client measurement driver'
+}
+s4_guard_transport_leanin_stale() {
+  local flat
+  flat="$(s4_flat "$1")"
+  printf '%s' "$flat" | grep -qF -- 'pending canonical pre-optimization reference baseline'
+}
+s4_guard_transport_std_stale() {
+  local flat
+  flat="$(s4_flat "$1")"
+  printf '%s' "$flat" | grep -qF -- 'pending canonical pre-optimization reference baseline'
+}
+s4_guard_transport_std_bench() {
+  grep -qE 'bench-serving|--mode (h1|h2)-|h1-shared|h2-serve|h2-shared|h2-inline' "$1"
+}
+s4_remove_literal() {
+  local needle="$1" src="$2" dst="$3"
+  awk -v needle="$needle" '
+    {
+      line = $0
+      out = ""
+      while ((idx = index(line, needle)) > 0) {
+        out = out substr(line, 1, idx - 1) "S4-MISSING"
+        line = substr(line, idx + length(needle))
+      }
+      print out line
+    }
+  ' "$src" >"$dst"
+}
+s4_tmp="$(mktemp -d)"
+s4_clean="$s4_tmp/clean-s4.md"
+{
+  printf 'The benchmark surface has its own advisory (non-gating) checks synthetic fixture.\n'
+  cat <<'EOF'
+- Inventory shape: asserts `AGENTS.md`'s benchmark check inventory lists every benchmark contract command exactly once (with selected commands in the appended advisory block), keeps the advisory statement, `docs/PERFORMANCE.md` pointer, and route/check facts, and guards against forbidden vocabulary, local paths, escape artifacts, and follow-on item names, with same-run absence detector controls:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh
+```
+EOF
+  for list in \
+    agents-final \
+    readme-final \
+    httpserver-final \
+    transport-leanin-final \
+    transport-std-final; do
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      printf '%s\n' "${line#*@@@}"
+    done < <(s4_needle_list "$list")
+  done
+  printf '### Serving-matrix arms (20 arms)\n'
+  printf '### Focused scaling arms (17 arms)\n'
+  printf '## Dependencies\n'
+} >"$s4_clean"
+
+s4_control_fail=0
+s4_control_presence_clean() {
+  local detector="$1" name="$2"
+  if "$detector" "$s4_clean"; then
+    printf 'PASS self-control-s4: %s accepts clean fixture\n' "$name"
+  else
+    printf 'FAIL self-control-s4: %s rejected clean fixture\n' "$name" >&2
+    s4_control_fail=1
+  fi
+}
+s4_control_presence_list() {
+  local detector="$1" list="$2" clean="$3" dirty="$s4_tmp/dirty-presence.md" line label needle
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    s4_remove_literal "$needle" "$clean" "$dirty"
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      printf 'FAIL self-control-s4: %s did not reject missing %s\n' "$detector" "$label" >&2
+      s4_control_fail=1
+    else
+      printf 'PASS self-control-s4: %s rejects missing %s\n' "$detector" "$label"
+    fi
+  done < <(s4_needle_list "$list")
+}
+s4_control_presence_drop() {
+  local detector="$1" name="$2" needle="$3" clean="$4"
+  local dirty="$s4_tmp/dirty-presence.md"
+  s4_remove_literal "$needle" "$clean" "$dirty"
+  if "$detector" "$dirty" >/dev/null 2>&1; then
+    printf 'FAIL self-control-s4: %s did not reject missing %s\n' "$detector" "$name" >&2
+    s4_control_fail=1
+  else
+    printf 'PASS self-control-s4: %s rejects missing %s\n' "$detector" "$name"
+  fi
+}
+s4_control_presence_duplicate() {
+  local detector="$1" name="$2" text="$3" clean="$4"
+  local dirty="$s4_tmp/dirty-presence-duplicate.md"
+  cp -- "$clean" "$dirty"
+  printf '\n%s\n' "$text" >>"$dirty"
+  if "$detector" "$dirty" >/dev/null 2>&1; then
+    printf 'FAIL self-control-s4: %s did not reject duplicate %s\n' "$detector" "$name" >&2
+    s4_control_fail=1
+  else
+    printf 'PASS self-control-s4: %s rejects duplicate %s\n' "$detector" "$name"
+  fi
+}
+s4_check_absence_control() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
+  if ! "$detector" "$dirty"; then
+    printf 'FAIL self-control-s4: %s detector did not reject dirty text\n' "$name" >&2
+    ok=0
+  fi
+  if "$detector" "$clean"; then
+    printf 'FAIL self-control-s4: %s detector rejected clean text\n' "$name" >&2
+    ok=0
+  fi
+  if [ "$ok" -eq 0 ]; then
+    s4_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s4: %s detector rejects dirty and accepts clean\n' "$name"
+}
+
+s4_control_presence_clean s4_check_agents_final agents-final
+s4_control_presence_clean s4_check_agents_inventory agents-inventory
+s4_control_presence_clean s4_check_readme readme
+s4_control_presence_clean s4_check_httpserver httpserver
+s4_control_presence_clean s4_check_transport_leanin transport-leanin
+s4_control_presence_clean s4_check_transport_std transport-std
+s4_control_presence_list s4_check_agents_final agents-final "$s4_clean"
+s4_control_presence_list s4_check_agents_inventory inventory-facts "$s4_clean"
+s4_control_presence_list s4_check_readme readme-final "$s4_clean"
+s4_control_presence_list s4_check_httpserver httpserver-final "$s4_clean"
+s4_control_presence_list s4_check_transport_leanin transport-leanin-final "$s4_clean"
+s4_control_presence_list s4_check_transport_std transport-std-final "$s4_clean"
+s4_control_presence_drop s4_check_agents_inventory inventory-shape-bullet '- Inventory shape:' "$s4_clean"
+s4_control_presence_drop s4_check_agents_inventory inventory-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' "$s4_clean"
+s4_control_presence_drop s4_check_httpserver serving-matrix-heading '### Serving-matrix arms (20 arms)' "$s4_clean"
+s4_control_presence_drop s4_check_httpserver focused-scaling-heading '### Focused scaling arms (17 arms)' "$s4_clean"
+s4_control_presence_duplicate s4_check_agents_inventory inventory-shape-bullet '- Inventory shape:' "$s4_clean"
+s4_control_presence_duplicate s4_check_agents_inventory inventory-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh' "$s4_clean"
+s4_control_presence_duplicate s4_check_httpserver serving-matrix-heading '### Serving-matrix arms (20 arms)' "$s4_clean"
+s4_control_presence_duplicate s4_check_httpserver focused-scaling-heading '### Focused scaling arms (17 arms)' "$s4_clean"
+
+for spec in \
+  'readme-stale-no-baseline@@@no baseline is recorded for the added' \
+  'readme-stale-finalized@@@will be finalized and recorded with its canonical rows' \
+  'readme-stale-later-commit@@@later documentation commit' \
+  'readme-stale-measurement-driver@@@is the pre-optimization client measurement driver'; do
+  name="${spec%%@@@*}"
+  phrase="${spec#*@@@}"
+  cp -- "$s4_clean" "$s4_tmp/dirty-absence.md"
+  printf '\n%s\n' "$phrase" >>"$s4_tmp/dirty-absence.md"
+  s4_check_absence_control "$name" s4_guard_readme_stale "$s4_tmp/dirty-absence.md" "$s4_clean"
+done
+cp -- "$s4_clean" "$s4_tmp/dirty-transport-leanin-stale.md"
+printf '\npending canonical pre-optimization reference baseline\n' >>"$s4_tmp/dirty-transport-leanin-stale.md"
+s4_check_absence_control transport-leanin-stale s4_guard_transport_leanin_stale "$s4_tmp/dirty-transport-leanin-stale.md" "$s4_clean"
+cp -- "$s4_clean" "$s4_tmp/dirty-transport-std-stale.md"
+printf '\npending canonical pre-optimization reference baseline\n' >>"$s4_tmp/dirty-transport-std-stale.md"
+s4_check_absence_control transport-std-stale s4_guard_transport_std_stale "$s4_tmp/dirty-transport-std-stale.md" "$s4_clean"
+for token in \
+  'bench-serving' \
+  '--mode h1-carrier' \
+  '--mode h2-carrier' \
+  'h1-shared' \
+  'h2-serve' \
+  'h2-shared' \
+  'h2-inline'; do
+  cp -- "$s4_clean" "$s4_tmp/dirty-transport-std-bench.md"
+  printf '\n%s\n' "$token" >>"$s4_tmp/dirty-transport-std-bench.md"
+  s4_check_absence_control "transport-std-bench-$token" s4_guard_transport_std_bench "$s4_tmp/dirty-transport-std-bench.md" "$s4_clean"
+done
+rm -rf -- "$s4_tmp"
+if [ "$s4_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s4: S4 presence/absence detector controls failed\n' >&2
+  fail=1
+fi
+
+s4_repo_root="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
+s4_readme="$s4_repo_root/README.md"
+s4_http_server_readme="$s4_repo_root/packages/http-server-leanin/README.md"
+s4_transport_leanin_readme="$s4_repo_root/packages/transport-leanin/README.md"
+s4_transport_std_readme="$s4_repo_root/packages/transport-std/README.md"
+s4_real_ok=1
+
+group_fail=0
+if s4_check_agents_final "$doc"; then
+  printf 'PASS s4-agents: final v0.26.0 inventory pointers and facts present\n'
+else
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+fi
+if s4_check_agents_inventory "$doc"; then
+  printf 'PASS s4-inventory-bullet: Inventory shape bullet, scope facts, and command appear once\n'
+else
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+fi
+if [ ! -f "$s4_readme" ]; then
+  printf 'FAIL s4-readme: missing %s\n' "$s4_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_readme "$s4_readme"; then
+    printf 'PASS s4-readme: final README current-prose pointers and facts present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_guard_readme_stale "$s4_readme"; then
+    printf 'FAIL s4-readme: stale current-prose phrase present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-readme-stale: stale current-prose phrases absent\n'
+  fi
+fi
+if [ ! -f "$s4_http_server_readme" ]; then
+  printf 'FAIL s4-httpserver: missing %s\n' "$s4_http_server_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_httpserver "$s4_http_server_readme"; then
+    printf 'PASS s4-httpserver: final pointer facts and unchanged 20/17-arm headings present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+fi
+if [ ! -f "$s4_transport_leanin_readme" ]; then
+  printf 'FAIL s4-transport-leanin: missing %s\n' "$s4_transport_leanin_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_transport_leanin "$s4_transport_leanin_readme"; then
+    printf 'PASS s4-transport-leanin: final pointers, client-scaling pointer, and baseline wording present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_guard_transport_leanin_stale "$s4_transport_leanin_readme"; then
+    printf 'FAIL s4-transport-leanin: stale canonical pre-optimization phrase present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-transport-leanin-stale: stale canonical pre-optimization phrase absent\n'
+  fi
+fi
+if [ ! -f "$s4_transport_std_readme" ]; then
+  printf 'FAIL s4-transport-std: missing %s\n' "$s4_transport_std_readme" >&2
+  fail=1
+  group_fail=1
+  s4_real_ok=0
+else
+  if s4_check_transport_std "$s4_transport_std_readme"; then
+    printf 'PASS s4-transport-std: final pointers and rows pointer present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_guard_transport_std_stale "$s4_transport_std_readme"; then
+    printf 'FAIL s4-transport-std: stale canonical pre-optimization phrase present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-transport-std-stale: stale canonical pre-optimization phrase absent\n'
+  fi
+  if s4_guard_transport_std_bench "$s4_transport_std_readme"; then
+    printf 'FAIL s4-transport-std: forbidden benchmark passage token present\n' >&2
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  else
+    printf 'PASS s4-transport-std-guard: no forbidden benchmark token\n'
+  fi
+fi
+if [ "$s4_real_ok" -eq 1 ] && [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s4-inventory: final v0.26.0 inventory, README/package pointers, stale-prose and transport-std guards pass\n'
 fi
 
 exit "$fail"

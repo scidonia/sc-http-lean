@@ -734,8 +734,11 @@ pre-optimization limit rather than full-body completion. The focused shape contr
 nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
 ```
 
-Construction, workloads, commands, limits, and the pending canonical pre-optimization reference
-baseline are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The historical
+Construction, workloads, commands, limits, and the pending canonical reference-instance baseline
+are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The final v0.26.0
+workstation development-loop verification at LeanIn `v0.26.1`, including paired client fast-path
+and client scaling rows, is recorded under **Final v0.26.0 workstation development-loop
+verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending. The historical
 `bench/contracts/client-facade-bench.sh` rows remain preserved as workstation smoke history.
 
 The client scaling and cluster-anchor harness `bench/scripts/run-client-scaling.sh` and its
@@ -744,7 +747,9 @@ client surfaces to per-worker `n=1,2,4,8` scaling, `maxConnections` and HTTP/2 c
 sweeps, `Standalone`/`OriginPool` comparisons, and Node cluster/hyper runtime-thread anchors;
 construction, commands, and workstation rows are in `docs/PERFORMANCE.md` under **Client
 scaling and cluster anchors (LeanIn v0.26.1)**, with the shape contract
-`bench/contracts/client-scaling-shape.sh`.
+`bench/contracts/client-scaling-shape.sh`. The final v0.26.0 workstation development-loop
+client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification
+(LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
 
 The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
 repository full gate is unchanged:

@@ -541,7 +541,13 @@ Values are recorded, never asserted; raw rows, construction, limits, and cadence
 `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/2 inline connection
 overhead measurement (LeanIn v0.26.1)**. The focused structural contract
 `bench/contracts/h2-inline-overhead.sh` pins inline `spawns=0`/`channel=0` against the `.mailbox`
-`h2-carrier-group-pinned-streaming` control with no timing or throughput assertion. The route
+`h2-carrier-group-pinned-streaming` control with no timing or throughput assertion. The final
+v0.26.0 workstation development-loop verification at LeanIn `v0.26.1` (measured code state
+`0537c96`, incomplete shared-scaling rows under issue #217, H1 old-shape and callgrind rows, H2
+callgrind and stage attribution, and paired client fast-path and client scaling rows) is
+recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification
+(LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final
+verification (LeanIn v0.26.1)**; canonical reference-instance rows remain pending. The route
 also reads the diagnostic environment variable `H2_STAGE_INSTRUMENT` once when
 it starts: an absent value leaves the stage instrument dormant with no clock read or ring
 touch, while its value names a dump path optionally followed by `|N` to sample one request in

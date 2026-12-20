@@ -904,8 +904,14 @@ caller-owned loop and worker 0 on that loop, `acceptors = 1`), and `h2-carrier-g
 (carrier-group/pinned/streaming/h2, `n` workers = `n` carriers = `n` acceptors). The historical
 single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming`
 (single/pinned/streaming/h2) are not scaling arms; `serveH1SinglePinnedBuffered` keeps `bench-serving --mode h1-single-pinned-buffered` preserved for the historical 20-arm matrix (the legacy `--mode h1-shared` alias remains accepted). The recorded
-baseline rows cover the historical eight-arm run; no baseline is recorded for the added
-`h1-carrier-group-pinned-buffered-n`, `h1-single-queued-buffered-n` and `h1-single-pinned-streaming-1` arms yet. The harness construction, axes, recorded
+reference-instance baseline rows cover only the historical eight-arm run. The final v0.26.0
+workstation development-loop verification recorded partial round-1 rows for all four
+`h1-carrier-group-queued-buffered-n`, all four `h1-carrier-group-pinned-buffered-n`, and
+`h1-single-queued-buffered-1` arms under **Final v0.26.0 workstation development-loop verification
+(LeanIn v0.26.1)**; it is incomplete under issue #217 (`h1-single-queued-buffered-2/4/8`,
+`h1-single-pinned-streaming-1` and all `h2-carrier-group-pinned-streaming-inline-n` arms have no
+final-tree rows, and no complete 17-arm medians are claimed). Canonical reference-instance rows
+remain pending. The harness construction, axes, recorded
 fields, dry-run overrides, and commands are documented in `docs/PERFORMANCE.md` under **Focused
 carrier-group scaling harness**. Its shape contract is:
 
@@ -913,8 +919,8 @@ carrier-group scaling harness**. Its shape contract is:
 nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
 ```
 
-The focused client performance harness `bench/scripts/run-client-perf.sh` is the pre-optimization
-client measurement driver: 13 declared client arms (`TransportLeanin.Client` per-worker
+The focused client performance harness `bench/scripts/run-client-perf.sh` is the focused client
+measurement driver used for the pre-optimization baseline and the paired fast-path campaign: 13 declared client arms (`TransportLeanin.Client` per-worker
 `n=1,2,4,8`, `Standalone`, and `OriginPool`; `TransportStd.Client` standalone; single-process Node
 `node:http`/`node:http2`; hyper with explicit Tokio `single` and `multi` runtimes) over 8 workloads
 (`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`),
@@ -926,11 +932,13 @@ and its `cfbench` rows are preserved. The focused shape contract is
 `bench/contracts/anchor-workloads.sh`. The full default matrix run is available as
 `nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf-reference`
 and is not required and has not been run or recorded here; no reference-instance rows are
-recorded yet. The bounded canonical pre-optimization baseline selection (all 13 arms for
+recorded yet. The bounded canonical reference-instance baseline selection (all 13 arms for
 `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`,
-`streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure) is owned
-outside this documentation change and will be finalized and recorded with its canonical rows in a
-later documentation commit. Construction, workloads, limits, and commands are in
+`streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure) remains
+pending on the leased reference instance and is not recorded by this verification; the final
+v0.26.0 workstation development-loop paired client fast-path and client scaling rows are
+recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**,
+while canonical reference-instance rows remain pending. Construction, workloads, limits, and commands are in
 `docs/PERFORMANCE.md` under **Focused client performance harness**.
 
 Paired mode for the focused scaling driver requires both `--server-a PATH` and `--server-b PATH`
@@ -969,7 +977,12 @@ wrapper is `bench/scripts/node-cluster-client.mjs`, and its shape contract is
 `bench/contracts/client-scaling-shape.sh` with measured values never asserted. Construction,
 workloads, commands, recorded workstation rows, limits, and the pending reference-instance
 selection are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn
-v0.26.1)**; raw reference-instance rows remain pending and no measured values are recorded here.
+v0.26.1)**; the final v0.26.0 workstation development-loop verification (shared-scaling incomplete
+under issue #217, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired
+client fast-path and client scaling rows) is recorded in `docs/PERFORMANCE.md` under **Final
+v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in
+`bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn
+v0.26.1)**; canonical reference-instance rows remain pending and no measured values are recorded here.
 
 The paired client fast-path harness `bench/scripts/run-client-fastpath-ab.sh` provides
 `canonical`, `timing`, and `profile` modes: it extracts the nominated base revision with
@@ -983,7 +996,9 @@ untracked under `bench/results/client-fastpath-ab/`. Its shape contract
 control, `#211` duplex-exemption, and cleanup behavior without asserting measured values.
 Construction, host, paired rows, preserved contracts, limits, and cadence are in
 `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn
-v0.26.1)**.
+v0.26.1)**. The final v0.26.0 workstation development-loop paired client fast-path rows are
+recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** in
+`docs/PERFORMANCE.md`; canonical reference-instance rows remain pending.
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
 `AGENTS.md` documents the repository and each package's build and check commands, including the

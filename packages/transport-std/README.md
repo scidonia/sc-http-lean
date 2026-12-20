@@ -243,13 +243,18 @@ focused shape contract is:
 nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
 ```
 
-Construction, workloads, commands, limits, and the pending canonical pre-optimization reference
-baseline are in `docs/PERFORMANCE.md` under **Focused client performance harness**.
+Construction, workloads, commands, limits, and the pending canonical reference-instance baseline
+are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The final v0.26.0
+workstation development-loop verification at LeanIn `v0.26.1` is recorded under **Final v0.26.0
+workstation development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows
+remain pending.
 
 The client scaling harness `bench/scripts/run-client-scaling.sh` records the `std-standalone`
 timing rows through the investigation harness alongside LeanIn, Node cluster, and hyper parity
 rows; construction, commands, and workstation rows are in `docs/PERFORMANCE.md` under **Client
-scaling and cluster anchors (LeanIn v0.26.1)**.
+scaling and cluster anchors (LeanIn v0.26.1)**. The final v0.26.0 workstation development-loop
+rows are recorded under **Final v0.26.0 workstation development-loop verification (LeanIn
+v0.26.1)**; canonical reference-instance rows remain pending.
 
 ## Streaming and event order
 

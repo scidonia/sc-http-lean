@@ -2319,7 +2319,7 @@ HTTP/2 serving and gated callgrind drivers (`bench/scripts/run-paired-h2-serving
 `bench/scripts/run-h2-callgrind.sh`) measure two exported trees in one session and record gated
 before/after profiles; the recorded rows live in `docs/PERFORMANCE.md` under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` to measure the opt-in bounded fast path; default routes (`inlineResponsePrefetch := false`) remain streaming and `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged.
+In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` to measure the opt-in bounded fast path; default routes (`inlineResponsePrefetch := false`) remain streaming and `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged. The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1` (measured code state `0537c96`) is recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; its shared-scaling rows are incomplete under issue #217, and canonical reference-instance rows remain pending.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -2556,7 +2556,11 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   client facade benchmark and verification (LeanIn v0.26.0)** for the final re-run and final
   verification contracts (CF, CV, csp, CL, SV, and H1 rows). The historical client facade
   benchmark and its `cfbench` rows remain preserved as workstation development-loop smoke and
-  history, not replaced by the focused client harness. This is an advisory, non-gating benchmark
+  history, not replaced by the focused client harness. The final v0.26.0 workstation
+  development-loop verification rows are recorded in `docs/PERFORMANCE.md` under **Final v0.26.0
+  workstation development-loop verification (LeanIn v0.26.1)** and in
+  `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn
+  v0.26.1)**; canonical reference-instance rows remain pending. This is an advisory, non-gating benchmark
   entry consistent with the benchmark surface statement above:
 
   ```bash
@@ -2599,9 +2603,11 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   with same-run parser controls and measured values never asserted. The LeanIn H2 backpressure
   limit is the production 1024-frame per-stream response cap
   (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). It documents the LeanIn H2
-  backpressure validated 96 KiB prefix plus cancel finding and the pending canonical
-  pre-optimization reference baseline in `docs/PERFORMANCE.md` under **Focused client performance
-  harness**. Its bounded duplex selections exercise the stable Lean arms `lean-client-n1`,
+  backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance
+  baseline, and the final v0.26.0 workstation development-loop verification rows (including
+  paired client fast-path and client scaling rows) in `docs/PERFORMANCE.md` under **Focused
+  client performance harness** and **Final v0.26.0 workstation development-loop verification
+  (LeanIn v0.26.1)**. Its bounded duplex selections exercise the stable Lean arms `lean-client-n1`,
   `lean-client-n2`, `lean-standalone`, and `lean-originpool` and exempt exactly `lean-client-n4`
   and `lean-client-n8` H2 duplex under the issue #211 production receive-cancellation finding,
   while the full 13-arm/8-workload harness keeps those rows selectable. The historical
@@ -2649,7 +2655,10 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `bench/results/client-scaling/`, and bounded dry-run/cleanup shape, asserting shape and
   construction only and never measured values. Construction, commands, recorded workstation
   rows, limits, and the pending reference-instance selection are in `docs/PERFORMANCE.md`
-  under **Client scaling and cluster anchors (LeanIn v0.26.1)**. Its shape contract is
+  under **Client scaling and cluster anchors (LeanIn v0.26.1)**. The final v0.26.0 workstation
+  development-loop client scaling rows are recorded under **Final v0.26.0 workstation
+  development-loop verification (LeanIn v0.26.1)**; canonical reference-instance rows remain
+  pending. Its shape contract is
   `bench/contracts/client-scaling-shape.sh`. This is an advisory, non-gating benchmark entry
   consistent with the benchmark surface statement above:
 
@@ -2694,7 +2703,11 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   facts only. The final measured rows are recorded in `docs/PERFORMANCE.md` under **Final
   workstation development-loop H1 verification (LeanIn v0.26.0)** and in
   `bench/scripts/H1-VERIFICATION.md` under **Recorded
-  workstation development-loop final verification (LeanIn v0.26.0)**:
+  workstation development-loop final verification (LeanIn v0.26.0)**; the final v0.26.0
+  workstation development-loop verification rows at LeanIn `v0.26.1` are recorded in
+  `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn
+  v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final
+  verification (LeanIn v0.26.1)**:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
@@ -2741,10 +2754,27 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   command facts, implemented fast paths and fallbacks, 32-row ClientFacadeContract and
   CV/CSP/std/shape contract preservation, HTTP/1.1 behavior correction, native and canonical
   paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and
-  cadence facts:
+  cadence facts, and the final v0.26.0 workstation development-loop verification section before
+  Historical benchmark naming with its measured code state, host/cgroup/scope and tool facts,
+  exact commands and raw paths, incomplete shared-scaling rows under issue #217 (two 9-row
+  round-1 tables, no complete 17-arm median or stability claim), 27-row H1 old-shape and 4-row
+  callgrind summary with deltas, 2-row H2 callgrind and 3-row stage attribution, 7-row canonical
+  representative and 3-round timing paired client tables with multiplier ratio units, 19-row
+  client scaling table, limitations/reference-instance-pending/#211/#214 and cadence facts, and
+  stale current-prose fixes with historical-table preservation:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
+  ```
+
+- Inventory shape: asserts `AGENTS.md`'s benchmark check inventory lists every benchmark
+  contract command exactly once (with selected commands in the appended advisory block), keeps
+  the advisory statement, `docs/PERFORMANCE.md` pointer, and route/check facts, and guards
+  against forbidden vocabulary, local paths, escape artifacts, and follow-on item names, with
+  same-run absence detector controls:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/agents-inventory.sh
   ```
 
 ## Dependencies
