@@ -348,6 +348,7 @@ private structure ActiveStream where
   kind : Http.Session.StreamKind
   autoConsume : Bool := false
   rawData : Array Http.H2.Codec.Frame := #[]
+  rawDataOffset : Nat := 0
   pullWaiters : Array (Latch (Option ByteArray)) := #[]
   gate? : Option BodyGate := none
   sourceDone : Bool := false
@@ -355,6 +356,7 @@ private structure ActiveStream where
 private structure LaneState where
   core : Http.H2.Multiplexer.State
   buffer : ByteArray := ByteArray.empty
+  bufferOffset : Nat := 0
   active : Array ActiveStream := #[]
   draining : Bool := false
   lastStreamId : UInt32 := 0
@@ -362,6 +364,55 @@ private structure LaneState where
   drainDeadlineAt : Option Nat := none
   timerCancel? : Option LeanIn.Task.Cancel := none
   suppressed : Array UInt32 := #[]
+
+/-- Append to a buffered response-frame queue, restarting the storage once the queue is drained so
+a long-lived stream never retains consumed frames. -/
+private def activeRawPush (item : ActiveStream) (frame : Http.H2.Codec.Frame) : ActiveStream :=
+  if item.rawDataOffset >= item.rawData.size then
+    { item with rawData := #[frame], rawDataOffset := 0 }
+  else
+    let (queue, offset) :=
+      if item.rawDataOffset > 0 && item.rawDataOffset * 2 >= item.rawData.size then
+        (item.rawData.extract item.rawDataOffset item.rawData.size, 0)
+      else
+        (item.rawData, item.rawDataOffset)
+    { item with rawData := queue.push frame, rawDataOffset := offset }
+
+/-- Take the head of a buffered response-frame queue, clearing the storage when it drains. -/
+private def activeRawTake? (item : ActiveStream) :
+    Option (Http.H2.Codec.Frame × ActiveStream) :=
+  match item.rawData[item.rawDataOffset]? with
+  | none => none
+  | some frame =>
+      let next := item.rawDataOffset + 1
+      let rest :=
+        if next >= item.rawData.size then
+          { item with rawData := #[], rawDataOffset := 0 }
+        else
+          { item with rawDataOffset := next }
+      some (frame, rest)
+
+/-- Take the first waiting pull latch, avoiding a copy when it is the only waiter. -/
+private def popPullWaiter? (waiters : Array (Latch (Option ByteArray))) :
+    Option (Latch (Option ByteArray) × Array (Latch (Option ByteArray))) :=
+  match waiters[0]? with
+  | none => none
+  | some waiter =>
+      let rest :=
+        if waiters.size == 1 then #[] else waiters.extract 1 waiters.size
+      some (waiter, rest)
+
+/-- Append received octets to a partially consumed frame buffer, compacting first when a
+prefix has already been processed. -/
+private def appendLaneBuffer (lane : LaneState) (bytes : ByteArray) : LaneState :=
+  if lane.bufferOffset >= lane.buffer.size then
+    { lane with buffer := bytes, bufferOffset := 0 }
+  else if lane.bufferOffset == 0 then
+    { lane with buffer := lane.buffer ++ bytes }
+  else
+    { lane with
+        buffer := (lane.buffer.extract lane.bufferOffset lane.buffer.size) ++ bytes,
+        bufferOffset := 0 }
 
 private def findActiveByHandle (active : Array ActiveStream) (handleId : Nat) :
     Option (Nat × ActiveStream) :=
@@ -392,7 +443,7 @@ private def replaceActive (active : Array ActiveStream) (index : Nat)
   active.modify index (fun _ => stream)
 
 private def removeActive (active : Array ActiveStream) (index : Nat) : Array ActiveStream :=
-  (active.extract 0 index).append (active.extract (index + 1) active.size)
+  active.eraseIdxIfInBounds index
 
 private def resolvePullWaiters (shared : H2Shared) (waiters : Array (Latch (Option ByteArray))) :
     IO Unit := do
@@ -533,14 +584,13 @@ private def failLaneActive (shared : H2Shared) (laneRef : IO.Ref LaneState)
       completeStream shared item.handleId (.failure error)
     laneRef.set { lane with active := #[] }
 
-private def admitGates (shared : H2Shared) (laneRef : IO.Ref LaneState) (core : Http.H2.Multiplexer.State) :
-    Pinned Unit := do
+private def admitGates (laneRef : IO.Ref LaneState) : Pinned Unit := do
   pinnedIO do
     let lane ← laneRef.get
     for item in lane.active do
       match item.gate? with
       | some gate =>
-          if Http.H2.Multiplexer.State.streamActive core item.streamId then
+          if Http.H2.Multiplexer.State.streamActive lane.core item.streamId then
             gate.admit
       | none => pure ()
 
@@ -571,65 +621,63 @@ private def flushFrameBatch (pc : LeanIn.Runtime.PinnedConn)
           pure (.ok ())
 
 private partial def performActionsListFrom (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (maxFrameSize : Nat)
-    (actions : List Http.H2.Multiplexer.Action) (pending : ByteArray)
+    (laneRef : IO.Ref LaneState) (suppressed : Array UInt32) (maxFrameSize : Nat)
+    (actions : Array Http.H2.Multiplexer.Action) (index : Nat) (pending : ByteArray)
     (dataFrames : Array (UInt32 × Nat)) : Pinned (Except Error Unit) := do
-  match actions with
-  | [] =>
-      match ← flushFrameBatch pc laneRef pending dataFrames with
-      | .error error => pure (.error error)
-      | .ok () =>
-          let core ← pinnedIO do pure (← laneRef.get).core
-          admitGates shared laneRef core
-          pure (.ok ())
-  | action :: rest =>
-      match action with
-      | .publish streamId outcome =>
-          match ← flushFrameBatch pc laneRef pending dataFrames with
-          | .error error => pure (.error error)
-          | .ok () =>
-              pinnedIO do
-                let lane ← laneRef.get
-                match findActiveByStream lane.active streamId with
-                | none => pure ()
-                | some (index, item) =>
-                    let active := removeActive lane.active index
-                    laneRef.set { lane with active := active }
-                    resolvePullWaiters shared item.pullWaiters
-                    match item.gate? with
-                    | some gate => gate.finish
-                    | none => pure ()
-                    completeStream shared item.handleId (streamResultOfOutcome outcome)
-              performActionsListFrom pc shared laneRef maxFrameSize rest
-                ByteArray.empty #[]
-      | .writeFrame frame =>
-          let suppress ← pinnedIO do
-            let lane ← laneRef.get
-            pure (frame.streamId != 0 && lane.suppressed.any fun id => id == frame.streamId)
-          if suppress then
-            performActionsListFrom pc shared laneRef maxFrameSize rest pending dataFrames
-          else
-            match Http.H2.Codec.encode frame maxFrameSize with
-            | .error error =>
-                match ← flushFrameBatch pc laneRef pending dataFrames with
-                | .error flushError => pure (.error flushError)
-                | .ok () =>
-                    pure (.error (.connectionLost
-                      s!"the HTTP/2 connection could not frame its own bytes: {reprStr error}"))
-            | .ok bytes =>
-                let pending' :=
-                  if pending.isEmpty then bytes else pending ++ bytes
-                let dataFrames' :=
-                  if frame.frameType == .data then
-                    dataFrames.push (frame.streamId, frame.payload.size)
-                  else dataFrames
-                performActionsListFrom pc shared laneRef maxFrameSize rest
-                  pending' dataFrames'
+  if h : index < actions.size then
+    match actions[index] with
+    | .publish streamId outcome =>
+        match ← flushFrameBatch pc laneRef pending dataFrames with
+        | .error error => pure (.error error)
+        | .ok () =>
+            pinnedIO do
+              let lane ← laneRef.get
+              match findActiveByStream lane.active streamId with
+              | none => pure ()
+              | some (activeIndex, item) =>
+                  let active := removeActive lane.active activeIndex
+                  laneRef.set { lane with active := active }
+                  resolvePullWaiters shared item.pullWaiters
+                  match item.gate? with
+                  | some gate => gate.finish
+                  | none => pure ()
+                  completeStream shared item.handleId (streamResultOfOutcome outcome)
+            performActionsListFrom pc shared laneRef suppressed maxFrameSize
+              actions (index + 1) ByteArray.empty #[]
+    | .writeFrame frame =>
+        if frame.streamId != 0 && suppressed.any fun id => id == frame.streamId then
+          performActionsListFrom pc shared laneRef suppressed maxFrameSize
+            actions (index + 1) pending dataFrames
+        else
+          match Http.H2.Codec.encode frame maxFrameSize with
+          | .error error =>
+              match ← flushFrameBatch pc laneRef pending dataFrames with
+              | .error flushError => pure (.error flushError)
+              | .ok () =>
+                  pure (.error (.connectionLost
+                    s!"the HTTP/2 connection could not frame its own bytes: {reprStr error}"))
+          | .ok bytes =>
+              let pending' :=
+                if pending.isEmpty then bytes else pending ++ bytes
+              let dataFrames' :=
+                if frame.frameType == .data then
+                  dataFrames.push (frame.streamId, frame.payload.size)
+                else dataFrames
+              performActionsListFrom pc shared laneRef suppressed maxFrameSize
+                actions (index + 1) pending' dataFrames'
+  else
+    match ← flushFrameBatch pc laneRef pending dataFrames with
+    | .error error => pure (.error error)
+    | .ok () => do
+        admitGates laneRef
+        pure (.ok ())
 
 private def performActionsList (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (maxFrameSize : Nat)
-    (actions : List Http.H2.Multiplexer.Action) : Pinned (Except Error Unit) :=
-  performActionsListFrom pc shared laneRef maxFrameSize actions ByteArray.empty #[]
+    (actions : Array Http.H2.Multiplexer.Action) : Pinned (Except Error Unit) := do
+  let suppressed ← pinnedIO do pure (← laneRef.get).suppressed
+  performActionsListFrom pc shared laneRef suppressed maxFrameSize actions 0
+    ByteArray.empty #[]
 
 private def applyEvent (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (event : Http.H2.Multiplexer.Event) :
@@ -645,7 +693,7 @@ private def applyEvent (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
   match stepped with
   | .error error => pure (.error (connectionErrorOfStreamError error))
   | .ok (maxFrameSize, actions) =>
-      performActionsList pc shared laneRef maxFrameSize actions.toList
+      performActionsList pc shared laneRef maxFrameSize actions
 
 /-! ## Stream commands -/
 
@@ -751,11 +799,10 @@ private partial def pullNext (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
     match findActiveByHandle lane.active handleId with
     | none => pure .missing
     | some (index, item) =>
-        match item.rawData[0]? with
-        | some frame =>
-            let rest := item.rawData.extract 1 item.rawData.size
+        match activeRawTake? item with
+        | some (frame, rest) =>
             laneRef.set { lane with
-              active := replaceActive lane.active index { item with rawData := rest } }
+              active := replaceActive lane.active index rest }
             pure (.frame frame)
         | none =>
             if item.autoConsume then
@@ -783,13 +830,7 @@ private partial def pullNext (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
             pullNext pc shared laneRef handleId latch
   | .waiting => pure (.ok ())
   | .missing =>
-      pinnedIO do
-        match ← getHandleShared shared handleId with
-        | some hs =>
-            match hs.result? with
-            | some _ => Latch.resolve latch shared.push (.ok none)
-            | none => Latch.resolve latch shared.push (.ok none)
-        | none => Latch.resolve latch shared.push (.ok none)
+      pinnedIO (Latch.resolve latch shared.push (.ok none))
       pure (.ok ())
 
 private def feedBufferedForHandle (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
@@ -799,10 +840,16 @@ private def feedBufferedForHandle (pc : LeanIn.Runtime.PinnedConn) (shared : H2S
     match findActiveByHandle lane.active handleId with
     | none => pure (#[] : Array Http.H2.Codec.Frame)
     | some (index, item) =>
-        let frames := item.rawData
+        let frames :=
+          if item.rawDataOffset == 0 then
+            item.rawData
+          else if item.rawDataOffset >= item.rawData.size then
+            #[]
+          else
+            item.rawData.extract item.rawDataOffset item.rawData.size
         laneRef.set { lane with
           active := replaceActive lane.active index
-            { item with autoConsume := true, rawData := #[] } }
+            { item with autoConsume := true, rawData := #[], rawDataOffset := 0 } }
         pure frames
   let mut outcome : Except Error Unit := .ok ()
   let mut stopped := false
@@ -903,14 +950,15 @@ private def processCommand (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
   | .bodyFailed handleId detail =>
       processBodyCommand pc shared laneRef handleId (fun id => .bodyFailed id detail)
 
-private partial def processCommandsList (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (commands : List H2Command) : Pinned (Except Error Unit) := do
-  match commands with
-  | [] => pure (.ok ())
-  | command :: rest =>
-      match ← processCommand pc shared laneRef command with
-      | .error error => pure (.error error)
-      | .ok () => processCommandsList pc shared laneRef rest
+private partial def processCommandsAt (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
+    (laneRef : IO.Ref LaneState) (commands : Array H2Command) (index : Nat) :
+    Pinned (Except Error Unit) := do
+  if h : index < commands.size then
+    match ← processCommand pc shared laneRef commands[index] with
+    | .error error => pure (.error error)
+    | .ok () => processCommandsAt pc shared laneRef commands (index + 1)
+  else
+    pure (.ok ())
 
 private def processOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (req : OpenReq) : Pinned (Except Error Unit) := do
@@ -925,10 +973,13 @@ private def processOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     pure (.ok ())
   else
     let core := lane.core
-    let activeCount := lane.active.countP fun item =>
-      Http.H2.Multiplexer.State.streamActive core item.streamId
-    let queuedCount := lane.active.countP fun item =>
-      Http.H2.Multiplexer.State.streamQueued core item.streamId
+    let mut activeCount := 0
+    let mut queuedCount := 0
+    for item in lane.active do
+      if Http.H2.Multiplexer.State.streamActive core item.streamId then
+        activeCount := activeCount + 1
+      if Http.H2.Multiplexer.State.streamQueued core item.streamId then
+        queuedCount := queuedCount + 1
     let atCapacity : Bool :=
       queuedCount > 0 ||
         match Http.H2.Multiplexer.State.maxConcurrentStreams? core with
@@ -940,14 +991,15 @@ private def processOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     else
       submitOpen pc shared laneRef req
 
-private partial def processOpensList (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (opens : List OpenReq) : Pinned (Except Error Unit) := do
-  match opens with
-  | [] => pure (.ok ())
-  | req :: rest =>
-      match ← processOpen pc shared laneRef req with
-      | .error error => pure (.error error)
-      | .ok () => processOpensList pc shared laneRef rest
+private partial def processOpensAt (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
+    (laneRef : IO.Ref LaneState) (opens : Array OpenReq) (index : Nat) :
+    Pinned (Except Error Unit) := do
+  if h : index < opens.size then
+    match ← processOpen pc shared laneRef opens[index] with
+    | .error error => pure (.error error)
+    | .ok () => processOpensAt pc shared laneRef opens (index + 1)
+  else
+    pure (.ok ())
 
 /-! ## Frame processing -/
 
@@ -1034,7 +1086,7 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
                 suppressed := l.suppressed ++ ids }
         -- Remove the failed streams from the pure core while suppressing their wire writes.
         let mut outcome : Except Error Unit := .ok ()
-        for id in ids.toList do
+        for id in ids do
           match ← applyEvent pc shared laneRef (.cancel id) with
           | .error error =>
               outcome := .error error
@@ -1047,7 +1099,7 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
 
 private inductive DataEntry where
   | foreign
-  | auto (index : Nat) (item : ActiveStream)
+  | auto
   | pull (index : Nat) (item : ActiveStream) (waiter : Latch (Option ByteArray))
   | buffered
 
@@ -1059,24 +1111,23 @@ private def handleDataFrame (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     | none => pure .foreign
     | some (index, item) =>
         if item.autoConsume then
-          pure (.auto index item)
+          pure .auto
         else
-          match item.pullWaiters[0]? with
-          | some waiter =>
-              let rest := item.pullWaiters.extract 1 item.pullWaiters.size
+          match popPullWaiter? item.pullWaiters with
+          | some (waiter, rest) =>
               laneRef.set { lane with
                 active := replaceActive lane.active index
                   { item with pullWaiters := rest } }
               pure (.pull index item waiter)
           | none =>
-              let updated := { item with rawData := item.rawData.push frame }
+              let updated := activeRawPush item frame
               laneRef.set { lane with
                 active := replaceActive lane.active index updated }
               pure .buffered
   match entry with
   | .buffered => pure (.ok ())
   | .foreign => applyEvent pc shared laneRef (.frame frame)
-  | .auto _ _ => applyEvent pc shared laneRef (.frame frame)
+  | .auto => applyEvent pc shared laneRef (.frame frame)
   | .pull index item waiter =>
       let payload :=
         match Http.H2.Codec.applicationPayload? frame with
@@ -1102,17 +1153,16 @@ private def handleDataFrame (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
                   Latch.resolve waiter shared.push (.ok none)
             pure (.ok ())
 
-private partial def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
-    Pinned (Except Error Unit) := do
-  let buffer ← pinnedIO do pure (← laneRef.get).buffer
-  match scanFrame buffer with
-  | .needMore => pure (.ok ())
-  | .malformed error =>
+private partial def decodeBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
+    (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState)
+    (buffer : ByteArray) (offset : Nat) : Pinned (Except Error Nat) := do
+  match Http.H2.Codec.decode buffer offset Http.H2.Codec.defaultMaxFrameSize with
+  | .error (.incompleteHeader) => pure (.ok offset)
+  | .error (.incompletePayload _ _) => pure (.ok offset)
+  | .error error =>
       pure (.error (.connectionLost
         s!"the HTTP/2 frame could not be decoded: {reprStr error}"))
-  | .frame frame rest =>
-      pinnedIO (laneRef.modify fun l => { l with buffer := rest })
+  | .ok (frame, nextOffset) =>
       let outcome ←
         if frame.frameType == .goAway then
           handleGoAway pc shared ctrl laneRef frame
@@ -1122,7 +1172,38 @@ private partial def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared
           applyEvent pc shared laneRef (.frame frame)
       match outcome with
       | .error error => pure (.error error)
-      | .ok () => processBufferFrames pc shared ctrl laneRef
+      | .ok () =>
+          if nextOffset >= buffer.size then
+            pure (.ok nextOffset)
+          else
+            decodeBufferFrames pc shared ctrl laneRef buffer nextOffset
+
+private def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
+    (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
+    Pinned (Except Error Unit) := do
+  let (buffer, offset) ← pinnedIO do
+    let lane ← laneRef.get
+    pure (lane.buffer, lane.bufferOffset)
+  if buffer.size == 0 && offset == 0 then
+    pure (.ok ())
+  else if offset >= buffer.size then do
+    pinnedIO <| laneRef.modify fun l =>
+      { l with buffer := ByteArray.empty, bufferOffset := 0 }
+    pure (.ok ())
+  else
+    match ← decodeBufferFrames pc shared ctrl laneRef buffer offset with
+    | .error error => pure (.error error)
+    | .ok remaining =>
+        if remaining == offset then
+          pure (.ok ())
+        else if remaining >= buffer.size then do
+          pinnedIO <| laneRef.modify fun l =>
+            { l with buffer := ByteArray.empty, bufferOffset := 0 }
+          pure (.ok ())
+        else do
+          pinnedIO <| laneRef.modify fun l =>
+            { l with buffer := buffer, bufferOffset := remaining }
+          pure (.ok ())
 
 /-! ## Read waiting -/
 
@@ -1395,7 +1476,7 @@ private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Share
       laneRef.set { lane with active := kept, suppressed := lane.suppressed ++ ids }
       pure ids
     let mut outcome : Except Error Unit := .ok ()
-    for id in queuedIds.toList do
+    for id in queuedIds do
       match ← applyEvent pc shared laneRef (.cancel id) with
       | .error error => outcome := Except.error error
       | .ok () => pure ()
@@ -1424,14 +1505,14 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
       pure (.error error)
   | .ok () =>
     -- Process newly arrived opens.
-    let openOutcome ← processOpensList pc shared laneRef opens.toList
+    let openOutcome ← processOpensAt pc shared laneRef opens 0
     match openOutcome with
     | .error error => do
         failLaneActive shared laneRef error
         cancelDrainTimer laneRef
         pure (.error error)
     | .ok () =>
-      let cmdOutcome ← processCommandsList pc shared laneRef commands.toList
+      let cmdOutcome ← processCommandsAt pc shared laneRef commands 0
       match cmdOutcome with
       | .error error => do
           failLaneActive shared laneRef error
@@ -1446,12 +1527,12 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
             pure (.error error)
         | .ok () => do
             let lane ← pinnedIO laneRef.get
-            -- Refresh the expired flag from shared state.
-            let expired ← pinnedIO do
-              shared.state.atomically do
-                let st ← get
-                pure (st.drainExpired || drainExp)
             if lane.closing || lane.draining then
+              -- Refresh the expired flag from shared state.
+              let expired ← pinnedIO do
+                shared.state.atomically do
+                  let st ← get
+                  pure (st.drainExpired || drainExp)
               if expired then do
                 failLaneActive shared laneRef .drainDeadline
                 cancelDrainTimer laneRef
@@ -1468,7 +1549,7 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                     pure (.error error)
                 | .ok none => laneLoopWork pc shared ctrl laneRef
                 | .ok (some bytes) => do
-                    pinnedIO (laneRef.modify fun l => { l with buffer := l.buffer ++ bytes })
+                    pinnedIO (laneRef.modify fun l => appendLaneBuffer l bytes)
                     laneLoopWork pc shared ctrl laneRef
             else
               let readOutcome ← waitRead pc shared ctrl laneRef
@@ -1479,7 +1560,7 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                   pure (.error error)
               | .ok none => laneLoopWork pc shared ctrl laneRef
               | .ok (some bytes) => do
-                  pinnedIO (laneRef.modify fun l => { l with buffer := l.buffer ++ bytes })
+                  pinnedIO (laneRef.modify fun l => appendLaneBuffer l bytes)
                   laneLoopWork pc shared ctrl laneRef
 
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
@@ -1488,7 +1569,7 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
   let firstErr : Option Error ←
     if first then
       let deferred ← pinnedIO (takeDeferredOpens shared)
-      match ← processOpensList pc shared laneRef deferred.toList with
+      match ← processOpensAt pc shared laneRef deferred 0 with
       | .error error => pure (some error)
       | .ok () => pure none
     else pure none

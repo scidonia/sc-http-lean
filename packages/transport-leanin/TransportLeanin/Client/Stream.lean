@@ -318,13 +318,18 @@ private def finishPolicyBounded (pb : PolicyHandleBackend) (response : Response)
 private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBackend) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) Response) := do
-  let pre ← LeanIn.Task.Async.ofIO (pb.state.atomically do
-    let st ← get
-    pure (st.terminalRefusal, st.raw, st.request, st.base, st.hops,
-      st.remaining, st.attempt, st.bodyStarted?, st.deliveryStarted))
-  match pre with
-  | (some refusal, _, _, _, _, _, _, _, _) => pure (.error (.refusal refusal))
-  | (none, raw, request, base, hops, remaining, attempt, bodyStarted?, deliveryStarted) => do
+  let snapshot ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get))
+  match snapshot.terminalRefusal with
+  | some refusal => pure (.error (.refusal refusal))
+  | none => do
+      let raw := snapshot.raw
+      let request := snapshot.request
+      let base := snapshot.base
+      let hops := snapshot.hops
+      let remaining := snapshot.remaining
+      let attempt := snapshot.attempt
+      let bodyStarted? := snapshot.bodyStarted?
+      let deliveryStarted := snapshot.deliveryStarted
       let outcome ← rawAwait binding raw
       let sourceStarted ←
         match bodyStarted? with
@@ -439,12 +444,11 @@ private def policyNext? (binding : OwnerBinding) (pb : PolicyHandleBackend) :
   if pb.kind == .awaitOnly then
     pure (.ok none)
   else do
-    let pre ← LeanIn.Task.Async.ofIO (pb.state.atomically do
-      let st ← get
-      pure (st.terminalRefusal, st.raw))
-    match pre with
-    | (some refusal, _) => pure (.error (.refusal refusal))
-    | (none, raw) =>
+    let snapshot ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get))
+    match snapshot.terminalRefusal with
+    | some refusal => pure (.error (.refusal refusal))
+    | none =>
+        let raw := snapshot.raw
         match ← rawNext? binding raw with
         | .error failure => pure (.error failure)
         | .ok none => pure (.ok none)
