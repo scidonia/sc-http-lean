@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # WebSocket bench driver: builds bench-serving and bench-websocket in bench, compiles the raw TCP
-# octet echo ceiling peer into a temporary directory, starts `bench-serving --mode ws-serve` with
+# octet echo ceiling peer into a temporary directory, starts
+# `bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` with
 # FIFO-held stdin and the ceiling peer on loopback, and runs bench-websocket against both.
 #
 # Run from the repository root through the dev shell:
@@ -10,6 +11,7 @@
 # reference gcloud instance.
 set -u
 
+mode=h1-carrier-group-pinned-streaming-upgrade
 rounds=3
 messages=500
 upgrades=100
@@ -35,12 +37,21 @@ tmp_dir=""
 server_fd_open=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-websocket-bench.sh [--rounds N] [--messages N] [--upgrades N] [--warmup N] [--connections N] [--in-flight N] [--workers N] [--out DIR]\n' >&2
+  printf 'usage: bash bench/scripts/run-websocket-bench.sh [--mode MODE] [--rounds N] [--messages N] [--upgrades N] [--warmup N] [--connections N] [--in-flight N] [--workers N] [--out DIR]\n' >&2
+  printf 'defaults: --mode h1-carrier-group-pinned-streaming-upgrade --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4\n' >&2
 }
 
 fail() {
   printf 'FAIL %s\n' "$*" >&2
   exit 1
+}
+
+canonical_mode() {
+  # $1 = canonical mode or legacy mode alias; echoes the canonical mode token.
+  case "$1" in
+  ws-serve) printf 'h1-carrier-group-pinned-streaming-upgrade\n' ;;
+  *) printf '%s\n' "$1" ;;
+  esac
 }
 
 stop_process() {
@@ -77,6 +88,15 @@ trap 'cleanup; exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+  --mode)
+    [ "$#" -ge 2 ] || fail "--mode expects a value"
+    mode="$2"
+    shift 2
+    ;;
+  --mode=*)
+    mode="${1#--mode=}"
+    shift
+    ;;
   --rounds)
     [ "$#" -ge 2 ] || fail "--rounds expects a value"
     rounds="$2"
@@ -159,6 +179,8 @@ while [ "$#" -gt 0 ]; do
     ;;
   esac
 done
+
+mode="$(canonical_mode "$mode")"
 
 case "$rounds" in
 '' | *[!0-9]*) fail "--rounds expects a positive integer, got '$rounds'" ;;
@@ -248,15 +270,15 @@ wait_for_exit() {
   return 0
 }
 
-server_fifo="$tmp_dir/ws-serve.in"
-server_out="$tmp_dir/ws-serve.out"
-server_err="$tmp_dir/ws-serve.err"
+server_fifo="$tmp_dir/server.in"
+server_out="$tmp_dir/server.out"
+server_err="$tmp_dir/server.err"
 ceiling_out="$tmp_dir/ceiling.out"
 ceiling_err="$tmp_dir/ceiling.err"
 driver_err="$tmp_dir/websocket.err"
 mkfifo "$server_fifo" || fail "could not create the server stdin FIFO"
 
-"$server_bin" --mode ws-serve <"$server_fifo" >"$server_out" 2>"$server_err" &
+"$server_bin" --mode "$mode" <"$server_fifo" >"$server_out" 2>"$server_err" &
 server_pid=$!
 # Writer holds the FIFO open; this unblocks once the server opens its stdin.
 exec 3>"$server_fifo" || fail "could not open the server stdin FIFO"
@@ -265,7 +287,7 @@ server_fd_open=1
 ws_port="$(wait_for_port "$server_pid" "$server_out")"
 if [ -z "$ws_port" ]; then
   detail="$(tail -n 5 "$server_err" 2>/dev/null | tr '\n' ' ')"
-  fail "ws-serve did not announce PORT within ${port_wait_seconds}s (stderr: ${detail:-empty})"
+  fail "$mode did not announce PORT within ${port_wait_seconds}s (stderr: ${detail:-empty})"
 fi
 
 "$ceiling_bin" >"$ceiling_out" 2>"$ceiling_err" 3>&- &
@@ -329,11 +351,11 @@ if [ "$tee_rc" -ne 0 ]; then
 fi
 if [ "$server_exited" -ne 1 ]; then
   detail="$(tail -n 5 "$server_err" 2>/dev/null | tr '\n' ' ')"
-  fail "ws-serve did not exit within ${exit_wait_seconds}s after stdin EOF (stderr: ${detail:-empty})"
+  fail "$mode did not exit within ${exit_wait_seconds}s after stdin EOF (stderr: ${detail:-empty})"
 fi
 if [ "$server_rc" -ne 0 ]; then
   detail="$(tail -n 5 "$server_err" 2>/dev/null | tr '\n' ' ')"
-  fail "ws-serve exited $server_rc after stdin EOF (stderr: ${detail:-empty})"
+  fail "$mode exited $server_rc after stdin EOF (stderr: ${detail:-empty})"
 fi
 if [ "$ceiling_died" -ne 0 ]; then
   detail="$(tail -n 5 "$ceiling_err" 2>/dev/null | tr '\n' ' ')"

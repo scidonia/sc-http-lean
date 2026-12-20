@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Old-shape HTTP/1.1 verification driver: runs the old-shape workloads (d1, p16, churn) against
-# the serving arms (h1-shared, h1-compat, node-h1) with a fresh loopback server per point, pinned
-# server and client cores, and prints one keyed metadata block plus one keyed table row per point.
+# the serving arms (h1-single-pinned-buffered, h1-compat, node-h1) with a fresh loopback server
+# per point, pinned server and client cores, and prints one keyed metadata block plus one keyed
+# table row per point. Legacy `h1-shared` is accepted as a deprecated input alias for
+# `h1-single-pinned-buffered`; emitted arm labels are canonical.
 #
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
@@ -9,7 +11,7 @@
 # The figures are workstation development-loop baselines; values are recorded, never asserted.
 set -u
 
-arms_csv="h1-shared,h1-compat,node-h1"
+arms_csv="h1-single-pinned-buffered,h1-compat,node-h1"
 workloads_csv="d1,p16,churn"
 connections_csv="1,8,32"
 duration_ms=5000
@@ -198,7 +200,7 @@ validate_no_list_edge() {
 arms=()
 arms_joined=""
 validate_arms() {
-  local raw="$1" token
+  local raw="$1" token canonical
   local -A seen=()
   validate_no_list_edge "--arms" "$raw"
   IFS=, read -r -a tokens <<<"$raw"
@@ -207,16 +209,17 @@ validate_arms() {
   fi
   for token in "${tokens[@]}"; do
     case "$token" in
-    h1-shared | h1-compat | node-h1) ;;
+    h1-shared) canonical="h1-single-pinned-buffered" ;;
+    h1-single-pinned-buffered | h1-compat | node-h1) canonical="$token" ;;
     *)
-      fail "--arms unknown arm '$token' (expected h1-shared, h1-compat, node-h1)"
+      fail "--arms unknown arm '$token' (expected h1-single-pinned-buffered, h1-compat, node-h1)"
       ;;
     esac
-    if [ -n "${seen[$token]+x}" ]; then
-      fail "--arms duplicate arm '$token'"
+    if [ -n "${seen[$canonical]+x}" ]; then
+      fail "--arms duplicate arm '$canonical'"
     fi
-    seen[$token]=1
-    arms+=("$token")
+    seen[$canonical]=1
+    arms+=("$canonical")
   done
   arms_joined="$(
     IFS=,
@@ -334,16 +337,16 @@ if [ "$no_build" -eq 0 ]; then
   build_log=""
 fi
 
-uses_h1_shared=0
+uses_h1_single_pinned_buffered=0
 uses_h1_compat=0
 for arm in "${arms[@]}"; do
   case "$arm" in
-  h1-shared) uses_h1_shared=1 ;;
+  h1-single-pinned-buffered) uses_h1_single_pinned_buffered=1 ;;
   h1-compat) uses_h1_compat=1 ;;
   esac
 done
 
-if [ "$uses_h1_shared" -eq 1 ] && ! [ -x "$server_bin" ]; then
+if [ "$uses_h1_single_pinned_buffered" -eq 1 ] && ! [ -x "$server_bin" ]; then
   fail "missing bench-serving binary at $server_bin"
 fi
 if [ "$uses_h1_compat" -eq 1 ] && ! [ -x "$compat_bin" ]; then
@@ -388,8 +391,8 @@ start_server() {
   server_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-h1-olds-hape-in.XXXXXX")" || return 1
   mkfifo "$server_fifo" || return 1
   case "$arm" in
-  h1-shared)
-    taskset -c "$server_cpu" "$server_bin" --mode h1-shared <"$server_fifo" >"$capture" 2>&1 &
+  h1-single-pinned-buffered)
+    taskset -c "$server_cpu" "$server_bin" --mode h1-single-pinned-buffered <"$server_fifo" >"$capture" 2>&1 &
     ;;
   h1-compat)
     taskset -c "$server_cpu" "$compat_bin" <"$server_fifo" >"$capture" 2>&1 &

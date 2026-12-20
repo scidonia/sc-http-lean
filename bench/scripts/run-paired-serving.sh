@@ -8,7 +8,7 @@
 # directory.
 #
 # Run from the repository root through the dev shell:
-#   nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1
+#   nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh --mode h1-carrier-group-pinned-dispatch-mailbox --workers 1
 #
 # The figures are workstation development-loop baselines; values are recorded,
 # never asserted.
@@ -25,7 +25,7 @@ nrequests=4000
 warmup=1000
 out_dir="bench/results/paired-serving"
 
-mode=h1-dispatched-mailbox
+mode=h1-carrier-group-pinned-dispatch-mailbox
 workers=1
 fixed_clients=4
 
@@ -68,6 +68,26 @@ cleanup_current() {
 fail() {
   printf 'FAIL %s\n' "$*" >&2
   exit 1
+}
+
+canonical_mode() {
+  # $1 = canonical mode or legacy mode alias; echoes the canonical mode token.
+  case "$1" in
+  h1-serve) printf 'h1-carrier-group-pinned-streaming\n' ;;
+  h1-shared) printf 'h1-single-pinned-buffered\n' ;;
+  h1-shared-group) printf 'h1-carrier-group-queued-buffered\n' ;;
+  h1-pinned-buffered) printf 'h1-carrier-group-pinned-buffered\n' ;;
+  h1-single-pinned) printf 'h1-single-pinned-streaming\n' ;;
+  h1-single-queued) printf 'h1-single-queued-buffered\n' ;;
+  h1-dispatched-1) printf 'h1-carrier-group-pinned-dispatch-inline-1\n' ;;
+  h1-dispatched-n) printf 'h1-carrier-group-pinned-dispatch-inline-4\n' ;;
+  h1-dispatched-mailbox) printf 'h1-carrier-group-pinned-dispatch-mailbox\n' ;;
+  h2-serve) printf 'h2-carrier-group-pinned-streaming\n' ;;
+  h2-inline) printf 'h2-carrier-group-pinned-streaming-dispatch-inline\n' ;;
+  h2-shared) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
+  ws-serve) printf 'h1-carrier-group-pinned-streaming-upgrade\n' ;;
+  *) printf '%s\n' "$1" ;;
+  esac
 }
 
 trap 'cleanup_current' EXIT
@@ -203,6 +223,8 @@ while [ "$#" -gt 0 ]; do
     ;;
   esac
 done
+
+mode="$(canonical_mode "$mode")"
 
 case "$rounds" in
 '' | *[!0-9]*) fail "--rounds expects a positive integer, got '$rounds'" ;;

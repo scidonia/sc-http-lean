@@ -5,7 +5,7 @@
 # the Python summarizer.
 #
 # Run from the repository root through the dev shell:
-#   nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-shared
+#   nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline
 #
 # The callgrind tools (valgrind, callgrind_control) and taskset are host-gated optional
 # dependencies not supplied by the flake dev shell; when any required tool is missing the driver
@@ -14,8 +14,8 @@
 # asserted.
 set -u
 
-arm="h2-shared"
-mode="h2-shared"
+arm="h2-carrier-group-pinned-streaming-inline"
+mode="h2-carrier-group-pinned-streaming-inline"
 workers=1
 requests=200
 path="/bench"
@@ -49,8 +49,8 @@ profile=""
 instrumentation_on=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-h2-callgrind.sh [--arm h2-shared|h2-inline] [--workers N] [--requests N] [--path PATH] [--server-cpu N] [--client-cpu N] [--out DIR] [--server-bin PATH] [--valgrind PATH] [--callgrind-control PATH] [--no-build]\n' >&2
-  printf 'defaults: --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind --server-bin bench/.lake/build/bin/bench-serving\n' >&2
+  printf 'usage: bash bench/scripts/run-h2-callgrind.sh [--arm h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline] [--workers N] [--requests N] [--path PATH] [--server-cpu N] [--client-cpu N] [--out DIR] [--server-bin PATH] [--valgrind PATH] [--callgrind-control PATH] [--no-build]\n' >&2
+  printf 'defaults: --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind --server-bin bench/.lake/build/bin/bench-serving\n' >&2
 }
 
 cleanup_current() {
@@ -248,16 +248,18 @@ parse_cpu() {
   printf -v "$outvar" '%s' "$((10#$raw))"
 }
 
+raw_arm="$arm"
 case "$arm" in
-h2-shared)
-  mode="h2-shared"
-  ;;
-h2-inline)
-  mode="h2-inline"
+h2-shared) arm="h2-carrier-group-pinned-streaming-inline" ;;
+h2-inline) arm="h2-carrier-group-pinned-streaming-dispatch-inline" ;;
+esac
+case "$arm" in
+h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-dispatch-inline)
+  mode="$arm"
   ;;
 *)
   usage
-  fail "--arm expects h2-shared or h2-inline, got '$arm'"
+  fail "--arm expects h2-carrier-group-pinned-streaming-inline or h2-carrier-group-pinned-streaming-dispatch-inline, got '$raw_arm'"
   ;;
 esac
 parse_positive_integer "--workers" "$workers" workers

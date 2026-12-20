@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# CPU-burn versus waiting split driver: pins bench-serving's h2-serve arm and
+# CPU-burn versus waiting split driver: pins bench-serving's
+# h2-carrier-group-pinned-streaming arm and
 # h2load to disjoint CPU sets, attaches `perf stat -p <server-pid>` (with the
 # /proc/<pid>/stat fallback when perf is unavailable or refuses) while h2load
 # drives the fixed-concurrency h2c load, and reports server CPU time per
@@ -15,7 +16,7 @@ set -u
 runs=2
 requests=12000
 warmup=1000
-mode=h2-serve
+mode=h2-carrier-group-pinned-streaming
 workers=1
 server_cpu=2
 client_cpus=4-7
@@ -24,7 +25,7 @@ server_bin_override=""
 git_head_override=""
 
 usage() {
-  printf 'usage: bash bench/scripts/run-cpu-split.sh [--runs N] [--requests N] [--warmup N] [--mode MODE] [--workers N] [--server-cpu N] [--client-cpus LIST] [--out DIR] [--server-bin PATH] [--git-head REV]\n' >&2
+  printf 'usage: bash bench/scripts/run-cpu-split.sh [--runs N] [--requests N] [--warmup N] [--mode MODE (default: h2-carrier-group-pinned-streaming)] [--workers N] [--server-cpu N] [--client-cpus LIST] [--out DIR] [--server-bin PATH] [--git-head REV]\n' >&2
 }
 
 while [ "$#" -gt 0 ]; do
@@ -58,6 +59,28 @@ fail() {
   printf 'FAIL %s\n' "$*" >&2
   exit 1
 }
+
+canonical_mode() {
+  # $1 = canonical mode or legacy mode alias; echoes the canonical mode token.
+  case "$1" in
+  h1-serve) printf 'h1-carrier-group-pinned-streaming\n' ;;
+  h1-shared) printf 'h1-single-pinned-buffered\n' ;;
+  h1-shared-group) printf 'h1-carrier-group-queued-buffered\n' ;;
+  h1-pinned-buffered) printf 'h1-carrier-group-pinned-buffered\n' ;;
+  h1-single-pinned) printf 'h1-single-pinned-streaming\n' ;;
+  h1-single-queued) printf 'h1-single-queued-buffered\n' ;;
+  h1-dispatched-1) printf 'h1-carrier-group-pinned-dispatch-inline-1\n' ;;
+  h1-dispatched-n) printf 'h1-carrier-group-pinned-dispatch-inline-4\n' ;;
+  h1-dispatched-mailbox) printf 'h1-carrier-group-pinned-dispatch-mailbox\n' ;;
+  h2-serve) printf 'h2-carrier-group-pinned-streaming\n' ;;
+  h2-inline) printf 'h2-carrier-group-pinned-streaming-dispatch-inline\n' ;;
+  h2-shared) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
+  ws-serve) printf 'h1-carrier-group-pinned-streaming-upgrade\n' ;;
+  *) printf '%s\n' "$1" ;;
+  esac
+}
+
+mode="$(canonical_mode "$mode")"
 
 if ! [ -f bench/lakefile.lean ] || ! [ -f bench/ServeBench.lean ]; then
   fail "run from the repository root (bench/lakefile.lean not found under $PWD)"
