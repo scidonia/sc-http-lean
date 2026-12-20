@@ -66,6 +66,8 @@ at commit `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows nami
 
 ## Construction
 
+In this Construction section, route names and bench mode tokens are written in their current canonical form; the legacy token used in a recorded run is an accepted input alias for the same route or mode. The recorded rows, section headings, and historical commands below preserve their original labels, with old-to-canonical annotations in **Historical benchmark naming**.
+
 The machine and toolchain for the canonical rows are the ones the drivers report in their
 metadata: the serving-matrix run of `2026-12-18T13:06:31Z` at git head `87c1a32`, the dispatcher
 run of `2026-12-18T13:07:41Z`, the decomposition run of `2026-12-18T13:07:47Z`, and the WebSocket
