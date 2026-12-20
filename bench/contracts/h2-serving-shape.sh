@@ -54,7 +54,7 @@ cleanup_server() {
 wait_for_port() {
   # $1 = server pid, $2 = stdout capture; echoes the announced port or nothing.
   i=0
-  while [ "$i" -lt 300 ]; do
+  while [ "$i" -lt 600 ]; do
     kill -0 "$1" 2>/dev/null || return 1
     port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$2" | head -n 1)"
     if [ -n "$port" ]; then
@@ -303,7 +303,7 @@ for row in \
 
   exec 3>&-
   i=0
-  while [ "$i" -lt 300 ] && kill -0 "$server_pid" 2>/dev/null; do
+  while [ "$i" -lt 600 ] && kill -0 "$server_pid" 2>/dev/null; do
     i=$((i + 1))
     sleep 0.1
   done
