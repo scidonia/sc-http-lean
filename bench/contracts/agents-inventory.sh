@@ -1084,7 +1084,7 @@ require_scaling_block_fact scaling-dryrun 'bounded short-window dry-run with the
 require_scaling_block_fact scaling-shape-only 'while asserting output shape and bindings only and never measured values'
 require_scaling_block_fact scaling-historical '`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)'
 require_scaling_block_fact scaling-h2shared-not-arm '`serveH1SinglePinnedBuffered` and `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms'
-require_scaling_block_fact scaling-historical-matrix 'historical matrix driver, contract, and recorded rows remain unchanged'
+require_scaling_block_fact scaling-historical-matrix 'historical 20-arm list, order, and recorded rows remain unchanged'
 require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-carrier-group-queued-buffered` and `h1-carrier-group-queued-buffered --workers 4` rows and the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
 require_scaling_block_fact serving-modes-h1-pinned-buffered 'the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows'
 require_scaling_block_fact serving-modes-h1-single-queued 'also the `h1-single-queued-buffered` and `h1-single-queued-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'

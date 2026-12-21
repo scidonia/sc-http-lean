@@ -1261,6 +1261,11 @@ and unmatched-thread comparisons are diagnostic-only, never headline or acceptan
 - **Lean serving modes and workers.** Every worker-aware mode honors `--workers N` (default 1);
   `h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N `serve-carrier`
   rows, and it emits no `serve-connection` rows because its route has no `onAccepted?` observer.
+  Fixed-shape modes keep their fixed worker/carrier count and ignore `--workers`
+  (`h1-carrier-group-pinned-dispatch-inline-1`, `h1-carrier-group-pinned-dispatch-mailbox`,
+  `h1-single-pinned-buffered`, `h1-single-pinned-streaming`, and
+  `h1-carrier-group-pinned-streaming-upgrade` are fixed at 1); `h1-carrier-group-pinned-dispatch-inline-4`
+  defaults to 4 workers when `--workers` is omitted, and the H2 modes default to 1.
   Matched Lean H1 uses `h1-carrier-group-queued-buffered` and matched Lean H2 uses
   `h2-carrier-group-pinned-streaming-inline`; both emit sorted `serve-connection` rows and one
   `serve-connection-total` row. Every HTTP serving mode emits one truthful
@@ -1269,24 +1274,18 @@ and unmatched-thread comparisons are diagnostic-only, never headline or acceptan
 - **Node cluster anchor.** `node bench/anchor-node/server.mjs --proto h1|h2` keeps the
   single-process anchor (`--execution single --workers 1`, the default) and adds
   `--execution cluster --workers N`, which forks N Node cluster worker processes sharing one
-  announced loopback listener. The primary prints `serve-server runtime=single workers=1
-  declared_workers=1` or `serve-server runtime=cluster workers=N declared_workers=N` after
+  announced loopback listener. The primary prints `serve-server runtime=single workers=1 declared_workers=1` or `serve-server runtime=cluster workers=N declared_workers=N` after
   `PORT <n>`; invalid worker or execution combinations refuse with usage text and no `PORT`.
 - **Hyper server controls.** `anchor-hyper` server role accepts `--runtime single|multi` and
   `--tokio-workers N` (positive; `--tokio-workers` requires explicit `--runtime multi`).
-  `--runtime single` builds the current-thread runtime and reports `serve-server runtime=single
-  workers=1 declared_workers=1`; `--runtime multi --tokio-workers N` builds explicit multi-thread
+  `--runtime single` builds the current-thread runtime and reports `serve-server runtime=single workers=1 declared_workers=1`; `--runtime multi --tokio-workers N` builds explicit multi-thread
   Tokio with N worker threads and reports `serve-server runtime=multi workers=N declared_workers=N`;
-  the default unsized multi-thread runtime reports `serve-server runtime=multi
-  workers=<available_parallelism> declared_workers=auto`. Invalid combinations refuse with usage
+  the default unsized multi-thread runtime reports `serve-server runtime=multi workers=<available_parallelism> declared_workers=auto`. Invalid combinations refuse with usage
   text and no `PORT`.
 - **Matrix attestation and rows.** The driver validates each server's `serve-server` line against
   the arm's expected runtime and worker count and fails on a missing, duplicate, or mismatched
   row. It emits `matrix-meta profile=<default|matched>`, keyed `server_workers`, and
-  `construction`; one `matrix-server round=<r> arm=<arm> runtime=<token> workers=<N>
-  declared_workers=<N|auto>` row immediately before each `matrix round=<r> arm=<arm>
-  url_port=<port> workers=<N> runtime=<token> req_s=<number> p50=<latency> p99=<latency>
-  max=<latency>` row, where `max` is the h2load maximum request latency; sorted `matrix-carrier`
+  `construction`; one `matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N|auto>` row immediately before each `matrix round=<r> arm=<arm> url_port=<port> workers=<N> runtime=<token> req_s=<number> p50=<latency> p99=<latency> max=<latency>` row, where `max` is the h2load maximum request latency; sorted `matrix-carrier`
   rows beside each measured Lean arm; and `matrix-connection` rows with one
   `matrix-connection-total` row forwarding Lean accepted-loop connection distribution for observer
   arms (every matched Lean arm; anchors emit none). The 26-arm matched profile's recorded rows and

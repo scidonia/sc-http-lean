@@ -2455,7 +2455,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH`, `--no-build`, and
   `--git-head REV` with its defaults unchanged; while asserting output shape and bindings only
   and never measured values; `serveH1SinglePinnedBuffered` and
-  `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms (`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)), and the historical matrix driver, contract, and recorded rows remain unchanged:
+  `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms (`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)), and the historical 20-arm list, order, and recorded rows remain unchanged:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh

@@ -85,7 +85,7 @@ A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tl
 In this Construction section, route names and bench mode tokens are written in their current canonical form; the legacy token used in a recorded run is an accepted input alias for the same route or mode. The recorded rows, section headings, and historical commands below preserve their original labels, with old-to-canonical annotations in **Historical benchmark naming**.
 
 Earlier recorded rows in this document that compare servers with different request-processing
-worker/thread counts (the single-process Node anchor, hyper's unsized default or 8-worker runtime,
+worker/thread counts (the single-process Node anchor, hyper's unsized default multi-thread runtime,
 and Lean's 1- or 4-worker routes) are diagnostic-only: they are not equal-thread comparisons and
 are never headline or acceptance evidence. The dated **Recorded workstation development-loop
 matched-worker serving matrix (2026-12-21)** section supersedes them for equal-thread comparisons;
@@ -3884,7 +3884,7 @@ nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
 `shared-scaling-shape.sh` checks the fixed seventeen arms, their route/axis/count mapping, the
 alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row
 shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now includes the `h1-carrier-group-queued-buffered`, `h1-carrier-group-queued-buffered --workers 4`, `h1-carrier-group-pinned-buffered`, `h1-carrier-group-pinned-buffered --workers 4`, `h1-single-queued-buffered`, `h1-single-queued-buffered --workers 4` and `h1-single-pinned-streaming` rows with their `serve-connection` rows, and `h2-serving-shape.sh` includes the `h1-carrier-group-pinned-buffered`, `h1-carrier-group-queued-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming` usage tokens among the thirteen supported mode tokens. The
-historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.
+historical 20-arm list, order, and recorded rows remain unchanged.
 
 The driver remains a development-loop instrument on a shared host with no CPU pinning, loopback
 `127.0.0.1` traffic only, and the fixed 200-byte `bench-serving` response body. The reference
@@ -7534,8 +7534,9 @@ nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh --profile ma
   Worker-count matching is not CPU-budget matching: no CPU pinning or CPU budget is portioned
   across arms.
 - **Serve-server attestation and driver validation.** Every server prints one
-  `serve-server runtime=<token> workers=<N> declared_workers=<N>` metadata row after `PORT <n>`;
-  the driver validates it against the arm's expected runtime and worker count and fails the run on
+  `serve-server runtime=<token> workers=<N> declared_workers=<N>` metadata row after `PORT <n>`
+  (Lean rows also carry `mode=<canonical mode>` before `runtime=`); the driver validates it
+  against the arm's expected mode, runtime, and worker count and fails the run on
   a missing, duplicate, or mismatched row. Immediately before each `matrix` row the driver emits a
   `matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N>` row; the
   `matrix` row carries `url_port`, `workers`, `runtime`, `req_s`, `p50`, `p99`, and `max`, where
@@ -8023,7 +8024,9 @@ flake.
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all twenty arms, warmup on `h1-carrier-group-pinned-streaming`;
-  `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
+  `--profile default|matched` selects the historical twenty-arm default or the 26-arm matched-worker
+  profile recorded under **Recorded workstation development-loop matched-worker serving matrix
+  (2026-12-21)**; `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
   recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-carrier-group-pinned-streaming-4` for the head that recorded that arm separately):
 
   ```bash
@@ -8031,7 +8034,8 @@ flake.
   ```
 
   The driver prints `matrix-meta ...` lines and one `matrix <round> <arm> ...` line per (arm,
-  round), and writes raw per-(arm, round) h2load output to `bench/results/`.
+  round), and writes raw per-(arm, round) h2load output to `bench/results/`. The matched-worker
+  profile's shape contract is `bench/contracts/matched-worker-matrix-shape.sh`.
 
 - Outbound dispatcher at the recorded size, against a `bench-serving --mode h2-carrier-group-pinned-streaming` peer started
   with FIFO-held stdin:
@@ -8177,6 +8181,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/matched-worker-matrix-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-build-failure.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh
