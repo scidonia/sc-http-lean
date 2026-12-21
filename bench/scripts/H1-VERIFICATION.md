@@ -7,8 +7,8 @@ route-matrix glossary and old-to-canonical mapping live in `packages/http-server
 and under **Historical benchmark naming** below. Every figure below is a
 workstation development-loop baseline recorded from an executed run; the fixture behavior checks
 and drivers assert output shapes only and never assert measured values, while the document-shape
-phase asserts recorded documentation facts only. The current LeanIn pin is `v0.28.1` at commit
-`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`. The recorded baseline rows below are historical
+phase asserts recorded documentation facts only. The current LeanIn pin is `v0.29.0` at commit
+`494592a7937e45527a676d200f78b5e298e671c5`. The recorded baseline rows below are historical
 workstation development-loop baselines from an earlier pin, recorded and never asserted; the
 historical LeanIn `v0.26.0` final re-run at commit
 `8e75510b78165c89c7d1f1207c4e1de42dc093f8` is recorded under

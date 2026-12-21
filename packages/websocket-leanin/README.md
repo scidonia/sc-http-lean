@@ -46,12 +46,12 @@ clock (`TransportLeanin.Takeover.readOrigin?`) and enforces it around each carri
 the carrier through `TransportLeanin.Takeover.readWith?` with the stop token and the remaining
 whole-millisecond bound. The carrier read in turn is the runtime's cancelable receive:
 `LeanIn.Net.Tcp.recv?` and `LeanIn.Net.Tcp.PinnedClient.recv?` reach
-`LeanIn.Net.ReadSlot.recv?`, which at LeanIn v0.28.1 races its readiness, stop, and optional
+`LeanIn.Net.ReadSlot.recv?`, which at LeanIn v0.29.0 races its readiness, stop, and optional
 deadline watcher handles with `Runtime.Leaf.race` (`LeanIn/Net/Transport.lean`). `docs/interface.md`
 describes `Runtime.Leaf.race` as `Task.select` followed by cancellation of every non-winner. A
 stop or a spent budget releases the receive admission and leaves the client and carrier usable.
 
-LeanIn v0.28.1 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select` over
+LeanIn v0.29.0 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select` over
 `SelectArm.cell` and `SelectArm.timer` arms (`docs/async-guide.md`, section "Spawn, select, and a
 timer"; `docs/interface.md` §4; `LeanIn/Runtime/VM.lean` `SelectArm`/`select`), with homogeneous
 `select!` as `Task.select` sum sugar and, for arbitrary heterogeneous awaited operations, the
