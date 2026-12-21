@@ -7,7 +7,7 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twenty-two benchmark contract commands (including the h1
+# Outcome: each of the twenty-three benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
 # HTTP/2 callgrind shape command, the anchor workload contract, the focused
@@ -430,6 +430,7 @@ for cmd in \
   bench/contracts/microbench-structure.sh \
   bench/contracts/serving-modes.sh \
   bench/contracts/serving-matrix-shape.sh \
+  bench/contracts/matched-worker-matrix-shape.sh \
   bench/contracts/decomp-shape.sh \
   bench/contracts/anchor-servers.sh \
   bench/contracts/dispatcher-shape.sh \
@@ -556,7 +557,7 @@ if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twenty-two bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-three bench contract commands listed exactly once\n'
 fi
 
 route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
@@ -568,6 +569,18 @@ fi
 route_matrix_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' "$doc" || true)"
 if [ "${route_matrix_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: route-matrix-shape contract command appears %d times in the document, expected exactly 1\n' "${route_matrix_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+matched_worker_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/matched-worker-matrix-shape.sh' || true)"
+if [ "${matched_worker_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: matched-worker-matrix-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${matched_worker_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+matched_worker_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/matched-worker-matrix-shape.sh' "$doc" || true)"
+if [ "${matched_worker_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: matched-worker-matrix-shape contract command appears %d times in the document, expected exactly 1\n' "${matched_worker_doc_command_count:-0}" >&2
   fail=1
 fi
 
@@ -1079,6 +1092,59 @@ require_scaling_block_fact serving-modes-h1-single-pinned 'the `h1-single-pinned
 require_scaling_block_fact h2-shape-token 'with the usage/help line listing the thirteen supported mode tokens including `h2-carrier-group-pinned-streaming-inline`, `h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
+fi
+
+# --- Matched-worker matrix shape advisory bullet and serving/anchor entry updates ---
+group_fail=0
+require_matched_advisory_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL matched-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_matched_advisory_fact serving-modes-attestation 'each driven HTTP serving mode also emits one truthful'
+require_matched_advisory_fact serving-modes-attestation-shape '`serve-server mode=<canonical mode> runtime=leanin workers=<actual> declared_workers=<declared>`'
+require_matched_advisory_fact serving-modes-placement 'line after `PORT <n>` and before its `serve-carrier` rows'
+require_matched_advisory_fact serving-modes-pinned-workers '`h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N carrier rows and no `serve-connection` rows'
+require_matched_advisory_fact serving-matrix-fields 'every `matrix` row carries `workers`, `runtime`, and `max`'
+require_matched_advisory_fact serving-matrix-server 'each `matrix` row is immediately preceded by a validated `matrix-server` attestation'
+require_matched_advisory_fact serving-matrix-connections 'observer Lean arms forward `matrix-connection`/`matrix-connection-total` rows summed to the total, anchors and warmup emit none'
+require_matched_advisory_fact serving-matrix-meta 'meta carries `profile=default`, keyed `server_workers`, and `construction`'
+require_matched_advisory_fact anchor-node 'covers the Node single-process (`--execution single --workers 1`) and cluster (`--execution cluster --workers N`) anchors'
+require_matched_advisory_fact anchor-hyper 'hyper server `--runtime single|multi` and `--tokio-workers N` controls'
+require_matched_advisory_fact anchor-metadata '`serve-server runtime=<token> workers=<N> declared_workers=<N|auto>` metadata row after `PORT <n>`'
+require_matched_advisory_fact anchor-refusals 'refusal of invalid worker/runtime combinations with usage text and no `PORT`'
+require_matched_advisory_fact anchor-structural 'structural assertions only, never measured values'
+require_matched_advisory_fact matched-bullet '- Matched-worker matrix shape:'
+require_matched_advisory_fact matched-driver 'asserts `bench/scripts/run-serving-matrix.sh --profile matched`'
+require_matched_advisory_fact matched-arms 'runs the fixed 26 matched-worker arms in declared order'
+require_matched_advisory_fact matched-axis 'Node cluster, hyper single/explicit-multi, and Lean carrier-group workers at 1/2/4/8 for H1 and H2'
+require_matched_advisory_fact matched-worker-matching 'worker-count matching by attested server workers (Node cluster worker processes, hyper runtime threads, Lean carrier workers) rather than CPU budget'
+require_matched_advisory_fact matched-diagnostic 'unmatched-thread comparisons diagnostic-only, never headline or acceptance evidence'
+require_matched_advisory_fact matched-attestation 'validated `serve-server` attestation'
+require_matched_advisory_fact matched-server-row 'one `matrix-server` row before each `matrix` row'
+require_matched_advisory_fact matched-row-fields '`workers`/`runtime`/`max` fields'
+require_matched_advisory_fact matched-connection 'Lean accepted-loop `matrix-connection` distribution rows for every matched Lean arm and none for anchors'
+require_matched_advisory_fact matched-carriers '60 `matrix-carrier` rows'
+require_matched_advisory_fact matched-raw '52 raw files'
+require_matched_advisory_fact matched-meta 'meta `profile=matched` and keyed `server_workers`'
+require_matched_advisory_fact matched-refusals 'refusal controls for unknown profile and missing values'
+require_matched_advisory_fact matched-never 'snapshot values never asserted'
+matched_bullet_count="$(grep -cF -- '- Matched-worker matrix shape:' "$doc" || true)"
+if [ "${matched_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL matched-advisory: matched-worker matrix shape bullet appears %s times in document, expected exactly 1\n' "${matched_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+matched_block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- '- Matched-worker matrix shape:' || true)"
+if [ "${matched_block_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL matched-advisory: matched-worker matrix shape bullet appears %s times in advisory block, expected exactly 1\n' "${matched_block_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS matched-advisory: matched-worker matrix shape entry and updated serving-modes/matrix/anchor facts present, command listed once\n'
 fi
 
 # --- Anchor workload contract advisory bullet facts ---

@@ -1239,6 +1239,239 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-mapping: benchmark vocabulary and focused-driver mapping present\n'
 fi
 
+# --- Matched-worker serving-matrix profile and server controls (package README) ---
+group_fail=0
+matched_profile_heading='### Matched-worker serving-matrix profile (26 arms)'
+matched_controls_heading='### Serving-matrix server controls and row metadata'
+focused_scaling_heading='### Focused scaling arms (17 arms)'
+for heading in "$matched_profile_heading" "$matched_controls_heading"; do
+  heading_count="$(grep -cxF -- "$heading" "$package_readme" || true)"
+  if [ "${heading_count:-0}" -ne 1 ]; then
+    printf 'FAIL matrix-matched: heading appears %s times in %s, expected exactly 1: %s\n' \
+      "${heading_count:-0}" "$package_readme" "$heading" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+done
+matched_profile_line="$(grep -nxF -- "$matched_profile_heading" "$package_readme" | cut -d: -f1 | head -n 1)"
+matched_controls_line="$(grep -nxF -- "$matched_controls_heading" "$package_readme" | cut -d: -f1 | head -n 1)"
+focused_scaling_line="$(grep -nxF -- "$focused_scaling_heading" "$package_readme" | cut -d: -f1 | head -n 1)"
+if [ -z "$matched_profile_line" ] || [ -z "$matched_controls_line" ] || [ -z "$focused_scaling_line" ]; then
+  printf 'FAIL matrix-matched: required matched/server-controls/focused-scaling headings missing for line order\n' >&2
+  fail=$((fail + 1))
+  group_fail=1
+elif ! { [ "$matched_profile_line" -lt "$matched_controls_line" ] && [ "$matched_controls_line" -lt "$focused_scaling_line" ]; }; then
+  printf 'FAIL matrix-matched: heading order invalid (matched profile %s, server controls %s, focused scaling %s)\n' \
+    "$matched_profile_line" "$matched_controls_line" "$focused_scaling_line" >&2
+  fail=$((fail + 1))
+  group_fail=1
+fi
+pkg_subsection() {
+  awk -v h="$2" '$0 == h {on=1; next} on && /^#/ {exit} on' "$1"
+}
+require_matched_profile_fact() {
+  local name="$1" text="$2"
+  if ! printf '%s' "$matched_profile_flat" | grep -qF -- "$text"; then
+    printf 'FAIL matrix-matched: missing %s in matched-worker profile section (%s)\n' "$name" "$text" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+matched_profile_section="$(pkg_subsection "$package_readme" "$matched_profile_heading")"
+matched_profile_flat="$(printf '%s\n' "$matched_profile_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [ -z "$matched_profile_flat" ]; then
+  printf 'FAIL matrix-matched: matched-worker profile section missing or empty\n' >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_matched_profile_fact driver '`bench/scripts/run-serving-matrix.sh`'
+  require_matched_profile_fact profiles '`--profile default|matched`'
+  require_matched_profile_fact default-profile '`default` is the historical 20-arm profile above'
+  require_matched_profile_fact matched-profile '`matched` declares the 26 matched-worker arms below in order'
+  require_matched_profile_fact matched-axis 'Node cluster, hyper single and explicit-multi, and Lean carrier-group workers at 1/2/4/8 for HTTP/1.1 and HTTP/2 under one fixed h2load construction'
+  require_matched_profile_fact construction 'one fresh server process per (arm, round)'
+  require_matched_profile_fact h2load 'h2load `-n <nrequests> -c 4` with `--h1` for H1 and `-p h2c -m 8` for H2'
+  require_matched_profile_fact warmup 'one discard 1000-request warmup on `h1-carrier-group-pinned-streaming`'
+  require_matched_profile_fact cpu-budget "worker-count matching pairs the server's request-processing worker/thread count, not a CPU budget"
+  require_matched_profile_fact diagnostic-rule 'unmatched-thread comparisons are diagnostic-only, never headline or acceptance evidence'
+fi
+matched_arms_table="$table_dir/matched-arms.tsv"
+if ! md_table_extract "$package_readme" \
+  'Canonical matched arm|Protocol|Server runtime / worker control' "$matched_arms_table"; then
+  printf 'FAIL matrix-matched: matched-worker arm table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$matched_arms_table" matrix-matched matched-arm-unique 1
+  matched_row_count="$(wc -l <"$matched_arms_table" | tr -d ' ')"
+  if [ "$matched_row_count" -ne 26 ]; then
+    printf 'FAIL matrix-matched: matched arm table has %s rows, expected exactly 26\n' "$matched_row_count" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+  matched_arm_specs=(
+    'node-h1-cluster-1|h1|node|1'
+    'node-h1-cluster-2|h1|node|2'
+    'node-h1-cluster-4|h1|node|4'
+    'node-h1-cluster-8|h1|node|8'
+    'hyper-h1-single|h1|hyper-single|1'
+    'hyper-h1-multi-1|h1|hyper-multi|1'
+    'hyper-h1-multi-2|h1|hyper-multi|2'
+    'hyper-h1-multi-4|h1|hyper-multi|4'
+    'hyper-h1-multi-8|h1|hyper-multi|8'
+    'h1-carrier-group-queued-buffered-w1|h1|lean-h1|1'
+    'h1-carrier-group-queued-buffered-w2|h1|lean-h1|2'
+    'h1-carrier-group-queued-buffered-w4|h1|lean-h1|4'
+    'h1-carrier-group-queued-buffered-w8|h1|lean-h1|8'
+    'node-h2-cluster-1|h2|node|1'
+    'node-h2-cluster-2|h2|node|2'
+    'node-h2-cluster-4|h2|node|4'
+    'node-h2-cluster-8|h2|node|8'
+    'hyper-h2-single|h2|hyper-single|1'
+    'hyper-h2-multi-1|h2|hyper-multi|1'
+    'hyper-h2-multi-2|h2|hyper-multi|2'
+    'hyper-h2-multi-4|h2|hyper-multi|4'
+    'hyper-h2-multi-8|h2|hyper-multi|8'
+    'h2-carrier-group-pinned-streaming-inline-w1|h2|lean-h2|1'
+    'h2-carrier-group-pinned-streaming-inline-w2|h2|lean-h2|2'
+    'h2-carrier-group-pinned-streaming-inline-w4|h2|lean-h2|4'
+    'h2-carrier-group-pinned-streaming-inline-w8|h2|lean-h2|8'
+  )
+  matched_index=0
+  for spec in "${matched_arm_specs[@]}"; do
+    IFS='|' read -r arm proto kind n <<<"$spec"
+    matched_index=$((matched_index + 1))
+    actual_arm="$(sed -n "${matched_index}p" "$matched_arms_table" | awk -F'\t' '{print $1}')"
+    actual_arm="$(cell_scalar "$actual_arm")"
+    if [ "$actual_arm" != "$arm" ]; then
+      printf 'FAIL matrix-matched: matched table row %s arm is %s, expected %s\n' "$matched_index" "$actual_arm" "$arm" >&2
+      fail=$((fail + 1))
+      group_fail=1
+    fi
+    require_table_cell_equals "$matched_arms_table" matrix-matched "matched-protocol-$arm" 1 "$arm" 2 "$proto"
+    case "$kind" in
+    node)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-node-$arm" 1 "$arm" 3 "Node cluster, $n worker"
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-node-control-$arm" 1 "$arm" 3 "\`--execution cluster --workers $n\`"
+      ;;
+    hyper-single)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-single-$arm" 1 "$arm" 3 'hyper current-thread runtime'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-single-control-$arm" 1 "$arm" 3 '`--runtime single`'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-single-workers-$arm" 1 "$arm" 3 'workers=1'
+      ;;
+    hyper-multi)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-multi-$arm" 1 "$arm" 3 'hyper explicit multi-thread Tokio'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-multi-control-$arm" 1 "$arm" 3 "\`--runtime multi --tokio-workers $n\`"
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-multi-workers-$arm" 1 "$arm" 3 "$n worker thread"
+      ;;
+    lean-h1)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h1-$arm" 1 "$arm" 3 'Lean carrier-group queued buffered'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h1-control-$arm" 1 "$arm" 3 "\`--workers $n\`"
+      ;;
+    lean-h2)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h2-$arm" 1 "$arm" 3 'Lean carrier-group pinned streaming inline'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h2-control-$arm" 1 "$arm" 3 "\`--workers $n\`"
+      ;;
+    esac
+  done
+fi
+matched_controls_section="$(pkg_subsection "$package_readme" "$matched_controls_heading")"
+matched_controls_flat="$(printf '%s\n' "$matched_controls_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_matched_controls_fact() {
+  local name="$1" text="$2"
+  if ! printf '%s' "$matched_controls_flat" | grep -qF -- "$text"; then
+    printf 'FAIL matrix-matched: missing %s in server-controls section (%s)\n' "$name" "$text" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+if [ -z "$matched_controls_flat" ]; then
+  printf 'FAIL matrix-matched: server-controls section missing or empty\n' >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_matched_controls_fact driver '`bench/scripts/run-serving-matrix.sh`'
+  require_matched_controls_fact profiles '`--profile default|matched`'
+  require_matched_controls_fact options '`--rounds N`, `--nrequests N`, `--out DIR`, and `--skip-arm NAME`'
+  require_matched_controls_fact defaults '`default` is the 20-arm profile above and `matched` is the 26-arm profile above.'
+  require_matched_controls_fact lean-workers 'Every worker-aware mode honors `--workers N` (default 1)'
+  require_matched_controls_fact pinned-streaming-workers '`h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N `serve-carrier` rows'
+  require_matched_controls_fact pinned-streaming-no-connection 'it emits no `serve-connection` rows because its route has no `onAccepted?` observer'
+  require_matched_controls_fact lean-matched-routes 'Matched Lean H1 uses `h1-carrier-group-queued-buffered` and matched Lean H2 uses `h2-carrier-group-pinned-streaming-inline`'
+  require_matched_controls_fact lean-connections 'both emit sorted `serve-connection` rows and one `serve-connection-total` row'
+  require_matched_controls_fact lean-server-attestation 'Every HTTP serving mode emits one truthful `serve-server mode=<canonical mode> runtime=leanin workers=<actual> declared_workers=<declared>` row after `PORT <n>` and before serving.'
+  require_matched_controls_fact node-anchor '`node bench/anchor-node/server.mjs --proto h1|h2` keeps the single-process anchor (`--execution single --workers 1`, the default)'
+  require_matched_controls_fact node-cluster '`--execution cluster --workers N`, which forks N Node cluster worker processes sharing one announced loopback listener'
+  require_matched_controls_fact node-single-metadata 'serve-server runtime=single workers=1 declared_workers=1'
+  require_matched_controls_fact node-cluster-metadata 'serve-server runtime=cluster workers=N declared_workers=N'
+  require_matched_controls_fact node-refusal 'invalid worker or execution combinations refuse with usage text and no `PORT`'
+  require_matched_controls_fact hyper-controls '`anchor-hyper` server role accepts `--runtime single|multi` and `--tokio-workers N` (positive; `--tokio-workers` requires explicit `--runtime multi`)'
+  require_matched_controls_fact hyper-single-metadata '`--runtime single` builds the current-thread runtime and reports `serve-server runtime=single workers=1 declared_workers=1`'
+  require_matched_controls_fact hyper-multi-metadata '`--runtime multi --tokio-workers N` builds explicit multi-thread Tokio with N worker threads and reports `serve-server runtime=multi workers=N declared_workers=N`'
+  require_matched_controls_fact hyper-auto-metadata 'default unsized multi-thread runtime reports `serve-server runtime=multi workers=<available_parallelism> declared_workers=auto`'
+  require_matched_controls_fact hyper-refusal 'Invalid combinations refuse with usage text and no `PORT`.'
+  require_matched_controls_fact driver-validation 'fails on a missing, duplicate, or mismatched row'
+  require_matched_controls_fact meta-profile '`matrix-meta profile=<default|matched>`'
+  require_matched_controls_fact meta-server-workers 'keyed `server_workers`'
+  require_matched_controls_fact meta-construction '`construction`'
+  require_matched_controls_fact matrix-server-row '`matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N|auto>` row immediately before each `matrix round=<r> arm=<arm> url_port=<port> workers=<N> runtime=<token> req_s=<number> p50=<latency> p99=<latency> max=<latency>` row'
+  require_matched_controls_fact matrix-max 'where `max` is the h2load maximum request latency'
+  require_matched_controls_fact matrix-carrier 'sorted `matrix-carrier` rows beside each measured Lean arm'
+  require_matched_controls_fact matrix-connections '`matrix-connection` rows with one `matrix-connection-total` row forwarding Lean accepted-loop connection distribution for observer arms (every matched Lean arm; anchors emit none)'
+  require_matched_controls_fact docs-pointer 'recorded rows and diagnostic-only unmatched-thread rule live in `docs/PERFORMANCE.md` under **Recorded workstation development-loop matched-worker serving matrix (2026-12-21)**'
+  require_matched_controls_fact external-raw 'raw outputs are kept outside the tracked repository'
+  require_matched_controls_fact never-measured 'measured values are never asserted'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS matrix-matched: matched-worker profile heading, 26-arm table/order, definition/diagnostic rule, and server-controls section present\n'
+fi
+
+group_fail=0
+if grep -qF -- 'bench fixes' "$package_readme"; then
+  printf 'FAIL matrix-matched: stale bench-fixes worker wording remains in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+fi
+if [ -f "$mode_table" ]; then
+  mode_row_cell="$(table_row_cell "$mode_table" 1 'h1-serve' 3)" || mode_row_cell=''
+  for needle in 'serveH1CarrierGroupPinnedStreaming' '--workers n' 'default 1' 'n workers = n carriers = n acceptors'; do
+    if ! [[ "$mode_row_cell" == *"$needle"* ]]; then
+      printf 'FAIL matrix-matched: h1-serve mode row missing worker behavior %s (cell: %s)\n' "$needle" "$mode_row_cell" >&2
+      fail=$((fail + 1))
+      group_fail=1
+    fi
+  done
+  if [[ "$mode_row_cell" == *'p = 1'* || "$mode_row_cell" == *'bench fixes'* ]]; then
+    printf 'FAIL matrix-matched: h1-serve mode row still carries stale p = 1 / bench fixes wording\n' >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS matrix-matched-stale: stale bench-fixes p = 1 cell absent and h1-serve worker behavior corrected\n'
+fi
+
+group_fail=0
+root_readme_flat="$(tr '\n' ' ' <"$root_readme" | tr -s '[:space:]' ' ')"
+require_root_matched_fact() {
+  local name="$1" text="$2"
+  if ! printf '%s' "$root_readme_flat" | grep -qF -- "$text"; then
+    printf 'FAIL docs-matched-pointer: missing %s in %s (%s)\n' "$name" "$root_readme" "$text" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+require_root_matched_fact driver 'bench/scripts/run-serving-matrix.sh'
+require_root_matched_fact profiles '`--profile default` (the historical twenty-arm matrix) and a `--profile matched` (26 matched-worker arms'
+require_root_matched_fact matched-axis 'Node cluster workers, hyper single/explicit-multi runtimes, and Lean carrier-group workers at 1/2/4/8 for HTTP/1.1 and HTTP/2 under one fixed h2load construction'
+require_root_matched_fact anchors 'Node `--execution cluster --workers N`, hyper `--runtime single|multi --tokio-workers N`'
+require_root_matched_fact serve-server 'emit `serve-server` metadata that the driver validates'
+require_root_matched_fact docs-pointer 'Construction, the matched-worker definition, the recorded 26-arm table, and the diagnostic-only unmatched-thread rule are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop matched-worker serving matrix (2026-12-21)**'
+require_root_matched_fact external-raw 'raw outputs stay outside the tracked repository and measured values are never asserted'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS docs-matched-pointer: root README carries matched-profile pointer, controls, PERFORMANCE section pointer, diagnostic rule, and raw/never-asserted wording\n'
+fi
+
 # --- Compatibility/deprecation policy, LeanIn mapping, annotation policy ---
 group_fail=0
 for fact in \

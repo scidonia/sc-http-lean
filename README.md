@@ -984,6 +984,17 @@ v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in
 `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn
 v0.26.1)**; canonical reference-instance rows remain pending and no measured values are recorded here.
 
+The serving matrix driver `bench/scripts/run-serving-matrix.sh` has a `--profile default` (the
+historical twenty-arm matrix) and a `--profile matched` (26 matched-worker arms pairing Node cluster
+workers, hyper single/explicit-multi runtimes, and Lean carrier-group workers at 1/2/4/8 for
+HTTP/1.1 and HTTP/2 under one fixed h2load construction). Anchor servers expose their worker/runtime
+controls (Node `--execution cluster --workers N`, hyper `--runtime single|multi --tokio-workers N`)
+and emit `serve-server` metadata that the driver validates. Construction, the matched-worker
+definition, the recorded 26-arm table, and the diagnostic-only unmatched-thread rule are in
+`docs/PERFORMANCE.md` under **Recorded workstation development-loop matched-worker serving matrix
+(2026-12-21)**; raw outputs stay outside the tracked repository and measured values are never
+asserted.
+
 The paired client fast-path harness `bench/scripts/run-client-fastpath-ab.sh` provides
 `canonical`, `timing`, and `profile` modes: it extracts the nominated base revision with
 `git archive`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the base

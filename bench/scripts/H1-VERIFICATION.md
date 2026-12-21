@@ -17,6 +17,14 @@ baselines remain as history. A final v0.26.0 verification at LeanIn `v0.26.1` is
 **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; earlier sections are preserved as
 history.
 
+Historical `node-h1` single-process rows in this document and in `docs/PERFORMANCE.md` compare a
+single-process Node anchor against Lean and other server rows with different request-processing
+worker/thread counts; those unmatched-thread comparisons are diagnostic-only and are never headline
+or acceptance evidence. The dated **Recorded workstation development-loop matched-worker serving
+matrix (2026-12-21)** section in `docs/PERFORMANCE.md` records the matched-worker profile at 1/2/4/8
+workers and supersedes them for equal-thread comparisons. Every historical heading, row, command,
+and annotation in this document remains preserved as recorded.
+
 ## Construction
 
 All traffic is loopback `127.0.0.1` on an ephemeral port announced by the server as exactly one

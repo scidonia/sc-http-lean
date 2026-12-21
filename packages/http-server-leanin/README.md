@@ -1177,7 +1177,7 @@ Unchanged names: `RequestLimits`, `PinnedRequest`, `PinnedBodyReader`, `PinnedHa
 
 | Legacy token (deprecated input alias) | Canonical token | Route driven |
 | --- | --- | --- |
-| `h1-serve` | `h1-carrier-group-pinned-streaming` | `serveH1CarrierGroupPinnedStreaming` (bench fixes `p = 1`) |
+| `h1-serve` | `h1-carrier-group-pinned-streaming` | `serveH1CarrierGroupPinnedStreaming` (`--workers n`, default 1; n workers = n carriers = n acceptors) |
 | `h1-shared` | `h1-single-pinned-buffered` | `serveH1SinglePinnedBuffered` |
 | `h1-shared-group` | `h1-carrier-group-queued-buffered` | `serveH1CarrierGroupQueuedBuffered` (`--workers n`) |
 | `h1-pinned-buffered` | `h1-carrier-group-pinned-buffered` | `serveH1CarrierGroupPinnedBuffered` (`--workers n`) |
@@ -1212,6 +1212,87 @@ Legacy mode tokens remain accepted as a deprecated input alias; canonical tokens
 | `h2-shared-m1` | `h2-carrier-group-pinned-streaming-inline-m1` |
 | `h2-shared-4` | `h2-carrier-group-pinned-streaming-inline-4` |
 | `node-h1`, `hyper-h1`, `node-h2`, `node-h2-m1`, `hyper-h2`, `hyper-h2-m1` | unchanged anchor arms |
+
+### Matched-worker serving-matrix profile (26 arms)
+
+The serving-matrix driver `bench/scripts/run-serving-matrix.sh` takes `--profile default|matched`;
+`default` is the historical 20-arm profile above, and `matched` declares the 26 matched-worker arms
+below in order (Node cluster, hyper single and explicit-multi, and Lean carrier-group workers at
+1/2/4/8 for HTTP/1.1 and HTTP/2 under one fixed h2load construction). The matched profile pairs one
+fresh server process per (arm, round), h2load `-n <nrequests> -c 4` with `--h1` for H1 and
+`-p h2c -m 8` for H2, and one discard 1000-request warmup on `h1-carrier-group-pinned-streaming`;
+worker-count matching pairs the server's request-processing worker/thread count, not a CPU budget,
+and unmatched-thread comparisons are diagnostic-only, never headline or acceptance evidence.
+
+| Canonical matched arm | Protocol | Server runtime / worker control |
+| --- | --- | --- |
+| `node-h1-cluster-1` | h1 | Node cluster, 1 worker process (`--execution cluster --workers 1`) |
+| `node-h1-cluster-2` | h1 | Node cluster, 2 worker processes (`--execution cluster --workers 2`) |
+| `node-h1-cluster-4` | h1 | Node cluster, 4 worker processes (`--execution cluster --workers 4`) |
+| `node-h1-cluster-8` | h1 | Node cluster, 8 worker processes (`--execution cluster --workers 8`) |
+| `hyper-h1-single` | h1 | hyper current-thread runtime (`--runtime single`, workers=1) |
+| `hyper-h1-multi-1` | h1 | hyper explicit multi-thread Tokio, 1 worker thread (`--runtime multi --tokio-workers 1`) |
+| `hyper-h1-multi-2` | h1 | hyper explicit multi-thread Tokio, 2 worker threads (`--runtime multi --tokio-workers 2`) |
+| `hyper-h1-multi-4` | h1 | hyper explicit multi-thread Tokio, 4 worker threads (`--runtime multi --tokio-workers 4`) |
+| `hyper-h1-multi-8` | h1 | hyper explicit multi-thread Tokio, 8 worker threads (`--runtime multi --tokio-workers 8`) |
+| `h1-carrier-group-queued-buffered-w1` | h1 | Lean carrier-group queued buffered, 1 worker/carrier (`--workers 1`) |
+| `h1-carrier-group-queued-buffered-w2` | h1 | Lean carrier-group queued buffered, 2 workers/carriers (`--workers 2`) |
+| `h1-carrier-group-queued-buffered-w4` | h1 | Lean carrier-group queued buffered, 4 workers/carriers (`--workers 4`) |
+| `h1-carrier-group-queued-buffered-w8` | h1 | Lean carrier-group queued buffered, 8 workers/carriers (`--workers 8`) |
+| `node-h2-cluster-1` | h2 | Node cluster, 1 worker process (`--execution cluster --workers 1`) |
+| `node-h2-cluster-2` | h2 | Node cluster, 2 worker processes (`--execution cluster --workers 2`) |
+| `node-h2-cluster-4` | h2 | Node cluster, 4 worker processes (`--execution cluster --workers 4`) |
+| `node-h2-cluster-8` | h2 | Node cluster, 8 worker processes (`--execution cluster --workers 8`) |
+| `hyper-h2-single` | h2 | hyper current-thread runtime (`--runtime single`, workers=1) |
+| `hyper-h2-multi-1` | h2 | hyper explicit multi-thread Tokio, 1 worker thread (`--runtime multi --tokio-workers 1`) |
+| `hyper-h2-multi-2` | h2 | hyper explicit multi-thread Tokio, 2 worker threads (`--runtime multi --tokio-workers 2`) |
+| `hyper-h2-multi-4` | h2 | hyper explicit multi-thread Tokio, 4 worker threads (`--runtime multi --tokio-workers 4`) |
+| `hyper-h2-multi-8` | h2 | hyper explicit multi-thread Tokio, 8 worker threads (`--runtime multi --tokio-workers 8`) |
+| `h2-carrier-group-pinned-streaming-inline-w1` | h2 | Lean carrier-group pinned streaming inline, 1 worker/carrier (`--workers 1`) |
+| `h2-carrier-group-pinned-streaming-inline-w2` | h2 | Lean carrier-group pinned streaming inline, 2 workers/carriers (`--workers 2`) |
+| `h2-carrier-group-pinned-streaming-inline-w4` | h2 | Lean carrier-group pinned streaming inline, 4 workers/carriers (`--workers 4`) |
+| `h2-carrier-group-pinned-streaming-inline-w8` | h2 | Lean carrier-group pinned streaming inline, 8 workers/carriers (`--workers 8`) |
+
+### Serving-matrix server controls and row metadata
+
+- **Driver profiles.** `bench/scripts/run-serving-matrix.sh` accepts `--profile default|matched`,
+  `--rounds N`, `--nrequests N`, `--out DIR`, and `--skip-arm NAME`; `default` is the 20-arm
+  profile above and `matched` is the 26-arm profile above.
+- **Lean serving modes and workers.** Every worker-aware mode honors `--workers N` (default 1);
+  `h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N `serve-carrier`
+  rows, and it emits no `serve-connection` rows because its route has no `onAccepted?` observer.
+  Matched Lean H1 uses `h1-carrier-group-queued-buffered` and matched Lean H2 uses
+  `h2-carrier-group-pinned-streaming-inline`; both emit sorted `serve-connection` rows and one
+  `serve-connection-total` row. Every HTTP serving mode emits one truthful
+  `serve-server mode=<canonical mode> runtime=leanin workers=<actual> declared_workers=<declared>`
+  row after `PORT <n>` and before serving.
+- **Node cluster anchor.** `node bench/anchor-node/server.mjs --proto h1|h2` keeps the
+  single-process anchor (`--execution single --workers 1`, the default) and adds
+  `--execution cluster --workers N`, which forks N Node cluster worker processes sharing one
+  announced loopback listener. The primary prints `serve-server runtime=single workers=1
+  declared_workers=1` or `serve-server runtime=cluster workers=N declared_workers=N` after
+  `PORT <n>`; invalid worker or execution combinations refuse with usage text and no `PORT`.
+- **Hyper server controls.** `anchor-hyper` server role accepts `--runtime single|multi` and
+  `--tokio-workers N` (positive; `--tokio-workers` requires explicit `--runtime multi`).
+  `--runtime single` builds the current-thread runtime and reports `serve-server runtime=single
+  workers=1 declared_workers=1`; `--runtime multi --tokio-workers N` builds explicit multi-thread
+  Tokio with N worker threads and reports `serve-server runtime=multi workers=N declared_workers=N`;
+  the default unsized multi-thread runtime reports `serve-server runtime=multi
+  workers=<available_parallelism> declared_workers=auto`. Invalid combinations refuse with usage
+  text and no `PORT`.
+- **Matrix attestation and rows.** The driver validates each server's `serve-server` line against
+  the arm's expected runtime and worker count and fails on a missing, duplicate, or mismatched
+  row. It emits `matrix-meta profile=<default|matched>`, keyed `server_workers`, and
+  `construction`; one `matrix-server round=<r> arm=<arm> runtime=<token> workers=<N>
+  declared_workers=<N|auto>` row immediately before each `matrix round=<r> arm=<arm>
+  url_port=<port> workers=<N> runtime=<token> req_s=<number> p50=<latency> p99=<latency>
+  max=<latency>` row, where `max` is the h2load maximum request latency; sorted `matrix-carrier`
+  rows beside each measured Lean arm; and `matrix-connection` rows with one
+  `matrix-connection-total` row forwarding Lean accepted-loop connection distribution for observer
+  arms (every matched Lean arm; anchors emit none). The 26-arm matched profile's recorded rows and
+  diagnostic-only unmatched-thread rule live in `docs/PERFORMANCE.md` under **Recorded workstation
+  development-loop matched-worker serving matrix (2026-12-21)**; raw outputs are kept outside the
+  tracked repository and measured values are never asserted.
 
 ### Focused scaling arms (17 arms)
 
@@ -1256,6 +1337,9 @@ The focused-scaling arm `h1-shared-n` maps to `h1-carrier-group-queued-buffered`
 | `run-paired-h2-serving.sh` | modes `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline`; legacy aliases accepted |
 | `run-paired-serving.sh` | default mode `h1-carrier-group-pinned-dispatch-mailbox`; legacy and canonical modes accepted |
 | `run-paired-h2-serve-4.sh` | internal mode `h2-carrier-group-pinned-streaming`; legacy accepted |
+| `run-serving-matrix.sh` | `--profile default` (20 arms) and `--profile matched` (26 matched-worker arms); validates `serve-server` runtime/worker attestation; emits `matrix-server`, `matrix` (including `max` latency), `matrix-carrier`, and `matrix-connection` rows |
+| `bench/anchor-node/server.mjs` | `--proto` `h1` or `h2`, `--execution single` or `cluster`, `--workers N`; emits `serve-server` metadata for the `single` and `cluster` runtimes |
+| `bench/anchor-hyper` server role | `--proto` `h1` or `h2`, `--runtime single` or `multi`, `--tokio-workers N`; emits `serve-server` metadata for the `single` and `multi` runtimes |
 | `run-cpu-split.sh`, `run-stage-decomposition.sh`, `run-metered-diagnostics.sh`, `run-paired-dispatcher.sh` | canonical peer mode tokens; legacy accepted |
 | `run-websocket-bench.sh` | mode `h1-carrier-group-pinned-streaming-upgrade`; legacy `ws-serve` accepted |
 | `client-facade-bench.sh` | server modes `h2-carrier-group-pinned-streaming` and `h1-single-pinned-buffered`; legacy accepted |
