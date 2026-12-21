@@ -500,8 +500,12 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and listener close-once. No carrier group, carriers, queued placement (`Runtime.spawnShared`,
   `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), `ServerContext` or caller
   client pool is created or exposed; the route starts no loop and stops no executor. Connection,
-  request, body, handler, framing and send work stay on the owner lane while the response body
-  source's `openReader` and `next` pulls run on the route-owned width-4 blocking pool. Request
+  request, body, handler, framing and send work stay on the owner lane: a bodyless request takes
+  the lazy `.empty afterHead` cursor whose next observation is `.end` without allocating a body
+  cursor or owner-lane bookkeeping, an exact attested eager fixed response sends its head and body
+  in one coalesced `PinnedConn.sendAll` batch on the owner lane without opening a reader or using
+  the blocking pool, and a generic, mismatched, unknown-length, chunked or close-delimited
+  response source runs its `openReader` and `next` pulls on the route-owned width-4 blocking pool. Request
   limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body
   over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer
   caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'s. A connection-scoped failure is
@@ -520,6 +524,31 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   body reads with an empty default using the route's own live clock, no per-read deadline and no
   stop arm. The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its
   behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.
+- H1 route fast-path behavior. On the pinned H1 streaming, upgrade, dispatch inline/mailbox and
+  buffered routes, a response body source is eligible for the eager fixed path only when
+  `BodySource.eagerBytes?` returns bytes whose size equals the source's declared `length` and the
+  response is fixed-length with a body; the route serves those bytes without calling `openReader`
+  or `next`, with the pinned routes sending the encoded head and body in one coalesced
+  `PinnedConn.sendAll` batch on the connection's owner lane and the buffered routes returning the
+  exact bytes through the shared buffered preparation while keeping declared-length validation,
+  drain-before-head and refusal behavior. Generic, mismatched, unknown-length and gated sources
+  keep head-first sending and blocking-pool streaming; HEAD and no-body responses send the head
+  alone and never open the source. A bodyless request uses the private lazy request cursor whose
+  next observation is `.end` with no
+  `PinnedBodyCursor` allocation or drain/flag leaves, while a bodyful request keeps the live
+  cursor and all body-cap, trailer, overflow and rest-byte behavior. Dispatch inline/mailbox
+  bookkeeping uses fused owner-lane leaves, and mailbox drain loops perform post-job
+  settle/count/reoffer work in fewer awaited actions while preserving admission, cancellation,
+  teardown, report and FIFO semantics. The public loopback contract
+  `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, bodyless/bodyful
+  cursor parity, fallback and error controls, and upgrade handover bytes; existing route,
+  dispatch, mailbox and HTTP/2 mailbox contracts remain the preservation checks.
+- Pre-existing C9 check timing note: the C9b `(serve)` refusal-end row observes a race-dependent
+  `ECONNRESET` on an over-field request head's follow-up on the same socket after a `431 Connection: close` response. It is not on the eager response path and is not masked or
+  reclassified: the failure text is the same at base `842846a2` (6 failures in 38 runs) and at
+  `d0ae157` (8 failures in 44 runs), with the identical `ECONNRESET` text. Treat that row as a
+  known pre-existing timing flake tracked for follow-up by the test maintainer; do not weaken its
+  assertion or suppress its output.
 - `serveH1CarrierGroupPinnedDispatch` serves through a `DispatchSelection`: `.inline` gives the handler the
   connection's owner lane and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error
   behavior; `.mailbox` buffers the request body on the owner lane and offers the handler
@@ -936,7 +965,7 @@ Run every command through the flake from the repository root.
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 pinned-buffered group
   contract, the H1 single-queued contract, the H1 single-pinned streaming contract, the H1
-  fast-path adoption contract, the HTTP/2
+  fast-path adoption contract, the H1 route fast-path contract, the HTTP/2
   inline fast-path, shared-serve and caller-owned serve contracts, and the import-closure check
   run from the package directory;
   each route check binds
@@ -976,6 +1005,8 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-single-pinned-streaming-contract &&
     lake build http-server-leanin-h1-fastpath-adoption-contract &&
     lake exe http-server-leanin-h1-fastpath-adoption-contract &&
+    lake build http-server-leanin-h1-route-fastpath-contract &&
+    lake exe http-server-leanin-h1-route-fastpath-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-h2-inline-fastpath-contract &&
@@ -1069,6 +1100,21 @@ Run every command through the flake from the repository root.
   response source releases, containing the closed-settlement error once and returning `.ok ()`;
   it prints one `PASS`/`FAIL` line per assertion (282 PASS across rows R1–R7) and asserts no
   measured values.
+  The H1 route fast-path contract drives the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`,
+  `HttpServerLeanin.serveH1SinglePinnedStreaming`,
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade`,
+  `HttpServerLeanin.serveH1CarrierGroupPinnedDispatch` (inline and mailbox), and the buffered
+  `HttpServerLeanin.serveH1SinglePinnedBuffered`,
+  `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered`,
+  `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered`, and
+  `HttpServerLeanin.serveH1SingleQueuedBuffered` routes over check-owned loopback: exact attested
+  eager fixed responses serve with zero source opens and match same-run generic `onePieceReader`
+  controls in raw wire and parsed status, headers and body; bodyless and bodyful request-cursor
+  parity, keep-alive and pipelined rest bytes, throwing eager sources, moved-attestation fallback,
+  declared-length mismatches, generic error containment and gated fallback controls, and upgrade
+  handover continuation bytes are pinned across rows R1–R5 (including R4-e, R5-f and R5-g); it
+  prints one `PASS`/`FAIL` line per assertion and exits nonzero on failure.
   The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
   `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
   entry with loopback client streaming over a check-owned loopback peer, the public
@@ -1082,7 +1128,8 @@ Run every command through the flake from the repository root.
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the H1
-  single-pinned streaming contract, the H1 fast-path adoption contract, the HTTP/2 inline
+  single-pinned streaming contract, the H1 fast-path adoption contract, the H1 route fast-path
+  contract, the HTTP/2 inline
   fast-path contract's module, the HTTP/2
   shared-serve contract's module, the HTTP/2 caller-owned serve contract's module, the HTTP/2
   pinned raw-op contract's module and `c12`'s check module for it, without running the `c12`

@@ -239,19 +239,23 @@ private async def liftIOCell (u : Unit) (α : Type) (action : IO α) : α := do
   | .error error => throw error
   | .ok value => return value
 
-/-- The width of a route's blocking pool, which serves an unknown-length response body: such a
-producer may wait indefinitely between pieces — a kept-open event stream is the ordinary case — so
-its `openReader` and every `next` pull run on a pool thread and the carrier that would otherwise be
-parked inside the producer stays free for the next connection. Several unknown-length streams may
-be waiting on their producers at the same time, so the width is more than one: one blocked provider
-must not hold up another streaming body. The pool is the route's, created with the route;
-`serveH1CarrierGroupPinnedStreaming` and `serveH1CarrierGroupPinnedStreamingUpgrade` shut it down after the group call returns, and `serveH1CarrierGroupPinnedDispatch` closes
-it in its teardown report's `closeBlockingPool` step; `shutdownAndWait` waits for every pool
-worker to exit and drain its queue, so a job that never returns makes this wait unbounded. The
-three pinned routes (`serveH1CarrierGroupPinnedStreaming`,
-`serveH1CarrierGroupPinnedStreamingUpgrade`, and `serveH1CarrierGroupPinnedDispatch`) send every response body source's IO work through the pool
-whatever its framing — the mailbox selection sends response-source work through the pool the same
-way — so no producer's blocking IO parks its connection's owner lane. -/
+/-- The width of a route's blocking pool, which serves a pinned route's response body source whose
+body is not an exact attested eager fixed match: a producer may wait indefinitely between pieces —
+a kept-open event stream is the ordinary case — so its `openReader` and every `next` pull run on a
+pool thread and the carrier that would otherwise be parked inside the producer stays free for the
+next connection. Several unknown-length streams may be waiting on their producers at the same
+time, so the width is more than one: one blocked provider must not hold up another streaming body.
+The pool is the route's, created with the route; `serveH1CarrierGroupPinnedStreaming` and
+`serveH1CarrierGroupPinnedStreamingUpgrade` shut it down after the group call returns, and
+`serveH1CarrierGroupPinnedDispatch` closes it in its teardown report's `closeBlockingPool` step;
+`shutdownAndWait` waits for every pool worker to exit and drain its queue, so a job that never
+returns makes this wait unbounded. The three pinned routes (`serveH1CarrierGroupPinnedStreaming`,
+`serveH1CarrierGroupPinnedStreamingUpgrade`, and `serveH1CarrierGroupPinnedDispatch`) route every
+response source's `openReader`/`next` work through the pool when the source is generic, mismatched,
+unknown-length, chunked, or close-delimited — the mailbox selection does the same — while an exact
+eager fixed response is sent as one `PinnedConn.sendAll` head-and-body batch on the owner lane
+without opening a reader or touching the pool; a HEAD or no-body response writes the head alone
+and never opens its source. -/
 private def streamingPoolWidth : Nat := 4
 
 /-- Build one response header, or report loudly on a name or value this wire cannot carry. -/
@@ -795,15 +799,19 @@ private def prepareResponseBuffered (method : Http.Method)
 
 /-! ## The response body framing
 
-  The head is written before the body source is opened, and each piece is written as it is
-  pulled. The source's `length` selects the framing: an exact length is written (and checked) as
-  `Content-Length`, an unknown length is chunked on HTTP/1.1 and close-delimited otherwise. A
-  HEAD request and a status that forbids a body write no body bytes and never open the source.
+  For a generic, mismatched, unknown-length or gated source the head is written before the body
+  source is opened, and each piece is written as it is pulled. An exact attested eager fixed
+  response (`BodySource.eagerBytes?` equals its declared `length`) instead sends the encoded head
+  and its attested bytes in one owner-lane `PinnedConn.sendAll` batch without opening a reader or
+  running any pull on the blocking pool; a HEAD request and a status that forbids a body write no
+  body bytes and never open the source. The source's `length` selects the framing: an exact
+  length is written (and checked) as `Content-Length`, an unknown length is chunked on HTTP/1.1
+  and close-delimited otherwise.
 
-  Every source pull, known-length or not, is the source's `IO` work, so the pinned route runs it
-  on its blocking pool: a producer that waits between pieces must not park the connection's owner
-  lane, which keeps a gated event stream from holding the carrier. The chunk framing written here
-  and every socket send stay the owner's. -/
+  Every pull on the non-eager path, known-length or not, is the source's `IO` work, so the pinned
+  route runs it on its blocking pool: a producer that waits between pieces must not park the
+  connection's owner lane, which keeps a gated event stream from holding the carrier. The chunk
+  framing written here and every socket send stay the owner's. -/
 
 /-- One lowercase hexadecimal digit. -/
 private def chunkHexDigit (n : Nat) : Char :=
@@ -1204,16 +1212,21 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
   same owner lane: there is no IO handler thread and no body handover queue.
 
   The request body stays lazy on the pinned routes' inline path (the mailbox selection buffers it
-  before the offer): `PinnedRequest.body.next` decodes the bytes already available and calls
+  before the offer): a bodyless request takes the `.empty afterHead` cursor, whose next observation
+  is `.end` without a cursor allocation or owner-lane bookkeeping, while a bodyful request has a
+  live cursor whose `PinnedRequest.body.next` decodes the bytes already available and calls
   `PinnedConn.recvWith?` with the route's clock and per-call controls only when the decoder needs
   more, so the peer's bytes are read by the handler's own pull rather than ahead of it. On the
-  inline path, after the handler returns, the route drains
-  the remainder on the owner lane before deciding reuse, so the next request starts at the
-  decoder's exact rest bytes and a body-cap or trailer-field crossing is still observed and
-  suppresses the response. A body that fails or is truncated hands the handler the received prefix
-  followed by the typed error. Response framing, chunking and every socket write stay on the owner
-  lane; only the IO response body source's `openReader`/`next` work runs on the route's blocking
-  pool, which keeps a gated SSE producer from occupying the carrier. -/
+  inline path, after the handler returns, the route drains the remainder of a live cursor on the
+  owner lane before deciding reuse, so the next request starts at the decoder's exact rest bytes
+  and a body-cap or trailer-field crossing is still observed and suppresses the response; the
+  bodyless cursor reuses its rest bytes without a drain. A body that fails or is truncated hands
+  the handler the received prefix followed by the typed error. Response framing, chunking and
+  every socket write stay on the owner lane. An exact attested eager fixed response sends its
+  encoded head and attested bytes in one `PinnedConn.sendAll` batch without opening a reader or
+  using the blocking pool; a generic, mismatched, unknown-length, chunked or close-delimited
+  response source runs its `openReader`/`next` work on the route's blocking pool, which keeps a
+  gated SSE producer from occupying the carrier. -/
 
 /-- Map one completed leaf registration back into the pinned effect. -/
 private def pinnedLeafResult {α : Type} (result : LeanIn.Runtime.PinnedConn.LeafResult α) :
@@ -1233,9 +1246,12 @@ private instance : Inhabited (LeanIn.Runtime.Pinned α) :=
 /-- Run one `IO` action on the connection's owner lane and resume the pinned step there. The
 action runs in this step, under one leaf registration; its failure becomes the pinned effect's
 failure, and the continuation is delivered through the connection's owner route. Only the route's
-own non-blocking bookkeeping runs here — the request-body cursor's state, and the observations it
-records. Anything that may block, and every response body source's `openReader`/`next`, is the
-route's blocking-pool work and goes through `pinnedBlocking` instead. -/
+own non-blocking bookkeeping runs here — a live request-body cursor's state and observations, and
+the dispatch/mailbox request-state, admission, cancellation and teardown bookkeeping that routes
+fuse into fewer leaves. A bodyless request's `.empty` cursor needs no leaf or state, and an exact
+attested eager fixed response is written on the owner lane without this helper. Anything that may
+block, and a non-eager response body source's `openReader`/`next`, is the route's blocking-pool
+work and goes through `pinnedBlocking` instead. -/
 private def pinnedLiftIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α) :
     LeanIn.Runtime.Pinned α := do
   let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
@@ -1250,11 +1266,13 @@ private def pinnedLiftIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : 
   pinnedLeafResult result
 
 /-- Run one blocking `IO` action on the route's blocking pool and resume the pinned step on the
-connection's owner lane. This is where a response body source's `IO` work runs: its `openReader`
-and every `next` pull, whatever framing is written, submit to the pool and the carrier that would
-otherwise be parked inside the producer stays free for the next connection. A gated event stream
-is the ordinary case, and a finite body takes the same route so no producer's blocking IO ever
-occupies the connection's owner lane. -/
+connection's owner lane. This is where response body source `IO` work runs when the response is
+not an exact attested eager fixed match: a generic, mismatched, unknown-length, chunked or
+close-delimited source's `openReader` and every `next` pull submit to the pool and the carrier that
+would otherwise be parked inside the producer stays free for the next connection. A gated event
+stream is the ordinary case, and a finite non-eager body takes the same route so no producer's
+blocking IO ever occupies the connection's owner lane. An exact eager fixed response never enters
+this helper; a HEAD or no-body response never opens its source. -/
 private def pinnedBlocking {α : Type} (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (action : IO α) : LeanIn.Runtime.Pinned α := do
   let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
@@ -1579,10 +1597,13 @@ private partial def streamUntilClosePinned (pc : LeanIn.Runtime.PinnedConn)
   | .error detail =>
       throw (.userError s!"the response body source failed: {detail}")
 
-/-- Write one response head-first on the pinned connection and stream its body piece by piece.
-The status, framing, connection-field and length policies are the buffered writer's; the
-difference is the transport: the head and pieces are the connection's owner-lane sends, and every
-source pull is the route's blocking-pool work. -/
+/-- Write one response on the pinned connection. The status, framing, connection-field and length
+policies are the buffered writer's; the difference is the transport: the head and pieces are the
+connection's owner-lane sends, and a non-eager source's `openReader`/`next` work runs on the
+route's blocking pool. An exact attested eager fixed response (`eagerBytes?` matching its declared
+length) sends the encoded head and attested bytes in one `PinnedConn.sendAll` batch without
+opening a reader or touching the pool; a generic, mismatched, chunked or close-delimited source
+writes the head first and then streams from the blocking pool. -/
 private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method)
     (reuseRequest? : Option RequestHeadScan) (response : Http.Server.Response) :
@@ -1696,10 +1717,11 @@ private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
           streamUntilClosePinned pc pool reader
   pure keepAlive
 
-/-- Finish one ordinary response on the pinned connection: drain the request body so the bytes
-beyond it are the next request's, suppress the handler's response when the body crossed its cap or
-its trailer section crossed the field cap, and write the response with the route's reuse policy.
-Returns the next request's already-read bytes when the connection stays in HTTP dispatch. -/
+/-- Finish one ordinary response on the pinned connection: for a bodyless request use the cursor's
+retained rest bytes without draining, for a live request drain the body so the bytes beyond it are
+the next request's, suppress the handler's response when the body crossed its cap or its trailer
+section crossed the field cap, and write the response with the route's reuse policy. Returns the
+next request's already-read bytes when the connection stays in HTTP dispatch. -/
 private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (_clock : LeanIn.Runtime.Clock)
     (_controls : LeanIn.Runtime.PinnedRecvControls)
@@ -1776,12 +1798,15 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
           pure none
 
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
-`handle` a live body cursor on the connection's owner lane, and let `finish` write the result.
-`finish` returns the next request's already-read bytes when the connection stays in HTTP dispatch,
-and `none` when this connection is finished. The request body's framing is validated before the
+`handle` a request cursor on the connection's owner lane, and let `finish` write the result. A
+bodyless request has the `.empty afterHead` cursor, whose next observation is `.end` with no
+cursor allocation or owner-lane bookkeeping; a request with a body has the live cursor. `finish`
+returns the next request's already-read bytes when the connection stays in HTTP dispatch, and
+`none` when this connection is finished. The request body's framing is validated before the
 handler runs, so a contradictory request never reaches it. A handler that raises writes no
-response byte and ends the connection, which is the handler-error behavior of `serveH1CarrierGroupPinnedStreaming`,
-`serveH1CarrierGroupPinnedStreamingUpgrade`, and `serveH1CarrierGroupPinnedDispatch`'s inline selection. -/
+response byte and ends the connection, which is the handler-error behavior of
+`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, and
+`serveH1CarrierGroupPinnedDispatch`'s inline selection. -/
 private partial def handleConnectionPinned {Result : Type}
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
@@ -1923,9 +1948,12 @@ def serve {cap : Nat} {Context : Type}
     count? forceHandoff announce readControls
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
-written exactly as `serveH1CarrierGroupPinnedStreaming` writes it, with the response body source's IO work on the route's
-blocking pool and every framing decision and socket send on the connection's owner lane. A
-handover writes its 101 head and runs its pinned continuation over the same accepted connection,
+written exactly as `serveH1CarrierGroupPinnedStreaming` writes it: an exact attested eager fixed
+response sends its head and body in one owner-lane `PinnedConn.sendAll` batch without opening the
+reader, while a generic, mismatched, unknown-length, chunked or close-delimited response source
+runs its `openReader`/`next` work on the route's blocking pool; every framing decision and socket
+send stays on the connection's owner lane. A handover writes its 101 head and runs its pinned
+continuation over the same accepted connection,
 which then parses no further HTTP request. A handover the route refuses is delivered to
 `onRefusal` as its typed `HandoverRefusal` before any response byte; only that connection then
 closes without a response, and the route keeps serving. `onRefusal` is required, so a refusal is
@@ -2687,14 +2715,17 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
   `serveH1SinglePinnedStreaming` serves streaming HTTP/1 on the caller's own carrier loop: one
   acceptor drives accepts on the caller loop's worker-0 owner lane, and every accepted connection
   is a `PinnedConn` body whose connection, body, request, handler, framing and send work stay on
-  that owner lane, with no queued placement, no carrier group, and no cross-carrier migration.
-  A response body source's blocking `IO` work runs on the route's width-4 blocking pool. -/
+  that owner lane, with no queued placement, no carrier group, and no cross-carrier migration. A
+  generic, mismatched, unknown-length, chunked or close-delimited response body source's blocking
+  `IO` work runs on the route's width-4 blocking pool; an exact attested eager fixed response is
+  sent as one owner-lane head-and-body batch without touching that pool. -/
 
 /-- Serve one accepted connection on the single-acceptor pinned streaming route: when
 `onAccepted?` is `some observe`, read public `PinnedConn.acceptedLoopId?` once on the owner lane
 and pass the result to `observe` before serving; then run the pinned streaming connection machine
-over the live request-body cursor and finish each response through `finishResponsePinned`, with
-the caller's `PinnedStreamingHandler` invoked for each request. A connection-scoped failure is contained:
+over the request-body cursor (lazy `.empty` for a bodyless request, live for a bodyful one) and
+finish each response through `finishResponsePinned`, with the caller's `PinnedStreamingHandler`
+invoked for each request. A connection-scoped failure is contained:
 the exact error is reported once to the required `onBodyFailure` on the owner lane and the body
 returns normally, so the connection closes through `PinnedConn.serve`'s close-on-exit lifetime
 while the route keeps serving. A throw from `observe` or from `onBodyFailure` itself is not
@@ -2738,10 +2769,15 @@ stops no executor.
 `handler` receives the caller's own `handlerContext` and a live `PinnedRequest`: the parsed
 request head and a `PinnedBodyReader` whose `next` pulls decoded request body pieces
 incrementally on the connection's owner lane, not a buffered body read before dispatch. A
-response body source streams through the route's owned width-4 blocking pool: `openReader` and
-each `next` pull run on the pool while the status and framing policy, head and body-piece sends,
-response write ordering and keep-alive decisions stay on the owner lane, as on `serveH1CarrierGroupPinnedStreaming`'s
-`PinnedStreamingHandler` contract. Request limits and refusals follow `serveH1CarrierGroupPinnedStreaming`: a request over the head-byte
+bodyless request takes the lazy `.empty afterHead` cursor, whose next observation is `.end`
+without allocating a body cursor or taking an owner-lane bookkeeping leaf; a bodyful request
+pulls through the live cursor. An exact attested eager fixed response sends its encoded head and
+attested bytes in one owner-lane `PinnedConn.sendAll` batch without opening a reader or touching
+the route's blocking pool. A generic, mismatched, unknown-length, chunked or close-delimited
+response source streams through the route's owned width-4 blocking pool: `openReader` and each
+`next` pull run on the pool while the status and framing policy, head and body-piece sends,
+response write ordering and keep-alive decisions stay on the owner lane, as on
+`serveH1CarrierGroupPinnedStreaming`'s `PinnedStreamingHandler` contract. Request limits and refusals follow `serveH1CarrierGroupPinnedStreaming`: a request over the head-byte
 or field-count cap is refused with `431`, a declared fixed body over the configured body cap is
 refused with `413` before dispatch, malformed or duplicate framing is refused with `400`, and an
 unsupported final transfer coding is refused with `501`. A chunked body that crosses the
@@ -4358,9 +4394,9 @@ private def dispatchMailboxRequest {cap : Nat} {Context : Type}
             pure none
 
 /-- Serve one accepted connection through the dispatched route: parse heads, validate framing
-and limits, create the body cursor, dispatch one request, write its response while its ticket
-is open, settle the ticket after the write or failure, and observe route stop before reading
-the next keep-alive request. -/
+and limits, create the lazy bodyless or live body cursor, dispatch one request, write its response
+while its ticket is open, settle the ticket after the write or failure, and observe route stop
+before reading the next keep-alive request. -/
 private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context)
     (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → RequestCursor →
