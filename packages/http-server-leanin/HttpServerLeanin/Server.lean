@@ -1470,6 +1470,24 @@ private partial def PinnedBodyCursor.next (cursor : PinnedBodyCursor) :
           pinnedLiftIO cursor.pc
             (cursor.fail s!"the connection failed while reading the request body: {netMessage error}")
 
+/-- The request body as a pinned route hands it to a handler: no live cursor for a bodyless
+request, so its next observation is `.end` without touching the connection or any per-cursor
+cell, and the live cursor for a request that carries a body. -/
+private inductive RequestCursor where
+  /-- A bodyless request; the bytes after its head are the next request's input. -/
+  | empty (rest : ByteArray)
+  /-- A request with a body decoded on the connection's owner lane. -/
+  | live (cursor : PinnedBodyCursor)
+
+private instance : Coe PinnedBodyCursor RequestCursor where
+  coe := RequestCursor.live
+
+/-- The next observation from a request body: a bodyless request has ended without IO, and a
+bodyful request reports from its live cursor. -/
+private def RequestCursor.next : RequestCursor → LeanIn.Runtime.Pinned Http.BodyRead
+  | .empty _ => pure .end
+  | .live cursor => cursor.next
+
 /-- Pull the request body cursor to its completion after the response, so the bytes beyond the
 body are the next request's rather than this one's. `none` means the body did not complete: its
 framing failed or the peer truncated it, so the connection cannot be reused. -/
@@ -1544,6 +1562,13 @@ private partial def streamUntilClosePinned (pc : LeanIn.Runtime.PinnedConn)
   | .end => pure ()
   | .error detail =>
       throw (.userError s!"the response body source failed: {detail}")
+
+/-- The exact fixed bytes a response source attests and declares, when the attestation and the
+declared length agree; any other source takes the streaming path. -/
+private def eagerFixedBytes? (source : Http.BodySource) : Option ByteArray :=
+  match source.eagerBytes?, source.length with
+  | some bytes, some length => if length == bytes.size then some bytes else none
+  | _, _ => none
 
 /-- Write one response head-first on the pinned connection and stream its body piece by piece.
 The status, framing, connection-field and length policies are the buffered writer's; the
@@ -1623,25 +1648,38 @@ private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
       | .ok header => pure header
       | .error error => throw error
     headers := headers.push closeHeader
-  match Http.H1.encodeResponseHead response.status headers response.version "" with
-  | .error error =>
-      throw (.userError s!"cannot encode the response head: {reprStr error}")
-  | .ok head => LeanIn.Runtime.PinnedConn.send pc head
+  let head ←
+    match Http.H1.encodeResponseHead response.status headers response.version "" with
+    | .error error =>
+        throw (.userError s!"cannot encode the response head: {reprStr error}")
+    | .ok head => pure head
   match framing with
-  | .noBody => pure ()
+  | .noBody => LeanIn.Runtime.PinnedConn.send pc head
   | .fixed length =>
       match response.body with
-      | none => pure ()
+      | none => LeanIn.Runtime.PinnedConn.send pc head
       | some source =>
-          let reader ← pinnedBlocking pc pool source.openReader
-          streamFixedPinned pc pool reader length 0
+          match eagerFixedBytes? source with
+          | some bytes => do
+              if bytes.size == length then
+                LeanIn.Runtime.PinnedConn.sendAll pc #[head, bytes]
+              else do
+                LeanIn.Runtime.PinnedConn.send pc head
+                let reader ← pinnedBlocking pc pool source.openReader
+                streamFixedPinned pc pool reader length 0
+          | none => do
+              LeanIn.Runtime.PinnedConn.send pc head
+              let reader ← pinnedBlocking pc pool source.openReader
+              streamFixedPinned pc pool reader length 0
   | .chunked =>
+      LeanIn.Runtime.PinnedConn.send pc head
       match response.body with
       | none => pure ()
       | some source =>
           let reader ← pinnedBlocking pc pool source.openReader
           streamChunkedPinned pc pool reader
   | .closeDelimited =>
+      LeanIn.Runtime.PinnedConn.send pc head
       match response.body with
       | none => pure ()
       | some source =>
@@ -1657,30 +1695,36 @@ private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (_clock : LeanIn.Runtime.Clock)
     (_controls : LeanIn.Runtime.PinnedRecvControls)
     (head : Http.H1.RequestHead) (requestScan : RequestHeadScan) (_afterHead : ByteArray)
-    (cursor : PinnedBodyCursor) (response : Http.Server.Response) :
+    (cursor : RequestCursor) (response : Http.Server.Response) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
-  -- The body must complete before the response's connection field is decided: a response that
-  -- leaves the connection reusable carries no close field, so a body that turns out incomplete
-  -- has to be answered with a close instead.
-  let rest? ← drainRequestBodyPinned cursor
-  if ← pinnedLiftIO pc cursor.overflowed.get then
-    -- The body crossed its configured byte cap. The handler's response must not be written, and
-    -- the connection ends here.
-    pure none
-  else if ← pinnedLiftIO pc cursor.trailerLimited.get then
-    -- The chunked trailer section crossed the configured field cap. No trailer field is exposed,
-    -- the handler's response is suppressed, and the connection ends here without a numeric
-    -- status.
-    pure none
-  else
-    match rest? with
-    | some rest => do
-        let reusable ←
-          writeResponsePinned pc pool head.method (some requestScan) response
-        if reusable then pure (some rest) else pure none
-    | none => do
-        let _ ← writeResponsePinned pc pool head.method none response
+  match cursor with
+  | .empty rest => do
+      let reusable ←
+        writeResponsePinned pc pool head.method (some requestScan) response
+      if reusable then pure (some rest) else pure none
+  | .live cursor => do
+      -- The body must complete before the response's connection field is decided: a response that
+      -- leaves the connection reusable carries no close field, so a body that turns out incomplete
+      -- has to be answered with a close instead.
+      let rest? ← drainRequestBodyPinned cursor
+      if ← pinnedLiftIO pc cursor.overflowed.get then
+        -- The body crossed its configured byte cap. The handler's response must not be written, and
+        -- the connection ends here.
         pure none
+      else if ← pinnedLiftIO pc cursor.trailerLimited.get then
+        -- The chunked trailer section crossed the configured field cap. No trailer field is exposed,
+        -- the handler's response is suppressed, and the connection ends here without a numeric
+        -- status.
+        pure none
+      else
+        match rest? with
+        | some rest => do
+            let reusable ←
+              writeResponsePinned pc pool head.method (some requestScan) response
+            if reusable then pure (some rest) else pure none
+        | none => do
+            let _ ← writeResponsePinned pc pool head.method none response
+            pure none
 
 /-- Run one valid handover on the pinned connection: validate the request's framing and the
 handler's response head, write only the handler's head, and run the pinned continuation over the
@@ -1708,7 +1752,7 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (onRefusal : HandoverRefusal → IO Unit)
     (head : Http.H1.RequestHead) (requestScan : RequestHeadScan)
-    (afterHead : ByteArray) (cursor : PinnedBodyCursor)
+    (afterHead : ByteArray) (cursor : RequestCursor)
     (result : PinnedHandlerResult (UpgradeChannel cap)) :
     LeanIn.Runtime.Pinned (Option ByteArray) :=
   match result with
@@ -1732,8 +1776,8 @@ response byte and ends the connection, which is the handler-error behavior of `s
 private partial def handleConnectionPinned {Result : Type}
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
-    (handle : Http.H1.RequestHead → PinnedBodyCursor → LeanIn.Runtime.Pinned Result)
-    (finish : Http.H1.RequestHead → RequestHeadScan → ByteArray → PinnedBodyCursor → Result →
+    (handle : Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned Result)
+    (finish : Http.H1.RequestHead → RequestHeadScan → ByteArray → RequestCursor → Result →
       LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
@@ -1758,14 +1802,19 @@ private partial def handleConnectionPinned {Result : Type}
               (refusalResponse head { code := 413 })
             pure ()
           else do
-            let decoder ←
-              match requestScan.decoder? with
-              | .ok state => pure state
-              | .error error =>
-                  throw (.userError s!"request body framing refused: {reprStr error}")
-            let cursor ← pinnedLiftIO pc
-              (PinnedBodyCursor.new pc clock controls requestLimits.wire requestLimits.maxBodyBytes
-                decoder afterHead)
+            let cursor ←
+              if requestScan.bodyless then
+                pure (RequestCursor.empty afterHead)
+              else do
+                let decoder ←
+                  match requestScan.decoder? with
+                  | .ok state => pure state
+                  | .error error =>
+                      throw (.userError s!"request body framing refused: {reprStr error}")
+                let live ← pinnedLiftIO pc
+                  (PinnedBodyCursor.new pc clock controls requestLimits.wire
+                    requestLimits.maxBodyBytes decoder afterHead)
+                pure (RequestCursor.live live)
             let result ← handle head cursor
             match ← finish head requestScan afterHead cursor result with
             | some rest =>
