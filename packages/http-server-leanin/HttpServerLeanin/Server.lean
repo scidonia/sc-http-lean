@@ -1490,9 +1490,6 @@ private inductive RequestCursor where
   /-- A request with a body decoded on the connection's owner lane. -/
   | live (cursor : PinnedBodyCursor)
 
-private instance : Coe PinnedBodyCursor RequestCursor where
-  coe := RequestCursor.live
-
 /-- The next observation from a request body: a bodyless request has ended without IO, and a
 bodyful request reports from its live cursor. -/
 private def RequestCursor.next : RequestCursor → LeanIn.Runtime.Pinned Http.BodyRead
@@ -1519,6 +1516,14 @@ private partial def bufferRequestBodyPinned (cursor : PinnedBodyCursor) (acc : B
   | .piece piece => bufferRequestBodyPinned cursor (acc ++ piece)
   | .end => pure (some (acc, ← pinnedLiftIO cursor.pc cursor.rest.get))
   | .error _ => pure none
+
+/-- Pull a request body to its completion and retain every delivered piece: a bodyless request
+has an empty body and its bytes after the head are the next request's input, while a bodyful
+request drains through its live cursor. -/
+private def RequestCursor.buffer :
+    RequestCursor → LeanIn.Runtime.Pinned (Option (ByteArray × ByteArray))
+  | .empty rest => pure (some (ByteArray.empty, rest))
+  | .live cursor => bufferRequestBodyPinned cursor ByteArray.empty
 
 /-- Write a fixed-length response body on the pinned connection, checking every piece against the
 declared count and the final count against it exactly. Every pull is the source's `IO` work, so it
@@ -4120,10 +4125,10 @@ private structure DispatchedRoute (cap : Nat) (Context : Type) where
   /-- The route's per-call controls for connection reads. -/
   recvControls : LeanIn.Runtime.PinnedRecvControls
 
-/-- One response awaiting its owner-lane write: inline response still drains its request body
-through the live cursor, mailbox response carries the buffered body's rest bytes. -/
+/-- One response awaiting its owner-lane write: inline response finishes through the request
+cursor, mailbox response carries the buffered body's rest bytes. -/
 private inductive PendingResponse where
-  | inline (cursor : PinnedBodyCursor) (response : Http.Server.Response)
+  | inline (cursor : RequestCursor) (response : Http.Server.Response)
   | mailbox (rest : ByteArray) (response : Http.Server.Response)
 
 /-- Dispatch one inline request on the connection's owner lane: admit its ticket, transition
@@ -4135,7 +4140,7 @@ error. -/
 private def dispatchInlineRequest {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context) (handler : DispatchHandler Context)
     (pc : LeanIn.Runtime.PinnedConn) (head : Http.H1.RequestHead)
-    (cursor : PinnedBodyCursor) :
+    (cursor : RequestCursor) :
     LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)) := do
   if ← pinnedLiftIO pc route.coordinator.isStopped then
     pinnedLiftIO pc (route.counts.recordOutcome .refused)
@@ -4270,15 +4275,22 @@ already offered sees the terminal state when it is popped and skips its handler.
 private def dispatchMailboxRequest {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context) (mailbox : RequestMailbox Context)
     (pc : LeanIn.Runtime.PinnedConn) (head : Http.H1.RequestHead)
-    (cursor : PinnedBodyCursor) :
+    (cursor : RequestCursor) :
     LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)) := do
-  let body? ← bufferRequestBodyPinned cursor ByteArray.empty
+  let body? ← cursor.buffer
   match body? with
   | none => pure none
   | some (body, rest) =>
-      if ← pinnedLiftIO pc cursor.overflowed.get then
-        pure none
-      else if ← pinnedLiftIO pc cursor.trailerLimited.get then
+      let bodyWithinLimits ←
+        match cursor with
+        | .empty _ => pure true
+        | .live live =>
+            if ← pinnedLiftIO pc live.overflowed.get then
+              pure false
+            else if ← pinnedLiftIO pc live.trailerLimited.get then
+              pure false
+            else pure true
+      if !bodyWithinLimits then
         pure none
       else if ← pinnedLiftIO pc route.coordinator.isStopped then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
@@ -4356,7 +4368,7 @@ is open, settle the ticket after the write or failure, and observe route stop be
 the next keep-alive request. -/
 private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context)
-    (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → PinnedBodyCursor →
+    (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → RequestCursor →
       LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)))
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
@@ -4386,14 +4398,19 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                 (refusalResponse head { code := 413 })
               pure ()
             else do
-              let decoder ←
-                match requestScan.decoder? with
-                | .ok state => pure state
-                | .error error =>
-                    throw (.userError s!"request body framing refused: {reprStr error}")
-              let cursor ← pinnedLiftIO pc
-                (PinnedBodyCursor.new pc route.clock route.recvControls
-                  route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead)
+              let cursor ←
+                if requestScan.bodyless then
+                  pure (RequestCursor.empty afterHead)
+                else do
+                  let decoder ←
+                    match requestScan.decoder? with
+                    | .ok state => pure state
+                    | .error error =>
+                        throw (.userError s!"request body framing refused: {reprStr error}")
+                  let live ← pinnedLiftIO pc
+                    (PinnedBodyCursor.new pc route.clock route.recvControls
+                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead)
+                  pure (RequestCursor.live live)
               let turn? ← dispatch pc head cursor
               match turn? with
               | none => pure ()
@@ -4432,7 +4449,7 @@ route admission is stopped, otherwise serve it under the accept admission gate, 
 `PinnedConn.awaitLeaf` on cleanup completion whenever teardown is pending when the body exits. -/
 private def serveDispatchedConnectionBody {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context)
-    (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → PinnedBodyCursor →
+    (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → RequestCursor →
       LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)))
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
   let outcome : Except IO.Error Unit ←

@@ -52,6 +52,72 @@
        generic erroring-next source is contained to its connection with the exact wrapped error
        once via `onBodyFailure` beside a following exact control response.
 
+  R4 actor: loopback HTTP/1.1 client(s) driving the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedDispatch` route with `DispatchSelection.inline` over
+  `127.0.0.1`; the report-bearing control uses the public report sibling
+  `HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport` with the same inline selection.
+
+  R4 boundary: those public dispatched route entries, their announced loopback listeners, raw
+  HTTP/1.1 wire bytes, handler-observed `DispatchRequest` heads and `DispatchBody.live` body-reader
+  pulls, response `BodySource.openReader`/`next` callbacks, the returned route outcome and the
+  returned `DispatchReport` where a report row names it.
+
+  R5 actor: loopback HTTP/1.1 client(s) driving the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedDispatch` route with `DispatchSelection.mailbox` over
+  `127.0.0.1`; the withheld, report, admission, stop, and cancellation controls use the public
+  report sibling `HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport` with the same
+  mailbox selection.
+
+  R5 boundary: those public dispatched route entries, their announced loopback listeners, raw
+  HTTP/1.1 wire bytes, handler-observed `BufferedRequest` heads and buffered body bytes, response
+  `BodySource.openReader`/`next` callbacks, the required `onHandlerFailure` callback, and the
+  returned route outcome and `DispatchReport` fields where asserted.
+
+  Rows:
+    R4 `dispatch inline eager response and request-cursor parity` — bodyless GET and
+       `Content-Length: 0` POST responses from an exact eager fixed source match same-run generic
+       `onePieceReader` controls in raw wire and parsed fields with eager open count 0 and generic
+       open/pull counts 1/1; the inline handler observes `.live` bodies ending `.end` on the first
+       pull without consuming pipelined follow-up bytes, two-request bodyless pipelines serve both
+       responses in order, and a throwing eager source completes with 0 opens and route `.ok ()`;
+       bodyful POST, bodyful-POST pipeline followed by GET, and keep-alive POST then GET preserve
+       exact request bytes, cursor drain, and wires; fallback controls cover moved-attestation
+       mismatch, generic erroring-next and throwing-openReader containment with a served eager
+       control, and a gated unknown-length chunked source whose sibling completes while parked.
+    R4-e `inline admission and stop/report controls` — under `admission? := some 1` a gated
+       connection holds the bound, a refused connection reads to EOF empty with no handler start,
+       release completes its exact eager response and EOF, and a following connection is admitted;
+       a stop-token report route serves one exact eager response, refuses the next connection with
+       zero response bytes and no handler start, and reports closed with one completed outcome,
+       zero refused handler outcomes, one refused connection, clean steps with `closeMailboxes`
+       `notNeeded`, equal group accepted/settled, and no mailbox report.
+    R5 `dispatch mailbox eager response and buffered-body parity` — bodyless GET and
+       `Content-Length: 0` POST eager fixed responses match same-run generic controls in raw wire
+       and parsed fields with eager open count 0 and generic 1/1 while the mailbox handler observes
+       empty buffered bodies; two-request bodyless pipelines serve both responses in order; a
+       throwing eager source completes with 0 opens, empty `onHandlerFailure`, and route `.ok ()`;
+       bodyful POST and pipeline/keep-alive exchanges observe the exact buffered request bytes with
+       eager open count 0 beside generic controls; a throwing mailbox handler closes its connection
+       with zero response bytes and calls `onHandlerFailure` once with the exact error before a
+       following eager control serves; fallback controls cover moved-attestation mismatch, generic
+       erroring-next and throwing-openReader containment with empty `onHandlerFailure`, and a gated
+       unknown-length chunked source whose sibling completes while parked.
+    R5-f `mailbox capacity-1 withheld and report control` — on p = 1 with one capacity-1 mailbox,
+       three connections send A then B then C behind a gated handler A; public `Mailbox.waitFor`
+       observes admitted 2, running 1, withheld 1, completed 0, the gate snapshot shows only A
+       started, and release completes all three in drain order A, B, C with exact eager responses
+       and 0 opens each; the report records closed, three completed outcomes, equal group
+       accepted/settled, clean steps, a one-loop mailbox report with one withheld job drained, and
+       pre-stop mailbox counts with zero withheld and three completed.
+    R5-g `mailbox admission, stop, and cancellation controls` — under `admission? := some 1` a
+       gated connection holds the bound, a refused connection reads empty with no handler start,
+       release completes its exact eager response and EOF, and a following connection is admitted;
+       a stop-token report route serves one exact eager response, refuses the next connection with
+       zero response bytes, and reports closed with one refused connection and clean steps; a
+       request cancellation row records the handler's `BufferedRequest.cancel?` token, cancels it,
+       releases the parked handler, reads zero response bytes to EOF, and reports one
+       `cancelledRunning` outcome with empty `onHandlerFailure` and no failed or completed count.
+
   Run from the package directory:
     lake build http-server-leanin-h1-route-fastpath-contract &&
     timeout --kill-after=1s 120s lake exe http-server-leanin-h1-route-fastpath-contract
@@ -73,6 +139,7 @@ import Std.Sync.Mutex
 open Http
 open Http.Server
 open HttpServerLeanin
+open HttpServerLeanin.Dispatch
 
 namespace H1RouteFastPathContract
 
@@ -3155,16 +3222,1836 @@ def runR3 : IO Bool := do
   pure (aParity && aThrow && aMismatch && aNext && bParity && bThrow && bMoved && bMismatch
     && cParity && cThrow && cNext && dRow)
 
+/-! ## R4: dispatch inline eager response and request-cursor parity -/
+
+def r4Label : String := "R4 dispatch inline eager response and request-cursor parity"
+
+structure DispatchRun (α : Type) where
+  clientResult : Except IO.Error α
+  routeResult : Except IO.Error Unit
+  report? : Option DispatchReport
+
+def withDispatchRouteCore {α : Type} (executor : LeanIn.Runtime.Executor 256)
+    (p connections : Nat) (selection : DispatchSelection Unit)
+    (options : DispatchOptions) (withReport : Bool)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (DispatchRun α) := do
+  let announce ← Announce.new
+  let servedRef ← IO.mkRef (none : Option (Except IO.Error Unit))
+  let reportRef ← IO.mkRef (none : Option DispatchReport)
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        if withReport then do
+          let (_carriers, outcome, report) ←
+            HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport executor () p
+              (LeanIn.Runtime.loopback 0) selection options
+              (count? := some connections)
+              (announce := fun address _ => Announce.publish announce address)
+          reportRef.set (some report)
+          servedRef.set (some outcome)
+          match outcome with
+          | .ok () => pure ()
+          | .error error => throw error
+        else do
+          let (_carriers, outcome) ←
+            HttpServerLeanin.serveH1CarrierGroupPinnedDispatch executor () p
+              (LeanIn.Runtime.loopback 0) selection options
+              (count? := some connections)
+              (announce := fun address _ => Announce.publish announce address)
+          servedRef.set (some outcome)
+          match outcome with
+          | .ok () => pure ()
+          | .error error => throw error
+      catch error =>
+        match ← servedRef.get with
+        | some _ => pure ()
+        | none => servedRef.set (some (.error error))
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeResult := .error error, report? := none }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let _ ← IO.wait server
+          let served ← match ← servedRef.get with
+            | some outcome => pure outcome
+            | none => pure (.error error)
+          let report? ← reportRef.get
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .error error, routeResult := served, report? := report? }
+      | .ok value => do
+          let _ ← IO.wait server
+          let served ← match ← servedRef.get with
+            | some outcome => pure outcome
+            | none => pure (.error (.userError "the dispatch route returned no serving result"))
+          let report? ← reportRef.get
+          try executor.stop catch _error => pure ()
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .ok value, routeResult := served, report? := report? }
+
+def withInlineDispatchRoute {α : Type} (p connections : Nat)
+    (options : DispatchOptions) (withReport : Bool)
+    (handler : DispatchHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (DispatchRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  withDispatchRouteCore executor p connections (.inline handler) options withReport client
+
+def withMailboxDispatchRoute {α : Type} (p connections mailboxes capacity : Nat)
+    (options : DispatchOptions) (withReport : Bool)
+    (handler : MailboxHandler Unit) (onHandlerFailure : IO.Error → IO Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (DispatchRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  let mailbox ←
+    RequestMailbox.new Unit executor handler onHandlerFailure mailboxes capacity
+  withDispatchRouteCore executor p connections (.mailbox mailbox) options withReport client
+
+def connectPort (port : Nat) : LeanIn.Task.EAsync IO.Error LeanIn.Net.Tcp.Client :=
+  liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+
+def closeClient (client : LeanIn.Net.Tcp.Client) : LeanIn.Task.EAsync IO.Error Unit :=
+  LeanIn.Net.Tcp.close client
+
+def closeClientQuietly (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  try
+    closeClient client
+  catch _error => pure ()
+
+def pinnedAwaitE {α : Type} (action : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Runtime.Pinned α :=
+  LeanIn.Runtime.Pinned.awaitShared (LeanIn.Runtime.Shared.ofEAsync action)
+
+partial def pinnedNextAll (next : LeanIn.Runtime.Pinned Http.BodyRead)
+    (digest : BodyDigest := {}) : LeanIn.Runtime.Pinned BodyDigest := do
+  match ← next with
+  | .piece piece =>
+      pinnedNextAll next
+        { digest with
+            reads := digest.reads.push s!"piece:{piece.size}"
+            body := digest.body ++ piece }
+  | .end =>
+      pure { digest with reads := digest.reads.push "end", ended := true }
+  | .error detail =>
+      pure { digest with reads := digest.reads.push s!"error:{detail}", error? := some detail }
+
+structure InlineRecord where
+  target : String
+  live : Bool
+  digest : BodyDigest
+
+structure InlineScript where
+  records : Std.Mutex (Array InlineRecord)
+
+def InlineScript.new : IO InlineScript := do
+  let records ← Std.Mutex.new (#[] : Array InlineRecord)
+  pure { records := records }
+
+def inlineObserve (script : InlineScript) (request : DispatchRequest) :
+    LeanIn.Runtime.Pinned Unit := do
+  let (live, digest) ← match request.body with
+    | .live next => do
+        let digest ← pinnedNextAll next
+        pure (true, digest)
+    | .buffered _bytes => pure (false, {})
+  pinnedIO (mutexPush script.records
+    { target := request.head.target, live := live, digest := digest })
+
+def inlineHandlerFor (script : InlineScript)
+    (choose : String → Http.Server.Response) : DispatchHandler Unit :=
+  fun _ request => do
+    inlineObserve script request
+    pure (choose request.head.target)
+
+def checkInlineBodyless (label : String) (records : Array InlineRecord)
+    (target : String) : IO Bool :=
+  match records.find? (fun record => record.target == target) with
+  | none => do
+      reportFailure label s!"the handler observed no request for {target}"
+      pure false
+  | some record =>
+      let readsOk := record.live && record.digest.ended && record.digest.error?.isNone
+        && record.digest.body.isEmpty && record.digest.reads == #["end"]
+      checkThat label
+        s!"expected a live body reader yielding .end with empty bytes, observed live {record.live}, reads {reprStr record.digest.reads}, body {describeBytes record.digest.body}"
+        readsOk
+
+def checkInlineBody (label : String) (records : Array InlineRecord)
+    (target : String) (expectedBody : ByteArray) : IO Bool :=
+  match records.find? (fun record => record.target == target) with
+  | none => do
+      reportFailure label s!"the handler observed no request for {target}"
+      pure false
+  | some record =>
+      let bodyOk := record.live && record.digest.ended && record.digest.error?.isNone
+        && record.digest.body == expectedBody && record.digest.reads.contains "end"
+      checkThat label
+        s!"expected live body bytes {describeBytes expectedBody} and a terminal end pull, observed live {record.live}, reads {reprStr record.digest.reads}, body {describeBytes record.digest.body}"
+        bodyOk
+
+structure DispatchGateState where
+  gateOpen : Bool := false
+  starts : Array String := #[]
+  completions : Array String := #[]
+  deriving Repr
+
+structure DispatchGate where
+  state : Std.Mutex DispatchGateState
+  cv : Std.Condvar
+  release : LeanIn.Task.Sync.Channel Unit
+
+def DispatchGate.new : IO DispatchGate := do
+  let state ← Std.Mutex.new ({} : DispatchGateState)
+  let cv ← Std.Condvar.new
+  let release ← LeanIn.Task.Sync.Channel.new Unit 1
+  pure { state := state, cv := cv, release := release }
+
+def DispatchGate.recordStart (gate : DispatchGate) (target : String) : IO Unit := do
+  gate.state.atomically do
+    let before ← get
+    set { before with starts := before.starts.push target }
+    gate.cv.notifyAll
+
+def DispatchGate.recordCompleted (gate : DispatchGate) (target : String) : IO Unit := do
+  gate.state.atomically do
+    let before ← get
+    set { before with completions := before.completions.push target }
+    gate.cv.notifyAll
+
+def DispatchGate.waitUntil (gate : DispatchGate)
+    (predicate : DispatchGateState → Bool) : IO Unit :=
+  gate.state.atomicallyOnce gate.cv
+    (pred := do pure (predicate (← get)))
+    (k := pure ())
+
+def DispatchGate.waitStarted (gate : DispatchGate) (target : String) : IO Unit :=
+  gate.waitUntil fun state => state.starts.contains target
+
+def DispatchGate.snapshot (gate : DispatchGate) : IO DispatchGateState :=
+  gate.state.atomically do pure (← get)
+
+def DispatchGate.open (gate : DispatchGate)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  gate.state.atomically do
+    let before ← get
+    set { before with gateOpen := true }
+    gate.cv.notifyAll
+  match ← LeanIn.Task.Sync.Channel.trySend gate.release () push with
+  | .sent => pure ()
+  | .full => throw (IO.userError "the release gate channel was already full")
+  | .closed => throw (IO.userError "the release gate channel was closed")
+
+def gatedInlineHandler (gate : DispatchGate) (script : InlineScript)
+    (gatedTarget : String) (choose : String → Http.Server.Response) :
+    DispatchHandler Unit :=
+  fun _ request => do
+    let target := request.head.target
+    inlineObserve script request
+    pinnedIO (gate.recordStart target)
+    if target == gatedTarget then
+      let received ← pinnedAwaitE
+        (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv gate.release))
+      match received with
+      | .value _ => pure ()
+      | .closed =>
+          throw (.userError "the admission gate release channel closed before the gate opened")
+      | .empty =>
+          throw (.userError "the admission gate release channel reported empty on a blocking receive")
+    pinnedIO (gate.recordCompleted target)
+    pure (choose target)
+
+def stepMatches (actual expected : TeardownStep) : Bool :=
+  match actual, expected with
+  | .stopAccepting, .stopAccepting => true
+  | .drainHandlers, .drainHandlers => true
+  | .closeMailboxes, .closeMailboxes => true
+  | .closeBlockingPool, .closeBlockingPool => true
+  | .waitConnections, .waitConnections => true
+  | _, _ => false
+
+def statusClean : StepStatus → Bool
+  | .clean => true
+  | _ => false
+
+def statusNotNeeded : StepStatus → Bool
+  | .notNeeded => true
+  | _ => false
+
+def dispatchStepsShape (steps : List StepRecord) (inline : Bool) : Bool :=
+  match steps with
+  | [stop, drain, mailboxes, pool, wait] =>
+      stepMatches stop.step .stopAccepting && statusClean stop.status
+        && stepMatches drain.step .drainHandlers && statusClean drain.status
+        && stepMatches mailboxes.step .closeMailboxes
+             && (if inline then statusNotNeeded mailboxes.status
+                 else statusClean mailboxes.status)
+        && stepMatches pool.step .closeBlockingPool && statusClean pool.status
+        && stepMatches wait.step .waitConnections && statusClean wait.status
+  | _ => false
+
+def outcomeClosed : CloseOutcome → Bool
+  | .closed => true
+  | _ => false
+
+def handlerCountsAre (counts : HandlerCounts) (completed failed cancelledBeforeStart
+    cancelledRunning refused : Nat) : Bool :=
+  counts.completed == completed && counts.failed == failed
+    && counts.cancelledBeforeStart == cancelledBeforeStart
+    && counts.cancelledRunning == cancelledRunning && counts.refused == refused
+
+def mailboxReportAbsent (report : DispatchReport) : Bool :=
+  match report.mailbox? with
+  | none => true
+  | some _ => false
+
+def mailboxReportIs (report : DispatchReport) (loopsStopped withheldDrained : Nat) : Bool :=
+  match report.mailbox? with
+  | none => false
+  | some closeReport =>
+      closeReport.loopsStopped == loopsStopped
+        && closeReport.withheldDrained == withheldDrained
+
+def checkIncompleteWire (label : String) (wire : ByteArray) (expectedStatus : Nat)
+    (expectedRest : ByteArray) : IO Bool := do
+  let headOk ← checkHeadAndRest label wire expectedStatus expectedRest
+  let notComplete ← checkThat
+    s!"{label}: no complete fixed-length response parses"
+    "a complete fixed-length response parsed despite the source failure"
+    (match parseWireResponse wire with
+     | .ok _ => false
+     | .error _ => true)
+  pure (headOk && notComplete)
+
+def checkChunkedHeadPrefix (label : String) (wire : ByteArray) : IO Bool :=
+  match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) wire with
+  | .error error => do
+      reportFailure label s!"the response head does not parse: {reprStr error}"
+      pure false
+  | .ok (head, _rest) => do
+      let statusOk ← checkEq s!"{label}: status is 200" 200 head.status.code
+      let encodings := transferEncodingFields head.headers
+      let encodingOk ← checkEq s!"{label}: carries one chunked Transfer-Encoding" #["chunked"]
+        (encodings.map (·.value))
+      let lengthOk ← checkEq s!"{label}: carries no Content-Length" 0
+        (contentLengthFields head.headers).size
+      pure (statusOk && encodingOk && lengthOk)
+
+/-! ### R4-a: inline bodyless request cursor and eager response parity -/
+
+def runR4ABodyless : IO Bool := do
+  let label := r4Label ++ " R4-a inline bodyless request cursor and eager response parity"
+  let script ← InlineScript.new
+  let getEagerTarget := "/r4a/get-eager"
+  let getGenericTarget := "/r4a/get-generic"
+  let postEagerTarget := "/r4a/post-eager"
+  let postGenericTarget := "/r4a/post-generic"
+  let pipeGetFirstTarget := "/r4a/pipe-get-first"
+  let pipeGetSecondTarget := "/r4a/pipe-get-second"
+  let pipePostFirstTarget := "/r4a/pipe-post-first"
+  let pipePostSecondTarget := "/r4a/pipe-post-second"
+  let throwTarget := "/r4a/throw-eager"
+  let getBody : ByteArray := "H1RouteFastPath-R4-a-get-body".toUTF8
+  let postBody : ByteArray := "H1RouteFastPath-R4-a-post-body".toUTF8
+  let getFollowBody : ByteArray := "H1RouteFastPath-R4-a-get-follow-body".toUTF8
+  let postFollowBody : ByteArray := "H1RouteFastPath-R4-a-post-follow-body".toUTF8
+  let throwBody : ByteArray := "H1RouteFastPath-R4-a-throw-body".toUTF8
+  let eagerGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetPulls ← IO.mkRef (0 : Nat)
+  let eagerPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostPulls ← IO.mkRef (0 : Nat)
+  let followGetOpens ← IO.mkRef (0 : Nat)
+  let followPostOpens ← IO.mkRef (0 : Nat)
+  let throwOpens ← IO.mkRef (0 : Nat)
+  let eagerGetSource := instrumentedEagerSource getBody eagerGetOpens
+  let genericGetSource := countingGenericSource getBody genericGetOpens genericGetPulls
+  let eagerPostSource := instrumentedEagerSource postBody eagerPostOpens
+  let genericPostSource := countingGenericSource postBody genericPostOpens genericPostPulls
+  let followGetSource := instrumentedEagerSource getFollowBody followGetOpens
+  let followPostSource := instrumentedEagerSource postFollowBody followPostOpens
+  let throwSource := throwingEagerSource throwBody throwOpens
+    (IO.userError "check-r4-eager-open-boom")
+  let handler : DispatchHandler Unit :=
+    inlineHandlerFor script fun target =>
+      if target == getEagerTarget then
+        { status := { code := 200 }, body := some eagerGetSource }
+      else if target == getGenericTarget then
+        { status := { code := 200 }, body := some genericGetSource }
+      else if target == postEagerTarget then
+        { status := { code := 201 }, body := some eagerPostSource }
+      else if target == postGenericTarget then
+        { status := { code := 201 }, body := some genericPostSource }
+      else if target == pipeGetFirstTarget then
+        { status := { code := 200 }, body := some eagerGetSource }
+      else if target == pipeGetSecondTarget then
+        { status := { code := 200 }, body := some followGetSource }
+      else if target == pipePostFirstTarget then
+        { status := { code := 201 }, body := some eagerPostSource }
+      else if target == pipePostSecondTarget then
+        { status := { code := 200 }, body := some followPostSource }
+      else if target == throwTarget then
+        { status := { code := 200 }, body := some throwSource }
+      else
+        { status := { code := 404 } }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (List ByteArray) := do
+    let getEagerWire ← exchangeClose port (getRequest getEagerTarget true)
+    let getGenericWire ← exchangeClose port (getRequest getGenericTarget true)
+    let postEagerWire ← exchangeClose port (zeroPostRequest postEagerTarget true)
+    let postGenericWire ← exchangeClose port (zeroPostRequest postGenericTarget true)
+    let pipeGetWire ← exchangeClose port
+      (getRequest pipeGetFirstTarget false ++ getRequest pipeGetSecondTarget true)
+    let pipePostWire ← exchangeClose port
+      (zeroPostRequest pipePostFirstTarget false
+        ++ zeroPostRequest pipePostSecondTarget true)
+    let throwWire ← exchangeClose port (getRequest throwTarget true)
+    pure [getEagerWire, getGenericWire, postEagerWire, postGenericWire,
+      pipeGetWire, pipePostWire, throwWire]
+  let run ← withInlineDispatchRoute 1 7 {} false handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match ← checkClientOk s!"{label}: seven bodyless exchanges complete" run.clientResult with
+  | none => pure false
+  | some wires =>
+      match wires with
+      | [getEagerWire, getGenericWire, postEagerWire, postGenericWire,
+          pipeGetWire, pipePostWire, throwWire] => do
+          ok := (← checkEqBytes
+            s!"{label}: eager bodyless GET wire equals the generic control wire"
+            getGenericWire getEagerWire) && ok
+          ok := (← checkFixedResponse s!"{label} eager bodyless GET" getEagerWire 200 getBody
+            (some false)) && ok
+          ok := (← checkFixedResponse s!"{label} generic bodyless GET control" getGenericWire
+            200 getBody (some false)) && ok
+          ok := (← checkEqBytes
+            s!"{label}: eager Content-Length: 0 POST wire equals the generic control wire"
+            postGenericWire postEagerWire) && ok
+          ok := (← checkFixedResponse s!"{label} eager Content-Length: 0 POST" postEagerWire
+            201 postBody (some false) .post) && ok
+          ok := (← checkFixedResponse s!"{label} generic Content-Length: 0 POST control"
+            postGenericWire 201 postBody (some false) .post) && ok
+          ok := (← checkKeepAlivePair s!"{label} two-request GET pipeline" pipeGetWire 200
+            getBody .get getFollowBody) && ok
+          ok := (← checkKeepAlivePair s!"{label} two-request POST pipeline" pipePostWire 201
+            postBody .post postFollowBody) && ok
+          ok := (← checkEq s!"{label}: eager GET source open count" 0
+            (← eagerGetOpens.get)) && ok
+          ok := (← checkEq s!"{label}: eager POST source open count" 0
+            (← eagerPostOpens.get)) && ok
+          ok := (← checkEq s!"{label}: generic GET control open count" 1
+            (← genericGetOpens.get)) && ok
+          ok := (← checkEq s!"{label}: generic GET control piece pull count" 1
+            (← genericGetPulls.get)) && ok
+          ok := (← checkEq s!"{label}: generic POST control open count" 1
+            (← genericPostOpens.get)) && ok
+          ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+            (← genericPostPulls.get)) && ok
+          ok := (← checkEq s!"{label}: throwing eager source open count" 0
+            (← throwOpens.get)) && ok
+          ok := (← checkFixedResponse s!"{label} throwing eager response" throwWire 200
+            throwBody (some false)) && ok
+          let records ← mutexRead script.records
+          ok := (← checkEq s!"{label}: handler observed nine bodyless exchanges" 9
+            records.size) && ok
+          for target in [getEagerTarget, getGenericTarget, postEagerTarget,
+              postGenericTarget, pipeGetFirstTarget, pipeGetSecondTarget,
+              pipePostFirstTarget, pipePostSecondTarget, throwTarget] do
+            ok := (← checkInlineBodyless s!"{label} bodyless reader for {target}" records
+              target) && ok
+          pure ok
+      | _ => do
+          reportFailure s!"{label}: the client returned seven exchanges" "unexpected count"
+          pure false
+
+/-! ### R4-b: inline bodyful POST parity and cursor drain -/
+
+structure R4BObservation where
+  postEagerWire : ByteArray
+  postGenericWire : ByteArray
+  pipeWire : ByteArray
+  keepPostOutcome : ReadOutcome
+  keepGetOutcome : ReadOutcome
+
+def runR4BBodyful : IO Bool := do
+  let label := r4Label ++ " R4-b inline bodyful POST parity and cursor drain"
+  let script ← InlineScript.new
+  let postEagerTarget := "/r4b/post-eager"
+  let postGenericTarget := "/r4b/post-generic"
+  let pipePostTarget := "/r4b/pipe-post"
+  let pipeGetTarget := "/r4b/pipe-get"
+  let keepPostTarget := "/r4b/keep-post"
+  let keepGetTarget := "/r4b/keep-get"
+  let requestBody : ByteArray := "H1RouteFastPath-R4-b-request-body".toUTF8
+  let postResponseBody : ByteArray := "H1RouteFastPath-R4-b-post-response".toUTF8
+  let followBody : ByteArray := "H1RouteFastPath-R4-b-follow-body".toUTF8
+  let eagerOpens ← IO.mkRef (0 : Nat)
+  let genericOpens ← IO.mkRef (0 : Nat)
+  let genericPulls ← IO.mkRef (0 : Nat)
+  let followOpens ← IO.mkRef (0 : Nat)
+  let eagerSource := instrumentedEagerSource postResponseBody eagerOpens
+  let genericSource := countingGenericSource postResponseBody genericOpens genericPulls
+  let followSource := instrumentedEagerSource followBody followOpens
+  let handler : DispatchHandler Unit :=
+    inlineHandlerFor script fun target =>
+      if target == postEagerTarget || target == pipePostTarget || target == keepPostTarget then
+        { status := { code := 201 }, body := some eagerSource }
+      else if target == postGenericTarget then
+        { status := { code := 201 }, body := some genericSource }
+      else if target == pipeGetTarget || target == keepGetTarget then
+        { status := { code := 200 }, body := some followSource }
+      else
+        { status := { code := 404 } }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R4BObservation := do
+    let postEagerWire ← exchangeClose port
+      (fixedPostRequest postEagerTarget requestBody true)
+    let postGenericWire ← exchangeClose port
+      (fixedPostRequest postGenericTarget requestBody true)
+    let pipeWire ← exchangeClose port
+      (fixedPostRequest pipePostTarget requestBody false ++ getRequest pipeGetTarget true)
+    let (keepPostOutcome, keepGetOutcome) ← withClient port fun client => do
+      let first ← sendThenRead client (fixedPostRequest keepPostTarget requestBody false) .post
+      let second ← sendThenRead client (getRequest keepGetTarget true) .get
+      pure (first, second)
+    pure { postEagerWire := postEagerWire, postGenericWire := postGenericWire,
+           pipeWire := pipeWire, keepPostOutcome := keepPostOutcome,
+           keepGetOutcome := keepGetOutcome }
+  let run ← withInlineDispatchRoute 1 4 {} false handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match ← checkClientOk s!"{label}: four bodyful exchanges complete" run.clientResult with
+  | none => pure false
+  | some observation => do
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyful POST wire equals the generic control wire"
+        observation.postGenericWire observation.postEagerWire) && ok
+      ok := (← checkFixedResponse s!"{label} eager bodyful POST" observation.postEagerWire
+        201 postResponseBody (some false) .post) && ok
+      ok := (← checkFixedResponse s!"{label} generic bodyful POST control"
+        observation.postGenericWire 201 postResponseBody (some false) .post) && ok
+      match splitFixedResponse observation.pipeWire with
+      | .error detail => do
+          reportFailure s!"{label}: the bodyful POST pipeline responses split" detail
+          ok := false
+      | .ok (postWire, followWire) => do
+          ok := (← checkFixedResponse s!"{label} pipelined bodyful POST response" postWire 201
+            postResponseBody (some true) .post) && ok
+          ok := (← checkFixedResponse s!"{label} pipelined follow-up GET response" followWire 200
+            followBody (some false) .get) && ok
+      ok := (← checkFixedOutcome s!"{label} keep-alive bodyful POST response"
+        observation.keepPostOutcome 201 postResponseBody (some true) .post) && ok
+      ok := (← checkFixedOutcome s!"{label} keep-alive follow-up GET response"
+        observation.keepGetOutcome 200 followBody (some false) .get) && ok
+      ok := (← checkEq s!"{label}: eager POST source open count" 0
+        (← eagerOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control open count" 1
+        (← genericOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+        (← genericPulls.get)) && ok
+      ok := (← checkEq s!"{label}: eager follow-up GET source open count" 0
+        (← followOpens.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed six exchanges" 6 records.size) && ok
+      for target in [postEagerTarget, postGenericTarget, pipePostTarget, keepPostTarget] do
+        ok := (← checkInlineBody s!"{label} bodyful reader for {target}" records target
+          requestBody) && ok
+      for target in [pipeGetTarget, keepGetTarget] do
+        ok := (← checkInlineBodyless s!"{label} follow-up bodyless reader for {target}"
+          records target) && ok
+      pure ok
+
+/-! ### R4-c: inline fallback controls -/
+
+def checkInlineFallbackFailed (label : String) (run : DispatchRun (ByteArray × ByteArray)) :
+    IO (Option (ByteArray × ByteArray) × Bool) := do
+  let mut ok := true
+  ok := (← checkGroupRouteStopped label run.routeResult) && ok
+  match run.report? with
+  | some report => do
+      ok := (← checkEq s!"{label}: reports one failed handler outcome" 1
+        report.handlerOutcomes.failed) && ok
+      ok := (← checkThat s!"{label}: the route report is not closed"
+        "the report outcome is closed despite the response-write failure"
+        (!outcomeClosed report.outcome)) && ok
+  | none => do
+      reportFailure s!"{label}: the route returns a report" "no report was recorded"
+      ok := false
+  match ← checkClientOk s!"{label}: control and fallback exchanges complete"
+      run.clientResult with
+  | none => pure (none, false)
+  | some observation => pure (some observation, ok)
+
+def runR4CMoved : IO Bool := do
+  let label := r4Label ++ " R4-c moved-attestation fallback"
+  let script ← InlineScript.new
+  let controlTarget := "/r4c/moved-control"
+  let movedTarget := "/r4c/moved-attestation"
+  let controlBody : ByteArray := "H1RouteFastPath-R4-c-moved-control".toUTF8
+  let movedBody : ByteArray := "H1RouteFastPath-R4-c-moved-body".toUTF8
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let movedOpens ← IO.mkRef (0 : Nat)
+  let controlSource := instrumentedEagerSource controlBody controlOpens
+  let movedSource := movedAttestationSource movedBody movedOpens
+  let handler : DispatchHandler Unit :=
+    inlineHandlerFor script fun target =>
+      if target == movedTarget then
+        { status := { code := 200 }, body := some movedSource }
+      else
+        { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← exchangeClose port (getRequest controlTarget true)
+    let movedWire ← exchangeClose port (getRequest movedTarget true)
+    pure (controlWire, movedWire)
+  let run ← withInlineDispatchRoute 1 2 {} true handler client
+  match ← checkInlineFallbackFailed label run with
+  | (none, _) => pure false
+  | (some (controlWire, movedWire), ok0) => do
+      let mut ok := ok0
+      ok := (← checkFixedResponse s!"{label} eager control" controlWire 200 controlBody
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: moved-attestation source open count" 1
+        (← movedOpens.get)) && ok
+      ok := (← checkIncompleteWire
+        s!"{label}: streams its attested bytes under the mismatched declared length"
+        movedWire 200 movedBody) && ok
+      let records ← mutexRead script.records
+      for target in [controlTarget, movedTarget] do
+        ok := (← checkInlineBodyless s!"{label} bodyless reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR4CNextError : IO Bool := do
+  let label := r4Label ++ " R4-c generic erroring-next containment"
+  let script ← InlineScript.new
+  let controlTarget := "/r4c/next-control"
+  let errorTarget := "/r4c/next-error"
+  let body : ByteArray := "H1RouteFastPath-R4-c-next-body".toUTF8
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let opens ← IO.mkRef (0 : Nat)
+  let pulls ← IO.mkRef (0 : Nat)
+  let controlSource := instrumentedEagerSource body controlOpens
+  let errorSource := erroringNextSource body.size opens pulls "check-r4c-source-next-boom"
+  let handler : DispatchHandler Unit :=
+    inlineHandlerFor script fun target =>
+      if target == errorTarget then
+        { status := { code := 200 }, body := some errorSource }
+      else
+        { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← exchangeClose port (getRequest controlTarget true)
+    let errorWire ← exchangeClose port (getRequest errorTarget true)
+    pure (controlWire, errorWire)
+  let run ← withInlineDispatchRoute 1 2 {} true handler client
+  match ← checkInlineFallbackFailed label run with
+  | (none, _) => pure false
+  | (some (controlWire, errorWire), ok0) => do
+      let mut ok := ok0
+      ok := (← checkFixedResponse s!"{label} eager control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic error source open count" 1
+        (← opens.get)) && ok
+      ok := (← checkEq s!"{label}: generic error source pull count" 1
+        (← pulls.get)) && ok
+      ok := (← checkIncompleteWire
+        s!"{label}: sends the head first and closes without a complete response"
+        errorWire 200 ByteArray.empty) && ok
+      let records ← mutexRead script.records
+      for target in [controlTarget, errorTarget] do
+        ok := (← checkInlineBodyless s!"{label} bodyless reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR4CThrow : IO Bool := do
+  let label := r4Label ++ " R4-c generic throwing-openReader containment"
+  let script ← InlineScript.new
+  let controlTarget := "/r4c/throw-control"
+  let errorTarget := "/r4c/throw-error"
+  let body : ByteArray := "H1RouteFastPath-R4-c-throw-body".toUTF8
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let opens ← IO.mkRef (0 : Nat)
+  let controlSource := instrumentedEagerSource body controlOpens
+  let errorSource := throwingGenericSource body.size opens
+    (IO.userError "check-r4c-open-reader-boom")
+  let handler : DispatchHandler Unit :=
+    inlineHandlerFor script fun target =>
+      if target == errorTarget then
+        { status := { code := 200 }, body := some errorSource }
+      else
+        { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← exchangeClose port (getRequest controlTarget true)
+    let errorWire ← exchangeClose port (getRequest errorTarget true)
+    pure (controlWire, errorWire)
+  let run ← withInlineDispatchRoute 1 2 {} true handler client
+  match ← checkInlineFallbackFailed label run with
+  | (none, _) => pure false
+  | (some (controlWire, errorWire), ok0) => do
+      let mut ok := ok0
+      ok := (← checkFixedResponse s!"{label} eager control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: throwing openReader source open count" 1
+        (← opens.get)) && ok
+      ok := (← checkIncompleteWire
+        s!"{label}: sends the head first and closes without a complete response"
+        errorWire 200 ByteArray.empty) && ok
+      let records ← mutexRead script.records
+      for target in [controlTarget, errorTarget] do
+        ok := (← checkInlineBodyless s!"{label} bodyless reader for {target}" records
+          target) && ok
+      pure ok
+
+/-! ### R4-d: inline gated unknown-length fallback -/
+
+def runR4DGatedUnknown : IO Bool := do
+  let label := r4Label ++ " R4-d inline gated unknown-length fallback"
+  let script ← InlineScript.new
+  let gatedTarget := "/r4d/gated"
+  let controlTarget := "/r4d/control"
+  let firstPiece : ByteArray := "H1RouteFastPath-R4-d-first-piece".toUTF8
+  let secondPiece : ByteArray := "H1RouteFastPath-R4-d-second-piece".toUTF8
+  let controlBody : ByteArray := "H1RouteFastPath-R4-d-control-body".toUTF8
+  let parked ← Gate.new
+  let release ← Gate.new
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let gatedSource := gatedUnknownSource firstPiece secondPiece parked release
+  let controlSource := instrumentedEagerSource controlBody controlOpens
+  let handler : DispatchHandler Unit :=
+    inlineHandlerFor script fun target =>
+      if target == gatedTarget then
+        { status := { code := 200 }, body := some gatedSource }
+      else
+        { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) :
+      LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray × Bool) := do
+    withClient port fun client => do
+      let _ ← (LeanIn.Net.Tcp.send client (getRequest gatedTarget true) :
+        LeanIn.Task.EAsync IO.Error Unit)
+      monadLift (parked.wait : IO Unit)
+      let (headBytes, _head) ← readUntilHeadBytes client ByteArray.empty
+      let siblingWire ← withClient port fun sibling =>
+        sendReadToEnd sibling (getRequest controlTarget true)
+      let releaseWasClosed ← monadLift (release.isSet : IO Bool)
+      monadLift (release.release : IO Unit)
+      let remaining ← readToEnd client
+      pure (headBytes, siblingWire, remaining, releaseWasClosed)
+  let run ← withInlineDispatchRoute 1 2 {} false handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match ← checkClientOk s!"{label}: gated and sibling exchanges complete"
+      run.clientResult with
+  | none => pure false
+  | some (headBytes, siblingWire, remaining, releaseWasClosed) => do
+      ok := (← checkThat
+        s!"{label}: sibling completed while the source gate was closed"
+        "the release gate was already set when the sibling response completed"
+        (!releaseWasClosed)) && ok
+      ok := (← checkFixedResponse s!"{label} sibling eager control" siblingWire 200
+        controlBody (some false)) && ok
+      ok := (← checkEq s!"{label}: sibling eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkChunkedHeadPrefix
+        s!"{label}: gated source reads a chunked head before parking" headBytes) && ok
+      ok := (← checkChunkedResponse s!"{label}: gated source completes after release"
+        (headBytes ++ remaining) 200 (firstPiece ++ secondPiece) (some false)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed two bodyless requests" 2
+        records.size) && ok
+      for target in [gatedTarget, controlTarget] do
+        ok := (← checkInlineBodyless s!"{label} bodyless reader for {target}" records
+          target) && ok
+      pure ok
+
+/-! ### R4-e: inline admission and stop/report controls -/
+
+structure R4EAdmissionObservation where
+  beforeB : DispatchGateState
+  afterB : DispatchGateState
+  bEnd : ByteArray
+  aOutcome : ReadOutcome
+  aEnd : ByteArray
+  cOutcome : ReadOutcome
+
+def runR4EAdmission : IO Bool := do
+  let label := r4Label ++ " R4-e inline admission control"
+  let script ← InlineScript.new
+  let firstTarget := "/r4e/admission-first"
+  let refusedTarget := "/r4e/admission-refused"
+  let thirdTarget := "/r4e/admission-third"
+  let firstBody : ByteArray := "H1RouteFastPath-R4-e-first-body".toUTF8
+  let thirdBody : ByteArray := "H1RouteFastPath-R4-e-third-body".toUTF8
+  let firstOpens ← IO.mkRef (0 : Nat)
+  let thirdOpens ← IO.mkRef (0 : Nat)
+  let firstSource := instrumentedEagerSource firstBody firstOpens
+  let thirdSource := instrumentedEagerSource thirdBody thirdOpens
+  let gate ← DispatchGate.new
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let handler := gatedInlineHandler gate script firstTarget fun target =>
+    if target == firstTarget then
+      { status := { code := 200 }, body := some firstSource }
+    else if target == thirdTarget then
+      { status := { code := 200 }, body := some thirdSource }
+    else
+      { status := { code := 404 } }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R4EAdmissionObservation := do
+    let clientA ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientA (getRequest firstTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    monadLift (gate.waitStarted firstTarget : IO Unit)
+    let beforeB ← monadLift (gate.snapshot : IO DispatchGateState)
+    let clientB ← connectPort port
+    let bEnd ← readToEnd clientB
+    let afterB ← monadLift (gate.snapshot : IO DispatchGateState)
+    closeClientQuietly clientB
+    monadLift (gate.open push : IO Unit)
+    let aOutcome ← readOneResponse clientA .get
+    let aEnd ← readToEnd clientA
+    closeClientQuietly clientA
+    let clientC ← connectPort port
+    let cOutcome ← sendThenRead clientC (getRequest thirdTarget true) .get
+    closeClientQuietly clientC
+    pure { beforeB := beforeB, afterB := afterB, bEnd := bEnd,
+           aOutcome := aOutcome, aEnd := aEnd, cOutcome := cOutcome }
+  let run ← withDispatchRouteCore executor 1 3 (.inline handler)
+    { admission? := some 1 } false client
+  let finalState ← gate.snapshot
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match ← checkClientOk s!"{label}: admission exchanges complete" run.clientResult with
+  | none => pure false
+  | some observation => do
+      ok := (← checkAbsent s!"{label}: refused connection reads to EOF empty"
+        observation.bEnd) && ok
+      ok := (← checkEq s!"{label}: only A started before release" #[firstTarget]
+        observation.beforeB.starts) && ok
+      ok := (← checkEq s!"{label}: no handler completed before release" (#[] : Array String)
+        observation.beforeB.completions) && ok
+      ok := (← checkEq s!"{label}: refused connection B triggers no handler start"
+        #[firstTarget] observation.afterB.starts) && ok
+      ok := (← checkFixedOutcome s!"{label} gated A eager response"
+        observation.aOutcome 200 firstBody (some false)) && ok
+      ok := (← checkAbsent s!"{label}: gated A connection reaches EOF" observation.aEnd) && ok
+      ok := (← checkFixedOutcome s!"{label} admitted C eager response"
+        observation.cOutcome 200 thirdBody (some false)) && ok
+      ok := (← checkEq s!"{label}: starts are A then C" #[firstTarget, thirdTarget]
+        finalState.starts) && ok
+      ok := (← checkEq s!"{label}: completions are A then C" #[firstTarget, thirdTarget]
+        finalState.completions) && ok
+      ok := (← checkEq s!"{label}: A eager source open count" 0
+        (← firstOpens.get)) && ok
+      ok := (← checkEq s!"{label}: C eager source open count" 0
+        (← thirdOpens.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed A and C only" 2 records.size) && ok
+      for target in [firstTarget, thirdTarget] do
+        ok := (← checkInlineBodyless s!"{label} bodyless reader for {target}" records
+          target) && ok
+      pure ok
+
+structure R4EStopObservation where
+  responseOutcome : ReadOutcome
+  aEnd : ByteArray
+  bEnd : ByteArray
+
+def runR4EStop : IO Bool := do
+  let label := r4Label ++ " R4-e inline stop/report control"
+  let script ← InlineScript.new
+  let servedTarget := "/r4e/stop-served"
+  let refusedTarget := "/r4e/stop-refused"
+  let body : ByteArray := "H1RouteFastPath-R4-e-stop-body".toUTF8
+  let opens ← IO.mkRef (0 : Nat)
+  let source := instrumentedEagerSource body opens
+  let gate ← DispatchGate.new
+  let stopToken ← LeanIn.Task.Cancel.new
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let handler := gatedInlineHandler gate script "" fun target =>
+    if target == servedTarget then
+      { status := { code := 200 }, body := some source }
+    else
+      { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R4EStopObservation := do
+    let clientA ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientA (getRequest servedTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    let responseOutcome ← readOneResponse clientA .get
+    let aEnd ← readToEnd clientA
+    closeClientQuietly clientA
+    monadLift (gate.waitUntil fun state => state.completions.contains servedTarget :
+      IO Unit)
+    monadLift (LeanIn.Task.Cancel.cancel stopToken : IO Unit)
+    let clientB ← connectPort port
+    let bEnd ← readToEnd clientB
+    closeClientQuietly clientB
+    pure { responseOutcome := responseOutcome, aEnd := aEnd, bEnd := bEnd }
+  let run ← withDispatchRouteCore executor 1 2 (.inline handler)
+    { stop? := some stopToken } true client
+  let finalState ← gate.snapshot
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match run.report?, ← checkClientOk s!"{label}: stop exchanges complete" run.clientResult with
+  | some report, some observation => do
+      ok := (← checkThat s!"{label}: report outcome is closed"
+        "the report outcome was not closed" (outcomeClosed report.outcome)) && ok
+      ok := (← checkTrue s!"{label}: handler outcomes are one completed only"
+        (handlerCountsAre report.handlerOutcomes 1 0 0 0 0)) && ok
+      ok := (← checkEq s!"{label}: refused connections" 1 report.refusedConnections) && ok
+      ok := (← checkTrue s!"{label}: teardown steps have the inline shape"
+        (dispatchStepsShape report.steps true)) && ok
+      ok := (← checkTrue s!"{label}: inline report has no mailbox report"
+        (mailboxReportAbsent report)) && ok
+      ok := (← checkTrue s!"{label}: group accepted equals settled"
+        (report.group.accepted == report.group.settled)) && ok
+      ok := (← checkFixedOutcome s!"{label} served eager response"
+        observation.responseOutcome 200 body (some false)) && ok
+      ok := (← checkAbsent s!"{label}: served connection reaches EOF"
+        observation.aEnd) && ok
+      ok := (← checkAbsent s!"{label}: refused connection reads to EOF empty"
+        observation.bEnd) && ok
+      ok := (← checkEq s!"{label}: eager source open count" 0 (← opens.get)) && ok
+      ok := (← checkEq s!"{label}: only the served target ran" #[servedTarget]
+        finalState.starts) && ok
+      ok := (← checkTrue s!"{label}: no refused connection handler ran"
+        (!finalState.starts.contains refusedTarget)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed one request" 1 records.size) && ok
+      ok := (← checkInlineBodyless s!"{label} bodyless reader" records servedTarget) && ok
+      pure ok
+  | _, _ => do
+      reportFailure s!"{label}: report and client observation are present"
+        "the route returned no report or the client failed"
+      pure false
+
+def runR4 : IO Bool := do
+  let label := r4Label
+  let aRow ← runSafe s!"{label}: R4-a bodyless parity" runR4ABodyless
+  let bRow ← runSafe s!"{label}: R4-b bodyful parity" runR4BBodyful
+  let cMoved ← runSafe s!"{label}: R4-c moved attestation" runR4CMoved
+  let cNext ← runSafe s!"{label}: R4-c next error" runR4CNextError
+  let cThrow ← runSafe s!"{label}: R4-c throwing openReader" runR4CThrow
+  let dRow ← runSafe s!"{label}: R4-d gated unknown-length" runR4DGatedUnknown
+  let eAdmission ← runSafe s!"{label}: R4-e admission" runR4EAdmission
+  let eStop ← runSafe s!"{label}: R4-e stop/report" runR4EStop
+  pure (aRow && bRow && cMoved && cNext && cThrow && dRow && eAdmission && eStop)
+
+/-! ## R5: dispatch mailbox eager response and buffered-body parity -/
+
+def r5Label : String :=
+  "R5 dispatch mailbox eager response and buffered-body parity"
+
+structure MailboxRecord where
+  target : String
+  body : ByteArray
+
+structure MailboxScript where
+  records : Std.Mutex (Array MailboxRecord)
+
+def MailboxScript.new : IO MailboxScript := do
+  let records ← Std.Mutex.new (#[] : Array MailboxRecord)
+  pure { records := records }
+
+def mailboxObserve (script : MailboxScript)
+    (request : HttpServerLeanin.Dispatch.BufferedRequest) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  monadLift (mutexPush script.records { target := request.head.target, body := request.body } :
+    IO Unit)
+
+def mailboxHandlerFor (script : MailboxScript)
+    (choose : String → Http.Server.Response) : MailboxHandler Unit :=
+  fun _ request => do
+    mailboxObserve script request
+    pure (choose request.head.target)
+
+def checkMailboxBody (label : String) (records : Array MailboxRecord)
+    (target : String) (expectedBody : ByteArray) : IO Bool :=
+  match records.find? (fun record => record.target == target) with
+  | none => do
+      reportFailure label s!"the handler observed no request for {target}"
+      pure false
+  | some record =>
+      checkEqBytes label expectedBody record.body
+
+def gatedMailboxHandler (gate : DispatchGate) (script : MailboxScript)
+    (gatedTarget : String) (choose : String → Http.Server.Response) :
+    MailboxHandler Unit :=
+  fun _ request => do
+    let target := request.head.target
+    mailboxObserve script request
+    monadLift (gate.recordStart target : IO Unit)
+    if target == gatedTarget then
+      let received ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv gate.release)
+      match received with
+      | .value _ => pure ()
+      | .closed =>
+          throw (.userError "the gate release channel closed before the gate opened")
+      | .empty =>
+          throw (.userError "the gate release channel reported empty on a blocking receive")
+    monadLift (gate.recordCompleted target : IO Unit)
+    pure (choose target)
+
+/-! ### R5-a: mailbox bodyless parity with eager response -/
+
+def runR5ABodyless : IO Bool := do
+  let label := r5Label ++ " R5-a mailbox bodyless parity with eager response"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let getEagerTarget := "/r5a/get-eager"
+  let getGenericTarget := "/r5a/get-generic"
+  let postEagerTarget := "/r5a/post-eager"
+  let postGenericTarget := "/r5a/post-generic"
+  let pipeGetFirstTarget := "/r5a/pipe-get-first"
+  let pipeGetSecondTarget := "/r5a/pipe-get-second"
+  let pipePostFirstTarget := "/r5a/pipe-post-first"
+  let pipePostSecondTarget := "/r5a/pipe-post-second"
+  let throwTarget := "/r5a/throw-eager"
+  let getBody : ByteArray := "H1RouteFastPath-R5-a-get-body".toUTF8
+  let postBody : ByteArray := "H1RouteFastPath-R5-a-post-body".toUTF8
+  let getFollowBody : ByteArray := "H1RouteFastPath-R5-a-get-follow-body".toUTF8
+  let postFollowBody : ByteArray := "H1RouteFastPath-R5-a-post-follow-body".toUTF8
+  let throwBody : ByteArray := "H1RouteFastPath-R5-a-throw-body".toUTF8
+  let eagerGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetPulls ← IO.mkRef (0 : Nat)
+  let eagerPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostPulls ← IO.mkRef (0 : Nat)
+  let followGetOpens ← IO.mkRef (0 : Nat)
+  let followPostOpens ← IO.mkRef (0 : Nat)
+  let throwOpens ← IO.mkRef (0 : Nat)
+  let eagerGetSource := instrumentedEagerSource getBody eagerGetOpens
+  let genericGetSource := countingGenericSource getBody genericGetOpens genericGetPulls
+  let eagerPostSource := instrumentedEagerSource postBody eagerPostOpens
+  let genericPostSource := countingGenericSource postBody genericPostOpens genericPostPulls
+  let followGetSource := instrumentedEagerSource getFollowBody followGetOpens
+  let followPostSource := instrumentedEagerSource postFollowBody followPostOpens
+  let throwSource := throwingEagerSource throwBody throwOpens
+    (IO.userError "check-r5-eager-open-boom")
+  let handler := mailboxHandlerFor script fun target =>
+    if target == getEagerTarget then
+      { status := { code := 200 }, body := some eagerGetSource }
+    else if target == getGenericTarget then
+      { status := { code := 200 }, body := some genericGetSource }
+    else if target == postEagerTarget then
+      { status := { code := 201 }, body := some eagerPostSource }
+    else if target == postGenericTarget then
+      { status := { code := 201 }, body := some genericPostSource }
+    else if target == pipeGetFirstTarget then
+      { status := { code := 200 }, body := some eagerGetSource }
+    else if target == pipeGetSecondTarget then
+      { status := { code := 200 }, body := some followGetSource }
+    else if target == pipePostFirstTarget then
+      { status := { code := 201 }, body := some eagerPostSource }
+    else if target == pipePostSecondTarget then
+      { status := { code := 200 }, body := some followPostSource }
+    else if target == throwTarget then
+      { status := { code := 200 }, body := some throwSource }
+    else
+      { status := { code := 404 } }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (List ByteArray) := do
+    let getEagerWire ← exchangeClose port (getRequest getEagerTarget true)
+    let getGenericWire ← exchangeClose port (getRequest getGenericTarget true)
+    let postEagerWire ← exchangeClose port (zeroPostRequest postEagerTarget true)
+    let postGenericWire ← exchangeClose port (zeroPostRequest postGenericTarget true)
+    let pipeGetWire ← exchangeClose port
+      (getRequest pipeGetFirstTarget false ++ getRequest pipeGetSecondTarget true)
+    let pipePostWire ← exchangeClose port
+      (zeroPostRequest pipePostFirstTarget false
+        ++ zeroPostRequest pipePostSecondTarget true)
+    let throwWire ← exchangeClose port (getRequest throwTarget true)
+    pure [getEagerWire, getGenericWire, postEagerWire, postGenericWire,
+      pipeGetWire, pipePostWire, throwWire]
+  let run ← withMailboxDispatchRoute 1 7 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: seven bodyless exchanges complete" run.clientResult with
+  | none => pure false
+  | some wires =>
+      match wires with
+      | [getEagerWire, getGenericWire, postEagerWire, postGenericWire,
+          pipeGetWire, pipePostWire, throwWire] => do
+          ok := (← checkEqBytes
+            s!"{label}: eager bodyless GET wire equals the generic control wire"
+            getGenericWire getEagerWire) && ok
+          ok := (← checkFixedResponse s!"{label} eager bodyless GET" getEagerWire 200 getBody
+            (some false)) && ok
+          ok := (← checkFixedResponse s!"{label} generic bodyless GET control" getGenericWire
+            200 getBody (some false)) && ok
+          ok := (← checkEqBytes
+            s!"{label}: eager Content-Length: 0 POST wire equals the generic control wire"
+            postGenericWire postEagerWire) && ok
+          ok := (← checkFixedResponse s!"{label} eager Content-Length: 0 POST" postEagerWire
+            201 postBody (some false) .post) && ok
+          ok := (← checkFixedResponse s!"{label} generic Content-Length: 0 POST control"
+            postGenericWire 201 postBody (some false) .post) && ok
+          ok := (← checkKeepAlivePair s!"{label} two-request GET pipeline" pipeGetWire 200
+            getBody .get getFollowBody) && ok
+          ok := (← checkKeepAlivePair s!"{label} two-request POST pipeline" pipePostWire 201
+            postBody .post postFollowBody) && ok
+          ok := (← checkEq s!"{label}: eager GET source open count" 0
+            (← eagerGetOpens.get)) && ok
+          ok := (← checkEq s!"{label}: eager POST source open count" 0
+            (← eagerPostOpens.get)) && ok
+          ok := (← checkEq s!"{label}: generic GET control open count" 1
+            (← genericGetOpens.get)) && ok
+          ok := (← checkEq s!"{label}: generic GET control piece pull count" 1
+            (← genericGetPulls.get)) && ok
+          ok := (← checkEq s!"{label}: generic POST control open count" 1
+            (← genericPostOpens.get)) && ok
+          ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+            (← genericPostPulls.get)) && ok
+          ok := (← checkEq s!"{label}: throwing eager source open count" 0
+            (← throwOpens.get)) && ok
+          ok := (← checkFixedResponse s!"{label} throwing eager response" throwWire 200
+            throwBody (some false)) && ok
+          let records ← mutexRead script.records
+          ok := (← checkEq s!"{label}: handler observed nine exchanges" 9
+            records.size) && ok
+          for target in [getEagerTarget, getGenericTarget, postEagerTarget,
+              postGenericTarget, pipeGetFirstTarget, pipeGetSecondTarget,
+              pipePostFirstTarget, pipePostSecondTarget, throwTarget] do
+            ok := (← checkMailboxBody s!"{label} empty buffered body for {target}" records
+              target ByteArray.empty) && ok
+          pure ok
+      | _ => do
+          reportFailure s!"{label}: the client returned seven exchanges" "unexpected count"
+          pure false
+
+/-! ### R5-b: mailbox bodyful POST parity -/
+
+structure R5BObservation where
+  postEagerWire : ByteArray
+  postGenericWire : ByteArray
+  pipeWire : ByteArray
+  keepPostOutcome : ReadOutcome
+  keepGetOutcome : ReadOutcome
+
+def runR5BBodyful : IO Bool := do
+  let label := r5Label ++ " R5-b mailbox bodyful POST parity"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let postEagerTarget := "/r5b/post-eager"
+  let postGenericTarget := "/r5b/post-generic"
+  let pipePostTarget := "/r5b/pipe-post"
+  let pipeGetTarget := "/r5b/pipe-get"
+  let keepPostTarget := "/r5b/keep-post"
+  let keepGetTarget := "/r5b/keep-get"
+  let requestBody : ByteArray := "H1RouteFastPath-R5-b-request-body".toUTF8
+  let postResponseBody : ByteArray := "H1RouteFastPath-R5-b-post-response".toUTF8
+  let followBody : ByteArray := "H1RouteFastPath-R5-b-follow-body".toUTF8
+  let eagerOpens ← IO.mkRef (0 : Nat)
+  let genericOpens ← IO.mkRef (0 : Nat)
+  let genericPulls ← IO.mkRef (0 : Nat)
+  let followOpens ← IO.mkRef (0 : Nat)
+  let eagerSource := instrumentedEagerSource postResponseBody eagerOpens
+  let genericSource := countingGenericSource postResponseBody genericOpens genericPulls
+  let followSource := instrumentedEagerSource followBody followOpens
+  let handler := mailboxHandlerFor script fun target =>
+    if target == postEagerTarget || target == pipePostTarget || target == keepPostTarget then
+      { status := { code := 201 }, body := some eagerSource }
+    else if target == postGenericTarget then
+      { status := { code := 201 }, body := some genericSource }
+    else if target == pipeGetTarget || target == keepGetTarget then
+      { status := { code := 200 }, body := some followSource }
+    else
+      { status := { code := 404 } }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R5BObservation := do
+    let postEagerWire ← exchangeClose port
+      (fixedPostRequest postEagerTarget requestBody true)
+    let postGenericWire ← exchangeClose port
+      (fixedPostRequest postGenericTarget requestBody true)
+    let pipeWire ← exchangeClose port
+      (fixedPostRequest pipePostTarget requestBody false ++ getRequest pipeGetTarget true)
+    let (keepPostOutcome, keepGetOutcome) ← withClient port fun client => do
+      let first ← sendThenRead client (fixedPostRequest keepPostTarget requestBody false) .post
+      let second ← sendThenRead client (getRequest keepGetTarget true) .get
+      pure (first, second)
+    pure { postEagerWire := postEagerWire, postGenericWire := postGenericWire,
+           pipeWire := pipeWire, keepPostOutcome := keepPostOutcome,
+           keepGetOutcome := keepGetOutcome }
+  let run ← withMailboxDispatchRoute 1 4 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: four bodyful exchanges complete" run.clientResult with
+  | none => pure false
+  | some observation => do
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyful POST wire equals the generic control wire"
+        observation.postGenericWire observation.postEagerWire) && ok
+      ok := (← checkFixedResponse s!"{label} eager bodyful POST" observation.postEagerWire
+        201 postResponseBody (some false) .post) && ok
+      ok := (← checkFixedResponse s!"{label} generic bodyful POST control"
+        observation.postGenericWire 201 postResponseBody (some false) .post) && ok
+      match splitFixedResponse observation.pipeWire with
+      | .error detail => do
+          reportFailure s!"{label}: the bodyful POST pipeline responses split" detail
+          ok := false
+      | .ok (postWire, followWire) => do
+          ok := (← checkFixedResponse s!"{label} pipelined bodyful POST response" postWire 201
+            postResponseBody (some true) .post) && ok
+          ok := (← checkFixedResponse s!"{label} pipelined follow-up GET response" followWire 200
+            followBody (some false) .get) && ok
+      ok := (← checkFixedOutcome s!"{label} keep-alive bodyful POST response"
+        observation.keepPostOutcome 201 postResponseBody (some true) .post) && ok
+      ok := (← checkFixedOutcome s!"{label} keep-alive follow-up GET response"
+        observation.keepGetOutcome 200 followBody (some false) .get) && ok
+      ok := (← checkEq s!"{label}: eager POST source open count" 0
+        (← eagerOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control open count" 1
+        (← genericOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+        (← genericPulls.get)) && ok
+      ok := (← checkEq s!"{label}: eager follow-up GET source open count" 0
+        (← followOpens.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed six exchanges" 6 records.size) && ok
+      for target in [postEagerTarget, postGenericTarget, pipePostTarget, keepPostTarget] do
+        ok := (← checkMailboxBody s!"{label} buffered request body for {target}" records
+          target requestBody) && ok
+      for target in [pipeGetTarget, keepGetTarget] do
+        ok := (← checkMailboxBody s!"{label} empty follow-up body for {target}" records
+          target ByteArray.empty) && ok
+      pure ok
+
+/-! ### R5-c: mailbox onHandlerFailure error containment -/
+
+def runR5CContainment : IO Bool := do
+  let label := r5Label ++ " R5-c mailbox onHandlerFailure error containment"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let errorTarget := "/r5c/handler-fail"
+  let okTarget := "/r5c/control"
+  let body : ByteArray := "H1RouteFastPath-R5-c-body".toUTF8
+  let errorMessage := "check-r5c-handler-failure-boom"
+  let expectedError : IO.Error := IO.userError errorMessage
+  let opens ← IO.mkRef (0 : Nat)
+  let okSource := instrumentedEagerSource body opens
+  let handler : MailboxHandler Unit := fun _ request => do
+    let target := request.head.target
+    mailboxObserve script request
+    if target == errorTarget then
+      throw (.userError errorMessage)
+    else
+      pure { status := { code := 200 }, body := some okSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let failWire ← exchangeClose port (getRequest errorTarget true)
+    let okWire ← exchangeClose port (getRequest okTarget true)
+    pure (failWire, okWire)
+  let run ← withMailboxDispatchRoute 1 2 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkOneExactFailure s!"{label}: onHandlerFailure receives the exact error once"
+    expectedError (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: failing and following exchanges complete"
+      run.clientResult with
+  | none => pure false
+  | some (failWire, okWire) => do
+      ok := (← checkAbsent s!"{label}: failing connection closes with zero response bytes"
+        failWire) && ok
+      ok := (← checkFixedResponse s!"{label} following eager control" okWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: following eager source open count" 0 (← opens.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed both requests" 2 records.size) && ok
+      for target in [errorTarget, okTarget] do
+        ok := (← checkMailboxBody s!"{label} empty buffered body for {target}" records
+          target ByteArray.empty) && ok
+      pure ok
+
+/-! ### R5-d: mailbox fallback controls -/
+
+def runR5DMoved : IO Bool := do
+  let label := r5Label ++ " R5-d mailbox moved-attestation fallback"
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let controlTarget := "/r5d/moved-control"
+  let movedTarget := "/r5d/moved-attestation"
+  let controlBody : ByteArray := "H1RouteFastPath-R5-d-moved-control".toUTF8
+  let movedBody : ByteArray := "H1RouteFastPath-R5-d-moved-body".toUTF8
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let movedOpens ← IO.mkRef (0 : Nat)
+  let controlSource := instrumentedEagerSource controlBody controlOpens
+  let movedSource := movedAttestationSource movedBody movedOpens
+  let handler : MailboxHandler Unit := fun _ request => do
+    let target := request.head.target
+    if target == movedTarget then
+      pure { status := { code := 200 }, body := some movedSource }
+    else
+      pure { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← exchangeClose port (getRequest controlTarget true)
+    let movedWire ← exchangeClose port (getRequest movedTarget true)
+    pure (controlWire, movedWire)
+  let run ← withMailboxDispatchRoute 1 2 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: control and moved exchanges complete"
+      run.clientResult with
+  | none => pure false
+  | some (controlWire, movedWire) => do
+      ok := (← checkFixedResponse s!"{label} eager control" controlWire 200 controlBody
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: moved-attestation source open count" 1
+        (← movedOpens.get)) && ok
+      ok := (← checkIncompleteWire
+        s!"{label}: streams its attested bytes under the mismatched declared length"
+        movedWire 200 movedBody) && ok
+      pure ok
+
+def runR5DNextError : IO Bool := do
+  let label := r5Label ++ " R5-d mailbox generic erroring-next containment"
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let controlTarget := "/r5d/next-control"
+  let errorTarget := "/r5d/next-error"
+  let body : ByteArray := "H1RouteFastPath-R5-d-next-body".toUTF8
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let opens ← IO.mkRef (0 : Nat)
+  let pulls ← IO.mkRef (0 : Nat)
+  let controlSource := instrumentedEagerSource body controlOpens
+  let errorSource := erroringNextSource body.size opens pulls "check-r5d-source-next-boom"
+  let handler : MailboxHandler Unit := fun _ request => do
+    let target := request.head.target
+    if target == errorTarget then
+      pure { status := { code := 200 }, body := some errorSource }
+    else
+      pure { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← exchangeClose port (getRequest controlTarget true)
+    let errorWire ← exchangeClose port (getRequest errorTarget true)
+    pure (controlWire, errorWire)
+  let run ← withMailboxDispatchRoute 1 2 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: control and error exchanges complete"
+      run.clientResult with
+  | none => pure false
+  | some (controlWire, errorWire) => do
+      ok := (← checkFixedResponse s!"{label} eager control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic error source open count" 1
+        (← opens.get)) && ok
+      ok := (← checkEq s!"{label}: generic error source pull count" 1
+        (← pulls.get)) && ok
+      ok := (← checkIncompleteWire
+        s!"{label}: sends the head first and closes without a complete response"
+        errorWire 200 ByteArray.empty) && ok
+      pure ok
+
+def runR5DThrow : IO Bool := do
+  let label := r5Label ++ " R5-d mailbox generic throwing-openReader containment"
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let controlTarget := "/r5d/throw-control"
+  let errorTarget := "/r5d/throw-error"
+  let body : ByteArray := "H1RouteFastPath-R5-d-throw-body".toUTF8
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let opens ← IO.mkRef (0 : Nat)
+  let controlSource := instrumentedEagerSource body controlOpens
+  let errorSource := throwingGenericSource body.size opens
+    (IO.userError "check-r5d-open-reader-boom")
+  let handler : MailboxHandler Unit := fun _ request => do
+    let target := request.head.target
+    if target == errorTarget then
+      pure { status := { code := 200 }, body := some errorSource }
+    else
+      pure { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← exchangeClose port (getRequest controlTarget true)
+    let errorWire ← exchangeClose port (getRequest errorTarget true)
+    pure (controlWire, errorWire)
+  let run ← withMailboxDispatchRoute 1 2 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: control and error exchanges complete"
+      run.clientResult with
+  | none => pure false
+  | some (controlWire, errorWire) => do
+      ok := (← checkFixedResponse s!"{label} eager control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: throwing openReader source open count" 1
+        (← opens.get)) && ok
+      ok := (← checkIncompleteWire
+        s!"{label}: sends the head first and closes without a complete response"
+        errorWire 200 ByteArray.empty) && ok
+      pure ok
+
+/-! ### R5-e: mailbox gated unknown-length fallback -/
+
+def runR5EGatedUnknown : IO Bool := do
+  let label := r5Label ++ " R5-e mailbox gated unknown-length fallback"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let gatedTarget := "/r5e/gated"
+  let controlTarget := "/r5e/control"
+  let firstPiece : ByteArray := "H1RouteFastPath-R5-e-first-piece".toUTF8
+  let secondPiece : ByteArray := "H1RouteFastPath-R5-e-second-piece".toUTF8
+  let controlBody : ByteArray := "H1RouteFastPath-R5-e-control-body".toUTF8
+  let parked ← Gate.new
+  let release ← Gate.new
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let gatedSource := gatedUnknownSource firstPiece secondPiece parked release
+  let controlSource := instrumentedEagerSource controlBody controlOpens
+  let handler := mailboxHandlerFor script fun target =>
+    if target == gatedTarget then
+      { status := { code := 200 }, body := some gatedSource }
+    else
+      { status := { code := 200 }, body := some controlSource }
+  let client (port : Nat) :
+      LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray × Bool) := do
+    withClient port fun client => do
+      let _ ← (LeanIn.Net.Tcp.send client (getRequest gatedTarget true) :
+        LeanIn.Task.EAsync IO.Error Unit)
+      monadLift (parked.wait : IO Unit)
+      let (headBytes, _head) ← readUntilHeadBytes client ByteArray.empty
+      let siblingWire ← withClient port fun sibling =>
+        sendReadToEnd sibling (getRequest controlTarget true)
+      let releaseWasClosed ← monadLift (release.isSet : IO Bool)
+      monadLift (release.release : IO Unit)
+      let remaining ← readToEnd client
+      pure (headBytes, siblingWire, remaining, releaseWasClosed)
+  let run ← withMailboxDispatchRoute 1 2 1 64 {} false handler
+    (fun error => mutexPush failuresM error) client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: gated and sibling exchanges complete"
+      run.clientResult with
+  | none => pure false
+  | some (headBytes, siblingWire, remaining, releaseWasClosed) => do
+      ok := (← checkThat
+        s!"{label}: sibling completed while the source gate was closed"
+        "the release gate was already set when the sibling response completed"
+        (!releaseWasClosed)) && ok
+      ok := (← checkFixedResponse s!"{label} sibling eager control" siblingWire 200
+        controlBody (some false)) && ok
+      ok := (← checkEq s!"{label}: sibling eager control source open count" 0
+        (← controlOpens.get)) && ok
+      ok := (← checkChunkedHeadPrefix
+        s!"{label}: gated source reads a chunked head before parking" headBytes) && ok
+      ok := (← checkChunkedResponse s!"{label}: gated source completes after release"
+        (headBytes ++ remaining) 200 (firstPiece ++ secondPiece) (some false)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed two requests" 2 records.size) && ok
+      for target in [gatedTarget, controlTarget] do
+        ok := (← checkMailboxBody s!"{label} empty buffered body for {target}" records
+          target ByteArray.empty) && ok
+      pure ok
+
+/-! ### R5-f: mailbox capacity-1 withheld and report control -/
+
+structure R5FWithheldObservation where
+  beforeRelease : DispatchGateState
+  firstWire : ByteArray
+  secondWire : ByteArray
+  thirdWire : ByteArray
+  beforeStop : MailboxCounts
+
+def runR5FWithheld : IO Bool := do
+  let label := r5Label ++ " R5-f mailbox capacity-1 withheld and report control"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let firstTarget := "/r5f/withheld-first"
+  let secondTarget := "/r5f/withheld-second"
+  let thirdTarget := "/r5f/withheld-third"
+  let firstBody : ByteArray := "H1RouteFastPath-R5-f-first".toUTF8
+  let secondBody : ByteArray := "H1RouteFastPath-R5-f-second".toUTF8
+  let thirdBody : ByteArray := "H1RouteFastPath-R5-f-third".toUTF8
+  let firstOpens ← IO.mkRef (0 : Nat)
+  let secondOpens ← IO.mkRef (0 : Nat)
+  let thirdOpens ← IO.mkRef (0 : Nat)
+  let firstSource := instrumentedEagerSource firstBody firstOpens
+  let secondSource := instrumentedEagerSource secondBody secondOpens
+  let thirdSource := instrumentedEagerSource thirdBody thirdOpens
+  let gate ← DispatchGate.new
+  let handler := gatedMailboxHandler gate script firstTarget fun target =>
+    if target == firstTarget then
+      { status := { code := 200 }, body := some firstSource }
+    else if target == secondTarget then
+      { status := { code := 200 }, body := some secondSource }
+    else if target == thirdTarget then
+      { status := { code := 200 }, body := some thirdSource }
+    else
+      { status := { code := 404 } }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let mailbox ← RequestMailbox.new Unit executor handler
+    (fun error => mutexPush failuresM error) 1 1
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R5FWithheldObservation := do
+    let clientA ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientA (getRequest firstTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    monadLift (gate.waitStarted firstTarget : IO Unit)
+    let clientB ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientB (getRequest secondTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    let clientC ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientC (getRequest thirdTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    let _between ← monadLift (Mailbox.waitFor mailbox.mailbox fun counts =>
+      counts.admitted == 2 && counts.running == 1 && counts.withheld == 1
+        && counts.completed == 0 : IO MailboxCounts)
+    let beforeRelease ← monadLift (gate.snapshot : IO DispatchGateState)
+    monadLift (gate.open push : IO Unit)
+    let firstWire ← readToEnd clientA
+    let secondWire ← readToEnd clientB
+    let thirdWire ← readToEnd clientC
+    closeClientQuietly clientA
+    closeClientQuietly clientB
+    closeClientQuietly clientC
+    let beforeStop ← monadLift (Mailbox.waitFor mailbox.mailbox fun counts =>
+      counts.completed == 3 && counts.withheld == 0 && counts.running == 0 :
+      IO MailboxCounts)
+    pure { beforeRelease := beforeRelease, firstWire := firstWire,
+           secondWire := secondWire, thirdWire := thirdWire, beforeStop := beforeStop }
+  let run ← withDispatchRouteCore executor 1 3 (.mailbox mailbox) {} true client
+  let finalState ← gate.snapshot
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match run.report?, ← checkClientOk s!"{label}: withheld exchanges complete"
+      run.clientResult with
+  | some report, some observation => do
+      ok := (← checkTrue
+        s!"{label}: only A started before release"
+        (observation.beforeRelease.starts == #[firstTarget]
+          && observation.beforeRelease.completions.isEmpty
+          && !observation.beforeRelease.gateOpen)) && ok
+      ok := (← checkFixedResponse s!"{label} A eager response" observation.firstWire 200
+        firstBody (some false)) && ok
+      ok := (← checkFixedResponse s!"{label} B eager response" observation.secondWire 200
+        secondBody (some false)) && ok
+      ok := (← checkFixedResponse s!"{label} C eager response" observation.thirdWire 200
+        thirdBody (some false)) && ok
+      ok := (← checkEq s!"{label}: eager A source open count" 0 (← firstOpens.get)) && ok
+      ok := (← checkEq s!"{label}: eager B source open count" 0 (← secondOpens.get)) && ok
+      ok := (← checkEq s!"{label}: eager C source open count" 0 (← thirdOpens.get)) && ok
+      ok := (← checkEq s!"{label}: drain order starts are A, B, C"
+        #[firstTarget, secondTarget, thirdTarget] finalState.starts) && ok
+      ok := (← checkEq s!"{label}: drain order completions are A, B, C"
+        #[firstTarget, secondTarget, thirdTarget] finalState.completions) && ok
+      ok := (← checkThat s!"{label}: report outcome is closed"
+        "the report outcome was not closed" (outcomeClosed report.outcome)) && ok
+      ok := (← checkTrue s!"{label}: handler outcomes are three completed only"
+        (handlerCountsAre report.handlerOutcomes 3 0 0 0 0)) && ok
+      ok := (← checkTrue s!"{label}: group accepted and settled are three"
+        (report.group.accepted == 3 && report.group.settled == 3)) && ok
+      ok := (← checkTrue s!"{label}: teardown steps have the mailbox shape"
+        (dispatchStepsShape report.steps false)) && ok
+      ok := (← checkTrue s!"{label}: mailbox close reports one loop and one drained withheld"
+        (mailboxReportIs report 1 1)) && ok
+      ok := (← checkTrue s!"{label}: pre-stop mailbox counts have zero withheld and three completed"
+        (observation.beforeStop.admitted == 3
+          && observation.beforeStop.withheld == 0
+          && observation.beforeStop.running == 0
+          && observation.beforeStop.completed == 3)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed three requests" 3 records.size) && ok
+      for target in [firstTarget, secondTarget, thirdTarget] do
+        ok := (← checkMailboxBody s!"{label} empty buffered body for {target}" records
+          target ByteArray.empty) && ok
+      pure ok
+  | _, _ => do
+      reportFailure s!"{label}: report and client observation are present"
+        "the route returned no report or the client failed"
+      pure false
+
+/-! ### R5-g: mailbox admission, stop, and cancellation controls -/
+
+def runR5GAdmission : IO Bool := do
+  let label := r5Label ++ " R5-g mailbox admission control"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let firstTarget := "/r5g/admission-first"
+  let refusedTarget := "/r5g/admission-refused"
+  let thirdTarget := "/r5g/admission-third"
+  let firstBody : ByteArray := "H1RouteFastPath-R5-g-first-body".toUTF8
+  let thirdBody : ByteArray := "H1RouteFastPath-R5-g-third-body".toUTF8
+  let firstOpens ← IO.mkRef (0 : Nat)
+  let thirdOpens ← IO.mkRef (0 : Nat)
+  let firstSource := instrumentedEagerSource firstBody firstOpens
+  let thirdSource := instrumentedEagerSource thirdBody thirdOpens
+  let gate ← DispatchGate.new
+  let handler := gatedMailboxHandler gate script firstTarget fun target =>
+    if target == firstTarget then
+      { status := { code := 200 }, body := some firstSource }
+    else if target == thirdTarget then
+      { status := { code := 200 }, body := some thirdSource }
+    else
+      { status := { code := 404 } }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let mailbox ← RequestMailbox.new Unit executor handler
+    (fun error => mutexPush failuresM error) 1 64
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R4EAdmissionObservation := do
+    let clientA ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientA (getRequest firstTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    monadLift (gate.waitStarted firstTarget : IO Unit)
+    let beforeB ← monadLift (gate.snapshot : IO DispatchGateState)
+    let clientB ← connectPort port
+    let bEnd ← readToEnd clientB
+    let afterB ← monadLift (gate.snapshot : IO DispatchGateState)
+    closeClientQuietly clientB
+    monadLift (gate.open push : IO Unit)
+    let aOutcome ← readOneResponse clientA .get
+    let aEnd ← readToEnd clientA
+    closeClientQuietly clientA
+    let clientC ← connectPort port
+    let cOutcome ← sendThenRead clientC (getRequest thirdTarget true) .get
+    closeClientQuietly clientC
+    pure { beforeB := beforeB, afterB := afterB, bEnd := bEnd,
+           aOutcome := aOutcome, aEnd := aEnd, cOutcome := cOutcome }
+  let run ← withDispatchRouteCore executor 1 3 (.mailbox mailbox)
+    { admission? := some 1 } false client
+  let finalState ← gate.snapshot
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match ← checkClientOk s!"{label}: admission exchanges complete" run.clientResult with
+  | none => pure false
+  | some observation => do
+      ok := (← checkAbsent s!"{label}: refused connection reads to EOF empty"
+        observation.bEnd) && ok
+      ok := (← checkEq s!"{label}: only A started before release" #[firstTarget]
+        observation.beforeB.starts) && ok
+      ok := (← checkEq s!"{label}: no handler completed before release" (#[] : Array String)
+        observation.beforeB.completions) && ok
+      ok := (← checkEq s!"{label}: refused connection B triggers no handler start"
+        #[firstTarget] observation.afterB.starts) && ok
+      ok := (← checkFixedOutcome s!"{label} gated A eager response"
+        observation.aOutcome 200 firstBody (some false)) && ok
+      ok := (← checkAbsent s!"{label}: gated A connection reaches EOF" observation.aEnd) && ok
+      ok := (← checkFixedOutcome s!"{label} admitted C eager response"
+        observation.cOutcome 200 thirdBody (some false)) && ok
+      ok := (← checkEq s!"{label}: starts are A then C" #[firstTarget, thirdTarget]
+        finalState.starts) && ok
+      ok := (← checkEq s!"{label}: completions are A then C" #[firstTarget, thirdTarget]
+        finalState.completions) && ok
+      ok := (← checkEq s!"{label}: A eager source open count" 0
+        (← firstOpens.get)) && ok
+      ok := (← checkEq s!"{label}: C eager source open count" 0
+        (← thirdOpens.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed A and C only" 2 records.size) && ok
+      for target in [firstTarget, thirdTarget] do
+        ok := (← checkMailboxBody s!"{label} empty buffered body for {target}" records
+          target ByteArray.empty) && ok
+      pure ok
+
+def runR5GStop : IO Bool := do
+  let label := r5Label ++ " R5-g mailbox stop/report control"
+  let script ← MailboxScript.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let servedTarget := "/r5g/stop-served"
+  let refusedTarget := "/r5g/stop-refused"
+  let body : ByteArray := "H1RouteFastPath-R5-g-stop-body".toUTF8
+  let opens ← IO.mkRef (0 : Nat)
+  let source := instrumentedEagerSource body opens
+  let gate ← DispatchGate.new
+  let stopToken ← LeanIn.Task.Cancel.new
+  let handler := gatedMailboxHandler gate script "" fun target =>
+    if target == servedTarget then
+      { status := { code := 200 }, body := some source }
+    else
+      { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let mailbox ← RequestMailbox.new Unit executor handler
+    (fun error => mutexPush failuresM error) 1 64
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error R4EStopObservation := do
+    let clientA ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientA (getRequest servedTarget true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    let responseOutcome ← readOneResponse clientA .get
+    let aEnd ← readToEnd clientA
+    closeClientQuietly clientA
+    monadLift (gate.waitUntil fun state => state.completions.contains servedTarget :
+      IO Unit)
+    monadLift (LeanIn.Task.Cancel.cancel stopToken : IO Unit)
+    let clientB ← connectPort port
+    let bEnd ← readToEnd clientB
+    closeClientQuietly clientB
+    pure { responseOutcome := responseOutcome, aEnd := aEnd, bEnd := bEnd }
+  let run ← withDispatchRouteCore executor 1 2 (.mailbox mailbox)
+    { stop? := some stopToken } true client
+  let finalState ← gate.snapshot
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  match run.report?, ← checkClientOk s!"{label}: stop exchanges complete" run.clientResult with
+  | some report, some observation => do
+      ok := (← checkThat s!"{label}: report outcome is closed"
+        "the report outcome was not closed" (outcomeClosed report.outcome)) && ok
+      ok := (← checkTrue s!"{label}: handler outcomes are one completed only"
+        (handlerCountsAre report.handlerOutcomes 1 0 0 0 0)) && ok
+      ok := (← checkEq s!"{label}: refused connections" 1 report.refusedConnections) && ok
+      ok := (← checkTrue s!"{label}: teardown steps have the mailbox shape"
+        (dispatchStepsShape report.steps false)) && ok
+      ok := (← checkTrue s!"{label}: mailbox close reports one loop and no withheld drain"
+        (mailboxReportIs report 1 0)) && ok
+      ok := (← checkTrue s!"{label}: group accepted equals settled"
+        (report.group.accepted == report.group.settled)) && ok
+      ok := (← checkFixedOutcome s!"{label} served eager response"
+        observation.responseOutcome 200 body (some false)) && ok
+      ok := (← checkAbsent s!"{label}: served connection reaches EOF"
+        observation.aEnd) && ok
+      ok := (← checkAbsent s!"{label}: refused connection reads to EOF empty"
+        observation.bEnd) && ok
+      ok := (← checkEq s!"{label}: eager source open count" 0 (← opens.get)) && ok
+      ok := (← checkEq s!"{label}: only the served target ran" #[servedTarget]
+        finalState.starts) && ok
+      ok := (← checkTrue s!"{label}: no refused connection handler ran"
+        (!finalState.starts.contains refusedTarget)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed one request" 1 records.size) && ok
+      ok := (← checkMailboxBody s!"{label} empty buffered body" records servedTarget
+        ByteArray.empty) && ok
+      pure ok
+  | _, _ => do
+      reportFailure s!"{label}: report and client observation are present"
+        "the route returned no report or the client failed"
+      pure false
+
+def runR5GCancel : IO Bool := do
+  let label := r5Label ++ " R5-g mailbox request cancellation control"
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let target := "/r5g/cancel-target"
+  let body : ByteArray := "H1RouteFastPath-R5-g-cancel-body".toUTF8
+  let cancelTokenRef ← IO.mkRef (none : Option LeanIn.Task.Cancel)
+  let stopToken ← LeanIn.Task.Cancel.new
+  let gate ← DispatchGate.new
+  let parkChannel ← LeanIn.Task.Sync.Channel.new Unit 1
+  let handler : MailboxHandler Unit := fun _ request => do
+    match request.cancel? with
+    | none => throw (.userError "the request carried no cancellation token")
+    | some cancel =>
+        monadLift (cancelTokenRef.set (some cancel) : IO Unit)
+        monadLift (gate.recordStart request.head.target : IO Unit)
+        let _received ← LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Sync.Channel.recv parkChannel)
+        monadLift (gate.recordCompleted request.head.target : IO Unit)
+        pure { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let mailbox ← RequestMailbox.new Unit executor handler
+    (fun error => mutexPush failuresM error) 1 64
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray := do
+    let clientA ← connectPort port
+    let _ ← (LeanIn.Net.Tcp.send clientA (getRequest target true) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    monadLift (gate.waitStarted target : IO Unit)
+    let cancel? ← monadLift (cancelTokenRef.get : IO (Option LeanIn.Task.Cancel))
+    match cancel? with
+    | none => throw (IO.userError "the handler did not record a cancellation token")
+    | some cancel =>
+        monadLift (LeanIn.Task.Cancel.cancel cancel : IO Unit)
+    monadLift (LeanIn.Task.Cancel.cancel stopToken : IO Unit)
+    let wire ← readToEnd clientA
+    let released ← monadLift (LeanIn.Task.Sync.Channel.trySend parkChannel () push :
+      IO LeanIn.Task.Sync.SendResult)
+    match released with
+    | .sent => pure ()
+    | .full => pure ()
+    | .closed => pure ()
+    closeClientQuietly clientA
+    pure wire
+  let run ← withDispatchRouteCore executor 1 1 (.mailbox mailbox)
+    { teardown := .abort, stop? := some stopToken } true client
+  let finalState ← gate.snapshot
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: onHandlerFailure stays empty"
+    (← mutexRead failuresM)) && ok
+  ok := (← checkTrue s!"{label}: the handler recorded a cancellation token"
+    (match ← cancelTokenRef.get with | some _ => true | none => false)) && ok
+  ok := (← checkEq s!"{label}: the handler started once" #[target]
+    finalState.starts) && ok
+  match run.report?, ← checkClientOk s!"{label}: cancellation exchange completes"
+      run.clientResult with
+  | some report, some wire => do
+      ok := (← checkAbsent s!"{label}: cancelled connection closes with zero response bytes"
+        wire) && ok
+      ok := (← checkTrue s!"{label}: handler outcomes are one cancelledRunning only"
+        (handlerCountsAre report.handlerOutcomes 0 0 0 1 0)) && ok
+      ok := (← checkTrue s!"{label}: teardown steps have the mailbox shape"
+        (dispatchStepsShape report.steps false)) && ok
+      ok := (← checkTrue s!"{label}: mailbox close reports one loop and no withheld drain"
+        (mailboxReportIs report 1 0)) && ok
+      ok := (← checkTrue s!"{label}: group accepted and settled are one"
+        (report.group.accepted == 1 && report.group.settled == 1)) && ok
+      pure ok
+  | _, _ => do
+      reportFailure s!"{label}: report and client observation are present"
+        "the route returned no report or the client failed"
+      pure false
+
+def runR5 : IO Bool := do
+  let label := r5Label
+  let aRow ← runSafe s!"{label}: R5-a bodyless parity" runR5ABodyless
+  let bRow ← runSafe s!"{label}: R5-b bodyful parity" runR5BBodyful
+  let cRow ← runSafe s!"{label}: R5-c error containment" runR5CContainment
+  let dMoved ← runSafe s!"{label}: R5-d moved attestation" runR5DMoved
+  let dNext ← runSafe s!"{label}: R5-d next error" runR5DNextError
+  let dThrow ← runSafe s!"{label}: R5-d throwing openReader" runR5DThrow
+  let eRow ← runSafe s!"{label}: R5-e gated unknown-length" runR5EGatedUnknown
+  let fRow ← runSafe s!"{label}: R5-f withheld and report" runR5FWithheld
+  let gAdmission ← runSafe s!"{label}: R5-g admission" runR5GAdmission
+  let gStop ← runSafe s!"{label}: R5-g stop/report" runR5GStop
+  let gCancel ← runSafe s!"{label}: R5-g cancellation" runR5GCancel
+  pure (aRow && bRow && cRow && dMoved && dNext && dThrow && eRow && fRow
+    && gAdmission && gStop && gCancel)
+
 /-! ## Entry -/
 
 def runAll : IO UInt32 := do
   let r1 ← runR1
   let r2 ← runR2
   let r3 ← runR3
+  let r4 ← runR4
+  let r5 ← runR5
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   IO.println s!"H1 route fast-path contract: {passes} PASS, {failures} FAIL"
-  if r1 && r2 && r3 && failures == 0 then do
+  if r1 && r2 && r3 && r4 && r5 && failures == 0 then do
     IO.println "H1 route fast-path contract: all assertions passed"
     pure 0
   else do
