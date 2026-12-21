@@ -39,6 +39,11 @@ require «websocket-std» from "../../packages/websocket-std"
 /-- The LeanIn HTTP/1.1 server routes, exercised over loopback with a harness clock. -/
 require «http-server-leanin» from "../../packages/http-server-leanin"
 
+/-- LeanIn is the concurrency runtime the adapter packages carry their exchange over, pinned to
+the `v0.29.0` release tag. This package declares it directly so its manifest resolves the
+inherited `leanin-core` package from its own LeanIn checkout in a clean tree. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.29.0"
+
 /-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
 the root imports are registered here as a library; without this the executable cannot resolve
 `SuiteReport` or the case modules. `Main` stays the executable's root and is not a library root. -/

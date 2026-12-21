@@ -27,6 +27,11 @@ require «http-server-leanin» from "../packages/http-server-leanin"
 /-- The RFC 6455 client the WebSocket benchmark drives over the upgrade route. -/
 require «websocket-leanin» from "../packages/websocket-leanin"
 
+/-- LeanIn is the concurrency runtime the adapter packages carry their exchange over, pinned to
+the `v0.29.0` release tag. This package declares it directly so its manifest resolves the
+inherited `leanin-core` package from its own LeanIn checkout in a clean tree. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.29.0"
+
 /-- The shared timing harness. A `lean_exe` compiles only its root module, so the modules the
 roots import are registered here as a library; the executable roots stay out of the library. -/
 @[default_target]

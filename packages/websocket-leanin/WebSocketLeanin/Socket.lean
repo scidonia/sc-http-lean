@@ -27,11 +27,11 @@
   `LeanIn.Net.ReadSlot.recv?`. A stop or spent budget releases the receive admission and leaves
   the client and carrier usable, and this package writes no local select or first-wins wrapper.
 
-  LeanIn v0.28.1 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select`
+  LeanIn v0.29.0 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select`
   over `SelectArm.cell` and `SelectArm.timer` arms (`docs/async-guide.md`, section "Spawn,
   select, and a timer"; `docs/interface.md` §4; `LeanIn/Runtime/VM.lean` `SelectArm`/`select`),
   with homogeneous `select!` as `Task.select` sum sugar and, for arbitrary heterogeneous awaited
-  operations, the first-wins `RawCell` wrapper idiom (`docs/interface.md` §5). At v0.28.1 the
+  operations, the first-wins `RawCell` wrapper idiom (`docs/interface.md` §5). At v0.29.0 the
   runtime's `ReadSlot.recv?` races its readiness, stop, and optional deadline watcher handles
   with `Runtime.Leaf.race` (`LeanIn/Net/Transport.lean`), which `docs/interface.md` describes as
   `select` followed by loser cancellation. The view relies on that runtime operation rather than
@@ -39,7 +39,7 @@
 
   The upgrade stays hidden in `connect`: the request head, handshake validation, and carrier
   takeover all happen inside `Client.connect`, and no head, handshake, or takeover surface is
-  exposed here. `stream` supplies the `LeanIn.Net.ConnectedStream` record LeanIn v0.28.1 expects —
+  exposed here. `stream` supplies the `LeanIn.Net.ConnectedStream` record LeanIn v0.29.0 expects —
   `read`, `write`, `flush`, `close`, and the optional `recv?` (and `recvUntil?`) — so LeanIn's
   `BufReader` and `BufferedWriter` wrap the view directly. The view supplies `recv?` over
   `readWith?`, delegating the caller's stop token and relative deadline through `ReceiveControls`
@@ -292,7 +292,7 @@ def flush (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
 
 /-- The peer's close classification, read after a `none` read.
 
-The pinned v0.28.1 `ConnectedStream.read` returns only bytes, so a caller that must classify why the
+The pinned v0.29.0 `ConnectedStream.read` returns only bytes, so a caller that must classify why the
 stream ended reads this accessor after a `none` result: the peer close frame's code and reason
 when one was observed, or `none` when no close frame was seen (including a carrier that ended with
 no close handshake, which the read reports as the typed `.protocol` failure). It delegates to
@@ -334,7 +334,7 @@ private def recvCancelable? (_hooks : LeanIn.Runtime.Hooks) (_clock : LeanIn.Run
 it directly.
 
 The record literal supplies `read` (`read?`), `write`, `flush`, `close`, and `recv?`, matching the
-LeanIn v0.28.1 record shape. `recv?` is supplied over `readWith?`, so `BufReader.read?` and
+LeanIn v0.29.0 record shape. `recv?` is supplied over `readWith?`, so `BufReader.read?` and
 `BufReader.recvUntil?` observe the caller's stop token and relative deadline through the view.
 
 `recv?` outcomes on the view's `StreamError` channel: outer `none` is the caller's stop — no bytes
