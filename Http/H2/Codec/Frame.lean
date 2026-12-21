@@ -185,16 +185,46 @@ def validateStreamId (frameType : FrameType) (streamId : UInt32) :
   else
     pure ()
 
+/-- Check a SETTINGS payload of `size` octets: a non-acknowledgement carries whole six-octet
+parameters, and an acknowledgement carries no payload (RFC 9113 §6.5). -/
+private def validateSettingsLength (flags : Flags) (size : Nat) :
+    Except FrameError Unit :=
+  if Flags.has flags Flags.ack then
+    if size != 0 then throw (.invalidSettingsAck size) else pure ()
+  else if size % 6 != 0 then
+    throw (.invalidSettingsPayload size)
+  else
+    pure ()
+
 /-- Check the SETTINGS payload's structure: a non-acknowledgement carries whole six-octet
 parameters, and an acknowledgement carries no payload (RFC 9113 §6.5). -/
 def validateSettingsPayload (flags : Flags) (payload : ByteArray) :
     Except FrameError Unit :=
-  if Flags.has flags Flags.ack then
-    if payload.size != 0 then throw (.invalidSettingsAck payload.size) else pure ()
-  else if payload.size % 6 != 0 then
-    throw (.invalidSettingsPayload payload.size)
-  else
-    pure ()
+  validateSettingsLength flags payload.size
+
+/-- The `[start, stop)` bounds of a frame's application payload relative to the wire payload
+`bytes[payloadStart, payloadStart + payloadSize)`. The bounds strip a pad length and its
+padding and a HEADERS priority field, checking the same framing rules as `applicationPayload?`
+without copying any octets. The rules follow the wire code, so a recognized code carried as
+`.unknown` is checked as that type; a genuinely unknown code keeps the whole payload. -/
+def applicationPayloadRange? (frameType : FrameType) (flags : Flags)
+    (bytes : ByteArray) (payloadStart payloadSize : Nat) :
+    Except FrameError (Nat × Nat) := do
+  let resolved := FrameType.ofCode frameType.toCode
+  let mut start := 0
+  let mut stop := payloadSize
+  if resolved == .data || resolved == .headers
+      || resolved == .pushPromise then
+    if Flags.has flags Flags.padded then
+      if payloadSize == 0 then throw (.invalidPadding 0 0)
+      let padLength := (bytes.get! payloadStart).toNat
+      if padLength >= payloadSize then throw (.invalidPadding padLength payloadSize)
+      start := 1
+      stop := payloadSize - padLength
+  if resolved == .headers && Flags.has flags Flags.priority then
+    if stop < start + 5 then throw .invalidPriorityField
+    start := start + 5
+  return (start, stop)
 
 /-- The application payload: the DATA octets, the field block, or the PUSH_PROMISE promised
 stream identifier followed by its field-block fragment, with a pad length and its padding,
@@ -202,28 +232,9 @@ and a HEADERS priority field, removed. The rules follow the wire code, so a reco
 carried as `.unknown` is stripped as that type; a genuinely unknown code's payload is
 returned whole. -/
 def applicationPayload? (frame : Frame) : Except FrameError ByteArray := do
-  let payload := frame.payload
-  let frameType := FrameType.ofCode frame.frameType.toCode
-  let mut start := 0
-  let mut stop := payload.size
-  if frameType == .data || frameType == .headers
-      || frameType == .pushPromise then
-    if Flags.has frame.flags Flags.padded then
-      if payload.size == 0 then throw (.invalidPadding 0 0)
-      let padLength := (payload.get! 0).toNat
-      if padLength >= payload.size then throw (.invalidPadding padLength payload.size)
-      start := 1
-      stop := payload.size - padLength
-  if frameType == .headers && Flags.has frame.flags Flags.priority then
-    if stop < start + 5 then throw .invalidPriorityField
-    start := start + 5
-  return payload.extract start stop
-
-private def u24 (n : UInt32) : ByteArray :=
-  ByteArray.mk #[(n >>> 16).toUInt8, (n >>> 8).toUInt8, n.toUInt8]
-
-private def u32 (n : UInt32) : ByteArray :=
-  ByteArray.mk #[(n >>> 24).toUInt8, (n >>> 16).toUInt8, (n >>> 8).toUInt8, n.toUInt8]
+  let (start, stop) ← applicationPayloadRange?
+    frame.frameType frame.flags frame.payload 0 frame.payload.size
+  return frame.payload.extract start stop
 
 private def readU24 (bytes : ByteArray) (offset : Nat) : Nat :=
   ((bytes.get! offset).toNat <<< 16)
@@ -236,11 +247,20 @@ private def readU32 (bytes : ByteArray) (offset : Nat) : UInt32 :=
     ||| ((bytes.get! (offset + 2)).toUInt32 <<< 8)
     ||| (bytes.get! (offset + 3)).toUInt32
 
-/-- Encode a frame header for `frame`, deriving the length from its payload. -/
-private def encodeHeader (frame : Frame) : ByteArray :=
-  u24 frame.payload.size.toUInt32
-    ++ ByteArray.mk #[frame.frameType.toCode, frame.flags.raw]
-    ++ u32 (frame.streamId &&& maxStreamId)
+/-- Write the 9-octet header for `frame` at the end of `out`, deriving the length from its
+payload. -/
+private def writeHeader (out : ByteArray) (frame : Frame) : ByteArray :=
+  let length := frame.payload.size.toUInt32
+  let streamId := frame.streamId &&& maxStreamId
+  let out := out.push (length >>> 16).toUInt8
+  let out := out.push (length >>> 8).toUInt8
+  let out := out.push length.toUInt8
+  let out := out.push frame.frameType.toCode
+  let out := out.push frame.flags.raw
+  let out := out.push (streamId >>> 24).toUInt8
+  let out := out.push (streamId >>> 16).toUInt8
+  let out := out.push (streamId >>> 8).toUInt8
+  out.push streamId.toUInt8
 
 /-- Read the 9-octet frame header at `offset`. The reserved bit is masked out, as RFC 9113
 §4.1 requires a receiver to ignore it. -/
@@ -267,8 +287,11 @@ def encode (frame : Frame) (maxFrameSize : Nat := defaultMaxFrameSize) :
     throw (.frameTooLarge frame.payload.size maxFrameSize)
   if frameType == .settings then
     validateSettingsPayload frame.flags frame.payload
-  let _ ← applicationPayload? frame
-  return encodeHeader frame ++ frame.payload
+  let _ ← applicationPayloadRange?
+    frame.frameType frame.flags frame.payload 0 frame.payload.size
+  let out := ByteArray.emptyWithCapacity (9 + frame.payload.size)
+  let out := writeHeader out frame
+  return out ++ frame.payload
 
 /-- Read one frame at `offset`, returning it with the octets consumed. The declared length is
 checked against `maxFrameSize` before the payload is sliced, so an oversized announcement is
@@ -283,11 +306,12 @@ def decode (bytes : ByteArray) (offset : Nat := 0)
   if bytes.size < offset + 9 + header.length then
     throw (.incompletePayload header.length available)
   validateStreamId header.frameType header.streamId
+  if header.frameType == .settings then
+    validateSettingsLength header.flags header.length
+  let _ ← applicationPayloadRange?
+    header.frameType header.flags bytes (offset + 9) header.length
   let payload := bytes.extract (offset + 9) (offset + 9 + header.length)
   let frame : Frame := ⟨header.frameType, header.flags, header.streamId, payload⟩
-  if frame.frameType == .settings then
-    validateSettingsPayload frame.flags payload
-  let _ ← applicationPayload? frame
   return (frame, offset + 9 + header.length)
 
 end Http.H2.Codec

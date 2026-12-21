@@ -1,5 +1,7 @@
 /-
-  HTTP/2 codec behavior checks, through the public `Http.H2.Codec` entry points only.
+  HTTP/2 codec behavior checks, through the public `Http.H2.Codec` entry points, and pure-core
+  octet conversion, request-head, request-target and response-head checks through the public
+  `Http.H2` entry points.
 
   Actor: an HTTP/2 peer that frames bytes and compresses header blocks. These are pure value
   checks over `ByteArray`: no socket, clock, random source, or other external system is
@@ -40,7 +42,10 @@
     nix develop "path:$PWD" -c lake env lean --run tests/h2/Check.lean
 -/
 import Http.H2.Codec
+import Http.H2
 
+open Http.H2
+open Http.H2.Server
 open Http.H2.Codec
 open Http.H2.Codec.Hpack
 
@@ -117,6 +122,9 @@ def field (name value : String) : HeaderField :=
 
 def fieldBytes (name value : ByteArray) : HeaderField :=
   ⟨name, value⟩
+
+def fieldRaw (name : String) (value : ByteArray) : HeaderField :=
+  ⟨ascii name, value⟩
 
 /-- This check's own decode bound: the header-list limit given to `hpackDecode` and the
 output limit given to direct Huffman decodes. The codec has no default; a consumer passes
@@ -263,6 +271,112 @@ def checkIntegers : IO Bool := do
   ok := (← checkBytes "C.1.3 encode 42 with an 8-bit prefix"
     (encodeInteger ByteArray.empty 0x00 8 42) (hexOf [0x2a])) && ok
   ok := (← checkInteger "C.1.3 decode 42 with an 8-bit prefix" (hexOf [0x2a]) 8 42 1) && ok
+  pure ok
+
+def checkIntegerEdges : IO Bool := do
+  let mut ok := true
+  for n in [1:9] do
+    let mask : Nat := (1 <<< n) - 1
+    ok := (← checkBytes s!"prefix {n}: encode 0"
+      (encodeInteger ByteArray.empty 0x00 n 0) (hexOf [0])) && ok
+    ok := (← checkBytes s!"prefix {n}: encode mask - 1 as one octet"
+      (encodeInteger ByteArray.empty 0x00 n (mask - 1)) (hexOf [mask - 1])) && ok
+    ok := (← checkBytes s!"prefix {n}: encode mask saturates the prefix with a zero octet"
+      (encodeInteger ByteArray.empty 0x00 n mask) (hexOf [mask, 0])) && ok
+    for v in [0, mask - 1, mask, mask + 1, 1337, 0x7fffffff] do
+      let encoded := encodeInteger ByteArray.empty 0x00 n v
+      ok := (← checkInteger s!"prefix {n}: round-trip value {v}"
+        encoded n v encoded.size) && ok
+  ok := (← checkBytes "a seven-bit marker is preserved above the prefix"
+    (encodeInteger ByteArray.empty 0x80 7 1337) (hexOf [0xff, 0xba, 0x09])) && ok
+  ok := (← checkBytes "the largest integer encodes with a five-bit prefix"
+    (encodeInteger ByteArray.empty 0x00 5 0x7fffffff)
+    (hexOf [0x1f, 0xe0, 0xff, 0xff, 0xff, 0x07])) && ok
+  ok := (← checkInteger "the largest integer decodes"
+    (hexOf [0x1f, 0xe0, 0xff, 0xff, 0xff, 0x07]) 5 0x7fffffff 6) && ok
+  ok := (← checkError "2^31 is refused at the decode boundary"
+    (decodeInteger (sliceOf (hexOf [0x1f, 0xe1, 0xff, 0xff, 0xff, 0x07])) 0 5)
+    HpackError.integerOverflow) && ok
+  ok := (← checkError "an overflowing continuation octet past the fifth is refused"
+    (decodeInteger (sliceOf (hexOf [0x1f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])) 0 5)
+    HpackError.integerOverflow) && ok
+  ok := (← checkInteger "a non-minimal zero group keeps an eight-bit value"
+    (hexOf [0xff, 0x80, 0x00]) 8 255 3) && ok
+  ok := (← checkInteger "a non-minimal zero group keeps a five-bit value"
+    (hexOf [0x1f, 0x80, 0x00]) 5 31 3) && ok
+  ok := (← checkInteger "a tenth continuation octet may terminate a non-minimal value"
+    (hexOf ([0x1f] ++ List.replicate 9 0x80 ++ [0x00])) 5 31 11) && ok
+  ok := (← checkError "eleven continuation octets are refused"
+    (decodeInteger (sliceOf (hexOf ([0x1f] ++ List.replicate 10 0x80 ++ [0x00]))) 0 5)
+    HpackError.integerOverflow) && ok
+  ok := (← checkError "a zero prefix is refused before reading an absent octet"
+    (decodeInteger (sliceOf ByteArray.empty) 0 0) (.invalidIntegerPrefix 0)) && ok
+  ok := (← checkError "a nine-bit prefix is refused before reading an absent octet"
+    (decodeInteger (sliceOf ByteArray.empty) 0 9) (.invalidIntegerPrefix 9)) && ok
+  ok := (← checkError "an absent first octet is truncated"
+    (decodeInteger (sliceOf ByteArray.empty) 0 5) .truncatedInteger) && ok
+  ok := (← checkError "an absent continuation octet is truncated"
+    (decodeInteger (sliceOf (hexOf [0x1f])) 0 5) .truncatedInteger) && ok
+  pure ok
+
+def firstExactIndex (name value : ByteArray) : Option Nat :=
+  Id.run do
+    for i in [:staticTable.size] do
+      let e := staticTable[i]!
+      if e.name == name && e.value == value then
+        return some (i + 1)
+    return none
+
+def firstNameIndex (name : ByteArray) : Option Nat :=
+  Id.run do
+    for i in [:staticTable.size] do
+      let e := staticTable[i]!
+      if e.name == name then
+        return some (i + 1)
+    return none
+
+def checkStaticLookup : IO Bool := do
+  let mut ok := true
+  ok := (← checkNat "the static table has 61 entries" staticTable.size 61) && ok
+  ok := (← checkTrue "static index 0 names nothing"
+    (match staticGet? 0 with | none => true | some _ => false)) && ok
+  ok := (← checkTrue "static index 62 names nothing"
+    (match staticGet? 62 with | none => true | some _ => false)) && ok
+  ok := (← checkTrue "static index 1 is :authority with an empty value"
+    (match staticGet? 1 with
+     | some e => e.name == ascii ":authority" && e.value == ByteArray.empty
+     | none => false)) && ok
+  ok := (← checkTrue "static index 61 is www-authenticate"
+    (match staticGet? 61 with
+     | some e => e.name == ascii "www-authenticate"
+     | none => false)) && ok
+  ok := (← checkTrue "duplicated names resolve to their lowest index"
+    (findStaticName (ascii ":method") == some 2
+     && findStaticName (ascii ":path") == some 4
+     && findStaticName (ascii ":scheme") == some 6
+     && findStaticName (ascii ":status") == some 8)) && ok
+  ok := (← checkTrue "empty values match their exact static entries"
+    (findStaticExact (ascii "accept") ByteArray.empty == some 19
+     && findStaticExact (ascii ":authority") ByteArray.empty == some 1
+     && findStaticExact (ascii "www-authenticate") ByteArray.empty == some 61)) && ok
+  ok := (← checkTrue "same-name values resolve to their own status entry"
+    (findStaticExact (ascii ":status") (ascii "404") == some 13
+     && findStaticExact (ascii ":status") (ascii "201") == none)) && ok
+  ok := (← checkTrue "an absent exact value finds no index"
+    (findStaticExact (ascii "accept") (ascii "*/*") == none
+     && findStaticExact (ascii ":method") (ascii "PUT") == none)) && ok
+  let unknown := ascii "x-not-static"
+  ok := (← checkTrue "an unknown static name finds no index"
+    (findStaticName unknown == none && findStaticExact unknown unknown == none)) && ok
+  for i in [:staticTable.size] do
+    let e := staticTable[i]!
+    let idx := i + 1
+    ok := (← checkTrue s!"static entry {idx} resolves its exact pair at the lowest index"
+      (findStaticExact e.name e.value == firstExactIndex e.name e.value)) && ok
+    ok := (← checkTrue s!"static entry {idx} resolves its name at the lowest index"
+      (findStaticName e.name == firstNameIndex e.name)) && ok
+    ok := (← checkTrue s!"static entry {idx} refuses a value absent from the table"
+      (findStaticExact e.name (e.value ++ ascii "x") == none)) && ok
   pure ok
 
 /-! ## C.2: header field representations -/
@@ -459,6 +573,66 @@ def checkHuffmanEdges : IO Bool := do
     (match Huffman.decode (sliceOf (hexOf [0x64, 0x02])) testLimit with
       | .ok bytes => bytes == ascii "302"
       | .error _ => false)) && ok
+  pure ok
+
+def checkHuffmanDecodes (label : String) (input : ByteArray) (limit : Nat)
+    (expected : ByteArray) : IO Bool :=
+  match Huffman.decode (sliceOf input) limit with
+  | .ok bytes => checkBytes label bytes expected
+  | .error e => fail label s!"expected decoded bytes, got {reprStr e}"
+
+def checkHuffmanByteParity : IO Bool := do
+  let mut ok := true
+  ok := (← checkError "Huffman octet 0x00 is classified as EOS as before"
+    (Huffman.decode (sliceOf (Huffman.encode (sliceOf (hexOf [0x00])))) 1)
+    Huffman.Error.eos) && ok
+  ok := (← checkHuffmanDecodes "Huffman octet 0x01 decodes next to the 0x00 EOS classification"
+    (Huffman.encode (sliceOf (hexOf [0x01]))) 1 (hexOf [0x01])) && ok
+  for s in (List.range 256).filter (· != 0) do
+    let octet := hexOf [s]
+    let encoded := Huffman.encode (sliceOf octet)
+    ok := (← checkHuffmanDecodes s!"Huffman single-octet round-trip {s}"
+      encoded 1 octet) && ok
+  ok := (← checkHuffmanDecodes "Huffman empty input decodes to empty at a zero bound"
+    ByteArray.empty 0 ByteArray.empty) && ok
+  let mixed := hexOf [0x01, 0x0a, 0x20, 0x7f, 0x8c, 0xff, 0xfe]
+  ok := (← checkHuffmanDecodes "Huffman mixed byte string round-trips"
+    (Huffman.encode (sliceOf mixed)) mixed.size mixed) && ok
+  let allOctets := hexOf ((List.range 256).filter (· != 0))
+  ok := (← checkHuffmanDecodes "Huffman all-octet string round-trips at its exact bound"
+    (Huffman.encode (sliceOf allOctets)) 255 allOctets) && ok
+  for (sym, padBits) in [(9, 0), (1, 1), (10, 2), (48, 3), (2, 4), (39, 5), (33, 6),
+      (199, 7)] do
+    let (_, len) := Huffman.codeOf (UInt8.ofNat sym)
+    let pad := (8 - len % 8) % 8
+    ok := (← checkTrue s!"Huffman sample symbol {sym} pads by {padBits} bits"
+      (pad == padBits)) && ok
+    let encoded := Huffman.encode (sliceOf (hexOf [sym]))
+    ok := (← checkHuffmanDecodes s!"Huffman padding of {padBits} one-bits decodes"
+      encoded 1 (hexOf [sym])) && ok
+  let ab := hexOf [0x61, 0x62]
+  let encodedAB := Huffman.encode (sliceOf ab)
+  ok := (← checkHuffmanDecodes "Huffman two-symbol string decodes at the exact bound"
+    encodedAB 2 ab) && ok
+  ok := (← checkError "Huffman two-symbol string is refused at an under bound"
+    (Huffman.decode (sliceOf encodedAB) 1) Huffman.Error.outputLimitExceeded) && ok
+  ok := (← checkError "Huffman symbol is refused at a zero bound"
+    (Huffman.decode (sliceOf (Huffman.encode (sliceOf (hexOf [0x61])))) 0)
+    Huffman.Error.outputLimitExceeded) && ok
+  ok := (← checkError "Huffman EOS at start is refused even at a zero bound"
+    (Huffman.decode (sliceOf (hexOf [0xff, 0xff, 0xff, 0xff])) 0)
+    Huffman.Error.eos) && ok
+  let aThenEos := hexOf [0x1f, 0xff, 0xff, 0xff, 0xff]
+  ok := (← checkError "Huffman EOS after a symbol is refused"
+    (Huffman.decode (sliceOf aThenEos) 2) Huffman.Error.eos) && ok
+  ok := (← checkError "a symbol before EOS is refused at the bound before EOS is reached"
+    (Huffman.decode (sliceOf aThenEos) 0) Huffman.Error.outputLimitExceeded) && ok
+  ok := (← checkError "Huffman refuses eight leftover ones as padding"
+    (Huffman.decode (sliceOf (hexOf [0xff])) testLimit) Huffman.Error.invalidPadding) && ok
+  ok := (← checkHuffmanDecodes "Huffman decodes the 30-bit newline code at the table boundary"
+    (hexOf [0xff, 0xff, 0xff, 0xf3]) 1 (hexOf [0x0a])) && ok
+  ok := (← checkHuffmanDecodes "Huffman decodes the 29-bit prefix plus ones at the table boundary"
+    (hexOf [0xff, 0xff, 0xff, 0xf7]) 1 (hexOf [0x0d])) && ok
   pure ok
 
 def checkHpackMalformed : IO Bool := do
@@ -677,6 +851,152 @@ def checkFrameLimits : IO Bool := do
       | .error _ => false)) && ok
   pure ok
 
+/-! ## Frames: payload bounds, padding/priority order and frame validation -/
+
+def accepted (result : Except ProtocolError Unit) : Bool :=
+  match result with
+  | .ok () => true
+  | .error _ => false
+
+def checkFrameEdges : IO Bool := do
+  let mut ok := true
+  for n in ([0, 1, 2, 255, 256, 65535, 65536] : List Nat) do
+    let payload := zeros n
+    let frame : Frame := ⟨.data, Flags.none, 1, payload⟩
+    let limit := max 16384 n
+    match encode frame (maxFrameSize := limit) with
+    | .error e =>
+      ok := (← fail s!"a DATA frame with a {n}-octet payload is written" (reprStr e)) && ok
+    | .ok bytes =>
+      ok := (← checkBytes s!"a DATA frame with a {n}-octet payload writes its exact bytes"
+        bytes (wireHeader n 0x0 0x0 1 ++ payload)) && ok
+      ok := (← checkNat s!"a {n}-octet payload frame has nine header octets and its payload"
+        bytes.size (9 + n)) && ok
+      match decode bytes (maxFrameSize := limit) with
+      | .error e =>
+        ok := (← fail s!"a DATA frame with a {n}-octet payload decodes" (reprStr e)) && ok
+      | .ok (decoded, consumed) =>
+        ok := (← checkTrue s!"a DATA frame with a {n}-octet payload round-trips"
+          (decoded == frame)) && ok
+        ok := (← checkNat s!"a DATA frame with a {n}-octet payload consumes its bytes"
+          consumed bytes.size) && ok
+  let data := ascii "hi"
+  let padZeroPayload := hexOf [0x00] ++ data
+  ok := (← checkPayload
+    "a padded DATA payload with pad length 0 exposes the octets after the pad length"
+    (applicationPayload? (⟨.data, Flags.padded, 1, padZeroPayload⟩ : Frame)) data) && ok
+  match encode (⟨.data, Flags.padded, 1, padZeroPayload⟩ : Frame) with
+  | .ok bytes =>
+    ok := (← checkBytes "a padded DATA frame with pad length 0 writes its exact bytes"
+      bytes (wireHeader 3 0x0 0x8 1 ++ padZeroPayload)) && ok
+  | .error e =>
+    ok := (← fail "a padded DATA frame with pad length 0 is written" (reprStr e)) && ok
+  let padOnePayload := hexOf [0x01] ++ data ++ hexOf [0x00]
+  ok := (← checkPayload
+    "a padded DATA payload with pad length 1 strips its one padding octet"
+    (applicationPayload? (⟨.data, Flags.padded, 1, padOnePayload⟩ : Frame)) data) && ok
+  match encode (⟨.data, Flags.padded, 1, padOnePayload⟩ : Frame) with
+  | .ok bytes =>
+    ok := (← checkBytes "a padded DATA frame with pad length 1 writes its exact bytes"
+      bytes (wireHeader 4 0x0 0x8 1 ++ padOnePayload)) && ok
+  | .error e =>
+    ok := (← fail "a padded DATA frame with pad length 1 is written" (reprStr e)) && ok
+  ok := (← checkPayload
+    "a padded DATA payload whose only non-padding octet count is zero is empty"
+    (applicationPayload? (⟨.data, Flags.padded, 1, hexOf [0x01, 0x00]⟩ : Frame))
+    ByteArray.empty) && ok
+  ok := (← checkError "a pad length equal to the payload size reaches through the payload"
+    (applicationPayload? (⟨.data, Flags.padded, 1, hexOf [0x02, 0x00]⟩ : Frame))
+    (.invalidPadding 2 2)) && ok
+  let paddedPriority := Flags.union Flags.padded Flags.priority
+  ok := (← checkError
+    "an empty PADDED PRIORITY HEADERS payload is refused for padding before priority"
+    (applicationPayload? (⟨.headers, paddedPriority, 1, ByteArray.empty⟩ : Frame))
+    (.invalidPadding 0 0)) && ok
+  ok := (← checkError
+    "a PADDED PRIORITY HEADERS payload with an out-of-range pad length is refused for padding"
+    (applicationPayload?
+      (⟨.headers, paddedPriority, 1, hexOf [0x05, 0x01, 0x02]⟩ : Frame))
+    (.invalidPadding 5 3)) && ok
+  ok := (← checkError
+    "a PADDED PRIORITY HEADERS payload with a valid pad length and too few priority octets is refused for priority"
+    (applicationPayload? (⟨.headers, paddedPriority, 1, hexOf [0x00]⟩ : Frame))
+    .invalidPriorityField) && ok
+  ok := (← checkError
+    "a PADDED PRIORITY HEADERS payload one octet short of the priority field is refused for priority"
+    (applicationPayload?
+      (⟨.headers, paddedPriority, 1, hexOf [0x00, 0x00, 0x00, 0x00, 0x00]⟩ : Frame))
+    .invalidPriorityField) && ok
+  ok := (← checkPayload
+    "a PADDED PRIORITY HEADERS payload whose pad length and priority octets exactly fill it has an empty block"
+    (applicationPayload?
+      (⟨.headers, paddedPriority, 1, hexOf [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]⟩ : Frame))
+    ByteArray.empty) && ok
+  ok := (← checkError "decode refuses PADDED PRIORITY HEADERS for padding before priority"
+    (decode (wireHeader 3 0x1 0x28 1 ++ hexOf [0x05, 0x01, 0x02])) (.invalidPadding 5 3)) && ok
+  ok := (← checkError "encode refuses a PADDED PRIORITY HEADERS alias for padding before priority"
+    (encode (⟨.unknown 0x01, paddedPriority, 1, hexOf [0x05, 0x01, 0x02]⟩ : Frame))
+    (.invalidPadding 5 3)) && ok
+  ok := (← checkError "encode refuses a PADDED PRIORITY HEADERS alias one octet short for priority"
+    (encode
+      (⟨.unknown 0x01, paddedPriority, 1, hexOf [0x00, 0x00, 0x00, 0x00, 0x00]⟩ : Frame))
+    .invalidPriorityField) && ok
+  let aliasDataPayload := hexOf [0x01] ++ data ++ hexOf [0x00]
+  let aliasDataFrame : Frame := ⟨.unknown 0x00, Flags.padded, 1, aliasDataPayload⟩
+  ok := (← checkPayload "a PADDED DATA alias strips pad length 1 and its padding"
+    (applicationPayload? aliasDataFrame) data) && ok
+  match encode aliasDataFrame with
+  | .ok bytes =>
+    ok := (← checkBytes "a synthetic DATA type octet writes its own octet with padded bytes"
+      bytes (wireHeader 4 0x00 0x08 1 ++ aliasDataPayload)) && ok
+  | .error e =>
+    ok := (← fail "a synthetic DATA type octet with padding is written" (reprStr e)) && ok
+  let promisedStreamId := hexOf [0x00, 0x00, 0x00, 0x02]
+  let block := hexOf [0x82]
+  let aliasPushPayload :=
+    hexOf [0x02] ++ promisedStreamId ++ block ++ hexOf [0x00, 0x00]
+  ok := (← checkPayload
+    "a PADDED PUSH_PROMISE alias strips padding without applying the HEADERS priority rule"
+    (applicationPayload?
+      (⟨.unknown 0x05, paddedPriority, 1, aliasPushPayload⟩ : Frame))
+    (promisedStreamId ++ block)) && ok
+  ok := (← checkError "a PADDED PUSH_PROMISE alias with no pad length is refused"
+    (applicationPayload? (⟨.unknown 0x05, Flags.padded, 1, ByteArray.empty⟩ : Frame))
+    (.invalidPadding 0 0)) && ok
+  ok := (← checkTrue "validateFrame accepts a padded DATA frame with pad length 1"
+    (accepted (validateFrame (⟨.data, Flags.padded, 1, padOnePayload⟩ : Frame)))) && ok
+  ok := (← checkError "validateFrame refuses a pad length that reaches through the payload"
+    (validateFrame (⟨.data, Flags.padded, 1, hexOf [0x05, 0x01, 0x02]⟩ : Frame))
+    (.malformedFrame (.invalidPadding 5 3))) && ok
+  ok := (← checkError
+    "validateFrame refuses a PADDED PRIORITY HEADERS frame with a valid pad length and no room for priority"
+    (validateFrame (⟨.headers, paddedPriority, 1, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame .invalidPriorityField)) && ok
+  ok := (← checkError "validateFrame refuses a PADDED DATA alias with no pad length"
+    (validateFrame (⟨.unknown 0x00, Flags.padded, 1, ByteArray.empty⟩ : Frame))
+    (.malformedFrame (.invalidPadding 0 0))) && ok
+  ok := (← checkError "validateFrame refuses a PRIORITY HEADERS alias with no priority field"
+    (validateFrame (⟨.unknown 0x01, Flags.priority, 1, ByteArray.empty⟩ : Frame))
+    (.malformedFrame .invalidPriorityField)) && ok
+  ok := (← checkTrue "validateFrame accepts a PADDED PRIORITY HEADERS frame with an exact priority field"
+    (accepted (validateFrame
+      (⟨.headers, paddedPriority, 1,
+        hexOf [0x02] ++ hexOf [0x00, 0x00, 0x00, 0x00, 0x00] ++ block
+          ++ hexOf [0x00, 0x00]⟩ : Frame)))) && ok
+  ok := (← checkError "validateFrame checks the stream identifier before SETTINGS structure"
+    (validateFrame (⟨.settings, Flags.none, 1, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame (.invalidStreamId .settings 1))) && ok
+  ok := (← checkError "validateFrame refuses a SETTINGS payload that is not whole parameters"
+    (validateFrame (⟨.settings, Flags.none, 0, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame (.invalidSettingsPayload 1))) && ok
+  ok := (← checkError "validateFrame refuses a SETTINGS acknowledgement carrying a payload"
+    (validateFrame (⟨.settings, Flags.ack, 0, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame (.invalidSettingsAck 1))) && ok
+  ok := (← checkTrue "validateFrame accepts a SETTINGS frame carrying one parameter"
+    (accepted (validateFrame
+      (⟨.settings, Flags.none, 0, hexOf [0x00, 0x01, 0x00, 0x00, 0x00, 0x00]⟩ : Frame)))) && ok
+  pure ok
+
 /-! ## SETTINGS -/
 
 def checkSettings : IO Bool := do
@@ -758,6 +1078,317 @@ def checkSettings : IO Bool := do
       | .error _ => false)) && ok
   pure ok
 
+/-! ## Octet conversion and stored octets -/
+
+def checkOctetCarrier : IO Bool := do
+  let mut ok := true
+  let asciiText := "GET /a?b=1"
+  let asciiBytes := ascii asciiText
+  let asciiCarrier := Http.H2.octetCarrier asciiBytes
+  ok := (← checkTrue "an ASCII octet carrier is its text" (asciiCarrier == asciiText)) && ok
+  ok := (← checkBytes "an ASCII carrier round-trips through storedOctets"
+    (Http.H2.storedOctets asciiCarrier) asciiBytes) && ok
+  let octets := hexOf [0x00, 0x41, 0x7F, 0x80, 0xA9, 0xC3, 0xFF]
+  let carrier := Http.H2.octetCarrier octets
+  ok := (← checkNat "an octet carrier has one character per octet"
+    carrier.length octets.size) && ok
+  ok := (← checkTrue "an obs-text octet becomes its own code point"
+    (carrier.toList.map (fun c => c.toNat) == octets.toList.map (fun b => b.toNat))) && ok
+  ok := (← checkBytes "an obs-text carrier round-trips through storedOctets"
+    (Http.H2.storedOctets carrier) octets) && ok
+  ok := (← checkTrue "the empty octet carrier is the empty string"
+    (Http.H2.octetCarrier ByteArray.empty == "")) && ok
+  ok := (← checkBytes "storedOctets truncates each non-ASCII code point to its low octet"
+    (Http.H2.storedOctets "éA中") (hexOf [0xE9, 0x41, 0x2D])) && ok
+  ok := (← checkBytes "storedOctets writes ASCII characters unchanged"
+    (Http.H2.storedOctets "x-y") (ascii "x-y")) && ok
+  pure ok
+
+/-! ## Request head validation -/
+
+def validRequestFields : Array HeaderField := #[
+  field ":method" "GET",
+  field ":scheme" "https",
+  field ":authority" "example.com",
+  field ":path" "/a?b=1"]
+
+def checkRequestHead : IO Bool := do
+  let mut ok := true
+  let rawValue := hexOf [0x80, 0xFF]
+  let fieldsWithRaw := validRequestFields.push (fieldRaw "x-raw" rawValue)
+  match parseRequestHead fieldsWithRaw with
+  | .ok head =>
+    ok := (← checkTrue "a valid request head maps its pseudo fields"
+      (head.method == .get && head.scheme == "https"
+        && head.authority == "example.com" && head.path == "/a?b=1")) && ok
+    ok := (← checkTrue "a regular request field keeps its obs-text carrier"
+      (head.headers.size == 1
+        && (match head.headers[0]? with
+            | some h => h.value == Http.H2.octetCarrier rawValue
+            | none => false))) && ok
+  | .error e => ok := (← fail "a valid request head maps its pseudo fields" (reprStr e)) && ok
+  match parseRequestHead (validRequestFields.push (field "te" " TRAILERS , trailers ")) with
+  | .ok head =>
+    ok := (← checkTrue "a te field carrying only trailers is accepted" (head.headers.size == 1)) && ok
+  | .error e => ok := (← fail "a te field carrying only trailers is accepted" (reprStr e)) && ok
+  match parseRequestHead #[field ":method" "CONNECT", field ":authority" "example.com:443"] with
+  | .ok head =>
+    ok := (← checkTrue "a CONNECT request keeps its authority and omits scheme and path"
+      (head.method.toString == "CONNECT" && head.scheme == ""
+        && head.authority == "example.com:443" && head.path == "")) && ok
+  | .error e => ok := (← fail "a CONNECT request keeps its authority" (reprStr e)) && ok
+  ok := (← checkError "a request without :method is refused"
+    (parseRequestHead #[field ":scheme" "https", field ":authority" "example.com",
+      field ":path" "/"])
+    (ServerError.requestHead (.missingPseudo ":method"))) && ok
+  ok := (← checkError "a request without :scheme is refused"
+    (parseRequestHead #[field ":method" "GET", field ":authority" "example.com",
+      field ":path" "/"])
+    (ServerError.requestHead (.missingPseudo ":scheme"))) && ok
+  ok := (← checkError "a request without :authority is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https", field ":path" "/"])
+    (ServerError.requestHead (.missingPseudo ":authority"))) && ok
+  ok := (← checkError "a request without :path is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com"])
+    (ServerError.requestHead (.missingPseudo ":path"))) && ok
+  ok := (← checkError "a duplicate :method is refused"
+    (parseRequestHead #[field ":method" "GET", field ":method" "POST"])
+    (ServerError.requestHead (.duplicatePseudo ":method"))) && ok
+  ok := (← checkError "a duplicate :scheme is refused"
+    (parseRequestHead (validRequestFields.push (field ":scheme" "http")))
+    (ServerError.requestHead (.duplicatePseudo ":scheme"))) && ok
+  ok := (← checkError "a pseudo field after a regular field is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field "x-a" "1", field ":path" "/"])
+    (ServerError.requestHead (.pseudoAfterRegular ":path"))) && ok
+  ok := (← checkError "an unknown pseudo field is refused"
+    (parseRequestHead #[field ":method" "GET", field ":foo" "x"])
+    (ServerError.requestHead (.unknownPseudo ":foo"))) && ok
+  ok := (← checkError "a CONNECT request with :scheme is refused"
+    (parseRequestHead #[field ":method" "CONNECT", field ":scheme" "https",
+      field ":authority" "example.com"])
+    (ServerError.requestHead (.forbiddenPseudo ":scheme"))) && ok
+  ok := (← checkError "a CONNECT request with :path is refused"
+    (parseRequestHead #[field ":method" "CONNECT", field ":path" "/",
+      field ":authority" "example.com"])
+    (ServerError.requestHead (.forbiddenPseudo ":path"))) && ok
+  ok := (← checkError "a CONNECT request without :authority is refused"
+    (parseRequestHead #[field ":method" "CONNECT"])
+    (ServerError.requestHead (.missingPseudo ":authority"))) && ok
+  ok := (← checkError "an empty :method is refused"
+    (parseRequestHead #[field ":method" "", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.emptyPseudo ":method"))) && ok
+  ok := (← checkError "an empty :scheme is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.emptyPseudo ":scheme"))) && ok
+  ok := (← checkError "an empty :authority is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "", field ":path" "/"])
+    (ServerError.requestHead (.emptyPseudo ":authority"))) && ok
+  ok := (← checkError "an empty :path is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" ""])
+    (ServerError.requestHead (.emptyPseudo ":path"))) && ok
+  ok := (← checkError "an invalid method is refused"
+    (parseRequestHead #[field ":method" "BAD METHOD", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.invalidMethod "BAD METHOD"))) && ok
+  ok := (← checkError "an invalid scheme is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "1https",
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.invalidScheme "1https"))) && ok
+  let rawScheme := ascii "htt" ++ hexOf [0xE9]
+  ok := (← checkError "a non-ASCII scheme is refused with its carrier value"
+    (parseRequestHead #[field ":method" "GET", fieldRaw ":scheme" rawScheme,
+      field ":authority" "example.com", field ":path" "/"])
+    (ServerError.requestHead (.invalidScheme (Http.H2.octetCarrier rawScheme)))) && ok
+  ok := (← checkError "an invalid authority is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "bad host", field ":path" "/"])
+    (ServerError.requestHead (.invalidAuthority "bad host"))) && ok
+  ok := (← checkError "a path not starting with a slash is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "relative"])
+    (ServerError.requestHead (.invalidPath "relative"))) && ok
+  ok := (← checkError "a star path outside OPTIONS is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "*"])
+    (ServerError.requestHead (.invalidPath "*"))) && ok
+  ok := (← checkError "a fragment octet in :path is refused"
+    (parseRequestHead #[field ":method" "GET", field ":scheme" "https",
+      field ":authority" "example.com", field ":path" "/a#b"])
+    (ServerError.requestHead (.invalidPath "/a#b"))) && ok
+  ok := (← checkError "an uppercase regular field name is refused"
+    (parseRequestHead (validRequestFields.push (field "X-Test" "1")))
+    (ServerError.requestHead (.uppercaseFieldName "X-Test"))) && ok
+  for name in ["connection", "keep-alive", "proxy-connection", "transfer-encoding",
+      "upgrade"] do
+    ok := (← checkError s!"the connection-specific field {name} is refused"
+      (parseRequestHead (validRequestFields.push (field name "x")))
+      (ServerError.requestHead (.connectionSpecificHeader name))) && ok
+  ok := (← checkError "uppercase is refused before a connection-specific name"
+    (parseRequestHead (validRequestFields.push (field "Connection" "close")))
+    (ServerError.requestHead (.uppercaseFieldName "Connection"))) && ok
+  ok := (← checkError "a connection-specific name is refused before header validation"
+    (parseRequestHead (validRequestFields.push (fieldRaw "connection" (hexOf [0x7F]))))
+    (ServerError.requestHead (.connectionSpecificHeader "connection"))) && ok
+  ok := (← checkError "a te value other than trailers is refused"
+    (parseRequestHead (validRequestFields.push (field "te" "trailers, gzip")))
+    (ServerError.requestHead (.teNotTrailers "trailers, gzip"))) && ok
+  ok := (← checkError "an empty te value is refused"
+    (parseRequestHead (validRequestFields.push (field "te" "")))
+    (ServerError.requestHead (.teNotTrailers ""))) && ok
+  ok := (← checkError "the te rule is checked before header validation"
+    (parseRequestHead (validRequestFields.push (fieldRaw "te" (hexOf [0x7F]))))
+    (ServerError.requestHead (.teNotTrailers (Http.H2.octetCarrier (hexOf [0x7F]))))) && ok
+  ok := (← checkError "a regular field that cannot form a Header is refused"
+    (parseRequestHead (validRequestFields.push (fieldRaw "x-bad" (hexOf [0x7F]))))
+    (ServerError.protocol (.invalidHeader (.controlInValue "x-bad")))) && ok
+  ok := (← checkTrue "a valid trailers block keeps its regular fields"
+    (match parseRequestTrailers #[field "x-trailer" "v"] with
+     | .ok trailers =>
+       trailers.size == 1 && (match trailers[0]? with
+         | some h => h.name == "x-trailer" && h.value == "v"
+         | none => false)
+     | .error _ => false)) && ok
+  ok := (← checkError "a pseudo field in request trailers is refused"
+    (parseRequestTrailers #[field ":path" "/"])
+    (ServerError.protocol (.invalidPseudoField ":path"))) && ok
+  pure ok
+
+/-! ## Request fields and request-target validation -/
+
+def mkGet (scheme host path : String) : Http.Request :=
+  { method := .get, url := { scheme := scheme, host := host, path := path } }
+
+def checkRequestTarget : IO Bool := do
+  let mut ok := true
+  ok := (← checkTrue "an origin-form request target is accepted"
+    (match Http.H2.validateRequestTarget (mkGet "https" "example.com" "/a?b=1") with
+     | .ok () => true
+     | .error _ => false)) && ok
+  ok := (← checkError "a request URL without a scheme is refused"
+    (Http.H2.validateRequestTarget (mkGet "" "example.com" "/"))
+    (ExchangeError.unsupportedRequest "the request URL has no scheme")) && ok
+  ok := (← checkError "a request URL without an authority is refused"
+    (Http.H2.validateRequestTarget (mkGet "https" "" "/"))
+    (ExchangeError.unsupportedRequest "the request URL has no authority")) && ok
+  ok := (← checkError "a request target that is not origin-form is refused"
+    (Http.H2.validateRequestTarget (mkGet "https" "example.com" "relative"))
+    (ExchangeError.unsupportedRequest
+      "the request target \"relative\" is not an origin-form path")) && ok
+  ok := (← checkError "a request target with a space is not writable"
+    (Http.H2.validateRequestTarget (mkGet "https" "example.com" "/a b"))
+    (ExchangeError.unsupportedRequest "the request target \"/a b\" is not writable")) && ok
+  ok := (← checkError "a request target with a fragment octet is not writable"
+    (Http.H2.validateRequestTarget (mkGet "https" "example.com" "/a#b"))
+    (ExchangeError.unsupportedRequest "the request target \"/a#b\" is not writable")) && ok
+  ok := (← checkError "a request authority with a control octet is refused"
+    (Http.H2.validateRequestTarget (mkGet "https" "bad\nhost" "/"))
+    (ExchangeError.unsupportedRequest
+      s!"the request authority is not writable: {reprStr (Http.HeaderError.controlInValue "Host")}")) && ok
+  pure ok
+
+def checkRequestFields : IO Bool := do
+  let mut ok := true
+  let rawValue := String.singleton (Char.ofNat 0xE9)
+  match Http.Header.of? "X-Value" "abc",
+      Http.Header.of? "Connection" "keep-alive",
+      Http.Header.of? "Host" "example.com",
+      Http.Header.of? "TE" "trailers",
+      Http.Header.of? "X-Raw" rawValue with
+  | .ok hv, .ok hc, .ok hh, .ok ht, .ok hr =>
+    let request : Http.Request :=
+      { method := .get
+        url := { scheme := "https", host := "example.com", path := "/p", query := .empty }
+        headers := #[hv, hc, hh, ht, hr] }
+    let expected : Array HeaderField := #[
+      field ":method" "GET",
+      field ":scheme" "https",
+      field ":authority" "example.com",
+      field ":path" "/p",
+      field "x-value" "abc",
+      fieldRaw "x-raw" (hexOf [0xE9])]
+    ok := (← checkFields "requestFields keeps pseudo fields and permitted regular fields"
+      (Http.H2.requestFields request) expected) && ok
+  | _, _, _, _, _ =>
+    ok := (← fail "requestFields keeps pseudo fields and permitted regular fields"
+      "the test headers did not construct") && ok
+  pure ok
+
+/-! ## Response head encoding -/
+
+def checkResponseHeadEncoding : IO Bool := do
+  let mut ok := true
+  let rawValue := String.singleton (Char.ofNat 0xE9)
+  match Http.Header.of? "Content-Type" "text/plain",
+      Http.Header.of? "Connection" "close",
+      Http.Header.of? "X-Custom" "café",
+      Http.Header.of? "X-Raw" rawValue with
+  | .ok hct, .ok hconn, .ok hcustom, .ok hraw =>
+    let block := encodeResponseHead ({ code := 200 } : Http.Status) #[hct, hconn, hcustom, hraw]
+    let expectedFields : Array HeaderField := #[
+      field ":status" "200",
+      field "content-type" "text/plain",
+      fieldRaw "x-custom" (hexOf [0x63, 0x61, 0x66, 0xE9]),
+      fieldRaw "x-raw" (hexOf [0xE9])]
+    let expected := (encodeHeaderList expectedFields DynamicTable.empty
+      .withoutIndexing false).1
+    ok := (← checkBytes "encodeResponseHead lowercases names, omits connection fields, and keeps octet values"
+      block expected) && ok
+  | _, _, _, _ =>
+    ok := (← fail "encodeResponseHead lowercases names, omits connection fields, and keeps octet values"
+      "the test headers did not construct") && ok
+  pure ok
+
+/-! ## Stream response head and trailers parsing -/
+
+def checkStreamResponseParsing : IO Bool := do
+  let mut ok := true
+  let rawStatus := hexOf [0x80]
+  ok := (← checkError "a status value outside three decimal digits is refused"
+    (parseHead #[field ":status" "20a"])
+    (ProtocolError.invalidStatus "20a")) && ok
+  ok := (← checkError "a status value with an obs-text octet is refused with its carrier"
+    (parseHead #[fieldRaw ":status" rawStatus])
+    (ProtocolError.invalidStatus (Http.H2.octetCarrier rawStatus))) && ok
+  ok := (← checkError "a response pseudo field other than :status is refused"
+    (parseHead #[field ":path" "/"])
+    (ProtocolError.invalidPseudoField ":path")) && ok
+  ok := (← checkError "a pseudo field after a regular response field is refused"
+    (parseHead #[field "content-type" "text/plain", field ":status" "200"])
+    (ProtocolError.invalidPseudoField ":status")) && ok
+  ok := (← checkError "a response head without :status is refused"
+    (parseHead #[field "content-type" "text/plain"])
+    ProtocolError.missingStatus) && ok
+  ok := (← checkError "an invalid response header field is refused"
+    (parseHead #[field ":status" "200", fieldRaw "x-bad" (hexOf [0x7F])])
+    (ProtocolError.invalidHeader (.controlInValue "x-bad"))) && ok
+  ok := (← checkTrue "a response head keeps its status and regular fields"
+    (match parseHead #[field ":status" "200",
+        fieldRaw "x-raw" (hexOf [0x80, 0xFF])] with
+     | .ok (status, headers) =>
+       status == ({ code := 200 } : Http.Status) && headers.size == 1
+         && (match headers[0]? with
+             | some h => h.name == "x-raw"
+               && h.value == Http.H2.octetCarrier (hexOf [0x80, 0xFF])
+             | none => false)
+     | .error _ => false)) && ok
+  ok := (← checkTrue "response trailers accept regular fields"
+    (match parseTrailers #[field "x-trailer" "v"] with
+     | .ok trailers =>
+       trailers.size == 1 && (match trailers[0]? with
+         | some h => h.name == "x-trailer" && h.value == "v"
+         | none => false)
+     | .error _ => false)) && ok
+  ok := (← checkError "response trailers refuse a pseudo field"
+    (parseTrailers #[field ":path" "/"])
+    (ProtocolError.invalidPseudoField ":path")) && ok
+  pure ok
+
 end H2Check
 
 open H2Check
@@ -765,18 +1396,28 @@ open H2Check
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkIntegers) && allOk
+  allOk := (← checkIntegerEdges) && allOk
+  allOk := (← checkStaticLookup) && allOk
   allOk := (← checkRepresentations) && allOk
   allOk := (← checkC3) && allOk
   allOk := (← checkC4) && allOk
   allOk := (← checkC5) && allOk
   allOk := (← checkC6) && allOk
   allOk := (← checkHuffmanEdges) && allOk
+  allOk := (← checkHuffmanByteParity) && allOk
   allOk := (← checkHpackMalformed) && allOk
   allOk := (← checkFrameHeader) && allOk
   allOk := (← checkPadding) && allOk
   allOk := (← checkWireTypeAliases) && allOk
   allOk := (← checkFrameLimits) && allOk
+  allOk := (← checkFrameEdges) && allOk
   allOk := (← checkSettings) && allOk
+  allOk := (← checkOctetCarrier) && allOk
+  allOk := (← checkRequestHead) && allOk
+  allOk := (← checkRequestTarget) && allOk
+  allOk := (← checkRequestFields) && allOk
+  allOk := (← checkResponseHeadEncoding) && allOk
+  allOk := (← checkStreamResponseParsing) && allOk
   if allOk then
     IO.println "http/2 codec check: all assertions passed"
   else

@@ -74,6 +74,9 @@
 import Http.H2.Connection
 import Http.H2.Exchange
 import Http.H2.Stream
+import Http.H2.Codec.Bytes.Octets
+import Std.Data.TreeMap.Basic
+import Std.Data.TreeMap.AdditionalOperations
 
 namespace Http.H2
 namespace Server
@@ -221,77 +224,118 @@ def acceptClientHandshake (server : ServerSettings) (preface : ByteArray)
 
 /-! ## Request head decoding -/
 
-/-- Whether a field name bytes carrier carries an ASCII uppercase letter. -/
-private def hasUppercase (name : String) : Bool :=
-  name.toList.any fun c =>
-    let n := c.toNat
-    65 ≤ n && n ≤ 90
+/-- Whether a field name's octets carry an ASCII uppercase letter. -/
+private def hasUppercase (name : ByteArray) : Bool :=
+  Id.run do
+    for i in [:name.size] do
+      let n := (name.get! i).toNat
+      if 65 ≤ n && n ≤ 90 then
+        return true
+    return false
 
 /-- The connection-specific fields RFC 9113 §8.2.2 forbids in a request. -/
-private def connectionSpecific (name : String) : Bool :=
-  match name with
-  | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-  | "upgrade" => true
-  | _ => false
+private def connectionSpecific (name : ByteArray) : Bool :=
+  Codec.Bytes.equalsAscii name "connection"
+    || Codec.Bytes.equalsAscii name "keep-alive"
+    || Codec.Bytes.equalsAscii name "proxy-connection"
+    || Codec.Bytes.equalsAscii name "transfer-encoding"
+    || Codec.Bytes.equalsAscii name "upgrade"
+
+/-- Whether a byte is ASCII whitespace as `String.trimAscii` defines it. -/
+private def isAsciiWhitespaceByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
+  n == 0x20 || n == 0x09 || n == 0x0D || n == 0x0A
 
 /-- Whether a `te` field value is a comma-separated list whose every member is `trailers`, the only
 value RFC 9113 §8.2.2 permits. -/
-private def onlyTrailers (value : String) : Bool :=
-  let parts := value.splitOn ","
-  !parts.isEmpty && parts.all fun part => part.trimAscii.toString.toLower == "trailers"
+private def onlyTrailers (value : ByteArray) : Bool :=
+  Id.run do
+    let n := value.size
+    let mut partStart := 0
+    let mut ok := true
+    for i in [:n + 1] do
+      if ok && (i == n || value.get! i == 0x2C) then
+        let mut start := partStart
+        let mut stop := i
+        while start < stop && isAsciiWhitespaceByte (value.get! start) do
+          start := start + 1
+        while stop > start && isAsciiWhitespaceByte (value.get! (stop - 1)) do
+          stop := stop - 1
+        if !Codec.Bytes.equalsAsciiIgnoreCaseRange value start stop "trailers" then
+          ok := false
+        partStart := i + 1
+    return ok
 
 /-- Check one regular request field against the HTTP/2 rules and build its `Http.Header`. -/
 private def parseRegularField (field : Codec.Hpack.HeaderField) :
     Except ServerError Http.Header := do
-  let name := octetCarrier field.name
-  let value := octetCarrier field.value
-  if hasUppercase name then
-    throw (.requestHead (.uppercaseFieldName name))
-  else if connectionSpecific name then
-    throw (.requestHead (.connectionSpecificHeader name))
-  else if name == "te" && !onlyTrailers value then
-    throw (.requestHead (.teNotTrailers value))
+  if hasUppercase field.name then
+    throw (.requestHead (.uppercaseFieldName (octetCarrier field.name)))
+  else if connectionSpecific field.name then
+    throw (.requestHead (.connectionSpecificHeader (octetCarrier field.name)))
+  else if Codec.Bytes.equalsAscii field.name "te" && !onlyTrailers field.value then
+    throw (.requestHead (.teNotTrailers (octetCarrier field.value)))
   else
-    match Http.Header.of? name value with
+    match Http.Header.of? (octetCarrier field.name) (octetCarrier field.value) with
     | .error error => throw (.protocol (.invalidHeader error))
     | .ok header => pure header
 
 /-- Fetch one required pseudo-header field's nonempty value. -/
-private def requirePseudo (name : String) (value? : Option String) :
-    Except ServerError String :=
+private def requirePseudo (name : String) (value? : Option ByteArray) :
+    Except ServerError ByteArray :=
   match value? with
   | none => throw (.requestHead (.missingPseudo name))
   | some value =>
-    if value.isEmpty then throw (.requestHead (.emptyPseudo name))
+    if value.size == 0 then throw (.requestHead (.emptyPseudo name))
     else pure value
 
-/-- Whether a character is an ASCII letter. -/
-private def isAsciiAlpha (c : Char) : Bool :=
-  let n := c.toNat
+/-- Whether a byte is an ASCII letter. -/
+private def isAsciiAlphaByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
   (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
 
+/-- Whether a byte is an ASCII decimal digit. -/
+private def isDecimalByte (byte : UInt8) : Bool :=
+  let n := byte.toNat
+  48 ≤ n && n ≤ 57
+
 /-- Whether a `:scheme` value is a nonempty RFC 3986 scheme. -/
-private def validScheme (value : String) : Bool :=
-  match value.toList with
-  | [] => false
-  | first :: rest =>
-    isAsciiAlpha first && rest.all fun c =>
-      isAsciiAlpha c || Http.isDecimalDigit c || c == '+' || c == '-' || c == '.'
+private def validScheme (value : ByteArray) : Bool :=
+  if value.size == 0 then false
+  else if !isAsciiAlphaByte (value.get! 0) then false
+  else
+    Id.run do
+      for i in [:value.size] do
+        if i != 0 then
+          let b := value.get! i
+          let n := b.toNat
+          if !(isAsciiAlphaByte b || isDecimalByte b
+              || n == 0x2B || n == 0x2D || n == 0x2E) then
+            return false
+      return true
 
 /-- Whether an `:authority` value is nonempty visible ASCII. -/
-private def validAuthority (value : String) : Bool :=
-  !value.isEmpty && value.toList.all fun c =>
-    let n := c.toNat
-    0x21 ≤ n && n ≤ 0x7E
+private def validAuthority (value : ByteArray) : Bool :=
+  if value.size == 0 then false
+  else
+    Id.run do
+      for i in [:value.size] do
+        let n := (value.get! i).toNat
+        if n < 0x21 || n > 0x7E then return false
+      return true
 
 /-- Whether a `:path` value is an origin-form target (or `*` for OPTIONS only). -/
-private def validPath (methodText value : String) : Bool :=
-  if value == "*" then
+private def validPath (methodText : String) (value : ByteArray) : Bool :=
+  if Codec.Bytes.equalsAscii value "*" then
     methodText == "OPTIONS"
+  else if !Codec.Bytes.startsWithByte value 0x2F then
+    false
   else
-    value.startsWith "/" && value.toList.all fun c =>
-      let n := c.toNat
-      0x21 ≤ n && n ≤ 0x7E && c != '#'
+    Id.run do
+      for i in [:value.size] do
+        let n := (value.get! i).toNat
+        if n < 0x21 || n > 0x7E || n == 0x23 then return false
+      return true
 
 /-- Decode a request head from a decoded HPACK field list. Pseudo-header fields must come first,
 each at most once, and only `:method`, `:scheme`, `:authority`, and `:path` are defined for
@@ -301,34 +345,34 @@ of RFC 9113 §8.2 and preserve their wire order and octets. -/
 def parseRequestHead (fields : Array Codec.Hpack.HeaderField) :
     Except ServerError RequestHead := do
   let mut method? : Option Http.Method := none
-  let mut scheme? : Option String := none
-  let mut authority? : Option String := none
-  let mut path? : Option String := none
+  let mut scheme? : Option ByteArray := none
+  let mut authority? : Option ByteArray := none
+  let mut path? : Option ByteArray := none
   let mut headers : Array Http.Header := #[]
   let mut regularStarted := false
   for field in fields do
-    let name := octetCarrier field.name
-    let value := octetCarrier field.value
-    if name.startsWith ":" then
+    let name := field.name
+    if Codec.Bytes.startsWithByte name 0x3A then
       if regularStarted then
-        throw (.requestHead (.pseudoAfterRegular name))
-      match name with
-      | ":method" =>
-        if method?.isSome then throw (.requestHead (.duplicatePseudo name))
-        if value.isEmpty then throw (.requestHead (.emptyPseudo name))
+        throw (.requestHead (.pseudoAfterRegular (octetCarrier name)))
+      if Codec.Bytes.equalsAscii name ":method" then
+        if method?.isSome then throw (.requestHead (.duplicatePseudo ":method"))
+        if field.value.size == 0 then throw (.requestHead (.emptyPseudo ":method"))
+        let value := octetCarrier field.value
         match Http.Method.ofString? value with
         | some method => method? := some method
         | none => throw (.requestHead (.invalidMethod value))
-      | ":scheme" =>
-        if scheme?.isSome then throw (.requestHead (.duplicatePseudo name))
-        scheme? := some value
-      | ":authority" =>
-        if authority?.isSome then throw (.requestHead (.duplicatePseudo name))
-        authority? := some value
-      | ":path" =>
-        if path?.isSome then throw (.requestHead (.duplicatePseudo name))
-        path? := some value
-      | _ => throw (.requestHead (.unknownPseudo name))
+      else if Codec.Bytes.equalsAscii name ":scheme" then
+        if scheme?.isSome then throw (.requestHead (.duplicatePseudo ":scheme"))
+        scheme? := some field.value
+      else if Codec.Bytes.equalsAscii name ":authority" then
+        if authority?.isSome then throw (.requestHead (.duplicatePseudo ":authority"))
+        authority? := some field.value
+      else if Codec.Bytes.equalsAscii name ":path" then
+        if path?.isSome then throw (.requestHead (.duplicatePseudo ":path"))
+        path? := some field.value
+      else
+        throw (.requestHead (.unknownPseudo (octetCarrier name)))
     else
       regularStarted := true
       headers := headers.push (← parseRegularField field)
@@ -340,21 +384,21 @@ def parseRequestHead (fields : Array Codec.Hpack.HeaderField) :
   if methodText == "CONNECT" then
     if scheme?.isSome then throw (.requestHead (.forbiddenPseudo ":scheme"))
     if path?.isSome then throw (.requestHead (.forbiddenPseudo ":path"))
-    let authority ← requirePseudo ":authority" authority?
-    if !validAuthority authority then
-      throw (.requestHead (.invalidAuthority authority))
-    pure { method, scheme := "", authority, path := "", headers }
+    let authorityBytes ← requirePseudo ":authority" authority?
+    if !validAuthority authorityBytes then
+      throw (.requestHead (.invalidAuthority (octetCarrier authorityBytes)))
+    pure { method, scheme := "", authority := octetCarrier authorityBytes, path := "", headers }
   else
-    let scheme ← requirePseudo ":scheme" scheme?
-    if !validScheme scheme then
-      throw (.requestHead (.invalidScheme scheme))
-    let authority ← requirePseudo ":authority" authority?
-    if !validAuthority authority then
-      throw (.requestHead (.invalidAuthority authority))
-    let path ← requirePseudo ":path" path?
-    if !validPath methodText path then
-      throw (.requestHead (.invalidPath path))
-    pure { method, scheme, authority, path, headers }
+    let schemeBytes ← requirePseudo ":scheme" scheme?
+    if !validScheme schemeBytes then
+      throw (.requestHead (.invalidScheme (octetCarrier schemeBytes)))
+    let authorityBytes ← requirePseudo ":authority" authority?
+    if !validAuthority authorityBytes then
+      throw (.requestHead (.invalidAuthority (octetCarrier authorityBytes)))
+    let pathBytes ← requirePseudo ":path" path?
+    if !validPath methodText pathBytes then
+      throw (.requestHead (.invalidPath (octetCarrier pathBytes)))
+    pure { method, scheme := octetCarrier schemeBytes, authority := octetCarrier authorityBytes, path := octetCarrier pathBytes, headers }
 
 /-- Decode a request trailers block: every field is a regular field in the §8.2 rules, and a
 pseudo-header field in trailers is refused (RFC 9113 §8.1). -/
@@ -362,9 +406,8 @@ def parseRequestTrailers (fields : Array Codec.Hpack.HeaderField) :
     Except ServerError (Array Http.Header) := do
   let mut trailers : Array Http.Header := #[]
   for field in fields do
-    let name := octetCarrier field.name
-    if name.startsWith ":" then
-      throw (.protocol (.invalidPseudoField name))
+    if Codec.Bytes.startsWithByte field.name 0x3A then
+      throw (.protocol (.invalidPseudoField (octetCarrier field.name)))
     trailers := trailers.push (← parseRegularField field)
   pure trailers
 
@@ -404,11 +447,13 @@ private def discardHeaderBlock (table : Codec.Hpack.DynamicTable) (block : ByteA
 /-! ## Response head encoding -/
 
 /-- The connection-specific response fields HTTP/2 does not carry on the wire. -/
-private def responseConnectionSpecific (name : String) : Bool :=
-  match name with
-  | "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
-  | "upgrade" | "te" => true
-  | _ => false
+private def responseConnectionSpecific (name : ByteArray) : Bool :=
+  Codec.Bytes.equalsAscii name "connection"
+    || Codec.Bytes.equalsAscii name "keep-alive"
+    || Codec.Bytes.equalsAscii name "proxy-connection"
+    || Codec.Bytes.equalsAscii name "transfer-encoding"
+    || Codec.Bytes.equalsAscii name "upgrade"
+    || Codec.Bytes.equalsAscii name "te"
 
 /-- Encode the response header block: `:status` followed by the regular fields, with field names
 lowercased and connection-specific fields omitted. The block uses the HPACK static table through
@@ -418,11 +463,11 @@ def encodeResponseHead (status : Http.Status) (headers : Array Http.Header) : By
   let pseudo : Array Codec.Hpack.HeaderField :=
     #[⟨":status".toUTF8, status.toString.toUTF8⟩]
   let regular := headers.filterMap fun header =>
-    let name := header.name.toLower
-    if name.startsWith ":" || responseConnectionSpecific name then
+    let name := Codec.Bytes.asciiLowerBytes header.name
+    if Codec.Bytes.startsWithByte name 0x3A || responseConnectionSpecific name then
       none
     else
-      some (⟨name.toUTF8, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
+      some (⟨name, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
   (Codec.Hpack.encodeHeaderList (pseudo ++ regular)
     Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
 
@@ -562,8 +607,8 @@ structure State where
   private table : Codec.Hpack.DynamicTable := .empty
   /-- An open fragmented inbound header block. -/
   private pending : Option PendingHeaderBlock := none
-  /-- The active streams, in identifier order. -/
-  private streams : Array (UInt32 × StreamState) := #[]
+  /-- The active streams, indexed by stream identifier. -/
+  private streams : Std.TreeMap UInt32 StreamState := Std.TreeMap.empty
   /-- The highest client stream identifier this connection has opened. -/
   private lastClientStreamId : Nat := 0
   /-- Whether the peer has acknowledged the server's initial SETTINGS. -/
@@ -600,20 +645,22 @@ def State.highestClientStreamId (state : State) : Nat :=
   state.lastClientStreamId
 
 /-- The active stream state for `id`, if that stream has not yet reached a terminal outcome. -/
-private def findStream? (streams : Array (UInt32 × StreamState)) (id : UInt32) :
+private def findStream? (streams : Std.TreeMap UInt32 StreamState) (id : UInt32) :
     Option StreamState :=
-  streams.findSome? fun entry => if entry.1 == id then some entry.2 else none
+  streams.get? id
 
-/-- Replace the active stream state for `id`, leaving every other entry untouched. -/
-private def updateStream (streams : Array (UInt32 × StreamState)) (id : UInt32)
-    (f : StreamState → StreamState) : Array (UInt32 × StreamState) :=
-  streams.map fun entry =>
-    if entry.1 == id then (entry.1, f entry.2) else entry
+/-- Replace the active stream state for `id`, leaving every other entry untouched. An absent
+stream is left absent. -/
+private def updateStream (streams : Std.TreeMap UInt32 StreamState) (id : UInt32)
+    (f : StreamState → StreamState) : Std.TreeMap UInt32 StreamState :=
+  match streams.get? id with
+  | some stream => streams.insert id (f stream)
+  | none => streams
 
 /-- Remove the active stream state for `id`, leaving every other entry untouched. -/
-private def removeStream (streams : Array (UInt32 × StreamState)) (id : UInt32) :
-    Array (UInt32 × StreamState) :=
-  streams.filter fun entry => entry.1 != id
+private def removeStream (streams : Std.TreeMap UInt32 StreamState) (id : UInt32) :
+    Std.TreeMap UInt32 StreamState :=
+  streams.erase id
 
 /-- Whether `id` names a currently active stream. -/
 def State.streamActive (state : State) (id : UInt32) : Bool :=
@@ -783,11 +830,12 @@ private def drainResponseStep (state : State) (id : UInt32) (fuel : Nat) :
                 let (final, more) := drainResponseStep state' id fuel
                 (final, #[Action.writeFrame frame] ++ more)
 
-/-- Drain the buffered response bodies of every active stream in identifier order. -/
-private def drainAllResponsesList (state : State) (ids : List UInt32)
-    (actions : Array Action) : State × Array Action :=
+/-- Drain the buffered response bodies of the named streams in identifier order, accumulating the
+actions in one reversal. -/
+private def drainResponsesList (state : State) (ids : List UInt32)
+    (reversed : List Action) : State × List Action :=
   match ids with
-  | [] => (state, actions)
+  | [] => (state, reversed)
   | id :: rest =>
     let fuel :=
       match findStream? state.streams id with
@@ -797,11 +845,17 @@ private def drainAllResponsesList (state : State) (ids : List UInt32)
         | none => 0
       | none => 0
     let (state', more) := drainResponseStep state id fuel
-    drainAllResponsesList state' rest (actions ++ more)
+    drainResponsesList state' rest (more.foldl (fun acc action => action :: acc) reversed)
 
-/-- Drain every active stream's buffered response body. -/
-private def drainAllResponses (state : State) : State × Array Action :=
-  drainAllResponsesList state (state.streams.toList.map fun entry => entry.1) #[]
+/-- Drain the buffered response bodies of the named streams, which must be in ascending identifier
+order. -/
+private def drainResponses (state : State) (ids : List UInt32) : State × Array Action :=
+  let (final, reversed) := drainResponsesList state ids []
+  (final, reversed.reverse.toArray)
+
+/-- The identifiers of every active stream, in ascending order. -/
+private def activeStreamIds (state : State) : List UInt32 :=
+  state.streams.keys
 
 /-- The transition one received frame calls for before response bodies drain: the next state, the
 request deliveries it makes, the control frames it emits, and the terminal outcomes to publish. -/
@@ -833,9 +887,9 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
         let delta := Int.ofNat initialWindow - Int.ofNat state.clientInitialWindowSize
         let streams :=
           if delta == 0 then state.streams
-          else state.streams.map fun entry =>
-            (entry.1, { entry.2 with sendWindow := entry.2.sendWindow + delta })
-        if delta != 0 && streams.any fun entry => entry.2.sendWindow > maxFlowWindow then
+          else state.streams.map fun _ stream =>
+            { stream with sendWindow := stream.sendWindow + delta }
+        if delta != 0 && streams.any fun _ stream => stream.sendWindow > maxFlowWindow then
           throw (.protocol (.flowControl
             "a SETTINGS INITIAL_WINDOW_SIZE change overflowed an active stream's send window"))
         else
@@ -944,7 +998,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
               receiveWindow := state.serverInitialWindowSize
               sendWindow := Int.ofNat state.clientInitialWindowSize }
           let state :=
-            { state with streams := state.streams.push (frame.streamId, stream) }
+            { state with streams := state.streams.insert frame.streamId stream }
           pure
             { state
               deliveries := #[Action.deliverHead frame.streamId head endStream] }
@@ -1017,7 +1071,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
                 receiveWindow := state.serverInitialWindowSize
                 sendWindow := Int.ofNat state.clientInitialWindowSize }
             let state :=
-              { state with streams := state.streams.push (frame.streamId, stream) }
+              { state with streams := state.streams.insert frame.streamId stream }
             pure
               { state
                 deliveries := #[Action.deliverHead frame.streamId head pending.endStream] }
@@ -1191,7 +1245,18 @@ private def handleFrame (state : State) (frame : Codec.Frame) :
   let outboundActions := result.outbound.map Action.writeFrame
   let publishActions :=
     result.retired.map fun entry => Action.publish entry.1 entry.2
-  let (final, drainActions) := drainAllResponses result.state
+  let affected : List UInt32 :=
+    match frame.frameType with
+    | .settings =>
+      if result.state.clientMaxFrameSize != state.clientMaxFrameSize
+          || result.state.clientInitialWindowSize != state.clientInitialWindowSize then
+        activeStreamIds result.state
+      else []
+    | .windowUpdate =>
+      if frame.streamId == 0 then activeStreamIds result.state
+      else [frame.streamId]
+    | _ => []
+  let (final, drainActions) := drainResponses result.state affected
   pure (final,
     result.deliveries ++ outboundActions ++ publishActions ++ drainActions)
 
@@ -1225,7 +1290,7 @@ private def handleResponseHead (state : State) (id : UInt32) (status : Http.Stat
             finishLocalClose state id stream
           else
             ({ state with streams := updateStream state.streams id (fun _ => stream) }, #[])
-        let (final, drain) := drainAllResponses state
+        let (final, drain) := drainResponses state [id]
         pure (final, frames.map Action.writeFrame ++ retire ++ drain)
 
 /-- Handle one response body piece: buffer it, and frame as much as the stream and connection send
@@ -1249,14 +1314,14 @@ private def handleResponseChunk (state : State) (id : UInt32) (piece : ByteArray
           let stream := { stream with responseBody := some body }
           let state :=
             { state with streams := updateStream state.streams id (fun _ => stream) }
-          let (final, actions) := drainAllResponses state
+          let (final, actions) := drainResponses state [id]
           pure (final, actions)
       | none =>
         let body := appendResponseBody {} piece last
         let stream := { stream with responseBody := some body }
         let state :=
           { state with streams := updateStream state.streams id (fun _ => stream) }
-        let (final, actions) := drainAllResponses state
+        let (final, actions) := drainResponses state [id]
         pure (final, actions)
 
 /-- Handle a handler's consumption report: reduce the stream's unconsumed body octets and return
@@ -1310,11 +1375,12 @@ active stream, so a second `failAll` returns no outcome. The open header block a
 routings are cleared in the same transition. -/
 def failAll (state : State) (error : ServerError) :
     State × Array (UInt32 × Except ServerError Unit) :=
-  let active := state.streams.map fun entry => (entry.1, .error error)
+  let active : Array (UInt32 × Except ServerError Unit) :=
+    state.streams.keys.toArray.map fun id => (id, .error error)
   let failed : State :=
     { state with
         closed := true
-        streams := #[]
+        streams := Std.TreeMap.empty
         pending := none }
   (failed, active)
 

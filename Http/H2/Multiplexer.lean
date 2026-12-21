@@ -56,6 +56,8 @@
 import Http.H2.Connection
 import Http.H2.Exchange
 import Http.H2.Stream
+import Std.Data.TreeMap.Basic
+import Std.Data.TreeMap.AdditionalOperations
 
 namespace Http.H2
 
@@ -243,10 +245,10 @@ structure State where
   private table : Codec.Hpack.DynamicTable := .empty
   /-- An open fragmented header block: its stream, whether it ends the stream, and its fragments. -/
   private pending : Option PendingHeaderBlock := none
-  /-- The active stream routings, in identifier order. An entry is removed in the same transition
-  that publishes its terminal outcome, so a completed or cancelled stream leaves no body, result
-  or identifier behind. -/
-  private streams : Array (UInt32 × StreamReading) := #[]
+  /-- The active stream routings, indexed by stream identifier. An entry is removed in the same
+  transition that publishes its terminal outcome, so a completed or cancelled stream leaves no
+  body, result or identifier behind. -/
+  private streams : Std.TreeMap UInt32 StreamReading := Std.TreeMap.empty
   /-- The header frames this connection has spent decoding and discarding for streams it has
   already retired. The count is shared by every retired stream identifier, so rotating late
   header frames across retired identifiers cannot extend the budget. -/
@@ -278,20 +280,22 @@ def State.maxFrameSize (state : State) : Nat :=
   state.serverMaxFrameSize
 
 /-- The active stream reading for `id`, if that stream has not yet reached a terminal outcome. -/
-private def findReading? (streams : Array (UInt32 × StreamReading)) (id : UInt32) :
+private def findReading? (streams : Std.TreeMap UInt32 StreamReading) (id : UInt32) :
     Option StreamReading :=
-  streams.findSome? fun entry => if entry.1 == id then some entry.2 else none
+  streams.get? id
 
-/-- Replace the stream reading for `id`, leaving every other entry untouched. -/
-private def updateReading (streams : Array (UInt32 × StreamReading)) (id : UInt32)
-    (f : StreamReading → StreamReading) : Array (UInt32 × StreamReading) :=
-  streams.map fun entry =>
-    if entry.1 == id then (entry.1, f entry.2) else entry
+/-- Replace the stream reading for `id`, leaving every other entry untouched. An absent stream is
+left absent. -/
+private def updateReading (streams : Std.TreeMap UInt32 StreamReading) (id : UInt32)
+    (f : StreamReading → StreamReading) : Std.TreeMap UInt32 StreamReading :=
+  match streams.get? id with
+  | some reading => streams.insert id (f reading)
+  | none => streams
 
 /-- Remove the stream routing for `id`, leaving every other entry untouched. -/
-private def removeReading (streams : Array (UInt32 × StreamReading)) (id : UInt32) :
-    Array (UInt32 × StreamReading) :=
-  streams.filter fun entry => entry.1 != id
+private def removeReading (streams : Std.TreeMap UInt32 StreamReading) (id : UInt32) :
+    Std.TreeMap UInt32 StreamReading :=
+  streams.erase id
 
 /-- Whether `id` names a currently active stream. -/
 def State.streamActive (state : State) (id : UInt32) : Bool :=
@@ -339,12 +343,13 @@ The retired-header count is cleared in the same transition: the connection accep
 frame, so no discarded-frame history outlives the failure. -/
 def failAll (state : State) (error : StreamError) :
     State × Array (UInt32 × Except StreamError Result) :=
-  let active := state.streams.map fun entry => (entry.1, .error error)
+  let active : Array (UInt32 × Except StreamError Result) :=
+    state.streams.keys.toArray.map fun id => (id, .error error)
   let waiting := state.queued.map fun pending => (pending.streamId, .error error)
   let failed : State :=
     { state with
         closed := true
-        streams := #[]
+        streams := Std.TreeMap.empty
         queued := #[]
         pending := none
         retiredHeaderFrames := 0 }
@@ -556,15 +561,15 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
           let delta := Int.ofNat initialWindow - Int.ofNat state.serverInitialWindowSize
           let streams :=
             if delta == 0 then state.streams
-            else state.streams.map fun entry =>
-              (entry.1, { entry.2 with sendWindow := entry.2.sendWindow + delta })
+            else state.streams.map fun _ reading =>
+              { reading with sendWindow := reading.sendWindow + delta }
           -- RFC 9113 §6.9.2 with §6.9.1: the adjustment must not take any active stream's send
           -- window above the 31-bit maximum of 2^31 - 1. A valid stream WINDOW_UPDATE can leave a
           -- window exactly at that maximum, so a later SETTINGS increase whose delta would exceed
           -- it is a connection-level flow-control error. Refusing before the new value is
           -- committed leaves the accepted state unchanged: the changed setting is not applied and
           -- every active handle receives the typed connection-level refusal.
-          if delta != 0 && streams.any fun entry => entry.2.sendWindow > maxFlowWindow then
+          if delta != 0 && streams.any fun _ reading => reading.sendWindow > maxFlowWindow then
             throw (.protocol (.flowControl
               "a SETTINGS INITIAL_WINDOW_SIZE change overflowed an active stream's send window"))
           else
@@ -773,20 +778,24 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
   | .unknown _ =>
     pure { state }
 
-/-- Admit queued submissions while the peer's concurrent-stream capacity allows, oldest first. -/
-private def admitQueuedAux (state : State) (fuel : Nat) : State × Array Action :=
+/-- Admit queued submissions while the peer's concurrent-stream capacity allows, oldest first.
+Returns the admitted identifiers in ascending order together with the HEADERS frames in the same
+order. -/
+private def admitQueuedAux (state : State) (fuel : Nat)
+    (admittedRev : List UInt32) (actionsRev : List Action) :
+    State × Array Action × List UInt32 :=
   match fuel with
-  | 0 => (state, #[])
+  | 0 => (state, actionsRev.reverse.toArray, admittedRev.reverse)
   | fuel + 1 =>
     match state.queued[0]? with
-    | none => (state, #[])
+    | none => (state, actionsRev.reverse.toArray, admittedRev.reverse)
     | some pending =>
       let atCapacity : Bool :=
         match state.serverMaxConcurrentStreams with
         | some limit => decide (state.streams.size >= limit)
         | none => false
       if atCapacity then
-        (state, #[])
+        (state, actionsRev.reverse.toArray, admittedRev.reverse)
       else
         let frame : Codec.Frame :=
           { frameType := .headers
@@ -802,13 +811,15 @@ private def admitQueuedAux (state : State) (fuel : Nat) : State × Array Action 
         let next : State :=
           { state with
               queued := state.queued.extract 1 state.queued.size
-              streams := state.streams.push (pending.streamId, stream) }
-        let (final, rest) := admitQueuedAux next fuel
-        (final, #[Action.writeFrame frame] ++ rest)
+              streams := state.streams.insert pending.streamId stream }
+        admitQueuedAux next fuel (pending.streamId :: admittedRev)
+          (Action.writeFrame frame :: actionsRev)
 
-/-- Admit every queued submission the peer's current concurrent-stream limit allows. -/
-private def admitQueuedPure (state : State) : State × Array Action :=
-  admitQueuedAux state state.queued.size
+/-- Admit every queued submission the peer's current concurrent-stream limit allows, returning the
+admitted identifiers in ascending order. -/
+private def admitQueuedPure (state : State) :
+    State × Array Action × List UInt32 :=
+  admitQueuedAux state state.queued.size [] []
 
 /-- Frame as much of one stream's buffered request body as the current credit allows. `fuel` is
 one more than the stream's unsent byte count, so each iteration consumes at least one byte and
@@ -865,12 +876,12 @@ private def drainUploadStep (state : State) (id : UInt32) (fuel : Nat) :
             let (final, rest) := drainUploadStep state' id fuel
             (final, #[Action.writeFrame frame] ++ rest)
 
-/-- Drain the buffered request bodies of every active stream in identifier order, using the
-connection send credit the current state allows. -/
-private def drainUploadsList (state : State) (ids : List UInt32) (actions : Array Action) :
-    State × Array Action :=
+/-- Drain the buffered request bodies of the named streams in identifier order, using the
+connection send credit the current state allows and accumulating the actions in one reversal. -/
+private def drainUploadsList (state : State) (ids : List UInt32)
+    (reversed : List Action) : State × List Action :=
   match ids with
-  | [] => (state, actions)
+  | [] => (state, reversed)
   | id :: rest =>
     let fuel :=
       match findReading? state.streams id with
@@ -880,11 +891,17 @@ private def drainUploadsList (state : State) (ids : List UInt32) (actions : Arra
         | none => 0
       | none => 0
     let (state', more) := drainUploadStep state id fuel
-    drainUploadsList state' rest (actions ++ more)
+    drainUploadsList state' rest
+      (more.foldl (fun acc action => action :: acc) reversed)
 
-/-- Drain every active stream's buffered request body. -/
-private def drainAllUploads (state : State) : State × Array Action :=
-  drainUploadsList state (state.streams.toList.map fun entry => entry.1) #[]
+/-- Drain the named streams' buffered request bodies, which must be in ascending identifier order. -/
+private def drainUploads (state : State) (ids : List UInt32) : State × Array Action :=
+  let (final, reversed) := drainUploadsList state ids []
+  (final, reversed.reverse.toArray)
+
+/-- The identifiers of every active stream, in ascending order. -/
+private def activeStreamIds (state : State) : List UInt32 :=
+  state.streams.keys
 
 /-- Append a body piece to a stream's upload state, compacting the already-framed prefix when
 needed. -/
@@ -908,8 +925,8 @@ private def terminateStreamState (state : State) (id : UInt32) (outcome : Stream
   | some _ =>
     let frame : Codec.Frame := ⟨.rstStream, Codec.Flags.none, id, cancelPayload⟩
     let state := { state with streams := removeReading state.streams id }
-    let (admitted, admitActions) := admitQueuedPure state
-    let (final, drainActions) := drainAllUploads admitted
+    let (admitted, admitActions, newlyAdmitted) := admitQueuedPure state
+    let (final, drainActions) := drainUploads admitted newlyAdmitted
     (final,
      #[Action.writeFrame frame, Action.publish id (.error outcome)] ++ admitActions
        ++ drainActions)
@@ -919,8 +936,7 @@ private def terminateStreamState (state : State) (id : UInt32) (outcome : Stream
       let state := { state with
                       queued := state.queued.filter fun pending =>
                         pending.streamId != id }
-      let (final, drainActions) := drainAllUploads state
-      (final, #[Action.publish id (.error outcome)] ++ drainActions)
+      (state, #[Action.publish id (.error outcome)])
     else
       (state, #[])
 
@@ -940,8 +956,25 @@ private def handleFrame (state : State) (frame : Codec.Frame) :
     result.retired.map fun entry => Action.publish entry.1 entry.2
   let outboundActions :=
     result.outbound.map fun control => Action.writeFrame control
-  let (admitted, admitActions) := admitQueuedPure result.state
-  let (final, drainActions) := drainAllUploads admitted
+  let (admitted, admitActions, newlyAdmitted) := admitQueuedPure result.state
+  let affected : List UInt32 :=
+    match frame.frameType with
+    | .settings =>
+      if result.state.serverMaxFrameSize != state.serverMaxFrameSize
+          || result.state.serverInitialWindowSize != state.serverInitialWindowSize then
+        activeStreamIds admitted
+      else newlyAdmitted
+    | .windowUpdate =>
+      if frame.streamId == 0 then
+        activeStreamIds admitted
+      else
+        let updated : List UInt32 :=
+          match findReading? admitted.streams frame.streamId with
+          | some _ => [frame.streamId]
+          | none => []
+        updated ++ newlyAdmitted
+    | _ => newlyAdmitted
+  let (final, drainActions) := drainUploads admitted affected
   pure (final, publishActions ++ outboundActions ++ admitActions ++ drainActions)
 
 /-- Handle a validated submission: allocate the next odd client identifier, enqueue the request,
@@ -974,8 +1007,8 @@ private def handleSubmit (state : State) (block : ByteArray) (endStream : Bool)
       { state with
           nextStreamId := state.nextStreamId + 2
           queued := state.queued.push pending }
-    let (admitted, admitActions) := admitQueuedPure state
-    let (final, drainActions) := drainAllUploads admitted
+    let (admitted, admitActions, newlyAdmitted) := admitQueuedPure state
+    let (final, drainActions) := drainUploads admitted newlyAdmitted
     pure (final, admitActions ++ drainActions)
 
 /-- Handle one body piece from a source: check the declared length when this is the final piece,
@@ -1008,7 +1041,7 @@ private def handleBodyChunk (state : State) (id : UInt32) (piece : ByteArray) (l
           let reading := { reading with upload := some upload }
           let state :=
             { state with streams := updateReading state.streams id (fun _ => reading) }
-          let (final, drainActions) := drainAllUploads state
+          let (final, drainActions) := drainUploads state [id]
           pure (final, drainActions)
 
 /-- Handle the end of a body source with no pending piece: check the declared length, mark the
@@ -1040,7 +1073,7 @@ private def handleBodyEnd (state : State) (id : UInt32) :
           let reading := { reading with upload := some upload }
           let state :=
             { state with streams := updateReading state.streams id (fun _ => reading) }
-          let (final, drainActions) := drainAllUploads state
+          let (final, drainActions) := drainUploads state [id]
           pure (final, drainActions)
 
 /-- One deterministic step: same state and event give the same next state and ordered actions.
