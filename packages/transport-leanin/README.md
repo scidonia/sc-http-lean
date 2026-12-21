@@ -353,12 +353,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.29.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.29.1"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.29.0` release (`494592a7937e45527a676d200f78b5e298e671c5`), which contains
+check executable needs. LeanIn is the `v0.29.1` release (`1141cf43eb44188f6f35176e4cd71dced090b129`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -376,6 +376,19 @@ of the new HTTP features is made. It supplies the concurrency runtime and the TC
 it declares no `sc_tls` requirement and ships no TLS module, so the
 `sc_tls` `v0.8.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
+
+The `v0.29.1` patch release from `v0.29.0` carries #295: an owner-lane eager pinned send fast path
+on the existing `PinnedConn.sendOnDeliverRoute`, `sendAllOnDeliverRoute`, `send` and `sendAll` APIs,
+with no public API, signature, typed-outcome or awaitability-row change. Full eager owner-lane
+success performs one synchronous owner-thread borrowed `uv_try_write`/`uv_try_writev` with no
+per-send `Std.Mutex`/`Std.Condvar`, stop/raw/direct registry, `Leaf.watchCancel`,
+`sub_lock`/wake/`uv_async_send`, or payload copy or allocation, guarded by a fixed per-connection
+native atomic write-order guard; decline, `EAGAIN`, partial-prefix exact remainder (never resent),
+close, stop and cancel use the existing fallback engine unchanged. OWN9/OWN10 contracts and
+callgrind/paired P295 records are upstream; wall time is inconclusive and no throughput claim is
+made. Existing `PinnedConn.send` and `PinnedConn.sendAll` call sites benefit when owner-lane and
+eager-eligible without source change; `sendAsync`/`sendAllAsync` remain the existing
+queued/machine-await path.
 
 ## API
 
@@ -546,7 +559,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.29.0` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.29.1` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
