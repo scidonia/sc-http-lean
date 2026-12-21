@@ -46,7 +46,7 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.29.0` at commit `494592a7937e45527a676d200f78b5e298e671c5`. The earlier `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+The current LeanIn pin is `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`. The earlier `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 and `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` are preserved as history,
 and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
 response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
@@ -78,7 +78,7 @@ runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded bac
 recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is
 `bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet.
 
-A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history.
+A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history.
 
 ## Construction
 
@@ -7729,6 +7729,125 @@ The `stress.sh` and `test_idle_eof2.sh` commands are the preserved #217 probe sc
 These are workstation development-loop results on a shared host; values are recorded, never asserted.
 They make no release or canonical claim, and no reference-instance rows are recorded or claimed.
 Historical v0.28.1 and earlier sections and rows remain preserved as history and are not re-measured
+by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+changes.
+
+## Recorded LeanIn v0.29.1 pin adoption and runtime verification
+
+This section records the LeanIn `v0.29.1` pin adoption and runtime verification on the verified code
+composition of base `956c3f966fabea490f395e66dadb46ac9d89cae1` plus commits
+`8990e09bf0cd55e0633835c80a3fa8b2caa3e917` (pin declarations and manifests) and
+`d959c089eb7eeed36c07e10958facf0579a3b2c6` (comment-only current-pin source updates). Measured
+production and bench code state is `d959c089eb7eeed36c07e10958facf0579a3b2c6` (production and bench
+code final); documentation is recorded on top of that code state, and later documentation-only
+changes do not change the measured code or binaries. All figures are recorded as printed and never
+asserted in bench drivers.
+
+### Measured code state, pins, and host construction
+
+LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129` (tag `v0.29.1`, merge PR #296
+`1141cf43eb44188f6f35176e4cd71dced090b129`, release commit
+`8487eea6a250cfb33ba32fc61457a80546fdc71d`); `sc_tls` `v0.8.0` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2` unchanged. Six lakefiles declare LeanIn directly at
+`v0.29.1`: `packages/transport-leanin/lakefile.lean`, `packages/http-server-leanin/lakefile.lean`,
+`packages/http-server-leanin/check/contracts/lakefile.lean`, `packages/websocket-leanin/lakefile.lean`,
+`bench/lakefile.lean` and `tests/suite/lakefile.lean`. The six LeanIn-bearing manifests
+(`packages/transport-leanin`, `packages/http-server-leanin`,
+`packages/http-server-leanin/check/contracts`, `packages/websocket-leanin`, `bench` and `tests/suite`)
+each read back LeanIn rev `1141cf43eb44188f6f35176e4cd71dced090b129` and inputRev `v0.29.1` with
+`inherited: false`; each records the inherited `«leanin-core»` entry at the package-relative path
+`.lake/packages/leanin/leanin-core` (`inherited: true`) and no `«leanin-core-proofs»` entry. The
+materialized LeanIn checkout in all six packages reads back HEAD
+`1141cf43eb44188f6f35176e4cd71dced090b129` and exact tag `v0.29.1`.
+
+Upstream `v0.29.1` audit (#295): in `LeanIn/Runtime/Net.lean` the eager gate and helpers
+`eagerSendGateOpen`, `chunksAfterPrefix` and `ownerLaneRefusalError` feed `sendOnDeliverRoute`,
+`sendAllOnDeliverRoute`, `send` and `sendAll`; in `LeanIn/Runtime/Io.lean` the non-effect-head
+bridge is `OwnerWriteOutcome`, `OwnerWritePlan`, `ownerWriteOutcomeOf`, `ownerWritePlan` and the
+native `np_ctx_owner_try_write`/`np_ctx_owner_try_writev` externs; in `c/netuv.c` the fixed
+per-connection native atomic write-order guard is `write_guard` with `conn_write_order_kind`,
+`conn_write_claim`, `np_ctx_owner_try_write` and `np_ctx_owner_try_writev`, and the queued write,
+writev, shutdown, close and rehome paths share the same pending guard. Release and behavior
+references are `docs/releases/0.29.1.md`, `docs/pinned-conn.md` (direct pinned sends and limits)
+and `docs/interface.md` (direct pinned sends); contract and evidence references are
+`tests/pinned-owner-lane-contract.md` (OWN9/OWN10), `tests/pinned-owner-lane-contract.sh`,
+`tests/pinned-owner-lane/OWN9-caller.lean`, `OWN9-measure.lean`, `OWN10-caller.lean` and
+`docs/PERFORMANCE.md` P295.1-P295.6.
+
+Verified lock-free result: on full eager owner-lane success, one synchronous owner-thread borrowed
+`uv_try_write`/`uv_try_writev` settles inline with the existing typed outcome and no per-send
+`Std.Mutex`/`Std.Condvar`, `Task.Join`, stop/raw/direct registry, `Leaf.watchCancel`,
+`sub_lock`/wake/`uv_async_send`/wake-all, or payload copy or malloc. A fixed per-connection native
+atomic write-order guard covers write, writev, shutdown, close and rehome ordering. Decline,
+`EAGAIN`, partial-prefix exact remainder (never resent), close, stop and cancel preserve the
+existing fallback engine unchanged. Empty input is a no-op after the owner-lane refusal; a foreign
+lane is refused before socket work; explicit close reports `.io`, owner stop `.closed`, and context
+cancel `.cancelled`.
+
+Deterministic upstream evidence: the P295 callgrind campaign records zero forbidden increments per
+send in the fast modes except the bounded `-1 <= pthread_mutex_lock/unlock setup-floor increment <= 1`
+band, fast export and `uv_try_write` +1000, and zero fast-export to forbidden arcs; the
+fallback-control affirmative control shows the detector symbols non-zero on the non-fast path. The
+wall-time campaign is inconclusive: no throughput ratio or threshold claim is made. Upstream OWN9
+and OWN10 selectors ran green at `v0.29.1` in a clean LeanIn checkout (exit 0, one validated record
+line each).
+
+Downstream adoption audit: no executable direct `sendOnDeliverRoute`/`sendAllOnDeliverRoute` call
+sites exist downstream; existing `PinnedConn.send`/`sendAll` call sites in
+`packages/http-server-leanin/HttpServerLeanin/Server.lean` (lines 1174, 1558, 1577-1581, 1594,
+1687-1695 and others), `packages/http-server-leanin/HttpServerLeanin/Upgrade.lean:70`,
+`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:284` and
+`packages/transport-leanin/TransportLeanin/H2/Outbound.lean:518` and their contracts benefit when
+owner-lane and eager-eligible without source change; `sendAsync`/`sendAllAsync` callers remain on
+the existing queued/machine-await path. No production source behavior changes, no HTTP route is
+adopted, and the H1P/H2A branches are untouched.
+
+Residual gaps for H1P/H2A: the eager path covers only open/no-pending/owner-lane/live-route/context-cancel-unset/native-guard-admitted sends; `sendAsync`/`sendAllAsync` are not on the eager
+path; the fallback machinery is retained for decline, `EAGAIN`, partial-prefix remainder, close,
+stop and cancel; accepted native bytes or prefix are non-recallable, with no lossless-cancelable
+write; a partial remainder is exact and never resent; there is no general zero-copy, async-borrow or
+weak-memory proof; OWN10 assumes the 16 MiB parked-payload bound; the absent-lane and non-admitted
+ready-close start states are unreachable at the public pinned boundary; wall time is inconclusive;
+and upstream release notes record pre-existing CW7/RR8 documentation fixture failures unchanged at
+base and final (outside this patch).
+
+Host `guanyin`, Linux `6.18.68` x86_64, `nproc=32`, host load average at verification close
+`4.63 3.81 2.94`, a shared host. The verification ran directly on the shared host without a
+separate scope. Printed tool versions: Lean 4.35.0 commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.22.3`, h2load `nghttp2/1.70.0` (the same
+pinned dev shell as the earlier recorded runs).
+
+### Exact commands and observed results
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+lake build controls
+bash tests/pinned-owner-lane-contract.sh OWN9
+bash tests/pinned-owner-lane-contract.sh OWN10
+```
+
+The `stress.sh` and `test_idle_eof2.sh` commands are the preserved #217 probe scripts kept outside
+the tracked repository, adapted only with the built binary path. The `lake build controls` and
+`tests/pinned-owner-lane-contract.sh` commands ran in a clean LeanIn `v0.29.1` checkout.
+
+- Bench build: built `bench-serving` and `bench-h1-compat` (411 jobs), exit 0.
+- Preserved #217 stress (`bash stress.sh <binary> 2 10 1 1`, two workers, ten iterations, warmup 1 s, measure 1 s): all 10/10 iterations recorded `h2load_rc=0` and `server_rc=0` with 0 failed, 0 errored and 0 timeout requests and request counts 103774, 103895, 104829, 101712, 99810, 105834, 105365, 105545, 106832 and 104236 (1041832 succeeded requests total); no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF.
+- Idle-peer EOF probe (`bash test_idle_eof2.sh`, 4 iterations, workers=2, adapted only with the built binary path in an external working directory, stdin writer closed): `EXITED rc=0` in every iteration after 0.1 s, with no hang or core.
+- Standard full gate (root build 51 jobs; eight `tests/*/Check.lean` checks all assertions passed with 1924 PASS lines; `tests/suite` build 443 jobs; 199 suite PASS rows): exit 0 with total PASS=2123 FAIL=0 GAP=0.
+- Root Http import closure: exit 0 with 6 PASS; 49 discovered modules resolved; 746-module transitive closure contains no LeanIn or Std.Async module; 2113 `Http.H2`-family declarations reference no forbidden effects.
+- Focused downstream contracts all exited 0: `http-server-leanin` h1-fastpath-adoption (137 PASS), h1-route-fastpath (1119 PASS) and h2-pinned-raw-op (152 PASS); nested mailbox-lanehandoff (4 PASS), server-pinned-recv (5 PASS) and h2-pinned-recv (2 PASS); `transport-leanin` OutboundPinnedRecv, OutboundMailbox, H2OutboundLaneHandoff, H2OutboundLaneRelease, OwnerAffinity, ConnectWakeKey, ConnectPlacement and H2OutboundSession (78 PASS total); `tests/suite` spawnshelltrace, pumptrace, servershelltrace, h1trace and h2trace (25 PASS total); `websocket-leanin` SocketParkedClose and SocketStreamRecv (36 PASS total).
+- Upstream LeanIn `v0.29.1`: `lake build controls` built 163 jobs; `bash tests/pinned-owner-lane-contract.sh OWN9` exited 0 and `bash tests/pinned-owner-lane-contract.sh OWN10` exited 0, each printing one validated record line.
+- Shape contracts on the final bytes exited 0 with 572 PASS lines total: performance-doc-shape (336 PASS), route-matrix-shape (33 PASS), agents-inventory (156 PASS) and h1-verification-shape (47 PASS).
+
+### Limits, reference-instance status, and cadence
+
+These are workstation development-loop results on a shared host; values are recorded, never asserted.
+They make no release or canonical claim, and no reference-instance rows are recorded or claimed.
+Historical v0.29.0 and earlier sections and rows remain preserved as history and are not re-measured
 by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
 changes.
 
