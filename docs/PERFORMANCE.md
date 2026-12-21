@@ -7715,6 +7715,8 @@ nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; d
 nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
 ```
 
+The `stress.sh` and `test_idle_eof2.sh` commands are the preserved #217 probe scripts kept outside the tracked repository, adapted only with the built binary path.
+
 - Bench build: built `bench-serving` and `bench-h1-compat` (411 jobs), exit 0.
 - Preserved #217 stress (`bash stress.sh <binary> 2 10 1 1`, two workers, ten iterations, warmup 1 s, measure 1 s): all 10/10 iterations recorded `h2load_rc=0` and `server_rc=0` with 0 failed, 0 errored and 0 timeout requests and request counts 105104, 98963, 99585, 98393, 99256, 103863, 97400, 101801, 98020 and 94307 (996692 succeeded requests total); no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF.
 - Idle-peer EOF probe (`bash test_idle_eof2.sh`, 4 iterations, workers=2, adapted only with the built binary path in an external working directory, stdin writer closed): `EXITED rc=0` in every iteration after 0.1-0.2 s, with no hang or core.
