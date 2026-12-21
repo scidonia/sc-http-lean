@@ -532,26 +532,37 @@ private partial def readExactSourceReader (reader : Http.BodyReader) (remaining 
     | .error detail =>
         throw (.userError s!"the response body source failed: {detail}")
 
-/-- Read one response body source inside a single plain IO action: a known positive length stops
-once the declared count is delivered, while an unknown or zero length drains to its end. A raw
+/-- The exact fixed bytes a response source attests and declares, when the attestation and the
+declared length agree; any other source takes the streaming path. -/
+private def eagerFixedBytes? (source : Http.BodySource) : Option ByteArray :=
+  match source.eagerBytes?, source.length with
+  | some bytes, some length => if length == bytes.size then some bytes else none
+  | _, _ => none
+
+/-- Read one response body source inside a single plain IO action: an exact eager fixed match
+returns its attested bytes without opening a reader; otherwise a known positive length stops once
+the declared count is delivered, while an unknown or zero length drains to its end. A raw
 `IO.Error` from the source is caught into the returned error value. -/
 private def readBodySourceIO (source : Http.BodySource) : IO (Except IO.Error ByteArray) := do
-  try
-    let bytes ←
-      match source.length with
-      | some length =>
-          if length > 0 then do
-            let reader ← source.openReader
-            readExactSourceReader reader length ByteArray.empty
-          else do
-            let reader ← source.openReader
-            drainSourceReader reader ByteArray.empty
-      | none => do
-          let reader ← source.openReader
-          drainSourceReader reader ByteArray.empty
-    pure (.ok bytes)
-  catch error =>
-    pure (.error error)
+  match eagerFixedBytes? source with
+  | some bytes => pure (.ok bytes)
+  | none =>
+      try
+        let bytes ←
+          match source.length with
+          | some length =>
+              if length > 0 then do
+                let reader ← source.openReader
+                readExactSourceReader reader length ByteArray.empty
+              else do
+                let reader ← source.openReader
+                drainSourceReader reader ByteArray.empty
+          | none => do
+              let reader ← source.openReader
+              drainSourceReader reader ByteArray.empty
+        pure (.ok bytes)
+      catch error =>
+        pure (.error error)
 
 /-- The response plan one request exchange resolves: whether the connection stays reusable, the
 bytes pending for the next request when it does, and the final response chunks to write. -/
@@ -1562,13 +1573,6 @@ private partial def streamUntilClosePinned (pc : LeanIn.Runtime.PinnedConn)
   | .end => pure ()
   | .error detail =>
       throw (.userError s!"the response body source failed: {detail}")
-
-/-- The exact fixed bytes a response source attests and declares, when the attestation and the
-declared length agree; any other source takes the streaming path. -/
-private def eagerFixedBytes? (source : Http.BodySource) : Option ByteArray :=
-  match source.eagerBytes?, source.length with
-  | some bytes, some length => if length == bytes.size then some bytes else none
-  | _, _ => none
 
 /-- Write one response head-first on the pinned connection and stream its body piece by piece.
 The status, framing, connection-field and length policies are the buffered writer's; the

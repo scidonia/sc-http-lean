@@ -12,6 +12,16 @@
   `onBodyFailure` and `onRefusal` callbacks, the handover `PinnedHandover` continuation bytes and
   channel, and the returned route outcomes. No internal route helper or runtime state is reached.
 
+  R3 actor: loopback HTTP/1.1 clients driving the public buffered
+  `HttpServerLeanin.serveH1SinglePinnedBuffered`, `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered`,
+  `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered`, and
+  `HttpServerLeanin.serveH1SingleQueuedBuffered` routes over `127.0.0.1`.
+
+  R3 boundary: those public buffered route entries, their announced loopback listeners, raw
+  HTTP/1.1 wire bytes, the handler-observed `Http.Server.Request` head and body-reader pulls, the
+  response `BodySource.openReader`/`next` callbacks, the `onBodyFailure` callbacks, and the
+  returned route outcomes. No internal route helper or runtime state is reached.
+
   Rows:
     R1 `group-pinned-streaming fast-path and body/cursor parity` — bodyless keep-alive GET and
        `Content-Length: 0` POST eager responses match their generic `onePieceReader` controls in raw
@@ -32,6 +42,15 @@
        responses match generic controls and throwing eager sources; its handover controls bind the
        continuation's exact `afterHead` bytes and channel marker for fixed-length-zero and bodyless
        requests, and a non-101 handover's typed refusal with the route still serving.
+    R3 `buffered route eager body parity with fallback and containment controls` — the public
+       buffered routes serve exact eager fixed response sources with 0 opens beside same-run
+       generic `onePieceReader` controls (eager open 0 vs generic open/pull 1/1) and keep-alive
+       bodyless GET and bodyful POST parity in raw wire and parsed fields; throwing eager sources
+       still yield the exact complete response with 0 opens and no body failure; moved-attestation
+       fallback opens the generic reader once for the exact fixed bytes; a declared
+       `Content-Length` mismatch is refused before the head with the exact error once; and a
+       generic erroring-next source is contained to its connection with the exact wrapped error
+       once via `onBodyFailure` beside a following exact control response.
 
   Run from the package directory:
     lake build http-server-leanin-h1-route-fastpath-contract &&
@@ -2137,15 +2156,1015 @@ def runR2 : IO Bool := do
   let handover ← runSafe s!"{label}: upgrade handover controls" runR2Handover
   pure (singles && bodyful && cControls && upgradeOrdinary && upgradeThrow && handover)
 
+/-! ## R3: buffered route eager body parity with fallback and containment controls -/
+
+def r3Label : String :=
+  "R3 buffered route eager body parity with fallback and containment controls"
+
+def r3aLabel : String := r3Label ++ " R3-a single-pinned-buffered"
+def r3bLabel : String := r3Label ++ " R3-b carrier-group-pinned-buffered"
+def r3cLabel : String := r3Label ++ " R3-c carrier-group-queued-buffered"
+def r3dLabel : String := r3Label ++ " R3-d single-queued-buffered"
+
+partial def bufferedReadAll (reader : Http.BodyReader) (digest : BodyDigest := {}) :
+    LeanIn.Task.EAsync IO.Error BodyDigest := do
+  let read ← (monadLift reader.next : LeanIn.Task.EAsync IO.Error Http.BodyRead)
+  match read with
+  | .piece piece =>
+      bufferedReadAll reader
+        { digest with
+            reads := digest.reads.push s!"piece:{piece.size}"
+            body := digest.body ++ piece }
+  | .end =>
+      pure { digest with reads := digest.reads.push "end", ended := true }
+  | .error detail =>
+      pure { digest with reads := digest.reads.push s!"error:{detail}", error? := some detail }
+
+def bufferedHandlerFor {Context : Type} (script : RequestScript)
+    (choose : String → Http.Server.Response) : HttpServerLeanin.BufferedHandler Context :=
+  fun _ request => do
+    let digest ← bufferedReadAll request.body
+    monadLift (mutexPush script.records { target := request.head.target, digest := digest } :
+      IO Unit)
+    pure (choose request.head.target)
+
+def checkKeepAlivePair (label : String) (wire : ByteArray)
+    (firstStatus : Nat) (firstBody : ByteArray) (firstMethod : Method)
+    (secondBody : ByteArray) : IO Bool := do
+  match splitFixedResponse wire with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok (firstWire, secondWire) => do
+      let firstOk ← checkFixedResponse s!"{label} first response" firstWire firstStatus
+        firstBody (some true) firstMethod
+      let secondOk ← checkFixedResponse s!"{label} follow-up response" secondWire 200
+        secondBody (some false)
+      pure (firstOk && secondOk)
+
+structure BufferedGroupRun (α : Type) where
+  clientResult : Except IO.Error α
+  routeResult : Except IO.Error Unit
+  failures : Array IO.Error
+
+structure BufferedSingleRun (α : Type) where
+  clientResult : Except IO.Error α
+  routeResult : Except IO.Error Unit
+  failures : Array IO.Error
+
+def checkBufferedSingleRouteOk {α : Type} (label : String)
+    (run : BufferedSingleRun α) : IO Bool :=
+  match run.routeResult with
+  | .ok () => do
+      reportPass s!"{label}: the route returns .ok ()"
+      pure true
+  | .error error => do
+      reportFailure s!"{label}: the route returns .ok ()"
+        s!"observed error {describeErrorText error}"
+      pure false
+
+def withBufferedGroupRoute {α : Type} (queued : Bool) (connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (BufferedGroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let (_carriers, outcome) ←
+        if queued then
+          HttpServerLeanin.serveH1CarrierGroupQueuedBuffered executor () 1
+            (LeanIn.Runtime.loopback 0) handler
+            (count? := some connections)
+            (announce := fun address _ => Announce.publish announce address)
+            (onBodyFailure := fun error => mutexPush failuresM error)
+        else
+          HttpServerLeanin.serveH1CarrierGroupPinnedBuffered executor () 1
+            (LeanIn.Runtime.loopback 0) handler
+            (count? := some connections)
+            (announce := fun address _ => Announce.publish announce address)
+            (onBodyFailure := fun error => mutexPush failuresM error)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      let failures ← mutexRead failuresM
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeResult := .error error, failures := failures }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          let failures ← mutexRead failuresM
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .error error, routeResult := served, failures := failures }
+      | .ok value => do
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          try executor.stop catch _error => pure ()
+          let failures ← mutexRead failuresM
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .ok value, routeResult := served, failures := failures }
+
+def withBufferedSingleRouteCore {α : Type} (connections : Nat)
+    (executor : LeanIn.Runtime.Executor 256)
+    (runRoute : Announce → Std.Mutex (Array IO.Error) → IO (Except IO.Error Unit))
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (BufferedSingleRun α) := do
+  let announce ← Announce.new
+  let failuresM ← Std.Mutex.new (#[] : Array IO.Error)
+  let routeOutcomeRef ← IO.mkRef (none : Option (Except IO.Error Unit))
+  let outerErrorRef ← IO.mkRef (none : Option IO.Error)
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        let outcome ← runRoute announce failuresM
+        routeOutcomeRef.set (some outcome)
+      catch error =>
+        outerErrorRef.set (some error)
+        routeOutcomeRef.set (some (.error error))
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      let routeOutcome? ← routeOutcomeRef.get
+      let routeResult := match routeOutcome? with
+        | some outcome => outcome
+        | none => .error error
+      let failures ← mutexRead failuresM
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeResult := routeResult, failures := failures }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun clientLoop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn clientLoop clientExecutor (client port)
+          catch error => pure (.error error)
+        match result with
+        | .ok value => do
+            clientExecutor.stop
+            pure (.ok value)
+        | .error error => do
+            let retire : LeanIn.Task.EAsync IO.Error Unit := do
+              for _ in List.range connections do
+                let attempt : LeanIn.Task.EAsync IO.Error Unit := do
+                  let probe ← liftNet
+                    (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+                  LeanIn.Net.Tcp.close probe
+                let _ : Except IO.Error Unit ← try
+                    attempt
+                    pure (.ok ())
+                  catch _error => pure (.error (.userError "retire probe failed"))
+                pure ()
+            try
+              let _ ← LeanIn.Runtime.runOn clientLoop clientExecutor retire
+              pure ()
+            catch _error => pure ()
+            clientExecutor.stop
+            throw error
+      let served : Except IO.Error Unit ← match ← IO.wait server with
+        | .ok () => pure (.ok ())
+        | .error error => pure (.error error)
+      let routeOutcome? ← routeOutcomeRef.get
+      let routeResult := match routeOutcome? with
+        | some outcome => outcome
+        | none =>
+            match served with
+            | .ok () => .ok ()
+            | .error error => .error error
+      try executor.stop catch _error => pure ()
+      let failures ← mutexRead failuresM
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := outcome, routeResult := routeResult, failures := failures }
+
+def withBufferedSinglePinnedRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler (ServerContext 256))
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (BufferedSingleRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  withBufferedSingleRouteCore connections executor (fun announce failuresM => do
+      LeanIn.Runtime.withCarrierLoop fun loop => do
+        let hooks ← LeanIn.Runtime.Hooks.new
+        let hc ← LeanIn.Runtime.HarnessClock.new
+        let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+          (LeanIn.Runtime.sharedPush executor)
+        let controls ← TransportLeanin.Controls.withoutStop hooks clock
+        let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+          { maxIdlePerOrigin := 0, now := pure 0 }
+        let context ←
+          HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0)
+          (some connections)
+          (fun address _ => Announce.publish announce address)
+          handler {}
+          (fun error => mutexPush failuresM error)) client
+
+def withBufferedSingleQueuedRoute {α : Type} (n connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (BufferedSingleRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 n
+  withBufferedSingleRouteCore connections executor (fun announce failuresM => do
+      LeanIn.Runtime.withCarrierLoop fun loop => do
+        let (_carriers, outcome) ←
+          HttpServerLeanin.serveH1SingleQueuedBuffered loop executor () n
+            (LeanIn.Runtime.loopback 0) handler
+            (count? := some connections)
+            (announce := fun address _ => Announce.publish announce address)
+            (onBodyFailure := fun error => mutexPush failuresM error)
+        pure outcome) client
+
+/-! ### R3-a: serveH1SinglePinnedBuffered -/
+
+def runR3ASingleParity : IO Bool := do
+  let label := r3aLabel
+  let detail := "eager keep-alive GET and bodyful POST parity"
+  let script ← RequestScript.new
+  let getEagerTarget := "/r3a/get-eager"
+  let getGenericTarget := "/r3a/get-generic"
+  let getFollowEagerTarget := "/r3a/get-follow-eager"
+  let getFollowGenericTarget := "/r3a/get-follow-generic"
+  let postEagerTarget := "/r3a/post-eager"
+  let postGenericTarget := "/r3a/post-generic"
+  let postFollowEagerTarget := "/r3a/post-follow-eager"
+  let postFollowGenericTarget := "/r3a/post-follow-generic"
+  let getBody : ByteArray := "H1RouteFastPath-R3-a-get-body".toUTF8
+  let getFollowBody : ByteArray := "H1RouteFastPath-R3-a-get-follow-body".toUTF8
+  let postRequestBody : ByteArray := "H1RouteFastPath-R3-a-post-request".toUTF8
+  let postResponseBody : ByteArray := "H1RouteFastPath-R3-a-post-response".toUTF8
+  let postFollowBody : ByteArray := "H1RouteFastPath-R3-a-post-follow-body".toUTF8
+  let eagerGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetPulls ← IO.mkRef (0 : Nat)
+  let eagerPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostPulls ← IO.mkRef (0 : Nat)
+  let eagerGetSource := instrumentedEagerSource getBody eagerGetOpens
+  let genericGetSource := countingGenericSource getBody genericGetOpens genericGetPulls
+  let eagerPostSource := instrumentedEagerSource postResponseBody eagerPostOpens
+  let genericPostSource :=
+    countingGenericSource postResponseBody genericPostOpens genericPostPulls
+  let handler : HttpServerLeanin.BufferedHandler (ServerContext 256) :=
+    bufferedHandlerFor script fun target =>
+      if target == getEagerTarget then
+        { status := { code := 200 }, body := some eagerGetSource }
+      else if target == getGenericTarget then
+        { status := { code := 200 }, body := some genericGetSource }
+      else if target == getFollowEagerTarget || target == getFollowGenericTarget then
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes getFollowBody) }
+      else if target == postEagerTarget then
+        { status := { code := 201 }, body := some eagerPostSource }
+      else if target == postGenericTarget then
+        { status := { code := 201 }, body := some genericPostSource }
+      else if target == postFollowEagerTarget || target == postFollowGenericTarget then
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes postFollowBody) }
+      else
+        { status := { code := 404 } }
+  let client (port : Nat) :
+      LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray × ByteArray) := do
+    let eagerGetWire ← withClient port fun client =>
+      sendReadToEnd client
+        (getRequest getEagerTarget false ++ getRequest getFollowEagerTarget true)
+    let genericGetWire ← withClient port fun client =>
+      sendReadToEnd client
+        (getRequest getGenericTarget false ++ getRequest getFollowGenericTarget true)
+    let eagerPostWire ← withClient port fun client =>
+      sendReadToEnd client
+        (fixedPostRequest postEagerTarget postRequestBody false
+          ++ getRequest postFollowEagerTarget true)
+    let genericPostWire ← withClient port fun client =>
+      sendReadToEnd client
+        (fixedPostRequest postGenericTarget postRequestBody false
+          ++ getRequest postFollowGenericTarget true)
+    pure (eagerGetWire, genericGetWire, eagerPostWire, genericPostWire)
+  let run ← withBufferedSinglePinnedRoute 4 handler client
+  let mut ok := true
+  ok := (← checkBufferedSingleRouteOk label run) && ok
+  ok := (← checkNoFailures s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (eagerGetWire, genericGetWire, eagerPostWire, genericPostWire) =>
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyless GET wire equals the generic control wire"
+        genericGetWire eagerGetWire) && ok
+      ok := (← checkKeepAlivePair s!"{label} eager GET" eagerGetWire 200 getBody .get
+        getFollowBody) && ok
+      ok := (← checkKeepAlivePair s!"{label} generic GET control" genericGetWire 200 getBody
+        .get getFollowBody) && ok
+      ok := (← checkEq s!"{label}: eager GET source open count" 0
+        (← eagerGetOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control open count" 1
+        (← genericGetOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control piece pull count" 1
+        (← genericGetPulls.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyful POST wire equals the generic control wire"
+        genericPostWire eagerPostWire) && ok
+      ok := (← checkKeepAlivePair s!"{label} eager POST" eagerPostWire 201 postResponseBody
+        .post postFollowBody) && ok
+      ok := (← checkKeepAlivePair s!"{label} generic POST control" genericPostWire 201
+        postResponseBody .post postFollowBody) && ok
+      ok := (← checkEq s!"{label}: eager POST source open count" 0
+        (← eagerPostOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control open count" 1
+        (← genericPostOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+        (← genericPostPulls.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed eight exchanges" 8 records.size) && ok
+      for target in [getEagerTarget, getGenericTarget, getFollowEagerTarget,
+          getFollowGenericTarget, postFollowEagerTarget, postFollowGenericTarget] do
+        ok := (← checkBodylessRecord s!"{label} bodyless reader for {target}" records
+          target) && ok
+      for target in [postEagerTarget, postGenericTarget] do
+        ok := (← checkBodyRecord s!"{label} bodyful request reader for {target}" records
+          target postRequestBody) && ok
+      pure ok
+
+def runR3AThrow : IO Bool := do
+  let label := r3aLabel
+  let detail := "throwing eager source"
+  let script ← RequestScript.new
+  let controlTarget := "/r3a/throw-control"
+  let throwTarget := "/r3a/throw-eager"
+  let body : ByteArray := "H1RouteFastPath-R3-a-throw-body".toUTF8
+  let opens ← IO.mkRef (0 : Nat)
+  let error : IO.Error := IO.userError "check-r3a-eager-open-boom"
+  let source := throwingEagerSource body opens error
+  let handler : HttpServerLeanin.BufferedHandler (ServerContext 256) :=
+    bufferedHandlerFor script fun target =>
+      if target == throwTarget then
+        { status := { code := 200 }, body := some source }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    let throwWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest throwTarget true)
+    pure (controlWire, throwWire)
+  let run ← withBufferedSinglePinnedRoute 2 handler client
+  let mut ok := true
+  ok := (← checkBufferedSingleRouteOk label run) && ok
+  ok := (← checkNoFailures
+    s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (controlWire, throwWire) =>
+      ok := (← checkFixedResponse s!"{label} {detail} control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: {detail} open count" 0 (← opens.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: {detail} still yields the exact complete response" controlWire
+        throwWire) && ok
+      ok := (← checkFixedResponse s!"{label} {detail} response" throwWire 200 body
+        (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [controlTarget, throwTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR3AMismatch : IO Bool := do
+  let label := r3aLabel
+  let detail := "declared Content-Length mismatch"
+  let script ← RequestScript.new
+  let mismatchTarget := "/r3a/mismatch"
+  let controlTarget := "/r3a/mismatch-control"
+  let body : ByteArray := "H1RouteFastPath-R3-a-mismatch-body".toUTF8
+  let declared := body.size + 1
+  let header ← contentLengthHeader (toString declared)
+  let expectedError : IO.Error :=
+    IO.userError s!"the response declares Content-Length {declared}, but its body supplies {body.size} bytes"
+  let handler : HttpServerLeanin.BufferedHandler (ServerContext 256) :=
+    bufferedHandlerFor script fun target =>
+      if target == mismatchTarget then
+        { status := { code := 200 }, headers := #[header],
+          body := some (Http.BodySource.ofBytes body) }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let mismatchWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest mismatchTarget true)
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    pure (mismatchWire, controlWire)
+  let run ← withBufferedSinglePinnedRoute 2 handler client
+  let mut ok := true
+  ok := (← checkBufferedSingleRouteOk label run) && ok
+  ok := (← checkOneExactFailure
+    s!"{label}: {detail} reports the exact error once" expectedError run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (mismatchWire, controlWire) =>
+      ok := (← checkAbsent
+        s!"{label}: {detail} closes with zero response bytes" mismatchWire) && ok
+      ok := (← checkFixedResponse s!"{label}: {detail} following control serves exactly"
+        controlWire 200 body (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [mismatchTarget, controlTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR3ANextError : IO Bool := do
+  let label := r3aLabel
+  let detail := "generic erroring source containment"
+  let script ← RequestScript.new
+  let errorTarget := "/r3a/next-error"
+  let controlTarget := "/r3a/next-control"
+  let body : ByteArray := "H1RouteFastPath-R3-a-next-body".toUTF8
+  let sourceDetail := "check-r3a-source-next-boom"
+  let opens ← IO.mkRef (0 : Nat)
+  let pulls ← IO.mkRef (0 : Nat)
+  let source := erroringNextSource body.size opens pulls sourceDetail
+  let expectedError : IO.Error :=
+    IO.userError s!"the response body source failed: {sourceDetail}"
+  let handler : HttpServerLeanin.BufferedHandler (ServerContext 256) :=
+    bufferedHandlerFor script fun target =>
+      if target == errorTarget then
+        { status := { code := 200 }, body := some source }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let errorWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest errorTarget true)
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    pure (errorWire, controlWire)
+  let run ← withBufferedSinglePinnedRoute 2 handler client
+  let mut ok := true
+  ok := (← checkBufferedSingleRouteOk label run) && ok
+  ok := (← checkOneExactFailure
+    s!"{label}: {detail} reports the exact error once" expectedError run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (errorWire, controlWire) =>
+      ok := (← checkEq s!"{label}: {detail} source open count" 1
+        (← opens.get)) && ok
+      ok := (← checkEq s!"{label}: {detail} source pull count" 1
+        (← pulls.get)) && ok
+      ok := (← checkAbsent
+        s!"{label}: {detail} closes with zero response bytes" errorWire) && ok
+      ok := (← checkFixedResponse s!"{label}: {detail} following control serves exactly"
+        controlWire 200 body (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [errorTarget, controlTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+/-! ### R3-b: serveH1CarrierGroupPinnedBuffered -/
+
+def runR3BPinnedParity : IO Bool := do
+  let label := r3bLabel
+  let detail := "eager keep-alive GET and bodyful POST parity"
+  let script ← RequestScript.new
+  let getEagerTarget := "/r3b/get-eager"
+  let getGenericTarget := "/r3b/get-generic"
+  let getFollowEagerTarget := "/r3b/get-follow-eager"
+  let getFollowGenericTarget := "/r3b/get-follow-generic"
+  let postEagerTarget := "/r3b/post-eager"
+  let postGenericTarget := "/r3b/post-generic"
+  let postFollowEagerTarget := "/r3b/post-follow-eager"
+  let postFollowGenericTarget := "/r3b/post-follow-generic"
+  let getBody : ByteArray := "H1RouteFastPath-R3-b-get-body".toUTF8
+  let getFollowBody : ByteArray := "H1RouteFastPath-R3-b-get-follow-body".toUTF8
+  let postRequestBody : ByteArray := "H1RouteFastPath-R3-b-post-request".toUTF8
+  let postResponseBody : ByteArray := "H1RouteFastPath-R3-b-post-response".toUTF8
+  let postFollowBody : ByteArray := "H1RouteFastPath-R3-b-post-follow-body".toUTF8
+  let eagerGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetPulls ← IO.mkRef (0 : Nat)
+  let eagerPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostPulls ← IO.mkRef (0 : Nat)
+  let eagerGetSource := instrumentedEagerSource getBody eagerGetOpens
+  let genericGetSource := countingGenericSource getBody genericGetOpens genericGetPulls
+  let eagerPostSource := instrumentedEagerSource postResponseBody eagerPostOpens
+  let genericPostSource :=
+    countingGenericSource postResponseBody genericPostOpens genericPostPulls
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == getEagerTarget then
+        { status := { code := 200 }, body := some eagerGetSource }
+      else if target == getGenericTarget then
+        { status := { code := 200 }, body := some genericGetSource }
+      else if target == getFollowEagerTarget || target == getFollowGenericTarget then
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes getFollowBody) }
+      else if target == postEagerTarget then
+        { status := { code := 201 }, body := some eagerPostSource }
+      else if target == postGenericTarget then
+        { status := { code := 201 }, body := some genericPostSource }
+      else if target == postFollowEagerTarget || target == postFollowGenericTarget then
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes postFollowBody) }
+      else
+        { status := { code := 404 } }
+  let client (port : Nat) :
+      LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray × ByteArray) := do
+    let eagerGetWire ← withClient port fun client =>
+      sendReadToEnd client
+        (getRequest getEagerTarget false ++ getRequest getFollowEagerTarget true)
+    let genericGetWire ← withClient port fun client =>
+      sendReadToEnd client
+        (getRequest getGenericTarget false ++ getRequest getFollowGenericTarget true)
+    let eagerPostWire ← withClient port fun client =>
+      sendReadToEnd client
+        (fixedPostRequest postEagerTarget postRequestBody false
+          ++ getRequest postFollowEagerTarget true)
+    let genericPostWire ← withClient port fun client =>
+      sendReadToEnd client
+        (fixedPostRequest postGenericTarget postRequestBody false
+          ++ getRequest postFollowGenericTarget true)
+    pure (eagerGetWire, genericGetWire, eagerPostWire, genericPostWire)
+  let run ← withBufferedGroupRoute false 4 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (eagerGetWire, genericGetWire, eagerPostWire, genericPostWire) =>
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyless GET wire equals the generic control wire"
+        genericGetWire eagerGetWire) && ok
+      ok := (← checkKeepAlivePair s!"{label} eager GET" eagerGetWire 200 getBody .get
+        getFollowBody) && ok
+      ok := (← checkKeepAlivePair s!"{label} generic GET control" genericGetWire 200 getBody
+        .get getFollowBody) && ok
+      ok := (← checkEq s!"{label}: eager GET source open count" 0
+        (← eagerGetOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control open count" 1
+        (← genericGetOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control piece pull count" 1
+        (← genericGetPulls.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyful POST wire equals the generic control wire"
+        genericPostWire eagerPostWire) && ok
+      ok := (← checkKeepAlivePair s!"{label} eager POST" eagerPostWire 201 postResponseBody
+        .post postFollowBody) && ok
+      ok := (← checkKeepAlivePair s!"{label} generic POST control" genericPostWire 201
+        postResponseBody .post postFollowBody) && ok
+      ok := (← checkEq s!"{label}: eager POST source open count" 0
+        (← eagerPostOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control open count" 1
+        (← genericPostOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+        (← genericPostPulls.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed eight exchanges" 8 records.size) && ok
+      for target in [getEagerTarget, getGenericTarget, getFollowEagerTarget,
+          getFollowGenericTarget, postFollowEagerTarget, postFollowGenericTarget] do
+        ok := (← checkBodylessRecord s!"{label} bodyless reader for {target}" records
+          target) && ok
+      for target in [postEagerTarget, postGenericTarget] do
+        ok := (← checkBodyRecord s!"{label} bodyful request reader for {target}" records
+          target postRequestBody) && ok
+      pure ok
+
+def runR3BPinnedThrow : IO Bool := do
+  let label := r3bLabel
+  let detail := "throwing eager source"
+  let script ← RequestScript.new
+  let controlTarget := "/r3b/throw-control"
+  let throwTarget := "/r3b/throw-eager"
+  let body : ByteArray := "H1RouteFastPath-R3-b-throw-body".toUTF8
+  let opens ← IO.mkRef (0 : Nat)
+  let error : IO.Error := IO.userError "check-r3b-eager-open-boom"
+  let source := throwingEagerSource body opens error
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == throwTarget then
+        { status := { code := 200 }, body := some source }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    let throwWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest throwTarget true)
+    pure (controlWire, throwWire)
+  let run ← withBufferedGroupRoute false 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures
+    s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (controlWire, throwWire) =>
+      ok := (← checkFixedResponse s!"{label} {detail} control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: {detail} open count" 0 (← opens.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: {detail} still yields the exact complete response" controlWire
+        throwWire) && ok
+      ok := (← checkFixedResponse s!"{label} {detail} response" throwWire 200 body
+        (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [controlTarget, throwTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR3BPinnedMoved : IO Bool := do
+  let label := r3bLabel
+  let detail := "moved-attestation fallback"
+  let script ← RequestScript.new
+  let controlTarget := "/r3b/moved-control"
+  let movedTarget := "/r3b/moved-attestation"
+  let body : ByteArray := "H1RouteFastPath-R3-b-moved-body".toUTF8
+  let opens ← IO.mkRef (0 : Nat)
+  let source := movedAttestationSource body opens
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == movedTarget then
+        { status := { code := 200 }, body := some source }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let movedWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest movedTarget true)
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    pure (movedWire, controlWire)
+  let run ← withBufferedGroupRoute false 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures
+    s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (movedWire, controlWire) =>
+      ok := (← checkEq s!"{label}: {detail} instrumented openReader count" 1
+        (← opens.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: {detail} serves the exact fixed bytes of the control" controlWire
+        movedWire) && ok
+      ok := (← checkFixedResponse s!"{label}: {detail} response" movedWire 200 body
+        (some false)) && ok
+      ok := (← checkFixedResponse s!"{label} {detail} control" controlWire 200 body
+        (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [movedTarget, controlTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR3BPinnedMismatch : IO Bool := do
+  let label := r3bLabel
+  let detail := "declared Content-Length mismatch"
+  let script ← RequestScript.new
+  let mismatchTarget := "/r3b/mismatch"
+  let controlTarget := "/r3b/mismatch-control"
+  let body : ByteArray := "H1RouteFastPath-R3-b-mismatch-body".toUTF8
+  let declared := body.size + 1
+  let header ← contentLengthHeader (toString declared)
+  let expectedError : IO.Error :=
+    IO.userError s!"the response declares Content-Length {declared}, but its body supplies {body.size} bytes"
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == mismatchTarget then
+        { status := { code := 200 }, headers := #[header],
+          body := some (Http.BodySource.ofBytes body) }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let mismatchWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest mismatchTarget true)
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    pure (mismatchWire, controlWire)
+  let run ← withBufferedGroupRoute false 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkOneExactFailure
+    s!"{label}: {detail} reports the exact error once" expectedError run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (mismatchWire, controlWire) =>
+      ok := (← checkAbsent
+        s!"{label}: {detail} closes with zero response bytes" mismatchWire) && ok
+      ok := (← checkFixedResponse s!"{label}: {detail} following control serves exactly"
+        controlWire 200 body (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [mismatchTarget, controlTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+/-! ### R3-c: serveH1CarrierGroupQueuedBuffered -/
+
+def runR3CQueuedParity : IO Bool := do
+  let label := r3cLabel
+  let detail := "eager keep-alive GET and bodyful POST parity"
+  let script ← RequestScript.new
+  let getEagerTarget := "/r3c/get-eager"
+  let getGenericTarget := "/r3c/get-generic"
+  let getFollowEagerTarget := "/r3c/get-follow-eager"
+  let getFollowGenericTarget := "/r3c/get-follow-generic"
+  let postEagerTarget := "/r3c/post-eager"
+  let postGenericTarget := "/r3c/post-generic"
+  let postFollowEagerTarget := "/r3c/post-follow-eager"
+  let postFollowGenericTarget := "/r3c/post-follow-generic"
+  let getBody : ByteArray := "H1RouteFastPath-R3-c-get-body".toUTF8
+  let getFollowBody : ByteArray := "H1RouteFastPath-R3-c-get-follow-body".toUTF8
+  let postRequestBody : ByteArray := "H1RouteFastPath-R3-c-post-request".toUTF8
+  let postResponseBody : ByteArray := "H1RouteFastPath-R3-c-post-response".toUTF8
+  let postFollowBody : ByteArray := "H1RouteFastPath-R3-c-post-follow-body".toUTF8
+  let eagerGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetOpens ← IO.mkRef (0 : Nat)
+  let genericGetPulls ← IO.mkRef (0 : Nat)
+  let eagerPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostOpens ← IO.mkRef (0 : Nat)
+  let genericPostPulls ← IO.mkRef (0 : Nat)
+  let eagerGetSource := instrumentedEagerSource getBody eagerGetOpens
+  let genericGetSource := countingGenericSource getBody genericGetOpens genericGetPulls
+  let eagerPostSource := instrumentedEagerSource postResponseBody eagerPostOpens
+  let genericPostSource :=
+    countingGenericSource postResponseBody genericPostOpens genericPostPulls
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == getEagerTarget then
+        { status := { code := 200 }, body := some eagerGetSource }
+      else if target == getGenericTarget then
+        { status := { code := 200 }, body := some genericGetSource }
+      else if target == getFollowEagerTarget || target == getFollowGenericTarget then
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes getFollowBody) }
+      else if target == postEagerTarget then
+        { status := { code := 201 }, body := some eagerPostSource }
+      else if target == postGenericTarget then
+        { status := { code := 201 }, body := some genericPostSource }
+      else if target == postFollowEagerTarget || target == postFollowGenericTarget then
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes postFollowBody) }
+      else
+        { status := { code := 404 } }
+  let client (port : Nat) :
+      LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray × ByteArray) := do
+    let eagerGetWire ← withClient port fun client =>
+      sendReadToEnd client
+        (getRequest getEagerTarget false ++ getRequest getFollowEagerTarget true)
+    let genericGetWire ← withClient port fun client =>
+      sendReadToEnd client
+        (getRequest getGenericTarget false ++ getRequest getFollowGenericTarget true)
+    let eagerPostWire ← withClient port fun client =>
+      sendReadToEnd client
+        (fixedPostRequest postEagerTarget postRequestBody false
+          ++ getRequest postFollowEagerTarget true)
+    let genericPostWire ← withClient port fun client =>
+      sendReadToEnd client
+        (fixedPostRequest postGenericTarget postRequestBody false
+          ++ getRequest postFollowGenericTarget true)
+    pure (eagerGetWire, genericGetWire, eagerPostWire, genericPostWire)
+  let run ← withBufferedGroupRoute true 4 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (eagerGetWire, genericGetWire, eagerPostWire, genericPostWire) =>
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyless GET wire equals the generic control wire"
+        genericGetWire eagerGetWire) && ok
+      ok := (← checkKeepAlivePair s!"{label} eager GET" eagerGetWire 200 getBody .get
+        getFollowBody) && ok
+      ok := (← checkKeepAlivePair s!"{label} generic GET control" genericGetWire 200 getBody
+        .get getFollowBody) && ok
+      ok := (← checkEq s!"{label}: eager GET source open count" 0
+        (← eagerGetOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control open count" 1
+        (← genericGetOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control piece pull count" 1
+        (← genericGetPulls.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyful POST wire equals the generic control wire"
+        genericPostWire eagerPostWire) && ok
+      ok := (← checkKeepAlivePair s!"{label} eager POST" eagerPostWire 201 postResponseBody
+        .post postFollowBody) && ok
+      ok := (← checkKeepAlivePair s!"{label} generic POST control" genericPostWire 201
+        postResponseBody .post postFollowBody) && ok
+      ok := (← checkEq s!"{label}: eager POST source open count" 0
+        (← eagerPostOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control open count" 1
+        (← genericPostOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic POST control piece pull count" 1
+        (← genericPostPulls.get)) && ok
+      let records ← mutexRead script.records
+      ok := (← checkEq s!"{label}: handler observed eight exchanges" 8 records.size) && ok
+      for target in [getEagerTarget, getGenericTarget, getFollowEagerTarget,
+          getFollowGenericTarget, postFollowEagerTarget, postFollowGenericTarget] do
+        ok := (← checkBodylessRecord s!"{label} bodyless reader for {target}" records
+          target) && ok
+      for target in [postEagerTarget, postGenericTarget] do
+        ok := (← checkBodyRecord s!"{label} bodyful request reader for {target}" records
+          target postRequestBody) && ok
+      pure ok
+
+def runR3CQueuedThrow : IO Bool := do
+  let label := r3cLabel
+  let detail := "throwing eager source"
+  let script ← RequestScript.new
+  let controlTarget := "/r3c/throw-control"
+  let throwTarget := "/r3c/throw-eager"
+  let body : ByteArray := "H1RouteFastPath-R3-c-throw-body".toUTF8
+  let opens ← IO.mkRef (0 : Nat)
+  let error : IO.Error := IO.userError "check-r3c-eager-open-boom"
+  let source := throwingEagerSource body opens error
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == throwTarget then
+        { status := { code := 200 }, body := some source }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    let throwWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest throwTarget true)
+    pure (controlWire, throwWire)
+  let run ← withBufferedGroupRoute true 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkNoFailures
+    s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (controlWire, throwWire) =>
+      ok := (← checkFixedResponse s!"{label} {detail} control" controlWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: {detail} open count" 0 (← opens.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: {detail} still yields the exact complete response" controlWire
+        throwWire) && ok
+      ok := (← checkFixedResponse s!"{label} {detail} response" throwWire 200 body
+        (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [controlTarget, throwTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR3CQueuedNextError : IO Bool := do
+  let label := r3cLabel
+  let detail := "generic erroring source containment"
+  let script ← RequestScript.new
+  let errorTarget := "/r3c/next-error"
+  let controlTarget := "/r3c/next-control"
+  let body : ByteArray := "H1RouteFastPath-R3-c-next-body".toUTF8
+  let sourceDetail := "check-r3c-source-next-boom"
+  let opens ← IO.mkRef (0 : Nat)
+  let pulls ← IO.mkRef (0 : Nat)
+  let source := erroringNextSource body.size opens pulls sourceDetail
+  let expectedError : IO.Error :=
+    IO.userError s!"the response body source failed: {sourceDetail}"
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == errorTarget then
+        { status := { code := 200 }, body := some source }
+      else
+        { status := { code := 200 }, body := some (Http.BodySource.ofBytes body) }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let errorWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest errorTarget true)
+    let controlWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest controlTarget true)
+    pure (errorWire, controlWire)
+  let run ← withBufferedGroupRoute true 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkOneExactFailure
+    s!"{label}: {detail} reports the exact error once" expectedError run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (errorWire, controlWire) =>
+      ok := (← checkEq s!"{label}: {detail} source open count" 1
+        (← opens.get)) && ok
+      ok := (← checkEq s!"{label}: {detail} source pull count" 1
+        (← pulls.get)) && ok
+      ok := (← checkAbsent
+        s!"{label}: {detail} closes with zero response bytes" errorWire) && ok
+      ok := (← checkFixedResponse s!"{label}: {detail} following eager control serves exactly"
+        controlWire 200 body (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [errorTarget, controlTarget] do
+        ok := (← checkBodylessRecord s!"{label} {detail} reader for {target}" records
+          target) && ok
+      pure ok
+
+/-! ### R3-d: bounded serveH1SingleQueuedBuffered -/
+
+def runR3D : IO Bool := do
+  let label := r3dLabel
+  let detail := "bounded single-queued eager parity"
+  let script ← RequestScript.new
+  let eagerTarget := "/r3d/eager"
+  let genericTarget := "/r3d/generic"
+  let throwTarget := "/r3d/throw-eager"
+  let body : ByteArray := "H1RouteFastPath-R3-d-body".toUTF8
+  let eagerOpens ← IO.mkRef (0 : Nat)
+  let genericOpens ← IO.mkRef (0 : Nat)
+  let genericPulls ← IO.mkRef (0 : Nat)
+  let throwOpens ← IO.mkRef (0 : Nat)
+  let error : IO.Error := IO.userError "check-r3d-eager-open-boom"
+  let eagerSource := instrumentedEagerSource body eagerOpens
+  let genericSource := countingGenericSource body genericOpens genericPulls
+  let throwSource := throwingEagerSource body throwOpens error
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    bufferedHandlerFor script fun target =>
+      if target == eagerTarget then
+        { status := { code := 200 }, body := some eagerSource }
+      else if target == genericTarget then
+        { status := { code := 200 }, body := some genericSource }
+      else if target == throwTarget then
+        { status := { code := 200 }, body := some throwSource }
+      else
+        { status := { code := 404 } }
+  let client (port : Nat) :
+      LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray) := do
+    let eagerWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest eagerTarget true)
+    let genericWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest genericTarget true)
+    let throwWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest throwTarget true)
+    pure (eagerWire, genericWire, throwWire)
+  let run ← withBufferedSingleQueuedRoute 1 3 handler client
+  let mut ok := true
+  ok := (← checkBufferedSingleRouteOk label run) && ok
+  ok := (← checkNoFailures s!"{label}: {detail} reports no body failure" run.failures) && ok
+  match ← checkClientOk s!"{label}: {detail} exchanges complete" run.clientResult with
+  | none => pure false
+  | some (eagerWire, genericWire, throwWire) =>
+      ok := (← checkEqBytes
+        s!"{label}: eager bodyless GET wire equals the generic control wire"
+        genericWire eagerWire) && ok
+      ok := (← checkFixedResponse s!"{label} eager GET" eagerWire 200 body (some false)) && ok
+      ok := (← checkFixedResponse s!"{label} generic GET control" genericWire 200 body
+        (some false)) && ok
+      ok := (← checkEq s!"{label}: eager GET source open count" 0 (← eagerOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control open count" 1
+        (← genericOpens.get)) && ok
+      ok := (← checkEq s!"{label}: generic GET control piece pull count" 1
+        (← genericPulls.get)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: throwing eager source still yields the exact complete response"
+        genericWire throwWire) && ok
+      ok := (← checkEq s!"{label}: throwing eager source open count" 0
+        (← throwOpens.get)) && ok
+      ok := (← checkFixedResponse s!"{label} throwing eager response" throwWire 200 body
+        (some false)) && ok
+      let records ← mutexRead script.records
+      for target in [eagerTarget, genericTarget, throwTarget] do
+        ok := (← checkBodylessRecord s!"{label} bodyless reader for {target}" records
+          target) && ok
+      pure ok
+
+def runR3 : IO Bool := do
+  let label := r3Label
+  let aParity ← runSafe s!"{label}: R3-a parity" runR3ASingleParity
+  let aThrow ← runSafe s!"{label}: R3-a throwing eager" runR3AThrow
+  let aMismatch ← runSafe s!"{label}: R3-a mismatch" runR3AMismatch
+  let aNext ← runSafe s!"{label}: R3-a next error" runR3ANextError
+  let bParity ← runSafe s!"{label}: R3-b parity" runR3BPinnedParity
+  let bThrow ← runSafe s!"{label}: R3-b throwing eager" runR3BPinnedThrow
+  let bMoved ← runSafe s!"{label}: R3-b moved attestation" runR3BPinnedMoved
+  let bMismatch ← runSafe s!"{label}: R3-b mismatch" runR3BPinnedMismatch
+  let cParity ← runSafe s!"{label}: R3-c parity" runR3CQueuedParity
+  let cThrow ← runSafe s!"{label}: R3-c throwing eager" runR3CQueuedThrow
+  let cNext ← runSafe s!"{label}: R3-c next error" runR3CQueuedNextError
+  let dRow ← runSafe s!"{label}: R3-d bounded single-queued" runR3D
+  pure (aParity && aThrow && aMismatch && aNext && bParity && bThrow && bMoved && bMismatch
+    && cParity && cThrow && cNext && dRow)
+
 /-! ## Entry -/
 
 def runAll : IO UInt32 := do
   let r1 ← runR1
   let r2 ← runR2
+  let r3 ← runR3
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   IO.println s!"H1 route fast-path contract: {passes} PASS, {failures} FAIL"
-  if r1 && r2 && failures == 0 then do
+  if r1 && r2 && r3 && failures == 0 then do
     IO.println "H1 route fast-path contract: all assertions passed"
     pure 0
   else do
