@@ -31,11 +31,12 @@ counts.
   Lean at matched worker counts (1/2/4/8) on one machine and construction (#218). An
   unmatched-thread comparison is diagnostic only and is not acceptance evidence or a headline
   claim; `V` rejects any unmatched-thread Node/hyper claim from the final performance record.
-- **The route fast path uses one shared attested-body capability.** `E1` adds the attested
-  eager/fixed `BodySource` capability plus lazy bodyless request cursor and coalesced head+body
-  send for H1 routes; `H2R` consumes the same capability for H2 inline/mailbox responses and the
-  bodyless mailbox shortcut. `H1P`/`H2A` then adopt the LeanIn v0.29 owner-lane APIs on those
-  paths; `H1Q` addresses true queued placement and single-acceptor rehome/direct-slot limits.
+- **The route fast path uses one shared attested-body capability.** `H1C` adds the attested
+  eager/fixed `BodySource` capability; `E1` adopts it on H1 routes with a lazy bodyless request
+  cursor, coalesced head+body send, and fused dispatch/mailbox bookkeeping; `H2R` consumes the
+  same capability for H2 inline/mailbox responses and the bodyless mailbox shortcut. `H1P`/`H2A`
+  then adopt the LeanIn v0.29 owner-lane APIs on those paths; `H1Q` addresses true queued
+  placement and single-acceptor rehome/direct-slot limits.
 - **Issue mapping.** `H1C` closes #141 and contributes to #143; `H1P`/`H1Q` address #142/#143;
   `B1` closes #218; `V` closes the performance trackers once their acceptance holds on final
   bytes. Existing #211/#213 remain separate follow-ups unless their paths are touched.
@@ -49,11 +50,19 @@ counts.
   its static-table, Huffman-table, and `pushBytes` changes, preserving attribution/history under
   planner approval and delta-scoped verification; historical `docs/PERFORMANCE.md` rows stay
   unchanged and H2C measurements stay external for V's final record.
+- **E1 documentation amendment (revision 4).** E1 adds `README.md`,
+  `packages/http-server-leanin/README.md`, `AGENTS.md`, `docs/PERFORMANCE.md`,
+  `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` to its
+  ownership for route-fast-path doc/comment/contract reconciliation (including the new
+  `http-server-leanin-h1-route-fastpath-contract` target) and recording of the known C9b
+  RST/FIN flake, under planner approval and delta-scoped verification; historical rows stay
+  preserved and final measurements remain V's.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
-  `HttpServerLeanin/H2.lean`; docs/bench contracts are reconciled at `L29`/`V` acceptance with
-  historical rows preserved. H2 dispatch-inline is the same server path as H2 inline (no
-  separate item); H1 dispatch arms are covered by `E1`/`H1P`.
+  `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
+  revision 4, then at `L29`/`V` acceptance for pin/final records with historical rows preserved.
+  H2 dispatch-inline is the same server path as H2 inline (no separate item); H1 dispatch arms
+  are covered by `E1`/`H1P`.
 
 ## Work items
 
@@ -111,6 +120,39 @@ counts.
             "tests/h2",
             "packages/http-server-leanin/check/H2ServerCoreContract.lean",
             "THIRD_PARTY.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "E1 wiki found stale Server.lean comments and reader docs missing the new H1 route-fast-path behavior/target and false route-adoption wording; grant minimal docs+shape-contract reconciliation and C9b flake recording under planner approval/delta verification.",
+      "changes": [
+        {
+          "item": "E1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/check/H1RouteFastPathContract.lean",
+            "bench/ServeBench.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/check/H1RouteFastPathContract.lean",
+            "bench/ServeBench.lean",
+            "README.md",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md",
+            "docs/PERFORMANCE.md",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/performance-doc-shape.sh"
           ],
           "basis": "shared-surface"
         }
@@ -214,7 +256,13 @@ counts.
         "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
         "packages/http-server-leanin/lakefile.lean",
         "packages/http-server-leanin/check/H1RouteFastPathContract.lean",
-        "bench/ServeBench.lean"
+        "bench/ServeBench.lean",
+        "README.md",
+        "packages/http-server-leanin/README.md",
+        "AGENTS.md",
+        "docs/PERFORMANCE.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
