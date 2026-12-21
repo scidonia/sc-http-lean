@@ -5,7 +5,9 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Copied from RileyBetts/lean-grpc at commit
 2e7712ae2f43a26a03790b573e2d788616cef655 (`Hpack/StaticTable.lean`, blob
 8a7e9304cc69656639d20b4ceddae0cd9f696429). Changes: the namespace is nested under
-`Http.H2.Codec`; the unused `Bytes.Slice` import is removed.
+`Http.H2.Codec`; the unused `Bytes.Slice` import is removed; exact and name lookups test
+common static entries directly before falling back to a full table scan, preserving the
+lowest matching 1-based index.
 -/
 namespace Http.H2.Codec.Hpack
 

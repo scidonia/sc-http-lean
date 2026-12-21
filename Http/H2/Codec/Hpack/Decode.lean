@@ -11,7 +11,9 @@ RFC 7541 §5.1 maximum of 2^31 - 1 and by ten continuation octets; and the strin
 header-block decoders require the caller's output and header-list limits. `DynamicTable.get?`
 also gains a guard refusing absolute index zero, which upstream did not have: valid absolute
 HPACK indices begin at 1, and without the guard the Nat subtraction that locates a dynamic
-entry maps index 0 to the newest dynamic entry rather than to nothing.
+entry maps index 0 to the newest dynamic entry rather than to nothing. Integer prefix
+masks and continuation arithmetic use fixed `UInt8`/`UInt64` masks and shifts rather than
+runtime `Nat` shift, division and modulus.
 -/
 import Http.H2.Codec.Bytes.Slice
 import Http.H2.Codec.Hpack.StaticTable

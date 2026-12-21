@@ -40,7 +40,8 @@ records that the file was copied from the pin above and what changed. The change
 - **`Hpack.lean`**: imports only the four copied HPACK modules; the unused `Bytes.Slice`
   and `Bytes.BE` imports and the unused `Hpack.version` declaration are removed.
 - **`Hpack/StaticTable.lean`**: the unused `Bytes.Slice` import is removed. The table data
-  and the lookup functions are unchanged.
+  and its order are unchanged; the exact and name lookups test common static entries
+  directly before a full table scan, preserving the lowest matching 1-based index.
 - **`Hpack/Huffman.lean`**: symbol 140, missing between symbols 139 and 141 in the pinned
   table, is restored as `(0x7fffdd, 23, 140)` from RFC 7541 Appendix B. The unused `Code`
   structure is removed. `codeOf` reads the symbol table by symbol index instead of
@@ -49,8 +50,8 @@ records that the file was copied from the pin above and what changed. The change
   and derives `Repr` for its messages; it also carries `outputLimitExceeded`, because
   `decode` requires the caller's explicit `maxOutputSize` and refuses before appending a
   symbol that would exceed it. There is no default bound and no uncapped decode.
-  The header comment no longer claims a constant-time lookup: the implementation is a
-  bounded linear scan of the fixed Appendix B rows.
+  The header comment describes a byte-oriented decode driven by a prebuilt byte
+  transition table derived from `fullTable`, processing one input byte at a time.
 - **`Hpack/Decode.lean`**: the unused `Bytes.BE` and `Bytes.Pool` imports are removed (the
   only user of `Bytes.Pool.pushBytes` is the encoder). The string-based `Except String`
   refusals are replaced by the typed `HpackError`. Integer decoding is bounded at RFC 7541
@@ -90,7 +91,9 @@ records that the file was copied from the pin above and what changed. The change
   and `ofAscii` declarations are removed. The view type and the bounds-checked read,
   sub-slice, and materialization functions the codec uses are unchanged.
 - **`Bytes/Pool.lean`**: the recycle pool and its `empty`, `acquire`, and `release`
-  declarations are removed because only `pushBytes` is used. `pushBytes` is unchanged.
+  declarations are removed because only `pushBytes` is used. `pushBytes` copies into
+  `acc` with `ByteArray.copySlice`, allocating only when capacity must grow, with the
+  same append result.
 
 No copied file imports `Std.Async` at the pinned commit, so no `Std.Async` import was
 stripped. Upstream's `H2/Connection.lean` and `H2/Transport.lean` do import it, and those

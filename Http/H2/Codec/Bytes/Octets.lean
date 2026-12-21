@@ -1,5 +1,5 @@
 /-
-  Byte-range octet conversion helpers for the pure HTTP/2 core.
+  Byte-range octet conversion and ASCII comparison helpers for the pure HTTP/2 core.
 
   `Http.Header` stores a field value as one character per octet, while HPACK and the wire carry
   raw octets. These helpers convert between the two representations without building
