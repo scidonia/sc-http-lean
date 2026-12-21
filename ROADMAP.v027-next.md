@@ -1,4 +1,4 @@
-# v0.27.0 next wave: server performance, LeanIn v0.29.0 adoption, and matched-thread reference verification
+# v0.27.0 next wave: server performance, LeanIn v0.29.x adoption, and matched-thread reference verification
 
 v0.25/v0.26 shipped the H2 fast paths, client performance package, route rename, and LeanIn v0.28.1
 pin. The per-arm server investigation left two classes of work: route/HTTP-local optimizations
@@ -69,6 +69,13 @@ counts.
 - **L29 shared-surface amendment (revision 7).** L29 adds `bench/contracts/h1-verification-shape.sh`
   to its ownership for the current-pin assertion update matching the v0.29.0 replacement of
   `bench/scripts/H1-VERIFICATION.md`; historical rows remain preserved.
+- **L295 patch wait reached (revision 8).** LeanIn v0.29.1 published (tag `v0.29.1` on merge
+  `1141cf43eb44188f6f35176e4cd71dced090b129`, PR #296 merged, release commit `8487eea`) as a
+  patch-class release carrying #295 owner-lane eager pinned send fast path on existing
+  `PinnedConn` send APIs with no public API/signature/typed-outcome/awaitability change. Add
+  wait item `L295` to pin/adopt v0.29.1 and verify the #295 lock-free send path; `H1P`, `H2A`,
+  and `V` depend on it. H1P/H2A remain partial until both the pin and their strict lock-free
+  acceptance are complete.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -535,11 +542,57 @@ counts.
       "commit": "deps: pin LeanIn v0.29.0 and adopt performance runtime"
     },
     {
+      "id": "L295",
+      "title": "Wait for and pin LeanIn v0.29.1 lock-free owner-lane send patch",
+      "outcome": "Prerequisite satisfied: LeanIn v0.29.1 published (tag v0.29.1 on merge commit 1141cf43eb44188f6f35176e4cd71dced090b129; PR #296 merged; release commit 8487eea; GitHub Release created). Patch-class #295: owner-lane eager pinned send fast path on existing PinnedConn.sendOnDeliverRoute/sendAllOnDeliverRoute/send/sendAll APIs with no public API/signature/typed-outcome/awaitability-row change: one synchronous owner-thread borrowed uv_try_write/uv_try_writev on the fixed/eager owner-lane path with no per-send Std.Mutex/Std.Condvar, stop/raw/direct registry, Leaf.watchCancel, sub_lock/wake/uv_async_send, or payload copy/malloc on full eager success; fixed per-connection atomic write-order guard; decline/EAGAIN/partial-prefix remainder/close/stop/cancel use existing engine fallback; OWN9/OWN10 contracts, callgrind and paired PERFORMANCE P295 records; no wall-time throughput claim. Pins LeanIn v0.29.1 across all LeanIn surfaces with rev read-back (sc_tls unchanged), updates current-pin docs/comments/shape contracts preserving historical rows, audits the #295 send path and existing contracts, and runs focused owner-lane send/lock-free contracts plus full/affected gates; no HTTP feature adoption.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md",
+        "bench/lakefile.lean",
+        "bench/contracts/h1-verification-shape.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Patch pin after L29; overlaps pin manifests and current-pin docs with L29/H1P/H2A/V surfaces; preserve historical rows/annotations and reconcile at replay.",
+      "evidence": [
+        "LeanIn v0.29.1 tag pinned with materialized rev read-back across all manifests; sc_tls unchanged; #295 patch-class owner-lane send path audited and recorded",
+        "focused owner-lane send/lock-free contracts, standard full gate, #217 stress/idle-peer EOF, and current-pin docs/shape contracts green on final bytes"
+      ],
+      "commit": "deps: pin LeanIn v0.29.1 and verify owner-lane send fast path"
+    },
+    {
       "id": "H1P",
       "title": "Adopt LeanIn v0.29 owner-lane primitives in H1 pinned/streaming/dispatch routes (lock-free fast path)",
       "outcome": "H1 pinned buffered/streaming and dispatch inline/mailbox routes use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch/mailbox bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
       "dependsOn": [
         "L29",
+        "L295",
         "E1"
       ],
       "ownedPaths": [
@@ -641,6 +694,7 @@ counts.
       "outcome": "H2 inline/mailbox routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, native-ring stream job/mailbox, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving mailbox semantics, flow control, backpressure, reset/GOAWAY and failure contracts; the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; per-stream Task/Channel/spawn/await allocations are removed; lock/wake/Ir/throughput and p-scaling evidence recorded.",
       "dependsOn": [
         "L29",
+        "L295",
         "H2R",
         "H2C"
       ],
@@ -681,6 +735,7 @@ counts.
         "B1",
         "E1",
         "L29",
+        "L295",
         "H1P",
         "H1Q",
         "H2R",
