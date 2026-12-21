@@ -1432,8 +1432,9 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
   and every socket write stay on the owner lane. An exact attested eager fixed response sends its
   encoded head and attested bytes in one `PinnedConn.sendAllOnDeliverRoute` batch without opening
   a reader or using the blocking pool; a generic, mismatched, unknown-length, chunked or
-  close-delimited response source runs its `openReader`/`next` work on the route's blocking pool,
-  which keeps a gated SSE producer from occupying the carrier. -/
+  close-delimited response source runs its `openReader`/`next` work on the route's blocking pool
+  through `BlockingPool.submitContinuation`, whose outcome commits to the connection's owner lane
+  through the route's close registration; the carrier stays free for sibling connections. -/
 
 /-- A `partial` definition needs an inhabitant for its nonterminating fallback, and the pinned
 effect is opaque to `Nonempty` synthesis. A failed pinned computation inhabits every pinned type;
@@ -1443,30 +1444,43 @@ private instance : Inhabited (LeanIn.Runtime.Pinned α) :=
   ⟨LeanIn.Runtime.Pinned.fail default⟩
 
 /-- Run one blocking `IO` action on the route's blocking pool and resume the pinned step on the
-connection's owner lane. This is where response body source `IO` work runs when the response is
-not an exact attested eager fixed match: a generic, mismatched, unknown-length, chunked or
-close-delimited source's `openReader` and every `next` pull submit to the pool and the carrier that
-would otherwise be parked inside the producer stays free for the next connection. A gated event
-stream is the ordinary case, and a finite non-eager body takes the same route so no producer's
-blocking IO ever occupies the connection's owner lane. An exact eager fixed response never enters
-this helper; a HEAD or no-body response never opens its source. -/
+connection's owner lane through the connection route. This is where response body source `IO`
+work runs when the response is not an exact attested eager fixed match: a generic, mismatched,
+unknown-length, chunked or close-delimited source's `openReader` and every `next` pull submit one
+continuation to the pool and the carrier that would otherwise be parked inside the producer stays
+free for the next connection. The route body runs on the connection's owner lane and registers the
+close settlement there; the blocking-pool job runs `action` off that lane and commits its result
+through the route's owner-lane close registration, so the pinned continuation resumes on the
+connection's owner lane. A gated event stream is the ordinary case, and a finite non-eager body
+takes the same route so no producer's blocking IO ever occupies the connection's owner lane. An
+exact eager fixed response never enters this helper; a HEAD or no-body response never opens its
+source. -/
 private def pinnedBlocking {α : Type} (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (action : IO α) : LeanIn.Runtime.Pinned α := do
-  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
-    let job : IO Unit := do
-      let outcome : Except IO.Error α ←
-        try
-          pure (.ok (← action))
-        catch error =>
-          pure (.error error)
-      resume (match outcome with
-        | .ok value => .value value
-        | .error error => .error error)
-    try
-      pool.submit job
-    catch error =>
-      resume (.error error)
-  pinnedLeafResult result
+  -- A stopped route reports the closed settlement error before any close registration or pool
+  -- submission, so no registration is left on a route whose owner already stopped.
+  pinnedLiftIO pc (pure ())
+  let route := LeanIn.Runtime.PinnedConn.route pc
+  let outcome ← route.run fun _pc' =>
+    (⟨fun k ctx => do
+      let closedItem : LeanIn.Task.Item :=
+        LeanIn.Task.Item.ofDeferred ctx fun ctx' => k (.error route.closedError) ctx'
+      match ← route.onStopItem closedItem with
+      | none => k (.error route.closedError) ctx
+      | some stopId =>
+          let deliver : Except IO.Error α → BaseIO Unit := fun result => do
+            let item : LeanIn.Task.Item :=
+              LeanIn.Task.Item.ofDeferred ctx fun ctx' => k result ctx'
+            let _ ← route.commitStopOwner stopId item
+            pure ()
+          try
+            pool.submitContinuation action deliver
+          catch error =>
+            deliver (.error error)
+      ⟩ : LeanIn.Task.EAsync IO.Error α)
+  match outcome with
+  | .ok value => pure value
+  | .error error => throw error
 
 /-- Read one request head on the accepted connection's owner lane. The semantics are the
 buffered route's: a clean end between requests, a head over the configured head-byte or
