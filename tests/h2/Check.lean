@@ -575,6 +575,66 @@ def checkHuffmanEdges : IO Bool := do
       | .error _ => false)) && ok
   pure ok
 
+def checkHuffmanDecodes (label : String) (input : ByteArray) (limit : Nat)
+    (expected : ByteArray) : IO Bool :=
+  match Huffman.decode (sliceOf input) limit with
+  | .ok bytes => checkBytes label bytes expected
+  | .error e => fail label s!"expected decoded bytes, got {reprStr e}"
+
+def checkHuffmanByteParity : IO Bool := do
+  let mut ok := true
+  ok := (← checkError "Huffman octet 0x00 is classified as EOS as before"
+    (Huffman.decode (sliceOf (Huffman.encode (sliceOf (hexOf [0x00])))) 1)
+    Huffman.Error.eos) && ok
+  ok := (← checkHuffmanDecodes "Huffman octet 0x01 decodes next to the 0x00 EOS classification"
+    (Huffman.encode (sliceOf (hexOf [0x01]))) 1 (hexOf [0x01])) && ok
+  for s in (List.range 256).filter (· != 0) do
+    let octet := hexOf [s]
+    let encoded := Huffman.encode (sliceOf octet)
+    ok := (← checkHuffmanDecodes s!"Huffman single-octet round-trip {s}"
+      encoded 1 octet) && ok
+  ok := (← checkHuffmanDecodes "Huffman empty input decodes to empty at a zero bound"
+    ByteArray.empty 0 ByteArray.empty) && ok
+  let mixed := hexOf [0x01, 0x0a, 0x20, 0x7f, 0x8c, 0xff, 0xfe]
+  ok := (← checkHuffmanDecodes "Huffman mixed byte string round-trips"
+    (Huffman.encode (sliceOf mixed)) mixed.size mixed) && ok
+  let allOctets := hexOf ((List.range 256).filter (· != 0))
+  ok := (← checkHuffmanDecodes "Huffman all-octet string round-trips at its exact bound"
+    (Huffman.encode (sliceOf allOctets)) 255 allOctets) && ok
+  for (sym, padBits) in [(9, 0), (1, 1), (10, 2), (48, 3), (2, 4), (39, 5), (33, 6),
+      (199, 7)] do
+    let (_, len) := Huffman.codeOf (UInt8.ofNat sym)
+    let pad := (8 - len % 8) % 8
+    ok := (← checkTrue s!"Huffman sample symbol {sym} pads by {padBits} bits"
+      (pad == padBits)) && ok
+    let encoded := Huffman.encode (sliceOf (hexOf [sym]))
+    ok := (← checkHuffmanDecodes s!"Huffman padding of {padBits} one-bits decodes"
+      encoded 1 (hexOf [sym])) && ok
+  let ab := hexOf [0x61, 0x62]
+  let encodedAB := Huffman.encode (sliceOf ab)
+  ok := (← checkHuffmanDecodes "Huffman two-symbol string decodes at the exact bound"
+    encodedAB 2 ab) && ok
+  ok := (← checkError "Huffman two-symbol string is refused at an under bound"
+    (Huffman.decode (sliceOf encodedAB) 1) Huffman.Error.outputLimitExceeded) && ok
+  ok := (← checkError "Huffman symbol is refused at a zero bound"
+    (Huffman.decode (sliceOf (Huffman.encode (sliceOf (hexOf [0x61])))) 0)
+    Huffman.Error.outputLimitExceeded) && ok
+  ok := (← checkError "Huffman EOS at start is refused even at a zero bound"
+    (Huffman.decode (sliceOf (hexOf [0xff, 0xff, 0xff, 0xff])) 0)
+    Huffman.Error.eos) && ok
+  let aThenEos := hexOf [0x1f, 0xff, 0xff, 0xff, 0xff]
+  ok := (← checkError "Huffman EOS after a symbol is refused"
+    (Huffman.decode (sliceOf aThenEos) 2) Huffman.Error.eos) && ok
+  ok := (← checkError "a symbol before EOS is refused at the bound before EOS is reached"
+    (Huffman.decode (sliceOf aThenEos) 0) Huffman.Error.outputLimitExceeded) && ok
+  ok := (← checkError "Huffman refuses eight leftover ones as padding"
+    (Huffman.decode (sliceOf (hexOf [0xff])) testLimit) Huffman.Error.invalidPadding) && ok
+  ok := (← checkHuffmanDecodes "Huffman decodes the 30-bit newline code at the table boundary"
+    (hexOf [0xff, 0xff, 0xff, 0xf3]) 1 (hexOf [0x0a])) && ok
+  ok := (← checkHuffmanDecodes "Huffman decodes the 29-bit prefix plus ones at the table boundary"
+    (hexOf [0xff, 0xff, 0xff, 0xf7]) 1 (hexOf [0x0d])) && ok
+  pure ok
+
 def checkHpackMalformed : IO Bool := do
   let mut ok := true
   let overlong : ByteArray := hexOf [0x00, 0x7f] ++ hexOf (List.replicate 11 0x80)
@@ -1344,6 +1404,7 @@ def main : IO Unit := do
   allOk := (← checkC5) && allOk
   allOk := (← checkC6) && allOk
   allOk := (← checkHuffmanEdges) && allOk
+  allOk := (← checkHuffmanByteParity) && allOk
   allOk := (← checkHpackMalformed) && allOk
   allOk := (← checkFrameHeader) && allOk
   allOk := (← checkPadding) && allOk
