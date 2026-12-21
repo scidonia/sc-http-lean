@@ -39,7 +39,11 @@
 
   Why: the public dispatch selection must preserve the route's response, body, serialization, and
   failure semantics across both selections, with `.inline` running the handler on the connection's
-  owner lane rather than through a per-stream mailbox.
+  owner lane rather than through a per-stream mailbox. Mailbox bodyless `END_STREAM` heads use the
+  direct worker and constant `.end` reader with no per-stream mailbox channel, work item, pending
+  queue, or drain, while bodyful streams keep the mailbox path; the bodyless mailbox rows drive that cursor,
+  concurrency, early response, and exact crossing counts through the public loopback route and its
+  documented stage diagnostic.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-dispatch-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-dispatch-contract'
@@ -611,6 +615,694 @@ def runPin4 : IO Bool := do
         observed.responseFollowup) && ok
       pure ok
 
+/-! ## Bodyless mailbox rows and stage child diagnostic -/
+
+def bodylessStageChildVariable : String := "H2_STAGE_CHILD_ROW"
+def bodylessStageDumpVariable : String := "H2_STAGE_CHILD_DUMP"
+
+structure StageCounts where
+  requestId : Nat
+  streamId : Nat
+  spawns : Nat
+  channel : Nat
+
+def stageNatField (token pre : String) : Option Nat :=
+  if token.startsWith pre then
+    (token.drop pre.length).toString.toNat?
+  else
+    none
+
+def parseStageCounts (content : String) (requestId : Nat) : Option StageCounts := do
+  let target := s!"request={requestId}"
+  let tokens ← (content.splitOn "\n").findSome? fun line =>
+    let tokens := (line.splitOn " ").filter fun token => !token.isEmpty
+    if tokens.head? == some "h2-stage" && tokens.contains target then some tokens else none
+  let streamId ← tokens.findSome? fun token => stageNatField token "stream="
+  let spawns ← tokens.findSome? fun token => stageNatField token "spawns="
+  let channel ← tokens.findSome? fun token => stageNatField token "channel="
+  pure { requestId := requestId, streamId := streamId, spawns := spawns, channel := channel }
+
+def removeStageDump (path : String) : IO Unit := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    try IO.FS.removeFile file catch _ => pure ()
+
+def readStageCounts (path : String) (requestId : Nat) : IO (Option StageCounts) := do
+  let file : System.FilePath := path
+  if ← file.pathExists then do
+    let content ← IO.FS.readFile file
+    pure (parseStageCounts content requestId)
+  else
+    pure none
+
+def checkStageCounts (label : String) (path : String) (requestId : Nat)
+    (expectedSpawns expectedChannel : Nat) : IO Bool := do
+  match ← readStageCounts path requestId with
+  | none => do
+      reportFailure label
+        s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed no h2-stage request={requestId} record in {path}"
+      pure false
+  | some counts =>
+      if counts.spawns == expectedSpawns && counts.channel == expectedChannel then do
+        reportPass s!"{label}: observed spawns={counts.spawns} channel={counts.channel}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed spawns={counts.spawns} channel={counts.channel}"
+        pure false
+
+def checkStageMinimum (label : String) (path : String) (requestId : Nat) : IO Bool := do
+  match ← readStageCounts path requestId with
+  | none => do
+      reportFailure label
+        s!"expected spawns>=1 channel>=1, observed no h2-stage request={requestId} record in {path}"
+      pure false
+  | some counts =>
+      if counts.spawns >= 1 && counts.channel >= 1 then do
+        reportPass s!"{label}: observed spawns={counts.spawns} channel={counts.channel}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected spawns>=1 channel>=1, observed spawns={counts.spawns} channel={counts.channel}"
+        pure false
+
+def stageDumpPath (contract rowId : String) : IO String := do
+  let pid ← IO.Process.getPID
+  pure s!"/tmp/h2-stage-child-{contract}-{rowId}-{pid}.dump"
+
+def runStageChildRow (contract label rowId : String) : IO Bool := do
+  let dumpPath ← stageDumpPath contract rowId
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some rowId), ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def getStageDumpPath : IO String := do
+  match ← IO.getEnv bodylessStageDumpVariable with
+  | some path => pure path
+  | none => do
+      reportFailure "bodyless diagnostic child: the stage dump path is present"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure ""
+
+inductive BodylessBodyRead where
+  | piece (offset : Nat) (bytes : ByteArray) (endStream : Bool)
+  | trailers (fields : Array (String × String))
+  | end
+  | error (detail : String)
+  deriving BEq
+
+def bodylessDescribeBodyRead : BodylessBodyRead → String
+  | .piece offset bytes endStream =>
+      s!"piece(offset={offset}, bytes={describeBytes bytes}, endStream={endStream})"
+  | .trailers fields => s!"trailers({reprStr fields})"
+  | .end => "end"
+  | .error detail => s!"error({reprStr detail})"
+
+def checkBodylessReadsEq (label : String) (expected actual : Array BodylessBodyRead) : IO Bool :=
+  if expected == actual then do
+    reportPass label
+    pure true
+  else do
+    reportFailure label
+      s!"expected {reprStr (expected.map bodylessDescribeBodyRead)}, got {reprStr (actual.map bodylessDescribeBodyRead)}"
+    pure false
+
+def bodylessObservationOf (read : H2BodyRead) : BodylessBodyRead :=
+  match read with
+  | .piece offset bytes endStream => .piece offset bytes endStream
+  | .trailers trailers =>
+      .trailers (trailers.map fun (header : Http.Header) => (header.name, header.value))
+  | .end => .end
+  | .error detail => .error detail
+
+structure BodylessBodyRegisterState where
+  reads : Array (UInt32 × Array BodylessBodyRead) := #[]
+
+def bodylessRecordReads (register : Std.Mutex BodylessBodyRegisterState) (streamId : UInt32)
+    (reads : Array BodylessBodyRead) : IO Unit :=
+  register.atomically do
+    let before ← get
+    set { before with reads := before.reads.push (streamId, reads) }
+
+def bodylessSnapshotReads (register : Std.Mutex BodylessBodyRegisterState) :
+    IO (Array (UInt32 × Array BodylessBodyRead)) :=
+  register.atomically do pure (← get).reads
+
+def bodylessReadsFor (reads : Array (UInt32 × Array BodylessBodyRead)) (streamId : UInt32) :
+    Option (Array BodylessBodyRead) :=
+  reads.findSome? fun entry => if entry.1 == streamId then some entry.2 else none
+
+def bodylessFixedHeaders : IO (Array Http.Header) := do
+  match Http.Header.of? "Content-Length" (toString fixedBody.size) with
+  | .ok header => pure #[header]
+  | .error error => throw (IO.userError s!"invalid fixed response header: {reprStr error}")
+
+def bodylessExpectedHeadFrame (streamId : UInt32) (status : Nat) (headers : Array Http.Header)
+    (endStream : Bool := false) : Frame :=
+  let flags :=
+    if endStream then
+      Http.H2.Codec.Flags.union Http.H2.Codec.Flags.endHeaders Http.H2.Codec.Flags.endStream
+    else Http.H2.Codec.Flags.endHeaders
+  { frameType := .headers, flags := flags, streamId := streamId,
+    payload := Http.H2.Server.encodeResponseHead ({ code := status } : Http.Status) headers }
+
+def bodylessFixedResponseFrames (streamId : UInt32) : IO (Array Frame) := do
+  let headers ← bodylessFixedHeaders
+  pure #[bodylessExpectedHeadFrame streamId 200 headers false, dataFrame streamId fixedBody true]
+
+def bodylessPullBodyReads (reader : H2BodyReader) :
+    LeanIn.Task.EAsync IO.Error (ByteArray × Array BodylessBodyRead) := do
+  let mut bytes := ByteArray.empty
+  let mut reads : Array BodylessBodyRead := #[]
+  let mut done := false
+  while !done do
+    match ← reader.next with
+    | .piece offset chunk endStream => do
+        bytes := bytes ++ chunk
+        reads := reads.push (.piece offset chunk endStream)
+        if endStream then done := true
+    | .trailers trailers => do
+        reads := reads.push
+          (.trailers (trailers.map fun (header : Http.Header) => (header.name, header.value)))
+        done := true
+    | .end => do
+        reads := reads.push .end
+        done := true
+    | .error detail => do
+        reads := reads.push (.error detail)
+        done := true
+  pure (bytes, reads)
+
+def bodylessD5Request1 : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/cursor" }
+
+def bodylessD5Request3 : RequestSpec :=
+  { streamId := 3, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/fixed" }
+
+def bodylessD5Handler (register : Std.Mutex BodylessBodyRegisterState) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    if request.streamId == bodylessD5Request1.streamId then do
+      let r1 ← request.body.next
+      let r2 ← request.body.next
+      let r3 ← request.body.next
+      eio (bodylessRecordReads register request.streamId
+        #[bodylessObservationOf r1, bodylessObservationOf r2, bodylessObservationOf r3])
+    let response ← eio fixedResponse
+    pure response
+
+structure BodylessD5Observations where
+  firstFrame : Frame
+  secondFrame : Frame
+  responses : Array WireResponse
+  reads : Array (UInt32 × Array BodylessBodyRead)
+  frames : Array Frame
+
+def bodylessD5Client (register : Std.Mutex BodylessBodyRegisterState) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessD5Observations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[bodylessD5Request1.frame true]
+  peer.sendFrames #[bodylessD5Request3.frame true]
+  let responses ← readResponses peer #[1, 3]
+  let reads ← eio (bodylessSnapshotReads register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, responses := responses,
+      reads := reads, frames := frames }
+
+def runBodylessD5Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : BodylessBodyRegisterState)
+  match ← withH2Route 1 (bodylessD5Handler register) options (bodylessD5Client register) with
+  | .error error => do
+      reportFailure "H2D5 bodyless-mailbox-cursor: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkBodylessReadsEq
+        "H2D5 bodyless-mailbox-cursor: stream 1 handler observes .end on all three cursor pulls"
+        (#[BodylessBodyRead.end, BodylessBodyRead.end, BodylessBodyRead.end] : Array BodylessBodyRead)
+        ((bodylessReadsFor observed.reads 1).getD #[])) && ok
+      let expectedFrames ← bodylessFixedResponseFrames 1
+      ok := (← checkFramesEq
+        "H2D5 bodyless-mailbox-cursor: stream 1 response frames equal the fixed head and final DATA sequence"
+        expectedFrames (streamFramesFor observed.frames 1)) && ok
+      if observed.responses.size == 2 then do
+        ok := (← checkFixedResponse "H2D5 bodyless-mailbox-cursor stream 1"
+          observed.responses[0]!) && ok
+        ok := (← checkFixedResponse "H2D5 bodyless-mailbox-cursor follow-up stream 3"
+          observed.responses[1]!) && ok
+      else do
+        reportFailure "H2D5 bodyless-mailbox-cursor: both stream responses complete"
+          s!"expected 2 responses, got {observed.responses.size}"
+        ok := false
+      pure ok
+
+def runBodylessD5 : IO Bool :=
+  runStageChildRow "dispatch" "H2D5 bodyless-mailbox-cursor" "H2D5"
+
+def bodylessD5Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessD5Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2D5 bodyless-mailbox-cursor: stage crossing counts for request=1" path 1 4 3
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def runBodylessD6Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : SerializationRegisterState)
+  let gate1 ← Gate.new
+  let gate3 ← Gate.new
+  let entered ← Signal.new UInt32
+  match ← withH2Route 1 (serializationHandler register gate1 gate3 entered) options
+      (mailboxSerializationClient register gate1 gate3 entered) with
+  | .error error => do
+      reportFailure "H2D6 bodyless-mailbox-concurrency: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkSerializationFrames "H2D6 bodyless-mailbox-concurrency" options observed) && ok
+      ok := (← checkTrue
+        "H2D6 bodyless-mailbox-concurrency: both handlers start while both gates hold"
+        observed.gatesHeldWhileBothStarted) && ok
+      let startedWhileGated := observed.eventsWhileGated.filterMap fun event =>
+        match event with
+        | .started streamId => some streamId
+        | .completed _ => none
+      let completedWhileGated := observed.eventsWhileGated.filter fun event =>
+        match event with
+        | .completed _ => true
+        | .started _ => false
+      ok := (← checkEq
+        "H2D6 bodyless-mailbox-concurrency: both handlers started while both gates were held"
+        #[serializationRequest1.streamId, serializationRequest2.streamId]
+        (startedWhileGated.qsort (· < ·))) && ok
+      ok := (← checkEq
+        "H2D6 bodyless-mailbox-concurrency: no handler completed while both gates were held"
+        0 completedWhileGated.size) && ok
+      let completedIds := observed.events.filterMap fun event =>
+        match event with
+        | .started _ => none
+        | .completed streamId => some streamId
+      ok := (← checkEq
+        "H2D6 bodyless-mailbox-concurrency: both gated handlers completed after release"
+        #[serializationRequest1.streamId, serializationRequest2.streamId]
+        (completedIds.qsort (· < ·))) && ok
+      pure ok
+
+def runBodylessD6 : IO Bool :=
+  runStageChildRow "dispatch" "H2D6 bodyless-mailbox-concurrency" "H2D6"
+
+def bodylessD6Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessD6Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2D6 bodyless-mailbox-concurrency: stage crossing counts for request=1" path 1 4 3
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def bodylessD7EarlyRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/early" }
+
+def bodylessD7BodyRequest : RequestSpec :=
+  { streamId := 3, method := "POST", scheme := "http", authority := "h2.dispatch",
+    path := "/body" }
+
+def bodylessD7BodyData : ByteArray := "bodyful-data".toUTF8
+
+def bodylessD7TrailerPairs : Array (String × String) :=
+  #[("x-trailer", "early-body")]
+
+structure BodylessD7Entry where
+  streamId : UInt32
+  started : Bool := false
+  completed : Bool := false
+  observations : Array BodylessBodyRead := #[]
+
+structure BodylessD7RegisterState where
+  entries : Array BodylessD7Entry := #[]
+
+def bodylessD7Update (register : Std.Mutex BodylessD7RegisterState) (streamId : UInt32)
+    (f : BodylessD7Entry → BodylessD7Entry) : IO Unit :=
+  register.atomically do
+    let before ← get
+    let entries := before.entries.map fun entry =>
+      if entry.streamId == streamId then f entry else entry
+    set { before with entries := entries }
+
+def bodylessD7RecordStart (register : Std.Mutex BodylessD7RegisterState) (streamId : UInt32) :
+    IO Unit :=
+  register.atomically do
+    let before ← get
+    let entries :=
+      if before.entries.any fun entry => entry.streamId == streamId then before.entries
+      else before.entries.push { streamId := streamId, started := true }
+    let entries := entries.map fun entry =>
+      if entry.streamId == streamId then { entry with started := true } else entry
+    set { before with entries := entries }
+
+def bodylessD7RecordComplete (register : Std.Mutex BodylessD7RegisterState) (streamId : UInt32)
+    (observations : Array BodylessBodyRead) : IO Unit :=
+  bodylessD7Update register streamId fun entry =>
+    { entry with observations := observations, completed := true, started := true }
+
+def bodylessD7Snapshot (register : Std.Mutex BodylessD7RegisterState) : IO BodylessD7RegisterState :=
+  register.atomically do pure (← get)
+
+def bodylessD7Find (state : BodylessD7RegisterState) (streamId : UInt32) : Option BodylessD7Entry :=
+  state.entries.findSome? fun entry =>
+    if entry.streamId == streamId then some entry else none
+
+def bodylessD7Handler (register : Std.Mutex BodylessD7RegisterState)
+    (startedSignal : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    if request.streamId == bodylessD7BodyRequest.streamId then do
+      eio (bodylessD7RecordStart register request.streamId)
+      Signal.send startedSignal request.streamId
+      let (bytes, reads) ← bodylessPullBodyReads request.body
+      eio (bodylessD7RecordComplete register request.streamId reads)
+      pure (responseOf 200 bytes)
+    else do
+      let response ← eio fixedResponse
+      pure response
+
+structure BodylessD7Observations where
+  firstFrame : Frame
+  secondFrame : Frame
+  responseEarly : WireResponse
+  responseBody : WireResponse
+  startedStream : UInt32
+  registerWhileEarly : BodylessD7RegisterState
+  registerAfter : BodylessD7RegisterState
+  frames : Array Frame
+
+def bodylessD7Client (register : Std.Mutex BodylessD7RegisterState)
+    (startedSignal : Signal UInt32) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessD7Observations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[bodylessD7EarlyRequest.frame true, bodylessD7BodyRequest.frame false]
+  let responseEarly ← readResponse peer bodylessD7EarlyRequest.streamId
+  let startedStream ← Signal.await startedSignal
+  let registerWhileEarly ← eio (bodylessD7Snapshot register)
+  peer.sendFrames #[dataFrame bodylessD7BodyRequest.streamId bodylessD7BodyData false,
+    headersFrame bodylessD7BodyRequest.streamId
+      (bodylessD7TrailerPairs.map fun pair => headerField pair.1 pair.2) true]
+  let responseBody ← readResponse peer bodylessD7BodyRequest.streamId
+  let registerAfter ← eio (bodylessD7Snapshot register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, responseEarly := responseEarly,
+      responseBody := responseBody, startedStream := startedStream,
+      registerWhileEarly := registerWhileEarly, registerAfter := registerAfter,
+      frames := frames }
+
+def runBodylessD7Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : BodylessD7RegisterState)
+  let startedSignal ← Signal.new UInt32
+  match ← withH2Route 1 (bodylessD7Handler register startedSignal) options
+      (bodylessD7Client register startedSignal) with
+  | .error error => do
+      reportFailure "H2D7 bodyless-mailbox-early-response: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkEq
+        "H2D7 bodyless-mailbox-early-response: the bodyful stream handler started"
+        bodylessD7BodyRequest.streamId observed.startedStream) && ok
+      let whileBodyful := bodylessD7Find observed.registerWhileEarly bodylessD7BodyRequest.streamId
+      let earlyShape :=
+        match whileBodyful with
+        | some entry => entry.started && !entry.completed && entry.observations.isEmpty
+        | none => false
+      ok := (← checkTrue
+        "H2D7 bodyless-mailbox-early-response: the bodyful handler is started and incomplete while the bodyless response is complete"
+        earlyShape) && ok
+      ok := (← checkFixedResponse "H2D7 bodyless-mailbox-early-response stream 1"
+        observed.responseEarly) && ok
+      let expectedFrames ← bodylessFixedResponseFrames 1
+      ok := (← checkFramesEq
+        "H2D7 bodyless-mailbox-early-response: stream 1 response frames equal the fixed head and final DATA sequence"
+        expectedFrames (streamFramesFor observed.frames 1)) && ok
+      match bodylessD7Find observed.registerAfter bodylessD7BodyRequest.streamId with
+      | none => do
+          reportFailure
+            "H2D7 bodyless-mailbox-early-response: the bodyful stream observations are recorded"
+            "no register entry for stream 3"
+          ok := false
+      | some entry => do
+          ok := (← checkTrue
+            "H2D7 bodyless-mailbox-early-response: the bodyful handler completed after its body and trailers arrived"
+            (entry.started && entry.completed)) && ok
+          ok := (← checkBodylessReadsEq
+            "H2D7 bodyless-mailbox-early-response: the bodyful cursor observes the single piece and exact trailers"
+            (#[.piece 0 bodylessD7BodyData false,
+               .trailers bodylessD7TrailerPairs] : Array BodylessBodyRead)
+            entry.observations) && ok
+      ok := (← checkStatus "H2D7 bodyless-mailbox-early-response: stream 3 status"
+        200 observed.responseBody) && ok
+      ok := (← checkEqBytes "H2D7 bodyless-mailbox-early-response: stream 3 echo body"
+        bodylessD7BodyData observed.responseBody.body) && ok
+      pure ok
+
+def runBodylessD7 : IO Bool :=
+  runStageChildRow "dispatch" "H2D7 bodyless-mailbox-early-response" "H2D7"
+
+def bodylessD7Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessD7Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2D7 bodyless-mailbox-early-response: stage crossing counts for request=1" path 1 4 3
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+structure BodylessSingleObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  response : WireResponse
+  frames : Array Frame
+
+def bodylessSingleGetClient (request : RequestSpec) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessSingleObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[request.frame true]
+  let response ← readResponse peer request.streamId
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, response := response,
+      frames := frames }
+
+def bodylessD8RequestA : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/arm-a" }
+
+def bodylessD8RequestB : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/arm-b" }
+
+def bodylessD8BHandler : HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ _ => do
+    let headers ← eio bodylessFixedHeaders
+    pure { status := ({ code := 200 } : Http.Status), headers := headers,
+           body := some (Http.BodySource.ofBytes fixedBody) }
+
+structure BodylessD8ArmResult where
+  ok : Bool
+  frames : Array Frame := #[]
+  response : WireResponse := default
+
+def runBodylessD8ArmA (dumpPath : String) : IO BodylessD8ArmResult := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  removeStageDump dumpPath
+  match ← withH2Route 1 fixedHandler options (bodylessSingleGetClient bodylessD8RequestA) with
+  | .error error => do
+      reportFailure "H2D8 bodyless-mailbox-crossing-counts Arm A: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure { ok := false }
+  | .ok observed => do
+      let mut ok := true
+      let expected ← bodylessFixedResponseFrames 1
+      let frames := streamFramesFor observed.frames 1
+      ok := (← checkFramesEq
+        "H2D8 Arm A: response frames equal the fixed head and final DATA sequence"
+        expected frames) && ok
+      ok := (← checkFixedResponse "H2D8 Arm A" observed.response) && ok
+      let stageOk ← checkStageCounts
+        "H2D8 Arm A: stage crossing counts for request=1" dumpPath 1 4 3
+      removeStageDump dumpPath
+      pure { ok := ok && stageOk, frames := frames, response := observed.response }
+
+def runBodylessD8ArmB (dumpPath : String) (armA : BodylessD8ArmResult) : IO BodylessD8ArmResult := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  removeStageDump dumpPath
+  match ← withH2Route 1 bodylessD8BHandler options (bodylessSingleGetClient bodylessD8RequestB) with
+  | .error error => do
+      reportFailure "H2D8 bodyless-mailbox-crossing-counts Arm B: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure { ok := false }
+  | .ok observed => do
+      let mut ok := true
+      let frames := streamFramesFor observed.frames 1
+      ok := (← checkFramesEq
+        "H2D8 Arm B: response frames equal Arm A's exact fixed response frames"
+        armA.frames frames) && ok
+      ok := (← checkEq
+        "H2D8 Arm B: parsed status equals Arm A's"
+        armA.response.status observed.response.status) && ok
+      ok := (← checkEqBytes
+        "H2D8 Arm B: parsed body equals Arm A's"
+        armA.response.body observed.response.body) && ok
+      ok := (← checkStatus "H2D8 Arm B: status 200" 200 observed.response) && ok
+      ok := (← checkEqBytes "H2D8 Arm B: body equals fixedBody"
+        fixedBody observed.response.body) && ok
+      let stageOk ← checkStageCounts
+        "H2D8 Arm B: stage crossing counts for request=1" dumpPath 1 1 1
+      removeStageDump dumpPath
+      pure { ok := ok && stageOk, frames := frames, response := observed.response }
+
+def bodylessD8CRequest : RequestSpec :=
+  { streamId := 1, method := "POST", scheme := "http", authority := "h2.dispatch",
+    path := "/bodyful-control" }
+
+def bodylessD8CSeg1 : ByteArray := "control-alpha-".toUTF8
+def bodylessD8CSeg2 : ByteArray := "control-bravo-".toUTF8
+def bodylessD8CSeg3 : ByteArray := "control-charlie".toUTF8
+def bodylessD8CFullBody : ByteArray := bodylessD8CSeg1 ++ bodylessD8CSeg2 ++ bodylessD8CSeg3
+def bodylessD8CTrailerPairs : Array (String × String) :=
+  #[("x-trailer", "control-done"), ("x-extra", "value")]
+
+def bodylessD8CDataFrames : Array Frame :=
+  #[dataFrame 1 bodylessD8CSeg1 false (some 3),
+    dataFrame 1 bodylessD8CSeg2 false none,
+    dataFrame 1 bodylessD8CSeg3 false (some 1)]
+
+def bodylessD8CTrailersFrame : Frame :=
+  headersFrame 1 (bodylessD8CTrailerPairs.map fun pair => headerField pair.1 pair.2) true
+
+def bodylessD8CHandler (register : Std.Mutex BodylessBodyRegisterState) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    let (bytes, reads) ← bodylessPullBodyReads request.body
+    eio (bodylessRecordReads register request.streamId reads)
+    pure (responseOf 200 bytes)
+
+structure BodylessD8CObservations where
+  response : WireResponse
+  reads : Array (UInt32 × Array BodylessBodyRead)
+  frames : Array Frame
+
+def bodylessD8CClient (register : Std.Mutex BodylessBodyRegisterState) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessD8CObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames (#[bodylessD8CRequest.frame false] ++ bodylessD8CDataFrames ++ #[bodylessD8CTrailersFrame])
+  let response ← readResponse peer bodylessD8CRequest.streamId
+  let reads ← eio (bodylessSnapshotReads register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure { response := response, reads := reads, frames := frames }
+
+def runBodylessD8ArmC (dumpPath : String) : IO BodylessD8ArmResult := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : BodylessBodyRegisterState)
+  removeStageDump dumpPath
+  match ← withH2Route 1 (bodylessD8CHandler register) options (bodylessD8CClient register) with
+  | .error error => do
+      reportFailure "H2D8 bodyless-mailbox-crossing-counts Arm C: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure { ok := false }
+  | .ok observed => do
+      let mut ok := true
+      let expectedReads : Array BodylessBodyRead :=
+        #[.piece 0 bodylessD8CSeg1 false,
+          .piece bodylessD8CSeg1.size bodylessD8CSeg2 false,
+          .piece (bodylessD8CSeg1.size + bodylessD8CSeg2.size) bodylessD8CSeg3 false,
+          .trailers bodylessD8CTrailerPairs]
+      ok := (← checkBodylessReadsEq
+        "H2D8 Arm C: bodyful cursor records contiguous pieces with padding stripped and exact trailers"
+        expectedReads ((bodylessReadsFor observed.reads 1).getD #[])) && ok
+      ok := (← checkStatus "H2D8 Arm C: response status" 200 observed.response) && ok
+      ok := (← checkEqBytes "H2D8 Arm C: response echo body"
+        bodylessD8CFullBody observed.response.body) && ok
+      let stageOk ← checkStageMinimum
+        "H2D8 Arm C: bodyful mailbox stage crossings are observed for request=1" dumpPath 1
+      removeStageDump dumpPath
+      pure { ok := ok && stageOk, frames := streamFramesFor observed.frames 1,
+             response := observed.response }
+
+def runBodylessD8 : IO Bool :=
+  runStageChildRow "dispatch" "H2D8 bodyless-mailbox-crossing-counts-and-bodyful-control" "H2D8"
+
+def bodylessD8Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  match dumpPath with
+  | "" => pure false
+  | path => do
+      let armA ← runBodylessD8ArmA path
+      let armB ← runBodylessD8ArmB path armA
+      let armC ← runBodylessD8ArmC path
+      pure (armA.ok && armB.ok && armC.ok)
+
+def runStageChild (rowId : String) : IO Bool := do
+  match rowId with
+  | "H2D5" => bodylessD5Child
+  | "H2D6" => bodylessD6Child
+  | "H2D7" => bodylessD7Child
+  | "H2D8" => bodylessD8Child
+  | other => do
+      reportFailure s!"bodyless diagnostic child: known row {other}"
+        "the H2_STAGE_CHILD_ROW value names no bodyless row"
+      pure false
+
 /-! ## Contract run -/
 
 def run : IO Bool := do
@@ -619,15 +1311,22 @@ def run : IO Bool := do
   let serializationInline ← runInlineSerialization
   let bufferedBody ← runPin3
   let inlineFailure ← runPin4
+  let bodylessCursor ← runBodylessD5
+  let bodylessConcurrency ← runBodylessD6
+  let bodylessEarly ← runBodylessD7
+  let bodylessCrossings ← runBodylessD8
   pure (sameFixedBody && serializationMailbox && serializationInline && bufferedBody
-    && inlineFailure)
+    && inlineFailure && bodylessCursor && bodylessConcurrency && bodylessEarly
+    && bodylessCrossings)
 
 end H2DispatchContract
 
 open H2DispatchContract
 
 def main : IO UInt32 := do
-  let passed ← run
+  let passed ← match ← IO.getEnv bodylessStageChildVariable with
+    | some rowId => runStageChild rowId
+    | none => run
   if passed then do
     IO.println "H2D dispatch contract: all assertions passed"
     pure 0

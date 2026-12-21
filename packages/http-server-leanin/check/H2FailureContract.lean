@@ -41,7 +41,9 @@
 
   Why: a failure before any response byte must end only its stream visibly, a connection-level
   refusal must announce itself with GOAWAY and surface every stream outcome, and a full mailbox
-  under backpressure must still deliver every piece and the trailing block without loss.
+  under backpressure must still deliver every piece and the trailing block without loss. Bodyless
+  mailbox streams keep the typed stream failure, connection-refusal `failAll`, and peer-close
+  callback rows while using the direct worker with no mailbox or drain crossings.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-failure-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract'
@@ -809,18 +811,435 @@ def runScenario3 : IO Bool := do
         (("stalled-complete:" ++ scenario3StalledPath).toUTF8) observed.responseStalled) && ok
       pure ok
 
+/-! ## Bodyless failure rows and stage child diagnostic -/
+
+def bodylessStageChildVariable : String := "H2_STAGE_CHILD_ROW"
+def bodylessStageDumpVariable : String := "H2_STAGE_CHILD_DUMP"
+
+structure StageCounts where
+  requestId : Nat
+  streamId : Nat
+  spawns : Nat
+  channel : Nat
+
+def stageNatField (token pre : String) : Option Nat :=
+  if token.startsWith pre then
+    (token.drop pre.length).toString.toNat?
+  else
+    none
+
+def parseStageCounts (content : String) (requestId : Nat) : Option StageCounts := do
+  let target := s!"request={requestId}"
+  let tokens ← (content.splitOn "\n").findSome? fun line =>
+    let tokens := (line.splitOn " ").filter fun token => !token.isEmpty
+    if tokens.head? == some "h2-stage" && tokens.contains target then some tokens else none
+  let streamId ← tokens.findSome? fun token => stageNatField token "stream="
+  let spawns ← tokens.findSome? fun token => stageNatField token "spawns="
+  let channel ← tokens.findSome? fun token => stageNatField token "channel="
+  pure { requestId := requestId, streamId := streamId, spawns := spawns, channel := channel }
+
+def removeStageDump (path : String) : IO Unit := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    try IO.FS.removeFile file catch _ => pure ()
+
+def readStageCounts (path : String) (requestId : Nat) : IO (Option StageCounts) := do
+  let file : System.FilePath := path
+  if ← file.pathExists then do
+    let content ← IO.FS.readFile file
+    pure (parseStageCounts content requestId)
+  else
+    pure none
+
+def checkStageCounts (label : String) (path : String) (requestId : Nat)
+    (expectedSpawns expectedChannel : Nat) : IO Bool := do
+  match ← readStageCounts path requestId with
+  | none => do
+      reportFailure label
+        s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed no h2-stage request={requestId} record in {path}"
+      pure false
+  | some counts =>
+      if counts.spawns == expectedSpawns && counts.channel == expectedChannel then do
+        reportPass s!"{label}: observed spawns={counts.spawns} channel={counts.channel}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed spawns={counts.spawns} channel={counts.channel}"
+        pure false
+
+def stageDumpPath (contract rowId : String) : IO String := do
+  let pid ← IO.Process.getPID
+  pure s!"/tmp/h2-stage-child-{contract}-{rowId}-{pid}.dump"
+
+def runStageChildRow (contract label rowId : String) : IO Bool := do
+  let dumpPath ← stageDumpPath contract rowId
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some rowId), ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def getStageDumpPath : IO String := do
+  match ← IO.getEnv bodylessStageDumpVariable with
+  | some path => pure path
+  | none => do
+      reportFailure "bodyless diagnostic child: the stage dump path is present"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure ""
+
+def bodylessCleanCloseDetail : String :=
+  reprStr ((Http.H2.Server.ServerError.transport Http.H2.TransportError.closed) :
+    Http.H2.Server.ServerError)
+
+def bodylessStateAfterFrames (state : Http.H2.Server.State) (frames : List Frame) :
+    Http.H2.Server.State :=
+  match frames with
+  | [] => state
+  | frame :: rest =>
+      match Http.H2.Server.step state (.frame frame) with
+      | .ok (next, _) => bodylessStateAfterFrames next rest
+      | .error _ => state
+
+def bodylessFailureMessage : String :=
+  "bodyless handler failure before any response byte"
+
+def bodylessFailureError : IO.Error := IO.userError bodylessFailureMessage
+
+def bodylessFailRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.failure",
+    path := "/bodyless-fails" }
+
+def bodylessOkRequest : RequestSpec :=
+  { streamId := 3, method := "GET", scheme := "http", authority := "h2.failure",
+    path := "/bodyless-ok" }
+
+def bodylessOkBody : ByteArray := "bodyless-sibling-ok".toUTF8
+
+def bodylessFailureHandler (register : Std.Mutex Scenario1RegisterState) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    eio (s1RecordStart register request.streamId request.head.path)
+    if request.streamId == bodylessFailRequest.streamId then
+      throw bodylessFailureError
+    else do
+      eio (s1RecordComplete register request.streamId)
+      pure (responseOf 200 bodylessOkBody)
+
+structure BodylessF4Observations where
+  firstFrame : Frame
+  secondFrame : Frame
+  failureFrame : Frame
+  responseSibling : WireResponse
+  register : Scenario1RegisterState
+  failures : Array FailureObservation
+  frames : Array Frame
+
+def bodylessF4Client (register : Std.Mutex Scenario1RegisterState)
+    (failuresRegister : Std.Mutex (Array FailureObservation)) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessF4Observations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[bodylessFailRequest.frame true]
+  let failureFrame ← peer.nextFrame
+  peer.sendFrames #[bodylessOkRequest.frame true]
+  let responseSibling ← readResponse peer bodylessOkRequest.streamId
+  let failures ← eio (snapshotFailures failuresRegister)
+  let register ← eio (s1Snapshot register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, failureFrame := failureFrame,
+      responseSibling := responseSibling, register := register, failures := failures,
+      frames := frames }
+
+def runBodylessF4Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : Scenario1RegisterState)
+  let failuresRegister ← Std.Mutex.new (#[] : Array FailureObservation)
+  match ← withH2RouteObservingFailures 1 (bodylessFailureHandler register)
+      failuresRegister options (bodylessF4Client register failuresRegister) with
+  | .error error => do
+      reportFailure "H2F4 bodyless-typed-handler-failure: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        "H2F4 bodyless-typed-handler-failure: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        "H2F4 bodyless-typed-handler-failure: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      let stream1Frames := streamFramesFor observed.frames bodylessFailRequest.streamId
+      ok := (← checkFramesEq
+        "H2F4 bodyless-typed-handler-failure: the failed stream's only wire frame is RST_STREAM carrying INTERNAL_ERROR"
+        #[rstStreamFrame bodylessFailRequest.streamId rfcInternalErrorCode] stream1Frames) && ok
+      let responseFrames := stream1Frames.filter fun frame =>
+        frame.frameType == .headers || frame.frameType == .data
+      ok := (← checkEq
+        "H2F4 bodyless-typed-handler-failure: no HEADERS or DATA response bytes are written for the failed stream"
+        0 responseFrames.size) && ok
+      let startedIds := (observed.register.entries.filter fun entry => entry.started)
+        |>.map fun entry => entry.streamId
+      let completedIds := (observed.register.entries.filter fun entry => entry.completed)
+        |>.map fun entry => entry.streamId
+      ok := (← checkEq
+        "H2F4 bodyless-typed-handler-failure: the failed handler and sibling handler started"
+        (#[1, 3] : Array UInt32) (startedIds.qsort (· < ·))) && ok
+      ok := (← checkEq
+        "H2F4 bodyless-typed-handler-failure: only the sibling handler completed"
+        (#[3] : Array UInt32) (completedIds.qsort (· < ·))) && ok
+      ok := (← checkEq
+        "H2F4 bodyless-typed-handler-failure: the pre-close failure register holds exactly the stream-scoped failure"
+        (#[FailureObservation.stream bodylessFailRequest.streamId
+            (toString bodylessFailureError)] : Array FailureObservation)
+        observed.failures) && ok
+      ok := (← checkStatus "H2F4 bodyless-typed-handler-failure: sibling status"
+        200 observed.responseSibling) && ok
+      ok := (← checkEqBytes "H2F4 bodyless-typed-handler-failure: sibling body"
+        bodylessOkBody observed.responseSibling.body) && ok
+      pure ok
+
+def runBodylessF4 : IO Bool :=
+  runStageChildRow "failure" "H2F4 bodyless-typed-handler-failure" "H2F4"
+
+def bodylessF4Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessF4Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2F4 bodyless-typed-handler-failure: stage crossing counts for request=1" path 1 1 1
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def F5BodylessRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.failure",
+    path := "/active-bodyless" }
+
+def F5BodyfulRequest : RequestSpec :=
+  { streamId := 3, method := "POST", scheme := "http", authority := "h2.failure",
+    path := "/active-bodyful" }
+
+def bodylessF5Handler (register : Std.Mutex Scenario1RegisterState) (gate : Gate)
+    (startedSignal : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    eio (s1RecordStart register request.streamId request.head.path)
+    if request.streamId == F5BodylessRequest.streamId then
+      Signal.send startedSignal request.streamId
+    Gate.wait gate
+    pure (responseOf 200 "gated".toUTF8)
+
+def bodylessF5Client (gate : Gate) (startedSignal : Signal UInt32)
+    (failuresRegister : Std.Mutex (Array FailureObservation))
+    (overflowFrames : Array Frame) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ConnectionFailureObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[F5BodylessRequest.frame true, F5BodyfulRequest.frame false]
+  let _started ← Signal.await startedSignal
+  peer.sendFrames overflowFrames
+  let frames ← drainAllFrames peer #[]
+  let failures ← eio (snapshotFailures failuresRegister)
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, frames := frames,
+      failures := failures }
+
+def runBodylessF5Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := {}
+  let gate ← Gate.new
+  let register ← Std.Mutex.new ({} : Scenario1RegisterState)
+  let startedSignal ← Signal.new UInt32
+  let failuresRegister ← Std.Mutex.new (#[] : Array FailureObservation)
+  let overflowFrames := overflowingDataFrames options.serverSettings.initialWindowSize
+    options.serverSettings.maxFrameSize F5BodyfulRequest.streamId
+  let requestFrames :=
+    #[F5BodylessRequest.frame true, F5BodyfulRequest.frame false] ++ overflowFrames
+  let outcome ← withH2RouteObservingFailures 1
+    (bodylessF5Handler register gate startedSignal) failuresRegister options
+    (bodylessF5Client gate startedSignal failuresRegister overflowFrames)
+  Gate.release gate
+  match outcome with
+  | .error error => do
+      reportFailure "H2F5 bodyless-connection-refusal-failall: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkConnectionRefusal "H2F5 bodyless-connection-refusal-failall" options
+        #[F5BodylessRequest.streamId, F5BodyfulRequest.streamId] requestFrames observed) && ok
+      let registerState ← s1Snapshot register
+      let stream1Started := registerState.entries.any fun entry =>
+        entry.streamId == F5BodylessRequest.streamId && entry.started
+      ok := (← checkTrue
+        "H2F5 bodyless-connection-refusal-failall: the bodyless stream 1 handler started"
+        stream1Started) && ok
+      pure ok
+
+def runBodylessF5 : IO Bool :=
+  runStageChildRow "failure" "H2F5 bodyless-connection-refusal-failall" "H2F5"
+
+def bodylessF5Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessF5Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2F5 bodyless-connection-refusal-failall: stage crossing counts for request=1" path 1 1 0
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def bodylessF6Request : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.failure",
+    path := "/peer-close-bodyless" }
+
+def bodylessF6Handler (register : Std.Mutex Scenario1RegisterState) (gate : Gate)
+    (startedSignal : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    eio (s1RecordStart register request.streamId request.head.path)
+    Signal.send startedSignal request.streamId
+    Gate.wait gate
+    pure (responseOf 200 "late-bodyless".toUTF8)
+
+structure BodylessF6Observations where
+  firstFrame : Frame
+  secondFrame : Frame
+  startedStream : UInt32
+  frames : Array Frame
+
+def bodylessF6Client (startedSignal : Signal UInt32) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessF6Observations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[bodylessF6Request.frame true]
+  let startedStream ← Signal.await startedSignal
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, startedStream := startedStream,
+      frames := frames }
+
+def runBodylessF6Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := {}
+  let register ← Std.Mutex.new ({} : Scenario1RegisterState)
+  let gate ← Gate.new
+  let startedSignal ← Signal.new UInt32
+  let failuresRegister ← Std.Mutex.new (#[] : Array FailureObservation)
+  let outcome ← withH2RouteObservingFailures 1
+    (bodylessF6Handler register gate startedSignal) failuresRegister options
+    (bodylessF6Client startedSignal)
+  Gate.release gate
+  let failures ← snapshotFailures failuresRegister
+  match outcome with
+  | .error error => do
+      reportFailure "H2F6 bodyless-peer-close-failall: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      let error : Http.H2.Server.ServerError := .transport .closed
+      let initialState := Http.H2.Server.initialState options.serverSettings
+        ({} : Http.H2.Server.ClientSettings)
+      let stateBefore := bodylessStateAfterFrames initialState [bodylessF6Request.frame true]
+      let (_, outcomes) := Http.H2.Server.failAll stateBefore error
+      let expectedStreamFailures := outcomes.filterMap fun entry =>
+        match entry.2 with
+        | .error streamError =>
+            some (FailureObservation.stream entry.1 (reprStr streamError))
+        | .ok () => none
+      ok := (← checkEq
+        "H2F6 bodyless-peer-close-failall: the callback receives one stream-scoped transport-closed outcome for stream 1"
+        expectedStreamFailures (streamFailuresOf failures)) && ok
+      ok := (← checkEq
+        "H2F6 bodyless-peer-close-failall: the callback receives one connection-scoped transport-closed failure"
+        (#[FailureObservation.connection bodylessCleanCloseDetail] : Array FailureObservation)
+        (connectionFailuresOf failures)) && ok
+      ok := (← checkEq
+        "H2F6 bodyless-peer-close-failall: the callback observes every failure exactly once and nothing else"
+        (expectedStreamFailures.size + 1) failures.size) && ok
+      ok := (← checkEq
+        "H2F6 bodyless-peer-close-failall: stream 1 handler started"
+        bodylessF6Request.streamId observed.startedStream) && ok
+      let responseFrames := (streamFramesFor observed.frames bodylessF6Request.streamId).filter
+        fun frame => frame.frameType == .headers || frame.frameType == .data
+      ok := (← checkEq
+        "H2F6 bodyless-peer-close-failall: no stream 1 response frames were written before close"
+        0 responseFrames.size) && ok
+      let registerState ← s1Snapshot register
+      let stream1Started := registerState.entries.any fun entry =>
+        entry.streamId == bodylessF6Request.streamId && entry.started
+      ok := (← checkTrue
+        "H2F6 bodyless-peer-close-failall: the stream 1 register records the handler start"
+        stream1Started) && ok
+      pure ok
+
+def runBodylessF6 : IO Bool :=
+  runStageChildRow "failure" "H2F6 bodyless-peer-close-failall" "H2F6"
+
+def bodylessF6Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessF6Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2F6 bodyless-peer-close-failall: stage crossing counts for request=1" path 1 1 0
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def runStageChild (rowId : String) : IO Bool := do
+  match rowId with
+  | "H2F4" => bodylessF4Child
+  | "H2F5" => bodylessF5Child
+  | "H2F6" => bodylessF6Child
+  | other => do
+      reportFailure s!"bodyless diagnostic child: known row {other}"
+        "the H2_STAGE_CHILD_ROW value names no bodyless row"
+      pure false
+
 def run : IO Bool := do
   let streamLocal ← runScenario1
   let connectionLevel ← runScenario2
   let backpressure ← runScenario3
-  pure (streamLocal && connectionLevel && backpressure)
+  let bodylessTypedFailure ← runBodylessF4
+  let bodylessConnectionRefusal ← runBodylessF5
+  let bodylessPeerClose ← runBodylessF6
+  pure (streamLocal && connectionLevel && backpressure && bodylessTypedFailure
+    && bodylessConnectionRefusal && bodylessPeerClose)
 
 end H2FailureContract
 
 open H2FailureContract
 
 def main : IO UInt32 := do
-  let passed ← run
+  let passed ← match ← IO.getEnv bodylessStageChildVariable with
+    | some rowId => runStageChild rowId
+    | none => run
   if passed then do
     IO.println "H2C5 failure contract: all assertions passed"
     pure 0

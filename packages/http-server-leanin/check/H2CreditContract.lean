@@ -24,6 +24,8 @@
 
   Why: a stalled stream worker must withhold that stream's receive credit instead of blocking the
   owner lane, so a sibling stream can complete while the stalled stream's credit stays withheld.
+  A bodyless sibling completes through the direct worker outside the bodyful mailbox while the
+  bodyful stream's credit stays withheld, then releases its exact request credit after the gate.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-credit-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-credit-contract'
@@ -351,12 +353,309 @@ def run : IO Bool := do
         bodyMatches) && ok
       pure ok
 
+/-! ## Bodyless sibling credit row and stage child diagnostic -/
+
+def bodylessStageChildVariable : String := "H2_STAGE_CHILD_ROW"
+def bodylessStageDumpVariable : String := "H2_STAGE_CHILD_DUMP"
+
+structure StageCounts where
+  requestId : Nat
+  streamId : Nat
+  spawns : Nat
+  channel : Nat
+
+def stageNatField (token pre : String) : Option Nat :=
+  if token.startsWith pre then
+    (token.drop pre.length).toString.toNat?
+  else
+    none
+
+def parseStageCounts (content : String) (requestId : Nat) : Option StageCounts := do
+  let target := s!"request={requestId}"
+  let tokens ← (content.splitOn "\n").findSome? fun line =>
+    let tokens := (line.splitOn " ").filter fun token => !token.isEmpty
+    if tokens.head? == some "h2-stage" && tokens.contains target then some tokens else none
+  let streamId ← tokens.findSome? fun token => stageNatField token "stream="
+  let spawns ← tokens.findSome? fun token => stageNatField token "spawns="
+  let channel ← tokens.findSome? fun token => stageNatField token "channel="
+  pure { requestId := requestId, streamId := streamId, spawns := spawns, channel := channel }
+
+def removeStageDump (path : String) : IO Unit := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    try IO.FS.removeFile file catch _ => pure ()
+
+def readStageCounts (path : String) (requestId : Nat) : IO (Option StageCounts) := do
+  let file : System.FilePath := path
+  if ← file.pathExists then do
+    let content ← IO.FS.readFile file
+    pure (parseStageCounts content requestId)
+  else
+    pure none
+
+def checkStageCounts (label : String) (path : String) (requestId : Nat)
+    (expectedSpawns expectedChannel : Nat) : IO Bool := do
+  match ← readStageCounts path requestId with
+  | none => do
+      reportFailure label
+        s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed no h2-stage request={requestId} record in {path}"
+      pure false
+  | some counts =>
+      if counts.spawns == expectedSpawns && counts.channel == expectedChannel then do
+        reportPass s!"{label}: observed spawns={counts.spawns} channel={counts.channel}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed spawns={counts.spawns} channel={counts.channel}"
+        pure false
+
+def stageDumpPath (contract rowId : String) : IO String := do
+  let pid ← IO.Process.getPID
+  pure s!"/tmp/h2-stage-child-{contract}-{rowId}-{pid}.dump"
+
+def runStageChildRow (contract label rowId : String) : IO Bool := do
+  let dumpPath ← stageDumpPath contract rowId
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some rowId), ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def getStageDumpPath : IO String := do
+  match ← IO.getEnv bodylessStageDumpVariable with
+  | some path => pure path
+  | none => do
+      reportFailure "bodyless diagnostic child: the stage dump path is present"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure ""
+
+def bodylessSiblingRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.credit",
+    path := "/bodyless-sibling" }
+
+def bodylessGatedRequest : RequestSpec :=
+  { streamId := 3, method := "POST", scheme := "http", authority := "h2.credit",
+    path := "/gated" }
+
+def bodylessSiblingBody : ByteArray := "bodyless-sibling".toUTF8
+
+def bodylessBuildFilledWindowFrames (streamId : UInt32) (window maxFrame : Nat) : Array Frame :=
+  Id.run do
+    let mut frames : Array Frame := #[]
+    let mut remaining := window
+    let mut index := 0
+    while remaining > 0 do
+      let chunk := min maxFrame remaining
+      let last := chunk == remaining
+      if index == 0 && chunk >= 4 then
+        let pad := 2
+        let appSize := chunk - 1 - pad
+        frames := frames.push (dataFrame streamId (bytesOfSize appSize index) last (some pad))
+      else
+        frames := frames.push (dataFrame streamId (bytesOfSize chunk index) last none)
+      remaining := remaining - chunk
+      index := index + 1
+    return frames
+
+def bodylessK1Handler (register : Std.Mutex RegisterState) (gate : Gate)
+    (gateEntered : Signal UInt32) : HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    if request.streamId == bodylessGatedRequest.streamId then do
+      eio (recordStart register request.streamId)
+      Signal.send gateEntered request.streamId
+      Gate.wait gate
+      let (bytes, pieces) ← pullAllBody request.body
+      eio (recordBody register request.streamId bytes pieces)
+      eio (recordComplete register request.streamId)
+      pure (responseOf 200 ("gated-complete:" ++ request.head.path).toUTF8)
+    else do
+      eio (recordStart register request.streamId)
+      eio (recordComplete register request.streamId)
+      pure (responseOf 200 bodylessSiblingBody)
+
+structure BodylessK1Observations where
+  firstFrame : Frame
+  secondFrame : Frame
+  gateStartedStream : UInt32
+  response1 : WireResponse
+  framesWhileGated : Array Frame
+  registerWhileGated : RegisterState
+  gateReleasedWhileGated : Bool
+  response3 : WireResponse
+  framesAfterRelease : Array Frame
+  registerAfter : RegisterState
+  expectedWire : Nat
+  expectedApp : ByteArray
+  expectedPieces : Nat
+
+def bodylessK1Client (options : HttpServerLeanin.H2Options) (register : Std.Mutex RegisterState)
+    (gate : Gate) (gateEntered : Signal UInt32) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessK1Observations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  let dataFrames := bodylessBuildFilledWindowFrames bodylessGatedRequest.streamId
+    options.serverSettings.initialWindowSize options.serverSettings.maxFrameSize
+  let expectedApp ← match expectedApplicationBytes dataFrames with
+    | .ok bytes => pure bytes
+    | .error message => throw (.userError message)
+  peer.sendFrames (#[bodylessSiblingRequest.frame true, bodylessGatedRequest.frame false]
+    ++ dataFrames)
+  let gateStartedStream ← Signal.await gateEntered
+  let response1 ← readResponse peer bodylessSiblingRequest.streamId
+  let framesWhileGated ← eio peer.log.get
+  let registerWhileGated ← eio (snapshotRegister register)
+  let gateReleasedWhileGated ← eio (Gate.isReleased gate)
+  let indexBeforeRelease ← PeerClient.logSize peer
+  eio (Gate.release gate)
+  let response3 ← readResponse peer bodylessGatedRequest.streamId
+  let framesAfterRelease ← peer.framesSentSince indexBeforeRelease
+  let registerAfter ← eio (snapshotRegister register)
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      gateStartedStream := gateStartedStream, response1 := response1,
+      framesWhileGated := framesWhileGated, registerWhileGated := registerWhileGated,
+      gateReleasedWhileGated := gateReleasedWhileGated, response3 := response3,
+      framesAfterRelease := framesAfterRelease, registerAfter := registerAfter,
+      expectedWire := expectedWirePayload dataFrames, expectedApp := expectedApp,
+      expectedPieces := expectedPieceCount dataFrames }
+
+def runBodylessK1Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : RegisterState)
+  let gate ← Gate.new
+  let gateEntered ← Signal.new UInt32
+  match ← withH2Route 1 (bodylessK1Handler register gate gateEntered) options
+      (bodylessK1Client options register gate gateEntered) with
+  | .error error => do
+      reportFailure "H2K1 bodyless-sibling-bodyful-credit-withheld: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: the bodyful stream 3 handler reached the gate"
+        bodylessGatedRequest.streamId observed.gateStartedStream) && ok
+      ok := (← checkTrue
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: the gate remained held while the bodyless sibling completed"
+        (!observed.gateReleasedWhileGated)) && ok
+      let whileEntry := findEntry observed.registerWhileGated bodylessGatedRequest.streamId
+      let stream3Stalled :=
+        match whileEntry with
+        | some entry => entry.started && !entry.completed && entry.bodyPieces == 0
+            && entry.bodyBytes.isEmpty
+        | none => false
+      ok := (← checkTrue
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: stream 3 handler is started, incomplete and reports no body consumption while gated"
+        stream3Stalled) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: no stream 3 frames are written while the gate holds"
+        0 (streamFramesFor observed.framesWhileGated bodylessGatedRequest.streamId).size) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: no stream 3 WINDOW_UPDATE is written while the gate holds"
+        0 (windowUpdatesFor observed.framesWhileGated bodylessGatedRequest.streamId).size) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: no stream 1 WINDOW_UPDATE is written while the gate holds"
+        0 (windowUpdatesFor observed.framesWhileGated bodylessSiblingRequest.streamId).size) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: no connection-level WINDOW_UPDATE is written while the gate holds"
+        0 ((observed.framesWhileGated.filter fun frame =>
+          frame.frameType == .windowUpdate && frame.streamId == 0).size)) && ok
+      ok := (← checkStatus
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: bodyless sibling status"
+        200 observed.response1) && ok
+      ok := (← checkBody
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: bodyless sibling body"
+        bodylessSiblingBody observed.response1) && ok
+      let updatesAfter := windowUpdatesFor observed.framesAfterRelease bodylessGatedRequest.streamId
+      ok := (← checkTrue
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: after release the stream 3 WINDOW_UPDATE is observed"
+        (!updatesAfter.isEmpty)) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: stream 3 WINDOW_UPDATE increments total the constructed wire payload"
+        observed.expectedWire
+        (totalWindowUpdateIncrement observed.framesAfterRelease bodylessGatedRequest.streamId)) && ok
+      ok := (← checkEq
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: connection-level WINDOW_UPDATE increments match the same consumed credit"
+        observed.expectedWire
+        (totalWindowUpdateIncrement observed.framesAfterRelease 0)) && ok
+      ok := (← checkStatus
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: gated stream status"
+        200 observed.response3) && ok
+      ok := (← checkBody
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: gated stream response body"
+        (("gated-complete:" ++ bodylessGatedRequest.path).toUTF8) observed.response3) && ok
+      let afterEntry := findEntry observed.registerAfter bodylessGatedRequest.streamId
+      let stream3Done :=
+        match afterEntry with
+        | some entry => entry.completed
+        | none => false
+      ok := (← checkTrue
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: after release the stream 3 handler completes"
+        stream3Done) && ok
+      let bodyMatches :=
+        match afterEntry with
+        | some entry => entry.bodyBytes == observed.expectedApp
+            && entry.bodyPieces == observed.expectedPieces
+        | none => false
+      ok := (← checkTrue
+        "H2K1 bodyless-sibling-bodyful-credit-withheld: the stream 3 handler receives the exact application octets in the constructed pieces"
+        bodyMatches) && ok
+      pure ok
+
+def runBodylessK1 : IO Bool :=
+  runStageChildRow "credit" "H2K1 bodyless-sibling-bodyful-credit-withheld" "H2K1"
+
+def bodylessK1Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessK1Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2K1 bodyless-sibling-bodyful-credit-withheld: stage crossing counts for request=1" path 1 4 3
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def runStageChild (rowId : String) : IO Bool := do
+  match rowId with
+  | "H2K1" => bodylessK1Child
+  | other => do
+      reportFailure s!"bodyless diagnostic child: known row {other}"
+        "the H2_STAGE_CHILD_ROW value names no bodyless row"
+      pure false
+
 end H2CreditContract
 
 open H2CreditContract
 
 def main : IO UInt32 := do
-  let passed ← run
+  let passed ← match ← IO.getEnv bodylessStageChildVariable with
+    | some rowId => runStageChild rowId
+    | none => do
+        let existing ← run
+        let bodylessSibling ← runBodylessK1
+        pure (existing && bodylessSibling)
   if passed then do
     IO.println "H2C2 credit contract: all assertions passed"
     pure 0

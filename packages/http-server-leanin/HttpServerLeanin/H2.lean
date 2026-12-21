@@ -15,15 +15,21 @@
   lane's machine-await before advancing, so only the owner writes and every frame keeps its wire
   order.
 
-  Under the default `.mailbox` dispatch (`H2Options.dispatch`), each request stream gets one
-  bounded mailbox channel with one receiving computation: the stream's worker task, spawned on the
-  shared executor. The owner offers the stream's typed work item and every body piece or trailers
-  block with the channel's non-blocking `trySend`; when a mailbox is full the message stays in the
-  owner's per-stream pending queue, and every delivery opportunity re-offers the queue's head until
-  the mailbox is full or the queue is empty, so a not-yet-started stream's work item and a live
-  stream's trailing block are delivered promptly. The pending queue is bounded by the pure core's
-  withheld receive credit, because no `bodyConsumed` event is reported for octets the handler has
-  not received from the mailbox. Under `.inline`, no per-stream mailbox channel, worker task, or
+  Under the default `.mailbox` dispatch (`H2Options.dispatch`), a bodyful request stream (one whose
+  head arrives without `END_STREAM`) gets one bounded mailbox channel with one receiving
+  computation: the stream's worker task, spawned on the shared executor. The owner offers the
+  stream's typed work item and every body piece or trailers block with the channel's non-blocking
+  `trySend`; when a mailbox is full the message stays in the owner's per-stream pending queue, and
+  every delivery opportunity re-offers the queue's head until the mailbox is full or the queue is
+  empty, so a not-yet-started stream's work item and a live stream's trailing block are delivered
+  promptly. The pending queue is bounded by the pure core's withheld receive credit, because no
+  `bodyConsumed` event is reported for octets the handler has not received from the mailbox. A
+  bodyless request stream (one whose head arrives with `END_STREAM`) takes a direct worker task
+  instead: no per-stream mailbox channel, no channel work item, no pending queue and no close drain
+  are created, its request body reader constantly reports `.end`, and the owner spawns its one
+  worker task at the complete-frame-batch delivery flush so a reset in the same batch retires the
+  stream before its handler starts, keeping the handler off the owner lane and concurrent across
+  bodyless streams. Under `.inline`, no per-stream mailbox channel, worker task, or
   channel work item is created: the owner buffers the request body on its lane (reporting each
   buffered piece as consumed) and, once the request side is complete — immediately for a bodyless
   request — runs the handler computation on the connection's owner lane. Body pieces carry the
@@ -33,29 +39,55 @@
   Under `.mailbox` the typed work item implements `Dispatch.MailboxJob` here without touching
   `Dispatch.lean`, so the dispatch seam does not depend on how a handler is authored.
 
-  Handler response sources run on `serveGroupCarriersPinned`'s blocking pool (`BlockingPool`) through the pool
-  the route's pinned entrypoint creates. Inline response delivery streams by default: with
-  `inlineResponsePrefetch := false` (the default) every inline response body source takes the
-  generic streaming machine, writing HEADERS before opening or pulling the source and pulling to
-  its terminal `.end`. With `inlineResponsePrefetch := true` on an inline route, a body source
-  whose exact declared length is at most `h2InlineResponseBufferLimit` and whose response carries
-  no `Trailer` header field is drained in one blocking-pool action (opening the source and pulling
-  its pieces up to the declared length) and its response head and pieces are stepped through the
-  pure core as one action batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as
-  one write batch where flow control allows; larger, unknown-length, trailer-bearing and
-  head-only inline responses, and a source that overruns its declared length, keep the streaming
-  delivery machine. The option is ignored under the default `.mailbox` dispatch, whose response
-  machine is unchanged. A handler or response-policy failure before any response
+  Handler response sources that are not strictly attested run on `serveGroupCarriersPinned`'s
+  blocking pool (`BlockingPool`) through the pool the route's pinned entrypoint creates. On an
+  inline route, a response body source that strictly attests its exact eager bytes — its
+  `eagerBytes?` is present and its declared `length` equals those bytes' size — at most
+  `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
+  header field (matched ASCII-case-insensitively), is delivered directly from those attested bytes
+  on the owner lane regardless of `inlineResponsePrefetch`: the response head and body chunk
+  events are stepped through the pure core as one action batch, with no reader open and no
+  blocking-pool hop, so the contiguous HEADERS/CONTINUATION and DATA frames go out as one write
+  batch where flow control allows, and empty attested bytes frame as a head without END_STREAM
+  followed by one empty final DATA chunk. Otherwise inline response delivery streams by default:
+  with `inlineResponsePrefetch := false` (the default) an inline response body source that does
+  not take the attested path takes the generic streaming machine, writing HEADERS before opening
+  or pulling the source and pulling to its terminal `.end`. With `inlineResponsePrefetch := true`
+  on an inline route, such a body source whose exact declared length is at most
+  `h2InlineResponseBufferLimit` and whose response carries no `Trailer` header field is drained in
+  one blocking-pool action (opening the source and pulling its pieces up to the declared length or
+  early end) and its response head and pieces are stepped through the pure core as one action
+  batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as one write batch where
+  flow control allows; a source that overruns its declared length frames the head and the pieces
+  before the oversized piece in that batch and then continues the streaming pump from the held
+  oversized piece. Head-only and bodyless responses send the head with `END_STREAM` and never open
+  the source; larger, unknown-length and trailer-bearing responses keep the streaming delivery
+  machine, and a moved attestation whose declared length disagrees with its eager bytes takes this
+  non-attested inline path with its declared length (streaming by default, or the prefetch path
+  when eligible and opted in). On a mailbox route, a response body source that meets the same
+  strict attested eligibility on a non-head-only final response is delivered as one response
+  batch event from the stream's worker to the owner lane: the owner steps the response head and
+  its one final body chunk event (an empty final chunk for empty attested bytes) through the pure
+  core as one action batch, with no reader open and no blocking-pool hop, so the contiguous
+  HEADERS/CONTINUATION and DATA frames go out as one write batch where flow control allows, and
+  flow-control withholding, reset suppression, trailers exclusion and failure mapping are those
+  of the pure core. Non-attested mailbox responses keep the generic streaming machine, writing
+  the head before opening or pulling the source on the blocking pool and pulling to its terminal
+  `.end`; `inlineResponsePrefetch` is ignored for them, so it selects only the inline prefetch
+  path for non-attested sources. A handler or response-policy failure before any response
   byte is stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no
   response byte, retires the stream with its withheld connection credit returned, and keeps
-  serving the other streams. A peer reset or a connection-level failure closes the stream's
-  mailbox after setting its reset flag, or retires its inline stream with its reset flag set; a
-  mailbox stream's single receiver drains every buffered message without starting work for a reset
-  stream, and a handler's body cursor reports the reset instead of delivering queued or buffered
-  body pieces. A connection-level failure writes a GOAWAY carrying its mapped RFC 9113 error code,
-  applies `failAll`, closes every active stream's mailbox or resets and clears its inline stream
-  with its reset flag set, closes the event channel, and reports the failure and every `failAll`
-  stream outcome through the required `onFailure` callback.
+  serving the other streams. A peer reset or a connection-level failure closes a bodyful mailbox
+  stream's mailbox after setting its reset flag, marks a bodyless mailbox stream reset and removes
+  its runtime, or retires an inline stream with its reset flag set;
+  a bodyful mailbox stream's single receiver drains every buffered message without starting work
+  for a reset stream, and a handler's body cursor reports the reset instead of delivering queued or
+  buffered body pieces while a bodyless stream's constant reader keeps reporting `.end`. A
+  connection-level failure writes a GOAWAY carrying its mapped RFC 9113 error code, applies
+  `failAll`, closes every active bodyful stream's mailbox or marks each active bodyless mailbox
+  stream reset and removes its runtime or resets and clears each inline stream with its reset flag
+  set, closes the event channel, and reports the failure and every `failAll` stream outcome through
+  the required `onFailure` callback.
 -/
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Server
@@ -78,8 +110,10 @@ open HttpServerLeanin.Dispatch
 
 /-- How `serveH2CarrierGroupPinnedStreaming` dispatches one request stream's handler computation. -/
 inductive H2Dispatch where
-  /-- The default: each request stream gets one bounded mailbox channel and one worker computation
-  spawned on the executor. -/
+  /-- The default: each bodyful request stream gets one bounded mailbox channel and one worker
+  computation spawned on the executor, while a bodyless request (head with `END_STREAM`) gets one
+  direct worker task with a constant `.end` body reader and no per-stream mailbox channel, work
+  item, pending queue or close drain. -/
   | mailbox
   /-- Each request stream runs without a per-stream mailbox channel or worker computation: the
   connection's owner lane buffers the request body and runs the handler computation itself. -/
@@ -101,8 +135,9 @@ inductive H2BodyRead where
   deriving BEq
 
 /-- A live cursor over one HTTP/2 request body. Each pull is a runtime computation: under
-`.mailbox` it is the stream mailbox's single receiving computation, while under `.inline` it
-reads the owner-buffered request body. -/
+`.mailbox` a bodyful stream's cursor is its mailbox's single receiving computation while a bodyless
+stream's cursor constantly reports `.end`; under `.inline` it reads the owner-buffered request
+body (and a bodyless stream's cursor likewise reports `.end`). -/
 structure H2BodyReader where
   /-- The next observation from the body. -/
   next : LeanIn.Task.EAsync IO.Error H2BodyRead
@@ -119,9 +154,12 @@ structure H2Request where
 
 /-- An HTTP/2 handler: the caller's own handler context, the request, and the response
 computation. Under the default `.mailbox` dispatch the handler runs off the connection's owner
-lane, its body pulls are the stream mailbox's receives, and its response body source's IO work
-runs on the route's blocking pool; under `.inline` the owner lane runs the handler computation
-itself over its buffered request body. -/
+lane, a bodyful stream's body pulls are the stream mailbox's receives while a bodyless request's
+body reader constantly reports `.end`, and its response body source's IO work runs on the route's
+blocking pool unless the source is an eligible attested eager source, whose bytes the worker hands
+to the owner lane as one response batch; under `.inline` the owner lane runs the handler
+computation itself over its buffered request body and delivers eligible attested responses
+directly from their attested bytes. -/
 abbrev H2StreamingHandler (Context : Type) :=
   Context → H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
 
@@ -133,8 +171,9 @@ abbrev H2Handler (Context : Type) :=
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
 computation is dispatched; `readControls` supplies the per-call controls for the connection
-reader's reads; `inlineResponsePrefetch` opts the route's inline response delivery into the bounded
-buffered fast path. -/
+reader's reads; `inlineResponsePrefetch` opts the route's inline response delivery into the
+bounded buffered fast path for non-attested response body sources. An eligible attested eager
+response takes the fast path on both dispatch selections regardless of this option. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
@@ -145,39 +184,62 @@ structure H2Options where
   stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
   and no stop arm. -/
   readControls : ReadControls := {}
-  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
-  inline response body source through the unchanged generic inline branch, writing `HEADERS`
-  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
-  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
-  no `Trailer` header field is drained in one blocking-pool action and its head and body are
-  framed in one write batch where flow control allows; this is the caller's attestation that
-  response body sources on the route are safe to pre-read. Ignored under `.mailbox` dispatch,
-  whose streaming response machine is unchanged. -/
+  /-- Opt in to the bounded buffered inline response fast path for non-attested response body
+  sources. A response body source that strictly attests its exact eager bytes (`eagerBytes?` is
+  present and its declared `length` equals those bytes' size), at most
+  `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
+  header field is delivered directly from its attested bytes on the owner lane regardless of this
+  option, with no reader open and no blocking-pool hop. Under `.mailbox`, the same eligible
+  response is handed to the owner lane as one response batch event and stepped through the pure
+  core as one action batch regardless of this option. Head-only and bodyless responses send the
+  head with `END_STREAM` and never open the source. Default `false` streams every other
+  non-head-only inline response body source through the generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`
+  on an inline route, a body source that does not take the attested path with an exact declared
+  length at most `h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one
+  blocking-pool action and its head and body are framed in one write batch where flow control
+  allows; this is the caller's attestation that response body sources on the route are safe to
+  pre-read. Ignored under `.mailbox` dispatch for sources that do not take the attested path,
+  which keep the streaming response machine. -/
   inlineResponsePrefetch : Bool := false
 
 /-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS, the connection
-reader's per-call read controls, and the inline response fast-path opt-in. Handler dispatch is
-fixed `.inline`. -/
+reader's per-call read controls, and the inline response attested/prefetch fast-path controls.
+Handler dispatch is fixed `.inline`. -/
 structure H2InlineOptions where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- Per-call controls for the connection reader's reads. Default `{}`. -/
   readControls : ReadControls := {}
-  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
-  inline response body source through the unchanged generic inline branch, writing `HEADERS`
+  /-- Opt in to the bounded buffered inline response fast path for non-attested response body
+  sources. A response body source that strictly attests its exact eager bytes (`eagerBytes?` is
+  present and its declared `length` equals those bytes' size), at most
+  `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
+  header field is delivered directly from its attested bytes on the owner lane regardless of this
+  option, with no reader open and no blocking-pool hop. Head-only and bodyless responses send the
+  head with `END_STREAM` and never open the source. Default `false` streams every other
+  non-head-only inline response body source through the generic inline branch, writing `HEADERS`
   before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
-  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
-  no `Trailer` header field is drained in one blocking-pool action and its head and body are
-  framed in one write batch where flow control allows; this is the caller's attestation that
-  response body sources on the route are safe to pre-read. -/
+  a body source that does not take the attested path with an exact declared length at most
+  `h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool
+  action and its head and body are framed in one write batch where flow control allows; this is
+  the caller's attestation that response body sources on the route are safe to pre-read. -/
   inlineResponsePrefetch : Bool := false
 
-/-- The most response-body octets the inline HTTP/2 routes buffer in their opt-in response fast
-path. With `inlineResponsePrefetch := true`, an inline response body source with an exact declared
-length at most this bound and no `Trailer` header field is drained in one blocking-pool action and
-its head and body steps are performed as one write batch; larger, unknown-length, trailer-bearing,
-head-only and otherwise ineligible responses keep the streaming delivery machine, as does every
-response while `inlineResponsePrefetch` is its default `false`. -/
+/-- The most response-body octets the HTTP/2 routes deliver through an attested or prefetch
+response fast path. A response body source that strictly attests its exact eager bytes within
+this bound on a non-head-only final response carrying no `Trailer` header field is delivered from
+its attested bytes regardless of `inlineResponsePrefetch`: directly on the owner lane on an inline
+route, and as one response batch event stepped on the owner lane on a mailbox route. With
+`inlineResponsePrefetch := true` on an inline route, a body source that does not take the
+attested path with an exact declared length at most this bound and no `Trailer` header field is
+drained in one blocking-pool action and its head and body steps are performed as one write
+batch; an overrun frames the head and prefetched pieces there and continues the streaming pump
+from the held oversized piece. Head-only and bodyless responses send the head with `END_STREAM`
+and never open the source; larger, unknown-length and trailer-bearing responses keep the
+streaming delivery machine, as does every inline response body source while
+`inlineResponsePrefetch` is its default `false`. Non-attested mailbox responses keep the
+streaming delivery machine regardless of the option. -/
 def h2InlineResponseBufferLimit : Nat := 4096
 
 /-- One failure observation `serveH2CarrierGroupPinnedStreaming` reports through its required `onFailure` callback. A
@@ -190,8 +252,9 @@ inductive H2Failure where
   | connection (detail : String)
   deriving Repr, BEq
 
-/-- The typed work item one HTTP/2 stream's handler dispatch carries through its mailbox. The
-dispatch core runs it through `Dispatch.MailboxJob` without knowing how the handler was written. -/
+/-- The typed work item a bodyful `.mailbox` stream's handler dispatch carries through its
+mailbox. The dispatch core runs it through `Dispatch.MailboxJob` without knowing how the handler
+was written. -/
 structure H2WorkItem where
   /-- The client stream identifier this work belongs to. -/
   streamId : UInt32
@@ -211,9 +274,9 @@ namespace H2Internal
 
 /-- One observation the connection's event channel carries to the owner lane: raw connection
 octets from the reader child, a closure from the reader, a request-body consumption report, a
-handler's response head or body piece, or a response failure (`started` reports whether a
-response byte was already produced; a pre-byte failure is stream-local, a post-byte failure is
-connection-inconsistent). -/
+handler's response head or body piece, a mailbox attested response batch (its status, headers and
+attested body bytes), or a response failure (`started` reports whether a response byte was already
+produced; a pre-byte failure is stream-local, a post-byte failure is connection-inconsistent). -/
 private inductive ServerEvent where
   | bytes (chunk : ByteArray)
   | eof (detail : Option String)
@@ -221,6 +284,8 @@ private inductive ServerEvent where
   | responseHead (streamId : UInt32) (status : Http.Status)
       (headers : Array Http.Header) (endStream : Bool)
   | responseChunk (streamId : UInt32) (piece : ByteArray) (last : Bool)
+  | responseBatch (streamId : UInt32) (status : Http.Status)
+      (headers : Array Http.Header) (body : ByteArray)
   | responseFailed (streamId : UInt32) (detail : String) (started : Bool)
 
 /-- One message of a per-stream mailbox: the stream's work item, one body piece with its offset,
@@ -274,7 +339,7 @@ private structure StageConnection where
   acceptNs : Nat
   readNs : IO.Ref Nat
 
-/-- A stream's single computation's cursor over its request body. It is the mailbox's one
+/-- A bodyful stream's single computation's cursor over its request body. It is the mailbox's one
 receiving computation: every pull receives from the stream mailbox, asserts the cumulative offset
 relation, reports consumed octets to the connection owner, and obeys a reset. -/
 private structure BodyCursor where
@@ -290,23 +355,36 @@ private structure BodyCursor where
   stage? : Option StageConnection
   stageTicket : Nat
 
-/-- The owner's per-stream runtime: the bounded mailbox, the reset flag shared with the stream's
-receiver and body cursor, and the owner's pending messages for a mailbox that had no room.
+/-- The owner's per-stream runtime under `.mailbox`. A bodyful stream owns the bounded mailbox,
+the reset flag shared with its receiver and body cursor, and the owner's pending messages for a
+mailbox that had no room.
 
-The pending list is the holding queue for a stream's messages and keeps their delivery order: a
-stream's work item sits at its head until offered, and later body pieces or a trailing block queue
-behind it. Its size is bounded by the pure core's receive-credit withholding for that stream: every
-pending body message corresponds to DATA wire octets the core charged and withholds until
-`bodyConsumed`, and the body cursor reports consumption only for a piece it received from the
-mailbox, so the peer cannot push more pending body octets than its receive windows allow. A
+The pending list is the holding queue for a bodyful stream's messages and keeps their delivery
+order: a stream's work item sits at its head until offered, and later body pieces or a trailing
+block queue behind it. Its size is bounded by the pure core's receive-credit withholding for that
+stream: every pending body message corresponds to DATA wire octets the core charged and withholds
+until `bodyConsumed`, and the body cursor reports consumption only for a piece it received from
+the mailbox, so the peer cannot push more pending body octets than its receive windows allow. A
 message the mailbox cannot yet take stays here, and every delivery opportunity re-offers the head
-with the channel's non-blocking `trySend` until the mailbox is full or the queue is empty. -/
-private structure StreamRuntime where
-  streamId : UInt32
-  mailbox : LeanIn.Task.Sync.Channel StreamMessage
-  reset : IO.Ref Bool
-  pending : IO.Ref (List StreamMessage)
-  stageTicket : Nat
+with the channel's non-blocking `trySend` until the mailbox is full or the queue is empty.
+
+A bodyless stream (head with `END_STREAM`) owns only its reset flag, stage ticket, one direct
+worker task and whether that task has been spawned: it has no mailbox channel, no pending queue and
+no body cursor. The owner spawns the worker task at the complete-frame-batch delivery flush so a
+reset in that batch retires the stream before its handler starts. -/
+private inductive StreamRuntime where
+  | bodyful (streamId : UInt32) (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
+      (reset : IO.Ref Bool) (pending : IO.Ref (List StreamMessage)) (stageTicket : Nat)
+  | bodyless (streamId : UInt32) (reset : IO.Ref Bool) (stageTicket : Nat)
+      (work : LeanIn.Task.Async Unit) (spawned : IO.Ref Bool)
+
+private def StreamRuntime.streamId : StreamRuntime → UInt32
+  | .bodyful streamId .. => streamId
+  | .bodyless streamId .. => streamId
+
+private def StreamRuntime.stageTicket : StreamRuntime → Nat
+  | .bodyful _ _ _ _ stageTicket => stageTicket
+  | .bodyless _ _ stageTicket _ _ => stageTicket
 
 /-- One request-body piece buffered on the owner lane for an inline stream. -/
 private structure InlinePiece where
@@ -459,8 +537,10 @@ private def StageInstrument.start : IO (Option StageInstrument) := do
       pure (some { path := path, state := state })
 
 /-- Start one connection's instrument state: capture the accept timestamp and reserve a connection
-identifier. A request sample starts with a zero spawn count; a mailbox stream's worker spawn counts
-one, while the inline direct-read path spawns neither a per-stream worker nor a reader child. -/
+  identifier. A request sample starts with a zero spawn count; a bodyful mailbox stream's worker
+  spawn counts one, a bodyless mailbox stream's direct worker task counts one when spawned (with
+  no blocking-pool spawns for its attested response batch), while the inline direct-read path
+  spawns neither a per-stream worker nor a reader child. -/
 private def StageInstrument.beginConnection (inst : StageInstrument) : IO StageConnection := do
   let now ← IO.monoNanosNow
   let connectionId ← inst.state.atomically do
@@ -1089,6 +1169,33 @@ private def InlineBodyCursor.next (cursor : InlineBodyCursor) :
   | .endStream => pure .end
   | .live cursorRef => inlineBodyCursorNextMachine () cursor cursorRef
 
+/-! ## Attested eager response sources -/
+
+/-- The exact fixed bytes a response body source strictly attests and declares, when its
+attestation and declared length agree (`eagerBytes? = some bytes` and `length = some len` with
+`len == bytes.size`); any other source takes no attested path. -/
+private def attestedEagerBytes? (source : Http.BodySource) : Option ByteArray :=
+  match source.eagerBytes?, source.length with
+  | some bytes, some length => if length == bytes.size then some bytes else none
+  | _, _ => none
+
+/-- The attested eager bytes an eligible response may deliver through the response fast path, when
+the strict attestation is at most `h2InlineResponseBufferLimit` octets and the response carries no
+`Trailer` header field (matched ASCII-case-insensitively); shared by the inline owner-lane
+delivery and the mailbox response batch. Callers exclude head-only and non-final responses; any
+other response keeps the generic or prefetch delivery path. -/
+private def attestedResponseBytes? (response : Http.Server.Response)
+    (source : Http.BodySource) : Option ByteArray :=
+  match attestedEagerBytes? source with
+  | some bytes =>
+      let hasTrailer : Bool :=
+        response.headers.any fun header => header.nameEq "trailer"
+      if bytes.size <= h2InlineResponseBufferLimit && !hasTrailer then
+        some bytes
+      else
+        none
+  | none => none
+
 /-! ## Response delivery from a stream worker -/
 
 /-- Send one response event if the stream has not been reset. Returns whether the event channel
@@ -1102,6 +1209,7 @@ private def sendResponseEvent (_streamId : UInt32) (events : LeanIn.Task.Sync.Ch
     let headStamp :=
       match event with
       | .responseHead _ _ _ _ => true
+      | .responseBatch _ _ _ _ => true
       | _ => false
     if headStamp then
       stageRecordAsync stage? ticket stageIndexResponseEncode
@@ -1182,13 +1290,16 @@ private async def pumpBodyMachine (u : Unit)
                       recurse
                   | Bool.false => return ()
 
-/-- Send a handler's response to the owner lane: the response head, then the body source's
-pieces pulled on the route's blocking pool. A request method HEAD or a bodyless status sends the
-head with `END_STREAM` and never opens the source.
-Mapping note: response delivery is the compiled `deliverResponseMachine`, which opens the body
-source and pumps its pieces through `pumpBodyMachine`; both blocking-pool awaits go through
-`LeanIn.Async.awaitOp` on the route's shared push, preserving the status refusals, the head-only
-paths and the reset suppression around the source open. -/
+/-- Send a handler's response to the owner lane: an eligible attested eager response sends one
+response batch event carrying its status, headers and attested bytes, with no source open and no
+blocking-pool hop; any other response sends the response head, then the body source's pieces
+pulled on the route's blocking pool. A request method HEAD or a bodyless status sends the head
+with `END_STREAM` and never opens the source.
+Mapping note: response delivery is the compiled `deliverResponseMachine`, which sends the batch
+event for an eligible attested source and otherwise opens the body source and pumps its pieces
+through `pumpBodyMachine`; both blocking-pool awaits go through `LeanIn.Async.awaitOp` on the
+route's shared push, preserving the status refusals, the head-only paths and the reset suppression
+around the source open. -/
 private async def deliverResponseMachine (u : Unit)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (streamId : UInt32) (method : Http.Method)
@@ -1245,39 +1356,50 @@ private async def deliverResponseMachine (u : Unit)
                             stage? ticket))
                       return ()
                   | Bool.false =>
-                      let sent : Bool :=
-                        await (LeanIn.Async.awaitOp push
-                          (sendResponseEvent streamId events reset
-                            (.responseHead streamId response.status response.headers false)
-                            stage? ticket))
-                      match sent with
-                      | Bool.true =>
-                          let _bumped : Unit :=
+                      let attested? : Option ByteArray :=
+                        attestedResponseBytes? response source
+                      if attested?.isSome then
+                          let bytes : ByteArray := attested?.getD ByteArray.empty
+                          let _sent : Bool :=
                             await (LeanIn.Async.awaitOp push
-                              (stageBumpAsync stage? ticket stageIndexSpawnCrossings))
-                          let opened : Except IO.Error Http.BodyReader :=
+                              (sendResponseEvent streamId events reset
+                                (.responseBatch streamId response.status response.headers bytes)
+                                stage? ticket))
+                          return ()
+                      else
+                          let sent : Bool :=
                             await (LeanIn.Async.awaitOp push
-                              (LeanIn.Runtime.spawnBlockingE pool hooks source.openReader))
-                          let afterReset : Bool :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO reset.get))
-                          match afterReset with
-                          | Bool.true => return ()
-                          | Bool.false =>
-                              match opened with
-                              | .error error =>
-                                  let _sent : Bool :=
-                                    await (LeanIn.Async.awaitOp push
-                                      (sendResponseEvent streamId events reset
-                                        (.responseFailed streamId (toString error) true)
-                                        stage? ticket))
-                                  return ()
-                              | .ok reader =>
-                                  let _pumped : Unit :=
-                                    await (pumpBodyMachine.run () push streamId events reset
-                                      pool hooks reader none stage? ticket)
-                                  return ()
-                      | Bool.false => return ()
+                              (sendResponseEvent streamId events reset
+                                (.responseHead streamId response.status response.headers false)
+                                stage? ticket))
+                          match sent with
+                          | Bool.true =>
+                              let _bumped : Unit :=
+                                await (LeanIn.Async.awaitOp push
+                                  (stageBumpAsync stage? ticket stageIndexSpawnCrossings))
+                              let opened : Except IO.Error Http.BodyReader :=
+                                await (LeanIn.Async.awaitOp push
+                                  (LeanIn.Runtime.spawnBlockingE pool hooks source.openReader))
+                              let afterReset : Bool :=
+                                await (LeanIn.Async.awaitOp push
+                                  (LeanIn.Task.Async.ofIO reset.get))
+                              match afterReset with
+                              | Bool.true => return ()
+                              | Bool.false =>
+                                  match opened with
+                                  | .error error =>
+                                      let _sent : Bool :=
+                                        await (LeanIn.Async.awaitOp push
+                                          (sendResponseEvent streamId events reset
+                                            (.responseFailed streamId (toString error) true)
+                                            stage? ticket))
+                                      return ()
+                                  | .ok reader =>
+                                      let _pumped : Unit :=
+                                        await (pumpBodyMachine.run () push streamId events reset
+                                          pool hooks reader none stage? ticket)
+                                      return ()
+                          | Bool.false => return ()
 
 /-- Run one stream's handler work item: call the handler closure over its request head and body
 cursor, then deliver its response to the owner lane. A handler failure before any response byte is
@@ -1407,11 +1529,34 @@ private def findRuntime (streamsRef : IO.Ref (Array StreamRuntime)) (streamId : 
   pure (streams.findSome? fun runtime =>
     if runtime.streamId == streamId then some runtime else none)
 
-/-- Create one request stream's mailbox, body cursor and work item, offer the work item through
-the mailbox with `trySend` only, and spawn the single worker that receives from it. The
-per-stream receiver is the compiled `streamWorkerMachine`, started on the route's shared
-executor; its returned task handle keeps the ordinary join and withdrawal surface and is
-discarded as before. -/
+/-- The constant request body reader of a bodyless mailbox stream: every pull reports `.end` and it
+holds no cursor state or refs. -/
+private def bodylessBodyReader : H2BodyReader :=
+  { next := (pure H2BodyRead.end : LeanIn.Task.EAsync IO.Error H2BodyRead) }
+
+/-- Create one bodyless request stream's direct worker task: no per-stream mailbox channel, no
+channel work item, no pending queue and no close drain are created. The handler runs off the owner
+lane with the constant `.end` body reader and its response is delivered by the existing response
+machine; the owner defers the one `spawnWorker` call to the complete-frame-batch delivery flush so
+a reset in the same batch retires the stream before its handler starts. -/
+private def openBodylessStreamIO (connection : ConnectionRuntime)
+    (streamId : UInt32) (head : Http.H2.Server.RequestHead) (ticket : Nat) : IO Unit := do
+  let reset ← IO.mkRef false
+  let work : LeanIn.Task.Async Unit :=
+    runHandlerWork streamId connection.sharedPush connection.handler head bodylessBodyReader
+      connection.events reset connection.pool connection.hooks connection.stage? ticket
+  let spawned ← IO.mkRef false
+  let runtime : StreamRuntime := .bodyless streamId reset ticket work spawned
+  connection.streamsRef.modify fun streams => streams.push runtime
+  stageRecord connection.stage? ticket stageIndexStreamOpen
+  pure ()
+
+/-- Create one request stream under `.mailbox`: a head without `END_STREAM` creates the bounded
+mailbox, body cursor and work item, offers the work item through the mailbox with `trySend` only,
+and spawns the single worker that receives from it; a head with `END_STREAM` creates the bodyless
+direct-worker runtime instead. The per-stream receiver is the compiled `streamWorkerMachine`,
+started on the route's shared executor; its returned task handle keeps the ordinary join and
+withdrawal surface and is discarded as before. -/
 private def openStreamIO (connection : ConnectionRuntime)
     (streamId : UInt32) (head : Http.H2.Server.RequestHead) (endStream : Bool) : IO Unit := do
   let streamsRef := connection.streamsRef
@@ -1429,75 +1574,97 @@ private def openStreamIO (connection : ConnectionRuntime)
         let readNs ← stage.readNs.get
         stage.instrument.sampleRequest stage.connectionId streamId.toNat
           stage.acceptNs readNs decodeNs decodeNs
-  let mailbox ← LeanIn.Task.Sync.Channel.new StreamMessage streamMailboxCapacity
-  let reset ← IO.mkRef false
-  let expectedOffset ← IO.mkRef (0 : Nat)
-  let finished ← IO.mkRef false
-  let failure ← IO.mkRef (none : Option String)
-  let cursor : BodyCursor :=
-    { streamId := streamId, mailbox := mailbox, events := connection.events, reset := reset
-      initialEndStream := endStream, expectedOffset := expectedOffset, finished := finished
-      failure := failure, push := push, stage? := stage?, stageTicket := ticket }
-  let body : H2BodyReader := { next := cursor.next }
-  let work := runHandlerWork streamId push connection.handler head body connection.events
-    reset connection.pool connection.hooks stage? ticket
-  let item : H2WorkItem := { streamId := streamId, head := head, run := work }
-  -- The work item starts in the owner's pending queue; the next delivery opportunity for this
-  -- stream or the end of the current complete-frame batch offers it with `trySend`. A reset
-  -- before any offer retires the stream with only the mailbox close, so its receiver never
-  -- starts the handler.
-  let pending ← IO.mkRef ([StreamMessage.work item] : List StreamMessage)
-  let runtime : StreamRuntime :=
-    { streamId := streamId, mailbox := mailbox, reset := reset, pending := pending,
-      stageTicket := ticket }
-  streamsRef.modify fun streams => streams.push runtime
-  connection.spawnWorker
-    (streamWorkerMachine () push streamId mailbox reset connection.events stage? ticket)
-  stageBump stage? ticket stageIndexSpawnCrossings
-  stageRecord stage? ticket stageIndexStreamOpen
-  pure ()
+  match endStream with
+  | Bool.true =>
+      openBodylessStreamIO connection streamId head ticket
+  | Bool.false =>
+      let mailbox ← LeanIn.Task.Sync.Channel.new StreamMessage streamMailboxCapacity
+      let reset ← IO.mkRef false
+      let expectedOffset ← IO.mkRef (0 : Nat)
+      let finished ← IO.mkRef false
+      let failure ← IO.mkRef (none : Option String)
+      let cursor : BodyCursor :=
+        { streamId := streamId, mailbox := mailbox, events := connection.events, reset := reset
+          initialEndStream := endStream, expectedOffset := expectedOffset, finished := finished
+          failure := failure, push := push, stage? := stage?, stageTicket := ticket }
+      let body : H2BodyReader := { next := cursor.next }
+      let work := runHandlerWork streamId push connection.handler head body connection.events
+        reset connection.pool connection.hooks stage? ticket
+      let item : H2WorkItem := { streamId := streamId, head := head, run := work }
+      -- The work item starts in the owner's pending queue; the next delivery opportunity for this
+      -- stream or the end of the current complete-frame batch offers it with `trySend`. A reset
+      -- before any offer retires the stream with only the mailbox close, so its receiver never
+      -- starts the handler.
+      let pending ← IO.mkRef ([StreamMessage.work item] : List StreamMessage)
+      let runtime : StreamRuntime :=
+        .bodyful streamId mailbox reset pending ticket
+      streamsRef.modify fun streams => streams.push runtime
+      connection.spawnWorker
+        (streamWorkerMachine () push streamId mailbox reset connection.events stage? ticket)
+      stageBump stage? ticket stageIndexSpawnCrossings
+      stageRecord stage? ticket stageIndexStreamOpen
+      pure ()
 
-/-- Offer one stream's pending queue from the front with the channel's non-blocking `trySend`,
-preserving order and looping until the mailbox reports `full`, the queue is empty, or the
+/-- Offer one bodyful stream's pending queue from the front with the channel's non-blocking
+`trySend`, preserving order and looping until the mailbox reports `full`, the queue is empty, or the
 mailbox is closed. The owner never parks on a mailbox. -/
 private def flushPendingIO (push : LeanIn.Task.Item → BaseIO Unit)
-    (stage? : Option StageConnection) (runtime : StreamRuntime) : IO Unit := do
+    (stage? : Option StageConnection) (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
+    (pending : IO.Ref (List StreamMessage)) (stageTicket : Nat) : IO Unit := do
   let mut more := true
   while more do
-    let pending ← runtime.pending.get
-    match pending with
+    let pendingList ← pending.get
+    match pendingList with
     | [] => more := false
     | message :: rest =>
-        stageBump stage? runtime.stageTicket stageIndexChannelCrossings
-        match ← LeanIn.Task.Sync.Channel.trySend runtime.mailbox message push with
-        | .sent => runtime.pending.set rest
+        stageBump stage? stageTicket stageIndexChannelCrossings
+        match ← LeanIn.Task.Sync.Channel.trySend mailbox message push with
+        | .sent => pending.set rest
         | .full => more := false
         | .closed =>
-            runtime.pending.set []
+            pending.set []
             more := false
 
-/-- Offer one stream message: append it to the stream's pending queue in order, then re-offer the
-queue's head immediately with `trySend` until the mailbox is full or the queue is empty. A closed
-mailbox drops the queue with the stream. The owner never parks on a mailbox. -/
+/-- Offer one stream message: append it to a bodyful stream's pending queue in order, then re-offer
+the queue's head immediately with `trySend` until the mailbox is full or the queue is empty. A
+closed mailbox drops the queue with the stream; a bodyless stream has no body message queue, so a
+message for it is ignored. The owner never parks on a mailbox. -/
 private def deliverMessageIO (push : LeanIn.Task.Item → BaseIO Unit)
     (streamsRef : IO.Ref (Array StreamRuntime)) (stage? : Option StageConnection)
     (streamId : UInt32) (message : StreamMessage) : IO Unit := do
   match ← findRuntime streamsRef streamId with
   | none => pure ()
   | some runtime =>
-      runtime.pending.modify fun pending => pending ++ [message]
-      flushPendingIO push stage? runtime
+      match runtime with
+      | .bodyful _ mailbox _ pending stageTicket =>
+          pending.modify fun pendingList => pendingList ++ [message]
+          flushPendingIO push stage? mailbox pending stageTicket
+      | .bodyless .. => pure ()
 
-/-- Re-offer every stream's pending head against its mailbox with `trySend`, preserving order,
-looping until the mailbox is full or the queue is empty. -/
-private def retryPendingIO (push : LeanIn.Task.Item → BaseIO Unit)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (stage? : Option StageConnection) : IO Unit := do
-  let streams ← streamsRef.get
+/-- Re-offer every bodyful stream's pending head against its mailbox with `trySend`, preserving
+order and looping until the mailbox is full or the queue is empty, and spawn each bodyless stream's
+deferred direct worker task once when its reset flag is clear. -/
+private def retryPendingIO (connection : ConnectionRuntime) : IO Unit := do
+  let streams ← connection.streamsRef.get
   for runtime in streams do
-    flushPendingIO push stage? runtime
+    match runtime with
+    | .bodyful _ mailbox _ pending stageTicket =>
+        flushPendingIO connection.sharedPush connection.stage? mailbox pending stageTicket
+    | .bodyless _ reset stageTicket work spawned =>
+        if ← spawned.get then
+          pure ()
+        else
+          if ← reset.get then
+            pure ()
+          else do
+            spawned.set true
+            connection.spawnWorker (LeanIn.Task.EAsync.ofAsync work)
+            stageBump connection.stage? stageTicket stageIndexSpawnCrossings
 
-/-- Close one stream's mailbox. A reset sets the stream's reset flag before closing so its single
-receiver stops without starting queued work and drains every buffered message with the stream. -/
+/-- Close one stream's runtime. For a bodyful stream a reset sets its reset flag before closing the
+mailbox so its single receiver stops without starting queued work and drains every buffered message
+with the stream; for a bodyless stream a reset sets its reset flag and removes the runtime without
+spawning its deferred worker task. -/
 private def closeStreamIO (streamsRef : IO.Ref (Array StreamRuntime)) (streamId : UInt32)
     (isReset : Bool) : IO Unit := do
   let streams ← streamsRef.get
@@ -1505,12 +1672,19 @@ private def closeStreamIO (streamsRef : IO.Ref (Array StreamRuntime)) (streamId 
       if runtime.streamId == streamId then some runtime else none with
   | none => pure ()
   | some runtime =>
-      if isReset then
-        runtime.reset.set true
-      runtime.pending.set []
-      streamsRef.modify fun streams =>
-        streams.filter fun runtime => runtime.streamId != streamId
-      LeanIn.Task.Sync.Channel.close runtime.mailbox
+      match runtime with
+      | .bodyful _ mailbox reset pending _ =>
+          if isReset then
+            reset.set true
+          pending.set []
+          streamsRef.modify fun streams =>
+            streams.filter fun runtime => runtime.streamId != streamId
+          LeanIn.Task.Sync.Channel.close mailbox
+      | .bodyless _ reset _ _ _ =>
+          if isReset then
+            reset.set true
+          streamsRef.modify fun streams =>
+            streams.filter fun runtime => runtime.streamId != streamId
 
 /-- Create one request stream under inline dispatch: no per-stream mailbox channel, no spawned
 worker computation, and no work item offered through a channel. A bodyless request is ready for
@@ -1974,11 +2148,12 @@ private def prefetchInlineResponseSource (source : Http.BodySource) (length : Na
       if length == 0 then drainInlineResponseZero reader false
       else drainInlineResponseExact reader length #[] false
 
-/-- The declared body length an inline response is eligible to prefetch, or `none` when the
-response keeps the streaming delivery machine: an unknown length, a length above
-`h2InlineResponseBufferLimit`, or a `Trailer` header field (matched ASCII-case-insensitively).
-The caller also requires the route's `inlineResponsePrefetch` option to be `true` before taking
-the fast path. -/
+/-- The declared body length an inline response body source not taking the attested path is
+eligible to prefetch, or `none` when the response keeps the streaming delivery machine: an
+unknown length, a length above `h2InlineResponseBufferLimit`, or a `Trailer` header field (matched
+ASCII-case-insensitively). The caller also requires the route's `inlineResponsePrefetch` option
+to be `true` before taking this prefetch path; an attested eager source takes the owner-lane
+attested path independently of the option. -/
 private def inlineFastResponseLength? (response : Http.Server.Response)
     (source : Http.BodySource) : Option Nat :=
   match source.length with
@@ -2231,12 +2406,18 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
 /-- Deliver one inline handler's response on the owner lane with the route's response policy: the
 same status validation, HEAD/no-body/205 handling, bodyless head, response head then body source
 pumped on the blocking pool, and the same response head and chunk events stepped through the pure
-core as the mailbox path's delivery. Only when the route's `inlineResponsePrefetch` option is
-`true` does a known-length body source at most `h2InlineResponseBufferLimit` octets long whose
-response carries no `Trailer` header field take the bounded buffered fast path (one
-blocking-pool drain and one action batch); every other body source — including every source
-under the default `false` — keeps the streaming pump. A pre-byte policy failure stays
-stream-local; a body-source failure after the head has started is connection-level. -/
+core as the mailbox path's delivery. A response body source that strictly attests its exact eager
+bytes within `h2InlineResponseBufferLimit` on a response carrying no `Trailer` header field takes
+the owner-lane attested path regardless of `inlineResponsePrefetch`: the response head and one
+final body chunk event are stepped through the pure core as one action batch, without opening a
+reader or hopping to the blocking pool. Otherwise only when the route's `inlineResponsePrefetch`
+option is `true` does a body source that does not take the attested path, with an exact declared
+length at most `h2InlineResponseBufferLimit` and no `Trailer` header field, take the bounded
+buffered fast path (one blocking-pool drain and one action batch, with an overrun continuing the
+streaming pump from the held oversized piece); every other body source — including every body
+source not taking the attested path under the default `false` — keeps the streaming pump. A
+pre-byte policy failure stays stream-local; a body-source failure after the head has started is
+connection-level. -/
 private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
@@ -2283,49 +2464,65 @@ private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
                       stageRecord connection.stage? ticket stageIndexWriteComplete
                       return (.done nextState)
               | Bool.false =>
-                  let fastLength? : Option Nat :=
-                    match connection.inlineResponsePrefetch with
-                    | Bool.true => inlineFastResponseLength? response source
-                    | Bool.false => none
-                  match fastLength? with
-                  | some expected =>
-                      let fast : InlineProgress :=
-                        await (deliverInlineFastResponseMachine.run pc connection ticket
-                          state streamId response source expected)
-                      match fast with
-                      | .done finalState =>
-                          stageRecord connection.stage? ticket stageIndexWriteComplete
-                          return (.done finalState)
-                      | .failed finalState error =>
-                          return (.connectionFailure finalState error)
-                  | .none =>
+                  match attestedResponseBytes? response source with
+                  | some bytes =>
                       stageRecord connection.stage? ticket stageIndexResponseEncode
+                      let events : List Http.H2.Server.Event :=
+                        .responseHead streamId response.status response.headers false
+                          :: inlineCompleteChunkEvents streamId #[bytes] false
                       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
-                        await (stepInlineServerEventMachine.run pc connection state
-                          (.responseHead streamId response.status response.headers false))
+                        await (performInlineEventBatchMachine.run pc connection state events)
                       let nextState : Http.H2.Server.State := stepped.1
                       let error? : Option Http.H2.Server.ServerError := stepped.2
                       match error? with
                       | some error => return (.connectionFailure nextState error)
                       | .none =>
-                          let opened : Except IO.Error Http.BodyReader :=
-                            await (LeanIn.Async.awaitOp connection.push
-                              (blockingPoolIO connection.pool connection.hooks
-                                source.openReader))
-                          match opened with
-                          | .error error =>
-                              return (.connectionFailure nextState
-                                (.invalidEvent (toString error)))
-                          | .ok reader =>
-                              let pumped : InlineProgress :=
-                                await (pumpInlineBodyMachine.run pc connection streamId reader
-                                  nextState none)
-                              match pumped with
-                              | .done finalState =>
-                                  stageRecord connection.stage? ticket stageIndexWriteComplete
-                                  return (.done finalState)
-                              | .failed finalState error =>
-                                  return (.connectionFailure finalState error)
+                          stageRecord connection.stage? ticket stageIndexWriteComplete
+                          return (.done nextState)
+                  | .none =>
+                      let fastLength? : Option Nat :=
+                        match connection.inlineResponsePrefetch with
+                        | Bool.true => inlineFastResponseLength? response source
+                        | Bool.false => none
+                      match fastLength? with
+                      | some expected =>
+                          let fast : InlineProgress :=
+                            await (deliverInlineFastResponseMachine.run pc connection ticket
+                              state streamId response source expected)
+                          match fast with
+                          | .done finalState =>
+                              stageRecord connection.stage? ticket stageIndexWriteComplete
+                              return (.done finalState)
+                          | .failed finalState error =>
+                              return (.connectionFailure finalState error)
+                      | .none =>
+                          stageRecord connection.stage? ticket stageIndexResponseEncode
+                          let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                            await (stepInlineServerEventMachine.run pc connection state
+                              (.responseHead streamId response.status response.headers false))
+                          let nextState : Http.H2.Server.State := stepped.1
+                          let error? : Option Http.H2.Server.ServerError := stepped.2
+                          match error? with
+                          | some error => return (.connectionFailure nextState error)
+                          | .none =>
+                              let opened : Except IO.Error Http.BodyReader :=
+                                await (LeanIn.Async.awaitOp connection.push
+                                  (blockingPoolIO connection.pool connection.hooks
+                                    source.openReader))
+                              match opened with
+                              | .error error =>
+                                  return (.connectionFailure nextState
+                                    (.invalidEvent (toString error)))
+                              | .ok reader =>
+                                  let pumped : InlineProgress :=
+                                    await (pumpInlineBodyMachine.run pc connection streamId reader
+                                      nextState none)
+                                  match pumped with
+                                  | .done finalState =>
+                                      stageRecord connection.stage? ticket stageIndexWriteComplete
+                                      return (.done finalState)
+                                  | .failed finalState error =>
+                                      return (.connectionFailure finalState error)
 
 /-- What running one ready inline stream's handler did: its response was delivered, its
 pre-response-byte handler or response-policy failure must be handled as a stream-local failure, or
@@ -2433,13 +2630,13 @@ private async def drainInlineMachine (u : Unit)
             await (handleStreamFailureMachine.run () pc connection failedState streamId detail)
           match handled with
           | .deferred =>
-              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              retryPendingIO connection
               let deferred := deferred.push (streamId, detail)
               recurse
           | .failed error =>
               return (.failed failedState deferred error)
           | .handled nextState =>
-              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              retryPendingIO connection
               let state := nextState
               recurse
   | .none => return (.done state deferred)
@@ -2597,12 +2794,13 @@ private async def processFramesMachine (pc : LeanIn.Runtime.PinnedConn)
   let maxFrame := Http.H2.Server.State.maxReceiveFrameSize state
   match parseOneFrame buffer maxFrame with
   | .incomplete =>
-      -- The batch of complete frames is drained: offer every stream's queued work item and
-      -- pending deliveries in order before waiting for more connection input. Inline dispatch
-      -- creates no per-stream mailbox, so there is no pending queue to re-offer.
+      -- The batch of complete frames is drained: offer every bodyful stream's queued work item and
+      -- pending deliveries in order and spawn every bodyless stream's deferred direct worker task
+      -- before waiting for more connection input. Inline dispatch creates no per-stream mailbox,
+      -- so there is no pending queue to re-offer.
       match connection.dispatch with
       | .mailbox =>
-          retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+          retryPendingIO connection
       | .inline => pure ()
       return (.needMore state buffer)
   | .malformed error => return (.failed state (.protocol (.malformedFrame error)))
@@ -2638,14 +2836,19 @@ private async def writeGoAwayBestEffortMachine (pc : LeanIn.Runtime.PinnedConn)
       return ()
 
 /-- Owner-lane teardown on a connection-level failure: set every active stream's reset flag,
-clear pending mailboxes, close every mailbox, mark every live inline cursor reset, clear inline
-state, and close the event channel. -/
+clear pending mailboxes and close every bodyful stream's mailbox, drop every deferred bodyless
+worker task with its runtime, mark every live inline cursor reset, clear inline state, and close
+the event channel. -/
 private def finishFailureBookkeepingIO (connection : ConnectionRuntime) : IO Unit := do
   let streams ← connection.streamsRef.get
   for runtime in streams do
-    runtime.reset.set true
-    runtime.pending.set []
-    LeanIn.Task.Sync.Channel.close runtime.mailbox
+    match runtime with
+    | .bodyful _ mailbox reset pending _ =>
+        reset.set true
+        pending.set []
+        LeanIn.Task.Sync.Channel.close mailbox
+    | .bodyless _ reset _ _ _ =>
+        reset.set true
   connection.streamsRef.set #[]
   let inline ← connection.inlineRef.get
   for runtime in inline.streams do
@@ -2675,12 +2878,12 @@ private def finishFailureCallbacksIO (connection : ConnectionRuntime)
 
 /-- Stop the connection on a connection-level failure: write a GOAWAY carrying the failure's
 mapped RFC 9113 error code before anything closes (best effort, because the carrier may already be
-gone), apply the pure core's `failAll`, close every active stream's mailbox with its reset flag
-set so its single receiver drains and stops, close the event channel, and surface every failure
-through the required `onFailure` callback: one `H2Failure.stream` per active stream's `failAll`
-outcome (carrying a deferred stream failure's own detail when that stream already failed locally)
-and one `H2Failure.connection` for the connection-level failure. No frame is written after the
-GOAWAY. -/
+gone), apply the pure core's `failAll`, close every active bodyful stream's mailbox with its reset
+flag set so its single receiver drains and stops, set every active bodyless stream's reset flag
+and drop its deferred worker task, close the event channel, and surface every failure through the
+required `onFailure` callback: one `H2Failure.stream` per active stream's `failAll` outcome
+(carrying a deferred stream failure's own detail when that stream already failed locally) and one
+`H2Failure.connection` for the connection-level failure. No frame is written after the GOAWAY. -/
 private async def finishFailureMachine (u : Unit)
     (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
@@ -2714,6 +2917,7 @@ private def stageNoteOwnerEvent (stage? : Option StageConnection)
         match event with
         | .responseHead streamId _ _ _ => some streamId
         | .responseChunk streamId _ _ => some streamId
+        | .responseBatch streamId _ _ _ => some streamId
         | .bodyConsumed streamId _ => some streamId
         | _ => none
       match streamId? with
@@ -2739,6 +2943,8 @@ private def stageNoteOwnerEvent (stage? : Option StageConnection)
               | .responseHead _ _ _ _ =>
                   stageRecord stage? ticket stageIndexWriteComplete
               | .responseChunk _ _ _ =>
+                  stageRecord stage? ticket stageIndexWriteComplete
+              | .responseBatch _ _ _ _ =>
                   stageRecord stage? ticket stageIndexWriteComplete
               | _ => pure ()
 
@@ -2783,13 +2989,34 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
             await (handleStreamFailureMachine.run () pc connection state streamId detail)
           match handled with
           | .deferred =>
-              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              retryPendingIO connection
               return (.continue state remaining (deferred.push (streamId, detail)))
           | .failed error =>
               await (finishFailureMachine.run () pc connection state error deferred)
               return .finish
           | .handled nextState =>
-              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              retryPendingIO connection
+              return (.continue nextState remaining deferred)
+      | .responseBatch batchStreamId batchStatus batchHeaders batchBody =>
+          let streamId : UInt32 := batchStreamId
+          let status : Http.Status := batchStatus
+          let headers : Array Http.Header := batchHeaders
+          let body : ByteArray := batchBody
+          let batchEvents : List Http.H2.Server.Event :=
+            .responseHead streamId status headers false
+              :: inlineCompleteChunkEvents streamId #[body] false
+          let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+            await (performInlineEventBatchMachine.run pc connection state batchEvents)
+          let nextState : Http.H2.Server.State := stepped.1
+          let error? : Option Http.H2.Server.ServerError := stepped.2
+          match error? with
+          | some error =>
+              await (finishFailureMachine.run () pc connection nextState error deferred)
+              return .finish
+          | .none =>
+              retryPendingIO connection
+              stageNoteOwnerEvent connection.stage? connection.streamsRef connection.inlineRef
+                event
               return (.continue nextState remaining deferred)
       | _ =>
           let decoded : Except Http.H2.Server.ServerError Http.H2.Server.Event :=
@@ -2799,6 +3026,8 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
                 .ok (.responseHead streamId status headers endStream)
             | .responseChunk streamId piece last =>
                 .ok (.responseChunk streamId piece last)
+            | .responseBatch _ _ _ _ =>
+                .error (.invalidEvent "the response batch event reached the handler dispatch")
             | .responseFailed _ detail true => .error (.invalidEvent detail)
             | .bytes _ => .error (.invalidEvent "the byte event reached the handler dispatch")
             | .eof _ => .error (.invalidEvent
@@ -2824,7 +3053,7 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
                       await (finishFailureMachine.run () pc connection nextState error deferred)
                       return .finish
                   | .none =>
-                      retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+                      retryPendingIO connection
                       stageNoteOwnerEvent connection.stage? connection.streamsRef
                         connection.inlineRef event
                       return (.continue nextState remaining deferred)
@@ -3030,16 +3259,24 @@ SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, reads frames i
 through the pure `Http.H2.Server` core, and writes every frame the core emits through awaited
 `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` batches (only the owner writes).
 `options.dispatch` selects how each request stream's handler work runs. Under the default
-`.mailbox`, each request stream's handler work is offered to that stream's bounded mailbox as an
-`H2WorkItem` implementing `Dispatch.MailboxJob`, with a single receiving computation per stream;
-the owner offers with `trySend` only, and a stalled worker's stream withholds its receive credit
-instead of parking the owner. Under `.inline`, no per-stream mailbox channel, worker computation,
+`.mailbox`, a bodyful request stream's handler work is offered to that stream's bounded mailbox as
+an `H2WorkItem` implementing `Dispatch.MailboxJob`, with a single receiving computation per
+stream; the owner offers with `trySend` only, and a stalled worker's stream withholds its receive
+credit instead of parking the owner. A bodyless request stream (head with `END_STREAM`) takes a
+direct worker task instead: no per-stream mailbox channel, work item, pending queue or close drain
+is created, its body reader constantly reports `.end`, and the owner spawns that one worker task at
+the complete-frame-batch delivery flush so a reset in the same batch retires the stream before its
+handler starts, keeping the handler off the owner lane and concurrent across bodyless streams.
+Under `.inline`, no per-stream mailbox channel, worker computation,
 or channel work item is created: the owner buffers the request body on its lane (reporting each
 buffered piece as consumed) and, once the request side is complete — immediately for a bodyless
 request — runs the handler computation on the connection's owner lane, so the next inline
 stream's handler starts only after the previous one returns. Request body pieces carry the core's
 cumulative stream offsets and the body cursor asserts contiguity. A response body source's IO
-work runs on the route's blocking pool under both selections.
+work runs on the route's blocking pool under both selections except for an eligible attested eager
+response, which an inline route delivers directly from its attested bytes on the owner lane and a
+mailbox route hands to the owner lane as one response batch event stepped through the pure core
+as one action batch, with no reader open and no blocking-pool hop on either selection.
 
 Failure policy: a handler or response-policy failure before any response byte is stream-local: it
 resets only that stream with `RST_STREAM(INTERNAL_ERROR)` and writes no response bytes for it
@@ -3047,20 +3284,37 @@ while the connection keeps serving its other streams, whereas a body-source fail
 response head has started is connection-level, not stream-local. A failure after a response
 byte was produced, a malformed or oversized header block, a flow-control or frame refusal, or any
 other connection-inconsistent event ends the connection: the route writes a GOAWAY carrying the
-failure's mapped RFC 9113 error code before closing, applies `failAll` so each active stream's
-mailbox is closed and drained (or its inline stream reset and cleared) with its reset flag set,
-and closes the event channel. Every failure reaches the required `onFailure` callback: a
-stream-scoped `H2Failure.stream streamId detail` for
+failure's mapped RFC 9113 error code before closing, applies `failAll` so each active bodyful
+stream's mailbox is closed and drained, each active bodyless stream is marked reset and its
+deferred worker task dropped, and each inline stream is reset and cleared, all with their reset
+flags set, and closes the event channel. Every failure reaches the required `onFailure` callback:
+a stream-scoped `H2Failure.stream streamId detail` for
 a stream-local failure and for each active stream's `failAll` outcome, and one
-`H2Failure.connection detail` for the connection-level failure. Inline response delivery streams
-by default: with `inlineResponsePrefetch := false` (the default) every inline response body source
-is streamed through the generic machine, writing HEADERS before opening or pulling the source and
-pulling to its terminal `.end`. With `inlineResponsePrefetch := true` under `.inline` or the
-inline routes, an inline response body source with an exact declared length at most
-`h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool action
-and its head and body are framed in one write batch where flow control allows; larger,
-unknown-length, trailer-bearing and head-only inline responses keep the streaming machine. Under
-`.mailbox` dispatch the option is ignored and the mailbox response machine is unchanged. The route
+`H2Failure.connection detail` for the connection-level failure. On an inline route, a response body
+source that strictly attests its exact eager bytes (`eagerBytes?` present and its declared
+`length` equal to those bytes' size), at most `h2InlineResponseBufferLimit` octets long, on a
+non-head-only response carrying no `Trailer` header field is delivered directly from those
+attested bytes on the owner lane regardless of `inlineResponsePrefetch`, with no reader open and
+no blocking-pool hop; its head and body chunk events are stepped through the pure core as one
+action batch and framed in one write batch where flow control allows. Otherwise inline response
+delivery streams by default: with `inlineResponsePrefetch := false` (the default) an inline
+response body source that does not take the attested path is streamed through the generic
+machine, writing HEADERS before opening or pulling the source and pulling to its terminal `.end`.
+With `inlineResponsePrefetch := true` under `.inline` or the inline routes, such a body source
+with an exact declared length at most `h2InlineResponseBufferLimit` and no `Trailer` header field
+is drained in one blocking-pool action and its head and body are framed in one write batch where
+flow control allows; an overrun frames the head and prefetched pieces in that batch and then
+continues the streaming pump from the held oversized piece. Head-only and bodyless responses send
+the head with `END_STREAM` and never open the source; larger, unknown-length and trailer-bearing
+inline responses keep the streaming machine, and a moved attestation whose declared length
+disagrees with its eager bytes follows the non-attested inline path with its declared length. On
+`.mailbox` dispatch, a response body source meeting the same strict attested
+eligibility on a non-head-only final response is sent from the stream's worker to the owner lane
+as one response batch event carrying the status, headers and attested bytes, and the owner steps
+its head and one final body chunk (an empty final chunk for empty bytes) through the pure core as
+one action batch, with no reader open and no blocking-pool hop, so HEADERS/CONTINUATION and DATA
+frames coalesce where flow control allows; non-attested mailbox responses keep the streaming
+machine and ignore `inlineResponsePrefetch`. The route
 is h2c only, with no admission bound; `handlerContext` is the caller's own value, `count?`,
 `forceHandoff` and `announce` are the group startup controls `serveH1CarrierGroupPinnedStreaming` exposes. When `onAccepted?` is `some observe`,
 each accepted connection calls public `PinnedConn.acceptedLoopId?` once on its owner lane and
@@ -3111,8 +3365,11 @@ item is created, the connection's owner lane buffers the request body and runs e
 handler computation itself, and within one connection the next inline stream's handler starts only
 after the previous one returns. The route is `serveH2CarrierGroupPinnedStreaming` with `dispatch := .inline`;
 `H2InlineOptions` carries only the advertised `serverSettings`, the connection reader's
-`readControls`, and the `inlineResponsePrefetch` fast-path opt-in (enabled by `true`, streaming
-when `false`), so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
+`readControls`, and the `inlineResponsePrefetch` fast-path opt-in for non-attested response body
+sources (an eligible attested eager response is delivered directly on the owner lane regardless of
+the option; `false` streams other non-head-only body sources, `true` prefetches eligible body
+sources not taking the attested path), so a mailbox dispatch is unrepresentable. Connection
+machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
 `forceHandoff` and `announce` group startup controls are those of `serveH2CarrierGroupPinnedStreaming` unchanged, and
 `onAccepted?` carries the same optional accepted-connection observation. -/
@@ -3156,8 +3413,8 @@ private def serveH2SharedPoolWidth : Nat := 4
 and close-once rollback in the runtime; every accepted `PinnedConn` gets a non-blocking
 `PinnedConn → Pinned Unit` body on the accepting worker's owner lane with pinned delivery
 installed. The connection core is `serveH2CarrierGroupPinnedStreaming`'s unchanged with fixed `.inline` stream dispatch,
-and `H2InlineOptions.inlineResponsePrefetch` enables the bounded buffered inline response fast
-path exactly as on `serveH2CarrierGroupPinnedStreamingInline`; the route owns and shuts down its response-source blocking
+and the attested eager response delivery and `H2InlineOptions.inlineResponsePrefetch` fast path
+behave exactly as on `serveH2CarrierGroupPinnedStreamingInline`; the route owns and shuts down its response-source blocking
 pool and reads the diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2CarrierGroupPinnedStreaming` does. Returns the
 runtime's typed
 refusal/failure result unchanged. -/
