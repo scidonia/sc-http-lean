@@ -62,10 +62,12 @@
   policy. `h1-carrier-group-pinned-streaming-upgrade` answers a validated upgrade with
   `101 Switching Protocols` and echoes client data frames over the upgraded connection.
   `h2-carrier-group-pinned-streaming-dispatch-inline` and
-  `h2-carrier-group-pinned-streaming-inline` opt into the bounded inline response prefetch fast
-  path (`inlineResponsePrefetch := true`) and measure that opt-in path, while
-  `h2-carrier-group-pinned-streaming`'s mailbox dispatch stays on the unchanged streaming response
-  machine and default routes remain streaming unless they opt in.
+  `h2-carrier-group-pinned-streaming-inline` set `inlineResponsePrefetch := true` for non-attested
+  sources, and `h2-carrier-group-pinned-streaming` leaves it off; the handler's fixed 200-byte
+  `BodySource.ofBytes` response is a strict attested eager response, so every H2 arm takes the
+  attested fast path regardless of the option (owner-lane action batch inline, one response batch
+  event on `.mailbox`), while non-attested inline sources stream by default and non-attested
+  mailbox sources stream unchanged and ignore the option.
   `serveH1CarrierGroupQueuedBuffered` is the carrier-group / queued-placement / buffered / h1
   route, `serveH1CarrierGroupPinnedBuffered` is the carrier-group / pinned-placement / buffered /
   h1 route, and `serveH1SingleQueuedBuffered` is the single / queued-placement / buffered / h1
@@ -738,8 +740,12 @@ def runWsServe (options : Options) (context : HandlerContext) (shutdown : Shutdo
 
 
 /-- The h2c `serveH2CarrierGroupPinnedStreaming` route on `p` carriers with the given dispatch
-selection. The inline dispatch opts into the bounded inline response prefetch fast path, while
-the mailbox dispatch leaves it off and stays on the unchanged streaming response machine. -/
+selection. The handler's fixed 200-byte `BodySource.ofBytes` response is a strict attested eager
+response, so both dispatch selections deliver it from its attested bytes regardless of
+`inlineResponsePrefetch` (owner-lane action batch inline, one response batch event on
+`.mailbox`). The inline dispatch sets the option for non-attested sources while the mailbox
+dispatch leaves it off; non-attested mailbox responses stream unchanged and bodyless mailbox
+requests use the direct worker. -/
 def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : HandlerContext)
     (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
   let executor ←

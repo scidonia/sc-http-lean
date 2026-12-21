@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors and request signer hook |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serveH1CarrierGroupPinnedStreaming`/`serveH1CarrierGroupPinnedStreamingUpgrade`, carrier-group queued-placement/buffered/h1 `serveH1CarrierGroupQueuedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `serveH1CarrierGroupPinnedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveH1CarrierGroupPinnedDispatch`/`serveH1CarrierGroupPinnedDispatchWithReport` with route-owned teardown and report, caller-owned `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`), caller-owned `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop over `Runtime.servePinned`, generic `PinnedStreamingHandler Context` with lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) and optional response source that takes the exact attested eager fixed fast path or streams on a width-4 blocking pool, required `onBodyFailure`, optional `onAccepted?`, typed `PinnedServeFailure`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2CarrierGroupPinnedStreaming`, the carrier-group pinned/streaming `serveH2CarrierGroupPinnedStreamingInline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`); `H2Options` and `H2InlineOptions` carry the additive `inlineResponsePrefetch : Bool := false` option (default `false` streams every inline response source; `true` opts into the bounded `h2InlineResponseBufferLimit` fast path for a known exact length at most 4096 with no `Trailer` header and is the caller's pre-read attestation; ignored under `.mailbox`; `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map it; public route signatures are unchanged otherwise); the H1 routes consume a response body source's exact attested `BodySource.eagerBytes?` bytes when they match its declared `length`, sending the head and body in one coalesced `PinnedConn.sendAll` batch on the pinned owner lane without opening a reader or using the blocking pool on the pinned streaming/upgrade/dispatch routes and taking the exact-match shortcut on buffered routes while generic, mismatched, unknown-length and gated sources keep head-first sending and blocking-pool streaming and HEAD/no-body responses send the head alone without opening the source; bodyless requests use a lazy request-body cursor whose next observation is `.end` without cursor allocation or owner-lane bookkeeping; dispatch inline/mailbox bookkeeping leaves and mailbox drain-loop bookkeeping are fused with admission, cancellation, teardown, report and FIFO semantics preserved; the package contract `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, fallback controls and bodyful/error behavior |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serveH1CarrierGroupPinnedStreaming`/`serveH1CarrierGroupPinnedStreamingUpgrade`, carrier-group queued-placement/buffered/h1 `serveH1CarrierGroupQueuedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `serveH1CarrierGroupPinnedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveH1CarrierGroupPinnedDispatch`/`serveH1CarrierGroupPinnedDispatchWithReport` with route-owned teardown and report, caller-owned `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`), caller-owned `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop over `Runtime.servePinned`, generic `PinnedStreamingHandler Context` with lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) and optional response source that takes the exact attested eager fixed fast path or streams on a width-4 blocking pool, required `onBodyFailure`, optional `onAccepted?`, typed `PinnedServeFailure`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2CarrierGroupPinnedStreaming`, the carrier-group pinned/streaming `serveH2CarrierGroupPinnedStreamingInline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`); `H2Options` and `H2InlineOptions` carry the additive `inlineResponsePrefetch : Bool := false` option (default `false` streams every non-attested inline response source; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact length at most 4096 with no `Trailer` header and is the caller's pre-read attestation; ignored under `.mailbox` for non-attested sources; `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map it; public route signatures are unchanged otherwise); an eligible strict attested eager response (declared length equal to its `BodySource.eagerBytes?` size at most 4096, no `Trailer` header, non-head-only) is delivered from its attested bytes regardless of the option as an owner-lane action batch on inline routes or one response batch event on `.mailbox`, and a bodyless `.mailbox` request takes one direct worker task with a constant `.end` body reader and no per-stream mailbox channel, work item, pending queue or close drain; the H1 routes consume a response body source's exact attested `BodySource.eagerBytes?` bytes when they match its declared `length`, sending the head and body in one coalesced `PinnedConn.sendAll` batch on the pinned owner lane without opening a reader or using the blocking pool on the pinned streaming/upgrade/dispatch routes and taking the exact-match shortcut on buffered routes while generic, mismatched, unknown-length and gated sources keep head-first sending and blocking-pool streaming and HEAD/no-body responses send the head alone without opening the source; bodyless requests use a lazy request-body cursor whose next observation is `.end` without cursor allocation or owner-lane bookkeeping; dispatch inline/mailbox bookkeeping leaves and mailbox drain-loop bookkeeping are fused with admission, cancellation, teardown, report and FIFO semantics preserved; the package contract `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, fallback controls and bodyful/error behavior |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -257,32 +257,52 @@ reuse the `Http.Value` and `Http.Server.Response` types and the wire syntax the 
 `serveH2CarrierGroupPinnedStreaming`, its inline serving shape `serveH2CarrierGroupPinnedStreamingInline` (carrier-group/pinned/streaming/h2), and
 the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) serve h2c HTTP/2 through the pure
 `Http.H2.Server` connection core. `H2Options.inlineResponsePrefetch : Bool := false` and
-`H2InlineOptions.inlineResponsePrefetch : Bool := false` gate the bounded inline HTTP/2 response
-fast path, whose public `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds it. With
-the default `false`, every inline response body source streams through the unchanged streaming
-machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to
-its terminal `.end`, including known-small sources gated at `openReader` or first pull. With
-`true`, a response body source whose known exact `source.length` is at most `4096` and whose
-response carries no `Trailer` header field (matched ASCII-case-insensitively) is drained in one
-blocking-pool action and its `HEADERS`/`CONTINUATION` and `DATA` events are stepped through the
-pure core as one action batch, coalescing into one write batch where flow control permits; `true`
-is the caller's attestation that response body sources on the route are safe to pre-read (do not
-block `openReader` or the first `next`). Under peer flow-control backpressure, such as a zero or
-small initial stream send window, an eligible opted-in response remains on the bounded fast path:
-it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure
-core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies
-send credit, preserving header and body order with no loss; core flow control is never bypassed.
-Source-side gated or backpressured sources stay on the streaming machine under the default
-`inlineResponsePrefetch := false` and in ineligible-shape fallback, while `true` remains the
-caller's attestation that route sources are safe to pre-read; no send window is bypassed.
-Unknown-length, over-limit, `Trailer`-header, head-only
-and overrunning responses keep the existing streaming delivery machine under either option value,
-and `inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is
-unchanged. `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into
-inline delivery; the public route signatures are unchanged except for the two additive option
-fields. In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set
-`inlineResponsePrefetch := true` to measure the opt-in path; `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch
-unchanged, and default routes (`inlineResponsePrefetch := false`) remain streaming. `serveH1CarrierGroupPinnedStreaming` and
+`H2InlineOptions.inlineResponsePrefetch : Bool := false` opt non-attested inline response
+delivery into the bounded inline HTTP/2 response fast path, whose public
+`HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds it. An eligible strict attested
+eager response — `BodySource.eagerBytes?` present with declared `length` equal to its bytes' size,
+at most `4096` octets, no `Trailer` header field (matched ASCII-case-insensitively), on a
+non-head-only final response — is delivered from its attested bytes regardless of
+`inlineResponsePrefetch`: on inline routes the owner lane steps its head and body as one action
+batch with no reader open and no blocking-pool hop, and on `.mailbox` routes the stream worker
+hands the attested body to the owner lane as one response batch event with no reader open or
+blocking-pool hop. Otherwise, with the default `inlineResponsePrefetch := false`, every
+non-attested inline response body source streams through the unchanged streaming machine:
+`HEADERS` is written before the source is opened or pulled, and the source is pulled to its
+terminal `.end`, including known-small sources gated at `openReader` or first pull. With `true`, a
+non-attested response body source whose known exact `source.length` is at most `4096` and whose
+response carries no `Trailer` header field is drained in one blocking-pool action and its
+`HEADERS`/`CONTINUATION` and `DATA` events are stepped through the pure core as one action batch,
+coalescing into one write batch where flow control permits; `true` is the caller's attestation
+that response body sources on the route are safe to pre-read (do not block `openReader` or the
+first `next`). Under peer flow-control backpressure, such as a zero or small initial stream send
+window, an eligible response remains on its fast path: it handles only its declared body of at
+most `4096` octets, buffers that bounded body in the pure core response body, writes `HEADERS`,
+and withholds `DATA` until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body
+order with no loss; core flow control is never bypassed. Source-side gated or backpressured
+sources stay on the streaming machine under the default `inlineResponsePrefetch := false` and in
+ineligible-shape fallback, while `true` remains the caller's attestation that route sources are
+safe to pre-read; no send window is bypassed. Head-only and bodyless responses send the head with
+`END_STREAM` and never open their source. Unknown-length, over-limit, `Trailer`-header and
+overrunning non-attested responses keep the existing streaming delivery machine under either
+option value; an overrun first frames the head and pieces before the oversized piece in the
+prefetch batch and then continues the streaming pump. On `.mailbox`, non-attested response sources
+stream unchanged and ignore `inlineResponsePrefetch`, which selects only the inline prefetch path
+for non-attested sources. A bodyless `.mailbox` request (head with `END_STREAM`) takes one direct
+worker task with a constant `.end` body reader and no per-stream mailbox channel, work item,
+pending queue or close drain, with its worker start deferred to the complete-frame-batch flush so
+a same-batch reset retires the stream before the handler starts and concurrency across bodyless
+streams is preserved; bodyful `.mailbox` requests keep the per-stream mailbox.
+`serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map
+`H2InlineOptions.inlineResponsePrefetch` into inline delivery; the public route signatures are
+unchanged except for the two additive option fields. In `bench/ServeBench.lean`, the bench
+handler's fixed 200-byte `BodySource.ofBytes` response is a strict attested eager response, so the
+`h2-carrier-group-pinned-streaming-dispatch-inline`,
+`h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming` arms take the
+attested fast path regardless of `inlineResponsePrefetch`; the inline arms set
+`inlineResponsePrefetch := true` for non-attested sources, and default routes
+(`inlineResponsePrefetch := false`) stream non-attested inline sources and ignore the option on
+non-attested `.mailbox` sources. `serveH1CarrierGroupPinnedStreaming` and
 `serveH1CarrierGroupPinnedStreamingUpgrade` run on LeanIn's
 pinned group-carrier entrypoint: the caller supplies the executor, its own handler context, the
 carrier count and the
@@ -290,9 +310,12 @@ address, and each accepted connection is a `PinnedConn` whose request pulls, han
 socket writes — and, on `serveH1CarrierGroupPinnedStreamingUpgrade`, a handover continuation — stay on that connection's owner
 lane. A response body source's `openReader` and `next` run on the route-owned blocking pool, except
 that an exact attested eager fixed response sends its head and body in one coalesced
-`PinnedConn.sendAll` batch on the owner lane without opening a reader or using the pool and an
-opted-in eligible inline HTTP/2 fast-path response drains its source in one blocking-pool action
-while every other response keeps per-pull streaming; HTTP framing and socket writes stay pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
+`PinnedConn.sendAll` batch on the owner lane without opening a reader or using the pool, an
+eligible strict attested eager HTTP/2 response is delivered from its attested bytes without
+opening a reader or using the pool (owner-lane action batch inline or one response batch event
+under `.mailbox`), and an opted-in eligible non-attested inline HTTP/2 fast-path response drains
+its source in one blocking-pool action while every other response keeps per-pull streaming; HTTP
+framing and socket writes stay pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
 per-call controls: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`,
 `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatchWithReport`
 and `serveH1CarrierGroupPinnedDispatch` take an optional trailing `(readControls : ReadControls := {})`,
@@ -524,27 +547,36 @@ lane awaits `PinnedConn.recvWith?` and forwards octets through the connection's 
 under `.inline` the connection machine reads directly with `PinnedConn.recvWith?` under the
 route's clock and read controls with no reader child and no event-channel crossing for connection
 reads. Each stream's handler work is dispatched per `H2Options.dispatch`: under the default
-`.mailbox`, it goes through its own bounded mailbox with one receiving computation and
-`trySend`-only offers — a stalled worker withholds that stream's receive credit while sibling
-streams complete; under `.inline`, the handler computation runs on the connection's owner lane
-with no mailbox channel or stream worker. Body pieces carry cumulative stream offsets asserted
-for contiguity, and response body sources' IO runs on the route's blocking pool. Inline response
-delivery is gated by `H2Options.inlineResponsePrefetch : Bool := false`: with the default `false`,
-every inline response body source streams through the unchanged streaming machine (`HEADERS`
-written before opening or pulling, terminal `.end`); with `true`, an eligible response whose known
-exact `source.length` is at most `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) and whose
-response carries no `Trailer` header field is drained in one blocking-pool action and stepped as
-one write batch where flow control permits. Under peer flow-control backpressure, such as a zero or
-small initial stream send window, an eligible opted-in response remains on the bounded fast path:
-it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure
-core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies
-send credit, preserving header and body order with no loss; core flow control is never bypassed.
-Source-side gated or backpressured sources stay on the streaming machine under the default
-`inlineResponsePrefetch := false` and in ineligible-shape fallback, while `true` remains the
-caller's attestation that route sources are safe to pre-read; no send window is bypassed.
-`inlineResponsePrefetch` is ignored under `.mailbox`,
-whose streaming response machine is unchanged, and `true` is the caller's attestation that
-response body sources on the route are safe to pre-read. A stream-local handler or response-policy failure before any response byte
+`.mailbox`, a bodyful request's handler work goes through its own bounded mailbox with one
+receiving computation and `trySend`-only offers — a stalled worker withholds that stream's
+receive credit while sibling streams complete — while a bodyless request (head with `END_STREAM`)
+gets one direct worker task, a constant `.end` body reader and no per-stream mailbox channel,
+work item, pending queue or close drain, with its start deferred to the complete-frame-batch flush
+so a same-batch reset retires it before the handler starts and concurrency across bodyless streams
+is preserved; under `.inline`, the handler computation runs on the connection's owner lane with no
+mailbox channel or stream worker. Body pieces carry cumulative stream offsets asserted for
+contiguity, and non-attested response body sources' IO runs on the route's blocking pool. An
+eligible strict attested eager response — `BodySource.eagerBytes?` present with declared `length`
+equal to its bytes' size, at most `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`), no
+`Trailer` header field and non-head-only final response — is delivered from its attested bytes
+regardless of `inlineResponsePrefetch`, as an owner-lane action batch on inline routes or one
+response batch event from the stream worker on `.mailbox`, with no reader open or blocking-pool
+hop. Inline response delivery is gated by `H2Options.inlineResponsePrefetch : Bool := false` for
+non-attested sources: with the default `false`, every non-attested inline response body source
+streams through the unchanged streaming machine (`HEADERS` written before opening or pulling,
+terminal `.end`); with `true`, a non-attested response whose known exact `source.length` is at
+most `4096` and whose response carries no `Trailer` header field is drained in one blocking-pool
+action and stepped as one write batch where flow control permits. Under peer flow-control
+backpressure, such as a zero or small initial stream send window, an eligible response remains on
+its bounded fast path: it handles only its declared body of at most `4096` octets, buffers that
+bounded body in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer
+`WINDOW_UPDATE` supplies send credit, preserving header and body order with no loss; core flow
+control is never bypassed. Source-side gated or backpressured sources stay on the streaming
+machine under the default `inlineResponsePrefetch := false` and in ineligible-shape fallback,
+while `true` remains the caller's attestation that route sources are safe to pre-read; no send
+window is bypassed. `inlineResponsePrefetch` is ignored under `.mailbox` for non-attested response
+sources, whose streaming response machine is unchanged, and `true` is the caller's attestation
+that non-attested response body sources on the route are safe to pre-read. A stream-local handler or response-policy failure before any response byte
 resets only that stream (`RST_STREAM` INTERNAL_ERROR); a failure after the response head has
 started (including a response body-source failure), a malformed or oversized header block, or a
 flow-control or frame refusal ends the connection with a GOAWAY carrying the mapped RFC 9113
@@ -564,16 +596,19 @@ The group accepts on `p` carriers and each accepted connection is a `PinnedConn`
 accepting carrier's owner lane; dispatch is fixed `.inline`, so each stream's handler runs on its
 connection's owner lane with no per-stream mailbox channel, worker computation or channel work
 item, and handler execution is serialized per connection. The connection machine, direct-read inline reader, writer,
-body cursors, failure policy, blocking-pool response sources, stage instrument and startup
+body cursors, failure policy, non-attested blocking-pool response sources, stage instrument and startup
 controls are `serveH2CarrierGroupPinnedStreaming`'s unchanged. `serveH2CarrierGroupPinnedStreamingInline` maps `H2InlineOptions.inlineResponsePrefetch`
-into inline delivery: with the default `false`, every inline response body source streams through
-the unchanged streaming machine (`HEADERS` written before opening or pulling, terminal `.end`);
-with `true`, the shared inline response fast path drains a known-length body source of at most
+into inline delivery for non-attested sources: an eligible strict attested eager response is
+delivered from its attested bytes on the owner lane regardless of the option; otherwise, with the
+default `false`, every non-attested inline response body source streams through the unchanged
+streaming machine (`HEADERS` written before opening or pulling, terminal `.end`); with `true`,
+the shared inline response fast path drains a non-attested known-length body source of at most
 `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) octets whose response carries no `Trailer`
 header field in one blocking-pool action and steps its `HEADERS`/`CONTINUATION` and `DATA` frames
-into one write batch where flow control allows; unknown-length, over-limit, `Trailer`-header,
-head-only and overrunning responses stream as before, and `true` is the caller's attestation that
-response body sources on the route are safe to pre-read. Under peer flow-control backpressure,
+into one write batch where flow control allows; head-only and bodyless responses send the head with
+`END_STREAM` and never open their source, unknown-length, over-limit, `Trailer`-header and
+overrunning non-attested responses stream as before, and `true` is the caller's attestation that
+non-attested response body sources on the route are safe to pre-read. Under peer flow-control backpressure,
 such as a zero or small initial stream send window, an eligible opted-in response remains on the
 bounded fast path: it drains only its declared body of at most `4096` octets, buffers that bounded
 body in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer
@@ -602,10 +637,12 @@ accepted `PinnedConn` body non-blockingly on the accepting worker's owner lane w
 installed; typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and
 `PinnedServeFailure` (`.refused`, `.failed`) pass through unchanged. The connection core is
 `serveH2CarrierGroupPinnedStreaming`'s with fixed `.inline`, and it maps `H2InlineOptions.inlineResponsePrefetch` into
-inline delivery: with the default `false`, every inline response body source streams through the
-unchanged streaming machine (`HEADERS` before opening or pulling, terminal `.end`); with `true`,
-it shares the bounded inline response fast path (`h2InlineResponseBufferLimit`, 4096) for eligible
-known-length non-`Trailer` response bodies while other responses keep streaming, and `true` is
+inline delivery for non-attested sources: an eligible strict attested eager response is delivered
+from its attested bytes on the owner lane regardless of the option; otherwise, with the default
+`false`, every non-attested inline response body source streams through the unchanged streaming
+machine (`HEADERS` before opening or pulling, terminal `.end`); with `true`, it shares the bounded
+inline response fast path (`h2InlineResponseBufferLimit`, 4096) for eligible known-length
+non-`Trailer` non-attested response bodies while other responses keep streaming, and `true` is
 the caller's attestation that response body sources on the route are safe to pre-read; the public
 route signature is unchanged except for the additive option fields. The route owns and shuts down its response-source blocking pool
 (width 4, `shutdownAndWait` waits for every worker and is unbounded if a job never returns) and
@@ -616,9 +653,11 @@ admitted body is parked and returns
 response written and an empty `onFailure` register. Stream-local failure callback rows are pinned
 for the unchanged connection core by `http-server-leanin-h2-shared-serve-contract` and
 `http-server-leanin-h2-failure-contract`, the inline HTTP/2 response fast-path opt-in fast and
-fallback rows, default-false streaming rows (including known-small sources gated at `openReader`
-or first pull delivering `HEADERS` while the gate is held), and the `.mailbox` control by
-`http-server-leanin-h2-inline-fastpath-contract`, and the caller-owned serve
+fallback rows, H2FP1–H2FP19 attested inline and mailbox rows, default-false streaming rows
+(including known-small sources gated at `openReader` or first pull delivering `HEADERS` while the
+gate is held), and the non-attested `.mailbox` control by
+`http-server-leanin-h2-inline-fastpath-contract`, the bodyless mailbox rows in the dispatch,
+reset-drain, failure, credit and body-order contracts, and the caller-owned serve
 contract pins the connection callback rows and the empty register under executor stop; blocking-pool shutdown and the
 stage-instrument dump are inherited implementation and diagnostic behavior rather than assertions
 of the new check. `Runtime.serveShared` still publishes its delivery route
@@ -640,11 +679,17 @@ body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref 
 directly, while a request with a body owns one cursor-owned progress ref whose state is created on
 first pull; inline consumption advances by a head index without array copies, and buffer
 append/drop avoid copies when the buffer is empty or wholly consumed. The diagnostic
-`H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: every inline
-request sample reports `spawns=0` and `channel=0`, while a `.mailbox` request sample reports
-`spawns>=1` and its channel crossings. The retained response path still runs response body sources
-on the route's blocking pool (one blocking-pool action for an eligible opted-in
-`inlineResponsePrefetch := true` response, per-pull streaming otherwise), and the awaited handler
+`H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request
+samples report `spawns=0` and `channel=0`; a `.mailbox` bodyless request sample records
+`spawns=1` and `channel=1` when its response is an eligible attested eager source, `spawns=4` and
+`channel=3` for a non-attested streaming response, `spawns=0` and `channel=0` when reset retires
+it before its worker starts, `spawns=1` and `channel=0` for a reset after handler start or an
+active-stream `failAll` row, `spawns=1` and `channel=1` for a bodyless handler failure, and a
+bodyful mailbox control records `spawns>=1` with its channel crossings (recorded `spawns=4`).
+Non-attested response body sources run on the route's blocking pool (one blocking-pool action for
+an eligible opted-in `inlineResponsePrefetch := true` response, per-pull streaming otherwise),
+while an eligible strict attested eager response is delivered from its attested bytes without a
+reader open or blocking-pool hop; the awaited handler
 computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync` writes and
 `PinnedConn.recvWith?` reads remain pinned route awaits with LeanIn `v0.26.1`'s foreign
 `commitStop` stop registration and carrier wake; no public owner-origin await or restart-free

@@ -1474,6 +1474,7 @@ require_route_contract_fact inline-description 'The `h2-inline-fastpath-contract
 require_route_contract_fact inline-limit '`h2InlineResponseBufferLimit`, 4096'
 require_route_contract_fact h2fp1 'H2FP1'
 require_route_contract_fact h2fp7 'H2FP7'
+require_route_contract_fact h2fp19 'H2FP19'
 require_route_contract_fact route-intro 'the HTTP/2 inline fast-path, shared-serve and caller-owned serve contracts'
 require_route_contract_fact outer-timeout 'credit, reset-drain, dispatch, inline fast-path, failure, shared-serve, caller-owned serve and pinned raw-op commands run under the outer `timeout`'
 if [ "$group_fail" -eq 0 ]; then
@@ -1491,14 +1492,14 @@ require_prefetch_fact() {
 }
 require_prefetch_fact option-h2 '`H2Options.inlineResponsePrefetch : Bool := false`'
 require_prefetch_fact option-h2inline '`H2InlineOptions.inlineResponsePrefetch : Bool := false`'
-require_prefetch_fact default-streaming 'With the default `false`, every inline response body source streams through the unchanged streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.'
+require_prefetch_fact default-streaming 'With the default `false`, every non-attested inline response body source streams through the unchanged streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.'
 require_prefetch_fact opt-in-attestation '`true` is the caller'"'"'s attestation that response body sources on the route are safe to pre-read'
-require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is unchanged.'
+require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox` for non-attested response sources, whose streaming response machine is unchanged.'
 require_prefetch_fact mapping '`serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery'
 require_prefetch_fact signatures 'the public route signatures are unchanged except for the two additive option fields'
 require_prefetch_fact bench-arms '`h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`'
-require_prefetch_fact bench-default 'default routes (`inlineResponsePrefetch := false`) remain streaming'
-require_prefetch_fact bench-mailbox '`h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged'
+require_prefetch_fact bench-default 'default routes (`inlineResponsePrefetch := false`) stream non-attested inline sources and ignore the option on non-attested `.mailbox` sources'
+require_prefetch_fact bench-mailbox '`h2-carrier-group-pinned-streaming` sends the attested response as one response batch event and uses the direct worker for bodyless requests'
 require_prefetch_fact contract-default-gated 'known-small sources gated at `openReader` or at first pull that deliver `HEADERS` while the gate is held then complete with terminal `.end`'
 require_prefetch_fact contract-mailbox 'the `serveH2CarrierGroupPinnedStreaming` `.mailbox` control with `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`'
 require_prefetch_fact doc-shape-opt-in 'its opt-in arm statement that `bench/ServeBench.lean`'"'"'s `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` while default routes remain streaming'
@@ -1610,9 +1611,9 @@ require_inline_route_fact() {
 require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2CarrierGroupPinnedStreaming\` with \`.inline\` dispatch, \`serveH2CarrierGroupPinnedStreamingInline\`, and \`serveH2SinglePinnedStreaming\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake, and the connection machine reads directly with \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its compiled reader child and event channel."
 require_inline_route_fact lazy-cursor 'The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
 require_inline_route_fact lazy-copies 'inline consumption advances by a head index without array copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed'
-require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request samples report `spawns=0` and `channel=0`, while `.mailbox` request samples report `spawns>=1` and their channel crossings.'
-require_inline_route_fact retained-limitations "The retained response path still runs response body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
-require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'"'"'s unchanged.'
+require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request samples report `spawns=0` and `channel=0`; a `.mailbox` bodyless request sample records `spawns=1` and `channel=1` when its response is an eligible attested eager source, `spawns=4` and `channel=3` for a non-attested streaming response, `spawns=0` and `channel=0` when reset retires it before its worker starts, `spawns=1` and `channel=0` for a reset after handler start or an active-stream `failAll` row, `spawns=1` and `channel=1` for a bodyless handler failure, and a bodyful mailbox control records `spawns>=1` with its channel crossings (recorded `spawns=4`).'
+require_inline_route_fact retained-limitations "The non-attested response path still runs response body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), while an eligible strict attested eager response is delivered from its attested bytes without a reader open or blocking-pool hop, and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
+require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, non-attested blocking-pool response sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'"'"'s unchanged.'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS inline-overhead-route: direct-read inline path, lazy cursor/copy, stage-counter, and retained-limitation facts present\n'
 fi
