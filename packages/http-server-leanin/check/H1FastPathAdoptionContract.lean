@@ -34,6 +34,19 @@
   per steady-state request. Same-run controls assert the existing per-call deadline,
   pre-fired stop, peer half-close and malformed framing refusal outcomes on both routes.
 
+  The S3 pinned buffered fast-path scenario drives the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` route at one carrier with a check-owned
+  loopback HTTP/1.1 client and a scripted synchronous `BufferedHandler` returning an exact
+  `BodySource.ofBytes` fixed response. After a warm-up keep-alive GET and at handler-entry
+  boundaries around N = 8 steady-state bodyless keep-alive GETs, the check compares each
+  response's exact bytes and parsed status, headers, body and framing against the check-owned
+  reference response, observes the handler's owner lane, worker and thread identity through
+  public runtime observations, and asserts from public `Executor.snapshot` that
+  `pinnedBroadcasts` does not change and `pinnedTaken` increases by at most two settlements
+  per steady-state request. Same-run controls assert peer half-close, malformed framing 400
+  refusal, buffered-body POST delivery, scripted handler-error containment, and explicit
+  readControls deadline and pre-fired stop outcomes on the buffered route.
+
   Run from the package directory:
     lake build http-server-leanin-h1-fastpath-adoption-contract &&
     lake exe http-server-leanin-h1-fastpath-adoption-contract
@@ -2618,6 +2631,644 @@ def s1RunControls (kind : S1RouteKind) : IO Bool := do
   ok := (← s1RunMalformedControl kind) && ok
   pure ok
 
+/-! ## Scenario `s3-pinned-buffered-owner-lane-fast-path` -/
+
+def s3Body : ByteArray := "s3-pinned-buffered-response-body-exact".toUTF8
+def s3PostBody : ByteArray := "s3-buffered-request-body-exact".toUTF8
+def s3WarmupTarget : String := "/s3/warmup"
+def s3FirstSteadyTarget : String := "/s3/first-steady"
+def s3SteadyTarget : String := "/s3/steady"
+def s3BarrierTarget : String := "/s3/barrier"
+def s3MalformedTarget : String := "/s3/malformed"
+def s3PostTarget : String := "/s3/post-body"
+def s3ErrorTarget : String := "/s3/handler-error"
+def s3SteadyRequests : Nat := 8
+def s3ReadDeadlineMs : Nat := 50
+def s3HandlerErrorMessage : String := "s3-buffered-handler-failure"
+
+structure S3ResponseRef where
+  response : Http.Server.Response
+  body : ByteArray
+  wire : ByteArray
+
+def s3MakeResponse (body : ByteArray) : IO S3ResponseRef := do
+  let contentLength ← s1ContentLengthHeader (toString body.size)
+  let response : Http.Server.Response :=
+    { status := { code := 200 }, headers := #[contentLength],
+      body := some (Http.BodySource.ofBytes body) }
+  match Http.H1.encodeResponseHead response.status response.headers response.version "" with
+  | .error error =>
+      throw (IO.userError s!"the check's reference response head does not encode: {repr error}")
+  | .ok head =>
+      pure { response := response, body := body, wire := head ++ body }
+
+def s3CheckResponse (label : String) (response : S1ClientResponse)
+    (expected : S3ResponseRef) : IO Bool :=
+  match response with
+  | .complete raw parsed => do
+      let wireOk ← checkEqBytes
+        s!"{label}: exact response bytes equal the check-owned reference bytes"
+        expected.wire raw
+      let lengthFields := s1HeaderFields parsed.headers "content-length"
+      let connectionFields := s1HeaderFields parsed.headers "connection"
+      let parsedOk :=
+        parsed.statusCode == expected.response.status.code &&
+        parsed.body == expected.body &&
+        lengthFields.size == 1 &&
+        (match lengthFields[0]? with
+         | some field => field.value == toString expected.body.size
+         | none => false) &&
+        connectionFields.isEmpty
+      let parsedCheck ← checkThat
+        s!"{label}: parsed response status, body, Content-Length and reusable connection bind to the reference"
+        s!"status {parsed.statusCode}, body {describeBytes parsed.body}, Content-Length fields {lengthFields.size}, Connection fields {connectionFields.size}"
+        parsedOk
+      pure (wireOk && parsedCheck)
+  | .closed received detail => do
+      reportFailure
+        s!"{label}: exact response bytes equal the check-owned reference bytes"
+        s!"no complete response: closed after {received} bytes: {detail}"
+      pure false
+  | .malformed detail => do
+      reportFailure
+        s!"{label}: exact response bytes equal the check-owned reference bytes" detail
+      pure false
+
+def s3CheckSteadyResponses (label : String) (responses : Array S1ClientResponse)
+    (expected : S3ResponseRef) : IO Bool := do
+  let mut ok := true
+  let mut index := 0
+  for response in responses.toList do
+    index := index + 1
+    ok := (← s3CheckResponse s!"{label} {index}" response expected) && ok
+  ok := (← checkEqNat s!"{label}: steady-state response count" s3SteadyRequests responses.size) && ok
+  pure ok
+
+def s3KeepAliveRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
+
+def s3MalformedRequest : ByteArray :=
+  ("GET " ++ s3MalformedTarget
+    ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n").toUTF8
+
+def s3PostRequest (target : String) (body : ByteArray) : ByteArray :=
+  (("POST " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+    ++ toString body.size ++ "\r\n\r\n").toUTF8 ++ body)
+
+def s3ObserveWarmup (observation : Std.Mutex S1HandlerObservation)
+    (lane? : Option (LeanIn.Sched.Executor.OwnerToken × Nat))
+    (worker? : Option Nat) (tid : Nat) : IO Unit :=
+  s1UpdateObservation observation fun current =>
+    { current with
+      handlerLane? := lane?
+      handlerWorker? := worker?
+      handlerTid? := some tid
+      warmupRuns := current.warmupRuns + 1 }
+
+def s3EnterFirstSteady (observation : Std.Mutex S1HandlerObservation)
+    (gates : S1WindowGates) : IO Unit := do
+  s1UpdateObservation observation fun current =>
+    { current with steadyEntries := current.steadyEntries + 1 }
+  Event.signal gates.s0Reached
+  Event.wait gates.s0Release
+
+def s3EnterBarrier (observation : Std.Mutex S1HandlerObservation)
+    (gates : S1WindowGates) : IO Unit := do
+  s1UpdateObservation observation fun current =>
+    { current with barrierEntries := current.barrierEntries + 1 }
+  Event.signal gates.s1Reached
+  Event.wait gates.s1Release
+
+def s3WindowHandler (observation : Std.Mutex S1HandlerObservation)
+    (gates : S1WindowGates) (expected : S3ResponseRef)
+    (warmupTarget firstSteadyTarget barrierTarget : String) :
+    HttpServerLeanin.BufferedHandler Unit :=
+  fun () request => do
+    let target := request.head.target
+    if target == warmupTarget then do
+      let lane? ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.currentOwnerLane?
+      let worker? ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.worker?
+      let tid ← (monadLift tidNow : LeanIn.Task.EAsync IO.Error Nat)
+      let _ ← (monadLift (s3ObserveWarmup observation lane? worker? tid) :
+        LeanIn.Task.EAsync IO.Error Unit)
+      pure expected.response
+    else if target == firstSteadyTarget then do
+      let _ ← (monadLift (s3EnterFirstSteady observation gates) :
+        LeanIn.Task.EAsync IO.Error Unit)
+      pure expected.response
+    else if target == barrierTarget then do
+      let _ ← (monadLift (s3EnterBarrier observation gates) :
+        LeanIn.Task.EAsync IO.Error Unit)
+      pure expected.response
+    else
+      pure expected.response
+
+structure S3StartedRoute where
+  executor : LeanIn.Runtime.Executor 256
+  address : Std.Net.SocketAddress
+  port : Nat
+  serverTask : _root_.Task (Except IO.Error Unit)
+  routeResultRef : IO.Ref (Option String)
+  outerErrorRef : IO.Ref (Option String)
+  failures : Std.Mutex (Array IO.Error)
+  carriersRef : IO.Ref (Option (LeanIn.Runtime.Carriers 256))
+
+def s3StartRoute (handler : HttpServerLeanin.BufferedHandler Unit)
+    (readControls : HttpServerLeanin.ReadControls := {})
+    (executor? : Option (LeanIn.Runtime.Executor 256) := none) :
+    IO (Except String S3StartedRoute) := do
+  let executor : LeanIn.Runtime.Executor 256 ←
+    match executor? with
+    | some existing => pure existing
+    | none => LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let routeResultRef ← IO.mkRef (none : Option String)
+  let outerErrorRef ← IO.mkRef (none : Option String)
+  let carriersRef ← IO.mkRef (none : Option (LeanIn.Runtime.Carriers 256))
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let recordFailure : IO.Error → IO Unit := fun error => do
+    failures.atomically do
+      let current ← (get : Std.AtomicT (Array IO.Error) IO (Array IO.Error))
+      set (current.push error)
+  let serverTask ← IO.asTask (do
+      try
+        let (carriers, outcome) ←
+          HttpServerLeanin.serveH1CarrierGroupPinnedBuffered executor () 1
+            (LeanIn.Runtime.loopback 0) handler
+            (count? := some 1)
+            (announce := fun address _ => Announce.publish announce address)
+            (onBodyFailure := recordFailure)
+            (readControls := readControls)
+        carriersRef.set (some carriers)
+        routeResultRef.set (some (match outcome with
+          | .ok () => "ok"
+          | .error error => errorText error))
+      catch error =>
+        outerErrorRef.set (some (toString error))
+        Announce.fail announce error) _root_.Task.Priority.dedicated
+  let _watch ← IO.asTask (do
+      match ← IO.wait serverTask with
+      | .ok () =>
+          Announce.fail announce
+            (IO.userError "the pinned buffered route ended before announcing its address")
+      | .error error => Announce.fail announce error) _root_.Task.Priority.dedicated
+  match ← Announce.wait announce with
+  | .error error =>
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait serverTask
+      LeanIn.Runtime.Io.stop
+      pure (.error (errorText error))
+  | .ok address =>
+      pure (.ok
+        { executor := executor
+          address := address
+          port := portOf address
+          serverTask := serverTask
+          routeResultRef := routeResultRef
+          outerErrorRef := outerErrorRef
+          failures := failures
+          carriersRef := carriersRef })
+
+def s3FinishRoute (started : S3StartedRoute) :
+    IO (Except IO.Error String × Array IO.Error) := do
+  let served ← IO.wait started.serverTask
+  let routeResult? ← started.routeResultRef.get
+  let outerError? ← started.outerErrorRef.get
+  let failures ← started.failures.atomically do
+    pure (← (get : Std.AtomicT (Array IO.Error) IO (Array IO.Error)))
+  try started.executor.stop catch _error => pure ()
+  match ← started.carriersRef.get with
+  | some carriers =>
+      try finishCarriers carriers catch _error => pure ()
+  | none => pure ()
+  LeanIn.Runtime.Io.stop
+  let summary : Except IO.Error String :=
+    match served with
+    | .error error => .error error
+    | .ok () =>
+        match routeResult? with
+        | some text =>
+            if text == "ok" then .ok text else .error (IO.userError text)
+        | none =>
+            match outerError? with
+            | some text => .error (IO.userError text)
+            | none => .error (IO.userError "no route outcome was recorded")
+  pure (summary, failures)
+
+def s3CheckHandlerObservation (label : String) (started : S3StartedRoute)
+    (observation : S1HandlerObservation) : IO Bool := do
+  let token := LeanIn.Sched.Executor.ownerToken started.executor
+  let mut ok := true
+  ok := (← checkThat s!"{label}: handler observed the route's owner lane at worker 0"
+    s!"observed lane {optText (fun pair => s!"worker-{pair.2}") observation.handlerLane?}"
+    (laneMatches token observation.handlerLane? 0)) && ok
+  ok := (← checkThat s!"{label}: handler observed worker 0"
+    s!"observed worker? {optNatText observation.handlerWorker?}"
+    (observation.handlerWorker? == some 0)) && ok
+  match observation.handlerTid? with
+  | none =>
+      ok := (← checkThat s!"{label}: handler observed its thread identity"
+        "no handler thread identity was recorded" false) && ok
+  | some tid =>
+      let tids ← metricTids started.executor
+      match metricTidAt tids 0 with
+      | some carrierTid =>
+          ok := (← checkThat s!"{label}: handler thread identity equals the worker-0 carrier thread"
+            s!"handler TID {tid}, worker-0 carrier TID {carrierTid}"
+            (tid == carrierTid)) && ok
+      | none =>
+          ok := (← checkThat s!"{label}: handler thread identity equals the worker-0 carrier thread"
+            s!"no worker-0 carrier TID was reported (handler TID {tid})" false) && ok
+  pure ok
+
+def s3WindowClient (port : Nat) (requests : Nat) : IO S1WindowOutcome := do
+  let mut outcome : S1WindowOutcome := {}
+  try
+    let sock ← s1Connect port
+    try
+      s1SendBytes sock (s3KeepAliveRequest s3WarmupTarget)
+      let warmup ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+        ByteArray.empty ByteArray.empty 0
+      outcome := { outcome with warmup := some warmup }
+      let mut steady : Array S1ClientResponse := #[]
+      s1SendBytes sock (s3KeepAliveRequest s3FirstSteadyTarget)
+      let firstResponse ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+        ByteArray.empty ByteArray.empty 0
+      steady := steady.push firstResponse
+      for _ in List.range (requests - 1) do
+        s1SendBytes sock (s3KeepAliveRequest s3SteadyTarget)
+        let response ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+          ByteArray.empty ByteArray.empty 0
+        steady := steady.push response
+      outcome := { outcome with steady := steady }
+      s1SendBytes sock (s3KeepAliveRequest s3BarrierTarget)
+      let barrier ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+        ByteArray.empty ByteArray.empty 0
+      outcome := { outcome with barrier := some barrier }
+    finally
+      s1CloseSocket sock
+  catch error =>
+    outcome := { outcome with error := some (toString error) }
+  pure outcome
+
+def s3RunWindowScenario : IO Bool := do
+  let label := "s3-pinned-buffered-owner-lane-fast-path"
+  try
+    let expected ← s3MakeResponse s3Body
+    let observation ← Std.Mutex.new ({} : S1HandlerObservation)
+    let s0Reached ← Event.new
+    let s0Release ← Event.new
+    let s1Reached ← Event.new
+    let s1Release ← Event.new
+    let gates : S1WindowGates :=
+      { s0Reached := s0Reached, s0Release := s0Release,
+        s1Reached := s1Reached, s1Release := s1Release }
+    let handler := s3WindowHandler observation gates expected
+      s3WarmupTarget s3FirstSteadyTarget s3BarrierTarget
+    match ← s3StartRoute handler with
+    | .error detail =>
+        reportFailure s!"{label}: the public route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        ok := (← s1CheckLoopbackAddress
+          s!"{label}: announced route address is IPv4 loopback with a nonzero port"
+          started.address) && ok
+        let clientTask ← IO.asTask (s3WindowClient started.port s3SteadyRequests)
+          _root_.Task.Priority.dedicated
+        Event.wait gates.s0Reached
+        let snapshot0 ← LeanIn.Sched.Executor.snapshot started.executor
+        Event.signal gates.s0Release
+        Event.wait gates.s1Reached
+        let snapshot1 ← LeanIn.Sched.Executor.snapshot started.executor
+        Event.signal gates.s1Release
+        let clientOutcome ←
+          match ← IO.wait clientTask with
+          | .ok outcome => pure outcome
+          | .error error =>
+              pure { ({} : S1WindowOutcome) with error := some (toString error) }
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkThat s!"{label}: onBodyFailure received no connection failure"
+          s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        let observed ← s1ReadObservation observation
+        ok := (← s3CheckHandlerObservation label started observed) && ok
+        match clientOutcome.error with
+        | some detail =>
+            ok := (← checkThat s!"{label}: the loopback client completed the keep-alive exchange"
+              detail false) && ok
+        | none => do
+            match clientOutcome.warmup with
+            | some warmup =>
+                ok := (← s3CheckResponse s!"{label}: warm-up response" warmup expected) && ok
+            | none =>
+                ok := (← checkThat s!"{label}: warm-up response"
+                  "no warm-up response was recorded" false) && ok
+            ok := (← s3CheckSteadyResponses s!"{label}: steady-state response"
+              clientOutcome.steady expected) && ok
+            match clientOutcome.barrier with
+            | some barrier =>
+                ok := (← s3CheckResponse s!"{label}: barrier response" barrier expected) && ok
+            | none =>
+                ok := (← checkThat s!"{label}: barrier response"
+                  "no barrier response was recorded" false) && ok
+        let takenBefore := s1SumNat snapshot0.pinnedTaken
+        let takenAfter := s1SumNat snapshot1.pinnedTaken
+        let takenDelta := takenAfter - takenBefore
+        let bound := 2 * s3SteadyRequests
+        ok := (← checkThat
+          s!"{label}: pinnedBroadcasts delta across the steady-state window is zero"
+          s!"pinnedBroadcasts before {snapshot0.pinnedBroadcasts}, after {snapshot1.pinnedBroadcasts}, delta {snapshot1.pinnedBroadcasts - snapshot0.pinnedBroadcasts}"
+          (snapshot1.pinnedBroadcasts == snapshot0.pinnedBroadcasts)) && ok
+        ok := (← checkThat
+          s!"{label}: pinnedTaken delta across {s3SteadyRequests} steady-state requests is bounded by 2 per request (observed delta {takenDelta}, bound {bound})"
+          s!"pinnedTaken before {snapshot0.pinnedTaken}, after {snapshot1.pinnedTaken}, delta {takenDelta}, bound {bound}"
+          (takenDelta <= bound)) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the scenario completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+/-! ## S3 same-run controls -/
+
+def s3Bump (called : IO.Ref Nat) : IO Unit :=
+  called.modify fun count => count + 1
+
+def s3CountingHandler (called : IO.Ref Nat) (expected : S3ResponseRef) :
+    HttpServerLeanin.BufferedHandler Unit :=
+  fun () _request => do
+    let _ ← (monadLift (s3Bump called) : LeanIn.Task.EAsync IO.Error Unit)
+    pure expected.response
+
+def s3ErrorHandler (called : IO.Ref Nat) (message : String) :
+    HttpServerLeanin.BufferedHandler Unit :=
+  fun () _request => do
+    let _ ← (monadLift (s3Bump called) : LeanIn.Task.EAsync IO.Error Unit)
+    throw (IO.userError message)
+
+def s3RunHalfCloseControl : IO Bool := do
+  let label := "s3-pinned-buffered-fast-path-controls peer-half-close"
+  try
+    let expected ← s3MakeResponse s3Body
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s3CountingHandler called expected
+    match ← s3StartRoute handler with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => do
+          Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown sock)
+          s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: a peer close before any request ends the connection with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        ok := (← checkThat s!"{label}: onBodyFailure receives no connection failure"
+          s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s3RunMalformedControl : IO Bool := do
+  let label := "s3-pinned-buffered-fast-path-controls malformed-framing-refusal"
+  try
+    let expected ← s3MakeResponse s3Body
+    let expectedRefusalWire ← s1MakeRefusalWire
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s3CountingHandler called expected
+    match ← s3StartRoute handler with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let (response, trailing) ← s1WithSocket started.port fun sock => do
+          s1SendBytes sock s3MalformedRequest
+          let response ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+            ByteArray.empty ByteArray.empty 0
+          let trailing ← s1ReadToEndBytes sock
+          pure (response, trailing)
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the framing refusal closes after the refusal with no trailing bytes"
+          ByteArray.empty trailing) && ok
+        match response with
+        | .complete raw parsed => do
+            ok := (← checkEqBytes
+              s!"{label}: the framing refusal writes the exact check-owned refusal bytes"
+              expectedRefusalWire raw) && ok
+            let contentLengthFields := s1HeaderFields parsed.headers "content-length"
+            let connectionFields := s1HeaderFields parsed.headers "connection"
+            let refusedOk :=
+              parsed.statusCode == 400 &&
+              parsed.body.isEmpty &&
+              contentLengthFields.size == 1 &&
+              (match contentLengthFields[0]? with
+               | some field => field.value == "0"
+               | none => false) &&
+              connectionFields.size == 1 &&
+              (match connectionFields[0]? with
+               | some field => field.value == "close"
+               | none => false)
+            ok := (← checkThat
+              s!"{label}: the refusal parses to status 400 with no body, one zero Content-Length and one Connection: close"
+              s!"status {parsed.statusCode}, body {describeBytes parsed.body}, Content-Length fields {contentLengthFields.size}, Connection fields {connectionFields.size}"
+              refusedOk) && ok
+        | .closed received detail =>
+            ok := (← checkThat s!"{label}: the framing refusal response parses"
+              s!"no complete response: closed after {received} bytes: {detail}" false) && ok
+        | .malformed detail =>
+            ok := (← checkThat s!"{label}: the framing refusal response parses" detail false) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        ok := (← checkThat s!"{label}: onBodyFailure receives no connection failure"
+          s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+structure S3BodyObservation where
+  body : ByteArray := ByteArray.empty
+  ended : Bool := false
+
+def s3RecordBodyObservation (state : Std.Mutex S3BodyObservation)
+    (body : ByteArray) (ended : Bool) : IO Unit :=
+  state.atomically do
+    set ({ body := body, ended := ended } : S3BodyObservation)
+
+def s3BodyControlHandler (state : Std.Mutex S3BodyObservation)
+    (expected : S3ResponseRef) : HttpServerLeanin.BufferedHandler Unit :=
+  fun () request => do
+    let mut body := ByteArray.empty
+    let mut ended := false
+    while !ended do
+      let read : Http.BodyRead ←
+        (monadLift request.body.next : LeanIn.Task.EAsync IO.Error Http.BodyRead)
+      match read with
+      | .piece piece => body := body ++ piece
+      | .end => ended := true
+      | .error detail =>
+          throw (IO.userError s!"the check's buffered request-body read failed: {detail}")
+    let _ ← (monadLift (s3RecordBodyObservation state body ended) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    pure expected.response
+
+def s3RunBodyControl : IO Bool := do
+  let label := "s3-pinned-buffered-fast-path-controls bodyful-post-buffered-body"
+  try
+    let expected ← s3MakeResponse s3Body
+    let observation ← Std.Mutex.new ({} : S3BodyObservation)
+    let handler := s3BodyControlHandler observation expected
+    match ← s3StartRoute handler with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let response ← s1WithSocket started.port fun sock => do
+          s1SendBytes sock (s3PostRequest s3PostTarget s3PostBody)
+          let response ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+            ByteArray.empty ByteArray.empty 0
+          pure response
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← s3CheckResponse s!"{label}: response" response expected) && ok
+        let observed ← observation.atomically do
+          pure (← (get : Std.AtomicT S3BodyObservation IO S3BodyObservation))
+        ok := (← checkThat s!"{label}: the buffered handler received the exact complete request body"
+          s!"observed {describeBytes observed.body}, ended {observed.ended}"
+          (observed.body == s3PostBody && observed.ended)) && ok
+        ok := (← checkThat s!"{label}: onBodyFailure receives no connection failure"
+          s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s3RunErrorContainmentControl : IO Bool := do
+  let label := "s3-pinned-buffered-fast-path-controls handler-error-containment"
+  try
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s3ErrorHandler called s3HandlerErrorMessage
+    match ← s3StartRoute handler with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => do
+          s1SendBytes sock (s3KeepAliveRequest s3ErrorTarget)
+          s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk
+          s!"{label}: public route returns .ok () after a contained handler failure"
+          routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the failing connection closes with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckExactFailure
+          s!"{label}: onBodyFailure receives the exact handler error once"
+          s3HandlerErrorMessage failures) && ok
+        let count ← called.get
+        ok := (← checkEqNat s!"{label}: the scripted handler was invoked once" 1 count) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s3RunDeadlineControl : IO Bool := do
+  let label := "s3-pinned-buffered-fast-path-controls deadline"
+  try
+    let expected ← s3MakeResponse s3Body
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s3CountingHandler called expected
+    let harnessClock ← LeanIn.Runtime.HarnessClock.new
+    let clockExecutor ← LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 1
+    let baseClock := LeanIn.Runtime.HarnessClock.clockWithWake harnessClock
+      (LeanIn.Runtime.sharedPush clockExecutor)
+    let arms ← S1ArmCounter.new
+    let clock := s1RecordingClock baseClock arms
+    let bound : Std.Time.Millisecond.Offset :=
+      Std.Time.Millisecond.Offset.ofNat s3ReadDeadlineMs
+    let readControls : HttpServerLeanin.ReadControls :=
+      { clock? := some clock, readDeadline? := some bound }
+    match ← s3StartRoute handler readControls (executor? := some clockExecutor) with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => do
+          arms.waitAbove 0
+          let _ ← LeanIn.Runtime.HarnessClock.advance harnessClock
+          s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the expired head-read deadline closes with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        ok := (← s1CheckExactFailure
+          s!"{label}: onBodyFailure receives the exact expired error once"
+          "the request head read expired" failures) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s3RunStopControl : IO Bool := do
+  let label := "s3-pinned-buffered-fast-path-controls pre-fired-stop"
+  try
+    let expected ← s3MakeResponse s3Body
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s3CountingHandler called expected
+    let stop ← s1NewStop
+    s1FireStop stop
+    let readControls : HttpServerLeanin.ReadControls := { stop? := some stop }
+    match ← s3StartRoute handler readControls with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s3FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the pre-fired stop closes with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        ok := (← s1CheckExactFailure
+          s!"{label}: onBodyFailure receives the exact stopped error once"
+          "the request head read was stopped" failures) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s3RunControls : IO Bool := do
+  let mut ok := true
+  ok := (← s3RunHalfCloseControl) && ok
+  ok := (← s3RunMalformedControl) && ok
+  ok := (← s3RunBodyControl) && ok
+  ok := (← s3RunErrorContainmentControl) && ok
+  ok := (← s3RunDeadlineControl) && ok
+  ok := (← s3RunStopControl) && ok
+  pure ok
+
 end H1FastPathAdoptionContract
 
 def main : IO UInt32 := do
@@ -2633,4 +3284,6 @@ def main : IO UInt32 := do
   ok := (← H1FastPathAdoptionContract.s1RunWindowScenario .group) && ok
   ok := (← H1FastPathAdoptionContract.s1RunControls .single) && ok
   ok := (← H1FastPathAdoptionContract.s1RunControls .group) && ok
+  ok := (← H1FastPathAdoptionContract.s3RunWindowScenario) && ok
+  ok := (← H1FastPathAdoptionContract.s3RunControls) && ok
   pure (if ok then 0 else 1)

@@ -1408,7 +1408,11 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
   `OwnerLaneCell` accessed only on the owner lane. Blocking response-source work still submits to
   the route's blocking pool through a leaf, and a caller callback that must still run while the
   route drains after its executor stopped keeps a callback leaf. The buffered pinned group route
-  keeps its compiled-machine primitives. Each route resolves its read controls once from its hooks
+  uses the same direct `PinnedConn.recvWithPinned`, owner-lane sends, `PinnedConn.liftIO`,
+  per-connection `OwnerLaneCell` and owner-lane handler-slot synchronization: a handler that
+  settles during its first step needs no mutex, condition variable, await leaf or stop
+  registration, while a suspended handler parks on a bounded owner-lane await fallback until its
+  outcome returns to the owner lane. Each route resolves its read controls once from its hooks
   and the caller's optional `ReadControls`: by default the route uses its own live clock with no
   per-call deadline and no stop arm, which takes LeanIn's lightweight no-mutex/no-condvar/no-timer
   receive path; an explicit deadline or stop arm keeps the clock-driven scheduled/swept outcomes.
@@ -4205,108 +4209,107 @@ def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
   `serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn's pinned group-carrier route: each
   accepted connection is a `PinnedConn` body owned by the accepting carrier's owner lane, with no
   queued placement, no shared inject, no cross-carrier migration, and no route-owned blocking
-  pool. The buffered request and response semantics are `serveH1SinglePinnedBuffered`'s; the connection loop is a
-  compiled pinned-body machine and the handler's `EAsync` runs under the connection route's own
-  operation context and owner push. -/
+  pool. The buffered request and response semantics are `serveH1SinglePinnedBuffered`'s; the connection loop and its
+  head/body/response helpers run directly in `Pinned` on the owner lane, and the handler's `EAsync`
+  runs under the connection route's own operation context and owner push. -/
 
 /-- Build the buffered route's handler request from its parsed head and buffered body reader. -/
 private def bufferedRequest (head : Http.H1.RequestHead) (body : Http.BodyReader) :
     Http.Server.Request :=
   { head := head, body := body }
 
-/-- Read one request head on a compiled pinned-body connection machine: the buffered route's
-semantics over `PinnedConn.recvWith?` under the route's clock and per-call controls. A head over
-the configured head-byte or field-count cap is `.limit`; a clean end between requests is
-`.endOfConnection`; a malformed head, a partial head cut off at end of input, or a read failure is
-the route's connection error. -/
-private async def readHeadBufferedPinned
-    (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (clock : LeanIn.Runtime.Clock)
-    (controls : LeanIn.Runtime.PinnedRecvControls)
-    (requestLimits : RequestLimits)
-    (input : ByteArray) : HeadRead := do
-  match Http.H1.parseRequestHead requestLimits.wire input with
-  | .ok (head, rest) => return (.ok head rest)
-  | .error error =>
-      match error with
-      | .headTooLarge _ => return .limit
-      | .tooManyHeaderFields _ => return .limit
-      | .headIncomplete =>
-          let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
-            await (LeanIn.Async.awaitOp push
-              (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
-          match outcome with
-          | .ok (some (some bytes)) =>
-              let input := input ++ bytes
-              recurse
-          | .ok (some none) =>
-              if input.isEmpty then return .endOfConnection
-              else
-                throw (.userError
-                  "the peer closed before a complete request head arrived")
-          | .ok none =>
-              throw (.userError "the request head read expired")
-          | .error .deadline =>
-              throw (.userError "the request head read expired")
-          | .error .cancelled =>
-              throw (.userError "the request head read was stopped")
-          | .error .closed =>
-              throw (.userError "the connection is closed")
-          | .error (.io message) =>
-              throw (.userError message)
-          | .error error =>
-              throw (.userError (netMessage error))
-      | _ => throw (.userError s!"malformed request head: {reprStr error}")
+/-- The per-connection state of the buffered pinned route, held in one unpublished
+`OwnerLaneCell` accessed only on the connection's owner lane: the first post-settlement fatal
+handler failure, the current handler request's generation, pending flag, outcome, suspended
+handler resume callback and post-settlement deferred items, and the owner worker index used to
+fire deferred items. Once the connection ends, the cell is published so its shell finalizer may
+release a stored value off the owner thread. -/
+private structure BufferedConnectionState where
+  /-- The first post-settlement raw handler throw observed on this connection. -/
+  fatal : Option IO.Error := none
+  /-- The current handler request's generation; an item from an earlier generation is late. -/
+  generation : Nat := 0
+  /-- Whether the current handler request has not settled yet. -/
+  pending : Bool := false
+  /-- The settled current handler outcome, when one arrived. -/
+  outcome : Option (Except IO.Error Http.Server.Response) := none
+  /-- The suspended-handler owner-lane resume callback, once a request parked on one. -/
+  resume? : Option (Except IO.Error Http.Server.Response → IO Unit) := none
+  /-- Raw items a settled handler scheduled, drained on the owner lane before the response. -/
+  deferred : List LeanIn.Task.Item := []
+  /-- The connection's owner worker index, read from the handler context. -/
+  ownerWorker : Nat := 0
+  /-- The owner-lane-bound connection obtained once at connection start through `route.run`, so
+  the handler's operation context carries the connection owner's firing identity. -/
+  ownerPc? : Option LeanIn.Runtime.PinnedConn := none
 
-/-- Buffer a complete request body on a compiled pinned-body connection machine: the buffered
-route's incremental decoder over `PinnedConn.recvWith?`, retaining every decoded piece and
-checking each against the configured body cap before it is kept. The bytes beyond the completed
-body are returned for the next request, and a trailer section over the field cap is `.trailerLimit`,
-which the route refuses before dispatch. A malformed or truncated body, an over-cap body, and a
-receive failure are the route's connection error. -/
-private async def bufferBodyPinned
+private instance : Nonempty BufferedConnectionState :=
+  ⟨{ }⟩
+
+/-- Record the first post-settlement fatal handler failure on the connection, never replacing an
+earlier one. -/
+private def recordBufferedFatal
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
+    (error : IO.Error) : IO Unit := do
+  let state : BufferedConnectionState ← liftM stateCell.get
+  match state.fatal with
+  | some _ => pure ()
+  | none => liftM (stateCell.set { state with fatal := some error })
+
+/-- Fire the post-settlement items a handler scheduled while the connection still owns its owner
+lane, in scheduling order, as one owner-lane drain. A cancelled item is skipped, as the owner
+lane's own item firing skips steps of a cancelled token. -/
+private partial def drainBufferedDeferred
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState) : IO Unit := do
+  let state : BufferedConnectionState ← liftM stateCell.get
+  match state.deferred with
+  | [] => pure ()
+  | item :: rest =>
+      liftM (stateCell.set { state with deferred := rest })
+      if ← LeanIn.Task.Item.cancelled item then
+        drainBufferedDeferred stateCell
+      else
+        item.act state.ownerWorker
+        drainBufferedDeferred stateCell
+
+/-- Buffer a complete request body on the connection's owner lane: the buffered route's
+incremental decoder over `PinnedConn.recvWithPinned` under the route's clock and per-call
+controls, retaining every decoded piece and checking each against the configured body cap before
+it is kept. The bytes beyond the completed body are returned for the next request, and a trailer
+section over the field cap is `.trailerLimit`, which the route refuses before dispatch. A
+malformed or truncated body, an over-cap body, and a receive failure are the route's connection
+error. -/
+private partial def bufferBodyPinned
     (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
     (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits)
     (state : Http.Wire.RequestBody.State)
     (input : ByteArray)
     (pieces : Array ByteArray)
-    (received : Nat) : BufferedBody := do
+    (received : Nat) : LeanIn.Runtime.Pinned BufferedBody := do
   match Http.Wire.RequestBody.step requestLimits.wire state input with
   | .data bytes next =>
       match checkBodyLimit? requestLimits received bytes with
       | some error => throw error
       | none =>
-          let state : Http.Wire.RequestBody.State := next
-          let input : ByteArray := ByteArray.empty
-          let pieces : Array ByteArray := pieces.push bytes
-          let received : Nat := received + bytes.size
-          recurse
+          bufferBodyPinned pc clock controls requestLimits next ByteArray.empty
+            (pieces.push bytes) (received + bytes.size)
   | .completed bytes _trailers rest =>
       match checkBodyLimit? requestLimits received bytes with
       | some error => throw error
-      | none =>
-          return (.ok (Http.Wire.concatBytes (pieces.push bytes)) rest)
+      | none => pure (.ok (Http.Wire.concatBytes (pieces.push bytes)) rest)
   | .needMore next =>
-      let nextState : Http.Wire.RequestBody.State := next
-      let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
-        await (LeanIn.Async.awaitOp push
-          (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
-      match outcome with
+      match ← recvControlledPinned pc clock controls with
       | .ok (some (some bytes)) =>
-          let state : Http.Wire.RequestBody.State := nextState
-          let input : ByteArray := bytes
-          recurse
+          bufferBodyPinned pc clock controls requestLimits next bytes pieces received
       | .ok (some none) =>
-          match Http.Wire.RequestBody.endOfInput nextState with
+          match Http.Wire.RequestBody.endOfInput next with
           | .completed bytes _trailers rest =>
               match checkBodyLimit? requestLimits received bytes with
               | some error => throw error
               | none =>
-                  return (.ok (Http.Wire.concatBytes (pieces.push bytes)) rest)
+                  pure (.ok (Http.Wire.concatBytes (pieces.push bytes)) rest)
           | .error error =>
               throw (.userError
                 s!"request body framing refused: {reprStr error}")
@@ -4328,178 +4331,273 @@ private async def bufferBodyPinned
       | .error error =>
           throw (.userError
             s!"the connection failed while reading the request body: {netMessage error}")
-  | .error (.tooManyHeaderFields _) => return .trailerLimit
+  | .error (.tooManyHeaderFields _) => pure .trailerLimit
   | .error error =>
       throw (.userError s!"request body framing refused: {reprStr error}")
 
+/-- Bind the connection's owner-lane context once through the connection route's own runner: the
+route places one body step on the accepting owner lane and hands that step the `PinnedConn` with
+the fired owner-lane context bound into it. The bound connection is captured in the connection's
+owner-lane cell and used for the handler's operation context, so the handler observes the route's
+owner lane and worker while the direct request loop keeps using its connection value. This runs
+once per connection before the request loop, not per request. -/
+private def bindBufferedOwnerContext
+    (pc : LeanIn.Runtime.PinnedConn)
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState) :
+    LeanIn.Runtime.Pinned Unit := do
+  let route := LeanIn.Runtime.PinnedConn.route pc
+  let outcome : Except IO.Error Unit ←
+    route.run fun boundPc =>
+      ⟨fun k ctx => do
+        let state : BufferedConnectionState ← liftM stateCell.get
+        liftM (stateCell.set { state with ownerPc? := some boundPc })
+        k (.ok ()) ctx⟩
+  match outcome with
+  | .ok () => pure ()
+  | .error error => throw error
+
 /-- Step one buffered handler on the accepting connection's owner lane under the connection
 route's operation context: the handler computation's scheduling routes come from the route's owner
-push, and every raw item throw arbitrated on the handler's pending state is contained to the
-request by resolving its completion cell with the exact error. A raw throw while the handler is
-still pending settles the cell with the exact error and sets the request cancel token. A raw throw
-raised after the handler already delivered its outcome — synchronously from the step or from a
-scheduled wrapped item — is a post-settlement route-fatal failure: it is recorded in `fatal` and
-never delivered to `onBodyFailure`. -/
+push, and every raw item throw arbitrated on the request's owner-lane slot is contained to the
+request by settling its slot with the exact error. A raw throw while the handler is still pending
+settles the slot with the exact error and sets the request cancel token. A raw throw raised after
+the handler already delivered its outcome — synchronously from the step or from a scheduled wrapped
+item — is a post-settlement route-fatal failure: it is recorded in the connection's `fatal` and
+never delivered to `onBodyFailure`. A synchronous completion settles the owner-lane slot in the
+first step and needs no mutex, condition variable, await leaf or stop registration; an item or
+completion delivered on another thread is routed back to the owner lane through the connection's
+owner push. A settled handler's scheduled items are deferred to an owner-lane drain so they fire
+before the response, preserving their ordering and raw-throw arbitration. -/
 private def startBufferedHandlerPinned {Context : Type}
     (pc : LeanIn.Runtime.PinnedConn)
     (context : Context) (handler : BufferedHandler Context)
     (request : Http.Server.Request)
-    (cell : LeanIn.Runtime.RawCell (Except IO.Error Http.Server.Response))
-    (pending : IO.Ref Bool) (fatal : IO.Ref (Option IO.Error)) :
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
+    (gen : Nat) (ownerTid : UInt64) :
     IO (Except IO.Error Unit) := do
-  let route := LeanIn.Runtime.PinnedConn.route pc
-  let basePush := ownerPush pc
+  let boundState : BufferedConnectionState ← liftM stateCell.get
+  let handlerPc : LeanIn.Runtime.PinnedConn := boundState.ownerPc?.getD pc
+  let route := LeanIn.Runtime.PinnedConn.route handlerPc
+  let basePush := ownerPush handlerPc
   let cancel ← LeanIn.Task.Cancel.new
-  let recordFatal (error : IO.Error) : IO Unit := do
-    let current ← fatal.get
-    match current with
-    | some _ => pure ()
-    | none => fatal.set (some error)
-  let settleFailure (error : IO.Error) : IO Unit := do
-    let wasPending ← pending.modifyGet fun flag => (flag, false)
-    if wasPending then
-      LeanIn.Task.Cancel.set cancel
-      LeanIn.Runtime.RawCell.resolve cell (.error error)
+  let deliverOnOwner (outcome : Except IO.Error Http.Server.Response) : IO Unit := do
+    let state : BufferedConnectionState ← liftM stateCell.get
+    if state.generation == gen && state.pending then
+      match state.resume? with
+      | some resume =>
+          liftM (stateCell.set
+            { state with pending := false, outcome := some outcome, resume? := none })
+          resume outcome
+      | none =>
+          liftM (stateCell.set
+            { state with pending := false, outcome := some outcome })
     else
-      recordFatal error
+      pure ()
+  let settleFailure (error : IO.Error) : IO Unit := do
+    let state : BufferedConnectionState ← liftM stateCell.get
+    if state.generation == gen && state.pending then
+      LeanIn.Task.Cancel.set cancel
+      match state.resume? with
+      | some resume =>
+          liftM (stateCell.set
+            { state with
+              pending := false,
+              outcome := some (.error error),
+              resume? := none })
+          resume (.error error)
+      | none =>
+          liftM (stateCell.set
+            { state with pending := false, outcome := some (.error error) })
+    else
+      recordBufferedFatal stateCell error
+  let deliver (outcome : Except IO.Error Http.Server.Response) : IO Unit := do
+    let tid ← IO.getTID
+    if tid == ownerTid then
+      deliverOnOwner outcome
+    else
+      let action : IO Unit := deliverOnOwner outcome
+      let item : LeanIn.Task.Item := LeanIn.Task.Item.ofAction action
+      liftM (basePush item)
   let wrapItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
     { item with act := fun index => do
         try
           item.act index
         catch error =>
           settleFailure error }
-  let push : LeanIn.Task.Item → BaseIO Unit := fun item => basePush (wrapItem item)
+  let push (item : LeanIn.Task.Item) : BaseIO Unit := do
+    let wrapped := wrapItem item
+    let tid ← IO.getTID
+    if tid == ownerTid then
+      let state ← stateCell.get
+      if state.generation == gen && !state.pending then
+        stateCell.set { state with deferred := state.deferred ++ [wrapped] }
+      else
+        basePush wrapped
+    else
+      basePush wrapped
   let ctx := route.opCtx cancel push
+  let ownerWorker := (LeanIn.Task.Ctx.worker? ctx).getD 0
+  let state : BufferedConnectionState ← liftM stateCell.get
+  liftM (stateCell.set { state with ownerWorker := ownerWorker })
   let computation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
     handler context request
   try
     computation.step
       (fun outcome _ctx' => do
-        let wasPending ← pending.modifyGet fun flag => (flag, false)
-        if wasPending then
-          LeanIn.Runtime.RawCell.resolve cell outcome
-        else
-          pure ())
+        deliver outcome)
       ctx
     pure (.ok ())
   catch error =>
-    let wasPending ← pending.modifyGet fun flag => (flag, false)
-    if wasPending then
+    let state : BufferedConnectionState ← liftM stateCell.get
+    if state.generation == gen && state.pending then
       LeanIn.Task.Cancel.set cancel
-      LeanIn.Runtime.RawCell.resolve cell (.error error)
+      match state.resume? with
+      | some resume =>
+          liftM (stateCell.set
+            { state with
+              pending := false,
+              outcome := some (.error error),
+              resume? := none })
+          resume (.error error)
+      | none =>
+          liftM (stateCell.set
+            { state with pending := false, outcome := some (.error error) })
       pure (.ok ())
     else
-      recordFatal error
+      recordBufferedFatal stateCell error
       pure (.error error)
 
-/-- Invoke one buffered handler on a compiled pinned-body connection machine: create the request's
-completion cell and pending flag on the owner lane, start the handler through
-`startBufferedHandlerPinned`, and await the cell through the connection route's owner-lane machine
-await. The handler's outcome is returned as the machine's value so the route classifies it. A
-recorded post-settlement fatal failure is rethrown as the machine's failure so the connection
-body surfaces it as the group route's exact error instead of reporting it to `onBodyFailure`. -/
-private async def invokeBufferedHandlerPinned
+/-- Park one suspended buffered handler on the connection's owner-lane await fallback: the
+callback registers the owner-lane resume on the connection's cell and `PinnedConn.awaitLeaf` returns
+the handler outcome to the connection's pinned step on the owner lane. This path is taken only
+when the handler did not settle during its first step, so a synchronous handler completes through
+the owner-lane slot without a leaf registration, mutex or condition variable. -/
+private def awaitBufferedHandlerOutcome
     (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
+    (gen : Nat) :
+    LeanIn.Runtime.Pinned (Except IO.Error Http.Server.Response) := do
+  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+    let state : BufferedConnectionState ← liftM stateCell.get
+    if state.generation == gen && state.pending then
+      liftM (stateCell.set
+        { state with resume? := some (fun outcome => resume (.value outcome)) })
+    else
+      match state.outcome with
+      | some outcome => resume (.value outcome)
+      | none =>
+          resume (.error (.userError "the buffered handler completion was lost"))
+  match result with
+  | .value outcome => pure outcome
+  | .error error => throw error
+  | .abort error => throw error
+
+/-- Invoke one buffered handler directly on the connection's owner lane: bump the connection
+slot's handler generation, start the handler through `startBufferedHandlerPinned`, drain any item a
+settled handler deferred, and return the handler's outcome. A handler that settled during its
+first step is read from the owner-lane slot with no mutex, condition variable, await leaf or stop
+registration; a handler that suspended parks on the bounded owner-lane `awaitLeaf` fallback until
+its outcome returns to the owner lane. A recorded post-settlement fatal failure is rethrown so the
+connection body surfaces it as the group route's exact error instead of reporting it to
+`onBodyFailure`. -/
+private def invokeBufferedHandlerPinned
+    (pc : LeanIn.Runtime.PinnedConn)
     (Context : Type)
     (context : Context)
     (handler : BufferedHandler Context)
-    (fatal : IO.Ref (Option IO.Error))
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
+    (ownerTid : UInt64)
     (request : Http.Server.Request) :
-    Except IO.Error Http.Server.Response := do
-  let cell : LeanIn.Runtime.RawCell (Except IO.Error Http.Server.Response) :=
-    await (LeanIn.Runtime.RawCell.new)
-  let pending : IO.Ref Bool :=
-    await (LeanIn.Async.awaitOp push
-      (LeanIn.Task.Async.ofIO (IO.mkRef (true : Bool))))
-  let started : Except IO.Error Unit :=
-    await (LeanIn.Async.awaitOp push
-      (LeanIn.Task.Async.ofIO
-        (startBufferedHandlerPinned pc context handler request cell pending fatal)))
+    LeanIn.Runtime.Pinned (Except IO.Error Http.Server.Response) := do
+  let gen ← pinnedLiftIO pc do
+    let state : BufferedConnectionState ← liftM stateCell.get
+    let gen := state.generation + 1
+    liftM (stateCell.set { state with
+      generation := gen, pending := true, outcome := none, resume? := none })
+    pure gen
+  let started : Except IO.Error Unit ←
+    pinnedLiftIO pc
+      (startBufferedHandlerPinned pc context handler request stateCell gen ownerTid)
+  let (pending, outcomeOpt, fatalAfterStart?) ← pinnedLiftIO pc do
+    drainBufferedDeferred stateCell
+    let state : BufferedConnectionState ← liftM stateCell.get
+    pure (state.pending, state.outcome, state.fatal)
   match started with
   | .error error =>
-      let fatalError? : Option IO.Error :=
-        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO fatal.get))
-      match fatalError? with
+      match fatalAfterStart? with
       | some fatalError => throw fatalError
-      | .none => throw error
+      | none => throw error
   | .ok () =>
-      let fatalError? : Option IO.Error :=
-        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO fatal.get))
-      match fatalError? with
+      match fatalAfterStart? with
       | some fatalError => throw fatalError
-      | .none =>
-          let outcome : Except IO.Error Http.Server.Response :=
-            await (LeanIn.Runtime.RawCell.await cell)
-          let fatalAfter? : Option IO.Error :=
-            await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO fatal.get))
-          match fatalAfter? with
-          | some fatalError => throw fatalError
-          | .none => return outcome
+      | none =>
+          if !pending then
+            match outcomeOpt with
+            | some outcome => pure outcome
+            | none =>
+                throw (.userError "the buffered handler completion was lost")
+          else
+            let outcome ← awaitBufferedHandlerOutcome pc stateCell gen
+            let fatalAfter? ← pinnedLiftIO pc do
+              drainBufferedDeferred stateCell
+              let state : BufferedConnectionState ← liftM stateCell.get
+              pure state.fatal
+            match fatalAfter? with
+            | some fatalError => throw fatalError
+            | none => pure outcome
 
-/-- Prepare and write one buffered final response on a compiled pinned-body connection machine:
-the shared buffered preparation drains the response body before the head declares its size, and
-the response chunks go out as one owner-lane `PinnedConn.sendAsync` or `PinnedConn.sendAllAsync`
-batch. Returns whether the connection remains reusable. A preparation or send failure is the
-route's connection error. -/
-private async def respondBufferedPinned
+/-- Prepare and write one buffered final response directly on the connection's owner lane: the
+shared buffered preparation drains the response body before the head declares its size and runs
+through the synchronous owner-lane `liftIO`, and the response chunks go out as one direct
+owner-lane `PinnedConn.sendOnDeliverRoute` or `PinnedConn.sendAllOnDeliverRoute` batch. Returns
+whether the connection remains reusable. A preparation or send failure is the route's connection
+error. -/
+private def respondBufferedPinned
     (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
     (method : Http.Method)
     (reuseRequest? : Option RequestHeadScan)
-    (response : Http.Server.Response) : Bool := do
+    (response : Http.Server.Response) :
+    LeanIn.Runtime.Pinned Bool := do
   let preparedResult : Except IO.Error PreparedResponse :=
-    await (LeanIn.Async.awaitOp push
-      (LeanIn.Task.Async.ofIO
-        (prepareResponseBuffered method reuseRequest? response)))
+    ← pinnedLiftIO pc (prepareResponseBuffered method reuseRequest? response)
   match preparedResult with
   | .error error => throw error
   | .ok prepared =>
-      let preparedValue : PreparedResponse := prepared
-      match preparedValue.chunks.size with
-      | 0 => return preparedValue.persist
+      match prepared.chunks.size with
+      | 0 => pure prepared.persist
       | 1 =>
-          let sent : Except LeanIn.Net.Error Unit :=
-            await (LeanIn.Async.awaitOp push
-              (LeanIn.Runtime.PinnedConn.sendAsync pc preparedValue.chunks[0]!))
-          match sent with
-          | .ok () => return preparedValue.persist
-          | .error error => throw (.userError (netMessage error))
+          pinnedSend pc prepared.chunks[0]!
+          pure prepared.persist
       | _ =>
-          let sent : Except LeanIn.Net.Error Unit :=
-            await (LeanIn.Async.awaitOp push
-              (LeanIn.Runtime.PinnedConn.sendAllAsync pc preparedValue.chunks))
-          match sent with
-          | .ok () => return preparedValue.persist
-          | .error error => throw (.userError (netMessage error))
+          pinnedSendAll pc prepared.chunks
+          pure prepared.persist
 
-/-- Serve one accepted connection on the pinned buffered route as a compiled pinned-body machine:
-read one request head, apply the buffered refusal policy, buffer a body-bearing request's complete
-body before dispatch, step the handler on the accepting owner lane, prepare and drain the buffered
-response, write it as one owner-lane send batch, and reuse the connection for the next request
-when the route's policy leaves it reusable. The loop is a compiled machine: the connection is the
-constant step parameter, `pending` is the threaded loop state, each receive and send is the
-connection route's owner-lane machine-await, and the response's send batch completes before a
-reusable exchange rebinds `pending` and recurses. -/
-private async def handleConnectionBufferedPinned
+/-- Serve one accepted connection on the pinned buffered route directly on the connection's owner
+lane: read one request head, apply the buffered refusal policy, buffer a body-bearing request's
+complete body before dispatch, step the handler on the accepting owner lane, prepare and drain
+the buffered response, write it as one direct owner-lane send batch, and reuse the connection for
+the next request when the route's policy leaves it reusable. Each head read and body read goes
+through `PinnedConn.recvWithPinned` under the route's clock and per-call controls, bookkeeping
+through `PinnedConn.liftIO`, and each response through `PinnedConn.sendOnDeliverRoute` or
+`PinnedConn.sendAllOnDeliverRoute`; a reusable exchange recurses with the request's rest bytes. -/
+private partial def handleConnectionBufferedPinned
     (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
     (Context : Type)
     (context : Context)
     (handler : BufferedHandler Context)
     (requestLimits : RequestLimits)
     (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
-    (fatal : IO.Ref (Option IO.Error))
-    (pending : ByteArray) : Unit := do
-  let headResult : HeadRead :=
-    await (readHeadBufferedPinned.run pc push clock controls requestLimits pending)
+    (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
+    (ownerTid : UInt64)
+    (pending : ByteArray) : LeanIn.Runtime.Pinned Unit := do
+  let headResult : HeadRead ←
+    readHeadPinned pc clock controls requestLimits pending
   match headResult with
-  | .endOfConnection => return ()
+  | .endOfConnection => pure ()
   | .limit =>
-      let _persist : Bool :=
-        await (respondBufferedPinned.run pc push .get none headLimitRefusal)
-      return ()
+      let _persist ← respondBufferedPinned pc .get none headLimitRefusal
+      pure ()
   | .ok head afterHead =>
       let headValue : Http.H1.RequestHead := head
       let afterHeadBytes : ByteArray := afterHead
@@ -4507,37 +4605,37 @@ private async def handleConnectionBufferedPinned
       match requestScan.refusal? with
       | some status =>
           let refusalStatus : Http.Status := status
-          let _persist : Bool :=
-            await (respondBufferedPinned.run pc push headValue.method none
-              (refusalResponse headValue refusalStatus))
-          return ()
+          let _persist ←
+            respondBufferedPinned pc headValue.method none
+              (refusalResponse headValue refusalStatus)
+          pure ()
       | .none =>
           match requestScan.fixedBodyOverLimit requestLimits with
           | true =>
-              let _persist : Bool :=
-                await (respondBufferedPinned.run pc push headValue.method none
-                  (refusalResponse headValue { code := 413 }))
-              return ()
+              let _persist ←
+                respondBufferedPinned pc headValue.method none
+                  (refusalResponse headValue { code := 413 })
+              pure ()
           | false =>
               match requestScan.bodyless with
               | true =>
                   let reader : Http.BodyReader := emptyBodyReader
                   let request : Http.Server.Request := bufferedRequest headValue reader
-                  let handled : Except IO.Error Http.Server.Response :=
-                    await (invokeBufferedHandlerPinned.run pc push Context context handler
-                      fatal request)
+                  let handled ←
+                    invokeBufferedHandlerPinned pc Context context handler stateCell ownerTid
+                      request
                   match handled with
                   | .error error => throw error
                   | .ok response =>
                       let responseValue : Http.Server.Response := response
-                      let persist : Bool :=
-                        await (respondBufferedPinned.run pc push headValue.method
-                          (some requestScan) responseValue)
+                      let persist ←
+                        respondBufferedPinned pc headValue.method (some requestScan)
+                          responseValue
                       if persist then
-                        let pending := afterHeadBytes
-                        recurse
+                        handleConnectionBufferedPinned pc Context context handler
+                          requestLimits clock controls stateCell ownerTid afterHeadBytes
                       else
-                        return ()
+                        pure ()
               | false =>
                   match requestScan.decoder? with
                   | .error error =>
@@ -4545,43 +4643,44 @@ private async def handleConnectionBufferedPinned
                         s!"request body framing refused: {reprStr error}")
                   | .ok decoder =>
                       let decoderState : Http.Wire.RequestBody.State := decoder
-                      let bodyResult : BufferedBody :=
-                        await (bufferBodyPinned.run pc push clock controls requestLimits
-                          decoderState afterHeadBytes #[] 0)
+                      let bodyResult : BufferedBody ←
+                        bufferBodyPinned pc clock controls requestLimits
+                          decoderState afterHeadBytes #[] 0
                       match bodyResult with
                       | .trailerLimit =>
-                          let _persist : Bool :=
-                            await (respondBufferedPinned.run pc push headValue.method none
-                              (refusalResponse headValue { code := 431 }))
-                          return ()
+                          let _persist ←
+                            respondBufferedPinned pc headValue.method none
+                              (refusalResponse headValue { code := 431 })
+                          pure ()
                       | .ok body rest =>
                           let bodyBytes : ByteArray := body
                           let restBytes : ByteArray := rest
-                          let reader : Http.BodyReader :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (readerOverIO bodyBytes)))
-                          let request : Http.Server.Request := bufferedRequest headValue reader
-                          let handled : Except IO.Error Http.Server.Response :=
-                            await (invokeBufferedHandlerPinned.run pc push Context context handler
-                              fatal request)
+                          let reader : Http.BodyReader ←
+                            pinnedLiftIO pc (readerOverIO bodyBytes)
+                          let request : Http.Server.Request :=
+                            bufferedRequest headValue reader
+                          let handled ←
+                            invokeBufferedHandlerPinned pc Context context handler stateCell
+                              ownerTid request
                           match handled with
                           | .error error => throw error
                           | .ok response =>
                               let responseValue : Http.Server.Response := response
-                              let persist : Bool :=
-                                await (respondBufferedPinned.run pc push headValue.method
-                                  (some requestScan) responseValue)
+                              let persist ←
+                                respondBufferedPinned pc headValue.method (some requestScan)
+                                  responseValue
                               if persist then
-                                let pending := restBytes
-                                recurse
+                                handleConnectionBufferedPinned pc Context context handler
+                                  requestLimits clock controls stateCell ownerTid restBytes
                               else
-                                return ()
+                                pure ()
 
-/-- Serve one accepted connection on the pinned buffered route: observe the accepting loop once
-when asked, run the compiled buffered connection machine through the connection route's own
-runner, and contain a connection failure by reporting the exact error once to `onBodyFailure` on
-the owner lane. A post-settlement raw handler throw recorded in the connection's fatal cell
-propagates out of the connection body as the group route's exact error and is never reported to
+/-- Serve one accepted connection on the pinned buffered route directly on its owner lane:
+observe the accepting loop once when asked, run the direct buffered connection loop, and contain
+a connection failure by reporting the exact error once to `onBodyFailure` on the owner lane. The
+per-connection state lives in one `OwnerLaneCell` created and accessed on the owner lane and
+published at connection end; a post-settlement raw handler throw recorded there propagates out
+of the connection body as the group route's exact error and is never reported to
 `onBodyFailure`; a failure raised by `onBodyFailure` itself propagates the same way. Startup,
 accept and close errors surface through the group route. -/
 private def servePinnedBufferedConnection {Context : Type}
@@ -4596,12 +4695,27 @@ private def servePinnedBufferedConnection {Context : Type}
   | some observe =>
       let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
       pinnedCallback pc (observe loop?)
-  let push := ownerPush pc
-  let fatal ← pinnedLiftIO pc (IO.mkRef (none : Option IO.Error))
-  let outcome ← runPinnedMachine pc (fun pc' done abort =>
-    handleConnectionBufferedPinned.runWithAbort pc' push Context context handler requestLimits
-      clock controls fatal ByteArray.empty done abort)
-  let fatalError? ← pinnedLiftIO pc fatal.get
+  let ownerTid ← pinnedLiftIO pc (do
+    let tid ← IO.getTID
+    pure tid)
+  let stateCell ← pinnedLiftIO pc
+    (LeanIn.Runtime.OwnerLaneCell.new ({ } : BufferedConnectionState))
+  let _ ← bindBufferedOwnerContext pc stateCell
+  let outcome : Except IO.Error Unit ←
+    try
+      let _ ← handleConnectionBufferedPinned pc Context context handler requestLimits
+        clock controls stateCell ownerTid ByteArray.empty
+      pure (.ok ())
+    catch error => pure (.error error)
+  let fatalError? ← pinnedLiftIO pc do
+    let state : BufferedConnectionState ← liftM stateCell.get
+    liftM (stateCell.set { state with
+      generation := state.generation + 1,
+      pending := false,
+      resume? := none })
+    pure state.fatal
+  pinnedLiftIO pc
+    (show IO Unit from liftM (LeanIn.Runtime.OwnerLaneCell.markOnPublish stateCell))
   match fatalError? with
   | some error => throw error
   | .none =>
@@ -4612,18 +4726,23 @@ private def servePinnedBufferedConnection {Context : Type}
 /-- Serve buffered HTTP/1 on LeanIn's pinned group-carrier route. Protocol is `h1`, topology is
 `carrier-group` with `p` workers = `p` carriers = `p` acceptors (one acceptor per worker, all
 sharing one group-bound listener and port), placement is `pinned`, and the handler contract is
-`buffered` over `BufferedHandler Context`: the complete request body is read before dispatch and
-the response body is drained before the head declares its size. The route runs LeanIn's pinned
+`buffered` over `BufferedHandler Context`: the complete request body is read before dispatch
+and the response body is drained before the head declares its size. The route runs LeanIn's pinned
 group route `serveGroupCarriers` over `PinnedConn` bodies — not the shared group route — so every
-accepted connection's body, request parsing, buffered request-body read, handler computation,
-buffered response preparation/drain, and response write stay on the accepting carrier's owner
-lane: no queued placement, no shared inject, no cross-carrier migration, and no route-owned
-blocking pool. The handler's `EAsync` runs on that owner lane under the connection route's own
-operation context and owner push, and each response is written as one owner-lane
-`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` batch. Unlike `serveH1SinglePinnedBuffered`, this route has no
-raw `Conn` and no direct-view slot table: its connections are `PinnedConn` values and every write
-goes through the pinned asynchronous send verbs. `handlerContext` is the caller's own value for the
-handler, not `ServerContext`.
+  accepted connection's body, request parsing, buffered request-body read, handler computation,
+  buffered response preparation/drain, and response write stay on the accepting carrier's owner
+  lane: no queued placement, no shared inject, no cross-carrier migration, and no route-owned
+  blocking pool. Reads use `PinnedConn.recvWithPinned` under the route's clock and per-call
+  controls, non-blocking bookkeeping uses `PinnedConn.liftIO`, per-connection state lives in one
+  unpublished `OwnerLaneCell`, and each response is written as one direct owner-lane
+  `PinnedConn.sendOnDeliverRoute` or `PinnedConn.sendAllOnDeliverRoute` batch. The handler's
+  `EAsync` runs on that owner lane under the connection route's own operation context and owner
+  push: a handler that completes during its first step settles in the owner-lane slot with no
+  per-request mutex, condition variable, await leaf or stop registration, and a suspended handler
+  parks on a bounded owner-lane await fallback until its completion returns to the owner lane.
+  Unlike `serveH1SinglePinnedBuffered`, this route has no raw `Conn` and no direct-view slot
+  table: its connections are `PinnedConn` values. `handlerContext` is the caller's own value for the
+  handler, not `ServerContext`.
 
 The buffered request and response semantics are `serveH1SinglePinnedBuffered`'s: the refusal policy answers 431
 for a head over its configured head-byte or field-count cap and for a chunked trailer section over
