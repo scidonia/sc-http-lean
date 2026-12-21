@@ -33,19 +33,29 @@
   Under `.mailbox` the typed work item implements `Dispatch.MailboxJob` here without touching
   `Dispatch.lean`, so the dispatch seam does not depend on how a handler is authored.
 
-  Handler response sources run on `serveGroupCarriersPinned`'s blocking pool (`BlockingPool`) through the pool
-  the route's pinned entrypoint creates. Inline response delivery streams by default: with
-  `inlineResponsePrefetch := false` (the default) every inline response body source takes the
-  generic streaming machine, writing HEADERS before opening or pulling the source and pulling to
-  its terminal `.end`. With `inlineResponsePrefetch := true` on an inline route, a body source
-  whose exact declared length is at most `h2InlineResponseBufferLimit` and whose response carries
-  no `Trailer` header field is drained in one blocking-pool action (opening the source and pulling
-  its pieces up to the declared length) and its response head and pieces are stepped through the
-  pure core as one action batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as
-  one write batch where flow control allows; larger, unknown-length, trailer-bearing and
-  head-only inline responses, and a source that overruns its declared length, keep the streaming
-  delivery machine. The option is ignored under the default `.mailbox` dispatch, whose response
-  machine is unchanged. A handler or response-policy failure before any response
+  Handler response sources that are not strictly attested run on `serveGroupCarriersPinned`'s
+  blocking pool (`BlockingPool`) through the pool the route's pinned entrypoint creates. On an
+  inline route, a response body source that strictly attests its exact eager bytes — its
+  `eagerBytes?` is present and its declared `length` equals those bytes' size — at most
+  `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
+  header field (matched ASCII-case-insensitively), is delivered directly from those attested bytes
+  on the owner lane regardless of `inlineResponsePrefetch`: the response head and body chunk
+  events are stepped through the pure core as one action batch, with no reader open and no
+  blocking-pool hop, so the contiguous HEADERS/CONTINUATION and DATA frames go out as one write
+  batch where flow control allows, and empty attested bytes frame as a head without END_STREAM
+  followed by one empty final DATA chunk. Otherwise inline response delivery streams by default:
+  with `inlineResponsePrefetch := false` (the default) a non-attested inline response body source
+  takes the generic streaming machine, writing HEADERS before opening or pulling the source and
+  pulling to its terminal `.end`. With `inlineResponsePrefetch := true` on an inline route, a
+  non-attested body source whose exact declared length is at most `h2InlineResponseBufferLimit` and
+  whose response carries no `Trailer` header field is drained in one blocking-pool action (opening
+  the source and pulling its pieces up to the declared length) and its response head and pieces
+  are stepped through the pure core as one action batch, so the contiguous HEADERS/CONTINUATION
+  and DATA frames go out as one write batch where flow control allows; larger, unknown-length,
+  trailer-bearing and head-only inline responses, a moved attestation whose declared length
+  disagrees with its eager bytes, and a source that overruns its declared length keep the
+  streaming delivery machine. The option is ignored under the default `.mailbox` dispatch, whose
+  response machine is unchanged. A handler or response-policy failure before any response
   byte is stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no
   response byte, retires the stream with its withheld connection credit returned, and keeps
   serving the other streams. A peer reset or a connection-level failure closes the stream's
@@ -133,8 +143,8 @@ abbrev H2Handler (Context : Type) :=
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
 computation is dispatched; `readControls` supplies the per-call controls for the connection
-reader's reads; `inlineResponsePrefetch` opts the route's inline response delivery into the bounded
-buffered fast path. -/
+reader's reads; `inlineResponsePrefetch` opts the route's inline response delivery into the
+bounded buffered fast path for non-attested response body sources. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
@@ -145,39 +155,52 @@ structure H2Options where
   stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
   and no stop arm. -/
   readControls : ReadControls := {}
-  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
-  inline response body source through the unchanged generic inline branch, writing `HEADERS`
-  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
-  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
-  no `Trailer` header field is drained in one blocking-pool action and its head and body are
-  framed in one write batch where flow control allows; this is the caller's attestation that
-  response body sources on the route are safe to pre-read. Ignored under `.mailbox` dispatch,
-  whose streaming response machine is unchanged. -/
+  /-- Opt in to the bounded buffered inline response fast path for non-attested response body
+  sources. A response body source that strictly attests its exact eager bytes (`eagerBytes?` is
+  present and its declared `length` equals those bytes' size), at most
+  `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
+  header field is delivered directly from its attested bytes on the owner lane regardless of this
+  option, with no reader open and no blocking-pool hop. Default `false` streams every other inline
+  response body source through the generic inline branch, writing `HEADERS` before opening or
+  pulling the source and pulling to the source's terminal `.end`. When `true`, a non-attested
+  response body source with an exact declared length at most `h2InlineResponseBufferLimit` and no
+  `Trailer` header field is drained in one blocking-pool action and its head and body are framed
+  in one write batch where flow control allows; this is the caller's attestation that response body
+  sources on the route are safe to pre-read. Ignored under `.mailbox` dispatch, whose streaming
+  response machine is unchanged. -/
   inlineResponsePrefetch : Bool := false
 
 /-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS, the connection
-reader's per-call read controls, and the inline response fast-path opt-in. Handler dispatch is
-fixed `.inline`. -/
+reader's per-call read controls, and the inline response attested/prefetch fast-path controls.
+Handler dispatch is fixed `.inline`. -/
 structure H2InlineOptions where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- Per-call controls for the connection reader's reads. Default `{}`. -/
   readControls : ReadControls := {}
-  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
-  inline response body source through the unchanged generic inline branch, writing `HEADERS`
-  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
-  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
-  no `Trailer` header field is drained in one blocking-pool action and its head and body are
-  framed in one write batch where flow control allows; this is the caller's attestation that
-  response body sources on the route are safe to pre-read. -/
+  /-- Opt in to the bounded buffered inline response fast path for non-attested response body
+  sources. A response body source that strictly attests its exact eager bytes (`eagerBytes?` is
+  present and its declared `length` equals those bytes' size), at most
+  `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
+  header field is delivered directly from its attested bytes on the owner lane regardless of this
+  option, with no reader open and no blocking-pool hop. Default `false` streams every other inline
+  response body source through the generic inline branch, writing `HEADERS` before opening or
+  pulling the source and pulling to the source's terminal `.end`. When `true`, a non-attested
+  response body source with an exact declared length at most `h2InlineResponseBufferLimit` and no
+  `Trailer` header field is drained in one blocking-pool action and its head and body are framed
+  in one write batch where flow control allows; this is the caller's attestation that response body
+  sources on the route are safe to pre-read. -/
   inlineResponsePrefetch : Bool := false
 
-/-- The most response-body octets the inline HTTP/2 routes buffer in their opt-in response fast
-path. With `inlineResponsePrefetch := true`, an inline response body source with an exact declared
-length at most this bound and no `Trailer` header field is drained in one blocking-pool action and
-its head and body steps are performed as one write batch; larger, unknown-length, trailer-bearing,
-head-only and otherwise ineligible responses keep the streaming delivery machine, as does every
-response while `inlineResponsePrefetch` is its default `false`. -/
+/-- The most response-body octets the inline HTTP/2 routes deliver through an attested or prefetch
+response fast path. An inline response body source that strictly attests its exact eager bytes
+within this bound on a non-head-only response carrying no `Trailer` header field is delivered
+directly from its attested bytes on the owner lane regardless of `inlineResponsePrefetch`. With
+`inlineResponsePrefetch := true`, a non-attested inline response body source with an exact
+declared length at most this bound and no `Trailer` header field is drained in one blocking-pool
+action and its head and body steps are performed as one write batch; larger, unknown-length,
+trailer-bearing, head-only and otherwise ineligible responses keep the streaming delivery machine,
+as does every non-attested response while `inlineResponsePrefetch` is its default `false`. -/
 def h2InlineResponseBufferLimit : Nat := 4096
 
 /-- One failure observation `serveH2CarrierGroupPinnedStreaming` reports through its required `onFailure` callback. A
@@ -1089,6 +1112,32 @@ private def InlineBodyCursor.next (cursor : InlineBodyCursor) :
   | .endStream => pure .end
   | .live cursorRef => inlineBodyCursorNextMachine () cursor cursorRef
 
+/-! ## Attested eager response sources -/
+
+/-- The exact fixed bytes a response body source strictly attests and declares, when its
+attestation and declared length agree (`eagerBytes? = some bytes` and `length = some len` with
+`len == bytes.size`); any other source takes no attested path. -/
+private def attestedEagerBytes? (source : Http.BodySource) : Option ByteArray :=
+  match source.eagerBytes?, source.length with
+  | some bytes, some length => if length == bytes.size then some bytes else none
+  | _, _ => none
+
+/-- The attested eager bytes an inline response may deliver on the owner lane, when the strict
+attestation is at most `h2InlineResponseBufferLimit` octets and the response carries no `Trailer`
+header field (matched ASCII-case-insensitively); any other response keeps the generic or prefetch
+delivery path. -/
+private def inlineAttestedResponseBytes? (response : Http.Server.Response)
+    (source : Http.BodySource) : Option ByteArray :=
+  match attestedEagerBytes? source with
+  | some bytes =>
+      let hasTrailer : Bool :=
+        response.headers.any fun header => header.nameEq "trailer"
+      if bytes.size <= h2InlineResponseBufferLimit && !hasTrailer then
+        some bytes
+      else
+        none
+  | none => none
+
 /-! ## Response delivery from a stream worker -/
 
 /-- Send one response event if the stream has not been reset. Returns whether the event channel
@@ -1974,11 +2023,12 @@ private def prefetchInlineResponseSource (source : Http.BodySource) (length : Na
       if length == 0 then drainInlineResponseZero reader false
       else drainInlineResponseExact reader length #[] false
 
-/-- The declared body length an inline response is eligible to prefetch, or `none` when the
-response keeps the streaming delivery machine: an unknown length, a length above
+/-- The declared body length a non-attested inline response is eligible to prefetch, or `none` when
+the response keeps the streaming delivery machine: an unknown length, a length above
 `h2InlineResponseBufferLimit`, or a `Trailer` header field (matched ASCII-case-insensitively).
 The caller also requires the route's `inlineResponsePrefetch` option to be `true` before taking
-the fast path. -/
+this prefetch path; an attested eager source takes the owner-lane attested path independently of
+the option. -/
 private def inlineFastResponseLength? (response : Http.Server.Response)
     (source : Http.BodySource) : Option Nat :=
   match source.length with
@@ -2231,12 +2281,17 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
 /-- Deliver one inline handler's response on the owner lane with the route's response policy: the
 same status validation, HEAD/no-body/205 handling, bodyless head, response head then body source
 pumped on the blocking pool, and the same response head and chunk events stepped through the pure
-core as the mailbox path's delivery. Only when the route's `inlineResponsePrefetch` option is
-`true` does a known-length body source at most `h2InlineResponseBufferLimit` octets long whose
-response carries no `Trailer` header field take the bounded buffered fast path (one
-blocking-pool drain and one action batch); every other body source — including every source
-under the default `false` — keeps the streaming pump. A pre-byte policy failure stays
-stream-local; a body-source failure after the head has started is connection-level. -/
+core as the mailbox path's delivery. A response body source that strictly attests its exact eager
+bytes within `h2InlineResponseBufferLimit` on a response carrying no `Trailer` header field takes
+the owner-lane attested path regardless of `inlineResponsePrefetch`: the response head and one
+final body chunk event are stepped through the pure core as one action batch, without opening a
+reader or hopping to the blocking pool. Otherwise only when the route's `inlineResponsePrefetch`
+option is `true` does a non-attested known-length body source at most
+`h2InlineResponseBufferLimit` octets long whose response carries no `Trailer` header field take
+the bounded buffered fast path (one blocking-pool drain and one action batch); every other body
+source — including every non-attested source under the default `false` — keeps the streaming
+pump. A pre-byte policy failure stays stream-local; a body-source failure after the head has
+started is connection-level. -/
 private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
@@ -2283,49 +2338,65 @@ private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
                       stageRecord connection.stage? ticket stageIndexWriteComplete
                       return (.done nextState)
               | Bool.false =>
-                  let fastLength? : Option Nat :=
-                    match connection.inlineResponsePrefetch with
-                    | Bool.true => inlineFastResponseLength? response source
-                    | Bool.false => none
-                  match fastLength? with
-                  | some expected =>
-                      let fast : InlineProgress :=
-                        await (deliverInlineFastResponseMachine.run pc connection ticket
-                          state streamId response source expected)
-                      match fast with
-                      | .done finalState =>
-                          stageRecord connection.stage? ticket stageIndexWriteComplete
-                          return (.done finalState)
-                      | .failed finalState error =>
-                          return (.connectionFailure finalState error)
-                  | .none =>
+                  match inlineAttestedResponseBytes? response source with
+                  | some bytes =>
                       stageRecord connection.stage? ticket stageIndexResponseEncode
+                      let events : List Http.H2.Server.Event :=
+                        .responseHead streamId response.status response.headers false
+                          :: inlineCompleteChunkEvents streamId #[bytes] false
                       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
-                        await (stepInlineServerEventMachine.run pc connection state
-                          (.responseHead streamId response.status response.headers false))
+                        await (performInlineEventBatchMachine.run pc connection state events)
                       let nextState : Http.H2.Server.State := stepped.1
                       let error? : Option Http.H2.Server.ServerError := stepped.2
                       match error? with
                       | some error => return (.connectionFailure nextState error)
                       | .none =>
-                          let opened : Except IO.Error Http.BodyReader :=
-                            await (LeanIn.Async.awaitOp connection.push
-                              (blockingPoolIO connection.pool connection.hooks
-                                source.openReader))
-                          match opened with
-                          | .error error =>
-                              return (.connectionFailure nextState
-                                (.invalidEvent (toString error)))
-                          | .ok reader =>
-                              let pumped : InlineProgress :=
-                                await (pumpInlineBodyMachine.run pc connection streamId reader
-                                  nextState none)
-                              match pumped with
-                              | .done finalState =>
-                                  stageRecord connection.stage? ticket stageIndexWriteComplete
-                                  return (.done finalState)
-                              | .failed finalState error =>
-                                  return (.connectionFailure finalState error)
+                          stageRecord connection.stage? ticket stageIndexWriteComplete
+                          return (.done nextState)
+                  | .none =>
+                      let fastLength? : Option Nat :=
+                        match connection.inlineResponsePrefetch with
+                        | Bool.true => inlineFastResponseLength? response source
+                        | Bool.false => none
+                      match fastLength? with
+                      | some expected =>
+                          let fast : InlineProgress :=
+                            await (deliverInlineFastResponseMachine.run pc connection ticket
+                              state streamId response source expected)
+                          match fast with
+                          | .done finalState =>
+                              stageRecord connection.stage? ticket stageIndexWriteComplete
+                              return (.done finalState)
+                          | .failed finalState error =>
+                              return (.connectionFailure finalState error)
+                      | .none =>
+                          stageRecord connection.stage? ticket stageIndexResponseEncode
+                          let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                            await (stepInlineServerEventMachine.run pc connection state
+                              (.responseHead streamId response.status response.headers false))
+                          let nextState : Http.H2.Server.State := stepped.1
+                          let error? : Option Http.H2.Server.ServerError := stepped.2
+                          match error? with
+                          | some error => return (.connectionFailure nextState error)
+                          | .none =>
+                              let opened : Except IO.Error Http.BodyReader :=
+                                await (LeanIn.Async.awaitOp connection.push
+                                  (blockingPoolIO connection.pool connection.hooks
+                                    source.openReader))
+                              match opened with
+                              | .error error =>
+                                  return (.connectionFailure nextState
+                                    (.invalidEvent (toString error)))
+                              | .ok reader =>
+                                  let pumped : InlineProgress :=
+                                    await (pumpInlineBodyMachine.run pc connection streamId reader
+                                      nextState none)
+                                  match pumped with
+                                  | .done finalState =>
+                                      stageRecord connection.stage? ticket stageIndexWriteComplete
+                                      return (.done finalState)
+                                  | .failed finalState error =>
+                                      return (.connectionFailure finalState error)
 
 /-- What running one ready inline stream's handler did: its response was delivered, its
 pre-response-byte handler or response-policy failure must be handled as a stream-local failure, or
@@ -3039,7 +3110,8 @@ buffered piece as consumed) and, once the request side is complete — immediate
 request — runs the handler computation on the connection's owner lane, so the next inline
 stream's handler starts only after the previous one returns. Request body pieces carry the core's
 cumulative stream offsets and the body cursor asserts contiguity. A response body source's IO
-work runs on the route's blocking pool under both selections.
+work runs on the route's blocking pool under both selections except for an attested eager inline
+response delivered directly from its attested bytes on the owner lane.
 
 Failure policy: a handler or response-policy failure before any response byte is stream-local: it
 resets only that stream with `RST_STREAM(INTERNAL_ERROR)` and writes no response bytes for it
@@ -3052,15 +3124,23 @@ mailbox is closed and drained (or its inline stream reset and cleared) with its 
 and closes the event channel. Every failure reaches the required `onFailure` callback: a
 stream-scoped `H2Failure.stream streamId detail` for
 a stream-local failure and for each active stream's `failAll` outcome, and one
-`H2Failure.connection detail` for the connection-level failure. Inline response delivery streams
-by default: with `inlineResponsePrefetch := false` (the default) every inline response body source
-is streamed through the generic machine, writing HEADERS before opening or pulling the source and
-pulling to its terminal `.end`. With `inlineResponsePrefetch := true` under `.inline` or the
-inline routes, an inline response body source with an exact declared length at most
-`h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool action
-and its head and body are framed in one write batch where flow control allows; larger,
-unknown-length, trailer-bearing and head-only inline responses keep the streaming machine. Under
-`.mailbox` dispatch the option is ignored and the mailbox response machine is unchanged. The route
+`H2Failure.connection detail` for the connection-level failure. On an inline route, a response body
+source that strictly attests its exact eager bytes (`eagerBytes?` present and its declared
+`length` equal to those bytes' size), at most `h2InlineResponseBufferLimit` octets long, on a
+non-head-only response carrying no `Trailer` header field is delivered directly from those
+attested bytes on the owner lane regardless of `inlineResponsePrefetch`, with no reader open and
+no blocking-pool hop; its head and body chunk events are stepped through the pure core as one
+action batch and framed in one write batch where flow control allows. Otherwise inline response
+delivery streams by default: with `inlineResponsePrefetch := false` (the default) a non-attested
+inline response body source is streamed through the generic machine, writing HEADERS before
+opening or pulling the source and pulling to its terminal `.end`. With `inlineResponsePrefetch :=
+true` under `.inline` or the inline routes, a non-attested inline response body source with an
+exact declared length at most `h2InlineResponseBufferLimit` and no `Trailer` header field is
+drained in one blocking-pool action and its head and body are framed in one write batch where
+flow control allows; larger, unknown-length, trailer-bearing and head-only inline responses, and a
+moved attestation whose declared length disagrees with its eager bytes, keep the streaming
+machine. Under `.mailbox` dispatch the option is ignored and the mailbox response machine is
+unchanged. The route
 is h2c only, with no admission bound; `handlerContext` is the caller's own value, `count?`,
 `forceHandoff` and `announce` are the group startup controls `serveH1CarrierGroupPinnedStreaming` exposes. When `onAccepted?` is `some observe`,
 each accepted connection calls public `PinnedConn.acceptedLoopId?` once on its owner lane and
@@ -3111,8 +3191,10 @@ item is created, the connection's owner lane buffers the request body and runs e
 handler computation itself, and within one connection the next inline stream's handler starts only
 after the previous one returns. The route is `serveH2CarrierGroupPinnedStreaming` with `dispatch := .inline`;
 `H2InlineOptions` carries only the advertised `serverSettings`, the connection reader's
-`readControls`, and the `inlineResponsePrefetch` fast-path opt-in (enabled by `true`, streaming
-when `false`), so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
+`readControls`, and the `inlineResponsePrefetch` fast-path opt-in for non-attested response body
+sources (an attested eager response is delivered directly on the owner lane regardless of the
+option; `false` streams other sources, `true` prefetches eligible non-attested sources), so a
+mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
 `forceHandoff` and `announce` group startup controls are those of `serveH2CarrierGroupPinnedStreaming` unchanged, and
 `onAccepted?` carries the same optional accepted-connection observation. -/
@@ -3156,8 +3238,8 @@ private def serveH2SharedPoolWidth : Nat := 4
 and close-once rollback in the runtime; every accepted `PinnedConn` gets a non-blocking
 `PinnedConn → Pinned Unit` body on the accepting worker's owner lane with pinned delivery
 installed. The connection core is `serveH2CarrierGroupPinnedStreaming`'s unchanged with fixed `.inline` stream dispatch,
-and `H2InlineOptions.inlineResponsePrefetch` enables the bounded buffered inline response fast
-path exactly as on `serveH2CarrierGroupPinnedStreamingInline`; the route owns and shuts down its response-source blocking
+and the attested eager response delivery and `H2InlineOptions.inlineResponsePrefetch` fast path
+behave exactly as on `serveH2CarrierGroupPinnedStreamingInline`; the route owns and shuts down its response-source blocking
 pool and reads the diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2CarrierGroupPinnedStreaming` does. Returns the
 runtime's typed
 refusal/failure result unchanged. -/
