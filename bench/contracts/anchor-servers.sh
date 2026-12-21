@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
 # Contract: each anchor server serves the byte-identical fixed body, announces
-# its port, and exits cleanly when its stdin closes; the hyper server controls
-# accept explicit runtime and worker-count options and refuse invalid ones.
+# its port, and exits cleanly when its stdin closes; the Node anchor accepts
+# explicit single/cluster execution and worker-count options; the hyper server
+# controls accept explicit runtime and worker-count options; both anchors
+# refuse invalid combinations.
 #
 # Actor: a client (h2load and a body-digest client from the dev shell) driving
-# each anchor server started with piped stdin, and a caller starting the hyper
-# server with runtime/worker options, against bench-serving as the body
-# reference.
+# each anchor server started with piped stdin, and a caller starting the Node
+# anchor with execution/worker/proto options or the hyper server with
+# runtime/worker options, against bench-serving as the body reference.
 # Boundary: the process boundary — each anchor's stdout, its exit status,
 # h2load's report, and the SHA-256 digest of the body served at `/`. Nothing
 # inside the anchor servers or their frameworks is reached.
-# Outcome: for each serving arm one `PORT <n>` line; hyper arms require exactly
-# one `serve-server runtime=<single|multi> workers=<n> declared_workers=<n|auto>`
-# line after `PORT` (`single`/`1`/`1` for `--runtime single`, `multi`/`N`/`N` for
-# explicit `--runtime multi --tokio-workers N`, and `multi`/`workers>=1`/`auto`
-# for the default unsized server); a 10-request h2load run against exactly the
-# announced port (10 succeeded, 0 failed, 10 2xx); the anchor's body digest
-# equals the reference digest from bench-serving; exit 0 within a bounded wait
-# after stdin EOF. Invalid hyper runtime/worker combinations exit nonzero
-# promptly, print a `usage:` line, and announce no `PORT`. Figures are
-# deliberately never asserted. Run from the repository root.
+# Outcome: for each serving arm exactly one `PORT <n>` line; every arm requires
+# exactly one `serve-server` line after `PORT`: Node single rows require
+# `runtime=single workers=1 declared_workers=1`, Node cluster rows at N=1/2/4
+# require `runtime=cluster workers=N declared_workers=N`, hyper rows require
+# `runtime=<single|multi> workers=<n> declared_workers=<n|auto>` (`single`/`1`/`1`
+# for `--runtime single`, `multi`/`N`/`N` for explicit
+# `--runtime multi --tokio-workers N`, and `multi`/`workers>=1`/`auto` for the
+# default unsized server); a 10-request h2load run against exactly the announced
+# port (10 succeeded, 0 failed, 10 2xx); the anchor's body digest equals the
+# reference digest from bench-serving; exit 0 within a bounded wait after stdin
+# EOF. Invalid Node execution/worker/proto combinations and invalid hyper
+# runtime/worker combinations exit nonzero promptly, print a `usage:` line, and
+# announce no `PORT`. Figures are deliberately never asserted. Run from the
+# repository root.
 set -u
 
 fail=0
@@ -153,8 +159,14 @@ fi
 printf 'PASS reference: bench-serving body digest captured\n'
 
 for spec in \
-  "node-h1 h1 none node bench/anchor-node/server.mjs --proto h1" \
-  "node-h2 h2 none node bench/anchor-node/server.mjs --proto h2" \
+  "node-h1 h1 single node bench/anchor-node/server.mjs --proto h1" \
+  "node-h2 h2 single node bench/anchor-node/server.mjs --proto h2" \
+  "node-h1-cluster-1 h1 cluster-1 node bench/anchor-node/server.mjs --proto h1 --execution cluster --workers 1" \
+  "node-h1-cluster-2 h1 cluster-2 node bench/anchor-node/server.mjs --proto h1 --execution cluster --workers 2" \
+  "node-h1-cluster-4 h1 cluster-4 node bench/anchor-node/server.mjs --proto h1 --execution cluster --workers 4" \
+  "node-h2-cluster-1 h2 cluster-1 node bench/anchor-node/server.mjs --proto h2 --execution cluster --workers 1" \
+  "node-h2-cluster-2 h2 cluster-2 node bench/anchor-node/server.mjs --proto h2 --execution cluster --workers 2" \
+  "node-h2-cluster-4 h2 cluster-4 node bench/anchor-node/server.mjs --proto h2 --execution cluster --workers 4" \
   "hyper-h1 h1 auto bench/anchor-hyper/target/release/anchor-hyper --proto h1" \
   "hyper-h2 h2 auto bench/anchor-hyper/target/release/anchor-hyper --proto h2" \
   "hyper-h1-single h1 single bench/anchor-hyper/target/release/anchor-hyper --proto h1 --runtime single" \
@@ -240,6 +252,16 @@ for spec in \
       ;;
     multi-4)
       expected_meta='serve-server runtime=multi workers=4 declared_workers=4'
+      if [ "$meta_text" != "$expected_meta" ]; then
+        printf 'FAIL %s: serve-server %s does not match %s\n' "$arm" "$meta_text" "$expected_meta" >&2
+        fail=1
+        cleanup_server "$server_pid" "$in_fifo" "$out_file"
+        continue
+      fi
+      ;;
+    cluster-1|cluster-2|cluster-4)
+      cluster_workers="${metadata#cluster-}"
+      expected_meta="serve-server runtime=cluster workers=$cluster_workers declared_workers=$cluster_workers"
       if [ "$meta_text" != "$expected_meta" ]; then
         printf 'FAIL %s: serve-server %s does not match %s\n' "$arm" "$meta_text" "$expected_meta" >&2
         fail=1
@@ -348,6 +370,47 @@ for spec in \
   fi
   if ! grep -q '^usage:' "$out_file"; then
     printf 'FAIL %s: invalid runtime/worker combination printed no usage line\n' "$arm" >&2
+    fail=1
+    row_ok=0
+  fi
+  if [ "$row_ok" -eq 1 ]; then
+    printf 'PASS %s: refusal exited %d with usage and no PORT\n' "$arm" "$rc"
+  fi
+  rm -f "$out_file"
+done
+
+for spec in \
+  "node-h1-single-workers-refused node bench/anchor-node/server.mjs --proto h1 --execution single --workers 4" \
+  "node-h1-zero-workers-refused node bench/anchor-node/server.mjs --proto h1 --execution cluster --workers 0" \
+  "node-h1-bogus-execution-refused node bench/anchor-node/server.mjs --proto h1 --execution bogus" \
+  "node-missing-proto-refused node bench/anchor-node/server.mjs --execution single" \
+  "node-invalid-proto-refused node bench/anchor-node/server.mjs --proto h3"; do
+  # shellcheck disable=SC2086
+  set -- $spec
+  arm="$1"
+  shift
+  out_file="$(mktemp "${TMPDIR:-/tmp}/bench-anchor-refusal-out.XXXXXX")"
+  rc=0
+  timeout --kill-after=5s 30s "$@" </dev/null >"$out_file" 2>&1 || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    printf 'FAIL %s: invalid node arguments did not exit promptly\n' "$arm" >&2
+    fail=1
+    rm -f "$out_file"
+    continue
+  fi
+  row_ok=1
+  if [ "$rc" -eq 0 ]; then
+    printf 'FAIL %s: invalid node arguments exited 0\n' "$arm" >&2
+    fail=1
+    row_ok=0
+  fi
+  if grep -q '^PORT ' "$out_file"; then
+    printf 'FAIL %s: invalid node arguments printed a PORT line\n' "$arm" >&2
+    fail=1
+    row_ok=0
+  fi
+  if ! grep -q '^usage:' "$out_file"; then
+    printf 'FAIL %s: invalid node arguments printed no usage line\n' "$arm" >&2
     fail=1
     row_ok=0
   fi
