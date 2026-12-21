@@ -75,6 +75,8 @@ import Http.H2.Connection
 import Http.H2.Exchange
 import Http.H2.Stream
 import Http.H2.Codec.Bytes.Octets
+import Std.Data.TreeMap.Basic
+import Std.Data.TreeMap.AdditionalOperations
 
 namespace Http.H2
 namespace Server
@@ -605,8 +607,8 @@ structure State where
   private table : Codec.Hpack.DynamicTable := .empty
   /-- An open fragmented inbound header block. -/
   private pending : Option PendingHeaderBlock := none
-  /-- The active streams, in identifier order. -/
-  private streams : Array (UInt32 × StreamState) := #[]
+  /-- The active streams, indexed by stream identifier. -/
+  private streams : Std.TreeMap UInt32 StreamState := Std.TreeMap.empty
   /-- The highest client stream identifier this connection has opened. -/
   private lastClientStreamId : Nat := 0
   /-- Whether the peer has acknowledged the server's initial SETTINGS. -/
@@ -643,20 +645,22 @@ def State.highestClientStreamId (state : State) : Nat :=
   state.lastClientStreamId
 
 /-- The active stream state for `id`, if that stream has not yet reached a terminal outcome. -/
-private def findStream? (streams : Array (UInt32 × StreamState)) (id : UInt32) :
+private def findStream? (streams : Std.TreeMap UInt32 StreamState) (id : UInt32) :
     Option StreamState :=
-  streams.findSome? fun entry => if entry.1 == id then some entry.2 else none
+  streams.get? id
 
-/-- Replace the active stream state for `id`, leaving every other entry untouched. -/
-private def updateStream (streams : Array (UInt32 × StreamState)) (id : UInt32)
-    (f : StreamState → StreamState) : Array (UInt32 × StreamState) :=
-  streams.map fun entry =>
-    if entry.1 == id then (entry.1, f entry.2) else entry
+/-- Replace the active stream state for `id`, leaving every other entry untouched. An absent
+stream is left absent. -/
+private def updateStream (streams : Std.TreeMap UInt32 StreamState) (id : UInt32)
+    (f : StreamState → StreamState) : Std.TreeMap UInt32 StreamState :=
+  match streams.get? id with
+  | some stream => streams.insert id (f stream)
+  | none => streams
 
 /-- Remove the active stream state for `id`, leaving every other entry untouched. -/
-private def removeStream (streams : Array (UInt32 × StreamState)) (id : UInt32) :
-    Array (UInt32 × StreamState) :=
-  streams.filter fun entry => entry.1 != id
+private def removeStream (streams : Std.TreeMap UInt32 StreamState) (id : UInt32) :
+    Std.TreeMap UInt32 StreamState :=
+  streams.erase id
 
 /-- Whether `id` names a currently active stream. -/
 def State.streamActive (state : State) (id : UInt32) : Bool :=
@@ -826,11 +830,12 @@ private def drainResponseStep (state : State) (id : UInt32) (fuel : Nat) :
                 let (final, more) := drainResponseStep state' id fuel
                 (final, #[Action.writeFrame frame] ++ more)
 
-/-- Drain the buffered response bodies of every active stream in identifier order. -/
-private def drainAllResponsesList (state : State) (ids : List UInt32)
-    (actions : Array Action) : State × Array Action :=
+/-- Drain the buffered response bodies of the named streams in identifier order, accumulating the
+actions in one reversal. -/
+private def drainResponsesList (state : State) (ids : List UInt32)
+    (reversed : List Action) : State × List Action :=
   match ids with
-  | [] => (state, actions)
+  | [] => (state, reversed)
   | id :: rest =>
     let fuel :=
       match findStream? state.streams id with
@@ -840,11 +845,17 @@ private def drainAllResponsesList (state : State) (ids : List UInt32)
         | none => 0
       | none => 0
     let (state', more) := drainResponseStep state id fuel
-    drainAllResponsesList state' rest (actions ++ more)
+    drainResponsesList state' rest (more.foldl (fun acc action => action :: acc) reversed)
 
-/-- Drain every active stream's buffered response body. -/
-private def drainAllResponses (state : State) : State × Array Action :=
-  drainAllResponsesList state (state.streams.toList.map fun entry => entry.1) #[]
+/-- Drain the buffered response bodies of the named streams, which must be in ascending identifier
+order. -/
+private def drainResponses (state : State) (ids : List UInt32) : State × Array Action :=
+  let (final, reversed) := drainResponsesList state ids []
+  (final, reversed.reverse.toArray)
+
+/-- The identifiers of every active stream, in ascending order. -/
+private def activeStreamIds (state : State) : List UInt32 :=
+  state.streams.keys
 
 /-- The transition one received frame calls for before response bodies drain: the next state, the
 request deliveries it makes, the control frames it emits, and the terminal outcomes to publish. -/
@@ -876,9 +887,9 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
         let delta := Int.ofNat initialWindow - Int.ofNat state.clientInitialWindowSize
         let streams :=
           if delta == 0 then state.streams
-          else state.streams.map fun entry =>
-            (entry.1, { entry.2 with sendWindow := entry.2.sendWindow + delta })
-        if delta != 0 && streams.any fun entry => entry.2.sendWindow > maxFlowWindow then
+          else state.streams.map fun _ stream =>
+            { stream with sendWindow := stream.sendWindow + delta }
+        if delta != 0 && streams.any fun _ stream => stream.sendWindow > maxFlowWindow then
           throw (.protocol (.flowControl
             "a SETTINGS INITIAL_WINDOW_SIZE change overflowed an active stream's send window"))
         else
@@ -987,7 +998,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
               receiveWindow := state.serverInitialWindowSize
               sendWindow := Int.ofNat state.clientInitialWindowSize }
           let state :=
-            { state with streams := state.streams.push (frame.streamId, stream) }
+            { state with streams := state.streams.insert frame.streamId stream }
           pure
             { state
               deliveries := #[Action.deliverHead frame.streamId head endStream] }
@@ -1060,7 +1071,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
                 receiveWindow := state.serverInitialWindowSize
                 sendWindow := Int.ofNat state.clientInitialWindowSize }
             let state :=
-              { state with streams := state.streams.push (frame.streamId, stream) }
+              { state with streams := state.streams.insert frame.streamId stream }
             pure
               { state
                 deliveries := #[Action.deliverHead frame.streamId head pending.endStream] }
@@ -1234,7 +1245,18 @@ private def handleFrame (state : State) (frame : Codec.Frame) :
   let outboundActions := result.outbound.map Action.writeFrame
   let publishActions :=
     result.retired.map fun entry => Action.publish entry.1 entry.2
-  let (final, drainActions) := drainAllResponses result.state
+  let affected : List UInt32 :=
+    match frame.frameType with
+    | .settings =>
+      if result.state.clientMaxFrameSize != state.clientMaxFrameSize
+          || result.state.clientInitialWindowSize != state.clientInitialWindowSize then
+        activeStreamIds result.state
+      else []
+    | .windowUpdate =>
+      if frame.streamId == 0 then activeStreamIds result.state
+      else [frame.streamId]
+    | _ => []
+  let (final, drainActions) := drainResponses result.state affected
   pure (final,
     result.deliveries ++ outboundActions ++ publishActions ++ drainActions)
 
@@ -1268,7 +1290,7 @@ private def handleResponseHead (state : State) (id : UInt32) (status : Http.Stat
             finishLocalClose state id stream
           else
             ({ state with streams := updateStream state.streams id (fun _ => stream) }, #[])
-        let (final, drain) := drainAllResponses state
+        let (final, drain) := drainResponses state [id]
         pure (final, frames.map Action.writeFrame ++ retire ++ drain)
 
 /-- Handle one response body piece: buffer it, and frame as much as the stream and connection send
@@ -1292,14 +1314,14 @@ private def handleResponseChunk (state : State) (id : UInt32) (piece : ByteArray
           let stream := { stream with responseBody := some body }
           let state :=
             { state with streams := updateStream state.streams id (fun _ => stream) }
-          let (final, actions) := drainAllResponses state
+          let (final, actions) := drainResponses state [id]
           pure (final, actions)
       | none =>
         let body := appendResponseBody {} piece last
         let stream := { stream with responseBody := some body }
         let state :=
           { state with streams := updateStream state.streams id (fun _ => stream) }
-        let (final, actions) := drainAllResponses state
+        let (final, actions) := drainResponses state [id]
         pure (final, actions)
 
 /-- Handle a handler's consumption report: reduce the stream's unconsumed body octets and return
@@ -1353,11 +1375,12 @@ active stream, so a second `failAll` returns no outcome. The open header block a
 routings are cleared in the same transition. -/
 def failAll (state : State) (error : ServerError) :
     State × Array (UInt32 × Except ServerError Unit) :=
-  let active := state.streams.map fun entry => (entry.1, .error error)
+  let active : Array (UInt32 × Except ServerError Unit) :=
+    state.streams.keys.toArray.map fun id => (id, .error error)
   let failed : State :=
     { state with
         closed := true
-        streams := #[]
+        streams := Std.TreeMap.empty
         pending := none }
   (failed, active)
 
