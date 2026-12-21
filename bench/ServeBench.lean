@@ -118,16 +118,6 @@ def fixedBody : ByteArray :=
   let baseText := "sc-http-lean bench-serving fixed 200-byte response body "
   (baseText ++ String.ofList (List.replicate (fixedBodySize - baseText.length) 'x')).toUTF8
 
-/-- A finite, in-memory body source: its reader yields the one piece and then reports the end.
-Each `openReader` starts a fresh cursor, so opening the source does not consume the response and
-concurrent requests each pull the same bytes. -/
-def onePieceReader (bytes : ByteArray) : IO BodyReader := do
-  let consumed ← IO.mkRef false
-  pure { next := do
-    let already ← consumed.modifyGet fun done => (done, true)
-    if already || bytes.isEmpty then pure .end
-    else pure (.piece bytes) }
-
 /-- Build the one response every route returns: status 200, the fixed 200-byte body with its exact
 declared length as `Content-Length`, and no connection-specific header so the route's keep-alive
 reuse policy leaves ordinary HTTP/1.1 connections reusable. -/
@@ -144,9 +134,7 @@ def makeResponse : IO Http.Server.Response := do
   pure
     { status := { code := 200 }
       headers := #[contentLength]
-      body := some
-        { length := some fixedBody.size
-          openReader := onePieceReader fixedBody } }
+      body := some (Http.BodySource.ofBytes fixedBody) }
 
 /-- The caller's handler context: the prebuilt response each handler returns, ignoring the
 request. -/

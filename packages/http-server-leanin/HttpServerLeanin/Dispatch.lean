@@ -310,28 +310,27 @@ private partial def tryPlaceFrom {Job : Type}
     pure none
 
 /-- Re-offer withheld jobs from the front of the register until one finds no room again. The
-whole pass holds the pool lock, so a withheld job is offered before any later offer can take a
+caller holds the pool lock, so a withheld job is offered before any later offer can take a
 freed slot, and a job that is not placed stays at the front for the next pass. -/
-private def reofferWithheld {Job : Type} (m : MailboxImpl Job) : IO Unit :=
-  m.withLock do
-    let n := m.queues.size
-    let mut offering := true
-    while offering do
-      let withheld ← m.withheld.get
-      match withheld.pop? with
-      | none => offering := false
-      | some (job, rest) =>
-          let rotation ← m.rotation.get
-          match ← tryPlaceFrom m.queues job (rotation % n) 0 with
-          | some i =>
-              m.withheld.set rest
-              m.rotation.set ((i + 1) % n)
-              let admitted ← m.admitted.get
-              m.admitted.set (admitted + 1)
-              let drained ← m.withheldDrained.get
-              m.withheldDrained.set (drained + 1)
-              m.notify
-          | none => offering := false
+private def reofferWithheldLocked {Job : Type} (m : MailboxImpl Job) : IO Unit := do
+  let n := m.queues.size
+  let mut offering := true
+  while offering do
+    let withheld ← m.withheld.get
+    match withheld.pop? with
+    | none => offering := false
+    | some (job, rest) =>
+        let rotation ← m.rotation.get
+        match ← tryPlaceFrom m.queues job (rotation % n) 0 with
+        | some i =>
+            m.withheld.set rest
+            m.rotation.set ((i + 1) % n)
+            let admitted ← m.admitted.get
+            m.admitted.set (admitted + 1)
+            let drained ← m.withheldDrained.get
+            m.withheldDrained.set (drained + 1)
+            m.notify
+        | none => offering := false
 
 /-- One mailbox's drain loop: await owner work on its queue, take one job at a time, run it to
 completion, settle its in-flight count, then re-offer the withheld register until an offer is
@@ -357,14 +356,13 @@ private partial def drainLoop {Job : Type} [MailboxJob Job] (m : MailboxImpl Job
               let _ : Unit ← MailboxJob.run job
               let _ : Unit ← LeanIn.Task.Async.ofIO do
                 let _ ← LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight queue 1
-                pure ()
-              let _ : Unit ← LeanIn.Task.Async.ofIO (m.withLock do
-                let running ← m.running.get
-                m.running.set (if running > 0 then running - 1 else 0)
-                let completed ← m.completed.get
-                m.completed.set (completed + 1)
-                m.notify)
-              let _ : Unit ← LeanIn.Task.Async.ofIO (reofferWithheld m)
+                m.withLock do
+                  let running ← m.running.get
+                  m.running.set (if running > 0 then running - 1 else 0)
+                  let completed ← m.completed.get
+                  m.completed.set (completed + 1)
+                  m.notify
+                  reofferWithheldLocked m
               drainLoop m queue
       | .empty => drainLoop m queue
       | .closed => pure ()

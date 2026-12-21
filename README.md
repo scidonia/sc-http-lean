@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors and request signer hook |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serveH1CarrierGroupPinnedStreaming`/`serveH1CarrierGroupPinnedStreamingUpgrade`, carrier-group queued-placement/buffered/h1 `serveH1CarrierGroupQueuedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `serveH1CarrierGroupPinnedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveH1CarrierGroupPinnedDispatch`/`serveH1CarrierGroupPinnedDispatchWithReport` with route-owned teardown and report, caller-owned `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`), caller-owned `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop over `Runtime.servePinned`, generic `PinnedStreamingHandler Context` with live `PinnedBodyReader` cursor and streamed response source on a width-4 blocking pool, required `onBodyFailure`, optional `onAccepted?`, typed `PinnedServeFailure`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2CarrierGroupPinnedStreaming`, the carrier-group pinned/streaming `serveH2CarrierGroupPinnedStreamingInline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`); `H2Options` and `H2InlineOptions` carry the additive `inlineResponsePrefetch : Bool := false` option (default `false` streams every inline response source; `true` opts into the bounded `h2InlineResponseBufferLimit` fast path for a known exact length at most 4096 with no `Trailer` header and is the caller's pre-read attestation; ignored under `.mailbox`; `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map it; public route signatures are unchanged otherwise) |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serveH1CarrierGroupPinnedStreaming`/`serveH1CarrierGroupPinnedStreamingUpgrade`, carrier-group queued-placement/buffered/h1 `serveH1CarrierGroupQueuedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `serveH1CarrierGroupPinnedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveH1CarrierGroupPinnedDispatch`/`serveH1CarrierGroupPinnedDispatchWithReport` with route-owned teardown and report, caller-owned `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`), caller-owned `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop over `Runtime.servePinned`, generic `PinnedStreamingHandler Context` with lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) and optional response source that takes the exact attested eager fixed fast path or streams on a width-4 blocking pool, required `onBodyFailure`, optional `onAccepted?`, typed `PinnedServeFailure`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2CarrierGroupPinnedStreaming`, the carrier-group pinned/streaming `serveH2CarrierGroupPinnedStreamingInline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`); `H2Options` and `H2InlineOptions` carry the additive `inlineResponsePrefetch : Bool := false` option (default `false` streams every inline response source; `true` opts into the bounded `h2InlineResponseBufferLimit` fast path for a known exact length at most 4096 with no `Trailer` header and is the caller's pre-read attestation; ignored under `.mailbox`; `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map it; public route signatures are unchanged otherwise); the H1 routes consume a response body source's exact attested `BodySource.eagerBytes?` bytes when they match its declared `length`, sending the head and body in one coalesced `PinnedConn.sendAll` batch on the pinned owner lane without opening a reader or using the blocking pool on the pinned streaming/upgrade/dispatch routes and taking the exact-match shortcut on buffered routes while generic, mismatched, unknown-length and gated sources keep head-first sending and blocking-pool streaming and HEAD/no-body responses send the head alone without opening the source; bodyless requests use a lazy request-body cursor whose next observation is `.end` without cursor allocation or owner-lane bookkeeping; dispatch inline/mailbox bookkeeping leaves and mailbox drain-loop bookkeeping are fused with admission, cancellation, teardown, report and FIFO semantics preserved; the package contract `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, fallback controls and bodyful/error behavior |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -288,11 +288,11 @@ pinned group-carrier entrypoint: the caller supplies the executor, its own handl
 carrier count and the
 address, and each accepted connection is a `PinnedConn` whose request pulls, handler work and
 socket writes — and, on `serveH1CarrierGroupPinnedStreamingUpgrade`, a handover continuation — stay on that connection's owner
-lane. A response body source's `openReader`
-and `next` instead run on the route-owned blocking pool — except that an opted-in eligible inline
-HTTP/2 fast-path response drains its source in one blocking-pool action while every other response
-keeps per-pull streaming — while HTTP framing and socket writes stay
-pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
+lane. A response body source's `openReader` and `next` run on the route-owned blocking pool, except
+that an exact attested eager fixed response sends its head and body in one coalesced
+`PinnedConn.sendAll` batch on the owner lane without opening a reader or using the pool and an
+opted-in eligible inline HTTP/2 fast-path response drains its source in one blocking-pool action
+while every other response keeps per-pull streaming; HTTP framing and socket writes stay pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
 per-call controls: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`,
 `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatchWithReport`
 and `serveH1CarrierGroupPinnedDispatch` take an optional trailing `(readControls : ReadControls := {})`,
@@ -434,8 +434,13 @@ accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`
 the runtime owns typed pre-start refusals (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`),
 stop-safe drain and listener close-once. No carrier group, carriers, queued placement, `ServerContext`
 or caller client pool is created or exposed; the route starts no loop and stops no executor.
-Connection, request, body, handler, framing and send work stay on the owner lane while the response
-body source's `openReader` and `next` pulls run on the route-owned width-4 blocking pool.
+Connection, request, body, handler, framing and send work stay on the owner lane. A bodyless
+request takes the lazy request-body cursor whose next observation is `.end` without allocating a
+body cursor or owner-lane bookkeeping, and an exact attested eager fixed response sends its head
+and body in one coalesced `PinnedConn.sendAll` batch on the owner lane without opening a reader or
+touching the width-4 blocking pool; a generic, mismatched, unknown-length, chunked or
+close-delimited response source runs its `openReader` and `next` pulls on the route-owned width-4
+blocking pool.
 Request limits, refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed
 body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer
 caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'s. A connection-scoped failure is
@@ -455,6 +460,22 @@ the route's own live clock, no per-read deadline and no stop arm. The focused sc
 drives it as `h1-single-pinned-streaming-1` (`bench-serving --mode h1-single-pinned-streaming --workers 1`), and the
 contract `http-server-leanin-h1-single-pinned-streaming-contract` pins 282 PASS assertions across
 rows R1–R7 with no measured values asserted.
+
+The H1 routes also consume the attested eager fixed response capability. When a response body
+source's `BodySource.eagerBytes?` bytes equal its declared `length` and the response is
+fixed-length with a body, the pinned streaming, upgrade, dispatch inline/mailbox and buffered
+routes serve those bytes without opening a reader; the pinned routes send the encoded head and
+body in one coalesced `PinnedConn.sendAll` batch on the owner lane, and the buffered routes use
+the shared buffered exact-match shortcut while preserving drain-before-head, declared-length
+validation, refusal policy and chunk assembly. Generic, mismatched, unknown-length and gated
+sources keep head-first sending and blocking-pool streaming; HEAD and no-body responses send the
+head alone and never open the source.
+A bodyless request uses a lazy request-body cursor that reports `.end` without allocating a body
+cursor or taking an owner-lane bookkeeping leaf, while a bodyful request keeps the live cursor.
+Dispatch inline/mailbox owner-lane bookkeeping leaves and mailbox drain-loop post-job bookkeeping
+actions are fused while preserving admission, cancellation, teardown, report and FIFO semantics.
+The package contract `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity,
+bodyless/bodyful cursor parity, fallback and error controls, and upgrade handover bytes.
 
 `serveH1CarrierGroupPinnedDispatch` serves HTTP/1.1 through a `DispatchSelection`: `.inline` gives the handler the
 connection's owner lane and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error
@@ -680,8 +701,13 @@ lane. A mailbox offer is non-blocking: each mailbox is a bounded queue over
 `Mailbox` is opaque over that implementation; when every mailbox is full the job enters the
 withheld queue and is re-offered once a drain frees room, so a full mailbox withholds that
 connection without enqueueing a job. `MailboxLaneHandoffContract` pins the dispatch mailbox's
-public behavior. Response body sources' `openReader` and `next` run on the route's
-blocking pool, and the dispatch seam does not depend on how a handler is written. The route's
+public behavior. An exact attested eager fixed response is sent on the owner lane without opening
+a reader; a generic, mismatched, unknown-length or gated response source runs its
+`openReader`/`next` work on the route's blocking pool, a HEAD or no-body response writes the head
+alone and never opens its source, and the dispatch seam does not depend on how a handler is
+written. The inline and mailbox request bookkeeping steps are fused into fewer owner-lane leaves,
+and mailbox drain loops perform their post-job settle/count/reoffer bookkeeping in fewer awaited
+actions, preserving admission, cancellation, teardown, report and FIFO semantics. The route's
 teardown closes a `.mailbox` selection's mailbox through `Mailbox.shutdown`, which refuses later
 offers with a named `IO.userError`, drains every queued and withheld job without dropping any,
 seals each mailbox queue and waits for every drain loop to exit, and reports `loopsStopped` and
@@ -1020,7 +1046,10 @@ The root package has no dependencies. The client adapters pin the shared TLS ses
 `http-server-leanin` pin LeanIn at `v0.28.1` (`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`). The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` pins the public
 `Pinned.start`/`startOn`/`PinnedEntry` entry, the worker/owner-lane observations and the qualifying
-`serveH1SinglePinnedBuffered` direct-op counts. No tracked source imports a
+`serveH1SinglePinnedBuffered` direct-op counts.
+The server package's `http-server-leanin-h1-route-fastpath-contract` pins the attested eager fixed
+response fast path and generic fallback controls across the public H1 pinned streaming, upgrade,
+dispatch and buffered routes, the lazy bodyless request cursor, and bodyful/error parity. No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
 runtime, and the server package's compatibility routes, whose package-local driver runs on those

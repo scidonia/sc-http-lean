@@ -366,3 +366,13 @@ lean_exe «http-server-leanin-h1-single-pinned-streaming-contract» where
   root := `H1SinglePinnedStreamingContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 route fast-path contract: loopback scenarios through the public pinned streaming and
+upgrade routes observe attested eager fixed response sources without opened readers, bodyless and
+bodyful request-cursor parity, generic and gated fallback controls, trailer and error behavior, and
+handover continuation bytes. It is not a default target and links with the same native arguments as
+the route checks. -/
+lean_exe «http-server-leanin-h1-route-fastpath-contract» where
+  root := `H1RouteFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
