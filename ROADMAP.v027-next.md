@@ -62,6 +62,10 @@ counts.
   `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` to its
   ownership for stale H2 prose/comment/shape-contract reconciliation under planner approval and
   delta-scoped checks; historical rows stay preserved and H2R measurements stay external for V.
+- **L29 release reached (revision 6).** LeanIn v0.29.0 published (tag `v0.29.0` on merge
+  `494592a7937e45527a676d200f78b5e298e671c5`, PR #289 merged, release commit `5e53bdb`) with
+  #285/#291/#290/#292/#293/#294 plus v0.28.1 and #278 deferred; L29 now pins/adopts that exact
+  tag/API set, including any `leanin-core` package-layout require, and is ready to dispatch.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -216,6 +220,83 @@ counts.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#steering",
+      "reason": "LeanIn v0.29.0 published at tag/merge 494592a7937e45527a676d200f78b5e298e671c5; update L29 wait prerequisite to the exact landed issue/API set and grant bench/lakefile.lean for any leanin-core package-layout require.",
+      "changes": [
+        {
+          "item": "L29",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "THIRD_PARTY.md",
+            "bench/scripts/H1-VERIFICATION.md",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/performance-doc-shape.sh",
+            "bench/contracts/route-matrix-shape.sh",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md",
+            "packages/websocket-leanin/README.md"
+          ],
+          "to": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "THIRD_PARTY.md",
+            "bench/scripts/H1-VERIFICATION.md",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/performance-doc-shape.sh",
+            "bench/contracts/route-matrix-shape.sh",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md",
+            "packages/websocket-leanin/README.md",
+            "bench/lakefile.lean"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "L29",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "External wait item: dispatch only after LeanIn publishes v0.29.0 (release/0.29.0 PR #289 line; expected #290 all-11 owner-origin commit/TLS lane identity/targeted wake, #285, #278, plus the filed netuv wake/owner-submit, Pinned owner-lane, chosen-worker/rehome/direct-slot, and async/executor asks; if scope slips, pin the published subset and add a follow-up wait item for missing APIs). Pins all LeanIn manifests/lakefiles and current-pin docs to v0.29.0 tag with rev read-back and sc_tls unchanged; audits/adapts downstream code and records which asks landed; runs full gate, #217 stress/idle-peer EOF, and focused wake/owner-origin/Pinned/lane regressions and contracts; preserves historical rows/annotations.",
+          "to": "Prerequisite satisfied: LeanIn v0.29.0 published (tag v0.29.0 on merge commit 494592a7937e45527a676d200f78b5e298e671c5; PR #289 merged; release commit 5e53bdb; GitHub Release created). Landed issues/APIs: #285 leanin-core/leanin-core-proofs package split + sync_core migration with one-entry libleanin_LeanIn.so loader preserved; #291 netuv event-ready return, parked wake handshake, owner-loop wheel wake elision, wake-registry unlock, no write-request allocation on full/partial uv_try_write; #290 owner-origin commit fast paths (11 sites incl commitCallerItem), TLS lane provenance/fast owner predicates, targeted per-lane wakes, owner raw delivery wake skip; #292 PinnedConn.liftIO, recvWithPinned, direct sendOnDeliverRoute/sendAllOnDeliverRoute, no-controls receive fast path, OwnerLaneCell mark-on-publish, pinned_cell additions; #293 chosen-worker placement/Spawn.spawnOn, Carriers.loopFor?/loop handles, serveRehomed + rehome owner-lane body direct raw-slot admission, home-lane targeted wake; #294 AwaitSlot, InlineStart, blocking direct continuation/deque, StreamMailbox, drain-ticket map, pool/loop trims, targeted condition waits + stopping poll cap; includes v0.28.1 #286/#287; #278 deferred. Pins all LeanIn manifests/lakefiles and current-pin docs to v0.29.0 tag commit with rev read-back and sc_tls unchanged; handles #285 package layout (leanin-core require/manifest entry or path shape per included examples/handler-package); audits/adapts downstream code and records landed APIs; runs full standard gate, #217 stress/idle-peer EOF, and focused wake/owner-origin/Pinned/lane/async regressions and contracts; preserves historical rows/annotations."
+        }
+      ]
     }
   ],
   "collector": "dag/v027-next",
@@ -336,7 +417,7 @@ counts.
     {
       "id": "L29",
       "title": "Wait for and pin LeanIn v0.29.0 runtime performance primitives",
-      "outcome": "External wait item: dispatch only after LeanIn publishes v0.29.0 (release/0.29.0 PR #289 line; expected #290 all-11 owner-origin commit/TLS lane identity/targeted wake, #285, #278, plus the filed netuv wake/owner-submit, Pinned owner-lane, chosen-worker/rehome/direct-slot, and async/executor asks; if scope slips, pin the published subset and add a follow-up wait item for missing APIs). Pins all LeanIn manifests/lakefiles and current-pin docs to v0.29.0 tag with rev read-back and sc_tls unchanged; audits/adapts downstream code and records which asks landed; runs full gate, #217 stress/idle-peer EOF, and focused wake/owner-origin/Pinned/lane regressions and contracts; preserves historical rows/annotations.",
+      "outcome": "Prerequisite satisfied: LeanIn v0.29.0 published (tag v0.29.0 on merge commit 494592a7937e45527a676d200f78b5e298e671c5; PR #289 merged; release commit 5e53bdb; GitHub Release created). Landed issues/APIs: #285 leanin-core/leanin-core-proofs package split + sync_core migration with one-entry libleanin_LeanIn.so loader preserved; #291 netuv event-ready return, parked wake handshake, owner-loop wheel wake elision, wake-registry unlock, no write-request allocation on full/partial uv_try_write; #290 owner-origin commit fast paths (11 sites incl commitCallerItem), TLS lane provenance/fast owner predicates, targeted per-lane wakes, owner raw delivery wake skip; #292 PinnedConn.liftIO, recvWithPinned, direct sendOnDeliverRoute/sendAllOnDeliverRoute, no-controls receive fast path, OwnerLaneCell mark-on-publish, pinned_cell additions; #293 chosen-worker placement/Spawn.spawnOn, Carriers.loopFor?/loop handles, serveRehomed + rehome owner-lane body direct raw-slot admission, home-lane targeted wake; #294 AwaitSlot, InlineStart, blocking direct continuation/deque, StreamMailbox, drain-ticket map, pool/loop trims, targeted condition waits + stopping poll cap; includes v0.28.1 #286/#287; #278 deferred. Pins all LeanIn manifests/lakefiles and current-pin docs to v0.29.0 tag commit with rev read-back and sc_tls unchanged; handles #285 package layout (leanin-core require/manifest entry or path shape per included examples/handler-package); audits/adapts downstream code and records landed APIs; runs full standard gate, #217 stress/idle-peer EOF, and focused wake/owner-origin/Pinned/lane/async regressions and contracts; preserves historical rows/annotations.",
       "dependsOn": [],
       "ownedPaths": [
         "bench/lake-manifest.json",
@@ -364,7 +445,8 @@ counts.
         "packages/http-server-leanin/README.md",
         "packages/transport-leanin/README.md",
         "packages/transport-std/README.md",
-        "packages/websocket-leanin/README.md"
+        "packages/websocket-leanin/README.md",
+        "bench/lakefile.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
