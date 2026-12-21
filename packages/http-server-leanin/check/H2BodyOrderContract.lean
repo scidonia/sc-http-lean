@@ -23,7 +23,9 @@
   piece.
 
   Why: body octets must reach the handler in wire order with the pure core's cumulative offsets,
-  independent of frame fragmentation and padding.
+  independent of frame fragmentation and padding. Mixed bodyless and bodyful streams on one
+  connection preserve the bodyless constant `.end` cursor and the bodyful pieces/trailers order
+  while the bodyless response is written through the direct mailbox worker.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-body-order-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-body-order-contract'
@@ -288,6 +290,286 @@ def recordCompleted (state : RegisterState) (streamId : UInt32) : Bool :=
   | some record => record.completed
   | none => false
 
+/-! ## Mixed bodyless/bodyful row and stage child diagnostic -/
+
+def bodylessStageChildVariable : String := "H2_STAGE_CHILD_ROW"
+def bodylessStageDumpVariable : String := "H2_STAGE_CHILD_DUMP"
+
+structure StageCounts where
+  requestId : Nat
+  streamId : Nat
+  spawns : Nat
+  channel : Nat
+
+def stageNatField (token pre : String) : Option Nat :=
+  if token.startsWith pre then
+    (token.drop pre.length).toString.toNat?
+  else
+    none
+
+def parseStageCounts (content : String) (requestId : Nat) : Option StageCounts := do
+  let target := s!"request={requestId}"
+  let tokens ← (content.splitOn "\n").findSome? fun line =>
+    let tokens := (line.splitOn " ").filter fun token => !token.isEmpty
+    if tokens.head? == some "h2-stage" && tokens.contains target then some tokens else none
+  let streamId ← tokens.findSome? fun token => stageNatField token "stream="
+  let spawns ← tokens.findSome? fun token => stageNatField token "spawns="
+  let channel ← tokens.findSome? fun token => stageNatField token "channel="
+  pure { requestId := requestId, streamId := streamId, spawns := spawns, channel := channel }
+
+def removeStageDump (path : String) : IO Unit := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    try IO.FS.removeFile file catch _ => pure ()
+
+def readStageCounts (path : String) (requestId : Nat) : IO (Option StageCounts) := do
+  let file : System.FilePath := path
+  if ← file.pathExists then do
+    let content ← IO.FS.readFile file
+    pure (parseStageCounts content requestId)
+  else
+    pure none
+
+def checkStageCounts (label : String) (path : String) (requestId : Nat)
+    (expectedSpawns expectedChannel : Nat) : IO Bool := do
+  match ← readStageCounts path requestId with
+  | none => do
+      reportFailure label
+        s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed no h2-stage request={requestId} record in {path}"
+      pure false
+  | some counts =>
+      if counts.spawns == expectedSpawns && counts.channel == expectedChannel then do
+        reportPass s!"{label}: observed spawns={counts.spawns} channel={counts.channel}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed spawns={counts.spawns} channel={counts.channel}"
+        pure false
+
+def stageDumpPath (contract rowId : String) : IO String := do
+  let pid ← IO.Process.getPID
+  pure s!"/tmp/h2-stage-child-{contract}-{rowId}-{pid}.dump"
+
+def runStageChildRow (contract label rowId : String) : IO Bool := do
+  let dumpPath ← stageDumpPath contract rowId
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some rowId), ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def getStageDumpPath : IO String := do
+  match ← IO.getEnv bodylessStageDumpVariable with
+  | some path => pure path
+  | none => do
+      reportFailure "bodyless diagnostic child: the stage dump path is present"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure ""
+
+def bodylessExpectedHeadFrame (streamId : UInt32) (status : Nat) (headers : Array Http.Header)
+    (endStream : Bool := false) : Frame :=
+  let flags :=
+    if endStream then
+      Http.H2.Codec.Flags.union Http.H2.Codec.Flags.endHeaders Http.H2.Codec.Flags.endStream
+    else Http.H2.Codec.Flags.endHeaders
+  { frameType := .headers, flags := flags, streamId := streamId,
+    payload := Http.H2.Server.encodeResponseHead ({ code := status } : Http.Status) headers }
+
+def bodylessResponseFramesFor (frames : Array Frame) (streamId : UInt32) : Array Frame :=
+  (streamFramesFor frames streamId).filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .continuation
+      || frame.frameType == .data
+
+def bodylessCheckFramesEq (label : String) (expected actual : Array Frame) : IO Bool :=
+  if expected == actual then do
+    reportPass label
+    pure true
+  else do
+    reportFailure label s!"expected {describeFrames expected}, got {describeFrames actual}"
+    pure false
+
+def bodylessObservationOf (read : H2BodyRead) : BodyObservation :=
+  match read with
+  | .piece offset bytes endStream => .piece offset bytes endStream
+  | .trailers trailers =>
+      .trailers (trailers.map fun (header : Http.Header) => (header.name, header.value))
+  | .end => .end
+  | .error detail => .error detail
+
+def bodylessRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.body",
+    path := "/bodyless" }
+
+def bodylessMixedRequest : RequestSpec :=
+  { streamId := 3, method := "POST", scheme := "http", authority := "h2.body",
+    path := "/mixed-frag" }
+
+def bodylessBody : ByteArray := "bodyless-ok".toUTF8
+
+def bodylessSeg1 : ByteArray := "mixed-alpha-".toUTF8
+def bodylessSeg2 : ByteArray := "mixed-bravo-".toUTF8
+def bodylessSeg3 : ByteArray := "mixed-charlie".toUTF8
+def bodylessMixedBody : ByteArray := bodylessSeg1 ++ bodylessSeg2 ++ bodylessSeg3
+
+def bodylessSegments : Array ByteArray := #[bodylessSeg1, bodylessSeg2, bodylessSeg3]
+
+def bodylessMixedTrailerPairs : Array (String × String) :=
+  #[("x-trailer", "done"), ("x-extra", "value")]
+
+def bodylessMixedFrames : Array Frame :=
+  #[dataFrame 3 bodylessSeg1 false (some 3),
+    dataFrame 3 bodylessSeg2 false none,
+    dataFrame 3 bodylessSeg3 false (some 1),
+    headersFrame 3 (bodylessMixedTrailerPairs.map fun pair => headerField pair.1 pair.2) true]
+
+def bodylessB1Handler (register : Std.Mutex RegisterState) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    if request.streamId == bodylessRequest.streamId then do
+      let r1 ← request.body.next
+      let r2 ← request.body.next
+      let reads : Array BodyObservation := #[bodylessObservationOf r1, bodylessObservationOf r2]
+      eio (recordStream register request.streamId ByteArray.empty reads)
+      pure (responseOf 200 bodylessBody)
+    else do
+      let (bytes, observations) ← pullAllBody request.body
+      eio (recordStream register request.streamId bytes observations)
+      pure (responseOf 200 bytes)
+
+structure BodylessB1Observations where
+  firstFrame : Frame
+  secondFrame : Frame
+  responseBodyless : WireResponse
+  responseMixed : WireResponse
+  register : RegisterState
+  frames : Array Frame
+
+def bodylessB1Client (register : Std.Mutex RegisterState) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessB1Observations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames (#[bodylessRequest.frame true, bodylessMixedRequest.frame false]
+    ++ bodylessMixedFrames)
+  let responses ← readResponses peer #[bodylessRequest.streamId, bodylessMixedRequest.streamId]
+  let register ← eio (snapshotRegister register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      responseBodyless := responses[0]!, responseMixed := responses[1]!,
+      register := register, frames := frames }
+
+def runBodylessB1Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : RegisterState)
+  match ← withH2Route 1 (bodylessB1Handler register) options (bodylessB1Client register) with
+  | .error error => do
+      reportFailure "H2B1 mixed-bodyless-bodyful-order-trailers: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      match findRecord observed.register bodylessRequest.streamId with
+      | none => do
+          reportFailure
+            "H2B1 mixed-bodyless-bodyful-order-trailers: the bodyless stream record is present"
+            "no handler record for stream 1"
+          ok := false
+      | some record => do
+          let twoEnds :=
+            record.observations.size == 2 &&
+              match record.observations[0]!, record.observations[1]! with
+              | .end, .end => true
+              | _, _ => false
+          ok := (← checkTrue
+            "H2B1 mixed-bodyless-bodyful-order-trailers: stream 1 bodyless cursor observes .end twice"
+            twoEnds) && ok
+          ok := (← checkTrue
+            "H2B1 mixed-bodyless-bodyful-order-trailers: stream 1 bodyless handler completed"
+            record.completed) && ok
+      match findRecord observed.register bodylessMixedRequest.streamId with
+      | none => do
+          reportFailure
+            "H2B1 mixed-bodyless-bodyful-order-trailers: the bodyful stream record is present"
+            "no handler record for stream 3"
+          ok := false
+      | some record => do
+          ok := (← checkTrue
+            "H2B1 mixed-bodyless-bodyful-order-trailers: stream 3 bodyful handler completed"
+            record.completed) && ok
+          ok := (← checkPieces "H2B1 mixed bodyful" bodylessSegments false record.observations) && ok
+          ok := (← checkTrailersReported "H2B1 mixed trailers" bodylessMixedTrailerPairs
+            record.observations) && ok
+          ok := (← checkEq
+            "H2B1 mixed-bodyless-bodyful-order-trailers: stream 3 observations are the pieces followed by trailers"
+            (bodylessSegments.size + 1) record.observations.size) && ok
+          ok := (← checkEqBytes
+            "H2B1 mixed-bodyless-bodyful-order-trailers: stream 3 handler body equals the constructed trailers body"
+            bodylessMixedBody record.bytes) && ok
+      ok := (← checkStatus
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyless stream status"
+        200 observed.responseBodyless) && ok
+      ok := (← checkEqBytes
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyless stream body"
+        bodylessBody observed.responseBodyless.body) && ok
+      let expectedBodylessFrames : Array Frame :=
+        #[bodylessExpectedHeadFrame bodylessRequest.streamId 200 #[] false,
+          dataFrame bodylessRequest.streamId bodylessBody true]
+      ok := (← bodylessCheckFramesEq
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyless response frames equal the head and final DATA sequence"
+        expectedBodylessFrames
+        (bodylessResponseFramesFor observed.frames bodylessRequest.streamId)) && ok
+      ok := (← checkStatus
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyful stream status"
+        200 observed.responseMixed) && ok
+      ok := (← checkEqBytes
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyful echo response body"
+        bodylessMixedBody observed.responseMixed.body) && ok
+      let expectedMixedFrames : Array Frame :=
+        #[bodylessExpectedHeadFrame bodylessMixedRequest.streamId 200 #[] false,
+          dataFrame bodylessMixedRequest.streamId bodylessMixedBody true]
+      ok := (← bodylessCheckFramesEq
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyful response frames equal the head and final DATA sequence"
+        expectedMixedFrames
+        (bodylessResponseFramesFor observed.frames bodylessMixedRequest.streamId)) && ok
+      pure ok
+
+def runBodylessB1 : IO Bool :=
+  runStageChildRow "body-order" "H2B1 mixed-bodyless-bodyful-order-trailers" "H2B1"
+
+def bodylessB1Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessB1Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2B1 mixed-bodyless-bodyful-order-trailers: stage crossing counts for request=1" path 1 4 3
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def runStageChild (rowId : String) : IO Bool := do
+  match rowId with
+  | "H2B1" => bodylessB1Child
+  | other => do
+      reportFailure s!"bodyless diagnostic child: known row {other}"
+        "the H2_STAGE_CHILD_ROW value names no bodyless row"
+      pure false
+
 /-! ## Contract run -/
 
 def run : IO Bool := do
@@ -361,14 +643,17 @@ def run : IO Bool := do
         (recordCompleted observed.register requestFrag.streamId
           && recordCompleted observed.register requestControl.streamId
           && recordCompleted observed.register requestTrailers.streamId)) && ok
-      pure ok
+      let mixedBodylessBodyful ← runBodylessB1
+      pure (ok && mixedBodylessBodyful)
 
 end H2BodyOrderContract
 
 open H2BodyOrderContract
 
 def main : IO UInt32 := do
-  let passed ← run
+  let passed ← match ← IO.getEnv bodylessStageChildVariable with
+    | some rowId => runStageChild rowId
+    | none => run
   if passed then do
     IO.println "H2C4 body-order contract: all assertions passed"
     pure 0

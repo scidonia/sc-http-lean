@@ -21,7 +21,10 @@
   sibling request's response completes untouched.
 
   Why: after RST_STREAM the stream's mailbox must be drained with the stream, so no queued message
-  starts work or surfaces as a body piece, and a sibling stream is unaffected.
+  starts work or surfaces as a body piece, and a sibling stream is unaffected. For a bodyless
+  mailbox stream a reset before the deferred worker start spawns no worker and records no handler
+  start, a bodyless cursor keeps its constant `.end` observation after reset, and post-reset
+  response frames are suppressed.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-reset-drain-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-reset-drain-contract'
@@ -402,17 +405,338 @@ def runPipelined : IO Bool := do
         observed.frames) && ok
       pure ok
 
+/-! ## Bodyless reset rows and stage child diagnostic -/
+
+def bodylessStageChildVariable : String := "H2_STAGE_CHILD_ROW"
+def bodylessStageDumpVariable : String := "H2_STAGE_CHILD_DUMP"
+
+structure StageCounts where
+  requestId : Nat
+  streamId : Nat
+  spawns : Nat
+  channel : Nat
+
+def stageNatField (token pre : String) : Option Nat :=
+  if token.startsWith pre then
+    (token.drop pre.length).toString.toNat?
+  else
+    none
+
+def parseStageCounts (content : String) (requestId : Nat) : Option StageCounts := do
+  let target := s!"request={requestId}"
+  let tokens ← (content.splitOn "\n").findSome? fun line =>
+    let tokens := (line.splitOn " ").filter fun token => !token.isEmpty
+    if tokens.head? == some "h2-stage" && tokens.contains target then some tokens else none
+  let streamId ← tokens.findSome? fun token => stageNatField token "stream="
+  let spawns ← tokens.findSome? fun token => stageNatField token "spawns="
+  let channel ← tokens.findSome? fun token => stageNatField token "channel="
+  pure { requestId := requestId, streamId := streamId, spawns := spawns, channel := channel }
+
+def removeStageDump (path : String) : IO Unit := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    try IO.FS.removeFile file catch _ => pure ()
+
+def readStageCounts (path : String) (requestId : Nat) : IO (Option StageCounts) := do
+  let file : System.FilePath := path
+  if ← file.pathExists then do
+    let content ← IO.FS.readFile file
+    pure (parseStageCounts content requestId)
+  else
+    pure none
+
+def checkStageCounts (label : String) (path : String) (requestId : Nat)
+    (expectedSpawns expectedChannel : Nat) : IO Bool := do
+  match ← readStageCounts path requestId with
+  | none => do
+      reportFailure label
+        s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed no h2-stage request={requestId} record in {path}"
+      pure false
+  | some counts =>
+      if counts.spawns == expectedSpawns && counts.channel == expectedChannel then do
+        reportPass s!"{label}: observed spawns={counts.spawns} channel={counts.channel}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected spawns={expectedSpawns} channel={expectedChannel}, observed spawns={counts.spawns} channel={counts.channel}"
+        pure false
+
+def stageDumpPath (contract rowId : String) : IO String := do
+  let pid ← IO.Process.getPID
+  pure s!"/tmp/h2-stage-child-{contract}-{rowId}-{pid}.dump"
+
+def runStageChildRow (contract label rowId : String) : IO Bool := do
+  let dumpPath ← stageDumpPath contract rowId
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some rowId), ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def getStageDumpPath : IO String := do
+  match ← IO.getEnv bodylessStageDumpVariable with
+  | some path => pure path
+  | none => do
+      reportFailure "bodyless diagnostic child: the stage dump path is present"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure ""
+
+def bodylessCheckFramesEq (label : String) (expected actual : Array Frame) : IO Bool :=
+  if expected == actual then do
+    reportPass label
+    pure true
+  else do
+    reportFailure label s!"expected {describeFrames expected}, got {describeFrames actual}"
+    pure false
+
+def bodylessResetBeforeRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.reset",
+    path := "/reset-before" }
+
+def bodylessResetBeforeHandler (register : Std.Mutex RegisterState) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    eio (recordStart register request.streamId request.head.path)
+    if request.streamId == bodylessResetBeforeRequest.streamId then do
+      eio (recordComplete register request.streamId)
+      pure (responseOf 200 "unexpected-reset-before".toUTF8)
+    else do
+      eio (recordComplete register request.streamId)
+      pure (responseOf 200 (siblingBodyFor request.head.path))
+
+structure BodylessResetBeforeObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  responseSibling : WireResponse
+  register : RegisterState
+  frames : Array Frame
+
+def bodylessResetBeforeClient (register : Std.Mutex RegisterState) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessResetBeforeObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[bodylessResetBeforeRequest.frame true, rstStreamFrame 1 8,
+    (siblingSpec 3).frame true]
+  let responseSibling ← readResponse peer 3
+  let register ← eio (snapshotRegister register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      responseSibling := responseSibling, register := register, frames := frames }
+
+def runBodylessR1Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : RegisterState)
+  match ← withH2Route 1 (bodylessResetBeforeHandler register) options
+      (bodylessResetBeforeClient register) with
+  | .error error => do
+      reportFailure "H2R1 bodyless-reset-before-start: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      let startedIds := (observed.register.entries.filter fun entry => entry.started)
+        |>.map fun entry => entry.streamId
+      let completedIds := (observed.register.entries.filter fun entry => entry.completed)
+        |>.map fun entry => entry.streamId
+      ok := (← checkEq
+        "H2R1 bodyless-reset-before-start: stream 1 handler never started"
+        (#[3] : Array UInt32) (startedIds.qsort (· < ·))) && ok
+      ok := (← checkEq
+        "H2R1 bodyless-reset-before-start: only the sibling handler completed"
+        (#[3] : Array UInt32) (completedIds.qsort (· < ·))) && ok
+      ok := (← bodylessCheckFramesEq
+        "H2R1 bodyless-reset-before-start: no frame for stream 1 was written"
+        (#[] : Array Frame) (streamFramesFor observed.frames 1)) && ok
+      ok := (← checkStatus "H2R1 bodyless-reset-before-start: sibling status"
+        200 observed.responseSibling) && ok
+      ok := (← checkBody "H2R1 bodyless-reset-before-start: sibling body"
+        (siblingBodyFor (siblingSpec 3).path) observed.responseSibling) && ok
+      pure ok
+
+def runBodylessR1 : IO Bool :=
+  runStageChildRow "reset-drain" "H2R1 bodyless-reset-before-start" "H2R1"
+
+def bodylessR1Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessR1Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2R1 bodyless-reset-before-start: stage crossing counts for request=1" path 1 0 0
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def bodylessResetAfterPath : String := "/reset-after"
+
+def bodylessResetAfterRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.reset",
+    path := bodylessResetAfterPath }
+
+def bodylessSiblingRequest : RequestSpec := siblingSpec 3
+
+def resetAfterHandler (register : Std.Mutex RegisterState) (gate : Gate)
+    (startedSignal : Signal UInt32) (doneSignal : Signal UInt32) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    eio (recordStart register request.streamId request.head.path)
+    if request.head.path == bodylessResetAfterPath then do
+      Signal.send startedSignal request.streamId
+      Gate.wait gate
+      let read ← request.body.next
+      eio (recordObservation register request.streamId (observationOf read))
+      eio (recordComplete register request.streamId)
+      Signal.send doneSignal request.streamId
+      pure (responseOf 200 "reset-after-suppressed".toUTF8)
+    else do
+      eio (recordComplete register request.streamId)
+      pure (responseOf 200 (siblingBodyFor request.head.path))
+
+structure BodylessResetAfterObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  startedStream : UInt32
+  doneStream : UInt32
+  responseSibling : WireResponse
+  gateReleasedWhileHeld : Bool
+  registerAfter : RegisterState
+  frames : Array Frame
+
+def bodylessResetAfterClient (register : Std.Mutex RegisterState) (gate : Gate)
+    (startedSignal : Signal UInt32) (doneSignal : Signal UInt32) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BodylessResetAfterObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[bodylessResetAfterRequest.frame true]
+  let startedStream ← Signal.await startedSignal
+  peer.sendFrames #[rstStreamFrame 1 8]
+  peer.sendFrames #[bodylessSiblingRequest.frame true]
+  let responseSibling ← readResponse peer bodylessSiblingRequest.streamId
+  let gateReleasedWhileHeld ← eio (Gate.isReleased gate)
+  eio (Gate.release gate)
+  let doneStream ← Signal.await doneSignal
+  let registerAfter ← eio (snapshotRegister register)
+  let frames ← eio peer.log.get
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame, startedStream := startedStream,
+      doneStream := doneStream, responseSibling := responseSibling,
+      gateReleasedWhileHeld := gateReleasedWhileHeld, registerAfter := registerAfter,
+      frames := frames }
+
+def runBodylessR2Arm : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .mailbox }
+  let register ← Std.Mutex.new ({} : RegisterState)
+  let gate ← Gate.new
+  let startedSignal ← Signal.new UInt32
+  let doneSignal ← Signal.new UInt32
+  match ← withH2Route 1 (resetAfterHandler register gate startedSignal doneSignal)
+      options (bodylessResetAfterClient register gate startedSignal doneSignal) with
+  | .error error => do
+      reportFailure
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkEq
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: stream 1 handler started"
+        bodylessResetAfterRequest.streamId observed.startedStream) && ok
+      ok := (← checkTrue
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: the gate stayed held until the sibling completed"
+        (!observed.gateReleasedWhileHeld)) && ok
+      ok := (← checkEq
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: stream 1 handler completed after release"
+        bodylessResetAfterRequest.streamId observed.doneStream) && ok
+      match findEntry observed.registerAfter bodylessResetAfterRequest.streamId with
+      | none => do
+          reportFailure
+            "H2R2 bodyless-reset-after-handler-suppresses-frames: stream 1 register entry is present"
+            "no entry for stream 1"
+          ok := false
+      | some entry => do
+          let endObserved :=
+            match entry.firstObservation with
+            | some .end => true
+            | _ => false
+          ok := (← checkTrue
+            "H2R2 bodyless-reset-after-handler-suppresses-frames: stream 1 cursor observes .end after reset"
+            endObserved) && ok
+          ok := (← checkTrue
+            "H2R2 bodyless-reset-after-handler-suppresses-frames: stream 1 handler is started and completed"
+            (entry.started && entry.completed)) && ok
+      ok := (← bodylessCheckFramesEq
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: no response or late frame for stream 1 was written"
+        (#[] : Array Frame) (streamFramesFor observed.frames 1)) && ok
+      ok := (← checkStatus
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: sibling status"
+        200 observed.responseSibling) && ok
+      ok := (← checkBody
+        "H2R2 bodyless-reset-after-handler-suppresses-frames: sibling body"
+        (siblingBodyFor bodylessSiblingRequest.path) observed.responseSibling) && ok
+      pure ok
+
+def runBodylessR2 : IO Bool :=
+  runStageChildRow "reset-drain"
+    "H2R2 bodyless-reset-after-handler-suppresses-frames" "H2R2"
+
+def bodylessR2Child : IO Bool := do
+  let dumpPath ← getStageDumpPath
+  let armOk ← runBodylessR2Arm
+  let stageOk ← match dumpPath with
+    | "" => pure false
+    | path => do
+        let ok ← checkStageCounts
+          "H2R2 bodyless-reset-after-handler-suppresses-frames: stage crossing counts for request=1"
+          path 1 1 0
+        removeStageDump path
+        pure ok
+  pure (armOk && stageOk)
+
+def runStageChild (rowId : String) : IO Bool := do
+  match rowId with
+  | "H2R1" => bodylessR1Child
+  | "H2R2" => bodylessR2Child
+  | other => do
+      reportFailure s!"bodyless diagnostic child: known row {other}"
+        "the H2_STAGE_CHILD_ROW value names no bodyless row"
+      pure false
+
 def run : IO Bool := do
   let deterministic ← runDeterministic
   let pipelined ← runPipelined
-  pure (deterministic && pipelined)
+  let bodylessResetBeforeStart ← runBodylessR1
+  let bodylessResetAfterHandler ← runBodylessR2
+  pure (deterministic && pipelined && bodylessResetBeforeStart
+    && bodylessResetAfterHandler)
 
 end H2ResetDrainContract
 
 open H2ResetDrainContract
 
 def main : IO UInt32 := do
-  let passed ← run
+  let passed ← match ← IO.getEnv bodylessStageChildVariable with
+    | some rowId => runStageChild rowId
+    | none => run
   if passed then do
     IO.println "H2C3 reset-drain contract: all assertions passed"
     pure 0
