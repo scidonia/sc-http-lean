@@ -50,17 +50,21 @@
   blocking-pool hop, so the contiguous HEADERS/CONTINUATION and DATA frames go out as one write
   batch where flow control allows, and empty attested bytes frame as a head without END_STREAM
   followed by one empty final DATA chunk. Otherwise inline response delivery streams by default:
-  with `inlineResponsePrefetch := false` (the default) a non-attested inline response body source
-  takes the generic streaming machine, writing HEADERS before opening or pulling the source and
-  pulling to its terminal `.end`. With `inlineResponsePrefetch := true` on an inline route, a
-  non-attested body source whose exact declared length is at most `h2InlineResponseBufferLimit` and
-  whose response carries no `Trailer` header field is drained in one blocking-pool action (opening
-  the source and pulling its pieces up to the declared length) and its response head and pieces
-  are stepped through the pure core as one action batch, so the contiguous HEADERS/CONTINUATION
-  and DATA frames go out as one write batch where flow control allows; larger, unknown-length,
-  trailer-bearing and head-only inline responses, a moved attestation whose declared length
-  disagrees with its eager bytes, and a source that overruns its declared length keep the
-  streaming delivery machine. On a mailbox route, a response body source that meets the same
+  with `inlineResponsePrefetch := false` (the default) an inline response body source that does
+  not take the attested path takes the generic streaming machine, writing HEADERS before opening
+  or pulling the source and pulling to its terminal `.end`. With `inlineResponsePrefetch := true`
+  on an inline route, such a body source whose exact declared length is at most
+  `h2InlineResponseBufferLimit` and whose response carries no `Trailer` header field is drained in
+  one blocking-pool action (opening the source and pulling its pieces up to the declared length or
+  early end) and its response head and pieces are stepped through the pure core as one action
+  batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as one write batch where
+  flow control allows; a source that overruns its declared length frames the head and the pieces
+  before the oversized piece in that batch and then continues the streaming pump from the held
+  oversized piece. Head-only and bodyless responses send the head with `END_STREAM` and never open
+  the source; larger, unknown-length and trailer-bearing responses keep the streaming delivery
+  machine, and a moved attestation whose declared length disagrees with its eager bytes takes this
+  non-attested inline path with its declared length (streaming by default, or the prefetch path
+  when eligible and opted in). On a mailbox route, a response body source that meets the same
   strict attested eligibility on a non-head-only final response is delivered as one response
   batch event from the stream's worker to the owner lane: the owner steps the response head and
   its one final body chunk event (an empty final chunk for empty attested bytes) through the pure
@@ -187,14 +191,16 @@ structure H2Options where
   header field is delivered directly from its attested bytes on the owner lane regardless of this
   option, with no reader open and no blocking-pool hop. Under `.mailbox`, the same eligible
   response is handed to the owner lane as one response batch event and stepped through the pure
-  core as one action batch regardless of this option. Default `false` streams every other inline
-  response body source through the generic inline branch, writing `HEADERS` before opening or
-  pulling the source and pulling to the source's terminal `.end`. When `true` on an inline route,
-  a non-attested response body source with an exact declared length at most
-  `h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool
-  action and its head and body are framed in one write batch where flow control allows; this is
-  the caller's attestation that response body sources on the route are safe to pre-read. Ignored
-  under `.mailbox` dispatch for non-attested sources, which keep the streaming response machine. -/
+  core as one action batch regardless of this option. Head-only and bodyless responses send the
+  head with `END_STREAM` and never open the source. Default `false` streams every other
+  non-head-only inline response body source through the generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`
+  on an inline route, a body source that does not take the attested path with an exact declared
+  length at most `h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one
+  blocking-pool action and its head and body are framed in one write batch where flow control
+  allows; this is the caller's attestation that response body sources on the route are safe to
+  pre-read. Ignored under `.mailbox` dispatch for sources that do not take the attested path,
+  which keep the streaming response machine. -/
   inlineResponsePrefetch : Bool := false
 
 /-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS, the connection
@@ -210,13 +216,14 @@ structure H2InlineOptions where
   present and its declared `length` equals those bytes' size), at most
   `h2InlineResponseBufferLimit` octets long, on a non-head-only response carrying no `Trailer`
   header field is delivered directly from its attested bytes on the owner lane regardless of this
-  option, with no reader open and no blocking-pool hop. Default `false` streams every other inline
-  response body source through the generic inline branch, writing `HEADERS` before opening or
-  pulling the source and pulling to the source's terminal `.end`. When `true`, a non-attested
-  response body source with an exact declared length at most `h2InlineResponseBufferLimit` and no
-  `Trailer` header field is drained in one blocking-pool action and its head and body are framed
-  in one write batch where flow control allows; this is the caller's attestation that response body
-  sources on the route are safe to pre-read. -/
+  option, with no reader open and no blocking-pool hop. Head-only and bodyless responses send the
+  head with `END_STREAM` and never open the source. Default `false` streams every other
+  non-head-only inline response body source through the generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
+  a body source that does not take the attested path with an exact declared length at most
+  `h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool
+  action and its head and body are framed in one write batch where flow control allows; this is
+  the caller's attestation that response body sources on the route are safe to pre-read. -/
   inlineResponsePrefetch : Bool := false
 
 /-- The most response-body octets the HTTP/2 routes deliver through an attested or prefetch
@@ -224,13 +231,15 @@ response fast path. A response body source that strictly attests its exact eager
 this bound on a non-head-only final response carrying no `Trailer` header field is delivered from
 its attested bytes regardless of `inlineResponsePrefetch`: directly on the owner lane on an inline
 route, and as one response batch event stepped on the owner lane on a mailbox route. With
-`inlineResponsePrefetch := true` on an inline route, a non-attested inline response body source
-with an exact declared length at most this bound and no `Trailer` header field is drained in one
-blocking-pool action and its head and body steps are performed as one write batch; larger,
-unknown-length, trailer-bearing, head-only and otherwise ineligible responses keep the streaming
-delivery machine, as does every non-attested inline response while `inlineResponsePrefetch` is its
-default `false`. Non-attested mailbox responses keep the streaming delivery machine regardless of
-the option. -/
+`inlineResponsePrefetch := true` on an inline route, a body source that does not take the
+attested path with an exact declared length at most this bound and no `Trailer` header field is
+drained in one blocking-pool action and its head and body steps are performed as one write
+batch; an overrun frames the head and prefetched pieces there and continues the streaming pump
+from the held oversized piece. Head-only and bodyless responses send the head with `END_STREAM`
+and never open the source; larger, unknown-length and trailer-bearing responses keep the
+streaming delivery machine, as does every inline response body source while
+`inlineResponsePrefetch` is its default `false`. Non-attested mailbox responses keep the
+streaming delivery machine regardless of the option. -/
 def h2InlineResponseBufferLimit : Nat := 4096
 
 /-- One failure observation `serveH2CarrierGroupPinnedStreaming` reports through its required `onFailure` callback. A
@@ -243,8 +252,9 @@ inductive H2Failure where
   | connection (detail : String)
   deriving Repr, BEq
 
-/-- The typed work item one HTTP/2 stream's handler dispatch carries through its mailbox. The
-dispatch core runs it through `Dispatch.MailboxJob` without knowing how the handler was written. -/
+/-- The typed work item a bodyful `.mailbox` stream's handler dispatch carries through its
+mailbox. The dispatch core runs it through `Dispatch.MailboxJob` without knowing how the handler
+was written. -/
 structure H2WorkItem where
   /-- The client stream identifier this work belongs to. -/
   streamId : UInt32
@@ -2138,12 +2148,12 @@ private def prefetchInlineResponseSource (source : Http.BodySource) (length : Na
       if length == 0 then drainInlineResponseZero reader false
       else drainInlineResponseExact reader length #[] false
 
-/-- The declared body length a non-attested inline response is eligible to prefetch, or `none` when
-the response keeps the streaming delivery machine: an unknown length, a length above
-`h2InlineResponseBufferLimit`, or a `Trailer` header field (matched ASCII-case-insensitively).
-The caller also requires the route's `inlineResponsePrefetch` option to be `true` before taking
-this prefetch path; an attested eager source takes the owner-lane attested path independently of
-the option. -/
+/-- The declared body length an inline response body source not taking the attested path is
+eligible to prefetch, or `none` when the response keeps the streaming delivery machine: an
+unknown length, a length above `h2InlineResponseBufferLimit`, or a `Trailer` header field (matched
+ASCII-case-insensitively). The caller also requires the route's `inlineResponsePrefetch` option
+to be `true` before taking this prefetch path; an attested eager source takes the owner-lane
+attested path independently of the option. -/
 private def inlineFastResponseLength? (response : Http.Server.Response)
     (source : Http.BodySource) : Option Nat :=
   match source.length with
@@ -2401,12 +2411,13 @@ bytes within `h2InlineResponseBufferLimit` on a response carrying no `Trailer` h
 the owner-lane attested path regardless of `inlineResponsePrefetch`: the response head and one
 final body chunk event are stepped through the pure core as one action batch, without opening a
 reader or hopping to the blocking pool. Otherwise only when the route's `inlineResponsePrefetch`
-option is `true` does a non-attested known-length body source at most
-`h2InlineResponseBufferLimit` octets long whose response carries no `Trailer` header field take
-the bounded buffered fast path (one blocking-pool drain and one action batch); every other body
-source — including every non-attested source under the default `false` — keeps the streaming
-pump. A pre-byte policy failure stays stream-local; a body-source failure after the head has
-started is connection-level. -/
+option is `true` does a body source that does not take the attested path, with an exact declared
+length at most `h2InlineResponseBufferLimit` and no `Trailer` header field, take the bounded
+buffered fast path (one blocking-pool drain and one action batch, with an overrun continuing the
+streaming pump from the held oversized piece); every other body source — including every body
+source not taking the attested path under the default `false` — keeps the streaming pump. A
+pre-byte policy failure stays stream-local; a body-source failure after the head has started is
+connection-level. -/
 private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
@@ -3286,15 +3297,18 @@ non-head-only response carrying no `Trailer` header field is delivered directly 
 attested bytes on the owner lane regardless of `inlineResponsePrefetch`, with no reader open and
 no blocking-pool hop; its head and body chunk events are stepped through the pure core as one
 action batch and framed in one write batch where flow control allows. Otherwise inline response
-delivery streams by default: with `inlineResponsePrefetch := false` (the default) a non-attested
-inline response body source is streamed through the generic machine, writing HEADERS before
-opening or pulling the source and pulling to its terminal `.end`. With `inlineResponsePrefetch :=
-true` under `.inline` or the inline routes, a non-attested inline response body source with an
-exact declared length at most `h2InlineResponseBufferLimit` and no `Trailer` header field is
-drained in one blocking-pool action and its head and body are framed in one write batch where
-flow control allows; larger, unknown-length, trailer-bearing and head-only inline responses, and a
-moved attestation whose declared length disagrees with its eager bytes, keep the streaming
-machine. On `.mailbox` dispatch, a response body source meeting the same strict attested
+delivery streams by default: with `inlineResponsePrefetch := false` (the default) an inline
+response body source that does not take the attested path is streamed through the generic
+machine, writing HEADERS before opening or pulling the source and pulling to its terminal `.end`.
+With `inlineResponsePrefetch := true` under `.inline` or the inline routes, such a body source
+with an exact declared length at most `h2InlineResponseBufferLimit` and no `Trailer` header field
+is drained in one blocking-pool action and its head and body are framed in one write batch where
+flow control allows; an overrun frames the head and prefetched pieces in that batch and then
+continues the streaming pump from the held oversized piece. Head-only and bodyless responses send
+the head with `END_STREAM` and never open the source; larger, unknown-length and trailer-bearing
+inline responses keep the streaming machine, and a moved attestation whose declared length
+disagrees with its eager bytes follows the non-attested inline path with its declared length. On
+`.mailbox` dispatch, a response body source meeting the same strict attested
 eligibility on a non-head-only final response is sent from the stream's worker to the owner lane
 as one response batch event carrying the status, headers and attested bytes, and the owner steps
 its head and one final body chunk (an empty final chunk for empty bytes) through the pure core as
@@ -3353,8 +3367,9 @@ after the previous one returns. The route is `serveH2CarrierGroupPinnedStreaming
 `H2InlineOptions` carries only the advertised `serverSettings`, the connection reader's
 `readControls`, and the `inlineResponsePrefetch` fast-path opt-in for non-attested response body
 sources (an eligible attested eager response is delivered directly on the owner lane regardless of
-the option; `false` streams other sources, `true` prefetches eligible non-attested sources), so a
-mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
+the option; `false` streams other non-head-only body sources, `true` prefetches eligible body
+sources not taking the attested path), so a mailbox dispatch is unrepresentable. Connection
+machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
 `forceHandoff` and `announce` group startup controls are those of `serveH2CarrierGroupPinnedStreaming` unchanged, and
 `onAccepted?` carries the same optional accepted-connection observation. -/
