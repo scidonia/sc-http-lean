@@ -120,20 +120,38 @@ def decodeInteger (s : Bytes.Slice) (off n : Nat) : Except HpackError (Nat × Na
   let b ← match s.get? off with
     | some x => pure x
     | none => throw HpackError.truncatedInteger
-  let mask : Nat := (1 <<< n) - 1
-  let mut value : Nat := (b &&& mask.toUInt8).toNat
+  let mask : UInt8 :=
+    match n with
+    | 1 => 0x01
+    | 2 => 0x03
+    | 3 => 0x07
+    | 4 => 0x0f
+    | 5 => 0x1f
+    | 6 => 0x3f
+    | 7 => 0x7f
+    | _ => 0xff
+  let mut value : UInt64 := (b &&& mask).toUInt64
   let mut pos := off + 1
-  if value < mask then return (value, pos)
-  let mut shift : Nat := 0
-  for _ in [:10] do
+  if value < mask.toUInt64 then return (value.toNat, pos)
+  let bound : UInt64 := maxInteger.toUInt64
+  for k in [:10] do
     let nb ← match s.get? pos with
       | some x => pure x
       | none => throw HpackError.truncatedInteger
     pos := pos + 1
-    value := value + (nb &&& 127).toNat * 2 ^ shift
-    if value > maxInteger then throw HpackError.integerOverflow
-    shift := shift + 7
-    if (nb &&& 128) == 0 then return (value, pos)
+    let chunk : UInt64 := (nb &&& 127).toUInt64
+    if k < 5 then
+      let shifted := match k with
+        | 0 => chunk
+        | 1 => chunk <<< 7
+        | 2 => chunk <<< 14
+        | 3 => chunk <<< 21
+        | _ => chunk <<< 28
+      value := value + shifted
+      if value > bound then throw HpackError.integerOverflow
+    else if chunk != 0 then
+      throw HpackError.integerOverflow
+    if (nb &&& 128) == 0 then return (value.toNat, pos)
   throw HpackError.integerOverflow
 
 /-- Encode an integer with an `n`-bit prefix (RFC 7541 §5.1) onto `acc`, setting the prefix
@@ -147,14 +165,26 @@ string sizes and table indices bounded by `encodeHeaderList`'s documented precon
 No runtime guard is applied here. -/
 def encodeInteger (acc : ByteArray) (firstByte : UInt8) (n : Nat) (value : Nat) : ByteArray :=
   Id.run do
-    let mask : Nat := (1 <<< n) - 1
-    if value < mask then
-      return acc.push (firstByte ||| value.toUInt8)
-    let mut out := acc.push (firstByte ||| mask.toUInt8)
-    let mut v := value - mask
+    let mask : UInt8 :=
+      match n with
+      | 0 => 0
+      | 1 => 0x01
+      | 2 => 0x03
+      | 3 => 0x07
+      | 4 => 0x0f
+      | 5 => 0x1f
+      | 6 => 0x3f
+      | 7 => 0x7f
+      | _ => 0xff
+    let v0 : UInt64 := value.toUInt64
+    let m : UInt64 := mask.toUInt64
+    if v0 < m then
+      return acc.push (firstByte ||| v0.toUInt8)
+    let mut out := acc.push (firstByte ||| mask)
+    let mut v : UInt64 := v0 - m
     while v ≥ 128 do
-      out := out.push ((v % 128) + 128).toUInt8
-      v := v / 128
+      out := out.push ((v &&& 127) + 128).toUInt8
+      v := v >>> 7
     return out.push v.toUInt8
 
 /-- Decode a string literal (RFC 7541 §5.2), Huffman-coded or raw, refusing output above

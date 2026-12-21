@@ -88,8 +88,37 @@ def staticGet? (idx : Nat) : Option StaticEntry :=
   if idx == 0 ∨ idx > staticTable.size then none
   else some staticTable[idx - 1]!
 
-/-- Find static index for exact name/value (1-based), preferring value match. -/
-def findStaticExact (name value : ByteArray) : Option Nat :=
+private def stEntry (idx : Nat) : StaticEntry := staticTable[idx - 1]!
+
+/-- Lowest 1-based static index for a common header name, or `none` for a name left to the
+full scan. Pseudo-header names return the first entry carrying that name. -/
+private def commonNameIndex? (name : ByteArray) : Option Nat :=
+  if name == (stEntry 1).name then some 1
+  else if name == (stEntry 2).name then some 2
+  else if name == (stEntry 4).name then some 4
+  else if name == (stEntry 6).name then some 6
+  else if name == (stEntry 8).name then some 8
+  else if name == (stEntry 16).name then some 16
+  else if name == (stEntry 17).name then some 17
+  else if name == (stEntry 19).name then some 19
+  else if name == (stEntry 23).name then some 23
+  else if name == (stEntry 24).name then some 24
+  else if name == (stEntry 26).name then some 26
+  else if name == (stEntry 28).name then some 28
+  else if name == (stEntry 31).name then some 31
+  else if name == (stEntry 32).name then some 32
+  else if name == (stEntry 33).name then some 33
+  else if name == (stEntry 38).name then some 38
+  else if name == (stEntry 41).name then some 41
+  else if name == (stEntry 46).name then some 46
+  else if name == (stEntry 51).name then some 51
+  else if name == (stEntry 54).name then some 54
+  else if name == (stEntry 55).name then some 55
+  else if name == (stEntry 58).name then some 58
+  else if name == (stEntry 59).name then some 59
+  else none
+
+private def scanStaticExact (name value : ByteArray) : Option Nat :=
   Id.run do
     for i in [:staticTable.size] do
       let e : StaticEntry := staticTable[i]!
@@ -97,13 +126,46 @@ def findStaticExact (name value : ByteArray) : Option Nat :=
         return some (i + 1)
     return none
 
-/-- Find static index for name only (1-based). -/
-def findStaticName (name : ByteArray) : Option Nat :=
+private def scanStaticName (name : ByteArray) : Option Nat :=
   Id.run do
     for i in [:staticTable.size] do
       let e : StaticEntry := staticTable[i]!
       if e.name == name then
         return some (i + 1)
     return none
+
+/-- Find static index for exact name/value (1-based), preferring value match. -/
+def findStaticExact (name value : ByteArray) : Option Nat :=
+  match commonNameIndex? name with
+  | some 1 => if value == (stEntry 1).value then some 1 else none
+  | some 2 =>
+    if value == (stEntry 2).value then some 2
+    else if value == (stEntry 3).value then some 3
+    else none
+  | some 4 =>
+    if value == (stEntry 4).value then some 4
+    else if value == (stEntry 5).value then some 5
+    else none
+  | some 6 =>
+    if value == (stEntry 6).value then some 6
+    else if value == (stEntry 7).value then some 7
+    else none
+  | some 8 =>
+    if value == (stEntry 8).value then some 8
+    else if value == (stEntry 9).value then some 9
+    else if value == (stEntry 10).value then some 10
+    else if value == (stEntry 11).value then some 11
+    else if value == (stEntry 12).value then some 12
+    else if value == (stEntry 13).value then some 13
+    else if value == (stEntry 14).value then some 14
+    else none
+  | some idx => if value == (stEntry idx).value then some idx else none
+  | none => scanStaticExact name value
+
+/-- Find static index for name only (1-based). -/
+def findStaticName (name : ByteArray) : Option Nat :=
+  match commonNameIndex? name with
+  | some idx => some idx
+  | none => scanStaticName name
 
 end Http.H2.Codec.Hpack

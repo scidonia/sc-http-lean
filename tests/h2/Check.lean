@@ -273,6 +273,112 @@ def checkIntegers : IO Bool := do
   ok := (← checkInteger "C.1.3 decode 42 with an 8-bit prefix" (hexOf [0x2a]) 8 42 1) && ok
   pure ok
 
+def checkIntegerEdges : IO Bool := do
+  let mut ok := true
+  for n in [1:9] do
+    let mask : Nat := (1 <<< n) - 1
+    ok := (← checkBytes s!"prefix {n}: encode 0"
+      (encodeInteger ByteArray.empty 0x00 n 0) (hexOf [0])) && ok
+    ok := (← checkBytes s!"prefix {n}: encode mask - 1 as one octet"
+      (encodeInteger ByteArray.empty 0x00 n (mask - 1)) (hexOf [mask - 1])) && ok
+    ok := (← checkBytes s!"prefix {n}: encode mask saturates the prefix with a zero octet"
+      (encodeInteger ByteArray.empty 0x00 n mask) (hexOf [mask, 0])) && ok
+    for v in [0, mask - 1, mask, mask + 1, 1337, 0x7fffffff] do
+      let encoded := encodeInteger ByteArray.empty 0x00 n v
+      ok := (← checkInteger s!"prefix {n}: round-trip value {v}"
+        encoded n v encoded.size) && ok
+  ok := (← checkBytes "a seven-bit marker is preserved above the prefix"
+    (encodeInteger ByteArray.empty 0x80 7 1337) (hexOf [0xff, 0xba, 0x09])) && ok
+  ok := (← checkBytes "the largest integer encodes with a five-bit prefix"
+    (encodeInteger ByteArray.empty 0x00 5 0x7fffffff)
+    (hexOf [0x1f, 0xe0, 0xff, 0xff, 0xff, 0x07])) && ok
+  ok := (← checkInteger "the largest integer decodes"
+    (hexOf [0x1f, 0xe0, 0xff, 0xff, 0xff, 0x07]) 5 0x7fffffff 6) && ok
+  ok := (← checkError "2^31 is refused at the decode boundary"
+    (decodeInteger (sliceOf (hexOf [0x1f, 0xe1, 0xff, 0xff, 0xff, 0x07])) 0 5)
+    HpackError.integerOverflow) && ok
+  ok := (← checkError "an overflowing continuation octet past the fifth is refused"
+    (decodeInteger (sliceOf (hexOf [0x1f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01])) 0 5)
+    HpackError.integerOverflow) && ok
+  ok := (← checkInteger "a non-minimal zero group keeps an eight-bit value"
+    (hexOf [0xff, 0x80, 0x00]) 8 255 3) && ok
+  ok := (← checkInteger "a non-minimal zero group keeps a five-bit value"
+    (hexOf [0x1f, 0x80, 0x00]) 5 31 3) && ok
+  ok := (← checkInteger "a tenth continuation octet may terminate a non-minimal value"
+    (hexOf ([0x1f] ++ List.replicate 9 0x80 ++ [0x00])) 5 31 11) && ok
+  ok := (← checkError "eleven continuation octets are refused"
+    (decodeInteger (sliceOf (hexOf ([0x1f] ++ List.replicate 10 0x80 ++ [0x00]))) 0 5)
+    HpackError.integerOverflow) && ok
+  ok := (← checkError "a zero prefix is refused before reading an absent octet"
+    (decodeInteger (sliceOf ByteArray.empty) 0 0) (.invalidIntegerPrefix 0)) && ok
+  ok := (← checkError "a nine-bit prefix is refused before reading an absent octet"
+    (decodeInteger (sliceOf ByteArray.empty) 0 9) (.invalidIntegerPrefix 9)) && ok
+  ok := (← checkError "an absent first octet is truncated"
+    (decodeInteger (sliceOf ByteArray.empty) 0 5) .truncatedInteger) && ok
+  ok := (← checkError "an absent continuation octet is truncated"
+    (decodeInteger (sliceOf (hexOf [0x1f])) 0 5) .truncatedInteger) && ok
+  pure ok
+
+def firstExactIndex (name value : ByteArray) : Option Nat :=
+  Id.run do
+    for i in [:staticTable.size] do
+      let e := staticTable[i]!
+      if e.name == name && e.value == value then
+        return some (i + 1)
+    return none
+
+def firstNameIndex (name : ByteArray) : Option Nat :=
+  Id.run do
+    for i in [:staticTable.size] do
+      let e := staticTable[i]!
+      if e.name == name then
+        return some (i + 1)
+    return none
+
+def checkStaticLookup : IO Bool := do
+  let mut ok := true
+  ok := (← checkNat "the static table has 61 entries" staticTable.size 61) && ok
+  ok := (← checkTrue "static index 0 names nothing"
+    (match staticGet? 0 with | none => true | some _ => false)) && ok
+  ok := (← checkTrue "static index 62 names nothing"
+    (match staticGet? 62 with | none => true | some _ => false)) && ok
+  ok := (← checkTrue "static index 1 is :authority with an empty value"
+    (match staticGet? 1 with
+     | some e => e.name == ascii ":authority" && e.value == ByteArray.empty
+     | none => false)) && ok
+  ok := (← checkTrue "static index 61 is www-authenticate"
+    (match staticGet? 61 with
+     | some e => e.name == ascii "www-authenticate"
+     | none => false)) && ok
+  ok := (← checkTrue "duplicated names resolve to their lowest index"
+    (findStaticName (ascii ":method") == some 2
+     && findStaticName (ascii ":path") == some 4
+     && findStaticName (ascii ":scheme") == some 6
+     && findStaticName (ascii ":status") == some 8)) && ok
+  ok := (← checkTrue "empty values match their exact static entries"
+    (findStaticExact (ascii "accept") ByteArray.empty == some 19
+     && findStaticExact (ascii ":authority") ByteArray.empty == some 1
+     && findStaticExact (ascii "www-authenticate") ByteArray.empty == some 61)) && ok
+  ok := (← checkTrue "same-name values resolve to their own status entry"
+    (findStaticExact (ascii ":status") (ascii "404") == some 13
+     && findStaticExact (ascii ":status") (ascii "201") == none)) && ok
+  ok := (← checkTrue "an absent exact value finds no index"
+    (findStaticExact (ascii "accept") (ascii "*/*") == none
+     && findStaticExact (ascii ":method") (ascii "PUT") == none)) && ok
+  let unknown := ascii "x-not-static"
+  ok := (← checkTrue "an unknown static name finds no index"
+    (findStaticName unknown == none && findStaticExact unknown unknown == none)) && ok
+  for i in [:staticTable.size] do
+    let e := staticTable[i]!
+    let idx := i + 1
+    ok := (← checkTrue s!"static entry {idx} resolves its exact pair at the lowest index"
+      (findStaticExact e.name e.value == firstExactIndex e.name e.value)) && ok
+    ok := (← checkTrue s!"static entry {idx} resolves its name at the lowest index"
+      (findStaticName e.name == firstNameIndex e.name)) && ok
+    ok := (← checkTrue s!"static entry {idx} refuses a value absent from the table"
+      (findStaticExact e.name (e.value ++ ascii "x") == none)) && ok
+  pure ok
+
 /-! ## C.2: header field representations -/
 
 def checkRepresentations : IO Bool := do
@@ -1084,6 +1190,8 @@ open H2Check
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkIntegers) && allOk
+  allOk := (← checkIntegerEdges) && allOk
+  allOk := (← checkStaticLookup) && allOk
   allOk := (← checkRepresentations) && allOk
   allOk := (← checkC3) && allOk
   allOk := (← checkC4) && allOk
