@@ -57,6 +57,11 @@ counts.
   `http-server-leanin-h1-route-fastpath-contract` target) and recording of the known C9b
   RST/FIN flake, under planner approval and delta-scoped verification; historical rows stay
   preserved and final measurements remain V's.
+- **H2R documentation amendment (revision 5).** H2R adds `README.md`, `AGENTS.md`,
+  `packages/http-server-leanin/README.md`, `docs/PERFORMANCE.md`, `bench/ServeBench.lean`,
+  `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` to its
+  ownership for stale H2 prose/comment/shape-contract reconciliation under planner approval and
+  delta-scoped checks; historical rows stay preserved and H2R measurements stay external for V.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -151,6 +156,60 @@ counts.
             "packages/http-server-leanin/README.md",
             "AGENTS.md",
             "docs/PERFORMANCE.md",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/performance-doc-shape.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "H2R wiki found high-severity stale H2 reader docs/bench comments and coupled shape-contract literals; grant minimal doc/comment/shape-contract reconciliation under planner approval/delta checks, historical rows preserved and final measurements deferred to V.",
+      "changes": [
+        {
+          "item": "H2R",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/check/H2BodyOrderContract.lean",
+            "packages/http-server-leanin/check/H2CallerOwnedServeContract.lean",
+            "packages/http-server-leanin/check/H2CreditContract.lean",
+            "packages/http-server-leanin/check/H2DispatchContract.lean",
+            "packages/http-server-leanin/check/H2FailureContract.lean",
+            "packages/http-server-leanin/check/H2InlineFastPathContract.lean",
+            "packages/http-server-leanin/check/H2OutboundSeamContract.lean",
+            "packages/http-server-leanin/check/H2Peer.lean",
+            "packages/http-server-leanin/check/H2PrefaceContract.lean",
+            "packages/http-server-leanin/check/H2ResetDrainContract.lean",
+            "packages/http-server-leanin/check/H2SeamContract.lean",
+            "packages/http-server-leanin/check/H2SharedServeContract.lean",
+            "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/check/H2BodyOrderContract.lean",
+            "packages/http-server-leanin/check/H2CallerOwnedServeContract.lean",
+            "packages/http-server-leanin/check/H2CreditContract.lean",
+            "packages/http-server-leanin/check/H2DispatchContract.lean",
+            "packages/http-server-leanin/check/H2FailureContract.lean",
+            "packages/http-server-leanin/check/H2InlineFastPathContract.lean",
+            "packages/http-server-leanin/check/H2OutboundSeamContract.lean",
+            "packages/http-server-leanin/check/H2Peer.lean",
+            "packages/http-server-leanin/check/H2PrefaceContract.lean",
+            "packages/http-server-leanin/check/H2ResetDrainContract.lean",
+            "packages/http-server-leanin/check/H2SeamContract.lean",
+            "packages/http-server-leanin/check/H2SharedServeContract.lean",
+            "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean",
+            "README.md",
+            "AGENTS.md",
+            "packages/http-server-leanin/README.md",
+            "docs/PERFORMANCE.md",
+            "bench/ServeBench.lean",
             "bench/contracts/agents-inventory.sh",
             "bench/contracts/performance-doc-shape.sh"
           ],
@@ -399,7 +458,14 @@ counts.
         "packages/http-server-leanin/check/H2ResetDrainContract.lean",
         "packages/http-server-leanin/check/H2SeamContract.lean",
         "packages/http-server-leanin/check/H2SharedServeContract.lean",
-        "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean"
+        "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md",
+        "docs/PERFORMANCE.md",
+        "bench/ServeBench.lean",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
