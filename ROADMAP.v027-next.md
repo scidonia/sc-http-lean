@@ -44,6 +44,11 @@ counts.
   (README module overview row and a historical-scope/current-limitation note at the recorded
   section), under planner approval and delta-scoped verification; no E1 route-adoption claim is
   included.
+- **H2C documentation amendment (revision 3).** H2C adds `THIRD_PARTY.md` to its ownership for
+  minimal literal doc-only correction of the three upstream-change descriptions contradicted by
+  its static-table, Huffman-table, and `pushBytes` changes, preserving attribution/history under
+  planner approval and delta-scoped verification; historical `docs/PERFORMANCE.md` rows stay
+  unchanged and H2C measurements stay external for V's final record.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; docs/bench contracts are reconciled at `L29`/`V` acceptance with
@@ -80,6 +85,32 @@ counts.
             "tests/engine",
             "README.md",
             "docs/PERFORMANCE.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "H2C wiki found THIRD_PARTY.md upstream-change claims contradicted by H2C's static-table, Huffman-table, and pushBytes changes; grant minimal literal doc-only correction under planner approval and delta verification.",
+      "changes": [
+        {
+          "item": "H2C",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/H2.lean",
+            "Http/H2",
+            "tests/h2",
+            "packages/http-server-leanin/check/H2ServerCoreContract.lean"
+          ],
+          "to": [
+            "Http/H2.lean",
+            "Http/H2",
+            "tests/h2",
+            "packages/http-server-leanin/check/H2ServerCoreContract.lean",
+            "THIRD_PARTY.md"
           ],
           "basis": "shared-surface"
         }
@@ -126,9 +157,10 @@ counts.
       ],
       "ownedPaths": [
         "Http/H2.lean",
-        "Http/H2/",
-        "tests/h2/",
-        "packages/http-server-leanin/check/H2ServerCoreContract.lean"
+        "Http/H2",
+        "tests/h2",
+        "packages/http-server-leanin/check/H2ServerCoreContract.lean",
+        "THIRD_PARTY.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
