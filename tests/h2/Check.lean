@@ -791,6 +791,152 @@ def checkFrameLimits : IO Bool := do
       | .error _ => false)) && ok
   pure ok
 
+/-! ## Frames: payload bounds, padding/priority order and frame validation -/
+
+def accepted (result : Except ProtocolError Unit) : Bool :=
+  match result with
+  | .ok () => true
+  | .error _ => false
+
+def checkFrameEdges : IO Bool := do
+  let mut ok := true
+  for n in ([0, 1, 2, 255, 256, 65535, 65536] : List Nat) do
+    let payload := zeros n
+    let frame : Frame := ⟨.data, Flags.none, 1, payload⟩
+    let limit := max 16384 n
+    match encode frame (maxFrameSize := limit) with
+    | .error e =>
+      ok := (← fail s!"a DATA frame with a {n}-octet payload is written" (reprStr e)) && ok
+    | .ok bytes =>
+      ok := (← checkBytes s!"a DATA frame with a {n}-octet payload writes its exact bytes"
+        bytes (wireHeader n 0x0 0x0 1 ++ payload)) && ok
+      ok := (← checkNat s!"a {n}-octet payload frame has nine header octets and its payload"
+        bytes.size (9 + n)) && ok
+      match decode bytes (maxFrameSize := limit) with
+      | .error e =>
+        ok := (← fail s!"a DATA frame with a {n}-octet payload decodes" (reprStr e)) && ok
+      | .ok (decoded, consumed) =>
+        ok := (← checkTrue s!"a DATA frame with a {n}-octet payload round-trips"
+          (decoded == frame)) && ok
+        ok := (← checkNat s!"a DATA frame with a {n}-octet payload consumes its bytes"
+          consumed bytes.size) && ok
+  let data := ascii "hi"
+  let padZeroPayload := hexOf [0x00] ++ data
+  ok := (← checkPayload
+    "a padded DATA payload with pad length 0 exposes the octets after the pad length"
+    (applicationPayload? (⟨.data, Flags.padded, 1, padZeroPayload⟩ : Frame)) data) && ok
+  match encode (⟨.data, Flags.padded, 1, padZeroPayload⟩ : Frame) with
+  | .ok bytes =>
+    ok := (← checkBytes "a padded DATA frame with pad length 0 writes its exact bytes"
+      bytes (wireHeader 3 0x0 0x8 1 ++ padZeroPayload)) && ok
+  | .error e =>
+    ok := (← fail "a padded DATA frame with pad length 0 is written" (reprStr e)) && ok
+  let padOnePayload := hexOf [0x01] ++ data ++ hexOf [0x00]
+  ok := (← checkPayload
+    "a padded DATA payload with pad length 1 strips its one padding octet"
+    (applicationPayload? (⟨.data, Flags.padded, 1, padOnePayload⟩ : Frame)) data) && ok
+  match encode (⟨.data, Flags.padded, 1, padOnePayload⟩ : Frame) with
+  | .ok bytes =>
+    ok := (← checkBytes "a padded DATA frame with pad length 1 writes its exact bytes"
+      bytes (wireHeader 4 0x0 0x8 1 ++ padOnePayload)) && ok
+  | .error e =>
+    ok := (← fail "a padded DATA frame with pad length 1 is written" (reprStr e)) && ok
+  ok := (← checkPayload
+    "a padded DATA payload whose only non-padding octet count is zero is empty"
+    (applicationPayload? (⟨.data, Flags.padded, 1, hexOf [0x01, 0x00]⟩ : Frame))
+    ByteArray.empty) && ok
+  ok := (← checkError "a pad length equal to the payload size reaches through the payload"
+    (applicationPayload? (⟨.data, Flags.padded, 1, hexOf [0x02, 0x00]⟩ : Frame))
+    (.invalidPadding 2 2)) && ok
+  let paddedPriority := Flags.union Flags.padded Flags.priority
+  ok := (← checkError
+    "an empty PADDED PRIORITY HEADERS payload is refused for padding before priority"
+    (applicationPayload? (⟨.headers, paddedPriority, 1, ByteArray.empty⟩ : Frame))
+    (.invalidPadding 0 0)) && ok
+  ok := (← checkError
+    "a PADDED PRIORITY HEADERS payload with an out-of-range pad length is refused for padding"
+    (applicationPayload?
+      (⟨.headers, paddedPriority, 1, hexOf [0x05, 0x01, 0x02]⟩ : Frame))
+    (.invalidPadding 5 3)) && ok
+  ok := (← checkError
+    "a PADDED PRIORITY HEADERS payload with a valid pad length and too few priority octets is refused for priority"
+    (applicationPayload? (⟨.headers, paddedPriority, 1, hexOf [0x00]⟩ : Frame))
+    .invalidPriorityField) && ok
+  ok := (← checkError
+    "a PADDED PRIORITY HEADERS payload one octet short of the priority field is refused for priority"
+    (applicationPayload?
+      (⟨.headers, paddedPriority, 1, hexOf [0x00, 0x00, 0x00, 0x00, 0x00]⟩ : Frame))
+    .invalidPriorityField) && ok
+  ok := (← checkPayload
+    "a PADDED PRIORITY HEADERS payload whose pad length and priority octets exactly fill it has an empty block"
+    (applicationPayload?
+      (⟨.headers, paddedPriority, 1, hexOf [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]⟩ : Frame))
+    ByteArray.empty) && ok
+  ok := (← checkError "decode refuses PADDED PRIORITY HEADERS for padding before priority"
+    (decode (wireHeader 3 0x1 0x28 1 ++ hexOf [0x05, 0x01, 0x02])) (.invalidPadding 5 3)) && ok
+  ok := (← checkError "encode refuses a PADDED PRIORITY HEADERS alias for padding before priority"
+    (encode (⟨.unknown 0x01, paddedPriority, 1, hexOf [0x05, 0x01, 0x02]⟩ : Frame))
+    (.invalidPadding 5 3)) && ok
+  ok := (← checkError "encode refuses a PADDED PRIORITY HEADERS alias one octet short for priority"
+    (encode
+      (⟨.unknown 0x01, paddedPriority, 1, hexOf [0x00, 0x00, 0x00, 0x00, 0x00]⟩ : Frame))
+    .invalidPriorityField) && ok
+  let aliasDataPayload := hexOf [0x01] ++ data ++ hexOf [0x00]
+  let aliasDataFrame : Frame := ⟨.unknown 0x00, Flags.padded, 1, aliasDataPayload⟩
+  ok := (← checkPayload "a PADDED DATA alias strips pad length 1 and its padding"
+    (applicationPayload? aliasDataFrame) data) && ok
+  match encode aliasDataFrame with
+  | .ok bytes =>
+    ok := (← checkBytes "a synthetic DATA type octet writes its own octet with padded bytes"
+      bytes (wireHeader 4 0x00 0x08 1 ++ aliasDataPayload)) && ok
+  | .error e =>
+    ok := (← fail "a synthetic DATA type octet with padding is written" (reprStr e)) && ok
+  let promisedStreamId := hexOf [0x00, 0x00, 0x00, 0x02]
+  let block := hexOf [0x82]
+  let aliasPushPayload :=
+    hexOf [0x02] ++ promisedStreamId ++ block ++ hexOf [0x00, 0x00]
+  ok := (← checkPayload
+    "a PADDED PUSH_PROMISE alias strips padding without applying the HEADERS priority rule"
+    (applicationPayload?
+      (⟨.unknown 0x05, paddedPriority, 1, aliasPushPayload⟩ : Frame))
+    (promisedStreamId ++ block)) && ok
+  ok := (← checkError "a PADDED PUSH_PROMISE alias with no pad length is refused"
+    (applicationPayload? (⟨.unknown 0x05, Flags.padded, 1, ByteArray.empty⟩ : Frame))
+    (.invalidPadding 0 0)) && ok
+  ok := (← checkTrue "validateFrame accepts a padded DATA frame with pad length 1"
+    (accepted (validateFrame (⟨.data, Flags.padded, 1, padOnePayload⟩ : Frame)))) && ok
+  ok := (← checkError "validateFrame refuses a pad length that reaches through the payload"
+    (validateFrame (⟨.data, Flags.padded, 1, hexOf [0x05, 0x01, 0x02]⟩ : Frame))
+    (.malformedFrame (.invalidPadding 5 3))) && ok
+  ok := (← checkError
+    "validateFrame refuses a PADDED PRIORITY HEADERS frame with a valid pad length and no room for priority"
+    (validateFrame (⟨.headers, paddedPriority, 1, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame .invalidPriorityField)) && ok
+  ok := (← checkError "validateFrame refuses a PADDED DATA alias with no pad length"
+    (validateFrame (⟨.unknown 0x00, Flags.padded, 1, ByteArray.empty⟩ : Frame))
+    (.malformedFrame (.invalidPadding 0 0))) && ok
+  ok := (← checkError "validateFrame refuses a PRIORITY HEADERS alias with no priority field"
+    (validateFrame (⟨.unknown 0x01, Flags.priority, 1, ByteArray.empty⟩ : Frame))
+    (.malformedFrame .invalidPriorityField)) && ok
+  ok := (← checkTrue "validateFrame accepts a PADDED PRIORITY HEADERS frame with an exact priority field"
+    (accepted (validateFrame
+      (⟨.headers, paddedPriority, 1,
+        hexOf [0x02] ++ hexOf [0x00, 0x00, 0x00, 0x00, 0x00] ++ block
+          ++ hexOf [0x00, 0x00]⟩ : Frame)))) && ok
+  ok := (← checkError "validateFrame checks the stream identifier before SETTINGS structure"
+    (validateFrame (⟨.settings, Flags.none, 1, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame (.invalidStreamId .settings 1))) && ok
+  ok := (← checkError "validateFrame refuses a SETTINGS payload that is not whole parameters"
+    (validateFrame (⟨.settings, Flags.none, 0, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame (.invalidSettingsPayload 1))) && ok
+  ok := (← checkError "validateFrame refuses a SETTINGS acknowledgement carrying a payload"
+    (validateFrame (⟨.settings, Flags.ack, 0, hexOf [0x00]⟩ : Frame))
+    (.malformedFrame (.invalidSettingsAck 1))) && ok
+  ok := (← checkTrue "validateFrame accepts a SETTINGS frame carrying one parameter"
+    (accepted (validateFrame
+      (⟨.settings, Flags.none, 0, hexOf [0x00, 0x01, 0x00, 0x00, 0x00, 0x00]⟩ : Frame)))) && ok
+  pure ok
+
 /-! ## SETTINGS -/
 
 def checkSettings : IO Bool := do
@@ -1203,6 +1349,7 @@ def main : IO Unit := do
   allOk := (← checkPadding) && allOk
   allOk := (← checkWireTypeAliases) && allOk
   allOk := (← checkFrameLimits) && allOk
+  allOk := (← checkFrameEdges) && allOk
   allOk := (← checkSettings) && allOk
   allOk := (← checkOctetCarrier) && allOk
   allOk := (← checkRequestHead) && allOk

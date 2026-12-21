@@ -12,9 +12,11 @@ namespace Http.H2.Codec.Bytes
 
 namespace Pool
 
-/-- Grow a buffer by appending bytes (may allocate). -/
-def pushBytes (acc : ByteArray) (bs : ByteArray) : ByteArray :=
-  acc ++ bs
+/-- Grow a buffer by appending bytes, copying into `acc` when it is uniquely owned and
+allocating only when its capacity must grow. -/
+@[inline] def pushBytes (acc : ByteArray) (bs : ByteArray) : ByteArray :=
+  if bs.size == 0 then acc
+  else bs.copySlice 0 acc acc.size bs.size false
 
 end Pool
 end Http.H2.Codec.Bytes
