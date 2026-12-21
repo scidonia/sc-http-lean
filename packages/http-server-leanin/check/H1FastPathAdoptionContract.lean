@@ -21,6 +21,19 @@
   clock supplies time. No external process, fixture, public network, live-clock
   sleep, elapsed-time assertion or model is used.
 
+  The S1 owner-lane fast-path scenarios drive the public
+  `HttpServerLeanin.serveH1SinglePinnedStreaming` route on a caller-owned carrier loop and the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` route at one carrier over a check-owned loopback
+  HTTP/1.1 client and a scripted `PinnedStreamingHandler` returning an exact
+  `BodySource.ofBytes` eager fixed response. After a warm-up request and at handler-entry
+  boundaries around N = 8 steady-state bodyless keep-alive GETs, the check compares each
+  response's exact bytes and parsed status, headers, body and framing against the check-owned
+  reference response, observes the handler's owner lane, worker and thread identity through
+  public runtime observations, and asserts from public `Executor.snapshot` that
+  `pinnedBroadcasts` does not change and `pinnedTaken` increases by at most two settlements
+  per steady-state request. Same-run controls assert the existing per-call deadline,
+  pre-fired stop, peer half-close and malformed framing refusal outcomes on both routes.
+
   Run from the package directory:
     lake build http-server-leanin-h1-fastpath-adoption-contract &&
     lake exe http-server-leanin-h1-fastpath-adoption-contract
@@ -1807,6 +1820,804 @@ def runF246SharedRouteDirectOpFastPath : IO Bool := do
     (outcome.cH1 == outcome.cH0)) && ok
   pure ok
 
+/-! ## Scenario `s1-pinned-streaming-owner-lane-fast-path` -/
+
+def s1Body : ByteArray := "s1-pinned-streaming-response-body-exact".toUTF8
+def s1WarmupTarget : String := "/s1/warmup"
+def s1FirstSteadyTarget : String := "/s1/first-steady"
+def s1SteadyTarget : String := "/s1/steady"
+def s1BarrierTarget : String := "/s1/barrier"
+def s1MalformedTarget : String := "/s1/malformed"
+def s1SteadyRequests : Nat := 8
+def s1ReadDeadlineMs : Nat := 50
+
+def s1SumNat (values : List Nat) : Nat :=
+  values.foldl (fun acc value => acc + value) 0
+
+structure S1ParsedResponse where
+  statusCode : Nat
+  headers : Array Http.Header
+  body : ByteArray
+
+def s1HeaderFields (headers : Array Http.Header) (name : String) : Array Http.Header :=
+  headers.filter fun header => header.nameEq name
+
+structure S1ResponseRef where
+  response : Http.Server.Response
+  wire : ByteArray
+
+def s1ContentLengthHeader (value : String) : IO Http.Header := do
+  match Http.Header.of? "Content-Length" value with
+  | .ok header => pure header
+  | .error error =>
+      throw (IO.userError s!"the check's Content-Length field is invalid: {reprStr error}")
+
+def s1ConnectionCloseHeader : IO Http.Header := do
+  match Http.Header.of? "Connection" "close" with
+  | .ok header => pure header
+  | .error error =>
+      throw (IO.userError s!"the check's Connection field is invalid: {reprStr error}")
+
+def s1MakeResponse (body : ByteArray) : IO S1ResponseRef := do
+  let contentLength ← s1ContentLengthHeader (toString body.size)
+  let response : Http.Server.Response :=
+    { status := { code := 200 }, headers := #[contentLength],
+      body := some (Http.BodySource.ofBytes body) }
+  match Http.H1.encodeResponseHead response.status response.headers response.version "" with
+  | .error error =>
+      throw (IO.userError s!"the check's reference response head does not encode: {repr error}")
+  | .ok head =>
+      pure { response := response, wire := head ++ body }
+
+def s1MakeRefusalWire : IO ByteArray := do
+  let contentLength ← s1ContentLengthHeader "0"
+  let connectionClose ← s1ConnectionCloseHeader
+  match Http.H1.encodeResponseHead { code := 400 } #[contentLength, connectionClose]
+      Http.Version.http11 "" with
+  | .error error =>
+      throw (IO.userError s!"the check's reference refusal head does not encode: {repr error}")
+  | .ok head => pure head
+
+inductive S1ClientResponse where
+  | complete (raw : ByteArray) (parsed : S1ParsedResponse)
+  | closed (received : Nat) (detail : String)
+  | malformed (detail : String)
+
+partial def s1ReadResponse (sock : Std.Async.TCP.Socket.Client)
+    (state : Http.Wire.DecoderState) (raw : ByteArray) (body : ByteArray)
+    (received : Nat) : IO S1ClientResponse := do
+  let incoming? : Except String (Option ByteArray) ←
+    try
+      let received? ← Std.Async.Async.block (Std.Async.TCP.Socket.Client.recv? sock 65536)
+      pure (.ok received?)
+    catch error =>
+      pure (.error (toString error))
+  match incoming? with
+  | .error detail =>
+      pure (.malformed s!"the loopback receive failed: {detail}")
+  | .ok none =>
+      pure (.closed received "the peer closed before a complete response")
+  | .ok (some bytes) =>
+      let raw' := raw ++ bytes
+      let received' := received + bytes.size
+      match Http.Wire.Decoder.step {} state bytes with
+      | .error error =>
+          pure (.malformed s!"the served response does not parse: {repr error}")
+      | .terminal _ =>
+          pure (.malformed "the decoder reached a terminal state before a response completed")
+      | .needMore next =>
+          s1ReadResponse sock next raw' body received'
+      | .data chunk next =>
+          let body' := body ++ chunk
+          match next.phase with
+          | .complete =>
+              match next.head? with
+              | none =>
+                  pure (.malformed "the served response did not deliver a parsed head")
+              | some head =>
+                  pure (.complete raw'
+                    { statusCode := head.status.code
+                      headers := head.headers
+                      body := body' })
+          | _ =>
+              s1ReadResponse sock next raw' body' received'
+
+def s1SendBytes (sock : Std.Async.TCP.Socket.Client) (bytes : ByteArray) : IO Unit := do
+  Std.Async.Async.block (Std.Async.TCP.Socket.Client.send sock bytes)
+
+def s1CloseSocket (sock : Std.Async.TCP.Socket.Client) : IO Unit := do
+  try
+    Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown sock)
+  catch _error =>
+    pure ()
+
+def s1Connect (port : Nat) : IO Std.Async.TCP.Socket.Client := do
+  let sock ← Std.Async.TCP.Socket.Client.mk
+  Std.Async.Async.block
+    (Std.Async.TCP.Socket.Client.connect sock (LeanIn.Runtime.loopback port.toUInt16))
+  pure sock
+
+def s1WithSocket {α : Type} (port : Nat)
+    (action : Std.Async.TCP.Socket.Client → IO α) : IO α := do
+  let sock ← s1Connect port
+  let result : Except IO.Error α ←
+    try
+      let value ← action sock
+      pure (.ok value)
+    catch error =>
+      pure (.error error)
+  s1CloseSocket sock
+  match result with
+  | .ok value => pure value
+  | .error error => throw error
+
+partial def s1ReadToEndBytes (sock : Std.Async.TCP.Socket.Client)
+    (acc : ByteArray := ByteArray.empty) : IO ByteArray := do
+  match ← Std.Async.Async.block (Std.Async.TCP.Socket.Client.recv? sock 65536) with
+  | none => pure acc
+  | some bytes => s1ReadToEndBytes sock (acc ++ bytes)
+
+def s1KeepAliveRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
+
+def s1MalformedRequest : ByteArray :=
+  ("GET " ++ s1MalformedTarget
+    ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n").toUTF8
+
+def s1CheckResponse (label : String) (response : S1ClientResponse)
+    (expected : S1ResponseRef) : IO Bool :=
+  match response with
+  | .complete raw parsed => do
+      let wireOk ← checkEqBytes
+        s!"{label}: exact response bytes equal the check-owned reference bytes"
+        expected.wire raw
+      let lengthFields := s1HeaderFields parsed.headers "content-length"
+      let connectionFields := s1HeaderFields parsed.headers "connection"
+      let parsedOk :=
+        parsed.statusCode == expected.response.status.code &&
+        parsed.body == s1Body &&
+        lengthFields.size == 1 &&
+        (match lengthFields[0]? with
+         | some field => field.value == toString s1Body.size
+         | none => false) &&
+        connectionFields.isEmpty
+      let parsedCheck ← checkThat
+        s!"{label}: parsed response status, body, Content-Length and reusable connection bind to the reference"
+        s!"status {parsed.statusCode}, body {describeBytes parsed.body}, Content-Length fields {lengthFields.size}, Connection fields {connectionFields.size}"
+        parsedOk
+      pure (wireOk && parsedCheck)
+  | .closed received detail => do
+      reportFailure
+        s!"{label}: exact response bytes equal the check-owned reference bytes"
+        s!"no complete response: closed after {received} bytes: {detail}"
+      pure false
+  | .malformed detail => do
+      reportFailure
+        s!"{label}: exact response bytes equal the check-owned reference bytes" detail
+      pure false
+
+structure S1HandlerObservation where
+  handlerLane? : Option (LeanIn.Sched.Executor.OwnerToken × Nat) := none
+  handlerWorker? : Option Nat := none
+  handlerTid? : Option Nat := none
+  warmupRuns : Nat := 0
+  steadyEntries : Nat := 0
+  barrierEntries : Nat := 0
+
+structure S1WindowGates where
+  s0Reached : Event
+  s0Release : Event
+  s1Reached : Event
+  s1Release : Event
+
+def s1UpdateObservation (state : Std.Mutex S1HandlerObservation)
+    (f : S1HandlerObservation → S1HandlerObservation) : IO Unit :=
+  state.atomically do
+    let current ← (get : Std.AtomicT S1HandlerObservation IO S1HandlerObservation)
+    set (f current)
+
+def s1ReadObservation (state : Std.Mutex S1HandlerObservation) :
+    IO S1HandlerObservation :=
+  state.atomically do
+    pure (← (get : Std.AtomicT S1HandlerObservation IO S1HandlerObservation))
+
+def s1WindowHandler (observation : Std.Mutex S1HandlerObservation)
+    (gates : S1WindowGates) (expected : S1ResponseRef)
+    (warmupTarget firstSteadyTarget steadyTarget barrierTarget : String) :
+    HttpServerLeanin.PinnedStreamingHandler Unit :=
+  fun () request => do
+    let target := request.head.target
+    if target == warmupTarget then do
+      let lane? ← pinnedLane?
+      let worker? ← pinnedWorker?
+      let tid ← pinnedIO tidNow
+      let _ ← LeanIn.Runtime.PinnedConn.liftIO
+        (s1UpdateObservation observation fun current =>
+          { current with
+            handlerLane? := lane?
+            handlerWorker? := worker?
+            handlerTid? := some tid
+            warmupRuns := current.warmupRuns + 1 })
+      pure expected.response
+    else if target == firstSteadyTarget then do
+      let _ ← LeanIn.Runtime.PinnedConn.liftIO do
+        observation.atomically do
+          let current ← (get : Std.AtomicT S1HandlerObservation IO S1HandlerObservation)
+          set { current with steadyEntries := current.steadyEntries + 1 }
+        Event.signal gates.s0Reached
+        Event.wait gates.s0Release
+      pure expected.response
+    else if target == barrierTarget then do
+      let _ ← LeanIn.Runtime.PinnedConn.liftIO do
+        observation.atomically do
+          let current ← (get : Std.AtomicT S1HandlerObservation IO S1HandlerObservation)
+          set { current with barrierEntries := current.barrierEntries + 1 }
+        Event.signal gates.s1Reached
+        Event.wait gates.s1Release
+      pure expected.response
+    else
+      pure expected.response
+
+inductive S1RouteKind where
+  | single
+  | group
+
+def s1RouteName : S1RouteKind → String
+  | .single => "single"
+  | .group => "group"
+
+structure S1StartedRoute where
+  kind : S1RouteKind
+  executor : LeanIn.Runtime.Executor 256
+  address : Std.Net.SocketAddress
+  port : Nat
+  serverTask : _root_.Task (Except IO.Error Unit)
+  routeResultRef : IO.Ref (Option String)
+  outerErrorRef : IO.Ref (Option String)
+  failures : Std.Mutex (Array IO.Error)
+  routeTid? : Option Nat
+
+def s1StartRoute (kind : S1RouteKind) (handler : HttpServerLeanin.PinnedStreamingHandler Unit)
+    (readControls : HttpServerLeanin.ReadControls := {})
+    (executor? : Option (LeanIn.Runtime.Executor 256) := none) :
+    IO (Except String S1StartedRoute) := do
+  let executor : LeanIn.Runtime.Executor 256 ←
+    match executor? with
+    | some existing => pure existing
+    | none => LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let routeResultRef ← IO.mkRef (none : Option String)
+  let outerErrorRef ← IO.mkRef (none : Option String)
+  let routeTidRef ← IO.mkRef (none : Option Nat)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let recordFailure : IO.Error → IO Unit := fun error => do
+    failures.atomically do
+      let current ← (get : Std.AtomicT (Array IO.Error) IO (Array IO.Error))
+      set (current.push error)
+  let serverTask ← IO.asTask (do
+      try
+        match kind with
+        | .single =>
+            LeanIn.Runtime.withCarrierLoop fun loop => do
+              routeTidRef.set (some (← IO.getTID).toNat)
+              let outcome ← HttpServerLeanin.serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
+                handler
+                (count? := some 1)
+                (announce := fun address _ => Announce.publish announce address)
+                (onBodyFailure := recordFailure)
+                (readControls := readControls)
+              routeResultRef.set (some (match outcome with
+                | .ok () => "ok"
+                | .error failure =>
+                    let text :=
+                      match failure with
+                      | .refused refusal =>
+                          match refusal with
+                          | .nonOwner => "refused nonOwner"
+                          | .unregisteredThread => "refused unregisteredThread"
+                          | .stoppedLane => "refused stoppedLane"
+                      | .failed cause => errorText cause
+                    s!"route error: {text}"))
+        | .group =>
+            routeTidRef.set (some (← IO.getTID).toNat)
+            let (_carriers, outcome) ← HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor () 1
+              (LeanIn.Runtime.loopback 0) handler
+              (count? := some 1)
+              (announce := fun address _ => Announce.publish announce address)
+              (readControls := readControls)
+            routeResultRef.set (some (match outcome with
+              | .ok () => "ok"
+              | .error error => errorText error))
+      catch error =>
+        outerErrorRef.set (some (toString error))
+        Announce.fail announce error) _root_.Task.Priority.dedicated
+  let _watch ← IO.asTask (do
+      match ← IO.wait serverTask with
+      | .ok () =>
+          Announce.fail announce
+            (IO.userError "the pinned route ended before announcing its address")
+      | .error error => Announce.fail announce error) _root_.Task.Priority.dedicated
+  match ← Announce.wait announce with
+  | .error error =>
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait serverTask
+      LeanIn.Runtime.Io.stop
+      pure (.error (errorText error))
+  | .ok address =>
+      let routeTid? ← routeTidRef.get
+      pure (.ok
+        { kind := kind
+          executor := executor
+          address := address
+          port := portOf address
+          serverTask := serverTask
+          routeResultRef := routeResultRef
+          outerErrorRef := outerErrorRef
+          failures := failures
+          routeTid? := routeTid? })
+
+def s1FinishRoute (started : S1StartedRoute) :
+    IO (Except IO.Error String × Array IO.Error) := do
+  let served ← IO.wait started.serverTask
+  let routeResult? ← started.routeResultRef.get
+  let outerError? ← started.outerErrorRef.get
+  let failures ← started.failures.atomically do
+    pure (← (get : Std.AtomicT (Array IO.Error) IO (Array IO.Error)))
+  try started.executor.stop catch _error => pure ()
+  LeanIn.Runtime.Io.stop
+  let summary : Except IO.Error String :=
+    match served with
+    | .error error => .error error
+    | .ok () =>
+        match routeResult? with
+        | some text =>
+            if text == "ok" then .ok text else .error (IO.userError text)
+        | none =>
+            match outerError? with
+            | some text => .error (IO.userError text)
+            | none => .error (IO.userError "no route outcome was recorded")
+  pure (summary, failures)
+
+def s1CheckRouteOk (label : String) (summary : Except IO.Error String) : IO Bool :=
+  match summary with
+  | .ok _ => do
+      IO.println s!"PASS {label}"
+      pure true
+  | .error error => do
+      reportFailure label (errorText error)
+      pure false
+
+def s1CheckLoopbackAddress (label : String) (address : Std.Net.SocketAddress) : IO Bool :=
+  match address with
+  | .v4 bound =>
+      checkThat label
+        s!"observed address {toString bound.addr} and port {bound.port.toNat}"
+        (bound.addr.octets == #v[127, 0, 0, 1] && bound.port != 0)
+  | other =>
+      checkThat label s!"observed {toString other}" false
+
+def s1CheckHandlerObservation (label : String) (started : S1StartedRoute)
+    (observation : S1HandlerObservation) : IO Bool := do
+  let token := LeanIn.Sched.Executor.ownerToken started.executor
+  let mut ok := true
+  ok := (← checkThat s!"{label}: handler observed the route's owner lane at worker 0"
+    s!"observed lane {optText (fun pair => s!"worker-{pair.2}") observation.handlerLane?}"
+    (laneMatches token observation.handlerLane? 0)) && ok
+  ok := (← checkThat s!"{label}: handler observed worker 0"
+    s!"observed worker? {optNatText observation.handlerWorker?}"
+    (observation.handlerWorker? == some 0)) && ok
+  match observation.handlerTid? with
+  | none =>
+      ok := (← checkThat s!"{label}: handler observed its thread identity"
+        "no handler thread identity was recorded" false) && ok
+  | some tid =>
+      match started.kind with
+      | .single =>
+          match started.routeTid? with
+          | some routeTid =>
+              ok := (← checkThat s!"{label}: handler thread identity equals the route calling thread"
+                s!"handler TID {tid}, route thread TID {routeTid}"
+                (tid == routeTid)) && ok
+          | none =>
+              ok := (← checkThat s!"{label}: handler observed its thread identity"
+                "no route thread identity was recorded" false) && ok
+      | .group =>
+          let tids ← metricTids started.executor
+          match metricTidAt tids 0 with
+          | some carrierTid =>
+              ok := (← checkThat s!"{label}: handler thread identity equals the worker-0 carrier thread"
+                s!"handler TID {tid}, worker-0 carrier TID {carrierTid}"
+                (tid == carrierTid)) && ok
+          | none =>
+              ok := (← checkThat s!"{label}: handler thread identity equals the worker-0 carrier thread"
+                s!"no worker-0 carrier TID was reported (handler TID {tid})" false) && ok
+  pure ok
+
+structure S1WindowOutcome where
+  warmup : Option S1ClientResponse := none
+  steady : Array S1ClientResponse := #[]
+  barrier : Option S1ClientResponse := none
+  error : Option String := none
+
+def s1WindowClient (port : Nat) (requests : Nat) : IO S1WindowOutcome := do
+  let mut outcome : S1WindowOutcome := {}
+  try
+    let sock ← s1Connect port
+    try
+      s1SendBytes sock (s1KeepAliveRequest s1WarmupTarget)
+      let warmup ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+        ByteArray.empty ByteArray.empty 0
+      outcome := { outcome with warmup := some warmup }
+      let mut steady : Array S1ClientResponse := #[]
+      s1SendBytes sock (s1KeepAliveRequest s1FirstSteadyTarget)
+      let firstResponse ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+        ByteArray.empty ByteArray.empty 0
+      steady := steady.push firstResponse
+      for _ in List.range (requests - 1) do
+        s1SendBytes sock (s1KeepAliveRequest s1SteadyTarget)
+        let response ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+          ByteArray.empty ByteArray.empty 0
+        steady := steady.push response
+      outcome := { outcome with steady := steady }
+      s1SendBytes sock (s1KeepAliveRequest s1BarrierTarget)
+      let barrier ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+        ByteArray.empty ByteArray.empty 0
+      outcome := { outcome with barrier := some barrier }
+    finally
+      s1CloseSocket sock
+  catch error =>
+    outcome := { outcome with error := some (toString error) }
+  pure outcome
+
+def s1CheckSteadyResponses (label : String) (responses : Array S1ClientResponse)
+    (expected : S1ResponseRef) : IO Bool := do
+  let mut ok := true
+  let mut index := 0
+  for response in responses.toList do
+    index := index + 1
+    ok := (← s1CheckResponse s!"{label} {index}" response expected) && ok
+  ok := (← checkEqNat s!"{label}: steady-state response count" s1SteadyRequests responses.size) && ok
+  pure ok
+
+def s1RunWindowScenario (kind : S1RouteKind) : IO Bool := do
+  let label := s!"s1-pinned-streaming-owner-lane-fast-path {s1RouteName kind}"
+  try
+    let expected ← s1MakeResponse s1Body
+    let observation ← Std.Mutex.new ({} : S1HandlerObservation)
+    let s0Reached ← Event.new
+    let s0Release ← Event.new
+    let s1Reached ← Event.new
+    let s1Release ← Event.new
+    let gates : S1WindowGates :=
+      { s0Reached := s0Reached, s0Release := s0Release,
+        s1Reached := s1Reached, s1Release := s1Release }
+    let handler := s1WindowHandler observation gates expected
+      s1WarmupTarget s1FirstSteadyTarget s1SteadyTarget s1BarrierTarget
+    match ← s1StartRoute kind handler with
+    | .error detail =>
+        reportFailure s!"{label}: the public route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        ok := (← s1CheckLoopbackAddress
+          s!"{label}: announced route address is IPv4 loopback with a nonzero port"
+          started.address) && ok
+        let clientTask ← IO.asTask (s1WindowClient started.port s1SteadyRequests)
+          _root_.Task.Priority.dedicated
+        Event.wait gates.s0Reached
+        let snapshot0 ← LeanIn.Sched.Executor.snapshot started.executor
+        Event.signal gates.s0Release
+        Event.wait gates.s1Reached
+        let snapshot1 ← LeanIn.Sched.Executor.snapshot started.executor
+        Event.signal gates.s1Release
+        let clientOutcome ←
+          match ← IO.wait clientTask with
+          | .ok outcome => pure outcome
+          | .error error =>
+              pure { ({} : S1WindowOutcome) with error := some (toString error) }
+        let (routeSummary, failures) ← s1FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        match kind with
+        | .single =>
+            ok := (← checkThat s!"{label}: onBodyFailure received no connection failure"
+              s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        | .group => pure ()
+        let observed ← s1ReadObservation observation
+        ok := (← s1CheckHandlerObservation label started observed) && ok
+        match clientOutcome.error with
+        | some detail =>
+            ok := (← checkThat s!"{label}: the loopback client completed the keep-alive exchange"
+              detail false) && ok
+        | none => do
+            match clientOutcome.warmup with
+            | some warmup =>
+                ok := (← s1CheckResponse s!"{label}: warm-up response" warmup expected) && ok
+            | none =>
+                ok := (← checkThat s!"{label}: warm-up response"
+                  "no warm-up response was recorded" false) && ok
+            ok := (← s1CheckSteadyResponses s!"{label}: steady-state response"
+              clientOutcome.steady expected) && ok
+            match clientOutcome.barrier with
+            | some barrier =>
+                ok := (← s1CheckResponse s!"{label}: barrier response" barrier expected) && ok
+            | none =>
+                ok := (← checkThat s!"{label}: barrier response"
+                  "no barrier response was recorded" false) && ok
+        let takenBefore := s1SumNat snapshot0.pinnedTaken
+        let takenAfter := s1SumNat snapshot1.pinnedTaken
+        let takenDelta := takenAfter - takenBefore
+        let bound := 2 * s1SteadyRequests
+        ok := (← checkThat
+          s!"{label}: pinnedBroadcasts delta across the steady-state window is zero"
+          s!"pinnedBroadcasts before {snapshot0.pinnedBroadcasts}, after {snapshot1.pinnedBroadcasts}, delta {snapshot1.pinnedBroadcasts - snapshot0.pinnedBroadcasts}"
+          (snapshot1.pinnedBroadcasts == snapshot0.pinnedBroadcasts)) && ok
+        ok := (← checkThat
+          s!"{label}: pinnedTaken delta across {s1SteadyRequests} steady-state requests is bounded by 2 per request (observed delta {takenDelta}, bound {bound})"
+          s!"pinnedTaken before {snapshot0.pinnedTaken}, after {snapshot1.pinnedTaken}, delta {takenDelta}, bound {bound}"
+          (takenDelta <= bound)) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the scenario completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+structure S1ArmCounter where
+  state : Std.Mutex Nat
+  cv : Std.Condvar
+
+def S1ArmCounter.new : IO S1ArmCounter := do
+  let state ← Std.Mutex.new 0
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def S1ArmCounter.bump (counter : S1ArmCounter) : IO Unit :=
+  counter.state.atomically do
+    set ((← get) + 1)
+    counter.cv.notifyAll
+
+def S1ArmCounter.waitAbove (counter : S1ArmCounter) (before : Nat) : IO Unit :=
+  counter.state.atomicallyOnce counter.cv
+    (pred := do return (← get) > before)
+    (k := pure ())
+
+def s1RecordingClock (base : LeanIn.Runtime.Clock) (arms : S1ArmCounter) :
+    LeanIn.Runtime.Clock :=
+  { base with
+    schedule := fun delay cancel fire => do
+      base.schedule delay cancel fire
+      arms.bump
+    scheduleCancel := fun delay cancel fire onCancel => do
+      let retire ← base.scheduleCancel delay cancel fire onCancel
+      arms.bump
+      pure retire }
+
+def s1NewStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← LeanIn.Task.Cancel.new
+  pure { cell := cell, token := token }
+
+def s1FireStop (stop : LeanIn.Task.Task Unit) : IO Unit :=
+  LeanIn.Task.Cancel.cancel stop.token
+
+def s1CheckExactFailure (label expectedMessage : String)
+    (failures : Array IO.Error) : IO Bool :=
+  match failures.toList with
+  | [failure] =>
+      checkThat label
+        s!"expected {reprStr expectedMessage}, got {reprStr (errorText failure)}"
+        (errorText failure == expectedMessage)
+  | other =>
+      checkThat label
+        s!"expected exactly one failure {reprStr expectedMessage}, got {other.length} failure(s)"
+        false
+
+def s1CountingHandler (called : IO.Ref Nat) (expected : S1ResponseRef) :
+    HttpServerLeanin.PinnedStreamingHandler Unit :=
+  fun () _ => do
+    let _ ← LeanIn.Runtime.PinnedConn.liftIO (called.modify fun count => count + 1)
+    pure expected.response
+
+def s1CheckControlCalledZero (label : String) (called : IO.Ref Nat) : IO Bool := do
+  let count ← called.get
+  checkEqNat s!"{label}: the refused or closed connection invokes no handler" 0 count
+
+def s1CheckControlRouteOutcome (label : String) (kind : S1RouteKind)
+    (expectedMessage : String) (summary : Except IO.Error String) : IO Bool :=
+  match kind with
+  | .single => s1CheckRouteOk s!"{label}: public route returns .ok ()" summary
+  | .group =>
+      match summary with
+      | .ok _ =>
+          checkThat s!"{label}: public route returns the existing error outcome"
+            s!"expected route error {reprStr expectedMessage}, got ok" false
+      | .error error =>
+          checkThat s!"{label}: public route returns the existing error outcome"
+            s!"expected route error {reprStr expectedMessage}, got {reprStr (errorText error)}"
+            (errorText error == expectedMessage)
+
+def s1RunDeadlineControl (kind : S1RouteKind) : IO Bool := do
+  let label := s!"s1-pinned-streaming-fast-path-controls {s1RouteName kind} deadline"
+  try
+    let expected ← s1MakeResponse s1Body
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s1CountingHandler called expected
+    let harnessClock ← LeanIn.Runtime.HarnessClock.new
+    let clockExecutor ← LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 1
+    let baseClock := LeanIn.Runtime.HarnessClock.clockWithWake harnessClock
+      (LeanIn.Runtime.sharedPush clockExecutor)
+    let arms ← S1ArmCounter.new
+    let clock := s1RecordingClock baseClock arms
+    let bound : Std.Time.Millisecond.Offset :=
+      Std.Time.Millisecond.Offset.ofNat s1ReadDeadlineMs
+    let readControls : HttpServerLeanin.ReadControls :=
+      { clock? := some clock, readDeadline? := some bound }
+    match ← s1StartRoute kind handler readControls (executor? := some clockExecutor) with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => do
+          arms.waitAbove 0
+          let _ ← LeanIn.Runtime.HarnessClock.advance harnessClock
+          s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s1FinishRoute started
+        ok := (← s1CheckControlRouteOutcome label kind
+          "the request head read expired" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the expired head-read deadline closes with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        match kind with
+        | .single =>
+            ok := (← s1CheckExactFailure
+              s!"{label}: onBodyFailure receives the exact expired error once"
+              "the request head read expired" failures) && ok
+        | .group => pure ()
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s1RunStopControl (kind : S1RouteKind) : IO Bool := do
+  let label := s!"s1-pinned-streaming-fast-path-controls {s1RouteName kind} pre-fired-stop"
+  try
+    let expected ← s1MakeResponse s1Body
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s1CountingHandler called expected
+    let stop ← s1NewStop
+    s1FireStop stop
+    let readControls : HttpServerLeanin.ReadControls := { stop? := some stop }
+    match ← s1StartRoute kind handler readControls with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s1FinishRoute started
+        ok := (← s1CheckControlRouteOutcome label kind
+          "the request head read was stopped" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the pre-fired stop closes with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        match kind with
+        | .single =>
+            ok := (← s1CheckExactFailure
+              s!"{label}: onBodyFailure receives the exact stopped error once"
+              "the request head read was stopped" failures) && ok
+        | .group => pure ()
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s1RunHalfCloseControl (kind : S1RouteKind) : IO Bool := do
+  let label := s!"s1-pinned-streaming-fast-path-controls {s1RouteName kind} peer-half-close"
+  try
+    let expected ← s1MakeResponse s1Body
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s1CountingHandler called expected
+    match ← s1StartRoute kind handler with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let wire ← s1WithSocket started.port fun sock => do
+          Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown sock)
+          s1ReadToEndBytes sock
+        let (routeSummary, failures) ← s1FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: a peer close before any request ends the connection with zero response bytes"
+          ByteArray.empty wire) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        match kind with
+        | .single =>
+            ok := (← checkThat s!"{label}: onBodyFailure receives no connection failure"
+              s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        | .group => pure ()
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s1RunMalformedControl (kind : S1RouteKind) : IO Bool := do
+  let label := s!"s1-pinned-streaming-fast-path-controls {s1RouteName kind} malformed-framing-refusal"
+  try
+    let expected ← s1MakeResponse s1Body
+    let expectedRefusalWire ← s1MakeRefusalWire
+    let called ← IO.mkRef (0 : Nat)
+    let handler := s1CountingHandler called expected
+    match ← s1StartRoute kind handler with
+    | .error detail =>
+        reportFailure s!"{label}: the route starts and announces its address" detail
+        pure false
+    | .ok started => do
+        let mut ok := true
+        let (response, trailing) ← s1WithSocket started.port fun sock => do
+          s1SendBytes sock s1MalformedRequest
+          let response ← s1ReadResponse sock (Http.Wire.DecoderState.initialFor .get)
+            ByteArray.empty ByteArray.empty 0
+          let trailing ← s1ReadToEndBytes sock
+          pure (response, trailing)
+        let (routeSummary, failures) ← s1FinishRoute started
+        ok := (← s1CheckRouteOk s!"{label}: public route returns .ok ()" routeSummary) && ok
+        ok := (← checkEqBytes
+          s!"{label}: the framing refusal closes after the refusal with no trailing bytes"
+          ByteArray.empty trailing) && ok
+        match response with
+        | .complete raw parsed => do
+            ok := (← checkEqBytes
+              s!"{label}: the framing refusal writes the exact check-owned refusal bytes"
+              expectedRefusalWire raw) && ok
+            let contentLengthFields := s1HeaderFields parsed.headers "content-length"
+            let connectionFields := s1HeaderFields parsed.headers "connection"
+            let refusedOk :=
+              parsed.statusCode == 400 &&
+              parsed.body.isEmpty &&
+              contentLengthFields.size == 1 &&
+              (match contentLengthFields[0]? with
+               | some field => field.value == "0"
+               | none => false) &&
+              connectionFields.size == 1 &&
+              (match connectionFields[0]? with
+               | some field => field.value == "close"
+               | none => false)
+            ok := (← checkThat
+              s!"{label}: the refusal parses to status 400 with no body, one zero Content-Length and one Connection: close"
+              s!"status {parsed.statusCode}, body {describeBytes parsed.body}, Content-Length fields {contentLengthFields.size}, Connection fields {connectionFields.size}"
+              refusedOk) && ok
+        | .closed received detail =>
+            ok := (← checkThat s!"{label}: the framing refusal response parses"
+              s!"no complete response: closed after {received} bytes: {detail}" false) && ok
+        | .malformed detail =>
+            ok := (← checkThat s!"{label}: the framing refusal response parses" detail false) && ok
+        ok := (← s1CheckControlCalledZero label called) && ok
+        match kind with
+        | .single =>
+            ok := (← checkThat s!"{label}: onBodyFailure receives no connection failure"
+              s!"{failures.size} failure(s) reported" failures.isEmpty) && ok
+        | .group => pure ()
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the control completed without a setup or client failure"
+      (errorText (error : IO.Error))
+    pure false
+
+def s1RunControls (kind : S1RouteKind) : IO Bool := do
+  let mut ok := true
+  ok := (← s1RunDeadlineControl kind) && ok
+  ok := (← s1RunStopControl kind) && ok
+  ok := (← s1RunHalfCloseControl kind) && ok
+  ok := (← s1RunMalformedControl kind) && ok
+  pure ok
+
 end H1FastPathAdoptionContract
 
 def main : IO UInt32 := do
@@ -1818,4 +2629,8 @@ def main : IO UInt32 := do
   ok := (← H1FastPathAdoptionContract.runUnboundSyntheticMetadata) && ok
   ok := (← H1FastPathAdoptionContract.runCompiledOwnerlessAndRefusal) && ok
   ok := (← H1FastPathAdoptionContract.runF246SharedRouteDirectOpFastPath) && ok
+  ok := (← H1FastPathAdoptionContract.s1RunWindowScenario .single) && ok
+  ok := (← H1FastPathAdoptionContract.s1RunWindowScenario .group) && ok
+  ok := (← H1FastPathAdoptionContract.s1RunControls .single) && ok
+  ok := (← H1FastPathAdoptionContract.s1RunControls .group) && ok
   pure (if ok then 0 else 1)
