@@ -14,7 +14,8 @@
 # `h1-carrier-group-pinned-buffered --workers 4`,
 # `h1-single-pinned-streaming`, `h1-single-queued-buffered`, and
 # `h1-single-queued-buffered --workers 4` rows, plus the
-# `h1-carrier-group-pinned-streaming`, `h1-single-pinned-buffered`,
+# `h1-carrier-group-pinned-streaming` (default and `--workers 4`),
+# `h1-single-pinned-buffered`,
 # `h1-carrier-group-pinned-dispatch-inline-1`,
 # `h1-carrier-group-pinned-dispatch-inline-4`,
 # `h1-carrier-group-pinned-dispatch-mailbox`,
@@ -28,10 +29,16 @@
 # `mode=` labels are asserted; the `ws-serve` legacy alias, whose canonical
 # emitted label is `h1-carrier-group-pinned-streaming-upgrade`, is covered by
 # bench/contracts/websocket-shape.sh)
-# the executable prints one `PORT <n>` line, serves a small h2load run against
-# exactly the announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx),
-# and exits 0 within a bounded wait after its stdin closes. After the route
-# returns it prints one `serve-carrier` row per carrier, in worker order, with
+# the executable prints one `PORT <n>` line and one
+# `serve-server mode=<canonical mode> runtime=leanin workers=<actual>
+# declared_workers=<declared>` metadata line after the PORT line and before any
+# `serve-carrier` row (with `workers` and `declared_workers` equal to the
+# expected carrier count, which is `--workers 4` when supplied and otherwise
+# the mode's default, 1 except `h1-carrier-group-pinned-dispatch-inline-4`
+# which defaults to 4), serves a small h2load run against exactly the announced
+# port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx), and exits 0 within a
+# bounded wait after its stdin closes. After the route returns it prints one
+# `serve-carrier` row per carrier, in worker order, with
 # the exact keys and cadence literal; the `h1-carrier-group-queued-buffered`,
 # `h1-carrier-group-queued-buffered --workers 4`,
 # `h1-carrier-group-pinned-buffered`,
@@ -40,7 +47,10 @@
 # `h1-single-queued-buffered --workers 4` rows also print sorted
 # `serve-connection` rows and one `serve-connection-total` row for the row's
 # mode after the PORT and carrier rows, with per-loop connections summing to
-# the total, and the metered `h2-carrier-group-pinned-streaming --metered`
+# the total. The `h1-carrier-group-pinned-streaming` rows (including the
+# default row and the legacy `h1-serve` alias) emit no `serve-connection` or
+# `serve-connection-total` rows because the route exposes no `onAccepted?`
+# observer. The metered `h2-carrier-group-pinned-streaming --metered`
 # invocation emits its `serve-carrier` row beside the existing `serve-metrics`
 # lines. Throughput, latency, and snapshot values are deliberately never
 # asserted.
@@ -120,6 +130,66 @@ check_serve_carriers() {
   if [ "$ok" -eq 1 ]; then
     printf 'PASS %s: %d serve-carrier rows, carrier 0..%d bound, after PORT\n' \
       "$label" "$total" "$((expected_n - 1))"
+  fi
+}
+
+check_serve_server() {
+  # $1 = invocation label, $2 = stdout capture, $3 = canonical mode name,
+  # $4 = expected workers, $5 = expected declared workers.
+  local label="$1" out_file="$2" mode="$3" workers="$4" declared="$5"
+  local server_re line port_line first_carrier_line lineno=0 total=0 ok=1
+  # The pattern is a fixed program grammar, not an expression of this shell.
+  # shellcheck disable=SC2016
+  server_re="^serve-server mode=${mode} runtime=leanin workers=${workers} declared_workers=${declared}\$"
+  port_line="$(grep -n '^PORT [0-9]\{1,5\}$' "$out_file" | head -n 1 | cut -d: -f1)"
+  first_carrier_line="$(grep -n '^serve-carrier ' "$out_file" | head -n 1 | cut -d: -f1)"
+  while IFS= read -r line; do
+    lineno=$((lineno + 1))
+    case "$line" in
+    serve-server*) ;;
+    *) continue ;;
+    esac
+    total=$((total + 1))
+    if ! [[ $line =~ $server_re ]]; then
+      printf 'FAIL %s: malformed serve-server row %s (expected mode=%s workers=%s declared_workers=%s)\n' \
+        "$label" "$line" "$mode" "$workers" "$declared" >&2
+      ok=0
+      fail=1
+      continue
+    fi
+    if [ -z "$port_line" ] || [ "$lineno" -le "$port_line" ]; then
+      printf 'FAIL %s: serve-server row at line %d is not after the PORT line\n' "$label" "$lineno" >&2
+      ok=0
+      fail=1
+    fi
+    if [ -n "$first_carrier_line" ] && [ "$lineno" -ge "$first_carrier_line" ]; then
+      printf 'FAIL %s: serve-server row at line %d is not before the first serve-carrier row\n' \
+        "$label" "$lineno" >&2
+      ok=0
+      fail=1
+    fi
+  done <"$out_file"
+  if [ "$total" -ne 1 ]; then
+    printf 'FAIL %s: %d serve-server rows, expected exactly 1 for mode %s (workers=%s declared_workers=%s)\n' \
+      "$label" "$total" "$mode" "$workers" "$declared" >&2
+    ok=0
+    fail=1
+  fi
+  if [ "$ok" -eq 1 ]; then
+    printf 'PASS %s: one serve-server row mode=%s runtime=leanin workers=%s declared_workers=%s, after PORT and before carriers\n' \
+      "$label" "$mode" "$workers" "$declared"
+  fi
+}
+
+check_no_serve_connections() {
+  # $1 = invocation label, $2 = stdout capture.
+  local label="$1" out_file="$2" total
+  total="$(grep -c '^serve-connection' "$out_file" || true)"
+  if [ "$total" -ne 0 ]; then
+    printf 'FAIL %s: %d serve-connection rows, expected none for this mode\n' "$label" "$total" >&2
+    fail=1
+  else
+    printf 'PASS %s: no serve-connection or serve-connection-total rows\n' "$label"
   fi
 }
 
@@ -250,6 +320,7 @@ canonical_mode() {
 
 for row in \
   h1-carrier-group-pinned-streaming \
+  "h1-carrier-group-pinned-streaming --workers 4" \
   h1-single-pinned-buffered \
   h1-carrier-group-queued-buffered \
   "h1-carrier-group-queued-buffered --workers 4" \
@@ -287,7 +358,7 @@ for row in \
   expected_n=1
   metered_flag=false
   case "$canonical_row" in
-  h1-carrier-group-pinned-dispatch-inline-4 | "h1-carrier-group-queued-buffered --workers 4" | "h1-carrier-group-pinned-buffered --workers 4" | "h1-single-queued-buffered --workers 4" | "h2-carrier-group-pinned-streaming --workers 4" | "h2-carrier-group-pinned-streaming-dispatch-inline --workers 4" | "h2-carrier-group-pinned-streaming-inline --workers 4") expected_n=4 ;;
+  h1-carrier-group-pinned-dispatch-inline-4 | "h1-carrier-group-pinned-streaming --workers 4" | "h1-carrier-group-queued-buffered --workers 4" | "h1-carrier-group-pinned-buffered --workers 4" | "h1-single-queued-buffered --workers 4" | "h2-carrier-group-pinned-streaming --workers 4" | "h2-carrier-group-pinned-streaming-dispatch-inline --workers 4" | "h2-carrier-group-pinned-streaming-inline --workers 4") expected_n=4 ;;
   esac
   case "$row" in
   *--metered*) metered_flag=true ;;
@@ -363,7 +434,9 @@ for row in \
     else
       printf 'PASS %s: port %s, h2load 10/0 2xx, clean exit\n' "$row" "$port"
       check_serve_carriers "$row" "$out_file" "$mode" "$expected_n" "$metered_flag"
+      check_serve_server "$row" "$out_file" "$mode" "$expected_n" "$expected_n"
       case "$canonical_row" in
+      h1-carrier-group-pinned-streaming | "h1-carrier-group-pinned-streaming --workers 4") check_no_serve_connections "$row" "$out_file" ;;
       h1-carrier-group-queued-buffered* | h1-carrier-group-pinned-buffered* | h1-single-pinned-streaming* | h1-single-queued-buffered*) check_serve_connections "$row" "$out_file" "$mode" ;;
       esac
       if [ "$metered_flag" = true ]; then
