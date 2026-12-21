@@ -21,12 +21,17 @@
 # `h2-carrier-group-pinned-streaming` keeps its default 1-carrier and
 # `--workers 4` 4-carrier shapes; legacy mode-alias rows `h2-inline`,
 # `h2-shared`, `h2-serve`, and `h2-serve --workers 4` are accepted and emit
-# their canonical `mode=` labels. Each serving row prints one `PORT <n>` line,
-# serves a small h2load h2c run against exactly the announced port (10
-# succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx), exits 0 within a bounded
-# wait after stdin closes, and prints exactly the expected number of bound
-# `serve-carrier` rows after the PORT line with the canonical mode literal,
-# worker order, `metered=false`, and the cadence literal. The usage row
+# their canonical `mode=` labels. Each serving row prints one `PORT <n>` line
+# and exactly one `serve-server mode=<canonical mode> runtime=leanin
+# workers=<expected_workers> declared_workers=<expected_declared>` metadata
+# line after the PORT line and before any `serve-carrier` row, where `workers`
+# and `declared_workers` follow the row's expected carrier count: default rows
+# expect 1/1 and every `--workers 4` row (canonical or legacy alias) expects
+# 4/4. Each serving row also serves a small h2load h2c run against exactly the
+# announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx), exits 0
+# within a bounded wait after stdin closes, and prints exactly the expected
+# number of bound `serve-carrier` rows after the PORT line with the canonical
+# mode literal, worker order, `metered=false`, and the cadence literal. The usage row
 # invokes with no mode and with an unknown mode, expects a nonzero exit and a
 # `usage:` line whose mode alternation contains the exact supported canonical
 # 13-token set (including `h1-carrier-group-queued-buffered`,
@@ -172,6 +177,54 @@ check_usage() {
     fi
     rm -f "$out_file"
   done
+}
+
+check_serve_server() {
+  # $1 = invocation label, $2 = stdout capture, $3 = canonical mode name,
+  # $4 = expected workers, $5 = expected declared workers.
+  local label="$1" out_file="$2" mode="$3" workers="$4" declared="$5"
+  local server_re line port_line first_carrier_line lineno=0 total=0 ok=1
+  # The pattern is a fixed program grammar, not an expression of this shell.
+  # shellcheck disable=SC2016
+  server_re="^serve-server mode=${mode} runtime=leanin workers=${workers} declared_workers=${declared}\$"
+  port_line="$(grep -n '^PORT [0-9]\{1,5\}$' "$out_file" | head -n 1 | cut -d: -f1)"
+  first_carrier_line="$(grep -n '^serve-carrier ' "$out_file" | head -n 1 | cut -d: -f1)"
+  while IFS= read -r line; do
+    lineno=$((lineno + 1))
+    case "$line" in
+    serve-server*) ;;
+    *) continue ;;
+    esac
+    total=$((total + 1))
+    if ! [[ $line =~ $server_re ]]; then
+      printf 'FAIL %s: malformed serve-server row %s (expected mode=%s workers=%s declared_workers=%s)\n' \
+        "$label" "$line" "$mode" "$workers" "$declared" >&2
+      ok=0
+      fail=1
+      continue
+    fi
+    if [ -z "$port_line" ] || [ "$lineno" -le "$port_line" ]; then
+      printf 'FAIL %s: serve-server row at line %d is not after the PORT line\n' "$label" "$lineno" >&2
+      ok=0
+      fail=1
+    fi
+    if [ -n "$first_carrier_line" ] && [ "$lineno" -ge "$first_carrier_line" ]; then
+      printf 'FAIL %s: serve-server row at line %d is not before the first serve-carrier row\n' \
+        "$label" "$lineno" >&2
+      ok=0
+      fail=1
+    fi
+  done <"$out_file"
+  if [ "$total" -ne 1 ]; then
+    printf 'FAIL %s: %d serve-server rows, expected exactly 1 for mode %s (workers=%s declared_workers=%s)\n' \
+      "$label" "$total" "$mode" "$workers" "$declared" >&2
+    ok=0
+    fail=1
+  fi
+  if [ "$ok" -eq 1 ]; then
+    printf 'PASS %s: one serve-server row mode=%s runtime=leanin workers=%s declared_workers=%s, after PORT and before carriers\n' \
+      "$label" "$mode" "$workers" "$declared"
+  fi
 }
 
 check_serve_carriers() {
@@ -320,6 +373,7 @@ for row in \
       fail=1
     else
       printf 'PASS %s: port %s, h2load 10/0 2xx, clean exit\n' "$row" "$port"
+      check_serve_server "$row" "$out_file" "$mode" "$expected_n" "$expected_n"
       check_serve_carriers "$row" "$out_file" "$mode" "$expected_n" "$metered_flag"
     fi
   fi

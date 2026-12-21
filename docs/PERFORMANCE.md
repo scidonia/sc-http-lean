@@ -84,6 +84,13 @@ A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tl
 
 In this Construction section, route names and bench mode tokens are written in their current canonical form; the legacy token used in a recorded run is an accepted input alias for the same route or mode. The recorded rows, section headings, and historical commands below preserve their original labels, with old-to-canonical annotations in **Historical benchmark naming**.
 
+Earlier recorded rows in this document that compare servers with different request-processing
+worker/thread counts (the single-process Node anchor, hyper's unsized default multi-thread runtime,
+and Lean's 1- or 4-worker routes) are diagnostic-only: they are not equal-thread comparisons and
+are never headline or acceptance evidence. The dated **Recorded workstation development-loop
+matched-worker serving matrix (2026-12-21)** section supersedes them for equal-thread comparisons;
+all historical rows, figures, headings, and annotations remain preserved as recorded.
+
 The machine and toolchain for the canonical rows are the ones the drivers report in their
 metadata: the serving-matrix run of `2026-12-18T13:06:31Z` at git head `87c1a32`, the dispatcher
 run of `2026-12-18T13:07:41Z`, the decomposition run of `2026-12-18T13:07:47Z`, and the WebSocket
@@ -505,6 +512,11 @@ Per-round raw h2load figures bound to the same runs:
 
 Informative comparisons are our Lean arms against each other; the Node and hyper anchors are for
 scale, not targets.
+
+Rows below that compare different server worker/thread counts are diagnostic-only and are never
+headline or acceptance evidence; the dated **Recorded workstation development-loop matched-worker
+serving matrix (2026-12-21)** section records the equal-thread matched-worker comparisons, while
+these historical rows remain preserved as recorded.
 
 ### Serving routes
 
@@ -3872,7 +3884,7 @@ nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
 `shared-scaling-shape.sh` checks the fixed seventeen arms, their route/axis/count mapping, the
 alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row
 shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now includes the `h1-carrier-group-queued-buffered`, `h1-carrier-group-queued-buffered --workers 4`, `h1-carrier-group-pinned-buffered`, `h1-carrier-group-pinned-buffered --workers 4`, `h1-single-queued-buffered`, `h1-single-queued-buffered --workers 4` and `h1-single-pinned-streaming` rows with their `serve-connection` rows, and `h2-serving-shape.sh` includes the `h1-carrier-group-pinned-buffered`, `h1-carrier-group-queued-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming` usage tokens among the thirteen supported mode tokens. The
-historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.
+historical 20-arm list, order, and recorded rows remain unchanged.
 
 The driver remains a development-loop instrument on a shared host with no CPU pinning, loopback
 `127.0.0.1` traffic only, and the fixed 200-byte `bench-serving` response body. The reference
@@ -6261,28 +6273,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6252`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6264`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6253`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6265`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6254`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6266`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6255`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6267`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6256`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6268`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6257`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6269`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6258`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6270`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6408,54 +6420,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6328-6408`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6340-6420`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6328`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6340`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6347`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6359`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6366`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6378`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6371`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6383`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6381`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6393`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6382`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6394`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6332`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6344`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6337`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6349`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6340`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6352`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6377`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6389`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6378`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6390`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6397`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6409`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6403`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6415`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6406`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6418`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6407`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6419`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -7474,6 +7486,125 @@ These rows make no release or canonical claim; canonical reference-instance rows
 Earlier historical v0.26.0 and v0.26.1 rows and commands remain preserved as history and are not rewritten or re-measured by this pin move.
 Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving changes.
 
+## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)
+
+This section records the 26-arm matched-worker serving matrix measured on the workstation
+development-loop host on 2026-12-21 at git head
+`3f9fdaad9e585a105494a65bb25d6e81051cf32b` (driver metadata timestamp
+`2026-12-21T01:08:26Z`; the run started `2026-12-21T01:06:02Z` and completed in 162.48 s). These
+are workstation development-loop rows, not the canonical reference-instance record; the canonical
+reference-instance figures above remain separate. All figures are recorded as printed and never
+asserted in bench drivers or contracts.
+
+Host and toolchain: `Linux 6.18.68` (x86_64), host `nproc` 32, host load average
+(`/proc/loadavg`, 1/5/15-minute fields) 4.18 4.52 3.96 at start and 3.62 4.15 3.91 after the run.
+Lean `4.35.0` (commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), LeanIn `v0.28.1` pin
+`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `sc_tls` `v0.8.0` pin
+`766d720d0cc55416b634772b192f807265c2e6c2`, Node `v24.21.0`, `h2load nghttp2/1.70.0`, cargo
+`1.98.0 (797e8a9bc 2026-08-05)`, rustc `1.98.1 (48a229cea 2026-09-01)`, hyper `1.13.1`, and Tokio
+`1.54.2`.
+
+### Construction and matched-worker definition
+
+The selected rows were produced by the matched profile of the serving-matrix driver from the
+repository root through the dev shell, with raw h2load outputs directed to an external measurements
+directory outside the tracked repository (one raw file per arm and round; no raw files or run state
+are tracked):
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh --profile matched --rounds 3 --nrequests 2000 --out <external measurements directory>
+```
+
+- **One fixed client construction.** Every arm runs one fresh server process per (arm, round) on an
+  ephemeral loopback `127.0.0.1` port, with `h2load` as the sole request generator: H1 arms use
+  `h2load --h1 -n 2000 -c 4`, and H2 arms use `h2load -p h2c -m 8 -n 2000 -c 4`. One discard
+  1000-request warmup runs on `h1-carrier-group-pinned-streaming` before round 1. No CPU pinning,
+  CPU affinity, or CPUQuota is used. Rounds are recorded raw per round in the raw outputs and
+  summarized here by the median of the three rounds with min–max; the `p50`, `p99`, and `max`
+  columns are each independent per-column medians of the three round values, and the raw per-round
+  outputs contain the exact per-round values. Warmup emits no measured row.
+- **Matched-worker definition.** The varying axis is the server's request-processing worker/thread
+  count with the same h2load client construction: Node cluster worker processes `N`
+  (`node bench/anchor-node/server.mjs --proto h1|h2 --execution cluster --workers N`); hyper
+  current-thread runtime at `workers=1` (`--runtime single`) or multi-thread Tokio with explicit
+  worker count `N` (`--runtime multi --tokio-workers N`); and Lean carrier-group workers `N`
+  (`bench-serving --mode h1-carrier-group-queued-buffered --workers N` for H1 and
+  `--mode h2-carrier-group-pinned-streaming-inline --workers N` for H2), where `N` workers = `N`
+  carriers = `N` acceptors. Only the server worker count varies between matched siblings.
+  Worker-count matching is not CPU-budget matching: no CPU pinning or CPU budget is portioned
+  across arms.
+- **Serve-server attestation and driver validation.** Every server prints one
+  `serve-server runtime=<token> workers=<N> declared_workers=<N>` metadata row after `PORT <n>`
+  (Lean rows also carry `mode=<canonical mode>` before `runtime=`); the driver validates it
+  against the arm's expected mode, runtime, and worker count and fails the run on
+  a missing, duplicate, or mismatched row. Immediately before each `matrix` row the driver emits a
+  `matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N>` row; the
+  `matrix` row carries `url_port`, `workers`, `runtime`, `req_s`, `p50`, `p99`, and `max`, where
+  `max` is the h2load maximum request latency. For matched Lean arms the driver forwards the sorted
+  accepted-loop connection rows as `matrix-connection` rows and one `matrix-connection-total` row
+  (`connections=4`) after the arm's `matrix-carrier` rows; anchors emit none. All 78 measured runs
+  (26 arms × 3 rounds; warmup excluded) recorded 2000 succeeded, 0 failed, 0 errored, and 0 timeout
+  requests.
+
+### Recorded matched-worker rows
+
+Table columns: `workers/runtime` is the attested server worker count and runtime token; `req/s median (min–max)` is the median of the three round req/s values with the observed minimum and
+maximum; `p50`, `p99`, and `max` are independent per-column medians of the three round values (the
+raw per-round outputs contain the exact values); the last column lists each round's Lean
+accepted-loop connection counts per loop in descending order (`[4]` means one loop accepted all
+four client connections; `n/a` means the anchor emits no accepted-loop connection rows).
+
+| Arm | workers/runtime | req/s median (min–max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `node-h1-cluster-1` | 1/cluster | 32667.46 (31934.60–34245.99) | 71us | 589us | 5.53ms | n/a |
+| `node-h1-cluster-2` | 2/cluster | 44118.94 (44057.72–46301.66) | 65us | 485us | 4.22ms | n/a |
+| `node-h1-cluster-4` | 4/cluster | 58158.13 (49610.56–59257.50) | 50us | 278us | 3.08ms | n/a |
+| `node-h1-cluster-8` | 8/cluster | 58946.62 (48030.74–64829.82) | 48us | 296us | 3ms | n/a |
+| `hyper-h1-single` | 1/single | 133120.34 (131250.82–133725.60) | 28us | 47us | 146us | n/a |
+| `hyper-h1-multi-1` | 1/multi | 132899.20 (129777.43–134961.87) | 27us | 61us | 137us | n/a |
+| `hyper-h1-multi-2` | 2/multi | 134889.05 (131778.35–136156.31) | 27us | 53us | 105us | n/a |
+| `hyper-h1-multi-4` | 4/multi | 134707.35 (133707.71–138456.21) | 27us | 53us | 157us | n/a |
+| `hyper-h1-multi-8` | 8/multi | 137145.99 (126670.47–139948.22) | 27us | 48us | 130us | n/a |
+| `h1-carrier-group-queued-buffered-w1` | 1/leanin | 96084.55 (95233.56–97746.93) | 39us | 62us | 338us | [4] / [4] / [4] |
+| `h1-carrier-group-queued-buffered-w2` | 2/leanin | 114135.71 (93523.50–114383.76) | 32us | 55us | 256us | [3,1] / [3,1] / [4] |
+| `h1-carrier-group-queued-buffered-w4` | 4/leanin | 124370.37 (121676.70–135025.65) | 28us | 56us | 168us | [2,2] / [1,1,1,1] / [2,1,1] |
+| `h1-carrier-group-queued-buffered-w8` | 8/leanin | 105429.63 (102490.52–129299.20) | 37us | 51us | 128us | [1,1,1,1] / [2,1,1] / [1,1,1,1] |
+| `node-h2-cluster-1` | 1/cluster | 38585.46 (36987.72–39774.87) | 606us | 6ms | 9.85ms | n/a |
+| `node-h2-cluster-2` | 2/cluster | 58878.94 (58558.29–60792.12) | 362us | 4ms | 5.88ms | n/a |
+| `node-h2-cluster-4` | 4/cluster | 88082.45 (81960.50–88802.06) | 222us | 3.78ms | 4.12ms | n/a |
+| `node-h2-cluster-8` | 8/cluster | 88323.62 (82984.11–92532.62) | 222us | 3.90ms | 4ms | n/a |
+| `hyper-h2-single` | 1/single | 308499.15 (288641.94–317409.93) | 83us | 243us | 247us | n/a |
+| `hyper-h2-multi-1` | 1/multi | 141995.03 (141854.03–144938.04) | 233us | 403us | 572us | n/a |
+| `hyper-h2-multi-2` | 2/multi | 259268.86 (226474.92–262915.74) | 93us | 319us | 447us | n/a |
+| `hyper-h2-multi-4` | 4/multi | 357270.45 (342641.77–376506.02) | 60us | 198us | 267us | n/a |
+| `hyper-h2-multi-8` | 8/multi | 354609.93 (338409.48–364497.90) | 60us | 227us | 272us | n/a |
+| `h2-carrier-group-pinned-streaming-inline-w1` | 1/leanin | 26876.30 (26078.34–26936.75) | 1.13ms | 1.71ms | 2.24ms | [4] / [4] / [4] |
+| `h2-carrier-group-pinned-streaming-inline-w2` | 2/leanin | 25280.93 (23293.73–28459.62) | 1.09ms | 1.90ms | 2.47ms | [4] / [3,1] / [3,1] |
+| `h2-carrier-group-pinned-streaming-inline-w4` | 4/leanin | 26483.05 (24498.40–52880.67) | 1.12ms | 1.79ms | 2ms | [2,2] / [2,2] / [1,1,1,1] |
+| `h2-carrier-group-pinned-streaming-inline-w8` | 8/leanin | 18507.89 (16220.47–23127.27) | 1.44ms | 2.68ms | 3ms | [1,1,1,1] / [2,1,1] / [2,2] |
+
+### Limits, unmatched-thread rule, and cadence
+
+- **Unmatched-thread rule.** A comparison between servers with different request-processing
+  worker/thread counts is diagnostic only and is never headline or acceptance evidence. Only the
+  matched-worker rows in this section pair equal server worker counts (Node cluster `N`, hyper
+  runtime `N`, Lean workers `N`) and are equal-thread comparisons. Historical rows and annotations
+  earlier in this document that compare different worker/thread counts (for example the historical
+  single-process Node anchor, the unsized default hyper runtime, or Lean 1- and 4-worker routes)
+  remain preserved as recorded with this qualification; the matched-worker section supersedes them
+  for equal-thread comparisons.
+- **Runtime-mechanism difference.** Matching worker counts does not make the runtimes structurally
+  identical: Node cluster workers are separate OS processes with one event loop each, hyper workers
+  are Tokio runtime threads, and Lean workers are LeanIn executor carrier threads that also run
+  acceptors on a carrier-group route.
+- **Limits and cadence.** These are workstation development-loop rows on a shared 32-CPU host with
+  desktop and host background load, not canonical reference-instance figures, and no release or
+  canonical claim is made from them. No contract asserts these measured values; the matrix and
+  matched-worker contracts assert output shape and worker/runtime bindings only. Re-measure this
+  section when the serving routes, anchor servers, LeanIn pin, serving-matrix driver construction,
+  or host changes; a later leased-reference-instance run replaces it as the canonical record only
+  when canonical rows are recorded.
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
@@ -7893,7 +8024,9 @@ flake.
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all twenty arms, warmup on `h1-carrier-group-pinned-streaming`;
-  `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
+  `--profile default|matched` selects the historical twenty-arm default or the 26-arm matched-worker
+  profile recorded under **Recorded workstation development-loop matched-worker serving matrix
+  (2026-12-21)**; `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
   recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-carrier-group-pinned-streaming-4` for the head that recorded that arm separately):
 
   ```bash
@@ -7901,7 +8034,8 @@ flake.
   ```
 
   The driver prints `matrix-meta ...` lines and one `matrix <round> <arm> ...` line per (arm,
-  round), and writes raw per-(arm, round) h2load output to `bench/results/`.
+  round), and writes raw per-(arm, round) h2load output to `bench/results/`. The matched-worker
+  profile's shape contract is `bench/contracts/matched-worker-matrix-shape.sh`.
 
 - Outbound dispatcher at the recorded size, against a `bench-serving --mode h2-carrier-group-pinned-streaming` peer started
   with FIFO-held stdin:
@@ -8047,6 +8181,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/matched-worker-matrix-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-build-failure.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh

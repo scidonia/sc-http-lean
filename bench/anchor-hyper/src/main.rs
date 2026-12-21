@@ -1,8 +1,12 @@
 // Anchor HTTP server and client anchor in hyper 1.x on Tokio.
 //
 // Server role (default): serves the fixed 200-byte body on loopback with http1
-// or cleartext h2c (prior knowledge), prints `PORT <n>` before serving, and
-// exits 0 when stdin reaches EOF. The default request handling is unchanged.
+// or cleartext h2c (prior knowledge), prints `PORT <n>` and one
+// `serve-server runtime=<single|multi> workers=<n> declared_workers=<n|auto>`
+// line before serving, and exits 0 when stdin reaches EOF. The default request
+// handling and default unsized multi-thread Tokio runtime are unchanged.
+// `--runtime single` selects the current-thread runtime; `--runtime multi
+// --tokio-workers <n>` selects an explicit multi-thread worker count.
 // Behind `--workload` the peer also serves the focused client-performance
 // workloads; `--max-streams` sets the H2 advertised SETTINGS_MAX_CONCURRENT_STREAMS.
 //
@@ -167,6 +171,8 @@ struct ServerConfig {
     proto: Proto,
     workload: ServerWorkload,
     max_streams: Option<u32>,
+    runtime: RuntimeKind,
+    workers: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -538,6 +544,22 @@ async fn server_main(cfg: ServerConfig) {
         }
     };
     println!("PORT {port}");
+    let (workers, declared_workers) = match (cfg.runtime, cfg.workers) {
+        (RuntimeKind::Single, _) => (1, "1".to_string()),
+        (RuntimeKind::Multi, Some(workers)) => (workers, workers.to_string()),
+        (RuntimeKind::Multi, None) => (
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(1),
+            "auto".to_string(),
+        ),
+    };
+    println!(
+        "serve-server runtime={} workers={} declared_workers={}",
+        cfg.runtime.as_str(),
+        workers,
+        declared_workers
+    );
     if let Err(error) = std::io::stdout().flush() {
         eprintln!("anchor-hyper stdout flush failed: {error}");
         std::process::exit(1);
@@ -1123,13 +1145,15 @@ async fn client_main(cfg: ClientConfig) -> i32 {
 
 const USAGE: &str = "\
 usage:
-  anchor-hyper --proto <h1|h2> [--role server] [--workload <fixed|bodyless|small|upload|streaming|duplex|subscription|backpressure>] [--max-streams <n>]
+  anchor-hyper --proto <h1|h2> [--role server] [--runtime <single|multi>] [--tokio-workers <n>] [--workload <fixed|bodyless|small|upload|streaming|duplex|subscription|backpressure>] [--max-streams <n>]
   anchor-hyper --role client --proto <h1|h2> --port <n> [--host <addr>] [--runtime <single|multi>] [--tokio-workers <n>] [--workload <bodyless|small|upload|streaming|duplex|subscription|handshake|backpressure>] [--warmup-ms <n>|--warmup-seconds <s>] [--duration-ms <n>|--measure-seconds <s>] [--connections <n>] [--max-connections <n>] [--m <n>] [--concurrency <n>] [--handshake <cold|reuse|none>]
 
 workloads: bodyless, small, upload, streaming, duplex (h2), subscription (h2),
 handshake (client, --handshake cold|reuse), backpressure
-The client prints one `cperf-client ...` keyed row after the measured window,
-then waits for stdin EOF before exiting (nonzero on any failure).";
+--tokio-workers requires an explicit --runtime multi on both roles.
+The server prints `PORT <n>` then one `serve-server ...` metadata row before
+serving. The client prints one `cperf-client ...` keyed row after the measured
+window, then waits for stdin EOF before exiting (nonzero on any failure).";
 
 fn usage_error(message: &str) -> ! {
     eprintln!("{message}");
@@ -1252,6 +1276,8 @@ fn parse_server(args: &[String]) -> ServerConfig {
     let mut proto: Option<Proto> = None;
     let mut workload = ServerWorkload::Fixed;
     let mut max_streams: Option<u32> = None;
+    let mut runtime: Option<RuntimeKind> = None;
+    let mut tokio_workers: Option<usize> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -1277,6 +1303,20 @@ fn parse_server(args: &[String]) -> ServerConfig {
                 }
                 max_streams = Some(parsed as u32);
             }
+            "--runtime" => {
+                let value = next_value(args, &mut index, "--runtime");
+                runtime = Some(match value.as_str() {
+                    "single" => RuntimeKind::Single,
+                    "multi" => RuntimeKind::Multi,
+                    other => usage_error(&format!(
+                        "unknown runtime {other:?} (expected single or multi)"
+                    )),
+                });
+            }
+            "--tokio-workers" => {
+                let value = next_value(args, &mut index, "--tokio-workers");
+                tokio_workers = Some(parse_positive_usize(&value, "--tokio-workers"));
+            }
             other => {
                 eprintln!("unexpected argument {other:?}");
                 eprintln!("{USAGE}");
@@ -1300,10 +1340,16 @@ fn parse_server(args: &[String]) -> ServerConfig {
     {
         usage_error("--workload duplex/subscription requires --proto h2");
     }
+    if tokio_workers.is_some() && runtime != Some(RuntimeKind::Multi) {
+        usage_error("--tokio-workers requires --runtime multi");
+    }
+    let runtime = runtime.unwrap_or(RuntimeKind::Multi);
     ServerConfig {
         proto,
         workload,
         max_streams,
+        runtime,
+        workers: tokio_workers,
     }
 }
 
@@ -1503,7 +1549,21 @@ fn main() {
     match detect_role(&args) {
         Role::Server => {
             let cfg = parse_server(&args);
-            let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            let runtime = match cfg.runtime {
+                RuntimeKind::Single => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                RuntimeKind::Multi => match cfg.workers {
+                    Some(workers) => tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(workers)
+                        .enable_all()
+                        .build(),
+                    None => tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build(),
+                },
+            };
+            let runtime = match runtime {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     eprintln!("anchor-hyper runtime failed: {error}");

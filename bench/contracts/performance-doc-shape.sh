@@ -3318,7 +3318,7 @@ require_harness_fact harness-dryrun-shape 'A 2-round short-window run executes a
 require_harness_fact harness-shape-sixteen '`shared-scaling-shape.sh` checks the fixed seventeen arms, their route/axis/count mapping, the alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row shape, raw files, and a bounded short-window dry-run.'
 require_harness_fact harness-serving-modes-single-queued '`serving-modes.sh` now includes the `h1-carrier-group-queued-buffered`, `h1-carrier-group-queued-buffered --workers 4`, `h1-carrier-group-pinned-buffered`, `h1-carrier-group-pinned-buffered --workers 4`, `h1-single-queued-buffered`, `h1-single-queued-buffered --workers 4` and `h1-single-pinned-streaming` rows with their `serve-connection` rows'
 require_harness_fact harness-h2-shape-twelve-tokens '`h2-serving-shape.sh` includes the `h1-carrier-group-pinned-buffered`, `h1-carrier-group-queued-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming` usage tokens among the thirteen supported mode tokens.'
-require_harness_fact harness-historical-matrix-unchanged 'The historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.'
+require_harness_fact harness-historical-matrix-unchanged 'The historical 20-arm list, order, and recorded rows remain unchanged.'
 require_harness_fact harness-baseline-h1-shared-1 '| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |'
 require_harness_fact harness-baseline-h1-shared-2 '| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |'
 require_harness_fact harness-baseline-h1-shared-4 '| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |'
@@ -9614,5 +9614,356 @@ require_doc_fact historical-h2io-heading '## Recorded workstation development-lo
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS historical-annotations: historical rows/headings/commands preserved with old-to-canonical annotations and canonical current prose\n'
 fi
+
+# --- Recorded workstation development-loop matched-worker serving matrix (2026-12-21) ---
+b16_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+b16_prev_heading='## Recorded LeanIn v0.28.1 pin adoption and runtime verification'
+b16_hist_heading='## Historical benchmark naming'
+b16_table_header='| Arm | workers/runtime | req/s median (min–max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |'
+b16_table_sep='| --- | --- | ---: | ---: | ---: | ---: | --- |'
+b16_title='Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+
+b16_section() {
+  awk -v h="$b16_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+b16_flat_section() {
+  b16_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+b16_section_flat_needles() {
+  cat <<'B16_FACTS'
+label@@@26-arm matched-worker serving matrix
+profile@@@--profile matched
+rounds@@@--rounds 3
+nrequests@@@--nrequests 2000
+h1-h2load@@@--h1 -n 2000 -c 4
+h2-h2load@@@-p h2c -m 8 -n 2000 -c 4
+warmup@@@One discard 1000-request warmup
+external-raw@@@external measurements directory outside the tracked repository
+no-pinning@@@No CPU pinning, CPU affinity, or CPUQuota is used.
+runs@@@26 arms × 3 rounds
+measured-runs@@@78 measured runs
+node-cluster@@@Node cluster worker processes
+hyper-single@@@hyper current-thread runtime at `workers=1` (`--runtime single`)
+hyper-multi@@@multi-thread Tokio with explicit worker count `N` (`--runtime multi --tokio-workers N`)
+lean-routes@@@`bench-serving --mode h1-carrier-group-queued-buffered --workers N` for H1 and `--mode h2-carrier-group-pinned-streaming-inline --workers N` for H2
+carriers-acceptors@@@workers = `N` carriers = `N` acceptors
+only-worker-axis@@@Only the server worker count varies between matched siblings.
+cpu-budget@@@Worker-count matching is not CPU-budget matching: no CPU pinning or CPU budget is portioned across arms.
+server-attestation@@@serve-server runtime=<token> workers=<N> declared_workers=<N>
+matrix-server@@@matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N>
+matrix-fields@@@the `matrix` row carries `url_port`, `workers`, `runtime`, `req_s`, `p50`, `p99`, and `max`
+matrix-connection@@@`matrix-connection` rows and one `matrix-connection-total` row
+anchors-none@@@anchors emit none
+unmatched-rule@@@A comparison between servers with different request-processing worker/thread counts is diagnostic only and is never headline or acceptance evidence.
+equal-thread@@@Only the matched-worker rows in this section pair equal server worker counts
+equal-thread-phrase@@@are equal-thread comparisons
+supersedes@@@the matched-worker section supersedes them for equal-thread comparisons.
+mechanism@@@Node cluster workers are separate OS processes with one event loop each, hyper workers are Tokio runtime threads, and Lean workers are LeanIn executor carrier threads that also run acceptors on a carrier-group route.
+limits-workstation@@@workstation development-loop rows on a shared 32-CPU host
+limits-canonical@@@not canonical reference-instance figures
+limits-no-claim@@@no release or canonical claim
+limits-cadence@@@Re-measure this section when the serving routes, anchor servers, LeanIn pin, serving-matrix driver construction, or host changes
+limits-reference@@@leased-reference-instance run replaces it as the canonical record
+B16_FACTS
+}
+b16_check_heading() {
+  local path="$1" bad=0 count new_line hist_line prev_line next_heading
+  count="$(grep -cxF -- "$b16_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-b16: matched-worker section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  new_line="$(grep -nxF -- "$b16_heading" "$path" | cut -d: -f1 | head -n 1)"
+  hist_line="$(grep -nxF -- "$b16_hist_heading" "$path" | cut -d: -f1 | head -n 1)"
+  prev_line="$(grep -nxF -- "$b16_prev_heading" "$path" | cut -d: -f1 | head -n 1)"
+  if [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$prev_line" ]; then
+    printf 'FAIL headings-b16: required headings missing for line order (v0.28.1 pin adoption, matched-worker matrix, Historical benchmark naming)\n' >&2
+    return 1
+  fi
+  if [ "$new_line" -le "$prev_line" ] || [ "$new_line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-b16: matched-worker heading order invalid (v0.28.1 pin adoption %s, matched-worker %s, Historical benchmark naming %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" >&2
+    bad=1
+  fi
+  next_heading="$(awk -v n="$new_line" 'NR > n && /^## / {print; exit}' "$path")"
+  if [ "$next_heading" != "$b16_hist_heading" ]; then
+    printf 'FAIL headings-b16: matched-worker section is not immediately before Historical benchmark naming (next heading: %s)\n' "${next_heading:-none}" >&2
+    bad=1
+  fi
+  if [ -z "$(b16_section "$path")" ]; then
+    printf 'FAIL headings-b16: matched-worker section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+b16_check_paragraphs() {
+  local path="$1" bad=0 construction_flat headline_flat
+  construction_flat="$(awk '/^## Construction$/{on=1; next} on && /^## /{exit} on' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  headline_flat="$(awk '/^## Headline rows$/{on=1; next} on && /^## /{exit} on' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $construction_flat != *"Earlier recorded rows in this document that compare servers with different request-processing worker/thread counts"* ]]; then
+    printf 'FAIL construction-b16: Construction diagnostic note does not name unmatched-thread rows\n' >&2
+    bad=1
+  fi
+  if [[ $construction_flat != *"are diagnostic-only: they are not equal-thread comparisons and are never headline or acceptance evidence."* ]]; then
+    printf 'FAIL construction-b16: Construction diagnostic note missing diagnostic-only/not-equal-thread/never-headline wording\n' >&2
+    bad=1
+  fi
+  if [[ $construction_flat != *"The dated **$b16_title** section supersedes them for equal-thread comparisons; all historical rows, figures, headings, and annotations remain preserved as recorded."* ]]; then
+    printf 'FAIL construction-b16: Construction diagnostic note missing matched-section supersession and preservation wording\n' >&2
+    bad=1
+  fi
+  if [[ $headline_flat != *"Rows below that compare different server worker/thread counts are diagnostic-only and are never headline or acceptance evidence"* ]]; then
+    printf 'FAIL headline-b16: Headline diagnostic note missing diagnostic-only/never-headline wording\n' >&2
+    bad=1
+  fi
+  if [[ $headline_flat != *"the dated **$b16_title** section records the equal-thread matched-worker comparisons"* ]]; then
+    printf 'FAIL headline-b16: Headline diagnostic note missing matched-section pointer\n' >&2
+    bad=1
+  fi
+  if [[ $headline_flat != *"these historical rows remain preserved as recorded"* ]]; then
+    printf 'FAIL headline-b16: Headline diagnostic note missing historical preservation wording\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+b16_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(b16_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-b16: matched-worker section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-b16: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(b16_section_flat_needles)"
+  return "$bad"
+}
+b16_check_table() {
+  local path="$1" rows_tsv line_no arm wr kind expected_line bad=0
+  local -a expected=()
+  expected[0]='node-h1-cluster-1|1/cluster|anchor'
+  expected[1]='node-h1-cluster-2|2/cluster|anchor'
+  expected[2]='node-h1-cluster-4|4/cluster|anchor'
+  expected[3]='node-h1-cluster-8|8/cluster|anchor'
+  expected[4]='hyper-h1-single|1/single|anchor'
+  expected[5]='hyper-h1-multi-1|1/multi|anchor'
+  expected[6]='hyper-h1-multi-2|2/multi|anchor'
+  expected[7]='hyper-h1-multi-4|4/multi|anchor'
+  expected[8]='hyper-h1-multi-8|8/multi|anchor'
+  expected[9]='h1-carrier-group-queued-buffered-w1|1/leanin|lean'
+  expected[10]='h1-carrier-group-queued-buffered-w2|2/leanin|lean'
+  expected[11]='h1-carrier-group-queued-buffered-w4|4/leanin|lean'
+  expected[12]='h1-carrier-group-queued-buffered-w8|8/leanin|lean'
+  expected[13]='node-h2-cluster-1|1/cluster|anchor'
+  expected[14]='node-h2-cluster-2|2/cluster|anchor'
+  expected[15]='node-h2-cluster-4|4/cluster|anchor'
+  expected[16]='node-h2-cluster-8|8/cluster|anchor'
+  expected[17]='hyper-h2-single|1/single|anchor'
+  expected[18]='hyper-h2-multi-1|1/multi|anchor'
+  expected[19]='hyper-h2-multi-2|2/multi|anchor'
+  expected[20]='hyper-h2-multi-4|4/multi|anchor'
+  expected[21]='hyper-h2-multi-8|8/multi|anchor'
+  expected[22]='h2-carrier-group-pinned-streaming-inline-w1|1/leanin|lean'
+  expected[23]='h2-carrier-group-pinned-streaming-inline-w2|2/leanin|lean'
+  expected[24]='h2-carrier-group-pinned-streaming-inline-w4|4/leanin|lean'
+  expected[25]='h2-carrier-group-pinned-streaming-inline-w8|8/leanin|lean'
+  rows_tsv="$b16_tmp/matched-rows.tsv"
+  awk -v h="$b16_heading" -v hdr="$b16_table_header" -v sep="$b16_table_sep" '
+    $0 == h {insec=1; next}
+    insec && /^## / {exit}
+    insec && $0 == hdr {state=1; next}
+    state == 1 && $0 == sep {state=2; next}
+    state == 2 && /^\|/ {print; next}
+    state == 2 {exit}
+  ' "$path" >"$b16_tmp/matched-rows.raw"
+  awk -F'|' '
+    {
+      out = ""
+      for (i = 2; i < NF; i++) {
+        cell = $i
+        gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        out = (i == 2) ? cell : out "\t" cell
+      }
+      print out
+    }
+  ' "$b16_tmp/matched-rows.raw" >"$rows_tsv"
+  local row_count
+  row_count="$(wc -l <"$rows_tsv" | tr -d ' ')"
+  if [ "$row_count" -ne 26 ]; then
+    printf 'FAIL table-b16: matched-worker table has %s rows, expected exactly 26\n' "$row_count" >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b16_table_header" "$path"; then
+    printf 'FAIL table-b16: matched-worker table header missing or altered\n' >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b16_table_sep" "$path"; then
+    printf 'FAIL table-b16: matched-worker table separator missing or altered\n' >&2
+    bad=1
+  fi
+  local col
+  for ((line_no = 0; line_no < 26; line_no++)); do
+    expected_line="${expected[$line_no]}"
+    IFS='|' read -r arm wr kind <<<"$expected_line"
+    local row c1 c2 c3 c4 c5 c6 c7
+    row="$(sed -n "$((line_no + 1))p" "$rows_tsv")"
+    if [ -z "$row" ]; then
+      printf 'FAIL table-b16: missing row %s (%s)\n' "$((line_no + 1))" "$arm" >&2
+      bad=1
+      continue
+    fi
+    IFS=$'\t' read -r c1 c2 c3 c4 c5 c6 c7 <<<"$row"
+    c1="${c1#\`}"
+    c1="${c1%\`}"
+    if [ "$c1" != "$arm" ]; then
+      printf 'FAIL table-b16: row %s arm is %s, expected %s\n' "$((line_no + 1))" "$c1" "$arm" >&2
+      bad=1
+    fi
+    if [ "$c2" != "$wr" ]; then
+      printf 'FAIL table-b16: row %s (%s) workers/runtime is %s, expected %s\n' "$((line_no + 1))" "$arm" "$c2" "$wr" >&2
+      bad=1
+    fi
+    if ! [[ $c3 =~ ^[0-9]+\.[0-9]+\ \([0-9]+\.[0-9]+.*[0-9]+\.[0-9]+\)$ ]]; then
+      printf 'FAIL table-b16: row %s (%s) req/s median (min–max) shape invalid: %s\n' "$((line_no + 1))" "$arm" "$c3" >&2
+      bad=1
+    fi
+    for col in "$c4" "$c5" "$c6"; do
+      if ! [[ $col =~ ^[0-9]+(\.[0-9]+)?(ns|us|ms|s)$ ]]; then
+        printf 'FAIL table-b16: row %s (%s) latency token shape invalid: %s\n' "$((line_no + 1))" "$arm" "$col" >&2
+        bad=1
+      fi
+    done
+    if [ "$kind" = lean ]; then
+      local lean_dist_re='^\[[0-9]+(,[0-9]+)*\] / \[[0-9]+(,[0-9]+)*\] / \[[0-9]+(,[0-9]+)*\]$'
+      if ! [[ $c7 =~ $lean_dist_re ]]; then
+        printf 'FAIL table-b16: row %s (%s) Lean connection distribution shape invalid: %s\n' "$((line_no + 1))" "$arm" "${c7:-<empty>}" >&2
+        bad=1
+      fi
+    elif [ "$c7" != 'n/a' ]; then
+      printf 'FAIL table-b16: row %s (%s) anchor connection cell is %s, expected n/a\n' "$((line_no + 1))" "$arm" "${c7:-<empty>}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+b16_guard_process_vocab() {
+  b16_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+b16_guard_local_path() {
+  b16_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+b16_guard_escape() {
+  b16_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+b16_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(b16_section "$path")" ]; then
+    printf 'FAIL guards-b16: matched-worker section missing or empty\n' >&2
+    return 1
+  fi
+  if b16_guard_process_vocab "$path"; then
+    printf 'FAIL guards-b16: process or plan vocabulary in matched-worker section\n' >&2
+    bad=1
+  fi
+  if b16_guard_local_path "$path"; then
+    printf 'FAIL guards-b16: machine-local, scratch, or /tmp path in matched-worker section\n' >&2
+    bad=1
+  fi
+  if b16_guard_escape "$path"; then
+    printf 'FAIL guards-b16: escape artifact in matched-worker section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+b16_tmp="$(mktemp -d)"
+b16_control_fail=0
+b16_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-b16: %s detector result unexpected\n' "$name" >&2
+    b16_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-b16: %s\n' "$name"
+}
+b16_clean="$b16_tmp/clean.md"
+cp -- "$doc" "$b16_clean"
+if grep -qF -- "$b16_heading" "$b16_clean"; then
+  b16_control_check clean-heading b16_check_heading "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-paragraphs b16_check_paragraphs "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-facts b16_check_facts "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-table b16_check_table "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-guards b16_check_guards "$b16_clean" "$b16_clean" clean-pass
+  awk -v h="$b16_heading" '$0 == h {next} {print}' "$b16_clean" >"$b16_tmp/dirty-missing-heading.md"
+  b16_control_check missing-heading b16_check_heading "$b16_tmp/dirty-missing-heading.md" "$b16_clean" dirty-fail
+  nv_remove_literal 'not equal-thread comparisons' "$b16_clean" "$b16_tmp/dirty-paragraph.md"
+  b16_control_check missing-paragraph b16_check_paragraphs "$b16_tmp/dirty-paragraph.md" "$b16_clean" dirty-fail
+  nv_remove_literal '--profile matched' "$b16_clean" "$b16_tmp/dirty-fact.md"
+  b16_control_check missing-fact b16_check_facts "$b16_tmp/dirty-fact.md" "$b16_clean" dirty-fail
+  awk -v h="$b16_heading" '$0 == h {print; print "synthetic planner note"; next} {print}' "$b16_clean" >"$b16_tmp/dirty-vocab.md"
+  b16_control_check section-vocab b16_check_guards "$b16_tmp/dirty-vocab.md" "$b16_clean" dirty-fail
+  awk -v h="$b16_heading" '$0 == h {print; print "synthetic /home/maren/example"; next} {print}' "$b16_clean" >"$b16_tmp/dirty-path.md"
+  b16_control_check section-local-path b16_check_guards "$b16_tmp/dirty-path.md" "$b16_clean" dirty-fail
+  awk -v h="$b16_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$b16_clean" >"$b16_tmp/dirty-escape.md"
+  b16_control_check section-escape b16_check_guards "$b16_tmp/dirty-escape.md" "$b16_clean" dirty-fail
+fi
+if [ "$b16_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-b16: matched-worker doc detector controls failed\n' >&2
+  fail=1
+fi
+
+group_fail=0
+b16_check_heading "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-b16: matched-worker section heading appears once immediately before Historical benchmark naming\n'
+fi
+group_fail=0
+b16_check_paragraphs "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS paragraphs-b16: Construction and Headline rows carry diagnostic-only unmatched-thread notes pointing at the matched section\n'
+fi
+group_fail=0
+b16_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-b16: matched-worker construction, definition, limits, cadence, and unmatched-thread rule facts present\n'
+fi
+group_fail=0
+b16_check_table "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS table-b16: 26 matched-worker table rows in declared order with worker/runtime bindings, numeric latency shapes, and Lean/anchor connection cells\n'
+fi
+group_fail=0
+b16_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-b16: matched-worker section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+rm -rf -- "$b16_tmp"
 
 exit "$fail"

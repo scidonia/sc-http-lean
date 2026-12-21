@@ -2328,9 +2328,13 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   adds one `h2-carrier-group-pinned-streaming --metered` run; also drives the `h1-carrier-group-queued-buffered` and `h1-carrier-group-queued-buffered --workers 4` rows and the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode, and also the `h1-single-queued-buffered` and `h1-single-queued-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode, and the `h1-single-pinned-streaming` row with sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode;
   the `h1-carrier-group-pinned-streaming-upgrade` upgrade mode is covered by the WebSocket shape contract instead; the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`
   to measure the opt-in bounded fast path, while `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged
-  and default routes (`inlineResponsePrefetch := false`) remain streaming; asserts the
-  `serve-carrier` row count, carrier-to-worker binding, cadence, and metered flag, with snapshot
-  values never asserted:
+  and default routes (`inlineResponsePrefetch := false`) remain streaming; each driven HTTP
+  serving mode also emits one truthful
+  `serve-server mode=<canonical mode> runtime=leanin workers=<actual> declared_workers=<declared>`
+  line after `PORT <n>` and before its `serve-carrier` rows, and
+  `h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N carrier rows and
+  no `serve-connection` rows; it asserts the `serve-carrier` row count, carrier-to-worker binding,
+  cadence, and metered flag, with snapshot values never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
@@ -2346,10 +2350,30 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   beside each measured Lean arm's `matrix` row and their absence for anchors and warmup, and
   observes each `h2load` invocation's argv (request count, protocol/concurrency flags, and target
   URL port bound to its matrix line) through a transparent wrapper that `exec`s the real
-  `h2load`, with snapshot values never asserted:
+  `h2load`; every `matrix` row carries `workers`, `runtime`, and `max`, each `matrix` row is
+  immediately preceded by a validated `matrix-server` attestation, observer Lean arms forward
+  `matrix-connection`/`matrix-connection-total` rows summed to the total, anchors and warmup emit
+  none, and meta carries `profile=default`, keyed `server_workers`, and `construction`, with
+  snapshot values never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  ```
+
+- Matched-worker matrix shape: asserts `bench/scripts/run-serving-matrix.sh --profile matched`
+  runs the fixed 26 matched-worker arms in declared order (Node cluster, hyper single/explicit-multi,
+  and Lean carrier-group workers at 1/2/4/8 for H1 and H2) under one fixed h2load construction with
+  worker-count matching by attested server workers (Node cluster worker processes, hyper runtime
+  threads, Lean carrier workers) rather than CPU budget, and with unmatched-thread comparisons
+  diagnostic-only, never headline or acceptance evidence; asserts validated `serve-server`
+  attestation, one `matrix-server` row before each `matrix` row, `workers`/`runtime`/`max` fields,
+  Lean accepted-loop `matrix-connection` distribution rows for every matched Lean arm and none for
+  anchors, 60 `matrix-carrier` rows, 52 raw files, meta `profile=matched` and keyed
+  `server_workers`, and refusal controls for unknown profile and missing values, with snapshot
+  values never asserted:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/matched-worker-matrix-shape.sh
   ```
 
 - H2 serving shape: asserts the loopback shape of the multi-worker
@@ -2431,7 +2455,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH`, `--no-build`, and
   `--git-head REV` with its defaults unchanged; while asserting output shape and bindings only
   and never measured values; `serveH1SinglePinnedBuffered` and
-  `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms (`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)), and the historical matrix driver, contract, and recorded rows remain unchanged:
+  `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms (`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)), and the historical 20-arm list, order, and recorded rows remain unchanged:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
@@ -2494,7 +2518,13 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   ```
 
 - Anchor servers: asserts each anchor announces its port, serves cleanly, serves the
-  byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF:
+  byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF;
+  covers the Node single-process (`--execution single --workers 1`) and cluster
+  (`--execution cluster --workers N`) anchors, hyper server `--runtime single|multi` and
+  `--tokio-workers N` controls, each server's
+  `serve-server runtime=<token> workers=<N> declared_workers=<N|auto>` metadata row after
+  `PORT <n>`, and refusal of invalid worker/runtime combinations with usage text and no `PORT`;
+  structural assertions only, never measured values:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh

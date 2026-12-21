@@ -4,7 +4,8 @@
   Actor: a benchmark driver that starts this executable, reads the announced port, drives requests
   with an HTTP client, and closes the process's standard input to end the run.
 
-  Boundary: the executable's stdout (`PORT <n>`), its exit status, and the loopback listener it
+  Boundary: the executable's stdout (`PORT <n>` and its `serve-server ...` metadata row), its exit
+  status, and the loopback listener it
   binds through one public `http-server-leanin` route.
 
   Modes use a five-axis vocabulary: topology (`single` or `carrier-group`), connection placement
@@ -54,7 +55,9 @@
   `h1-dispatched-mailbox`, `h2-serve`, `h2-inline`, `h2-shared`, `ws-serve`) are accepted as
   deprecated input aliases and map to the same modes; emitted `mode=` labels are canonical.
   Every HTTP mode binds `127.0.0.1` on an ephemeral port,
-  announces `PORT <n>` on stdout before serving, and answers every request with status 200, a fixed
+  announces `PORT <n>` and its `serve-server mode=<mode> runtime=leanin workers=<n>
+  declared_workers=<n>` metadata row on stdout before serving, and answers every request with
+  status 200, a fixed
   200-byte body, an explicit `Content-Length` naming that body, and the route's keep-alive reuse
   policy. `h1-carrier-group-pinned-streaming-upgrade` answers a validated upgrade with
   `101 Switching Protocols` and echoes client data frames over the upgraded connection.
@@ -462,16 +465,21 @@ private def stdinEofMonitor (shutdown : Shutdown) : IO Unit := do
     shutdown.stopExecutorOnce
   shutdown.stopRuntimeOnce
 
-/-- The `announce` callback every route takes: print the bound ephemeral port on stdout and flush
-it before serving starts, and on the first announcement start the stdin-EOF monitor when the run
-is not bounded by `--count`. -/
-def announcePort (shutdown : Shutdown) (watchStdin : Bool)
+/-- The `announce` callback every route takes: print the bound ephemeral port and the mode's
+server metadata line (`serve-server mode=<mode> runtime=leanin workers=<actual>
+declared_workers=<actual|requested>`) on stdout and flush both before serving starts, and on the
+first announcement start the stdin-EOF monitor when the run is not bounded by `--count`.
+`workers` is the executor/route worker count the mode actually uses, and `declared_workers` is
+the `--workers` value when one was given, otherwise `workers`. -/
+def announcePort (options : Options) (workers : Nat) (shutdown : Shutdown) (watchStdin : Bool)
     (address : Std.Net.SocketAddress) (_route : LeanIn.Runtime.ListenerRoute) : IO Unit := do
   let port :=
     match address with
     | .v4 bound => bound.port.toNat
     | .v6 bound => bound.port.toNat
+  let declared := options.workers.getD workers
   IO.println s!"PORT {port}"
+  IO.println s!"serve-server mode={options.mode.name} runtime=leanin workers={workers} declared_workers={declared}"
   (← IO.getStdout).flush
   if watchStdin then do
     let task ← IO.asTask (stdinEofMonitor shutdown) _root_.Task.Priority.dedicated
@@ -550,16 +558,18 @@ def printConnectionCounts (mode : Mode) (counts : ConnectionCounts) : IO Unit :=
 
 /-! ## The route runners -/
 
-/-- The pinned group-carrier `serveH1CarrierGroupPinnedStreaming` route on one carrier. -/
+/-- The pinned group-carrier `serveH1CarrierGroupPinnedStreaming` route on `p` carriers, where `p`
+is `--workers` when given and otherwise one. -/
 def runH1Serve (options : Options) (context : HandlerContext) (shutdown : Shutdown)
     (watchStdin : Bool) : IO (Except IO.Error Unit) := do
-  let p := 1
+  let p := options.workersOrDefault 1
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
   shutdown.registerExecutor executor.stop true
   let (_carriers, outcome) ←
     HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor context p
       (LeanIn.Runtime.loopback 0) pinnedHandler
-      (count? := options.count?) (announce := announcePort shutdown watchStdin)
+      (count? := options.count?)
+      (announce := announcePort options p shutdown watchStdin)
   printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
@@ -580,7 +590,7 @@ def runH1Shared (options : Options) (response : Http.Server.Response) (shutdown 
       HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
     HttpServerLeanin.serveH1SinglePinnedBuffered serverContext (LeanIn.Runtime.loopback 0)
       options.count?
-      (announcePort shutdown watchStdin) (sharedHandler response) {}
+      (announcePort options 1 shutdown watchStdin) (sharedHandler response) {}
       (fun error => IO.eprintln s!"bench-serving serveShared body failure: {error}")
   printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
@@ -600,7 +610,7 @@ def runH1SharedGroup (p : Nat) (options : Options) (context : HandlerContext)
       (LeanIn.Runtime.loopback 0)
       sharedGroupHandler
       (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
       (onBodyFailure := fun error =>
         IO.eprintln s!"bench-serving serveSharedGroup body failure: {error}")
       (onAccepted? := some counts.observe)
@@ -622,7 +632,7 @@ def runH1PinnedBuffered (p : Nat) (options : Options) (context : HandlerContext)
       (LeanIn.Runtime.loopback 0)
       sharedGroupHandler
       (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
       (onBodyFailure := fun error =>
         IO.eprintln s!"bench-serving servePinnedBufferedGroup body failure: {error}")
       (onAccepted? := some counts.observe)
@@ -646,7 +656,7 @@ def runH1SinglePinned (options : Options) (context : HandlerContext)
       HttpServerLeanin.serveH1SinglePinnedStreaming loop executor context
         (LeanIn.Runtime.loopback 0) pinnedHandler
         (count? := options.count?)
-        (announce := announcePort shutdown watchStdin)
+        (announce := announcePort options 1 shutdown watchStdin)
         (onBodyFailure := fun error =>
           IO.eprintln s!"bench-serving serveSinglePinnedStreaming body failure: {error}")
         (onAccepted? := some counts.observe)
@@ -673,7 +683,7 @@ def runH1SingleQueued (n : Nat) (options : Options) (context : HandlerContext)
       HttpServerLeanin.serveH1SingleQueuedBuffered loop executor context n
         (LeanIn.Runtime.loopback 0) sharedGroupHandler
         (count? := options.count?)
-        (announce := announcePort shutdown watchStdin)
+        (announce := announcePort options n shutdown watchStdin)
         (onBodyFailure := fun error =>
           IO.eprintln s!"bench-serving serveSingleQueuedBuffered body failure: {error}")
         (onAccepted? := some counts.observe)
@@ -694,7 +704,7 @@ def runH1Dispatched (p : Nat) (options : Options) (context : HandlerContext) (sh
     HttpServerLeanin.serveH1CarrierGroupPinnedDispatch executor context p
       (LeanIn.Runtime.loopback 0) selection
       (options := {}) (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
   printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
@@ -713,7 +723,7 @@ def runH1DispatchedMailbox (options : Options) (context : HandlerContext) (shutd
     HttpServerLeanin.serveH1CarrierGroupPinnedDispatch executor context p
       (LeanIn.Runtime.loopback 0) selection
       (options := {}) (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
   printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
@@ -733,7 +743,7 @@ def runWsServe (options : Options) (context : HandlerContext) (shutdown : Shutdo
       (fun refusal =>
         IO.eprintln s!"bench-serving h1-carrier-group-pinned-streaming-upgrade: handover refused: {reprStr refusal}")
       (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
   printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
@@ -756,7 +766,7 @@ def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : 
       h2FailureLine
       (options := { dispatch := dispatch, inlineResponsePrefetch := dispatch == .inline })
       (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
   if options.metered then
     let metrics ← LeanIn.Runtime.Carriers.metrics carriers
     let carrierCount := match metrics.carriers with
@@ -796,7 +806,7 @@ def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
     HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline executor context p
       (LeanIn.Runtime.loopback 0) h2Handler
       h2FailureLine (options := { inlineResponsePrefetch := true }) (count? := options.count?)
-      (announce := announcePort shutdown watchStdin)
+      (announce := announcePort options p shutdown watchStdin)
       (onAccepted? := some counts.observe)
   if options.metered then
     let metrics ← LeanIn.Runtime.Carriers.metrics carriers
