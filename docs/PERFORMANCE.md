@@ -6394,28 +6394,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6353`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6385`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6354`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6386`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6355`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6387`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6356`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6388`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6357`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6389`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6358`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6390`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6359`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6391`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6541,54 +6541,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6429-6509`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6461-6541`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6429`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6461`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6448`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6480`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6467`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6499`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6472`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6504`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6482`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6514`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6483`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6515`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6433`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6465`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6438`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6470`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6441`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6473`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6478`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6510`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6479`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6511`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6498`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6530`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6504`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6536`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6507`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6539`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6508`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6540`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
