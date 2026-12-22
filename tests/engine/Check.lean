@@ -1659,6 +1659,141 @@ def checkParserParity : IO Bool := do
       ok := false
   pure ok
 
+/-! ## Engine/decoder head-resolution parity and precedence -/
+
+def checkEngineWireError (label : String) (limits : Limits) (input : ByteArray)
+    (expected : WireError) : IO Bool := do
+  let (actions, final) := driveFrom (start limits getRequest).state [.received input]
+  let a ← checkActions label #[.fail (.wire expected)] actions
+  let b ← checkEq (label ++ " - failed mode") (.failed (.wire expected)) final.mode
+  pure (a && b)
+
+def checkTwoPartSplitActions (label : String) (limits : Limits) (input : ByteArray)
+    (expectedActions : Array Action) (expectedMode : Mode) : IO Bool := do
+  let state := (start limits getRequest).state
+  let mut allOk := true
+  for k in List.range (input.size + 1) do
+    let (firstActions, firstState) := driveFrom state [.received (input.extract 0 k)]
+    let (secondActions, final) := driveFrom firstState [.received (input.extract k input.size)]
+    let total := firstActions ++ secondActions
+    if total != expectedActions then
+      allOk := false
+      reportFailure s!"{label}: two-part split at {k} does not yield the expected actions"
+        s!"expected {describeActions expectedActions}, got {describeActions total}"
+    else if final.mode != expectedMode then
+      allOk := false
+      reportFailure s!"{label}: two-part split at {k} does not end in the expected mode"
+        s!"expected {repr expectedMode}, got {repr final.mode}"
+  if allOk then
+    IO.println s!"PASS {label}: all {input.size + 1} two-part splits match"
+  else
+    IO.println s!"FAIL {label}: at least one two-part split diverged"
+  pure allOk
+
+def checkHeadResolutionEngine : IO Bool := do
+  let mut ok := true
+  let some head200two ← expectResponse "200 two-byte head" 200 #[("Content-Length", "2")]
+    | pure false
+  let some head101Clean ← expectResponse "clean 101 head" 101
+      #[("Upgrade", "websocket"), ("Connection", "Upgrade")]
+    | pure false
+
+  let continueBytes := utf8 "HTTP/1.1 100 Continue\r\n\r\n"
+  let earlyHintsBytes := utf8 "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"
+  let final200Bytes := utf8 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+
+  -- 100/103 interim heads are validated and skipped before the final head, across every split.
+  let interim200 := continueBytes ++ final200Bytes
+  ok := (← checkEverySplit "interim 100 head followed by the final 200 head"
+    defaultLimits getRequest interim200 head200two (utf8 "hi") #[]) && ok
+  let hints200 := earlyHintsBytes ++ final200Bytes
+  ok := (← checkEverySplit "interim 103 head followed by the final 200 head"
+    defaultLimits getRequest hints200 head200two (utf8 "hi") #[]) && ok
+
+  -- Clean 101: every two-part split of the head, and exact prefetched bytes in one receipt.
+  let switchHeadActions : Array Action :=
+    #[.responseHead head101Clean, .switchProtocols ByteArray.empty]
+  ok := (← checkTwoPartSplitActions "clean 101 head"
+    defaultLimits switchHeadBytes switchHeadActions .switched) && ok
+  let interimSwitchHead := continueBytes ++ switchHeadBytes
+  ok := (← checkTwoPartSplitActions "valid 100 head then clean 101 head"
+    defaultLimits interimSwitchHead switchHeadActions .switched) && ok
+  let switchActions : Array Action :=
+    #[.responseHead head101Clean, .switchProtocols switchPrefix]
+  let (cleanActions, cleanFinal) :=
+    driveFrom (start defaultLimits getRequest).state [.received (switchHeadBytes ++ switchPrefix)]
+  ok := (← checkActions "clean 101 delivers its head then the exact prefetched suffix"
+    switchActions cleanActions) && ok
+  ok := (← checkEq "clean 101 with prefetched suffix ends switched" Mode.switched
+    cleanFinal.mode) && ok
+  let (interimSwitchActions, interimSwitchFinal) :=
+    driveFrom (start defaultLimits getRequest).state
+      [.received (continueBytes ++ switchHeadBytes ++ switchPrefix)]
+  ok := (← checkActions
+    "valid 100 then clean 101 delivers its head then the exact prefetched suffix"
+    switchActions interimSwitchActions) && ok
+  ok := (← checkEq "valid 100 then clean 101 with prefetched suffix ends switched" Mode.switched
+    interimSwitchFinal.mode) && ok
+
+  -- 101 switch policy versus head syntax and interim framing validation.
+  ok := (← checkEngineWireError "101 with malformed Content-Length is refused unsupportedProtocolSwitch"
+    defaultLimits switchWithContentLengthBad .unsupportedProtocolSwitch) && ok
+  let malformed101 := utf8 "HTTP/1.1 101 Switching Protocols\r\nBad\r\n\r\n"
+  ok := (← checkEngineWireError "syntactically malformed 101 reports its head syntax error"
+    defaultLimits malformed101
+    (.malformedFieldLine s!"a field line has no colon: {reprStr "Bad"}")) && ok
+  let malformedInterimThen101 := continueBytes ++ malformed101
+  ok := (← checkEngineWireError "malformed interim head before 101 reports the interim syntax error"
+    defaultLimits malformedInterimThen101
+    (.malformedFieldLine s!"a field line has no colon: {reprStr "Bad"}")) && ok
+  let badInterimFramingThen101 :=
+    utf8 "HTTP/1.1 100 Continue\r\nContent-Length: bad\r\n\r\n" ++ switchHeadBytes
+  ok := (← checkEngineWireError "interim head with invalid framing before 101 reports the framing error"
+    defaultLimits badInterimFramingThen101 (.invalidContentLength "bad")) && ok
+  ok := (← checkEngineWireError "non-101 invalid Content-Length keeps invalidContentLength"
+    defaultLimits nonSwitchContentLengthBad (.invalidContentLength "bad")) && ok
+
+  -- Error precedence through Engine head resolution.
+  ok := (← checkEngineWireError "engine headTooLarge precedes bareLf"
+    { defaultLimits with maxHeadBytes := 10 }
+    (utf8 "HTTP/1.1 200 OK\nX: y\r\n\r\n") (.headTooLarge 10)) && ok
+  ok := (← checkEngineWireError "engine bareLf precedes malformed status"
+    defaultLimits (utf8 "BAD\nX: y\r\n\r\n") .bareLf) && ok
+  ok := (← checkEngineWireError "engine tooManyHeaderFields precedes malformed status"
+    { defaultLimits with maxHeaderFields := 1 }
+    (utf8 "BAD\r\nA: b\r\nC: d\r\n\r\n") (.tooManyHeaderFields 1)) && ok
+  ok := (← checkEngineWireError "engine malformed status precedes malformed field line"
+    defaultLimits (utf8 "BAD\r\nX: " ++ ByteArray.mk #[0x01] ++ utf8 "\r\n\r\n")
+    (.malformedStatusLine s!"the status line has no version separator: {reprStr "BAD"}")) && ok
+  ok := (← checkEngineWireError "engine first field-line error precedes later folded line"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nBad\r\n Fold\r\n\r\n")
+    (.malformedFieldLine s!"a field line has no colon: {reprStr "Bad"}")) && ok
+
+  -- Incomplete final tail after an interim head is retained exactly, through engine and decoder.
+  let interimTail := utf8 "HTTP/1.1 200 OK\r\nContent-"
+  let interimPrefix := continueBytes ++ interimTail
+  let (prefixActions, prefixState) :=
+    driveFrom (start defaultLimits getRequest).state [.received interimPrefix]
+  ok := (← checkActions "incomplete final head after interim emits no action" #[]
+    prefixActions) && ok
+  ok := (← checkEq "incomplete final head after interim stays receiving"
+    Mode.receiving prefixState.mode) && ok
+  ok := (← checkEqBytes "engine retains only the final head's exact incomplete tail"
+    interimTail prefixState.decoder.retainedHead) && ok
+  ok := (← checkEq "engine incomplete final head stays in the head phase"
+    DecoderPhase.head prefixState.decoder.phase) && ok
+  match Decoder.step defaultLimits DecoderState.initial interimPrefix with
+  | .needMore next =>
+      ok := (← checkEqBytes "decoder retains only the final head's exact incomplete tail"
+        interimTail next.retainedHead) && ok
+      ok := (← checkEq "decoder incomplete final head stays in the head phase"
+        DecoderPhase.head next.phase) && ok
+  | _ => do
+      reportFailure "decoder incomplete final tail after interim"
+        "expected .needMore for an unfinished final head after an interim head"
+      ok := false
+  pure ok
+
 end EngineCheck
 
 open EngineCheck
@@ -1882,6 +2017,7 @@ def main : IO Unit := do
   allOk := (← checkBounds) && allOk
   allOk := (← checkRequestHeadAccessors) && allOk
   allOk := (← checkParserParity) && allOk
+  allOk := (← checkHeadResolutionEngine) && allOk
   if allOk then
     IO.println "engine check: all assertions passed"
   else

@@ -324,53 +324,6 @@ private def applyOutcome (state : State) (outcome : DecodeOutcome) : Transition 
   | .needMore next => adopt state next none
   | .data bytes next => adopt state next (some bytes)
 
-/-- The switch decision for the final response head: a `101` that switches, or one refused for
-carrying a framing field, or `none` when this input does not complete a `101` head. -/
-private inductive SwitchHead where
-  /-- A `101` with neither `Content-Length` nor `Transfer-Encoding`; `prefetched` is everything after
-  its head terminator. -/
-  | clean (head : ResponseHead) (prefetched : ByteArray)
-  /-- A `101` carrying at least one `Content-Length` or `Transfer-Encoding` field. -/
-  | refused (head : ResponseHead)
-
-/-- The final response head's switch decision, or `none` when this input does not complete a
-`101` head. Complete informational heads before the final head are validated and skipped exactly
-as the decoder does, and a syntactically invalid head returns `none` so the decoder reports its
-own typed error. Only the engine makes this decision: `Http.Wire.framingFor` and `Decoder.step`
-still refuse `101` for body-reading callers. -/
-private def finalSwitch? (limits : Limits) (method : Method) (bytes : ByteArray) :
-    Option SwitchHead := Id.run do
-  let mut start := 0
-  while true do
-    match scanHead limits (bytes.extract start bytes.size) with
-    | .error _ => return none
-    | .ok (.incomplete _) => return none
-    | .ok (.complete head rest) =>
-      if head.status.code == 101 then
-        if (headerValues head.headers "content-length").isEmpty &&
-            (headerValues head.headers "transfer-encoding").isEmpty then
-          return some (.clean head rest)
-        else
-          return some (.refused head)
-      else if head.status.isInformational then
-        match framingFor method head.status head.headers with
-        | .error _ => return none
-        | .ok _ => start := bytes.size - rest.size
-      else
-        return none
-  return none
-
-/-- The switch decision for received bytes, taken only while the decoder is still reading the
-response head. A body, chunk, or trailer phase can never switch, so its bytes are not rescanned. -/
-private def headSwitch? (state : State) (bytes : ByteArray) : Option SwitchHead :=
-  if state.decoder.phase == .head then
-    if state.decoder.retainedHead.isEmpty then
-      finalSwitch? state.limits state.decoder.method bytes
-    else
-      finalSwitch? state.limits state.decoder.method (state.decoder.retainedHead ++ bytes)
-  else
-    none
-
 /-- End the exchange at a switching response head: deliver the head, then the exact prefetched
 suffix, and hand ownership of the connection to the caller. No body, trailer, or completion
 follows. -/
@@ -382,20 +335,32 @@ private def switchTo (state : State) (head : ResponseHead) (prefetched : ByteArr
           { state.decoder with phase := .terminal, retainedHead := .empty, head? := none } }
     actions := #[.responseHead head, .switchProtocols prefetched] }
 
-/-- The transition a switch decision produces: a clean `101` delivers the head and the suffix,
-while a `101` carrying a framing field is refused with the typed wire failure and yields no
-head. -/
-private def switchTransition (state : State) : SwitchHead → Transition
-  | .clean head prefetched => switchTo state head prefetched
-  | .refused _ => stopWith state (.wire .unsupportedProtocolSwitch)
-
-/-- Read received bytes while the exchange is receiving. A `101` is decided at the head, before
-body-framing validation, so a clean one ends the exchange there and any other one is refused;
-every non-switching head and every other input is the decoder's own transition, unchanged. -/
+/-- Read received bytes while the exchange is receiving. While the decoder is reading the head,
+resolve the final head once: an error stops with that wire error, an unfinished tail is adopted as
+the retained head, a final `101` switches cleanly or is refused when it carries a framing field
+without validating that field's value, and any other final head is framed and advanced through
+`Decoder.stepResolvedHead` without re-parsing. In every other phase the decoder itself advances. -/
 private def receivedStep (state : State) (bytes : ByteArray) : Transition :=
-  match headSwitch? state bytes with
-  | some decision => switchTransition state decision
-  | none => applyOutcome state (Decoder.step state.limits state.decoder bytes)
+  match state.decoder.phase with
+  | .head =>
+      let input :=
+        if state.decoder.retainedHead.isEmpty then bytes
+        else state.decoder.retainedHead ++ bytes
+      match Decoder.resolveHead state.limits state.decoder.method input with
+      | .error error => stopWith state (.wire error)
+      | .incomplete retained =>
+          applyOutcome state (.needMore { state.decoder with retainedHead := retained })
+      | .finalHead head rest =>
+          if head.status.code == 101 then
+            if (headerValues head.headers "content-length").isEmpty &&
+                (headerValues head.headers "transfer-encoding").isEmpty then
+              switchTo state head rest
+            else
+              stopWith state (.wire .unsupportedProtocolSwitch)
+          else
+            applyOutcome state
+              (Decoder.stepResolvedHead state.limits state.decoder head rest)
+  | _ => applyOutcome state (Decoder.step state.limits state.decoder bytes)
 
 /-- The transition the peer's end of input causes. This is the decoder's end-of-input
 classification: an unfinished head, a short fixed body, and an unfinished chunked body are
@@ -570,6 +535,281 @@ private theorem trailerRefusal_none_field (limits : Limits) (fields : Array Head
     | false =>
         simp [hc, ha] at h
 
+/-! ## Helpers for the resolved-head transition and outcome adoption -/
+
+private theorem stepFixed_preserves_bound (limits : Limits) (state : DecoderState)
+    (remaining : Nat) (input : ByteArray)
+    (h : state.retainedHead.size ≤ limits.maxHeadBytes) :
+    (match (Decoder.stepFixed state remaining input).nextState? with
+     | none => True
+     | some next => next.retainedHead.size ≤ limits.maxHeadBytes) := by
+  unfold Decoder.stepFixed
+  by_cases h0 : (remaining == 0) = true
+  · rw [ite_eq_left h0]
+    by_cases hi : (input.size == 0) = true
+    · rw [ite_eq_left hi]
+      simp only [DecodeOutcome.nextState?]
+      simpa using h
+    · rw [ite_eq_right hi]
+      simp only [DecodeOutcome.nextState?]
+  · rw [ite_eq_right h0]
+    by_cases hi : (input.size == 0) = true
+    · rw [ite_eq_left hi]
+      simp only [DecodeOutcome.nextState?]
+      simp
+    · rw [ite_eq_right hi]
+      by_cases hgt : input.size > remaining
+      · rw [ite_eq_left hgt]
+        simp only [DecodeOutcome.nextState?]
+      · rw [ite_eq_right hgt]
+        simp only [DecodeOutcome.nextState?]
+        simp
+
+private theorem stepUntilClose_preserves_bound (limits : Limits) (state : DecoderState)
+    (input : ByteArray) :
+    (match (Decoder.stepUntilClose state input).nextState? with
+     | none => True
+     | some next => next.retainedHead.size ≤ limits.maxHeadBytes) := by
+  unfold Decoder.stepUntilClose
+  by_cases hi : (input.size == 0) = true
+  · rw [ite_eq_left hi]
+    simp only [DecodeOutcome.nextState?]
+    simp
+  · rw [ite_eq_right hi]
+    simp only [DecodeOutcome.nextState?]
+    simp
+
+private theorem stepChunked_preserves_bound (limits : Limits) (state : DecoderState)
+    (input : ByteArray) :
+    (match (Decoder.stepChunked limits state input).nextState? with
+     | none => True
+     | some next => next.retainedHead.size ≤ limits.maxHeadBytes) := by
+  unfold Decoder.stepChunked
+  dsimp only
+  cases hs : Decoder.chunkScan limits (state.retainedHead ++ input) 0 state.phase
+      state.trailers #[] with
+  | failed e =>
+      dsimp only
+      simp only [DecodeOutcome.nextState?]
+  | finished stop pieces trailers =>
+      dsimp only
+      by_cases ht : stop < (state.retainedHead ++ input).size
+      · rw [ite_eq_left ht]
+        simp only [DecodeOutcome.nextState?]
+      · rw [ite_eq_right ht]
+        by_cases hd : ((concatBytes pieces).size == 0) = true
+        · rw [ite_eq_left hd]
+          simp only [DecodeOutcome.nextState?]
+          simp
+        · rw [ite_eq_right hd]
+          simp only [DecodeOutcome.nextState?]
+          simp
+  | needMore phase retained pieces trailers =>
+      dsimp only
+      by_cases hb : retained.size > limits.maxHeadBytes
+      · rw [ite_eq_left hb]
+        simp only [DecodeOutcome.nextState?]
+      · rw [ite_eq_right hb]
+        by_cases hd : ((concatBytes pieces).size == 0) = true
+        · rw [ite_eq_left hd]
+          simp only [DecodeOutcome.nextState?]
+          omega
+        · rw [ite_eq_right hd]
+          simp only [DecodeOutcome.nextState?]
+          omega
+
+private theorem stepResolvedHead_preserves_bound (limits : Limits) (state : DecoderState)
+    (head : ResponseHead) (rest : ByteArray) :
+    (match (Decoder.stepResolvedHead limits state head rest).nextState? with
+     | none => True
+     | some next => next.retainedHead.size ≤ limits.maxHeadBytes) := by
+  unfold Decoder.stepResolvedHead
+  dsimp only
+  cases hf : framingFor state.method head.status head.headers with
+  | error e =>
+      dsimp only
+      simp only [DecodeOutcome.nextState?]
+  | ok framing =>
+      cases framing with
+      | noBody =>
+          dsimp only
+          by_cases hr : (rest.size == 0) = true
+          · rw [ite_eq_left hr]
+            simp only [DecodeOutcome.nextState?]
+            simp
+          · rw [ite_eq_right hr]
+            simp only [DecodeOutcome.nextState?]
+      | fixed n =>
+          cases n with
+          | zero =>
+              dsimp only
+              by_cases hr : (rest.size == 0) = true
+              · rw [ite_eq_left hr]
+                simp only [DecodeOutcome.nextState?]
+                simp
+              · rw [ite_eq_right hr]
+                simp only [DecodeOutcome.nextState?]
+          | succ k =>
+              dsimp only
+              exact stepFixed_preserves_bound limits
+                { method := state.method, phase := DecoderPhase.fixed (Nat.succ k),
+                  retainedHead := ByteArray.empty, head? := some head,
+                  trailers := state.trailers } (Nat.succ k) rest (by simp)
+      | chunked =>
+          dsimp only
+          exact stepChunked_preserves_bound limits
+            { method := state.method, phase := DecoderPhase.chunkSize,
+              retainedHead := ByteArray.empty, head? := some head,
+              trailers := #[] } rest
+      | untilClose =>
+          dsimp only
+          exact stepUntilClose_preserves_bound limits
+            { method := state.method, phase := state.phase,
+              retainedHead := ByteArray.empty, head? := some head,
+              trailers := state.trailers } rest
+
+private theorem noBodyAfterComplete_applyOutcome (state : State) (outcome : DecodeOutcome) :
+    noBodyAfterComplete (applyOutcome state outcome).actions.toList = true := by
+  cases outcome with
+  | terminal trailers =>
+      dsimp only [applyOutcome]
+      unfold finish
+      cases href : trailerRefusal state.limits trailers with
+      | some error => simp [stopWith, noBodyAfterComplete]
+      | none => simp [completeWith, noBodyAfterComplete]
+  | error error => simp [applyOutcome, stopWith, noBodyAfterComplete]
+  | needMore next =>
+      dsimp only [applyOutcome]
+      unfold adopt
+      cases href : trailerRefusal state.limits next.trailers with
+      | some error => simp [stopWith, noBodyAfterComplete]
+      | none =>
+          cases hh : next.head? with
+          | none =>
+              by_cases hp : next.phase = .complete
+              · simp [hp, completeWith, noBodyAfterComplete]
+              · simp [hp, noBodyAfterComplete]
+          | some head =>
+              by_cases hp : next.phase = .complete
+              · simp [hp, completeWith, noBodyAfterComplete]
+              · simp [hp, noBodyAfterComplete]
+  | data bytes next =>
+      dsimp only [applyOutcome]
+      unfold adopt
+      cases href : trailerRefusal state.limits next.trailers with
+      | some error => simp [stopWith, noBodyAfterComplete]
+      | none =>
+          cases hh : next.head? with
+          | none =>
+              by_cases hp : next.phase = .complete
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, completeWith, noBodyAfterComplete]
+                · simp [hp, hb, completeWith, noBodyAfterComplete]
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, noBodyAfterComplete]
+                · simp [hp, hb, noBodyAfterComplete]
+          | some head =>
+              by_cases hp : next.phase = .complete
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, completeWith, noBodyAfterComplete]
+                · simp [hp, hb, completeWith, noBodyAfterComplete]
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, noBodyAfterComplete]
+                · simp [hp, hb, noBodyAfterComplete]
+
+private theorem requestWrites_applyOutcome (state : State) (outcome : DecodeOutcome) :
+    requestWrites (applyOutcome state outcome).actions = #[] := by
+  cases outcome with
+  | terminal trailers =>
+      dsimp only [applyOutcome]
+      unfold finish
+      cases href : trailerRefusal state.limits trailers with
+      | some error => simp [stopWith, requestWrites]
+      | none => simp [completeWith, requestWrites]
+  | error error => simp [applyOutcome, stopWith, requestWrites]
+  | needMore next =>
+      dsimp only [applyOutcome]
+      unfold adopt
+      cases href : trailerRefusal state.limits next.trailers with
+      | some error => simp [stopWith, requestWrites]
+      | none =>
+          cases hh : next.head? with
+          | none =>
+              by_cases hp : next.phase = .complete
+              · simp [hp, completeWith, requestWrites]
+              · simp [hp, requestWrites]
+          | some head =>
+              by_cases hp : next.phase = .complete
+              · simp [hp, completeWith, requestWrites]
+              · simp [hp, requestWrites]
+  | data bytes next =>
+      dsimp only [applyOutcome]
+      unfold adopt
+      cases href : trailerRefusal state.limits next.trailers with
+      | some error => simp [stopWith, requestWrites]
+      | none =>
+          cases hh : next.head? with
+          | none =>
+              by_cases hp : next.phase = .complete
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, completeWith, requestWrites]
+                · simp [hp, hb, completeWith, requestWrites]
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, requestWrites]
+                · simp [hp, hb, requestWrites]
+          | some head =>
+              by_cases hp : next.phase = .complete
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, completeWith, requestWrites]
+                · simp [hp, hb, completeWith, requestWrites]
+              · by_cases hb : bytes.isEmpty = true
+                · simp [hp, hb, requestWrites]
+                · simp [hp, hb, requestWrites]
+
+/-- Avoiding an append when the retained head is empty yields the same combined input. -/
+private theorem retained_append_input (state : DecoderState) (bytes : ByteArray) :
+    (if state.retainedHead.isEmpty = true then bytes
+     else state.retainedHead ++ bytes) = state.retainedHead ++ bytes := by
+  by_cases h : state.retainedHead.isEmpty = true
+  · rw [ite_eq_left h]
+    have h0 : state.retainedHead.size = 0 := by
+      have h' := h
+      unfold ByteArray.isEmpty at h'
+      simpa using h'
+    rw [ByteArray.size_eq_zero_iff.mp h0, ByteArray.empty_append]
+  · rw [ite_eq_right h]
+
+private theorem retainedStateWithin_stopWith (limits : Limits) (state : State)
+    (h : retainedStateWithin limits state) (failure : Failure) :
+    retainedStateWithin limits (stopWith state failure).state := by
+  unfold retainedStateWithin at h
+  obtain ⟨hlim, hhead, hret, hcount, hfield, htotal⟩ := h
+  unfold retainedStateWithin stopWith
+  dsimp only
+  refine ⟨hlim, by simp, ?_, ?_, ?_, ?_⟩
+  · simpa using hret
+  · simpa using hcount
+  · intro header hmem
+    exact hfield header (by simpa using hmem)
+  · simpa [retainedOctets] using htotal
+
+private theorem retainedStateWithin_switchTo (limits : Limits) (state : State)
+    (h : retainedStateWithin limits state) (head : ResponseHead) (prefetched : ByteArray) :
+    retainedStateWithin limits (switchTo state head prefetched).state := by
+  unfold retainedStateWithin at h
+  obtain ⟨hlim, hhead, hret, hcount, hfield, htotal⟩ := h
+  unfold retainedStateWithin switchTo
+  dsimp only
+  refine ⟨hlim, by simp, by simp, ?_, ?_, ?_⟩
+  · simpa using hcount
+  · intro header hmem
+    exact hfield header (by simpa using hmem)
+  · simp [retainedOctets]
+    -- total retained octets drop the cleared retained head
+    have hfold := array_fieldOctets_foldl_le state.decoder.trailers limits.maxHeadBytes hfield
+    have hmul := Nat.mul_le_mul_right limits.maxHeadBytes hcount
+    simpa using Nat.add_le_add (Nat.zero_le limits.maxHeadBytes) (Nat.le_trans hfold hmul)
+
 /-! ## Kernel-checked exchange invariants -/
 
 /-- No body bytes after completion.
@@ -611,15 +851,32 @@ theorem no_body_bytes_after_completion (state : State) (input : Input) :
         | received bytes =>
             simp only [step, hm]
             unfold receivedStep
-            generalize hswitch : headSwitch? state bytes = decision
-            cases decision with
-            | some found =>
-                cases found with
-                | clean head prefetched =>
-                    simp [switchTransition, switchTo, noBodyAfterComplete]
-                | refused head =>
-                    simp [switchTransition, stopWith, noBodyAfterComplete]
-            | none =>
+            cases hphase : state.decoder.phase with
+            | head =>
+                dsimp only
+                generalize hres : Decoder.resolveHead state.limits state.decoder.method
+                  (if state.decoder.retainedHead.isEmpty = true then bytes
+                   else state.decoder.retainedHead ++ bytes) = resolution
+                cases resolution with
+                | error error => simp [stopWith, noBodyAfterComplete]
+                | incomplete retained =>
+                    dsimp only
+                    exact noBodyAfterComplete_applyOutcome state
+                      (.needMore { state.decoder with retainedHead := retained })
+                | finalHead head rest =>
+                    dsimp only
+                    by_cases h101 : (head.status.code == 101) = true
+                    · rw [ite_eq_left h101]
+                      by_cases hclean : ((headerValues head.headers "content-length").isEmpty &&
+                          (headerValues head.headers "transfer-encoding").isEmpty) = true
+                      · rw [ite_eq_left hclean]
+                        simp [switchTo, noBodyAfterComplete]
+                      · rw [ite_eq_right hclean]
+                        simp [stopWith, noBodyAfterComplete]
+                    · rw [ite_eq_right h101]
+                      exact noBodyAfterComplete_applyOutcome state
+                        (Decoder.stepResolvedHead state.limits state.decoder head rest)
+            | _ =>
                 dsimp only
                 cases hstep : Decoder.step state.limits state.decoder bytes with
                 | terminal trailers =>
@@ -743,15 +1000,32 @@ theorem request_bytes_emitted_once
         | received bytes =>
             simp only [step, hm]
             unfold receivedStep
-            generalize hswitch : headSwitch? state bytes = decision
-            cases decision with
-            | some found =>
-                cases found with
-                | clean head prefetched =>
-                    simp [switchTransition, switchTo, requestWrites]
-                | refused head =>
-                    simp [switchTransition, stopWith, requestWrites]
-            | none =>
+            cases hphase : state.decoder.phase with
+            | head =>
+                dsimp only
+                generalize hres : Decoder.resolveHead state.limits state.decoder.method
+                  (if state.decoder.retainedHead.isEmpty = true then bytes
+                   else state.decoder.retainedHead ++ bytes) = resolution
+                cases resolution with
+                | error error => simp [stopWith, requestWrites]
+                | incomplete retained =>
+                    dsimp only
+                    exact requestWrites_applyOutcome state
+                      (.needMore { state.decoder with retainedHead := retained })
+                | finalHead head rest =>
+                    dsimp only
+                    by_cases h101 : (head.status.code == 101) = true
+                    · rw [ite_eq_left h101]
+                      by_cases hclean : ((headerValues head.headers "content-length").isEmpty &&
+                          (headerValues head.headers "transfer-encoding").isEmpty) = true
+                      · rw [ite_eq_left hclean]
+                        simp [switchTo, requestWrites]
+                      · rw [ite_eq_right hclean]
+                        simp [stopWith, requestWrites]
+                    · rw [ite_eq_right h101]
+                      exact requestWrites_applyOutcome state
+                        (Decoder.stepResolvedHead state.limits state.decoder head rest)
+            | _ =>
                 dsimp only
                 cases hstep : Decoder.step state.limits state.decoder bytes with
                 | terminal trailers =>
@@ -908,24 +1182,174 @@ theorem retained_state_is_bounded (limits : Limits) (request : Request) :
         | received bytes =>
             simp only [step, hm]
             unfold receivedStep
-            generalize hswitch : headSwitch? state bytes = decision
-            cases decision with
-            | some found =>
-                cases found with
-                | clean head prefetched =>
-                    simp only [switchTransition, switchTo]
-                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                    · simp
-                    · simpa using hcount
-                    · intro header hmem
-                      exact hfield header (by simpa using hmem)
-                | refused head =>
-                    simp only [switchTransition, stopWith]
-                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                    · simpa using hret
-                    · simpa using hcount
-                    · simpa using hfield
-            | none =>
+            cases hphase : state.decoder.phase with
+            | head =>
+                dsimp only
+                generalize hres : Decoder.resolveHead state.limits state.decoder.method
+                  (if state.decoder.retainedHead.isEmpty = true then bytes
+                   else state.decoder.retainedHead ++ bytes) = resolution
+                cases resolution with
+                | error error =>
+                    exact retainedStateWithin_stopWith limits state hsame (.wire error)
+                | incomplete retained =>
+                    let next : DecoderState := { state.decoder with retainedHead := retained }
+                    have hstepHead : Decoder.stepHead state.limits state.decoder bytes =
+                        .needMore { state.decoder with retainedHead := retained } := by
+                      unfold Decoder.stepHead
+                      dsimp only
+                      rw [← retained_append_input state.decoder bytes]
+                      rw [hres]
+                    have hstep : Decoder.step state.limits state.decoder bytes =
+                        Decoder.stepHead state.limits state.decoder bytes := by
+                      unfold Decoder.step
+                      rw [hphase]
+                    have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
+                      have hbound := step_preserves_head_bound state.limits state.decoder bytes
+                        (by simpa [hlim] using hret)
+                      rw [hstep, hstepHead] at hbound
+                      simpa only [DecodeOutcome.nextState?, next] using hbound
+                    have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
+                      rwa [hlim] at hb
+                    dsimp only [applyOutcome, adopt]
+                    generalize href : trailerRefusal state.limits state.decoder.trailers = refusal
+                    cases refusal with
+                    | some error =>
+                        exact retainedStateWithin_stopWith limits state hsame (.wire error)
+                    | none =>
+                        simp only [hphase, hhead]
+                        exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hcount hfield
+                | finalHead head rest =>
+                    dsimp only
+                    by_cases h101 : (head.status.code == 101) = true
+                    · rw [ite_eq_left h101]
+                      by_cases hclean : ((headerValues head.headers "content-length").isEmpty &&
+                          (headerValues head.headers "transfer-encoding").isEmpty) = true
+                      · rw [ite_eq_left hclean]
+                        exact retainedStateWithin_switchTo limits state hsame head rest
+                      · rw [ite_eq_right hclean]
+                        exact retainedStateWithin_stopWith limits state hsame
+                          (.wire .unsupportedProtocolSwitch)
+                    · rw [ite_eq_right h101]
+                      generalize hstep : Decoder.stepResolvedHead state.limits state.decoder
+                        head rest = outcome
+                      cases outcome with
+                      | terminal trailers =>
+                          dsimp only [applyOutcome, finish, completeWith, stopWith]
+                          generalize href : trailerRefusal state.limits trailers = refusal
+                          cases refusal with
+                          | some error =>
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · simpa using hret
+                              · simpa using hcount
+                              · simpa using hfield
+                          | none =>
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · simpa using hret
+                              · have hc := trailerRefusal_none_count state.limits trailers href
+                                simpa [hlim] using hc
+                              · have hf := trailerRefusal_none_field state.limits trailers href
+                                intro header hmem
+                                have := hf header hmem
+                                simpa [hlim] using this
+                      | error error =>
+                          dsimp only [applyOutcome, stopWith]
+                          refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                          · simpa using hret
+                          · simpa using hcount
+                          · simpa using hfield
+                      | needMore next =>
+                          dsimp only [applyOutcome, adopt, completeWith, stopWith]
+                          have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
+                            have hbound := stepResolvedHead_preserves_bound state.limits
+                              state.decoder head rest
+                            rw [hstep] at hbound
+                            simpa only [DecodeOutcome.nextState?] using hbound
+                          have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
+                            rwa [hlim] at hb
+                          generalize href : trailerRefusal state.limits next.trailers = refusal
+                          cases refusal with
+                          | some error =>
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · simpa using hret
+                              · simpa using hcount
+                              · simpa using hfield
+                          | none =>
+                              have hc : next.trailers.size ≤ limits.maxHeaderFields := by
+                                have := trailerRefusal_none_count state.limits next.trailers href
+                                rwa [hlim] at this
+                              have hf : ∀ header ∈ next.trailers,
+                                  fieldOctets header ≤ limits.maxHeadBytes := by
+                                intro header hmem
+                                have := trailerRefusal_none_field state.limits next.trailers
+                                  href header hmem
+                                rwa [hlim] at this
+                              generalize hh : next.head? = headOpt
+                              cases headOpt with
+                              | none =>
+                                  by_cases hp : next.phase = .complete
+                                  · simp only [hp, drain_complete state.limits next hp]
+                                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                                    · exact hb'
+                                    · exact hc
+                                    · exact hf
+                                  · simp only [hp]
+                                    exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                              | some head =>
+                                  by_cases hp : next.phase = .complete
+                                  · simp only [hp, drain_complete state.limits next hp]
+                                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                                    · exact hb'
+                                    · exact hc
+                                    · exact hf
+                                  · simp only [hp]
+                                    exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                      | data dataBytes next =>
+                          dsimp only [applyOutcome, adopt, completeWith, stopWith]
+                          have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
+                            have hbound := stepResolvedHead_preserves_bound state.limits
+                              state.decoder head rest
+                            rw [hstep] at hbound
+                            simpa only [DecodeOutcome.nextState?] using hbound
+                          have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
+                            rwa [hlim] at hb
+                          generalize href : trailerRefusal state.limits next.trailers = refusal
+                          cases refusal with
+                          | some error =>
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · simpa using hret
+                              · simpa using hcount
+                              · simpa using hfield
+                          | none =>
+                              have hc : next.trailers.size ≤ limits.maxHeaderFields := by
+                                have := trailerRefusal_none_count state.limits next.trailers href
+                                rwa [hlim] at this
+                              have hf : ∀ header ∈ next.trailers,
+                                  fieldOctets header ≤ limits.maxHeadBytes := by
+                                intro header hmem
+                                have := trailerRefusal_none_field state.limits next.trailers
+                                  href header hmem
+                                rwa [hlim] at this
+                              generalize hh : next.head? = headOpt
+                              cases headOpt with
+                              | none =>
+                                  by_cases hp : next.phase = .complete
+                                  · simp only [hp, drain_complete state.limits next hp]
+                                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                                    · exact hb'
+                                    · exact hc
+                                    · exact hf
+                                  · simp only [hp]
+                                    exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                              | some head =>
+                                  by_cases hp : next.phase = .complete
+                                  · simp only [hp, drain_complete state.limits next hp]
+                                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                                    · exact hb'
+                                    · exact hc
+                                    · exact hf
+                                  · simp only [hp]
+                                    exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+            | _ =>
                 dsimp only
                 generalize hstep : Decoder.step state.limits state.decoder bytes = outcome
                 cases outcome with

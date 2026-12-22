@@ -1016,12 +1016,14 @@ private structure HeadPassState where
   headers : Array Header := #[]
   fieldCount : Nat := 0
 
-/-- What one head pass found: the head end when a terminator (or a known head bound) was reached,
-whether a bare LF occurred in the scanned head, and the deferred line observations. -/
-private structure HeadScan where
-  headEnd? : Option Nat := none
-  bareLf : Bool := false
-  pass : HeadPassState := {}
+/-- What one head pass found: the terminator's head end (when discovered), its bounds relative to
+the scan start, whether a bare LF occurred in the scanned head, and the deferred line
+observations. -/
+private structure HeadScan (bytes : ByteArray) (start : Nat) where
+  headEnd? : Option Nat
+  headEndBounds : ∀ n, headEnd? = some n → start < n ∧ n ≤ bytes.size
+  bareLf : Bool
+  pass : HeadPassState
 
 /-- Parse one head line range `[start, stop)` from the pass's byte offsets and fold the result
 into the deferred pass state. The first line is the status line and every later line is a field
@@ -1062,44 +1064,58 @@ private def finishHeadPass (limits : Limits) (st : HeadPassState) :
         | none => .ok { version := version, status := status, headers := st.headers }
       | none => .error (.malformedStatusLine "a response head has no status line")
 
-/-- One left-to-right pass over `[i, limit)` of `bytes`, or over all of `bytes` up to `stop` in
-the bounded case. It finds CRLF line ends, the terminating CRLFCRLF when `discover` is true,
-bare LF bytes, and parses each completed line range as it is found, deferring errors for
-precedence. In the bounded case the final segment after the last CRLF is parsed too and the head
-end is reported as `limit + 4`, matching a validated terminating CRLFCRLF. -/
+/-- One left-to-right pass over `[i, limit)` of `bytes`. It finds CRLF line ends, the terminating
+CRLFCRLF when `discover` is true, bare LF bytes, and parses each completed line range as it is
+found, deferring errors for precedence. In the bounded case the caller has already validated the
+terminating CRLFCRLF, so the final segment after the last CRLF is parsed and no terminator head
+end is reported. -/
 private def scanPassFrom (limits : Limits) (bytes : ByteArray)
-    (limit : Nat) (hlimit : limit ≤ bytes.size) (discover : Bool)
+    (limit : Nat) (hlimit : limit ≤ bytes.size) (discover : Bool) (scanStart : Nat)
     (i lineStart : Nat) (bareLf : Bool) (st : HeadPassState)
-    (hi : i ≤ limit) (hlineStart : lineStart ≤ i) : HeadScan :=
+    (hi : i ≤ limit) (hlineStart : lineStart ≤ i) (hscanI : scanStart ≤ i) :
+    HeadScan bytes scanStart :=
   if hlt : i < limit then
     let b := bytes.get! i
-    let bareLf' := bareLf || (b == 10 && (i == 0 || bytes.get! (i - 1) != 13))
+    let bareLf' := bareLf || (b == 10 && (i == scanStart || bytes.get! (i - 1) != 13))
     if hcrlf : (b == 13) = true ∧ i + 1 < limit ∧ (bytes.get! (i + 1) == 10) = true then
       have hstop : i ≤ bytes.size := by omega
       let st' := processHeadLine limits bytes lineStart i hstop hlineStart st
       if hterm : discover = true ∧ i + 3 < bytes.size
           ∧ (bytes.get! (i + 2) == 13) = true ∧ (bytes.get! (i + 3) == 10) = true then
-        { headEnd? := some (i + 4), bareLf := bareLf', pass := st' }
+        { headEnd? := some (i + 4)
+          headEndBounds := by
+            intro n hn
+            simp only [Option.some.injEq] at hn
+            subst hn
+            constructor <;> omega
+          bareLf := bareLf'
+          pass := st' }
       else
-        scanPassFrom limits bytes limit hlimit discover (i + 2) (i + 2) bareLf' st'
-          (by omega) (Nat.le_refl _)
+        scanPassFrom limits bytes limit hlimit discover scanStart (i + 2) (i + 2) bareLf' st'
+          (by omega) (Nat.le_refl _) (by omega)
     else
-      scanPassFrom limits bytes limit hlimit discover (i + 1) lineStart bareLf' st
-        (by omega) (by omega)
+      scanPassFrom limits bytes limit hlimit discover scanStart (i + 1) lineStart bareLf' st
+        (by omega) (by omega) (by omega)
   else
     if discover then
-      { headEnd? := none, bareLf := bareLf, pass := st }
+      { headEnd? := none
+        headEndBounds := by intro n hn; cases hn
+        bareLf := bareLf
+        pass := st }
     else
       have hlineFinal : lineStart ≤ limit := by omega
       let st' := processHeadLine limits bytes lineStart limit hlimit hlineFinal st
-      { headEnd? := some (limit + 4), bareLf := bareLf, pass := st' }
+      { headEnd? := none
+        headEndBounds := by intro n hn; cases hn
+        bareLf := bareLf
+        pass := st' }
 termination_by limit - i
 decreasing_by all_goals omega
 
 /-- Run the shared discover pass over the whole input. -/
-private def scanHeadScan (limits : Limits) (bytes : ByteArray) : HeadScan :=
-  scanPassFrom limits bytes bytes.size (Nat.le_refl _) true 0 0 false {} (Nat.zero_le bytes.size)
-    (Nat.le_refl 0)
+private def scanHeadScan (limits : Limits) (bytes : ByteArray) : HeadScan bytes 0 :=
+  scanPassFrom limits bytes bytes.size (Nat.le_refl _) true 0 0 0 false {}
+    (Nat.zero_le bytes.size) (Nat.le_refl 0) (Nat.le_refl 0)
 
 /-- Parse one complete head block: the status line, the field lines, and the terminating empty
 line. The block must end with CRLFCRLF. -/
@@ -1110,8 +1126,8 @@ def parseHeadBlock (limits : Limits) (block : ByteArray) : Except WireError Resp
       && block.get! (block.size - 2) == 13 && block.get! (block.size - 1) == 10) then
     throw (.malformedHead "a response head does not end with CRLFCRLF")
   let prefixEnd := block.size - 4
-  let scan := scanPassFrom limits block prefixEnd (Nat.sub_le block.size 4) false
-    0 0 false {} (Nat.zero_le prefixEnd) (Nat.le_refl 0)
+  let scan := scanPassFrom limits block prefixEnd (Nat.sub_le block.size 4) false 0
+    0 0 false {} (Nat.zero_le prefixEnd) (Nat.le_refl 0) (Nat.le_refl 0)
   finishHeadPass limits scan.pass
 
 /-! ## Body framing -/
@@ -1208,6 +1224,18 @@ inductive HeadProgress where
   /-- The input ended inside the head; `retained` is what has arrived. -/
   | incomplete (retained : ByteArray)
 
+/-- What resolving the final response head from a byte stream found. `finalHead` returns a
+syntactically valid final head and the bytes after it. A syntactically valid `101` is returned as
+a final head without framing validation so the caller applies switch policy; other informational
+heads are validated with `framingFor` and skipped before resolution continues. -/
+inductive HeadResolution where
+  /-- The head scan or an interim head's framing validation failed. -/
+  | error (error : WireError)
+  /-- Input ended inside the final head; `retained` is its exact unfinished tail. -/
+  | incomplete (retained : ByteArray)
+  /-- The final response head and the exact bytes after its terminator. -/
+  | finalHead (head : ResponseHead) (rest : ByteArray)
+
 /-- Recognize one head in `bytes` through the shared single-pass scanner: one left-to-right byte
 pass finds the terminator, bare LF, and every line range and parses each line range from its
 offsets with deferred precedence. The terminator size cap, bare-LF check, and parse errors are
@@ -1215,7 +1243,7 @@ applied after the pass in their exact precedence order; no full-head copy is tak
 accepted path, only the remainder after the head. -/
 def scanHead (limits : Limits) (bytes : ByteArray) : Except WireError HeadProgress :=
   match scanHeadScan limits bytes with
-  | { headEnd?, bareLf, pass } =>
+  | ⟨headEnd?, _, bareLf, pass⟩ =>
     match headEnd? with
     | some headEnd =>
       if headEnd > limits.maxHeadBytes then
@@ -1236,31 +1264,6 @@ def scanHead (limits : Limits) (bytes : ByteArray) : Except WireError HeadProgre
         .error .bareLf
       else
         .ok (.incomplete bytes)
-
-/-- The offset in `bytes` where the final response head starts. Every complete informational
-head before it is validated and skipped: its framing is checked, and `101 Switching Protocols` is
-refused through `framingFor`, so an interim head is never scanned as the response. The offset
-returned for an unfinished tail is the start of the final head's incomplete prefix, which is the
-only bytes a continuation may retain. -/
-private def finalHeadStart (limits : Limits) (method : Method) (bytes : ByteArray) :
-    Except WireError Nat := Id.run do
-  let mut start := 0
-  while true do
-    match findHeadEnd bytes start with
-    | none => return .ok start
-    | some idx =>
-      match scanHead limits (bytes.extract start (idx + 4)) with
-      | .error e => return .error e
-      | .ok (.incomplete _) => return .ok start
-      | .ok (.complete head _) =>
-        match framingFor method head.status head.headers with
-        | .error e => return .error e
-        | .ok _ =>
-          if head.status.isInformational then
-            start := idx + 4
-          else
-            return .ok start
-  return .error (.malformedFraming "the head scan stopped without a result")
 
 /-! ## Decoder state and outcomes -/
 
@@ -1490,6 +1493,119 @@ def stepChunked (limits : Limits) (state : DecoderState) (input : ByteArray) : D
       let next := { base with phase := phase, retainedHead := retained, trailers := trailers }
       if data.size == 0 then .needMore next else .data data next
 
+/-- The resolution result with a proof that an incomplete tail stays within `maxHeadBytes`. -/
+private structure ResolveResult (limits : Limits) where
+  resolution : HeadResolution
+  incompleteBound : ∀ retained, resolution = .incomplete retained →
+    retained.size ≤ limits.maxHeadBytes
+
+/-- Resolve the final head starting at byte offset `start`, through the shared single-pass head
+scanner. Each head uses its own `maxHeadBytes` and bare-LF checks; up to the first complete head
+the cap/bare-LF/parse errors keep `scanHead`'s precedence. A syntactically valid `101` is returned
+as `finalHead` without framing validation; any other informational head is validated with
+`framingFor` before skipping; a non-informational head is returned as `finalHead`; an unfinished
+final tail is returned as exact retained bytes. -/
+private def resolveHeadFrom (limits : Limits) (method : Method) (bytes : ByteArray)
+    (start : Nat) (hstart : start ≤ bytes.size) : ResolveResult limits :=
+  let scan := scanPassFrom limits bytes bytes.size (Nat.le_refl bytes.size) true start
+    start start false {} hstart (Nat.le_refl start) (Nat.le_refl start)
+  match scan with
+  | ⟨headEnd?, headEndBounds, bareLf, pass⟩ =>
+    match headEnd? with
+    | some headEnd =>
+      have hbounds := headEndBounds headEnd rfl
+      have hheadEndLe : headEnd ≤ bytes.size := hbounds.2
+      if headEnd - start > limits.maxHeadBytes then
+        { resolution := .error (.headTooLarge limits.maxHeadBytes)
+          incompleteBound := by intro retained h; cases h }
+      else if bareLf then
+        { resolution := .error .bareLf
+          incompleteBound := by intro retained h; cases h }
+      else
+        match finishHeadPass limits pass with
+        | .error e =>
+          { resolution := .error e
+            incompleteBound := by intro retained h; cases h }
+        | .ok head =>
+          if head.status.code == 101 then
+            let rest := if headEnd == bytes.size then ByteArray.empty
+              else bytes.extract headEnd bytes.size
+            { resolution := .finalHead head rest
+              incompleteBound := by intro retained h; cases h }
+          else if head.status.isInformational then
+            match framingFor method head.status head.headers with
+            | .error e =>
+              { resolution := .error e
+                incompleteBound := by intro retained h; cases h }
+            | .ok _ => resolveHeadFrom limits method bytes headEnd hheadEndLe
+          else
+            let rest := if headEnd == bytes.size then ByteArray.empty
+              else bytes.extract headEnd bytes.size
+            { resolution := .finalHead head rest
+              incompleteBound := by intro retained h; cases h }
+    | none =>
+      if hcap : bytes.size - start > limits.maxHeadBytes then
+        { resolution := .error (.headTooLarge limits.maxHeadBytes)
+          incompleteBound := by intro retained h; cases h }
+      else if bareLf then
+        { resolution := .error .bareLf
+          incompleteBound := by intro retained h; cases h }
+      else
+        let retained := if start = 0 then bytes else bytes.extract start bytes.size
+        { resolution := .incomplete retained
+          incompleteBound := by
+            intro other hother
+            simp only [HeadResolution.incomplete.injEq] at hother
+            subst hother
+            by_cases h0 : start = 0
+            · simp only [retained]
+              rw [ite_eq_left h0]
+              omega
+            · simp only [retained]
+              rw [ite_eq_right h0]
+              rw [ByteArray.size_extract]
+              rw [Nat.min_self]
+              omega }
+termination_by bytes.size - start
+decreasing_by omega
+
+/-- Resolve the final response head from `bytes` through one pass per head, returning the final
+head and its exact remainder, the exact unfinished tail, or a typed error. -/
+def resolveHead (limits : Limits) (method : Method) (bytes : ByteArray) : HeadResolution :=
+  (resolveHeadFrom limits method bytes 0 (Nat.zero_le bytes.size)).resolution
+
+/-- An unresolved final tail returned by `resolveHead` is within the configured head cap. -/
+private theorem resolveHead_incomplete_bound (limits : Limits) (method : Method)
+    (bytes retained : ByteArray)
+    (hr : resolveHead limits method bytes = .incomplete retained) :
+    retained.size ≤ limits.maxHeadBytes := by
+  unfold resolveHead at hr
+  exact (resolveHeadFrom limits method bytes 0 (Nat.zero_le bytes.size)).incompleteBound retained hr
+
+/-- Apply the body transition for an already-parsed final head and its exact remainder, without
+re-parsing the head. The head's framing is validated here, so a public decoder still refuses
+`101` through `framingFor`. -/
+def stepResolvedHead (limits : Limits) (state : DecoderState) (head : ResponseHead)
+    (rest : ByteArray) : DecodeOutcome :=
+  let next := { state with retainedHead := .empty, head? := some head }
+  match framingFor state.method head.status head.headers with
+  | .error e => .error e
+  | .ok framing =>
+    match framing with
+    | .noBody =>
+      if rest.size == 0 then
+        .data .empty { next with phase := .complete }
+      else
+        .error (.trailingBytes rest.size)
+    | .fixed 0 =>
+      if rest.size == 0 then
+        .data .empty { next with phase := .complete }
+      else
+        .error (.trailingBytes rest.size)
+    | .fixed n => stepFixed { next with phase := .fixed n } n rest
+    | .chunked => stepChunked limits { next with phase := .chunkSize, trailers := #[] } rest
+    | .untilClose => stepUntilClose next rest
+
 /-- Read the final response head, then choose the body framing and read whatever body bytes the
 same input carries. Complete informational heads before the final one — 100 through 199, except
 `101 Switching Protocols`, which is refused — are validated and discarded: they are not exposed
@@ -1498,32 +1614,11 @@ that completes in this transition is delivered on the successor state of the ret
 `.needMore` or `.data`, never on `.terminal`, so the caller always sees it. -/
 def stepHead (limits : Limits) (state : DecoderState) (input : ByteArray) : DecodeOutcome :=
   let bytes := state.retainedHead ++ input
-  match finalHeadStart limits state.method bytes with
+  match resolveHead limits state.method bytes with
   | .error e => .error e
-  | .ok start =>
-    match scanHead limits (bytes.extract start bytes.size) with
-    | .error e => .error e
-    | .ok (.incomplete retained) =>
-      .needMore { state with retainedHead := retained }
-    | .ok (.complete head rest) =>
-      let next := { state with retainedHead := .empty, head? := some head }
-      match framingFor state.method head.status head.headers with
-      | .error e => .error e
-      | .ok framing =>
-        match framing with
-        | .noBody =>
-          if rest.size == 0 then
-            .data .empty { next with phase := .complete }
-          else
-            .error (.trailingBytes rest.size)
-        | .fixed 0 =>
-          if rest.size == 0 then
-            .data .empty { next with phase := .complete }
-          else
-            .error (.trailingBytes rest.size)
-        | .fixed n => stepFixed { next with phase := .fixed n } n rest
-        | .chunked => stepChunked limits { next with phase := .chunkSize, trailers := #[] } rest
-        | .untilClose => stepUntilClose next rest
+  | .incomplete retained =>
+    .needMore { state with retainedHead := retained }
+  | .finalHead head rest => stepResolvedHead limits state head rest
 
 /-- The decoder's one transition. A terminal state returns `.terminal #[]` for empty input and
 refuses any later byte as trailing. A `.complete` state reports its trailer section once; bytes
@@ -1736,7 +1831,7 @@ private theorem scanHead_incomplete_bound (limits : Limits) (bytes retained : By
     retained.size ≤ limits.maxHeadBytes := by
   unfold scanHead at hr
   cases hf : scanHeadScan limits bytes with
-  | mk headEnd? bareLf pass =>
+  | mk headEnd? _ bareLf pass =>
     cases headEnd? with
     | some headEnd =>
         rw [hf] at hr
@@ -1856,6 +1951,58 @@ private theorem stepChunked_preserves_bound (limits : Limits) (state : DecoderSt
           simp only [DecodeOutcome.nextState?]
           omega
 
+/-- A resolved-head body step retains no head bytes except what its body transition keeps within
+the cap (chunked/trailer bounds). -/
+private theorem stepResolvedHead_preserves_bound (limits : Limits) (state : DecoderState)
+    (head : ResponseHead) (rest : ByteArray) :
+    (match (Decoder.stepResolvedHead limits state head rest).nextState? with
+     | none => True
+     | some next => next.retainedHead.size ≤ limits.maxHeadBytes) := by
+  unfold Decoder.stepResolvedHead
+  dsimp only
+  cases hf : framingFor state.method head.status head.headers with
+  | error e =>
+      dsimp only
+      simp only [DecodeOutcome.nextState?]
+  | ok framing =>
+      cases framing with
+      | noBody =>
+          dsimp only
+          by_cases hr : (rest.size == 0) = true
+          · rw [ite_eq_left hr]
+            simp only [DecodeOutcome.nextState?]
+            simp
+          · rw [ite_eq_right hr]
+            simp only [DecodeOutcome.nextState?]
+      | fixed n =>
+          cases n with
+          | zero =>
+              dsimp only
+              by_cases hr : (rest.size == 0) = true
+              · rw [ite_eq_left hr]
+                simp only [DecodeOutcome.nextState?]
+                simp
+              · rw [ite_eq_right hr]
+                simp only [DecodeOutcome.nextState?]
+          | succ k =>
+              dsimp only
+              exact stepFixed_preserves_bound limits
+                { method := state.method, phase := DecoderPhase.fixed (Nat.succ k),
+                  retainedHead := ByteArray.empty, head? := some head,
+                  trailers := state.trailers } (Nat.succ k) rest (by simp)
+      | chunked =>
+          dsimp only
+          exact stepChunked_preserves_bound limits
+            { method := state.method, phase := DecoderPhase.chunkSize,
+              retainedHead := ByteArray.empty, head? := some head,
+              trailers := #[] } rest
+      | untilClose =>
+          dsimp only
+          exact stepUntilClose_preserves_bound limits
+            { method := state.method, phase := state.phase,
+              retainedHead := ByteArray.empty, head? := some head,
+              trailers := state.trailers } rest
+
 /-- A head step either keeps the incomplete head within the cap or hands the body to framing
 whose successors retain no head bytes. -/
 private theorem stepHead_preserves_bound (limits : Limits) (state : DecoderState)
@@ -1865,70 +2012,19 @@ private theorem stepHead_preserves_bound (limits : Limits) (state : DecoderState
      | some next => next.retainedHead.size ≤ limits.maxHeadBytes) := by
   unfold Decoder.stepHead
   dsimp only
-  cases hstart : finalHeadStart limits state.method (state.retainedHead ++ input) with
+  cases hres : Decoder.resolveHead limits state.method (state.retainedHead ++ input) with
   | error e =>
       dsimp only
       simp only [DecodeOutcome.nextState?]
-  | ok start =>
+  | incomplete retained =>
       dsimp only
-      cases hs : scanHead limits ((state.retainedHead ++ input).extract start
-          (state.retainedHead ++ input).size) with
-      | error e =>
-          dsimp only
-          simp only [DecodeOutcome.nextState?]
-      | ok prog =>
-          cases prog with
-          | incomplete retained =>
-              dsimp only
-              have hb := scanHead_incomplete_bound limits
-                ((state.retainedHead ++ input).extract start
-                  (state.retainedHead ++ input).size) retained hs
-              simp only [DecodeOutcome.nextState?]
-              simpa using hb
-          | complete head rest =>
-              dsimp only
-              cases hf : framingFor state.method head.status head.headers with
-              | error e =>
-                  dsimp only
-                  simp only [DecodeOutcome.nextState?]
-              | ok framing =>
-                  cases framing with
-                  | noBody =>
-                      dsimp only
-                      by_cases hr : (rest.size == 0) = true
-                      · rw [ite_eq_left hr]
-                        simp only [DecodeOutcome.nextState?]
-                        simp
-                      · rw [ite_eq_right hr]
-                        simp only [DecodeOutcome.nextState?]
-                  | fixed n =>
-                      cases n with
-                      | zero =>
-                          dsimp only
-                          by_cases hr : (rest.size == 0) = true
-                          · rw [ite_eq_left hr]
-                            simp only [DecodeOutcome.nextState?]
-                            simp
-                          · rw [ite_eq_right hr]
-                            simp only [DecodeOutcome.nextState?]
-                      | succ k =>
-                          dsimp only
-                          exact stepFixed_preserves_bound limits
-                            { method := state.method, phase := DecoderPhase.fixed (Nat.succ k),
-                              retainedHead := ByteArray.empty, head? := some head,
-                              trailers := state.trailers } (Nat.succ k) rest (by simp)
-                  | chunked =>
-                      dsimp only
-                      exact stepChunked_preserves_bound limits
-                        { method := state.method, phase := DecoderPhase.chunkSize,
-                          retainedHead := ByteArray.empty, head? := some head,
-                          trailers := #[] } rest
-                  | untilClose =>
-                      dsimp only
-                      exact stepUntilClose_preserves_bound limits
-                        { method := state.method, phase := state.phase,
-                          retainedHead := ByteArray.empty, head? := some head,
-                          trailers := state.trailers } rest
+      have hb := Decoder.resolveHead_incomplete_bound limits state.method
+        (state.retainedHead ++ input) retained hres
+      simp only [DecodeOutcome.nextState?]
+      simpa using hb
+  | finalHead head rest =>
+      dsimp only
+      exact stepResolvedHead_preserves_bound limits state head rest
 
 /-- An incremental transition never retains more head octets than the caller-configured cap;
 excess input becomes a typed size-limit error rather than retained memory.
