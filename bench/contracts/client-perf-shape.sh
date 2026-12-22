@@ -2510,7 +2510,7 @@ run_selection() {
 
 # Two-round alternation on both hyper-multi arms covers every H1/H2 workload,
 # both sweeps, handshake concurrency=4, and headroom pairing for non-backpressure rows.
-run_selection hyper-multi-2round 2 0.1 0.3 300 \
+run_selection hyper-multi-2round 2 0.1 0.3 600 \
   'hyper-h1-multi,hyper-h2-multi' 'bodyless,small,upload,streaming,duplex,subscription,handshake'
 
 # Lean non-std arms: non-backpressure workloads excluding duplex on both
@@ -2518,10 +2518,10 @@ run_selection hyper-multi-2round 2 0.1 0.3 300 \
 run_selection lean-a 1 0.1 0.3 600 \
   'lean-client-n1,lean-client-n2,lean-client-n4' \
   'bodyless,small,upload,streaming,subscription,handshake'
-run_selection lean-n8 1 0.1 0.3 300 \
+run_selection lean-n8 1 0.1 0.3 600 \
   'lean-client-n8' \
   'bodyless,small,upload,streaming,subscription,handshake'
-run_selection lean-b 1 0.1 0.3 300 \
+run_selection lean-b 1 0.1 0.3 600 \
   'lean-standalone,lean-originpool' \
   'bodyless,small,upload,streaming,subscription,handshake'
 # Lean H2 duplex rows on the stable arms (issue #211); n4/n8 duplex remain
@@ -2532,13 +2532,13 @@ run_selection lean-duplex 1 0.1 0.3 120 \
 
 # TransportStd and Node/hyper single-runtime anchors: std H1-only subset plus
 # Node H1/H2, hyper single H1/H2 with protocol applicability.
-run_selection anchors 1 0.1 0.3 300 \
+run_selection anchors 1 0.1 0.3 600 \
   'std-standalone,node-h1,node-h2,hyper-h1-single,hyper-h2-single' \
   'bodyless,small,upload,streaming,duplex,subscription,handshake'
 
 # Backpressure needs a wider measured window (H1 full 256 KiB body, H2
 # 96 KiB prefix+cancel) for every arm's applicable H1/H2 shape.
-run_selection backpressure 1 0.1 0.3 240 \
+run_selection backpressure 1 0.1 0.3 600 \
   'lean-client-n1,lean-client-n2,lean-client-n4,lean-client-n8,lean-standalone,lean-originpool,std-standalone,node-h1,node-h2,hyper-h1-single,hyper-h1-multi,hyper-h2-single,hyper-h2-multi' \
   'backpressure'
 
