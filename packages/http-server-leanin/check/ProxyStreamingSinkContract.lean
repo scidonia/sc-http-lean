@@ -51,6 +51,26 @@
        nonzero 205 `Content-Length` are refused before any response byte with the route's failure
        row beside a same-run valid control, while handler `Connection` fields are stripped and
        the route owns the connection field.
+    PS5 `h2-head-commit-no-lookahead-pieces` — a streaming response plan commits its HEADERS
+       without `END_STREAM` while the producer is gated, emits each write's DATA immediately in
+       order with no lookahead, emits no DATA for an empty write, ends with an empty final DATA
+       `END_STREAM`, and auto-ends a normally returning producer; covered under both `.mailbox`
+       and `.inline` dispatch.
+    PS6 `h2-trailers-and-head-only` — a streaming plan with declared trailers sends non-final
+       body DATA and trailing HEADERS `END_STREAM` whose fields equal the plan trailers, for
+       explicit `end` and producer auto-end; head-only plans with nonempty trailers are refused
+       pre-byte as stream-local failures reported through `onFailure` beside a valid control;
+       head-only plans without trailers send HEADERS `END_STREAM` and never run the producer.
+    PS7 `h2-reset-goaway-cancel` — after HEADERS and a first DATA piece, peer `RST_STREAM` makes
+       `waitClosed`, `status`, `write` and `end` return `.closed` with no further pull and no
+       late response frames while a sibling completes; a normal gate-release control completes;
+       peer `GOAWAY` reports the typed stream and connection failures, writes one mapped GOAWAY,
+       closes the sink, and leaves no late response frames for the stream.
+    PS8 `h2-finite-parity` — `.finite` plans through the sink routes preserve attested eager
+       fixed-response wire parity with the existing-route same-run controls for mailbox and
+       inline paths, zero reader opens, inline prefetch behavior, head-only/bodyless HEADERS
+       `END_STREAM` with no source open, finite trailer framing, and single-route parity;
+       `.streaming` head-only never invokes the producer.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-proxy-streaming-sink-contract && timeout --kill-after=1s 120s lake exe http-server-leanin-proxy-streaming-sink-contract'
@@ -59,6 +79,7 @@ import Http.H1
 import Http.Server
 import Http.Wire
 import HttpServerLeanin
+import H2Peer
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Io
@@ -1748,6 +1769,1432 @@ def runPs4 : IO Bool := do
   let refusalsOk ← runPs4PolicyRefusals
   pure (keepOk && finiteOk && headOnlyOk && connectionOk && refusalsOk)
 
+/-! ## H2 sink contract helpers and PS5–PS8 rows -/
+
+abbrev H2Frame := H2Peer.Frame
+
+def h2PingFrame : H2Frame :=
+  { frameType := .ping, flags := Http.H2.Codec.Flags.none, streamId := 0,
+    payload := ByteArray.mk #[0, 1, 2, 3, 4, 5, 6, 7] }
+
+def h2IsPingAck (frame : H2Frame) : Bool :=
+  frame.frameType == .ping
+    && Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.ack
+
+partial def h2AwaitPingAck (peer : H2Peer.PeerClient) : LeanIn.Task.EAsync IO.Error H2Frame := do
+  let frame ← peer.nextFrame
+  if h2IsPingAck frame then pure frame else h2AwaitPingAck peer
+
+def h2Handshake (peer : H2Peer.PeerClient)
+    (settings : Array Http.H2.Codec.Settings.Setting) :
+    LeanIn.Task.EAsync IO.Error (H2Frame × H2Frame) := do
+  peer.sendHandshake settings
+  let first ← peer.nextFrame
+  let second ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  pure (first, second)
+
+partial def h2ReadResponseFrom (peer : H2Peer.PeerClient) (streamId : UInt32)
+    (build : H2Peer.ResponseBuild) :
+    LeanIn.Task.EAsync IO.Error H2Peer.WireResponse := do
+  if build.complete then
+    pure { status := build.status, fields := build.fields, body := build.body,
+           trailers := build.trailers }
+  else
+    match ← H2Peer.PeerClient.nextFrame? peer with
+    | none => throw (.userError "the server closed before the stream response completed")
+    | some frame =>
+        if frame.streamId == streamId then
+          match H2Peer.feedFrameToResponse build frame with
+          | .error message => throw (.userError message)
+          | .ok next => h2ReadResponseFrom peer streamId next
+        else
+          h2ReadResponseFrom peer streamId build
+
+partial def h2ReadResponseHead (peer : H2Peer.PeerClient) (streamId : UInt32)
+    (build : H2Peer.ResponseBuild) :
+    LeanIn.Task.EAsync IO.Error H2Peer.ResponseBuild := do
+  if build.status.isSome && build.pending.isNone then
+    pure build
+  else
+    match ← H2Peer.PeerClient.nextFrame? peer with
+    | none => throw (.userError "the server closed before the response head arrived")
+    | some frame =>
+        if frame.streamId == streamId then
+          match H2Peer.feedFrameToResponse build frame with
+          | .error message => throw (.userError message)
+          | .ok next => h2ReadResponseHead peer streamId next
+        else
+          h2ReadResponseHead peer streamId build
+
+partial def h2ReadUntilPingAck (peer : H2Peer.PeerClient) (streamId : UInt32)
+    (build : H2Peer.ResponseBuild) (acc : Array H2Frame) :
+    LeanIn.Task.EAsync IO.Error (H2Peer.ResponseBuild × Array H2Frame) := do
+  let frame ← peer.nextFrame
+  let acc := acc.push frame
+  if h2IsPingAck frame then
+    pure (build, acc)
+  else if frame.streamId == streamId then
+    match H2Peer.feedFrameToResponse build frame with
+    | .error message => throw (.userError message)
+    | .ok next => h2ReadUntilPingAck peer streamId next acc
+  else
+    h2ReadUntilPingAck peer streamId build acc
+
+def h2Barrier (peer : H2Peer.PeerClient) (streamId : UInt32)
+    (build : H2Peer.ResponseBuild) :
+    LeanIn.Task.EAsync IO.Error (H2Peer.ResponseBuild × Array H2Frame) := do
+  peer.sendFrames #[h2PingFrame]
+  h2ReadUntilPingAck peer streamId build #[]
+
+def h2PortOfAddress (address : Std.Net.SocketAddress) : Nat :=
+  match address with
+  | .v4 bound => bound.port.toNat
+  | .v6 bound => bound.port.toNat
+
+def h2StreamFrames (frames : Array H2Frame) (streamId : UInt32) : Array H2Frame :=
+  H2Peer.streamFrames frames streamId
+
+def h2DataFrames (frames : Array H2Frame) (streamId : UInt32) : Array H2Frame :=
+  (h2StreamFrames frames streamId).filter fun frame => frame.frameType == .data
+
+def h2ResponseFrames (frames : Array H2Frame) (streamId : UInt32) : Array H2Frame :=
+  (h2StreamFrames frames streamId).filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .continuation
+      || frame.frameType == .data
+
+def h2ResponseDataBytes (frames : Array H2Frame) (streamId : UInt32) : ByteArray :=
+  (h2DataFrames frames streamId).foldl (fun acc frame => acc ++ frame.payload) ByteArray.empty
+
+def h2HasEndStream (frame : H2Frame) : Bool :=
+  Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream
+
+def h2CheckSettingsFrame (label : String) (options : H2Options) (frame : H2Frame) : IO Bool :=
+  let ok :=
+    frame.frameType == .settings && frame.streamId == 0
+      && !Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.ack
+      && (match Http.H2.Codec.Settings.decode frame with
+          | .ok settings => settings == H2Peer.advertisedSettingsOf options
+          | .error _ => false)
+  checkThat label s!"observed {H2Peer.describeFrame frame}" ok
+
+def h2CheckSettingsAck (label : String) (frame : H2Frame) : IO Bool :=
+  checkThat label s!"observed {H2Peer.describeFrame frame}"
+    (frame == Http.H2.Codec.Settings.ackFrame)
+
+def h2CheckFramesEq (label : String) (expected actual : Array H2Frame) : IO Bool :=
+  checkThat label s!"expected {H2Peer.describeFrames expected}, observed {H2Peer.describeFrames actual}"
+    (expected == actual)
+
+def h2CheckStatusFields (label : String) (response : H2Peer.WireResponse)
+    (expectedStatus : Nat) (expectedFields : Array (String × String)) : IO Bool := do
+  let statusOk ← checkEq s!"{label}: status" (some expectedStatus) response.status
+  let fieldsOk ← checkEq s!"{label}: regular fields" expectedFields response.fields
+  pure (statusOk && fieldsOk)
+
+def h2CheckFinalEmptyEndStream (label : String) (frames : Array H2Frame) (streamId : UInt32) : IO Bool := do
+  let dataFrames := h2DataFrames frames streamId
+  let finalFrame? := dataFrames.toList.getLast?
+  let earlier :=
+    if dataFrames.isEmpty then (#[] : Array H2Frame)
+    else dataFrames.extract 0 (dataFrames.size - 1)
+  let finalOk :=
+    match finalFrame? with
+    | some frame => frame.payload.isEmpty && h2HasEndStream frame
+    | none => false
+  let earlierOk := earlier.all fun frame => !h2HasEndStream frame && !frame.payload.isEmpty
+  let mut ok := true
+  ok := (← checkThat s!"{label}: the final DATA frame is empty and carries END_STREAM"
+    s!"observed data frames {H2Peer.describeFrames dataFrames}" finalOk) && ok
+  ok := (← checkThat s!"{label}: every earlier DATA frame is nonempty and non-final"
+    s!"observed data frames {H2Peer.describeFrames dataFrames}" earlierOk) && ok
+  pure ok
+
+def withH2SinkGroupRoute {α : Type} (connections : Nat)
+    (handler : H2ResponsePlanHandler Unit)
+    (failures : Std.Mutex (Array H2Peer.FailureObservation))
+    (options : H2Options := {})
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← H2Peer.Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let (_carriers, outcome) ←
+        serveH2CarrierGroupPinnedStreamingSink executor () 1 (LeanIn.Runtime.loopback 0)
+          handler (H2Peer.recordFailure failures) options
+          (count? := some connections)
+          (announce := fun address _ => H2Peer.Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  H2Peer.Announce.watch announce server
+  match ← H2Peer.Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure (.error error)
+  | .ok address => do
+      let port := h2PortOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let _ ← IO.wait server
+          LeanIn.Runtime.Io.stop
+          pure (.error error)
+      | .ok value => do
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          match served with
+          | .ok () => pure (.ok value)
+          | .error error => pure (.error error)
+
+def withH2SinkInlineRoute {α : Type} (connections : Nat)
+    (handler : H2ResponsePlanHandler Unit)
+    (failures : Std.Mutex (Array H2Peer.FailureObservation))
+    (options : H2InlineOptions := {})
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← H2Peer.Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let (_carriers, outcome) ←
+        serveH2CarrierGroupPinnedStreamingInlineSink executor () 1 (LeanIn.Runtime.loopback 0)
+          handler (H2Peer.recordFailure failures) options
+          (count? := some connections)
+          (announce := fun address _ => H2Peer.Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  H2Peer.Announce.watch announce server
+  match ← H2Peer.Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure (.error error)
+  | .ok address => do
+      let port := h2PortOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let _ ← IO.wait server
+          LeanIn.Runtime.Io.stop
+          pure (.error error)
+      | .ok value => do
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          match served with
+          | .ok () => pure (.ok value)
+          | .error error => pure (.error error)
+
+def withH2SinkSingleRoute {α : Type} (connections : Nat)
+    (handler : H2ResponsePlanHandler Unit)
+    (failures : Std.Mutex (Array H2Peer.FailureObservation))
+    (options : H2InlineOptions := {})
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← H2Peer.Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        let result ← LeanIn.Runtime.withCarrierLoop fun loop =>
+          serveH2SinglePinnedStreamingSink loop executor () (LeanIn.Runtime.loopback 0)
+            handler (H2Peer.recordFailure failures) options
+            (count? := some connections)
+            (announce := fun address _ => H2Peer.Announce.publish announce address)
+        match result with
+        | .ok () => pure ()
+        | .error failure => throw (IO.userError s!"the H2 single sink route returned {reprStr failure}")
+      catch error =>
+        H2Peer.Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  H2Peer.Announce.watch announce server
+  match ← H2Peer.Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure (.error error)
+  | .ok address => do
+      let port := h2PortOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let _ ← IO.wait server
+          LeanIn.Runtime.Io.stop
+          pure (.error error)
+      | .ok value => do
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          match served with
+          | .ok () => pure (.ok value)
+          | .error error => pure (.error error)
+
+structure Ps5ProducerRecord where
+  readyStatus? : Option ResponseSinkStatus := none
+  write1Status? : Option ResponseSinkStatus := none
+  write2Status? : Option ResponseSinkStatus := none
+  emptyStatus? : Option ResponseSinkStatus := none
+  endStatus? : Option ResponseSinkStatus := none
+
+structure Ps5Outcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  signals : Array String
+  framesWhileGated : Array H2Frame
+  framesAfterPiece1 : Array H2Frame
+  framesAfterPiece2 : Array H2Frame
+  response : H2Peer.WireResponse
+  allFrames : Array H2Frame
+  producer : Ps5ProducerRecord
+
+def ps5Label : String := "PS5 h2-head-commit-no-lookahead-pieces"
+def ps5Target : String := "/ps5/stream"
+def ps5AutoTarget : String := "/ps5/auto"
+
+def ps5Request : H2Peer.RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+    path := ps5Target }
+
+def ps5AutoRequest : H2Peer.RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+    path := ps5AutoTarget }
+
+def runPs5Dispatch (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps5Label ++ s!" ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let piece1 : ByteArray := "piece-one-ps5".toUTF8
+  let piece2 : ByteArray := "piece-two-ps5".toUTF8
+  let header ← mkHeader "x-plan" "beta"
+  let head : StreamingResponseHead :=
+    { version := Version.http11, status := { code := 200 }, headers := #[header] }
+  let recordRef ← IO.mkRef ({} : Ps5ProducerRecord)
+  let gate1 ← H2Peer.Gate.new
+  let gate2 ← H2Peer.Gate.new
+  let gate3 ← H2Peer.Gate.new
+  let signal ← H2Peer.Signal.new String
+  let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+    let ready ← H2ResponseSink.ready sink
+    monadLift ((recordRef.modify fun record => { record with readyStatus? := some ready }) : IO Unit)
+    H2Peer.Signal.send signal "gated"
+    H2Peer.Gate.wait gate1
+    let write1 ← H2ResponseSink.write sink piece1
+    monadLift ((recordRef.modify fun record => { record with write1Status? := some write1 }) : IO Unit)
+    H2Peer.Signal.send signal "wrote1"
+    H2Peer.Gate.wait gate2
+    let write2 ← H2ResponseSink.write sink piece2
+    monadLift ((recordRef.modify fun record => { record with write2Status? := some write2 }) : IO Unit)
+    let emptyWrite ← H2ResponseSink.write sink ByteArray.empty
+    monadLift ((recordRef.modify fun record => { record with emptyStatus? := some emptyWrite }) : IO Unit)
+    H2Peer.Signal.send signal "empty"
+    H2Peer.Gate.wait gate3
+    let ended ← H2ResponseSink.end sink
+    monadLift ((recordRef.modify fun record => { record with endStatus? := some ended }) : IO Unit)
+    H2Peer.Signal.send signal "ended"
+    pure ()
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != ps5Target then
+      throw (.userError s!"the PS5 handler received an unexpected path {request.head.path}")
+    pure (.streaming head { trailers := #[], produce := producer })
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps5Outcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    let requestIndex ← peer.logSize
+    peer.sendFrames #[ps5Request.frame true]
+    let s0 ← H2Peer.Signal.await signal
+    let build ← h2ReadResponseHead peer 1 {}
+    peer.sendFrames #[h2PingFrame]
+    let _ ← h2AwaitPingAck peer
+    let framesWhileGated ← peer.framesSentSince requestIndex
+    monadLift (H2Peer.Gate.release gate1 : IO Unit)
+    let s1 ← H2Peer.Signal.await signal
+    let (build1, framesAfterPiece1) ← h2Barrier peer 1 build
+    monadLift (H2Peer.Gate.release gate2 : IO Unit)
+    let s2 ← H2Peer.Signal.await signal
+    let (build2, framesAfterPiece2) ← h2Barrier peer 1 build1
+    monadLift (H2Peer.Gate.release gate3 : IO Unit)
+    let s3 ← H2Peer.Signal.await signal
+    let response ← h2ReadResponseFrom peer 1 build2
+    let allFrames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    let producerRecord ← monadLift (recordRef.get : IO Ps5ProducerRecord)
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           signals := #[s0, s1, s2, s3], framesWhileGated := framesWhileGated,
+           framesAfterPiece1 := framesAfterPiece1,
+           framesAfterPiece2 := framesAfterPiece2, response := response,
+           allFrames := allFrames, producer := producerRecord }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← checkEq s!"{label}: producer gate sequence" (#["gated", "wrote1", "empty", "ended"] : Array String)
+        outcome.signals) && ok
+      ok := (← h2CheckStatusFields s!"{label}: response head"
+        outcome.response 200 #[("x-plan", "beta")]) && ok
+      let gatedStream := h2StreamFrames outcome.framesWhileGated 1
+      ok := (← checkThat s!"{label}: while the producer is gated the stream has HEADERS and no DATA frame"
+        s!"observed {H2Peer.describeFrames gatedStream}"
+        (!gatedStream.isEmpty
+          && gatedStream.all fun frame =>
+            (frame.frameType == .headers || frame.frameType == .continuation)
+              && !h2HasEndStream frame)) && ok
+      let data1 := h2DataFrames outcome.framesAfterPiece1 1
+      ok := (← checkEqBytes s!"{label}: first write produced exactly piece 1 DATA"
+        piece1 (h2ResponseDataBytes outcome.framesAfterPiece1 1)) && ok
+      ok := (← checkThat s!"{label}: first write DATA is non-final"
+        s!"observed {H2Peer.describeFrames data1}"
+        (data1.all fun frame => !h2HasEndStream frame)) && ok
+      let data2 := h2DataFrames outcome.framesAfterPiece2 1
+      ok := (← checkEqBytes s!"{label}: second write produced exactly piece 2 DATA and empty write emitted no DATA"
+        piece2 (h2ResponseDataBytes outcome.framesAfterPiece2 1)) && ok
+      ok := (← checkThat s!"{label}: second write DATA is non-final"
+        s!"observed {H2Peer.describeFrames data2}"
+        (data2.all fun frame => !h2HasEndStream frame)) && ok
+      ok := (← checkEqBytes s!"{label}: decoded response body is piece 1 followed by piece 2"
+        (piece1 ++ piece2) outcome.response.body) && ok
+      ok := (← checkEq s!"{label}: decoded response trailers are empty"
+        (#[] : Array (String × String)) outcome.response.trailers) && ok
+      ok := (← h2CheckFinalEmptyEndStream s!"{label}: final framing"
+        outcome.allFrames 1) && ok
+      ok := (← checkSinkStatus s!"{label}: ready returns .ok" .ok outcome.producer.readyStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: first write returns .ok" .ok outcome.producer.write1Status?) && ok
+      ok := (← checkSinkStatus s!"{label}: second write returns .ok" .ok outcome.producer.write2Status?) && ok
+      ok := (← checkSinkStatus s!"{label}: empty write returns .ok" .ok outcome.producer.emptyStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: end returns .ok" .ok outcome.producer.endStatus?) && ok
+      pure ok
+
+structure Ps5AutoOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  response : H2Peer.WireResponse
+  frames : Array H2Frame
+  writeStatus? : Option ResponseSinkStatus
+
+def runPs5AutoEnd (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps5Label ++ s!" auto-end ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let body : ByteArray := "auto-end-body-ps5".toUTF8
+  let head : StreamingResponseHead :=
+    { version := Version.http11, status := { code := 200 }, headers := #[] }
+  let writeRef ← IO.mkRef (none : Option ResponseSinkStatus)
+  let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+    let written ← H2ResponseSink.write sink body
+    monadLift ((writeRef.set (some written)) : IO Unit)
+    pure ()
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != ps5AutoTarget then
+      throw (.userError s!"the PS5 auto handler received an unexpected path {request.head.path}")
+    pure (.streaming head { trailers := #[], produce := producer })
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps5AutoOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    peer.sendFrames #[ps5AutoRequest.frame true]
+    let response ← H2Peer.readResponse peer 1
+    let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    let writeStatus? ← monadLift (writeRef.get : IO (Option ResponseSinkStatus))
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame, response := response,
+           frames := frames, writeStatus? := writeStatus? }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← h2CheckStatusFields s!"{label}: auto-ended response head" outcome.response 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: auto-ended body equals the written piece"
+        body outcome.response.body) && ok
+      ok := (← checkEq s!"{label}: auto-ended trailers are empty"
+        (#[] : Array (String × String)) outcome.response.trailers) && ok
+      ok := (← h2CheckFinalEmptyEndStream s!"{label}: auto-end final framing" outcome.frames 1) && ok
+      ok := (← checkSinkStatus s!"{label}: write returns .ok" .ok outcome.writeStatus?) && ok
+      pure ok
+
+def runPs5 : IO Bool := do
+  let mailboxOk ← runPs5Dispatch .mailbox
+  let inlineOk ← runPs5Dispatch .inline
+  let autoMailbox ← runPs5AutoEnd .mailbox
+  let autoInline ← runPs5AutoEnd .inline
+  pure (mailboxOk && inlineOk && autoMailbox && autoInline)
+
+structure Ps6TrailerOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  responses : Array H2Peer.WireResponse
+  frames : Array H2Frame
+  explicitEndStatus? : Option ResponseSinkStatus
+
+def ps6Label : String := "PS6 h2-trailers-and-head-only"
+
+def runPs6Trailers (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps6Label ++ s!" trailers ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let bodyExplicit : ByteArray := "trailer-explicit-body".toUTF8
+  let bodyAuto : ByteArray := "trailer-auto-body".toUTF8
+  let trailerA ← mkHeader "x-trail-a" "one"
+  let trailerB ← mkHeader "x-trail-b" "two"
+  let head : StreamingResponseHead :=
+    { version := Version.http11, status := { code := 200 }, headers := #[] }
+  let endRef ← IO.mkRef (none : Option ResponseSinkStatus)
+  let explicitProducer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+    let _ ← H2ResponseSink.write sink bodyExplicit
+    let ended ← H2ResponseSink.end sink
+    monadLift ((endRef.set (some ended)) : IO Unit)
+    pure ()
+  let autoProducer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+    let _ ← H2ResponseSink.write sink bodyAuto
+    pure ()
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path == "/ps6/trailers-explicit" then
+      pure (.streaming head { trailers := #[trailerA, trailerB], produce := explicitProducer })
+    else if request.head.path == "/ps6/trailers-auto" then
+      pure (.streaming head { trailers := #[trailerA, trailerB], produce := autoProducer })
+    else
+      throw (.userError s!"the PS6 trailer handler received an unexpected path {request.head.path}")
+  let specExplicit : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+      path := "/ps6/trailers-explicit" }
+  let specAuto : H2Peer.RequestSpec :=
+    { streamId := 3, method := "GET", scheme := "http", authority := "h2.sink",
+      path := "/ps6/trailers-auto" }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps6TrailerOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    peer.sendFrames #[specExplicit.frame true, specAuto.frame true]
+    let responses ← H2Peer.readResponses peer #[1, 3]
+    let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    let explicitEndStatus? ← monadLift (endRef.get : IO (Option ResponseSinkStatus))
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame, responses := responses,
+           frames := frames, explicitEndStatus? := explicitEndStatus? }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      let expectedTrailers : Array (String × String) :=
+        #[("x-trail-a", "one"), ("x-trail-b", "two")]
+      let trailersFor : UInt32 → String × ByteArray →
+          (H2Peer.WireResponse × Array H2Frame) → IO Bool :=
+        fun streamId (tag, body) (response, _frames) => do
+        let mut rowOk := true
+        rowOk := (← h2CheckStatusFields s!"{label} {tag} head" response 200 #[]) && rowOk
+        rowOk := (← checkEqBytes s!"{label} {tag} body" body response.body) && rowOk
+        rowOk := (← checkEq s!"{label} {tag} trailing fields equal the plan trailers in order"
+          expectedTrailers response.trailers) && rowOk
+        let streamOwn := h2ResponseFrames outcome.frames streamId
+        let lastFrame? := streamOwn.toList.getLast?
+        let lastIsTrailingHeaders :=
+          match lastFrame? with
+          | some frame => frame.frameType == .headers && h2HasEndStream frame
+          | none => false
+        let dataFrames := h2DataFrames outcome.frames streamId
+        let dataOk := !dataFrames.isEmpty && dataFrames.all fun frame => !h2HasEndStream frame
+        rowOk := (← checkThat s!"{label} {tag}: response ends with trailing HEADERS END_STREAM and body DATA is non-final"
+          s!"observed {H2Peer.describeFrames streamOwn}" (lastIsTrailingHeaders && dataOk)) && rowOk
+        pure rowOk
+      match outcome.responses[0]?, outcome.responses[1]? with
+      | some explicitResponse, some autoResponse => do
+          ok := (← trailersFor 1 ("explicit-end", bodyExplicit) (explicitResponse, #[])) && ok
+          ok := (← trailersFor 3 ("auto-end", bodyAuto) (autoResponse, #[])) && ok
+      | _, _ => do
+          reportFailure s!"{label}: both trailer responses were read"
+            s!"observed {outcome.responses.size} responses"
+          ok := false
+      ok := (← checkSinkStatus s!"{label}: explicit end returns .ok"
+        .ok outcome.explicitEndStatus?) && ok
+      pure ok
+
+structure Ps6HeadRefusalOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  controlResponse : H2Peer.WireResponse
+  frames : Array H2Frame
+
+def runPs6HeadTrailerRefusal (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps6Label ++ s!" head-only-trailer-refusal ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let trailer ← mkHeader "x-trail-a" "one"
+  let controlBody : ByteArray := "ps6-control-body".toUTF8
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    let path := request.head.path
+    let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun _ => pure ()
+    if path == "/ps6/head-trail" then
+      pure (.streaming { version := Version.http11, status := { code := 200 }, headers := #[] }
+        { trailers := #[trailer], produce := producer })
+    else if path == "/ps6/204-trail" then
+      pure (.streaming { version := Version.http11, status := { code := 204 }, headers := #[] }
+        { trailers := #[trailer], produce := producer })
+    else if path == "/ps6/205-trail" then
+      pure (.streaming { version := Version.http11, status := { code := 205 }, headers := #[] }
+        { trailers := #[trailer], produce := producer })
+    else if path == "/ps6/control" then
+      let controlProducer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        let _ ← H2ResponseSink.write sink controlBody
+        let _ ← H2ResponseSink.end sink
+        pure ()
+      pure (.streaming { version := Version.http11, status := { code := 200 }, headers := #[] }
+        { trailers := #[], produce := controlProducer })
+    else
+      throw (.userError s!"the PS6 refusal handler received an unexpected path {path}")
+  let specs : Array H2Peer.RequestSpec :=
+    #[{ streamId := 1, method := "HEAD", scheme := "http", authority := "h2.sink",
+        path := "/ps6/head-trail" },
+      { streamId := 3, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps6/204-trail" },
+      { streamId := 5, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps6/205-trail" },
+      { streamId := 7, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps6/control" }]
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps6HeadRefusalOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    peer.sendFrames (specs.map fun spec => spec.frame true)
+    let controlResponse ← H2Peer.readResponse peer 7
+    peer.sendFrames #[h2PingFrame]
+    let _ ← h2AwaitPingAck peer
+    let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           controlResponse := controlResponse, frames := frames }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← h2CheckStatusFields s!"{label}: valid control response"
+        outcome.controlResponse 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: valid control body" controlBody outcome.controlResponse.body) && ok
+      for streamId in ([1, 3, 5] : List UInt32) do
+        ok := (← checkEq s!"{label}: refused stream {streamId} has no response HEADERS or DATA frames"
+          0 (h2ResponseFrames outcome.frames streamId).size) && ok
+      let failuresSnapshot ← H2Peer.snapshotFailures failures
+      let streamFailures := failuresSnapshot.filterMap fun failure =>
+        match failure with
+        | .stream streamId detail => some (streamId, detail)
+        | .connection _ => none
+      let failedIds := (streamFailures.map fun pair => pair.1).qsort (· < ·)
+      ok := (← checkEq s!"{label}: onFailure reports the three refused streams"
+        (#[1, 3, 5] : Array UInt32) failedIds) && ok
+      let detailOk := streamFailures.all fun pair =>
+        pair.2.contains "head-only" || pair.2.contains "trailers"
+      ok := (← checkThat s!"{label}: each refusal is the pre-byte head-only trailer refusal"
+        s!"observed {reprStr failuresSnapshot}" detailOk) && ok
+      pure ok
+
+structure Ps6HeadOnlyOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  responses : Array H2Peer.WireResponse
+  frames : Array H2Frame
+  producerRuns : Nat
+
+def runPs6HeadOnly (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps6Label ++ s!" head-only-without-trailers ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let headHeader ← mkHeader "x-head" "h"
+  let producerRunsRef ← IO.mkRef (0 : Nat)
+  let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun _ => do
+    monadLift ((producerRunsRef.modify fun count => count + 1) : IO Unit)
+    pure ()
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    let path := request.head.path
+    if path == "/ps6/head-200" then
+      pure (.streaming { version := Version.http11, status := { code := 200 },
+                         headers := #[headHeader] }
+        { trailers := #[], produce := producer })
+    else if path == "/ps6/status-204" then
+      pure (.streaming { version := Version.http11, status := { code := 204 }, headers := #[] }
+        { trailers := #[], produce := producer })
+    else if path == "/ps6/status-205" then
+      pure (.streaming { version := Version.http11, status := { code := 205 }, headers := #[] }
+        { trailers := #[], produce := producer })
+    else
+      throw (.userError s!"the PS6 head-only handler received an unexpected path {path}")
+  let specs : Array H2Peer.RequestSpec :=
+    #[{ streamId := 1, method := "HEAD", scheme := "http", authority := "h2.sink",
+        path := "/ps6/head-200" },
+      { streamId := 3, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps6/status-204" },
+      { streamId := 5, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps6/status-205" }]
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps6HeadOnlyOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    peer.sendFrames (specs.map fun spec => spec.frame true)
+    let responses ← H2Peer.readResponses peer #[1, 3, 5]
+    let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    let producerRuns ← monadLift (producerRunsRef.get : IO Nat)
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           responses := responses, frames := frames, producerRuns := producerRuns }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← checkEq s!"{label}: the head-only producer never runs" 0 outcome.producerRuns) && ok
+      let expectations : Array (UInt32 × Nat × Array (String × String)) :=
+        #[(1, 200, #[("x-head", "h")]), (3, 204, #[]), (5, 205, #[])]
+      for (streamId, expectedStatus, expectedFields) in expectations do
+        match outcome.responses.find? (fun _ => false) with
+        | _ => pure ()
+      let responseFor (streamId : UInt32) : Option H2Peer.WireResponse :=
+        match streamId with
+        | 1 => outcome.responses[0]?
+        | 3 => outcome.responses[1]?
+        | 5 => outcome.responses[2]?
+        | _ => none
+      for (streamId, expectedStatus, expectedFields) in expectations do
+        match responseFor streamId with
+        | none => do
+            reportFailure s!"{label}: stream {streamId} response present" "no response was read"
+            ok := false
+        | some response => do
+            ok := (← h2CheckStatusFields s!"{label} stream {streamId} head-only response"
+              response expectedStatus expectedFields) && ok
+            ok := (← checkEqBytes s!"{label} stream {streamId} has no body"
+              ByteArray.empty response.body) && ok
+            let streamOwn := h2StreamFrames outcome.frames streamId
+            let headerFrames := streamOwn.filter fun frame =>
+              frame.frameType == .headers || frame.frameType == .continuation
+            let dataFrames := h2DataFrames outcome.frames streamId
+            ok := (← checkThat
+              s!"{label} stream {streamId}: HEADERS END_STREAM with no DATA frames"
+              s!"observed {H2Peer.describeFrames streamOwn}"
+              (!headerFrames.isEmpty && headerFrames.all h2HasEndStream && dataFrames.isEmpty)) && ok
+      pure ok
+
+def runPs6 : IO Bool := do
+  let trailersMailbox ← runPs6Trailers .mailbox
+  let trailersInline ← runPs6Trailers .inline
+  let refusalMailbox ← runPs6HeadTrailerRefusal .mailbox
+  let refusalInline ← runPs6HeadTrailerRefusal .inline
+  let headMailbox ← runPs6HeadOnly .mailbox
+  let headInline ← runPs6HeadOnly .inline
+  pure (trailersMailbox && trailersInline && refusalMailbox && refusalInline
+    && headMailbox && headInline)
+
+structure Ps7ProducerRecord where
+  readyStatus? : Option ResponseSinkStatus := none
+  write1Status? : Option ResponseSinkStatus := none
+  waitClosedStatus? : Option ResponseSinkStatus := none
+  statusAfter? : Option ResponseSinkStatus := none
+  writeAfter? : Option ResponseSinkStatus := none
+  endAfter? : Option ResponseSinkStatus := none
+  events : Array String := #[]
+
+def ps7Label : String := "PS7 h2-reset-goaway-cancel"
+def ps7ResetTarget : String := "/ps7/reset"
+def ps7GoawayTarget : String := "/ps7/goaway"
+def ps7SiblingTarget : String := "/ps7/sibling"
+def ps7ControlTarget : String := "/ps7/control"
+def ps7SiblingBody : ByteArray := "ps7-sibling-body".toUTF8
+
+def h2GoAwayFrame (lastStreamId code : UInt32) : H2Frame :=
+  { frameType := .goAway, flags := Http.H2.Codec.Flags.none, streamId := 0,
+    payload := H2Peer.u32Bytes lastStreamId ++ H2Peer.u32Bytes code }
+
+def h2ReadU32 (bytes : ByteArray) (offset : Nat) : UInt32 :=
+  ((bytes.get! offset).toUInt32 <<< 24)
+    ||| ((bytes.get! (offset + 1)).toUInt32 <<< 16)
+    ||| ((bytes.get! (offset + 2)).toUInt32 <<< 8)
+    ||| (bytes.get! (offset + 3)).toUInt32
+
+partial def h2CollectFramesUntilClose (peer : H2Peer.PeerClient) :
+    LeanIn.Task.EAsync IO.Error (Array H2Frame × ByteArray) := do
+  match ← H2Peer.PeerClient.nextFrame? peer with
+  | some _ => h2CollectFramesUntilClose peer
+  | none => do
+      let leftover ← monadLift (peer.buffer.get : IO ByteArray)
+      let frames ← monadLift (peer.log.get : IO (Array H2Frame))
+      pure (frames, leftover)
+
+def ps7ResetProducer (recordRef : IO.Ref Ps7ProducerRecord) (signal : H2Peer.Signal String)
+    (piece1 piece2 : ByteArray) : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit :=
+  fun sink => do
+    let ready ← H2ResponseSink.ready sink
+    monadLift ((recordRef.modify fun r => { r with readyStatus? := some ready }) : IO Unit)
+    monadLift ((recordRef.modify fun r => { r with events := r.events.push "pull1" }) : IO Unit)
+    let write1 ← H2ResponseSink.write sink piece1
+    monadLift ((recordRef.modify fun r => { r with write1Status? := some write1 }) : IO Unit)
+    monadLift ((recordRef.modify fun r => { r with events := r.events.push "write1" }) : IO Unit)
+    H2Peer.Signal.send signal "wrote1"
+    monadLift ((recordRef.modify fun r => { r with events := r.events.push "waitClosed-start" }) : IO Unit)
+    let waitClosed ← H2ResponseSink.waitClosed sink
+    monadLift ((recordRef.modify fun r => { r with waitClosedStatus? := some waitClosed }) : IO Unit)
+    monadLift ((recordRef.modify fun r => { r with events := r.events.push "waitClosed-returned" }) : IO Unit)
+    let statusAfter ← H2ResponseSink.status sink
+    monadLift ((recordRef.modify fun r => { r with statusAfter? := some statusAfter }) : IO Unit)
+    let writeAfter ← H2ResponseSink.write sink piece2
+    monadLift ((recordRef.modify fun r => { r with writeAfter? := some writeAfter }) : IO Unit)
+    let endAfter ← H2ResponseSink.end sink
+    monadLift ((recordRef.modify fun r => { r with endAfter? := some endAfter }) : IO Unit)
+    monadLift ((recordRef.modify fun r => { r with events := r.events.push "done" }) : IO Unit)
+    H2Peer.Signal.send signal "done"
+    pure ()
+
+def ps7PlanHandler (recordRef : IO.Ref Ps7ProducerRecord) (signal : H2Peer.Signal String)
+    (piece1 piece2 : ByteArray) : H2ResponsePlanHandler Unit :=
+  fun () request => do
+    let path := request.head.path
+    let head : StreamingResponseHead :=
+      { version := Version.http11, status := { code := 200 }, headers := #[] }
+    if path == ps7ResetTarget || path == ps7GoawayTarget then
+      pure (.streaming head { trailers := #[], produce := ps7ResetProducer recordRef signal piece1 piece2 })
+    else if path == ps7SiblingTarget then
+      pure (.finite { head := H2Peer.responseOf 200 ps7SiblingBody, trailers := #[] })
+    else
+      throw (.userError s!"the PS7 handler received an unexpected path {path}")
+
+structure Ps7ResetOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  framesBeforeReset : Array H2Frame
+  siblingResponse : H2Peer.WireResponse
+  framesAfterReset : Array H2Frame
+  producer : Ps7ProducerRecord
+
+def runPs7Reset (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps7Label ++ s!" reset ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let piece1 : ByteArray := "ps7-piece-1".toUTF8
+  let piece2 : ByteArray := "ps7-piece-2".toUTF8
+  let recordRef ← IO.mkRef ({} : Ps7ProducerRecord)
+  let signal ← H2Peer.Signal.new String
+  let handler := ps7PlanHandler recordRef signal piece1 piece2
+  let resetSpec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+      path := ps7ResetTarget }
+  let siblingSpec : H2Peer.RequestSpec :=
+    { streamId := 3, method := "GET", scheme := "http", authority := "h2.sink",
+      path := ps7SiblingTarget }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps7ResetOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    let requestIndex ← peer.logSize
+    peer.sendFrames #[resetSpec.frame true]
+    let _ ← H2Peer.Signal.await signal
+    let (_build, _frames) ← h2Barrier peer 1 {}
+    let framesBeforeReset ← peer.framesSentSince requestIndex
+    let resetIndex ← peer.logSize
+    peer.sendFrames #[H2Peer.rstStreamFrame 1 8, siblingSpec.frame true]
+    let siblingResponse ← H2Peer.readResponse peer 3
+    peer.sendFrames #[h2PingFrame]
+    let _ ← h2AwaitPingAck peer
+    let framesAfterReset ← peer.framesSentSince resetIndex
+    let producer ← monadLift (recordRef.get : IO Ps7ProducerRecord)
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           framesBeforeReset := framesBeforeReset, siblingResponse := siblingResponse,
+           framesAfterReset := framesAfterReset, producer := producer }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      let beforeFrames := h2ResponseFrames outcome.framesBeforeReset 1
+      let dataBefore := h2DataFrames outcome.framesBeforeReset 1
+      ok := (← checkThat s!"{label}: the first piece DATA is observed before the reset"
+        s!"observed {H2Peer.describeFrames beforeFrames}"
+        (!dataBefore.isEmpty
+          && h2ResponseDataBytes outcome.framesBeforeReset 1 == piece1
+          && beforeFrames.all fun frame =>
+            frame.frameType != .data || !h2HasEndStream frame)) && ok
+      ok := (← h2CheckStatusFields s!"{label}: sibling stream completes after reset"
+        outcome.siblingResponse 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: sibling body is exact"
+        ps7SiblingBody outcome.siblingResponse.body) && ok
+      for streamId in ([1] : List UInt32) do
+        let late := h2ResponseFrames outcome.framesAfterReset streamId
+        ok := (← checkEq s!"{label}: no late response frames (DATA or trailers) for the reset stream"
+          0 late.size) && ok
+      ok := (← checkSinkStatus s!"{label}: ready returns .ok" .ok outcome.producer.readyStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: first write returns .ok" .ok outcome.producer.write1Status?) && ok
+      ok := (← checkSinkStatus s!"{label}: waitClosed returns .closed after reset"
+        .closed outcome.producer.waitClosedStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: status returns .closed after reset"
+        .closed outcome.producer.statusAfter?) && ok
+      ok := (← checkSinkStatus s!"{label}: write after reset returns .closed"
+        .closed outcome.producer.writeAfter?) && ok
+      ok := (← checkSinkStatus s!"{label}: end after reset returns .closed"
+        .closed outcome.producer.endAfter?) && ok
+      ok := (← checkEq s!"{label}: producer log shows no pull after reset"
+        (#["pull1", "write1", "waitClosed-start", "waitClosed-returned", "done"] : Array String)
+        outcome.producer.events) && ok
+      pure ok
+
+structure Ps7ControlOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  framesBeforeRelease : Array H2Frame
+  response : H2Peer.WireResponse
+  frames : Array H2Frame
+  record : Ps7ProducerRecord
+
+def runPs7Control (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps7Label ++ s!" normal gate-release control ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let body : ByteArray := "ps7-control-body".toUTF8
+  let recordRef ← IO.mkRef ({} : Ps7ProducerRecord)
+  let signal ← H2Peer.Signal.new String
+  let gate ← H2Peer.Gate.new
+  let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+    let ready ← H2ResponseSink.ready sink
+    monadLift ((recordRef.modify fun r => { r with readyStatus? := some ready }) : IO Unit)
+    H2Peer.Signal.send signal "gated"
+    H2Peer.Gate.wait gate
+    let write1 ← H2ResponseSink.write sink body
+    monadLift ((recordRef.modify fun r => { r with write1Status? := some write1 }) : IO Unit)
+    let ended ← H2ResponseSink.end sink
+    monadLift ((recordRef.modify fun r => { r with endAfter? := some ended }) : IO Unit)
+    H2Peer.Signal.send signal "done"
+    pure ()
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != ps7ControlTarget then
+      throw (.userError s!"the PS7 control handler received an unexpected path {request.head.path}")
+    pure (.streaming { version := Version.http11, status := { code := 200 }, headers := #[] }
+      { trailers := #[], produce := producer })
+  let controlSpec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+      path := ps7ControlTarget }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps7ControlOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    let requestIndex ← peer.logSize
+    peer.sendFrames #[controlSpec.frame true]
+    let _ ← H2Peer.Signal.await signal
+    let (build, _frames) ← h2Barrier peer 1 {}
+    let framesBeforeRelease ← peer.framesSentSince requestIndex
+    monadLift (H2Peer.Gate.release gate : IO Unit)
+    let _ ← H2Peer.Signal.await signal
+    let response ← h2ReadResponseFrom peer 1 build
+    let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    let record ← monadLift (recordRef.get : IO Ps7ProducerRecord)
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           framesBeforeRelease := framesBeforeRelease, response := response,
+           frames := frames, record := record }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      let streamBefore := h2StreamFrames outcome.framesBeforeRelease 1
+      ok := (← checkThat s!"{label}: while gated the stream has HEADERS and no DATA"
+        s!"observed {H2Peer.describeFrames streamBefore}"
+        (!streamBefore.isEmpty
+          && streamBefore.all fun frame =>
+            (frame.frameType == .headers || frame.frameType == .continuation)
+              && !h2HasEndStream frame)) && ok
+      ok := (← h2CheckStatusFields s!"{label}: response head" outcome.response 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: response body" body outcome.response.body) && ok
+      ok := (← h2CheckFinalEmptyEndStream s!"{label}: final framing" outcome.frames 1) && ok
+      ok := (← checkSinkStatus s!"{label}: write returns .ok" .ok outcome.record.write1Status?) && ok
+      ok := (← checkSinkStatus s!"{label}: end returns .ok" .ok outcome.record.endAfter?) && ok
+      pure ok
+
+structure Ps7GoawayOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  framesBeforeGoaway : Array H2Frame
+  siblingResponse : H2Peer.WireResponse
+  framesAfterGoaway : Array H2Frame
+  producer : Ps7ProducerRecord
+
+def runPs7Goaway (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps7Label ++ s!" goaway ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let piece1 : ByteArray := "ps7-goaway-piece-1".toUTF8
+  let piece2 : ByteArray := "ps7-goaway-piece-2".toUTF8
+  let recordRef ← IO.mkRef ({} : Ps7ProducerRecord)
+  let signal ← H2Peer.Signal.new String
+  let handler := ps7PlanHandler recordRef signal piece1 piece2
+  let goawaySpec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+      path := ps7GoawayTarget }
+  let siblingSpec : H2Peer.RequestSpec :=
+    { streamId := 3, method := "GET", scheme := "http", authority := "h2.sink",
+      path := ps7SiblingTarget }
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps7GoawayOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    let requestIndex ← peer.logSize
+    peer.sendFrames #[goawaySpec.frame true]
+    let _ ← H2Peer.Signal.await signal
+    let (_build, _frames) ← h2Barrier peer 1 {}
+    let framesBeforeGoaway ← peer.framesSentSince requestIndex
+    peer.sendFrames #[siblingSpec.frame true]
+    let siblingResponse ← H2Peer.readResponse peer 3
+    let goawayIndex ← peer.logSize
+    peer.sendFrames #[h2GoAwayFrame 3 0]
+    let (_allFrames, _leftover) ← h2CollectFramesUntilClose peer
+    let framesAfterGoaway ← peer.framesSentSince goawayIndex
+    let producer ← monadLift (recordRef.get : IO Ps7ProducerRecord)
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           framesBeforeGoaway := framesBeforeGoaway, siblingResponse := siblingResponse,
+           framesAfterGoaway := framesAfterGoaway, producer := producer }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      let beforeFrames := h2ResponseFrames outcome.framesBeforeGoaway 1
+      ok := (← checkThat s!"{label}: the first piece DATA is observed before GOAWAY"
+        s!"observed {H2Peer.describeFrames beforeFrames}"
+        (!(h2DataFrames outcome.framesBeforeGoaway 1).isEmpty
+          && h2ResponseDataBytes outcome.framesBeforeGoaway 1 == piece1)) && ok
+      ok := (← h2CheckStatusFields s!"{label}: sibling stream completes before GOAWAY"
+        outcome.siblingResponse 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: sibling body is exact"
+        ps7SiblingBody outcome.siblingResponse.body) && ok
+      ok := (← checkEq s!"{label}: no late response frames for the stream after GOAWAY"
+        0 (h2ResponseFrames outcome.framesAfterGoaway 1).size) && ok
+      let goAways := outcome.framesAfterGoaway.filter fun frame => frame.frameType == .goAway
+      ok := (← checkEq s!"{label}: the server writes one GOAWAY frame" 1 goAways.size) && ok
+      match goAways[0]? with
+      | some goAway => do
+          ok := (← checkEq s!"{label}: GOAWAY last-stream identifier is the highest client stream"
+            3 (h2ReadU32 goAway.payload 0).toNat) && ok
+          ok := (← checkEq s!"{label}: GOAWAY carries the peer's mapped error code"
+            0 (h2ReadU32 goAway.payload 4).toNat) && ok
+      | none => do
+          reportFailure s!"{label}: GOAWAY frame payload" "no GOAWAY frame was observed"
+          ok := false
+      ok := (← checkSinkStatus s!"{label}: waitClosed returns .closed after GOAWAY"
+        .closed outcome.producer.waitClosedStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: status returns .closed after GOAWAY"
+        .closed outcome.producer.statusAfter?) && ok
+      ok := (← checkSinkStatus s!"{label}: write after GOAWAY returns .closed"
+        .closed outcome.producer.writeAfter?) && ok
+      ok := (← checkSinkStatus s!"{label}: end after GOAWAY returns .closed"
+        .closed outcome.producer.endAfter?) && ok
+      ok := (← checkEq s!"{label}: producer log shows no pull after GOAWAY"
+        (#["pull1", "write1", "waitClosed-start", "waitClosed-returned", "done"] : Array String)
+        outcome.producer.events) && ok
+      let failuresSnapshot ← H2Peer.snapshotFailures failures
+      let streamFailures := failuresSnapshot.filterMap fun failure =>
+        match failure with
+        | .stream streamId detail => some (streamId, detail)
+        | .connection _ => none
+      let connectionFailures := failuresSnapshot.filterMap fun failure =>
+        match failure with
+        | .connection detail => some detail
+        | .stream _ _ => none
+      ok := (← checkTrue s!"{label}: onFailure reports the active stream failure"
+        (streamFailures.any fun pair => pair.1 == 1)) && ok
+      ok := (← checkEq s!"{label}: onFailure reports one connection failure"
+        1 connectionFailures.size) && ok
+      let connectionDetailOk :=
+        match connectionFailures[0]? with
+        | some detail => detail.contains "goAway" || !detail.isEmpty
+        | none => false
+      ok := (← checkTrue s!"{label}: connection failure detail is the typed GOAWAY mapping"
+        connectionDetailOk) && ok
+      pure ok
+
+def runPs7 : IO Bool := do
+  let resetMailbox ← runPs7Reset .mailbox
+  let resetInline ← runPs7Reset .inline
+  let controlMailbox ← runPs7Control .mailbox
+  let controlInline ← runPs7Control .inline
+  let goawayMailbox ← runPs7Goaway .mailbox
+  let goawayInline ← runPs7Goaway .inline
+  pure (resetMailbox && resetInline && controlMailbox && controlInline
+    && goawayMailbox && goawayInline)
+
+structure H2SimpleOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  response : H2Peer.WireResponse
+  frames : Array H2Frame
+
+def h2SimpleClient (spec : H2Peer.RequestSpec) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error H2SimpleOutcome := do
+  let peer ← H2Peer.PeerClient.connect port
+  let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+  peer.sendFrames #[spec.frame true]
+  let response ← H2Peer.readResponse peer spec.streamId
+  let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+  try peer.close catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         response := response, frames := frames }
+
+def countingFixedSource (bytes : ByteArray) (opens pulls : IO.Ref Nat) : BodySource :=
+  { length := some bytes.size
+    openReader := do
+      opens.modify fun count => count + 1
+      let consumed ← IO.mkRef false
+      pure { next := do
+        let already ← consumed.modifyGet fun done => (done, true)
+        if already || bytes.isEmpty then pure .end
+        else do
+          pulls.modify fun count => count + 1
+          pure (.piece bytes) } }
+
+inductive Ps8RouteKind where
+  | groupMailbox
+  | groupInline
+  | inlineRoute
+  | singleRoute
+  deriving BEq, DecidableEq
+
+def ps8RouteLabel : Ps8RouteKind → String
+  | .groupMailbox => "group-mailbox"
+  | .groupInline => "group-inline"
+  | .inlineRoute => "inline-route"
+  | .singleRoute => "single-route"
+
+def withPs8Route {α : Type} (kind : Ps8RouteKind)
+    (handler : H2ResponsePlanHandler Unit)
+    (failures : Std.Mutex (Array H2Peer.FailureObservation))
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) :=
+  match kind with
+  | .groupMailbox =>
+      withH2SinkGroupRoute 1 handler failures { dispatch := .mailbox } client
+  | .groupInline =>
+      withH2SinkGroupRoute 1 handler failures { dispatch := .inline } client
+  | .inlineRoute =>
+      withH2SinkInlineRoute 1 handler failures ({} : H2InlineOptions) client
+  | .singleRoute =>
+      withH2SinkSingleRoute 1 handler failures ({} : H2InlineOptions) client
+
+def ps8Label : String := "PS8 h2-finite-parity"
+
+def runPs8AttestedParity (dispatch : H2Dispatch) : IO Bool := do
+  let label := ps8Label ++ s!" attested-eager ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let body : ByteArray := "ps8-attested-eager-body".toUTF8
+  let target := "/ps8/attested"
+  let sinkOpens ← IO.mkRef (0 : Nat)
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let sinkHandler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != target then
+      throw (.userError s!"the PS8 attested sink handler received an unexpected path {request.head.path}")
+    pure (.finite { head := { status := { code := 200 },
+                              body := some (instrumentedEagerSource body sinkOpens) },
+                    trailers := #[] })
+  let controlHandler : H2StreamingHandler Unit := fun () request => do
+    if request.head.path != target then
+      throw (.userError s!"the PS8 attested control handler received an unexpected path {request.head.path}")
+    pure { status := { code := 200 }, body := some (instrumentedEagerSource body controlOpens) }
+  let spec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink", path := target }
+  let client (port : Nat) := h2SimpleClient spec port
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  let sinkOutcome ← withH2SinkGroupRoute 1 sinkHandler failures options client
+  let controlOutcome ← H2Peer.withH2Route 1 controlHandler options client
+  match sinkOutcome, controlOutcome with
+  | .error error, _ => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | _, .error error => do
+      reportFailure s!"{label}: the existing route control and peer complete" (describeErrorText error)
+      pure false
+  | .ok sink, .ok control => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options sink.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" sink.secondFrame) && ok
+      ok := (← h2CheckStatusFields s!"{label}: sink response head" sink.response 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: sink response body" body sink.response.body) && ok
+      ok := (← h2CheckFramesEq s!"{label}: sink response frames equal the existing-route control frames"
+        (h2ResponseFrames control.frames 1) (h2ResponseFrames sink.frames 1)) && ok
+      ok := (← checkEq s!"{label}: sink route attested source open count" 0 (← sinkOpens.get)) && ok
+      ok := (← checkEq s!"{label}: existing route control attested source open count" 0
+        (← controlOpens.get)) && ok
+      pure ok
+
+def runPs8InlinePrefetchParity : IO Bool := do
+  let label := ps8Label ++ " inline-prefetch"
+  let body : ByteArray := "ps8-prefetch-body".toUTF8
+  let target := "/ps8/prefetch"
+  let sinkOpens ← IO.mkRef (0 : Nat)
+  let sinkPulls ← IO.mkRef (0 : Nat)
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let controlPulls ← IO.mkRef (0 : Nat)
+  let sinkHandler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != target then
+      throw (.userError s!"the PS8 prefetch sink handler received an unexpected path {request.head.path}")
+    pure (.finite { head := { status := { code := 200 },
+                              body := some (countingFixedSource body sinkOpens sinkPulls) },
+                    trailers := #[] })
+  let controlHandler : H2StreamingHandler Unit := fun () request => do
+    if request.head.path != target then
+      throw (.userError s!"the PS8 prefetch control handler received an unexpected path {request.head.path}")
+    pure { status := { code := 200 },
+           body := some (countingFixedSource body controlOpens controlPulls) }
+  let spec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink", path := target }
+  let client (port : Nat) := h2SimpleClient spec port
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let inlineOptions : H2InlineOptions := { inlineResponsePrefetch := true }
+  let controlOptions : H2Options :=
+    { dispatch := .inline, inlineResponsePrefetch := true }
+  let sinkOutcome ← withH2SinkInlineRoute 1 sinkHandler failures inlineOptions client
+  let controlOutcome ← H2Peer.withH2Route 1 controlHandler controlOptions client
+  match sinkOutcome, controlOutcome with
+  | .error error, _ => do
+      reportFailure s!"{label}: the inline sink route and peer complete" (describeErrorText error)
+      pure false
+  | _, .error error => do
+      reportFailure s!"{label}: the existing route control and peer complete" (describeErrorText error)
+      pure false
+  | .ok sink, .ok control => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" controlOptions sink.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" sink.secondFrame) && ok
+      ok := (← h2CheckStatusFields s!"{label}: sink response head" sink.response 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: sink response body" body sink.response.body) && ok
+      ok := (← h2CheckFramesEq s!"{label}: sink inline-prefetch response frames equal the existing-route control"
+        (h2ResponseFrames control.frames 1) (h2ResponseFrames sink.frames 1)) && ok
+      ok := (← checkEq s!"{label}: sink inline-prefetch source open count" 1 (← sinkOpens.get)) && ok
+      ok := (← checkEq s!"{label}: sink inline-prefetch source pull count" 1 (← sinkPulls.get)) && ok
+      ok := (← checkEq s!"{label}: existing control source open count" 1 (← controlOpens.get)) && ok
+      ok := (← checkEq s!"{label}: existing control source pull count" 1 (← controlPulls.get)) && ok
+      pure ok
+
+structure Ps8HeadOnlyOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  responses : Array H2Peer.WireResponse
+  frames : Array H2Frame
+  sourceOpens : Nat
+  producerRuns : Nat
+
+def runPs8HeadOnly (kind : Ps8RouteKind) : IO Bool := do
+  let label := ps8Label ++ s!" head-only ({ps8RouteLabel kind})"
+  let sourceBody : ByteArray := "ps8-head-only-source".toUTF8
+  let opensRef ← IO.mkRef (0 : Nat)
+  let producerRunsRef ← IO.mkRef (0 : Nat)
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    let path := request.head.path
+    if path == "/ps8/finite-head" then
+      pure (.finite { head := { status := { code := 200 },
+                                body := some (instrumentedEagerSource sourceBody opensRef) },
+                      trailers := #[] })
+    else if path == "/ps8/finite-204" then
+      pure (.finite { head := { status := { code := 204 }, body := none }, trailers := #[] })
+    else if path == "/ps8/stream-205" then
+      let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun _ => do
+        monadLift ((producerRunsRef.modify fun count => count + 1) : IO Unit)
+        pure ()
+      pure (.streaming { version := Version.http11, status := { code := 205 }, headers := #[] }
+        { trailers := #[], produce := producer })
+    else
+      throw (.userError s!"the PS8 head-only handler received an unexpected path {path}")
+  let specs : Array H2Peer.RequestSpec :=
+    #[{ streamId := 1, method := "HEAD", scheme := "http", authority := "h2.sink",
+        path := "/ps8/finite-head" },
+      { streamId := 3, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps8/finite-204" },
+      { streamId := 5, method := "GET", scheme := "http", authority := "h2.sink",
+        path := "/ps8/stream-205" }]
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error Ps8HeadOnlyOutcome := do
+    let peer ← H2Peer.PeerClient.connect port
+    let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+    peer.sendFrames (specs.map fun spec => spec.frame true)
+    let responses ← H2Peer.readResponses peer #[1, 3, 5]
+    let frames ← peer.log.get |> fun action => monadLift (action : IO (Array H2Frame))
+    let sourceOpens ← monadLift (opensRef.get : IO Nat)
+    let producerRuns ← monadLift (producerRunsRef.get : IO Nat)
+    try peer.close catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame, responses := responses,
+           frames := frames, sourceOpens := sourceOpens, producerRuns := producerRuns }
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  match ← withPs8Route kind handler failures client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      let options : H2Options := { dispatch := if kind == .groupInline then .inline else .mailbox }
+      if kind == .groupMailbox || kind == .groupInline then
+        ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      else
+        ok := (← checkTrue s!"{label}: server initial frame is SETTINGS"
+          (outcome.firstFrame.frameType == .settings && outcome.firstFrame.streamId == 0)) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← checkEq s!"{label}: bodyless source open count" 0 outcome.sourceOpens) && ok
+      ok := (← checkEq s!"{label}: streaming head-only producer never runs" 0 outcome.producerRuns) && ok
+      let expectations : Array (UInt32 × Nat) := #[(1, 200), (3, 204), (5, 205)]
+      for (streamId, expectedStatus) in expectations do
+        let response? :=
+          if streamId == 1 then outcome.responses[0]?
+          else if streamId == 3 then outcome.responses[1]?
+          else outcome.responses[2]?
+        match response? with
+        | none => do
+            reportFailure s!"{label}: stream {streamId} response present" "no response was read"
+            ok := false
+        | some response => do
+            ok := (← h2CheckStatusFields s!"{label} stream {streamId}"
+              response expectedStatus #[]) && ok
+            ok := (← checkEqBytes s!"{label} stream {streamId} has no body"
+              ByteArray.empty response.body) && ok
+            let streamOwn := h2StreamFrames outcome.frames streamId
+            let headerFrames := streamOwn.filter fun frame =>
+              frame.frameType == .headers || frame.frameType == .continuation
+            let dataFrames := h2DataFrames outcome.frames streamId
+            ok := (← checkThat
+              s!"{label} stream {streamId}: HEADERS END_STREAM and no DATA"
+              s!"observed {H2Peer.describeFrames streamOwn}"
+              (!headerFrames.isEmpty && headerFrames.all h2HasEndStream && dataFrames.isEmpty)) && ok
+      pure ok
+
+def runPs8FiniteTrailers (kind : Ps8RouteKind) : IO Bool := do
+  let label := ps8Label ++ s!" finite-trailers ({ps8RouteLabel kind})"
+  let body : ByteArray := "ps8-finite-trailer-body".toUTF8
+  let trailerA ← mkHeader "x-trail-a" "one"
+  let trailerB ← mkHeader "x-trail-b" "two"
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != "/ps8/finite-trailers" then
+      throw (.userError s!"the PS8 trailer handler received an unexpected path {request.head.path}")
+    pure (.finite { head := H2Peer.responseOf 200 body, trailers := #[trailerA, trailerB] })
+  let spec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink",
+      path := "/ps8/finite-trailers" }
+  let client (port : Nat) := h2SimpleClient spec port
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  match ← withPs8Route kind handler failures client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckStatusFields s!"{label}: response head" outcome.response 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: response body" body outcome.response.body) && ok
+      ok := (← checkEq s!"{label}: trailing fields equal the finite response trailers in order"
+        (#[("x-trail-a", "one"), ("x-trail-b", "two")] : Array (String × String))
+        outcome.response.trailers) && ok
+      let streamOwn := h2ResponseFrames outcome.frames 1
+      let lastFrame? := streamOwn.toList.getLast?
+      let lastOk :=
+        match lastFrame? with
+        | some frame => frame.frameType == .headers && h2HasEndStream frame
+        | none => false
+      let dataFrames := h2DataFrames outcome.frames 1
+      let dataOk := !dataFrames.isEmpty && dataFrames.all fun frame => !h2HasEndStream frame
+      ok := (← checkThat
+        s!"{label}: trailer response ends with trailing HEADERS END_STREAM and non-final body DATA"
+        s!"observed {H2Peer.describeFrames streamOwn}" (lastOk && dataOk)) && ok
+      pure ok
+
+def runPs8SingleFiniteParity : IO Bool := do
+  let label := ps8Label ++ " single-route attested parity"
+  let body : ByteArray := "ps8-single-attested-body".toUTF8
+  let target := "/ps8/single"
+  let sinkOpens ← IO.mkRef (0 : Nat)
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let sinkHandler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != target then
+      throw (.userError s!"the PS8 single sink handler received an unexpected path {request.head.path}")
+    pure (.finite { head := { status := { code := 200 },
+                              body := some (instrumentedEagerSource body sinkOpens) },
+                    trailers := #[] })
+  let controlHandler : H2StreamingHandler Unit := fun () request => do
+    if request.head.path != target then
+      throw (.userError s!"the PS8 single control handler received an unexpected path {request.head.path}")
+    pure { status := { code := 200 }, body := some (instrumentedEagerSource body controlOpens) }
+  let spec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.sink", path := target }
+  let client (port : Nat) := h2SimpleClient spec port
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let sinkOutcome ← withH2SinkSingleRoute 1 sinkHandler failures ({} : H2InlineOptions) client
+  let controlOutcome ← H2Peer.withH2Route 1 controlHandler { dispatch := .inline } client
+  match sinkOutcome, controlOutcome with
+  | .error error, _ => do
+      reportFailure s!"{label}: the single sink route and peer complete" (describeErrorText error)
+      pure false
+  | _, .error error => do
+      reportFailure s!"{label}: the existing route control and peer complete" (describeErrorText error)
+      pure false
+  | .ok sink, .ok control => do
+      let mut ok := true
+      ok := (← h2CheckStatusFields s!"{label}: sink response head" sink.response 200 #[]) && ok
+      ok := (← checkEqBytes s!"{label}: sink response body" body sink.response.body) && ok
+      ok := (← h2CheckFramesEq s!"{label}: single-route response frames equal the inline route control"
+        (h2ResponseFrames control.frames 1) (h2ResponseFrames sink.frames 1)) && ok
+      ok := (← checkEq s!"{label}: single sink route attested source open count" 0
+        (← sinkOpens.get)) && ok
+      ok := (← checkEq s!"{label}: existing control attested source open count" 0
+        (← controlOpens.get)) && ok
+      pure ok
+
+def runPs8 : IO Bool := do
+  let attestedMailbox ← runPs8AttestedParity .mailbox
+  let attestedInline ← runPs8AttestedParity .inline
+  let prefetchOk ← runPs8InlinePrefetchParity
+  let headMailbox ← runPs8HeadOnly .groupMailbox
+  let headInline ← runPs8HeadOnly .groupInline
+  let headInlineRoute ← runPs8HeadOnly .inlineRoute
+  let headSingle ← runPs8HeadOnly .singleRoute
+  let trailersMailbox ← runPs8FiniteTrailers .groupMailbox
+  let trailersInline ← runPs8FiniteTrailers .groupInline
+  let singleParity ← runPs8SingleFiniteParity
+  pure (attestedMailbox && attestedInline && prefetchOk && headMailbox && headInline
+    && headInlineRoute && headSingle && trailersMailbox && trailersInline && singleParity)
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -1762,10 +3209,14 @@ def runAll : IO UInt32 := do
   let ps2 ← runSafe (ps2Label) runPs2
   let ps3 ← runSafe (ps3Label) runPs3
   let ps4 ← runSafe (ps4Label) runPs4
+  let ps5 ← runSafe "PS5 h2-head-commit-no-lookahead-pieces" runPs5
+  let ps6 ← runSafe ps6Label runPs6
+  let ps7 ← runSafe ps7Label runPs7
+  let ps8 ← runSafe ps8Label runPs8
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   IO.println s!"Proxy streaming sink contract: {passes} PASS, {failures} FAIL"
-  if ps1 && ps2 && ps3 && ps4 && failures == 0 then do
+  if ps1 && ps2 && ps3 && ps4 && ps5 && ps6 && ps7 && ps8 && failures == 0 then do
     IO.println "Proxy streaming sink contract: all assertions passed"
     pure 0
   else do

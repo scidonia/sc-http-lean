@@ -132,7 +132,9 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
+import LeanIn.Runtime.StreamJob
 import LeanIn.Task.Error
+import LeanIn.Task.Slot
 import LeanIn.Task.Sync
 import Std.Sync.Mutex
 
@@ -327,6 +329,142 @@ inline response body source while
 streaming delivery machine regardless of the option. -/
 def h2InlineResponseBufferLimit : Nat := 4096
 
+/-- One response-sink operation submitted by an off-owner H2 producer. -/
+private inductive H2SinkOp where
+  | ready (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | write (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus) (bytes : ByteArray)
+  | end (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | waitClosed (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | status (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+
+/-- The event-channel closures one sink uses: `notify` wakes the owner lane for a submitted sink
+operation, and `fail` reports a post-head producer failure to the connection event channel. -/
+private structure H2SinkWake where
+  notify : Unit → LeanIn.Task.Async LeanIn.Task.Sync.SendResult
+  fail : String → LeanIn.Task.Async LeanIn.Task.Sync.SendResult
+
+/-- The private state behind one H2 streaming response sink. -/
+private structure H2ResponseSinkImpl where
+  streamId : UInt32
+  job : LeanIn.Runtime.StreamJob H2SinkOp
+  closed : IO.Ref Bool
+  aborted : IO.Ref Bool
+  wake : H2SinkWake
+
+private structure H2ResponseSinkSpec where
+  ty : Type
+  ofImpl : H2ResponseSinkImpl → ty
+  toImpl : ty → H2ResponseSinkImpl
+
+private def h2ResponseSinkSpecImpl : H2ResponseSinkSpec where
+  ty := H2ResponseSinkImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque h2ResponseSinkSpec : H2ResponseSinkSpec := h2ResponseSinkSpecImpl
+
+/-- A streaming HTTP/2 response sink: an opaque runtime token over one committed response's
+producer-to-owner operation queue and open/closed observation. The producer runs off the
+connection's owner lane and uses `ready`, `write`, `end`, `waitClosed` and `status`; the owner
+lane services each operation through the stream's capacity-1 `StreamJob`, credit bound and reset
+lifecycle. No constructor, field, or eliminator is public. -/
+def H2ResponseSink : Type := h2ResponseSinkSpec.ty
+
+namespace H2ResponseSink
+
+private def ofImpl (impl : H2ResponseSinkImpl) : H2ResponseSink := h2ResponseSinkSpec.ofImpl impl
+private def toImpl (sink : H2ResponseSink) : H2ResponseSinkImpl := h2ResponseSinkSpec.toImpl sink
+
+private def sinkIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+
+private def submit (sink : H2ResponseSink)
+    (make : LeanIn.Task.Slot Http.Server.ResponseSinkStatus → H2SinkOp) :
+    LeanIn.Task.EAsync IO.Error Http.Server.ResponseSinkStatus := do
+  let impl := H2ResponseSink.toImpl sink
+  let closed ← sinkIO impl.closed.get
+  if closed then
+    pure .closed
+  else do
+    let completion ← sinkIO
+      (LeanIn.Task.Slot.new : IO (LeanIn.Task.Slot Http.Server.ResponseSinkStatus))
+    let pushed : LeanIn.Runtime.StreamJob.PushOutcome ←
+      LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Runtime.StreamJob.push impl.job (make completion))
+    match pushed with
+    | .pushed =>
+        let sent : LeanIn.Task.Sync.SendResult ←
+          LeanIn.Task.EAsync.ofAsync (impl.wake.notify ())
+        match sent with
+        | .sent =>
+            LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Slot.await completion)
+        | .full => pure .closed
+        | .closed => pure .closed
+    | .closed => pure .closed
+    | .busy => pure .closed
+    | .full => pure .closed
+
+private def isAborted (sink : H2ResponseSink) : IO Bool :=
+  (H2ResponseSink.toImpl sink).aborted.get
+
+private def reportPostHeadFailure (sink : H2ResponseSink) (detail : String) :
+    LeanIn.Task.Async LeanIn.Task.Sync.SendResult :=
+  (H2ResponseSink.toImpl sink).wake.fail detail
+
+/-- Whether the response sink can accept a body piece without exceeding the stream's bounded
+pending credit: `.ok` once the stream has positive response credit, `.closed` after end, reset,
+retirement or connection failure. -/
+def ready (sink : H2ResponseSink) :
+    LeanIn.Task.EAsync IO.Error Http.Server.ResponseSinkStatus :=
+  submit sink H2SinkOp.ready
+
+/-- Write one body piece through the sink: slices the piece to granted response credit, emits
+each non-final DATA chunk through the owner lane, requests fresh credit for the next slice, and
+returns `.ok` once the whole piece is accepted or `.closed` when the sink closed. An empty piece
+emits no DATA and returns `.ok` when open. -/
+def write (sink : H2ResponseSink) (bytes : ByteArray) :
+    LeanIn.Task.EAsync IO.Error Http.Server.ResponseSinkStatus :=
+  submit sink (H2SinkOp.write · bytes)
+
+/-- End the response with the plan's trailers when nonempty, or with an empty final DATA chunk
+otherwise, returning `.ok` when this call ended the response or `.closed` when already closed. -/
+def «end» (sink : H2ResponseSink) :
+    LeanIn.Task.EAsync IO.Error Http.Server.ResponseSinkStatus :=
+  submit sink H2SinkOp.end
+
+/-- Wait until the response closes, returning `.closed` once downstream reset, stream retirement,
+connection failure or an earlier end closes the sink. -/
+def waitClosed (sink : H2ResponseSink) :
+    LeanIn.Task.EAsync IO.Error Http.Server.ResponseSinkStatus :=
+  submit sink H2SinkOp.waitClosed
+
+/-- The sink's current open/closed observation. -/
+def status (sink : H2ResponseSink) :
+    LeanIn.Task.EAsync IO.Error Http.Server.ResponseSinkStatus :=
+  submit sink H2SinkOp.status
+
+end H2ResponseSink
+
+/-- A streaming HTTP/2 response plan: the response's trailing headers and the producer that
+delivers its body pieces through the response sink. -/
+structure H2ResponsePlan where
+  /-- Trailing headers sent when the response ends; empty by default. -/
+  trailers : Array Http.Header := #[]
+  /-- The off-owner response producer. -/
+  produce : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit
+
+/-- The result of one HTTP/2 response-plan handler: either a finite response written exactly as
+the existing routes write it, or a streaming response head and producer plan. -/
+inductive H2ResponsePlanResult where
+  /-- A finite response delivered through the existing response paths unchanged. -/
+  | finite (response : H2Response)
+  /-- A streaming response head committed before the producer runs, with its producer plan. -/
+  | streaming (head : Http.Server.StreamingResponseHead) (plan : H2ResponsePlan)
+
+/-- A handler on an HTTP/2 streaming-sink route. -/
+abbrev H2ResponsePlanHandler (Context : Type) :=
+  Context → H2Request → LeanIn.Task.EAsync IO.Error H2ResponsePlanResult
+
 /-- One failure observation `serveH2CarrierGroupPinnedStreaming` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
 connection-scoped failure ends the connection after its GOAWAY. -/
@@ -377,6 +515,13 @@ private inductive ServerEvent where
   computes the stream's `Http.H2.Server.State.responseCredit` and grants it on the stream's credit
   channel, or holds the request until draining buffered response bytes releases credit. -/
   | responseCreditRequest (streamId : UInt32)
+  /-- A streaming response plan's validated head, trailers and off-owner producer for the owner
+  lane to commit and start. -/
+  | responseStreamHead (streamId : UInt32) (status : Http.Status)
+      (headers : Array Http.Header) (trailers : Array Http.Header)
+      (producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit)
+  /-- One stream's producer submitted a sink operation to its `StreamJob`. -/
+  | sinkReady (streamId : UInt32)
 
 /-- One message of a per-stream mailbox: the stream's work item, one body piece with its offset,
 or its trailing headers. -/
@@ -542,11 +687,34 @@ private def streamMailboxCapacity : Nat := 8
 
 private def eventChannelCapacity : Nat := 256
 
+/-- One unresolved sink operation held by the owner for a stream. -/
+private inductive H2SinkPending where
+  | ready (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | write (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus) (remaining : ByteArray)
+  | waitClosed (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+
+private def H2SinkPending.completion : H2SinkPending → LeanIn.Task.Slot Http.Server.ResponseSinkStatus
+  | .ready completion => completion
+  | .write completion _ => completion
+  | .waitClosed completion => completion
+
+/-- One streaming response's owner-lane bookkeeping: its capacity-1 sink-operation queue, sink
+closed/aborted flags, current unresolved operation, plan trailers, and spawned producer handle. -/
+private structure H2SinkStreamRuntime where
+  streamId : UInt32
+  job : LeanIn.Runtime.StreamJob H2SinkOp
+  closed : IO.Ref Bool
+  aborted : IO.Ref Bool
+  pending : IO.Ref (Option H2SinkPending)
+  trailers : Array Http.Header
+  producer : IO.Ref (Option (LeanIn.Task.Task (Except IO.Error Unit)))
+
 /-- The connection's serving state threaded through its compiled machines: the handler closure
 over the caller's context, the dispatch selection, the event channel, the owner bookkeeping refs,
 the failure callback, the stage record, and the owner and shared routes. -/
 private structure ConnectionRuntime where
   handler : H2Request → LeanIn.Task.EAsync IO.Error H2Response
+  sinkHandler? : Option (H2Request → LeanIn.Task.EAsync IO.Error H2ResponsePlanResult)
   pool : LeanIn.Runtime.BlockingPool
   hooks : LeanIn.Runtime.Hooks
   dispatch : H2Dispatch
@@ -554,6 +722,7 @@ private structure ConnectionRuntime where
   events : LeanIn.Task.Sync.Channel ServerEvent
   streamsRef : IO.Ref (Array StreamRuntime)
   inlineRef : IO.Ref InlineState
+  sinkStreamsRef : IO.Ref (Array H2SinkStreamRuntime)
   stage? : Option StageConnection
   onFailure : H2Failure → IO Unit
   clock : LeanIn.Runtime.Clock
@@ -561,6 +730,7 @@ private structure ConnectionRuntime where
   push : LeanIn.Task.Item → BaseIO Unit
   sharedPush : LeanIn.Task.Item → BaseIO Unit
   spawnWorker : LeanIn.Task.Async (Except IO.Error Unit) → IO Unit
+  spawnWorkerHandle : LeanIn.Task.Async (Except IO.Error Unit) → IO (LeanIn.Task.Task (Except IO.Error Unit))
 
 private def resetDetail : String := "the HTTP/2 stream was reset by the peer"
 
@@ -1590,6 +1760,93 @@ private def runHandlerWork (streamId : UInt32)
           | .ok () => pure ()
           | .error error => LeanIn.Task.Async.ofIO (throw error)
 
+/-- The validated shape of one streaming response plan head. -/
+private inductive H2PlanShape where
+  | headOnly
+  | streaming
+
+/-- Pre-byte validation for a streaming response plan: status range, no informational final
+response, head-only trailer refusal, and the HTTP/2 trailer field policy (no pseudo-header or
+connection-specific fields) so a bad plan fails stream-locally before its response head commits. -/
+private def classifyH2StreamingPlan (streamId : UInt32) (method : Http.Method)
+    (head : Http.Server.StreamingResponseHead) (trailers : Array Http.Header) :
+    Except String H2PlanShape := do
+  if head.status.code < 100 || head.status.code > 999 then
+    throw s!"the response status {head.status.code} is outside 100 through 999"
+  if head.status.isInformational then
+    throw s!"the response status {head.status.code} is informational; this route writes one final response"
+  let headOnly := method == .head || head.status.isNoBody || head.status.code == 205
+  if headOnly && !trailers.isEmpty then
+    throw "a head-only response cannot carry response trailers"
+  for header in trailers do
+    match header.name.toList with
+    | ':' :: _ =>
+        throw s!"stream {streamId} response trailers carried pseudo-header field {header.name}"
+    | _ => pure ()
+    if header.nameEq "connection" || header.nameEq "keep-alive"
+        || header.nameEq "proxy-connection" || header.nameEq "transfer-encoding"
+        || header.nameEq "upgrade" || header.nameEq "te" then
+      throw s!"stream {streamId} response trailers carried connection-specific field {header.name}"
+    match header.validate with
+    | .error _ =>
+        throw s!"stream {streamId} response trailers carried invalid field {header.name}"
+    | .ok () => pure ()
+  if headOnly then pure .headOnly else pure .streaming
+
+/-- Run one streaming-sink route's mailbox handler work: call the plan handler, deliver a finite
+response through the existing delivery machine unchanged, or validate and send the streaming plan
+head and producer for the owner lane to commit and start. -/
+private def runSinkHandlerWork (streamId : UInt32)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (routeHandler : H2Request → LeanIn.Task.EAsync IO.Error H2ResponsePlanResult)
+    (head : Http.H2.Server.RequestHead) (body : H2BodyReader)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (creditChannel : LeanIn.Task.Sync.Channel Nat) (reset : IO.Ref Bool)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (stage? : Option StageConnection) (ticket : Nat) :
+    LeanIn.Task.Async Unit := do
+  if ← LeanIn.Task.Async.ofIO reset.get then
+    pure ()
+  else do
+    let request : H2Request := { streamId := streamId, head := head, body := body }
+    stageRecordAsync stage? ticket stageIndexHandlerStart
+    stageBumpAsync stage? ticket stageIndexOutcomeAwaits
+    let outcome : Except IO.Error H2ResponsePlanResult ← routeHandler request
+    stageRecordAsync stage? ticket stageIndexHandlerDone
+    if ← LeanIn.Task.Async.ofIO reset.get then
+      pure ()
+    else
+      match outcome with
+      | .error error => do
+          let _ ← sendResponseEvent streamId events reset
+            (.responseFailed streamId (toString error) false) stage? ticket
+          pure ()
+      | .ok result =>
+          match result with
+          | .finite response =>
+              let delivered : Except IO.Error Unit ←
+                deliverResponseMachine () push streamId head.method response events
+                  creditChannel reset pool hooks stage? ticket
+              match delivered with
+              | .ok () => pure ()
+              | .error error => LeanIn.Task.Async.ofIO (throw error)
+          | .streaming streamHead plan =>
+              match classifyH2StreamingPlan streamId head.method streamHead plan.trailers with
+              | .error detail => do
+                  let _ ← sendResponseEvent streamId events reset
+                    (.responseFailed streamId detail false) stage? ticket
+                  pure ()
+              | .ok .headOnly => do
+                  let _ ← sendResponseEvent streamId events reset
+                    (.responseHead streamId streamHead.status streamHead.headers true)
+                    stage? ticket
+                  pure ()
+              | .ok .streaming => do
+                  let _ ← sendResponseEvent streamId events reset
+                    (.responseStreamHead streamId streamHead.status streamHead.headers
+                      plan.trailers plan.produce) stage? ticket
+                  pure ()
+
 /-- Consume every buffered message of a mailbox that is already closed. -/
 private partial def drainClosedMailbox (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
     (stage? : Option StageConnection) (ticket : Nat) :
@@ -1686,6 +1943,117 @@ holds no cursor state or refs. -/
 private def bodylessBodyReader : H2BodyReader :=
   { next := (pure H2BodyRead.end : LeanIn.Task.EAsync IO.Error H2BodyRead) }
 
+/-- Find one active streaming-sink runtime on the owner lane. -/
+private def findSinkRuntimeIO (connection : ConnectionRuntime) (streamId : UInt32) :
+    IO (Option H2SinkStreamRuntime) := do
+  let runtimes ← connection.sinkStreamsRef.get
+  pure (runtimes.findSome? fun runtime =>
+    if runtime.streamId == streamId then some runtime else none)
+
+/-- Complete one sink operation slot and settle its capacity-1 job permit. -/
+private def finishSinkOpIO (runtime : H2SinkStreamRuntime)
+    (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+    (status : Http.Server.ResponseSinkStatus) : IO Unit := do
+  let _ ← LeanIn.Task.Slot.complete completion status
+  let _ ← LeanIn.Runtime.StreamJob.settle runtime.job 1
+  pure ()
+
+/-- Complete and clear the runtime's pending operation, settling its job permit; reports whether
+one was pending. -/
+private def finishSinkPendingIO (runtime : H2SinkStreamRuntime)
+    (status : Http.Server.ResponseSinkStatus) : IO Bool := do
+  let pending? ← runtime.pending.get
+  runtime.pending.set none
+  match pending? with
+  | some pending => do
+      finishSinkOpIO runtime pending.completion status
+      pure true
+  | none => pure false
+
+/-- Close one sink runtime: mark it closed, resolve its pending operation `.closed` and settle its
+job permit, and on an abort also cancel the job and cancel the producer task (unless a pending
+sink operation was just completed `.closed`, in which case the producer's continuation observes
+that closure before stopping). A normal retirement after end keeps the producer call's completion
+path intact. -/
+private def closeSinkRuntimeIO (connection : ConnectionRuntime)
+    (runtime : H2SinkStreamRuntime) (aborted : Bool) : IO Unit := do
+  runtime.closed.set true
+  if aborted then runtime.aborted.set true
+  let hadPending ← finishSinkPendingIO runtime .closed
+  if aborted then
+    let _ ← LeanIn.Runtime.StreamJob.cancel runtime.job
+    if !hadPending then
+      match ← runtime.producer.get with
+      | some task =>
+          LeanIn.Task.Task.cancel task connection.sharedPush
+            (.error (.userError "the HTTP/2 stream retired before the streaming producer finished"))
+      | none => pure ()
+    else
+      pure ()
+  else
+    pure ()
+
+/-- Close and remove one stream's streaming-sink runtime. -/
+private def closeSinkStreamIO (connection : ConnectionRuntime) (streamId : UInt32)
+    (aborted : Bool) : IO Unit := do
+  match ← findSinkRuntimeIO connection streamId with
+  | none => pure ()
+  | some runtime =>
+      closeSinkRuntimeIO connection runtime aborted
+      connection.sinkStreamsRef.modify fun runtimes =>
+        runtimes.filter fun entry => entry.streamId != streamId
+
+/-- The off-owner streaming producer wrapper: run the plan's producer, auto-end with the plan's
+trailers when it returns normally without having ended, and report a non-cancelled producer failure
+as the existing post-head connection-level failure event. -/
+private def runSinkProducerTask (runtime : H2SinkStreamRuntime) (sink : H2ResponseSink)
+    (producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit) :
+    LeanIn.Task.Async Unit := do
+  let outcome : Except IO.Error Unit ← producer sink
+  match outcome with
+  | .ok () =>
+      let aborted ← LeanIn.Task.Async.ofIO (H2ResponseSink.isAborted sink)
+      if aborted then
+        pure ()
+      else do
+        let endOutcome : Except IO.Error Http.Server.ResponseSinkStatus ←
+          H2ResponseSink.end sink
+        pure ()
+  | .error error =>
+      let aborted ← LeanIn.Task.Async.ofIO (H2ResponseSink.isAborted sink)
+      if aborted then
+        pure ()
+      else do
+        let _ ← H2ResponseSink.reportPostHeadFailure sink (toString error)
+        pure ()
+
+/-- Install one stream's sink runtime and spawn its off-owner producer task. -/
+private def installSinkStreamIO (connection : ConnectionRuntime) (streamId : UInt32)
+    (trailers : Array Http.Header)
+    (producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit) : IO Unit := do
+  let job ← LeanIn.Runtime.StreamJob.new 1
+  let closed ← IO.mkRef false
+  let aborted ← IO.mkRef false
+  let pending ← IO.mkRef (none : Option H2SinkPending)
+  let producerRef ← IO.mkRef (none : Option (LeanIn.Task.Task (Except IO.Error Unit)))
+  let wake : H2SinkWake :=
+    { notify := fun _ =>
+        LeanIn.Task.Sync.Channel.send connection.events (.sinkReady streamId)
+      fail := fun detail =>
+        LeanIn.Task.Sync.Channel.send connection.events
+          (.responseFailed streamId detail true) }
+  let impl : H2ResponseSinkImpl :=
+    { streamId := streamId, job := job, closed := closed, aborted := aborted, wake := wake }
+  let sink := H2ResponseSink.ofImpl impl
+  let runtime : H2SinkStreamRuntime :=
+    { streamId := streamId, job := job, closed := closed, aborted := aborted,
+      pending := pending, trailers := trailers, producer := producerRef }
+  connection.sinkStreamsRef.modify fun runtimes => runtimes.push runtime
+  let task ← connection.spawnWorkerHandle
+    (LeanIn.Task.EAsync.ofAsync (runSinkProducerTask runtime sink producer))
+  producerRef.set (some task)
+  pure ()
+
 /-- Create one bodyless request stream's direct worker task: no per-stream mailbox channel, no
 channel work item, no pending queue and no close drain are created. The handler runs off the owner
 lane with the constant `.end` body reader and its response is delivered by the existing response
@@ -1697,9 +2065,15 @@ private def openBodylessStreamIO (connection : ConnectionRuntime)
   let creditChannel ← LeanIn.Task.Sync.Channel.new Nat 1
   let creditWaiting ← IO.mkRef false
   let work : LeanIn.Task.Async Unit :=
-    runHandlerWork streamId connection.sharedPush connection.handler head bodylessBodyReader
-      connection.events creditChannel reset connection.pool connection.hooks connection.stage?
-      ticket
+    match connection.sinkHandler? with
+    | some sinkHandler =>
+        runSinkHandlerWork streamId connection.sharedPush sinkHandler head bodylessBodyReader
+          connection.events creditChannel reset connection.pool connection.hooks
+          connection.stage? ticket
+    | none =>
+        runHandlerWork streamId connection.sharedPush connection.handler head bodylessBodyReader
+          connection.events creditChannel reset connection.pool connection.hooks connection.stage?
+          ticket
   let spawned ← IO.mkRef false
   let runtime : StreamRuntime :=
     .bodyless streamId reset creditChannel creditWaiting ticket work spawned
@@ -1746,8 +2120,14 @@ private def openStreamIO (connection : ConnectionRuntime)
       let body : H2BodyReader := { next := cursor.next }
       let creditChannel ← LeanIn.Task.Sync.Channel.new Nat 1
       let creditWaiting ← IO.mkRef false
-      let work := runHandlerWork streamId push connection.handler head body connection.events
-        creditChannel reset connection.pool connection.hooks stage? ticket
+      let work : LeanIn.Task.Async Unit :=
+        match connection.sinkHandler? with
+        | some sinkHandler =>
+            runSinkHandlerWork streamId push sinkHandler head body connection.events
+              creditChannel reset connection.pool connection.hooks stage? ticket
+        | none =>
+            runHandlerWork streamId push connection.handler head body connection.events
+              creditChannel reset connection.pool connection.hooks stage? ticket
       let item : H2WorkItem := { streamId := streamId, head := head, run := work }
       -- The work item starts in the owner's pending queue; the next delivery opportunity for this
       -- stream or the end of the current complete-frame batch offers it with `trySend`. A reset
@@ -2138,6 +2518,7 @@ private def publishStreamIO (connection : ConnectionRuntime) (streamId : UInt32)
   match connection.dispatch with
   | .mailbox => closeStreamIO connection.streamsRef streamId isReset
   | .inline => closeInlineStreamIO connection.inlineRef streamId isReset
+  closeSinkStreamIO connection streamId isReset
 
 /-- Apply one core action list's effects and writes: contiguous `.writeFrame` actions coalesce into
 one write batch submitted with `PinnedConn.sendAsync` (one chunk) or `PinnedConn.sendAllAsync`
@@ -2472,6 +2853,170 @@ private async def stepInlineServerEventMachine (pc : LeanIn.Runtime.PinnedConn)
       | some error => return (nextState, some error)
       | .none => return (nextState, none)
 
+/-- What advancing one or all pending sink operations produced. -/
+private inductive H2SinkProgress where
+  | done (state : Http.H2.Server.State)
+  | failed (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
+
+/-- Lift one sink-runtime IO action into the error-value task layer. -/
+private def h2SinkIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+
+/-- Advance one stream's pending `ready` or `write` operation against the current response
+credit. A write loops over chunks while credit remains, emitting each non-final DATA chunk
+immediately through the owner-lane step and performing its actions, and leaves the remaining
+bytes pending when credit reaches zero. -/
+private partial def progressSinkPendingAsync (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (runtime : H2SinkStreamRuntime)
+    (state : Http.H2.Server.State) : LeanIn.Task.EAsync IO.Error H2SinkProgress := do
+  let closed ← h2SinkIO runtime.closed.get
+  let pending? ← h2SinkIO runtime.pending.get
+  match pending? with
+  | none => pure (.done state)
+  | some (.waitClosed _) => pure (.done state)
+  | some pending =>
+      if closed then do
+        h2SinkIO (runtime.pending.set none)
+        h2SinkIO (finishSinkOpIO runtime pending.completion .closed)
+        pure (.done state)
+      else
+        match pending with
+        | .ready completion =>
+            let credit := Http.H2.Server.State.responseCredit state runtime.streamId
+            if credit == 0 then
+              pure (.done state)
+            else do
+              h2SinkIO (runtime.pending.set none)
+              h2SinkIO (finishSinkOpIO runtime completion .ok)
+              pure (.done state)
+        | .write completion remaining =>
+            if remaining.isEmpty then do
+              h2SinkIO (runtime.pending.set none)
+              h2SinkIO (finishSinkOpIO runtime completion .ok)
+              pure (.done state)
+            else
+              let credit := Http.H2.Server.State.responseCredit state runtime.streamId
+              if credit == 0 then
+                pure (.done state)
+              else
+                let chunkSize := min remaining.size credit
+                let chunk := remaining.extract 0 chunkSize
+                let rest := remaining.extract chunkSize remaining.size
+                let stepped ← stepInlineServerEventMachine pc connection state
+                  (.responseChunk runtime.streamId chunk false)
+                let nextState := stepped.1
+                match stepped.2 with
+                | some error => do
+                    h2SinkIO (runtime.pending.set none)
+                    h2SinkIO (finishSinkOpIO runtime completion .closed)
+                    pure (.failed nextState error)
+                | none =>
+                    if rest.isEmpty then do
+                      h2SinkIO (runtime.pending.set none)
+                      h2SinkIO (finishSinkOpIO runtime completion .ok)
+                      pure (.done nextState)
+                    else do
+                      h2SinkIO (runtime.pending.set (some (.write completion rest)))
+                      progressSinkPendingAsync pc connection runtime nextState
+        | .waitClosed _ => pure (.done state)
+
+/-- Process the stream's submitted sink operation from its capacity-1 job queue: immediate
+`status`/`end` operations, or an unresolved `ready`/`write`/`waitClosed` operation held in the
+runtime and advanced against credit. -/
+private def processSinkReadyAsync (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (runtime : H2SinkStreamRuntime)
+    (state : Http.H2.Server.State) : LeanIn.Task.EAsync IO.Error H2SinkProgress := do
+  let pending? ← h2SinkIO runtime.pending.get
+  match pending? with
+  | some _ => pure (.done state)
+  | none =>
+      let batch ← h2SinkIO (LeanIn.Runtime.StreamJob.takeBatch runtime.job 1)
+      match batch with
+      | .empty => pure (.done state)
+      | .closed =>
+          let closed ← h2SinkIO runtime.closed.get
+          if !closed then h2SinkIO (runtime.closed.set true) else pure ()
+          pure (.done state)
+      | .batch items =>
+          match items with
+          | [] => pure (.done state)
+          | op :: _ =>
+              let closed ← h2SinkIO runtime.closed.get
+              match op with
+              | .status completion => do
+                  h2SinkIO (finishSinkOpIO runtime completion
+                    (if closed then .closed else .ok))
+                  pure (.done state)
+              | .ready completion =>
+                  if closed then do
+                    h2SinkIO (finishSinkOpIO runtime completion .closed)
+                    pure (.done state)
+                  else do
+                    h2SinkIO (runtime.pending.set (some (.ready completion)))
+                    progressSinkPendingAsync pc connection runtime state
+              | .write completion bytes =>
+                  if closed then do
+                    h2SinkIO (finishSinkOpIO runtime completion .closed)
+                    pure (.done state)
+                  else if bytes.isEmpty then do
+                    h2SinkIO (finishSinkOpIO runtime completion .ok)
+                    pure (.done state)
+                  else do
+                    h2SinkIO (runtime.pending.set (some (.write completion bytes)))
+                    progressSinkPendingAsync pc connection runtime state
+              | .end completion =>
+                  if closed then do
+                    h2SinkIO (finishSinkOpIO runtime completion .closed)
+                    pure (.done state)
+                  else do
+                    let endEvent : Http.H2.Server.Event :=
+                      if runtime.trailers.isEmpty then
+                        .responseChunk runtime.streamId ByteArray.empty true
+                      else
+                        .responseTrailers runtime.streamId runtime.trailers
+                    let stepped ← stepInlineServerEventMachine pc connection state endEvent
+                    match stepped.2 with
+                    | some error => do
+                        h2SinkIO (finishSinkOpIO runtime completion .closed)
+                        pure (.failed stepped.1 error)
+                    | none => do
+                        h2SinkIO (runtime.closed.set true)
+                        h2SinkIO (finishSinkOpIO runtime completion .ok)
+                        let _ ← h2SinkIO (LeanIn.Runtime.StreamJob.cancel runtime.job)
+                        pure (.done stepped.1)
+              | .waitClosed completion =>
+                  if closed then do
+                    h2SinkIO (finishSinkOpIO runtime completion .closed)
+                    pure (.done state)
+                  else do
+                    h2SinkIO (runtime.pending.set (some (.waitClosed completion)))
+                    pure (.done state)
+
+/-- Advance every sink runtime with a pending `ready` or `write` operation in array order. -/
+private partial def progressAllSinkFrom (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (runtimes : Array H2SinkStreamRuntime)
+    (index : Nat) (state : Http.H2.Server.State) :
+    LeanIn.Task.EAsync IO.Error H2SinkProgress := do
+  if h : index < runtimes.size then
+    let runtime := runtimes[index]
+    let pending? ← h2SinkIO runtime.pending.get
+    match pending? with
+    | none => progressAllSinkFrom pc connection runtimes (index + 1) state
+    | some (.waitClosed _) => progressAllSinkFrom pc connection runtimes (index + 1) state
+    | some _ =>
+        let progressed ← progressSinkPendingAsync pc connection runtime state
+        match progressed with
+        | .failed failedState error => pure (.failed failedState error)
+        | .done nextState => progressAllSinkFrom pc connection runtimes (index + 1) nextState
+  else
+    pure (.done state)
+
+private def progressAllSinkAsync (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State) :
+    LeanIn.Task.EAsync IO.Error H2SinkProgress := do
+  let runtimes ← h2SinkIO connection.sinkStreamsRef.get
+  progressAllSinkFrom pc connection runtimes 0 state
+
 /-- Off-owner streaming response pump for an inline response whose head has already been written
 on the owner lane: opens the response body source on the route's blocking pool, then pumps its
 credit-bounded chunks through `pumpBodyMachine` into the connection's event channel, ending with a
@@ -2766,6 +3311,79 @@ private async def runInlineHandlerMachine (pc : LeanIn.Runtime.PinnedConn)
   stageRecord stage? ticket stageIndexHandlerDone
   return outcome
 
+/-- The pinned-body machine for one inline streaming-plan handler run. -/
+private async def runInlinePlanHandlerMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (handler : H2Request → LeanIn.Task.EAsync IO.Error H2ResponsePlanResult)
+    (request : H2Request) (stage? : Option StageConnection) (ticket : Nat) :
+    Except IO.Error H2ResponsePlanResult := do
+  let _unused := pc
+  stageRecord stage? ticket stageIndexHandlerStart
+  stageBump stage? ticket stageIndexOutcomeAwaits
+  let outcome : Except IO.Error H2ResponsePlanResult :=
+    await (LeanIn.Async.awaitOp push (handler request))
+  stageRecord stage? ticket stageIndexHandlerDone
+  return outcome
+
+/-- Run one ready inline stream's streaming-plan handler on the owner lane and deliver its result:
+a finite response uses the existing inline delivery unchanged; a streaming plan validates
+pre-byte, commits and flushes its head through the core actions, and for a non-head-only response
+installs the sink runtime and spawns the producer off-owner. -/
+private async def runReadyInlinePlanHandlerMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (streamId : UInt32) (head : Http.H2.Server.RequestHead)
+    (cursor : InlineBodyCursor) (responseReset : IO.Ref Bool)
+    (creditChannel : LeanIn.Task.Sync.Channel Nat)
+    (sinkHandler : H2Request → LeanIn.Task.EAsync IO.Error H2ResponsePlanResult) :
+    InlineRunResult := do
+  let request : H2Request :=
+    { streamId := streamId, head := head, body := { next := cursor.next } }
+  let outcome : Except IO.Error H2ResponsePlanResult :=
+    await (runInlinePlanHandlerMachine.run pc connection.push sinkHandler request
+      connection.stage? cursor.stageTicket)
+  match outcome with
+  | .error error =>
+      return (.streamFailure streamId (toString error) state)
+  | .ok result =>
+      match result with
+      | .finite response =>
+          let delivered : InlineResponseOutcome :=
+            await (deliverInlineResponseMachine.run pc connection cursor.stageTicket state streamId
+              responseReset creditChannel head.method response)
+          match delivered with
+          | .done nextState => return (.done nextState)
+          | .streamFailure detail =>
+              return (.streamFailure streamId detail state)
+          | .connectionFailure nextState error => return (.failed nextState error)
+      | .streaming streamHead0 plan0 =>
+          let streamHead : Http.Server.StreamingResponseHead := streamHead0
+          let plan : H2ResponsePlan := plan0
+          match classifyH2StreamingPlan streamId head.method streamHead plan.trailers with
+          | .error detail => return (.streamFailure streamId detail state)
+          | .ok .headOnly =>
+              let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                await (stepInlineServerEventMachine.run pc connection state
+                  (.responseHead streamId streamHead.status streamHead.headers true))
+              match stepped.2 with
+              | some error => return (.failed stepped.1 error)
+              | .none => return (.done stepped.1)
+          | .ok .streaming =>
+              let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                await (stepInlineServerEventMachine.run pc connection state
+                  (.responseHead streamId streamHead.status streamHead.headers false))
+              match stepped.2 with
+              | some error => return (.failed stepped.1 error)
+              | .none =>
+                  match Http.H2.Server.State.streamActive stepped.1 streamId with
+                  | Bool.true =>
+                      let _installed : Unit :=
+                        await (LeanIn.Async.awaitOp connection.push
+                          (LeanIn.Task.Async.ofIO
+                            (installSinkStreamIO connection streamId plan.trailers plan.produce)))
+                      flushWaitingCreditsIO connection stepped.1
+                      return (.done stepped.1)
+                  | Bool.false => return (.done stepped.1)
+
 /-- Run one ready inline stream's handler on the connection's owner lane and deliver its response.
 No mailbox channel, no per-stream handler worker computation, and no channel work item are
 created: the handler computation starts on the owner lane over the owner-buffered request body,
@@ -2780,23 +3398,30 @@ private async def runReadyInlineHandlerMachine (pc : LeanIn.Runtime.PinnedConn)
     (cursor : InlineBodyCursor) (responseReset : IO.Ref Bool)
     (creditChannel : LeanIn.Task.Sync.Channel Nat) : InlineRunResult := do
   let _unused := pc
-  let request : H2Request :=
-    { streamId := streamId, head := head, body := { next := cursor.next } }
-  let outcome : Except IO.Error H2Response :=
-    await (runInlineHandlerMachine.run pc connection.push connection.handler request
-      connection.stage? cursor.stageTicket)
-  match outcome with
-  | .error error =>
-      return (.streamFailure streamId (toString error) state)
-  | .ok response =>
-      let delivered : InlineResponseOutcome :=
-        await (deliverInlineResponseMachine.run pc connection cursor.stageTicket state streamId
-          responseReset creditChannel head.method response)
-      match delivered with
-      | .done nextState => return (.done nextState)
-      | .streamFailure detail =>
-          return (.streamFailure streamId detail state)
-      | .connectionFailure nextState error => return (.failed nextState error)
+  match connection.sinkHandler? with
+  | some sinkHandler =>
+      let planResult : InlineRunResult :=
+        await (runReadyInlinePlanHandlerMachine.run pc connection state streamId head cursor
+          responseReset creditChannel sinkHandler)
+      return planResult
+  | none =>
+      let request : H2Request :=
+        { streamId := streamId, head := head, body := { next := cursor.next } }
+      let outcome : Except IO.Error H2Response :=
+        await (runInlineHandlerMachine.run pc connection.push connection.handler request
+          connection.stage? cursor.stageTicket)
+      match outcome with
+      | .error error =>
+          return (.streamFailure streamId (toString error) state)
+      | .ok response =>
+          let delivered : InlineResponseOutcome :=
+            await (deliverInlineResponseMachine.run pc connection cursor.stageTicket state streamId
+              responseReset creditChannel head.method response)
+          match delivered with
+          | .done nextState => return (.done nextState)
+          | .streamFailure detail =>
+              return (.streamFailure streamId detail state)
+          | .connectionFailure nextState error => return (.failed nextState error)
 
 /-- What draining the inline work produced: the core state and deferred stream failures, or the
 connection-level failure and the deferred entries queued at that point. -/
@@ -3043,9 +3668,20 @@ private async def processFramesMachine (pc : LeanIn.Runtime.PinnedConn)
           | some error => return (.failed nextState error)
           | .none =>
               flushWaitingCreditsIO connection nextState
-              let state := nextState
-              let buffer := rest
-              recurse
+              let sunk : Except IO.Error H2SinkProgress :=
+                await (LeanIn.Async.awaitOp connection.push
+                  (progressAllSinkAsync pc connection nextState))
+              match sunk with
+              | .error error =>
+                  return (.failed nextState (.invalidEvent (toString error)))
+              | .ok progressed =>
+                  match progressed with
+                  | .failed failedState error => return (.failed failedState error)
+                  | .done sunkState =>
+                      flushWaitingCreditsIO connection sunkState
+                      let state := sunkState
+                      let buffer := rest
+                      recurse
 
 /-- Write a GOAWAY frame for a connection-level failure as a best-effort last frame: the carrier
 may already be closed, and a carrier write failure is swallowed because the connection is ending.
@@ -3090,6 +3726,10 @@ private def finishFailureBookkeepingIO (connection : ConnectionRuntime) : IO Uni
     | some cursorRef => markInlineCursorReset cursorRef
     | none => pure ()
   connection.inlineRef.set {}
+  let sinks ← connection.sinkStreamsRef.get
+  for runtime in sinks do
+    closeSinkRuntimeIO connection runtime true
+  connection.sinkStreamsRef.set #[]
   LeanIn.Task.Sync.Channel.close connection.events
 
 /-- Report a connection-level failure through the required callback: one stream-scoped row per
@@ -3220,6 +3860,54 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
   | some eventValue =>
       let event : ServerEvent := eventValue
       match event with
+      | .responseStreamHead headStreamId headStatus headHeaders headTrailers producer0 =>
+          let streamId : UInt32 := headStreamId
+          let status : Http.Status := headStatus
+          let headers : Array Http.Header := headHeaders
+          let trailers : Array Http.Header := headTrailers
+          let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := producer0
+          let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+            await (stepInlineServerEventMachine.run pc connection state
+              (.responseHead streamId status headers false))
+          match stepped.2 with
+          | some error =>
+              await (finishFailureMachine.run () pc connection stepped.1 error deferred)
+              return .finish
+          | .none =>
+              match Http.H2.Server.State.streamActive stepped.1 streamId with
+              | Bool.true =>
+                  let _installed : Unit :=
+                    await (LeanIn.Async.awaitOp connection.push
+                      (LeanIn.Task.Async.ofIO
+                        (installSinkStreamIO connection streamId trailers producer)))
+                  flushWaitingCreditsIO connection stepped.1
+                  return (.continue stepped.1 remaining deferred)
+              | Bool.false =>
+                  return (.continue stepped.1 remaining deferred)
+      | .sinkReady readyStreamId =>
+          let streamId : UInt32 := readyStreamId
+          let found : Option H2SinkStreamRuntime :=
+            await (LeanIn.Async.awaitOp connection.push
+              (LeanIn.Task.Async.ofIO (findSinkRuntimeIO connection streamId)))
+          match found with
+          | none => return (.continue state remaining deferred)
+          | some runtime =>
+              let progressed : Except IO.Error H2SinkProgress :=
+                await (LeanIn.Async.awaitOp connection.push
+                  (processSinkReadyAsync pc connection runtime state))
+              match progressed with
+              | .error error =>
+                  await (finishFailureMachine.run () pc connection state
+                    (.invalidEvent (toString error)) deferred)
+                  return .finish
+              | .ok result =>
+                  match result with
+                  | .failed failedState error =>
+                      await (finishFailureMachine.run () pc connection failedState error deferred)
+                      return .finish
+                  | .done nextState =>
+                      flushWaitingCreditsIO connection nextState
+                      return (.continue nextState remaining deferred)
       | .responseFailed failedStreamId failedDetail false =>
           let streamId : UInt32 := failedStreamId
           let detail : String := failedDetail
@@ -3278,6 +3966,12 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
             | .responseCreditRequest _ =>
                 .error (.invalidEvent
                   "the response credit request event reached the handler dispatch")
+            | .responseStreamHead _ _ _ _ _ =>
+                .error (.invalidEvent
+                  "the response stream head event reached the handler dispatch")
+            | .sinkReady _ =>
+                .error (.invalidEvent
+                  "the sink-ready event reached the handler dispatch")
             | .bytes _ => .error (.invalidEvent "the byte event reached the handler dispatch")
             | .eof _ => .error (.invalidEvent
                 "the end-of-stream event reached the handler dispatch")
@@ -3414,9 +4108,11 @@ private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
 
 /-- Serve one accepted HTTP/2 connection on its owner lane: create the event channel and launch the
 connection's one long-lived compiled machine through the connection route. -/
-private def serveConnection {cap : Nat} {Context : Type}
+private def serveConnectionWithHandlers {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
-    (context : Context) (handler : H2TrailerStreamingHandler Context)
+    (context : Context)
+    (handler? : Option (H2TrailerStreamingHandler Context))
+    (sinkHandler? : Option (H2ResponsePlanHandler Context))
     (onFailure : H2Failure → IO Unit) (options : H2Options)
     (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
@@ -3436,6 +4132,7 @@ private def serveConnection {cap : Nat} {Context : Type}
   let events ← ownerIO pc (LeanIn.Task.Sync.Channel.new ServerEvent eventChannelCapacity)
   let streamsRef ← ownerIO pc (IO.mkRef (#[] : Array StreamRuntime))
   let inlineRef ← ownerIO pc (IO.mkRef ({} : InlineState))
+  let sinkStreamsRef ← ownerIO pc (IO.mkRef (#[] : Array H2SinkStreamRuntime))
   let clock := options.readControls.clock?.getD (LeanIn.Runtime.Clock.live hooks)
   let readControls : LeanIn.Runtime.PinnedRecvControls :=
     { size := 65536
@@ -3444,25 +4141,71 @@ private def serveConnection {cap : Nat} {Context : Type}
   let push := ownerPush pc
   let sharedPush := LeanIn.Runtime.sharedPush executor
   let routeHandler : H2Request → LeanIn.Task.EAsync IO.Error H2Response :=
-    fun request => handler context request
+    match handler? with
+    | some handler => fun request => handler context request
+    | none => fun _ =>
+        (pure { head := { status := { code := 500 } } } :
+          LeanIn.Task.EAsync IO.Error H2Response)
+  let routeSinkHandler? : Option (H2Request → LeanIn.Task.EAsync IO.Error H2ResponsePlanResult) :=
+    match sinkHandler? with
+    | some sinkHandler => some (fun request => sinkHandler context request)
+    | none => none
+  let spawnWorkerHandle : LeanIn.Task.Async (Except IO.Error Unit) →
+      IO (LeanIn.Task.Task (Except IO.Error Unit)) :=
+    fun work => LeanIn.Runtime.spawnShared executor work
   let spawnWorker : LeanIn.Task.Async (Except IO.Error Unit) → IO Unit :=
     fun work => do
-      let _ ← LeanIn.Runtime.spawnShared executor work
+      let _ ← spawnWorkerHandle work
       pure ()
   let connection : ConnectionRuntime :=
-    { handler := routeHandler, pool := pool, hooks := hooks, dispatch := options.dispatch
+    { handler := routeHandler, sinkHandler? := routeSinkHandler?,
+      pool := pool, hooks := hooks, dispatch := options.dispatch
       inlineResponsePrefetch :=
         options.dispatch == .inline && options.inlineResponsePrefetch
-      events := events, streamsRef := streamsRef, inlineRef := inlineRef
+      events := events, streamsRef := streamsRef, inlineRef := inlineRef,
+      sinkStreamsRef := sinkStreamsRef,
       stage? := stage?, onFailure := onFailure, clock := clock, readControls := readControls
-      push := push, sharedPush := sharedPush, spawnWorker := spawnWorker }
+      push := push, sharedPush := sharedPush, spawnWorker := spawnWorker,
+      spawnWorkerHandle := spawnWorkerHandle }
   let run : LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
     runPinnedMachine pc (fun pc' done abort =>
       connectionMachine.runWithAbort pc' connection options.serverSettings done abort)
   let outcome ← run
   match outcome with
   | .ok () => pure ()
-  | .error error => throw error
+  | .error error => do
+      match connection.sinkHandler? with
+      | some _ =>
+          let sinks ← ownerIO pc connection.sinkStreamsRef.get
+          if !sinks.isEmpty then
+            ownerIO pc do
+              for runtime in sinks do
+                closeSinkRuntimeIO connection runtime true
+              connection.sinkStreamsRef.set #[]
+      | none => pure ()
+      throw error
+
+/-- Serve one accepted HTTP/2 connection with the trailer-aware handler shape. -/
+private def serveConnection {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (context : Context) (handler : H2TrailerStreamingHandler Context)
+    (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (instrument? : Option StageInstrument)
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
+  serveConnectionWithHandlers executor pool context (some handler) none onFailure options
+    onAccepted? instrument? pc
+
+/-- Serve one accepted HTTP/2 connection with the streaming response-plan handler shape. -/
+private def serveConnectionSink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (context : Context) (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (instrument? : Option StageInstrument)
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
+  serveConnectionWithHandlers executor pool context none (some handler) onFailure options
+    onAccepted? instrument? pc
 
 end H2Internal
 
@@ -3856,6 +4599,127 @@ def serveH2Shared {cap : Nat} {Context : Type}
       fun _ _ => pure ()) :
     IO (Except LeanIn.Runtime.PinnedServeFailure Unit) :=
   serveH2SinglePinnedStreaming loop executor handlerContext address handler onFailure
+    options count? announce
+
+/-- Shared group-route internals for the H2 streaming-sink handler shape. -/
+private def serveH2CarrierGroupPinnedStreamingSinkWith {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let instrument ← H2Internal.StageInstrument.start
+  let result ←
+    try
+      serveH2GroupCarriersPinned executor p address count? forceHandoff announce (fun pool pc =>
+        H2Internal.serveConnectionSink executor pool handlerContext handler onFailure options
+          onAccepted? instrument pc)
+    catch error =>
+      H2Internal.StageInstrument.dump instrument
+      throw error
+  H2Internal.StageInstrument.dump instrument
+  pure result
+
+/-- Serve HTTP/2 streaming response plans on LeanIn's pinned group-carrier route. Every option,
+parameter, dispatch selection, request path, failure callback and startup control is that of
+`serveH2CarrierGroupPinnedStreaming`, with the handler returning an `H2ResponsePlanResult`: a
+`.finite` response is delivered exactly as the existing route delivers its response, while a
+`.streaming` plan validates its status/head-only/trailer policy before any response byte, commits
+and flushes its response head without `END_STREAM` for a body, and runs its producer off-owner on
+the route's shared executor through the stream's capacity-1 `StreamJob` sink queue and the
+existing credit, reset and retirement paths. Head-only plans send `END_STREAM` and never run the
+producer; nonempty trailers on a head-only plan fail stream-locally before the head. Streaming
+plans never touch the blocking pool. -/
+def serveH2CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH2CarrierGroupPinnedStreamingSinkWith executor handlerContext p address handler onFailure
+    options count? forceHandoff announce onAccepted?
+
+/-- Serve HTTP/2 streaming response plans on LeanIn's pinned group-carrier route with fixed
+`.inline` dispatch and `H2InlineOptions`. The handler, plan validation, finite delegation,
+streaming producer dispatch off-owner and failure policy are
+`serveH2CarrierGroupPinnedStreamingSink`'s; mailbox dispatch is unrepresentable. -/
+def serveH2CarrierGroupPinnedStreamingInlineSink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH2CarrierGroupPinnedStreamingSinkWith executor handlerContext p address handler onFailure
+    { serverSettings := options.serverSettings, dispatch := .inline,
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
+    count? forceHandoff announce onAccepted?
+
+/-- Shared single-pinned-route internals for the H2 streaming-sink handler shape: fixed `.inline`
+dispatch, the H2 response-source pool for finite responses, and the stage instrument. -/
+private def serveH2SinglePinnedStreamingSinkWith {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let instrument ← H2Internal.StageInstrument.start
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let pool ← LeanIn.Runtime.BlockingPool.new serveH2SharedPoolWidth
+  let internalOptions : H2Options :=
+    { serverSettings := options.serverSettings, dispatch := .inline,
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
+  let result ←
+    try
+      let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce
+        (fun pc => H2Internal.serveConnectionSink executor pool handlerContext handler onFailure
+          internalOptions none instrument pc)
+      pool.shutdownAndWait
+      pure result
+    catch error => do
+      pool.shutdownAndWait
+      H2Internal.StageInstrument.dump instrument
+      throw error
+  H2Internal.StageInstrument.dump instrument
+  pure result
+
+/-- Serve h2c HTTP/2 streaming response plans on the caller's own carrier loop with fixed
+`.inline` dispatch and `H2InlineOptions`. Every parameter, option, finite response path,
+streaming plan policy, failure result and stage instrument is `serveH2SinglePinnedStreaming`'s,
+with the handler returning `H2ResponsePlanResult` and streaming producers dispatched off-owner
+through the stream's capacity-1 sink queue. -/
+def serveH2SinglePinnedStreamingSink {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) :=
+  serveH2SinglePinnedStreamingSinkWith loop executor handlerContext address handler onFailure
     options count? announce
 
 end HttpServerLeanin

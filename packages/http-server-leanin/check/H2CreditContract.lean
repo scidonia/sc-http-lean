@@ -36,6 +36,13 @@
   read-stopped stream and connection failure, no later pull or DATA); and H2K5 normal-window
   control (uniform HEADERS, non-final body DATA, empty final DATA framing).
 
+  The same file's H2K6/H2K7 rows drive the public streaming response sink group route under both
+  dispatch selections: a zero-window peer receives no DATA while `sink.write` blocks for a payload
+  larger than the 65536-octet pending bound, and incremental stream and connection WINDOW_UPDATE
+  releases the exact granted slices in order through to the full payload and final END_STREAM;
+  a reset during the zero-credit wait closes the pending write, status, waitClosed and end with
+  `.closed`, emits no late response frames for the reset stream, and lets a sibling complete.
+
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-credit-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h2-credit-contract'
 -/
@@ -1207,6 +1214,387 @@ def runCreditBoundRows : IO Bool := do
     ok := (← runControlRow dispatch) && ok
   pure ok
 
+/-! ## Streaming response sink credit-bound and reset-wait rows (Slice 2) -/
+
+structure SinkEventLog where
+  state : Std.Mutex (Array String)
+  cv : Std.Condvar
+
+def SinkEventLog.new : IO SinkEventLog := do
+  let state ← Std.Mutex.new (#[] : Array String)
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def SinkEventLog.record (log : SinkEventLog) (entry : String) : IO Unit :=
+  log.state.atomically do
+    modify fun entries => entries.push entry
+    log.cv.notifyAll
+
+def SinkEventLog.snapshot (log : SinkEventLog) : IO (Array String) :=
+  log.state.atomically do pure (← get)
+
+def SinkEventLog.waitAtLeast (log : SinkEventLog) (n : Nat) : IO Unit :=
+  log.state.atomicallyOnce log.cv
+    (pred := do return (← get).size >= n)
+    (k := do pure ())
+
+structure SinkCreditRecord where
+  writeStatus? : Option Http.Server.ResponseSinkStatus := none
+  statusAfter? : Option Http.Server.ResponseSinkStatus := none
+  waitClosedStatus? : Option Http.Server.ResponseSinkStatus := none
+  endStatus? : Option Http.Server.ResponseSinkStatus := none
+
+structure SinkCreditObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  headStatus : Option Nat
+  headFields : Array (String × String)
+  framesStage0 : Array Frame
+  logStage0 : Array String
+  framesStage1 : Array Frame
+  logStage1 : Array String
+  framesStage2 : Array Frame
+  logStage2 : Array String
+  framesStage3 : Array Frame
+  logStage3 : Array String
+  response : WireResponse
+  allFrames : Array Frame
+  producer : SinkCreditRecord
+  finalLog : Array String
+
+structure SinkResetObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  framesBeforeReset : Array Frame
+  logBeforeReset : Array String
+  siblingResponse : WireResponse
+  framesAfterReset : Array Frame
+  producer : SinkCreditRecord
+  finalLog : Array String
+
+partial def sinkBarrierRead (peer : PeerClient) (streamId : UInt32)
+    (build : ResponseBuild) (acc : Array Frame) :
+    LeanIn.Task.EAsync IO.Error (ResponseBuild × Array Frame) := do
+  let frame ← peer.nextFrame
+  let acc := acc.push frame
+  if isPingAck frame then
+    pure (build, acc)
+  else if frame.streamId == streamId then
+    match feedFrameToResponse build frame with
+    | .error message => throw (.userError message)
+    | .ok next => sinkBarrierRead peer streamId next acc
+  else
+    sinkBarrierRead peer streamId build acc
+
+def sinkBarrier (peer : PeerClient) (streamId : UInt32) (build : ResponseBuild)
+    (update? : Option (UInt32 × Nat) := none) :
+    LeanIn.Task.EAsync IO.Error (ResponseBuild × Array Frame) := do
+  match update? with
+  | some (updateStream, increment) =>
+      peer.sendFrames #[windowUpdateFrame updateStream increment,
+        windowUpdateFrame 0 increment, pingFrame]
+  | none =>
+      peer.sendFrames #[pingFrame]
+  sinkBarrierRead peer streamId build #[]
+
+partial def sinkReadHead (peer : PeerClient) (streamId : UInt32)
+    (build : ResponseBuild) :
+    LeanIn.Task.EAsync IO.Error ResponseBuild := do
+  if build.status.isSome && build.pending.isNone then
+    pure build
+  else
+    match ← PeerClient.nextFrame? peer with
+    | none => throw (.userError "the server closed before the response head arrived")
+    | some frame =>
+        if frame.streamId == streamId then
+          match feedFrameToResponse build frame with
+          | .error message => throw (.userError message)
+          | .ok next => sinkReadHead peer streamId next
+        else
+          sinkReadHead peer streamId build
+
+def withH2SinkCreditRoute {α : Type} (connections : Nat)
+    (handler : H2ResponsePlanHandler Unit)
+    (options : HttpServerLeanin.H2Options := {})
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let (_carriers, outcome) ←
+        serveH2CarrierGroupPinnedStreamingSink executor () 1 (LeanIn.Runtime.loopback 0)
+          handler (fun _ => pure ()) options
+          (count? := some connections)
+          (announce := fun address _ => Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure (.error error)
+  | .ok address => do
+      let port :=
+        match address with
+        | .v4 bound => bound.port.toNat
+        | .v6 bound => bound.port.toNat
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let _ ← IO.wait server
+          LeanIn.Runtime.Io.stop
+          pure (.error error)
+      | .ok value => do
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          match served with
+          | .ok () => pure (.ok value)
+          | .error error => pure (.error error)
+
+def sinkPayload : ByteArray := bytesOfSize 65600 5
+def sinkCreditPath : String := "/sink-credit"
+def sinkResetPath : String := "/sink-reset"
+def sinkSiblingPath : String := "/sink-sibling"
+
+def sinkCreditHandler (log : SinkEventLog) (recordRef : IO.Ref SinkCreditRecord) :
+    H2ResponsePlanHandler Unit :=
+  fun () request => do
+    let path := request.head.path
+    let head : Http.Server.StreamingResponseHead :=
+      { version := Version.http11, status := { code := 200 }, headers := #[] }
+    if path == sinkCreditPath then
+      let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        monadLift ((log.record "write-start") : IO Unit)
+        let written ← H2ResponseSink.write sink sinkPayload
+        monadLift ((recordRef.modify fun r => { r with writeStatus? := some written }) : IO Unit)
+        monadLift ((log.record "write-returned") : IO Unit)
+        let ended ← H2ResponseSink.end sink
+        monadLift ((recordRef.modify fun r => { r with endStatus? := some ended }) : IO Unit)
+        monadLift ((log.record "end-returned") : IO Unit)
+        pure ()
+      pure (.streaming head { trailers := #[], produce := producer })
+    else if path == sinkResetPath then
+      let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        monadLift ((log.record "write-start") : IO Unit)
+        let written ← H2ResponseSink.write sink sinkPayload
+        monadLift ((recordRef.modify fun r => { r with writeStatus? := some written }) : IO Unit)
+        monadLift ((log.record "write-returned") : IO Unit)
+        let statusAfter ← H2ResponseSink.status sink
+        monadLift ((recordRef.modify fun r => { r with statusAfter? := some statusAfter }) : IO Unit)
+        let waitClosed ← H2ResponseSink.waitClosed sink
+        monadLift ((recordRef.modify fun r => { r with waitClosedStatus? := some waitClosed }) : IO Unit)
+        let ended ← H2ResponseSink.end sink
+        monadLift ((recordRef.modify fun r => { r with endStatus? := some ended }) : IO Unit)
+        monadLift ((log.record "done") : IO Unit)
+        pure ()
+      pure (.streaming head { trailers := #[], produce := producer })
+    else if path == sinkSiblingPath then
+      pure (.finite { head := { status := { code := 204 }, body := none }, trailers := #[] })
+    else
+      throw (.userError s!"the sink credit handler received an unexpected path {path}")
+
+def sinkCreditSpec : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.credit-sink",
+    path := sinkCreditPath }
+
+def sinkResetSpec : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.credit-sink",
+    path := sinkResetPath }
+
+def sinkSiblingSpec : RequestSpec :=
+  { streamId := 3, method := "GET", scheme := "http", authority := "h2.credit-sink",
+    path := sinkSiblingPath }
+
+def sinkCreditClient (log : SinkEventLog) (recordRef : IO.Ref SinkCreditRecord)
+    (port : Nat) : LeanIn.Task.EAsync IO.Error SinkCreditObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake zeroWindowSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[sinkCreditSpec.frame true]
+  let build ← sinkReadHead peer 1 {}
+  eio (log.waitAtLeast 1)
+  let (build0, framesStage0) ← sinkBarrier peer 1 build
+  let logStage0 ← eio (log.snapshot)
+  let (build1, framesStage1) ← sinkBarrier peer 1 build0 (some (1, 1000))
+  let logStage1 ← eio (log.snapshot)
+  let (build2, framesStage2) ← sinkBarrier peer 1 build1 (some (1, 8192))
+  let logStage2 ← eio (log.snapshot)
+  let (build3, framesStage3) ← sinkBarrier peer 1 build2 (some (1, 56408))
+  let logStage3 ← eio (log.snapshot)
+  let response ← readResponseFrom peer 1 build3
+  eio (log.waitAtLeast 3)
+  let allFrames ← eio peer.log.get
+  let producer ← eio recordRef.get
+  let finalLog ← eio (log.snapshot)
+  try peer.close catch _error => pure ()
+  let headStatus := build.status
+  pure { firstFrame := firstFrame, secondFrame := secondFrame, headStatus := headStatus,
+         headFields := build.fields, framesStage0 := framesStage0, logStage0 := logStage0,
+         framesStage1 := framesStage1, logStage1 := logStage1,
+         framesStage2 := framesStage2, logStage2 := logStage2,
+         framesStage3 := framesStage3, logStage3 := logStage3,
+         response := response, allFrames := allFrames, producer := producer,
+         finalLog := finalLog }
+
+def sinkResetClient (log : SinkEventLog) (recordRef : IO.Ref SinkCreditRecord)
+    (port : Nat) : LeanIn.Task.EAsync IO.Error SinkResetObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake zeroWindowSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  let requestIndex ← peer.logSize
+  peer.sendFrames #[sinkResetSpec.frame true]
+  let build ← sinkReadHead peer 1 {}
+  eio (log.waitAtLeast 1)
+  let (build0, _frames0) ← sinkBarrier peer 1 build
+  let framesBeforeReset ← peer.framesSentSince requestIndex
+  let logBeforeReset ← eio (log.snapshot)
+  let resetIndex ← peer.logSize
+  peer.sendFrames #[rstStreamFrame 1 8, sinkSiblingSpec.frame true]
+  let siblingResponse ← readResponse peer 3
+  let _ ← sinkBarrier peer 1 build0
+  eio (log.waitAtLeast 3)
+  let framesAfterReset ← peer.framesSentSince resetIndex
+  let producer ← eio recordRef.get
+  let finalLog ← eio (log.snapshot)
+  try peer.close catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         framesBeforeReset := framesBeforeReset, logBeforeReset := logBeforeReset,
+         siblingResponse := siblingResponse, framesAfterReset := framesAfterReset,
+         producer := producer, finalLog := finalLog }
+
+def checkSinkStatus (label : String) (expected : Http.Server.ResponseSinkStatus)
+    (actual : Option Http.Server.ResponseSinkStatus) : IO Bool :=
+  checkEq label (some expected) actual
+
+def runSinkCreditBoundRow (dispatch : H2Dispatch) : IO Bool := do
+  let label := s!"H2K6 sink-response-zero-window-write-slices ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let log ← SinkEventLog.new
+  let recordRef ← IO.mkRef ({} : SinkCreditRecord)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkCreditRoute 1 (sinkCreditHandler log recordRef) options
+      (sinkCreditClient log recordRef) with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (toString error)
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkEq s!"{label}: response status" (some 200) observed.headStatus) && ok
+      ok := (← checkEq s!"{label}: response regular fields" (#[] : Array (String × String))
+        observed.headFields) && ok
+      ok := (← checkEq s!"{label}: zero-window stage has no DATA frame"
+        0 (dataFramesFor observed.framesStage0 1).size) && ok
+      ok := (← checkEq s!"{label}: producer log at zero window shows only the blocked write"
+        (#["write-start"] : Array String) observed.logStage0) && ok
+      let prefix1 := sinkPayload.extract 0 1000
+      let prefix2 := sinkPayload.extract 0 9192
+      let slice2 := sinkPayload.extract 1000 9192
+      let slice3 := sinkPayload.extract 9192 65600
+      ok := (← checkEqBytes s!"{label}: the first WINDOW_UPDATE releases exactly the first 1000 bytes"
+        prefix1 (responseDataBytesFor (observed.framesStage0 ++ observed.framesStage1) 1)) && ok
+      ok := (← checkEqBytes s!"{label}: the second WINDOW_UPDATE releases exactly the next 8192 bytes"
+        prefix2 (responseDataBytesFor (observed.framesStage0 ++ observed.framesStage1
+          ++ observed.framesStage2) 1)) && ok
+      ok := (← checkEqBytes s!"{label}: the third WINDOW_UPDATE releases the remaining bytes in order"
+        sinkPayload (responseDataBytesFor (observed.framesStage0 ++ observed.framesStage1
+          ++ observed.framesStage2 ++ observed.framesStage3) 1)) && ok
+      ok := (← checkEqBytes s!"{label}: stage 2 new DATA equals the granted slice in order"
+        slice2 (responseDataBytesFor observed.framesStage2 1)) && ok
+      ok := (← checkEqBytes s!"{label}: stage 3 new DATA equals the granted slice in order"
+        slice3 (responseDataBytesFor observed.framesStage3 1)) && ok
+      ok := (← checkTrue s!"{label}: write does not return .ok while the zero-credit write is blocked"
+        (!observed.logStage0.contains "write-returned")) && ok
+      ok := (← checkTrue s!"{label}: the first WINDOW_UPDATE releases the blocked write"
+        (observed.logStage1.contains "write-returned")) && ok
+      ok := (← checkTrue s!"{label}: write stays completed after the second update"
+        (observed.logStage2.contains "write-returned")) && ok
+      ok := (← checkTrue s!"{label}: write stays completed after the third update"
+        (observed.logStage3.contains "write-returned")) && ok
+      ok := (← checkEqBytes s!"{label}: the completed response body equals the full payload"
+        sinkPayload observed.response.body) && ok
+      ok := (← checkEq s!"{label}: the completed response status" (some 200)
+        observed.response.status) && ok
+      ok := (← checkEq s!"{label}: the completed response fields"
+        (#[] : Array (String × String)) observed.response.fields) && ok
+      ok := (← checkEq s!"{label}: no DATA frame is written before the first WINDOW_UPDATE"
+        0 (dataFramesFor observed.framesStage0 1).size) && ok
+      let dataFrames := dataFramesFor observed.allFrames 1
+      let finalFrame? := dataFrames.toList.getLast?
+      let finalOk :=
+        match finalFrame? with
+        | some frame => hasEndStreamFlag frame
+        | none => false
+      let earlier :=
+        if dataFrames.isEmpty then (#[] : Array Frame)
+        else dataFrames.extract 0 (dataFrames.size - 1)
+      let earlierOk := earlier.all fun frame => !hasEndStreamFlag frame && !frame.payload.isEmpty
+      ok := (← checkTrue s!"{label}: final DATA carries END_STREAM and earlier body DATA is non-final"
+        (finalOk && earlierOk)) && ok
+      ok := (← checkEq s!"{label}: source log records one blocked write then completion"
+        (#["write-start", "write-returned", "end-returned"] : Array String)
+        observed.finalLog) && ok
+      ok := (← checkSinkStatus s!"{label}: write returns .ok" .ok observed.producer.writeStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: end returns .ok" .ok observed.producer.endStatus?) && ok
+      pure ok
+
+def runSinkResetRow (dispatch : H2Dispatch) : IO Bool := do
+  let label := s!"H2K7 sink-response-rst-during-credit-wait ({match dispatch with | .inline => "inline" | .mailbox => "mailbox"})"
+  let log ← SinkEventLog.new
+  let recordRef ← IO.mkRef ({} : SinkCreditRecord)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkCreditRoute 1 (sinkCreditHandler log recordRef) options
+      (sinkResetClient log recordRef) with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (toString error)
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      let beforeFrames := dataFramesFor observed.framesBeforeReset 1
+      ok := (← checkEq s!"{label}: no DATA arrives under the zero stream window before reset"
+        0 beforeFrames.size) && ok
+      ok := (← checkEq s!"{label}: the write is still blocked at the pre-reset snapshot"
+        (#["write-start"] : Array String) observed.logBeforeReset) && ok
+      ok := (← checkEq s!"{label}: sibling stream completes after the reset"
+        (some 204) observed.siblingResponse.status) && ok
+      ok := (← checkEq s!"{label}: no late response frames for the reset stream after RST_STREAM"
+        0 (responseFramesFor observed.framesAfterReset 1).size) && ok
+      ok := (← checkEq s!"{label}: no DATA frame for the reset stream after RST_STREAM"
+        0 (dataFramesFor observed.framesAfterReset 1).size) && ok
+      ok := (← checkEq s!"{label}: the reset finishes the write and records no further pull"
+        (#["write-start", "write-returned", "done"] : Array String) observed.finalLog) && ok
+      ok := (← checkSinkStatus s!"{label}: pending write returns .closed after reset"
+        .closed observed.producer.writeStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: status returns .closed after reset"
+        .closed observed.producer.statusAfter?) && ok
+      ok := (← checkSinkStatus s!"{label}: waitClosed returns .closed after reset"
+        .closed observed.producer.waitClosedStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: end returns .closed after reset"
+        .closed observed.producer.endStatus?) && ok
+      pure ok
+
+def runSinkCreditRows : IO Bool := do
+  let dispatches : Array H2Dispatch := #[.inline, .mailbox]
+  let mut ok := true
+  for dispatch in dispatches do
+    ok := (← runSinkCreditBoundRow dispatch) && ok
+    ok := (← runSinkResetRow dispatch) && ok
+  pure ok
+
 end H2CreditContract
 
 open H2CreditContract
@@ -1218,7 +1606,8 @@ def main : IO UInt32 := do
         let existing ← run
         let bodylessSibling ← runBodylessK1
         let boundRows ← runCreditBoundRows
-        pure (existing && bodylessSibling && boundRows)
+        let sinkRows ← runSinkCreditRows
+        pure (existing && bodylessSibling && boundRows && sinkRows)
   if passed then do
     IO.println "H2C2 credit contract: all assertions passed"
     pure 0
