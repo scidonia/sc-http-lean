@@ -1081,6 +1081,557 @@ def responseEmptyFinalCase : IO Bool := do
                 (!s4.streamActive 1)
               pure (a && b && c && d)
 
+/-! ## Scenario 6 — response trailers -/
+
+def writtenFrames (actions : Array Action) : Array Codec.Frame :=
+  actions.filterMap fun action =>
+    match action with
+    | .writeFrame frame => some frame
+    | _ => none
+
+def headerFramesOf (frames : Array Codec.Frame) : Array Codec.Frame :=
+  frames.filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .continuation
+
+def headerBlockOf (frames : Array Codec.Frame) : ByteArray :=
+  (headerFramesOf frames).foldl (fun acc frame => acc ++ frame.payload) ByteArray.empty
+
+def decodedHeaderFields (block : ByteArray) : Except String (Array (String × String)) :=
+  match Codec.Hpack.decodeHeaders (Codec.Bytes.Slice.ofByteArray block)
+      (1 <<< 20) Codec.Hpack.DynamicTable.empty 4096 with
+  | .error error => .error (reprStr error)
+  | .ok (fields, _) =>
+      .ok (fields.map fun field =>
+        (match String.fromUTF8? field.name with
+          | some text => text
+          | none => describeBytes field.name,
+         match String.fromUTF8? field.value with
+          | some text => text
+          | none => describeBytes field.value))
+
+def hasEndStream (frame : Codec.Frame) : Bool :=
+  Codec.Flags.has frame.flags Codec.Flags.endStream
+
+def hasEndHeaders (frame : Codec.Frame) : Bool :=
+  Codec.Flags.has frame.flags Codec.Flags.endHeaders
+
+def checkTrailingHeadersBlock (label : String) (frames : Array Codec.Frame)
+    (streamId : UInt32) (expectedFields : Array (String × String)) : IO Bool := do
+  match frames with
+  | #[frame] =>
+      let a ← checkEq (label ++ ": frame type") Codec.FrameType.headers frame.frameType
+      let b ← checkEq (label ++ ": stream") streamId frame.streamId
+      let c ← checkTrue (label ++ ": carries END_STREAM")
+        (hasEndStream frame && hasEndHeaders frame)
+      let d ← match decodedHeaderFields frame.payload with
+        | .error message => failRow (label ++ ": decoded fields") message
+        | .ok fields => checkEq (label ++ ": decoded fields in wire order") expectedFields fields
+      pure (a && b && c && d)
+  | other =>
+      failRow label
+        s!"expected exactly one trailing HEADERS frame, got {describeFrames other}"
+
+def trailerPairs : Array (String × String) :=
+  #[("X-Trail-A", "one"), ("x-trail-b", "two")]
+
+def expectedTrailerPairs : Array (String × String) :=
+  #[("x-trail-a", "one"), ("x-trail-b", "two")]
+
+def buildTrailerHeaders (pairs : Array (String × String)) : IO (Array Http.Header) := do
+  match buildHeaders pairs.toList with
+  | .ok headers => pure headers
+  | .error error =>
+      throw (IO.userError s!"the trailer fixture was refused: {reprStr error}")
+
+def openResponseStreamWith (client : ClientSettings) (requestEndStream : Bool) :
+    Except ServerError State := do
+  let state0 := initialState defaultServer client
+  let (s1, _) ← openStreamExcept state0 1
+    (encodeBlock (basicRequestFields "/response-trailers")) requestEndStream
+  pure s1
+
+def readyForResponseWith (client : ClientSettings) (requestEndStream : Bool) :
+    Except ServerError State := do
+  let s1 ← openResponseStreamWith client requestEndStream
+  let status : Http.Status := { code := 200 }
+  let (s2, _) ← step s1 (.responseHead 1 status #[] false)
+  pure s2
+
+def responseTrailersValidPostBodyCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  match readyForResponse defaultClient with
+  | .error error =>
+      failRow "H2S1 response trailers: the response stream is ready" (reprStr error)
+  | .ok ready =>
+      match step ready (.responseChunk 1 "ab".toUTF8 false) with
+      | .error error =>
+          failRow "H2S1 response trailers: first body chunk is accepted" (reprStr error)
+      | .ok (s1, a1) =>
+          let a ← checkEqBytes "H2S1 response trailers: first body DATA is non-final"
+            "ab".toUTF8 (match dataFrames a1 with | #[f] => f.payload | _ => ByteArray.empty)
+          let aFlag ← checkTrue "H2S1 response trailers: first body DATA carries no END_STREAM"
+            (match dataFrames a1 with | #[f] => !hasEndStream f | _ => false)
+          match step s1 (.responseChunk 1 "cd".toUTF8 false) with
+          | .error error =>
+              failRow "H2S1 response trailers: second body chunk is accepted" (reprStr error)
+          | .ok (s2, a2) =>
+              let b ← checkTrue "H2S1 response trailers: second body DATA is non-final"
+                (match dataFrames a2 with | #[f] => !hasEndStream f && f.payload == "cd".toUTF8 | _ => false)
+              match step s2 (.responseTrailers 1 trailers) with
+              | .error error =>
+                  failRow "H2S1 response trailers: valid post-body trailers are accepted"
+                    (reprStr error)
+              | .ok (s3, a3) =>
+                  let writes := writtenFrames a3
+                  let c ← checkFramesEq "H2S1 response trailers: no empty final DATA frame is emitted"
+                    (#[] : Array Codec.Frame) (dataFrames a3)
+                  let d ← checkEq "H2S1 response trailers: only the trailing HEADERS block is written"
+                    1 (headerFramesOf writes).size
+                  let e ← checkTrailingHeadersBlock "H2S1 response trailers" (headerFramesOf writes)
+                    1 expectedTrailerPairs
+                  let f ← checkOutcomesEq "H2S1 response trailers: the completed exchange publishes .ok ()"
+                    #[ (1, .ok ()) ] (publishes a3)
+                  let g ← checkTrue "H2S1 response trailers: the stream retires"
+                    (!s3.streamActive 1)
+                  pure (a && aFlag && b && c && d && e && f && g)
+
+def responseTrailersMultiFrameCase : IO Bool := do
+  let maxFrame := 32
+  let longValue := "01234567890123456789012345678901234567890123456789012345678901234567890123456789"
+  let pairs : Array (String × String) := #[("X-Long-A", longValue), ("X-Long-B", longValue)]
+  let expected : Array (String × String) :=
+    #[("x-long-a", longValue), ("x-long-b", longValue)]
+  let trailers ← buildTrailerHeaders pairs
+  let blockSize := (Http.H2.Server.encodeResponseTrailers trailers).size
+  let client : ClientSettings := { maxFrameSize := maxFrame }
+  match readyForResponse client with
+  | .error error =>
+      failRow "H2S1 response trailers multi-frame: the response stream is ready" (reprStr error)
+  | .ok ready =>
+      let premise ← checkTrue
+        "H2S1 response trailers multi-frame: the encoded trailer block exceeds the peer frame size"
+        (blockSize > maxFrame)
+      match step ready (.responseChunk 1 "body".toUTF8 false) with
+      | .error error =>
+          failRow "H2S1 response trailers multi-frame: the body chunk is accepted" (reprStr error)
+      | .ok (s1, a1) =>
+          let bodyBefore ← checkTrue "H2S1 response trailers multi-frame: body DATA precedes the trailing block"
+            (match dataFrames a1 with
+              | #[f] => f.payload == "body".toUTF8 && !hasEndStream f
+              | _ => false)
+          match step s1 (.responseTrailers 1 trailers) with
+          | .error error =>
+              failRow "H2S1 response trailers multi-frame: trailers are accepted" (reprStr error)
+          | .ok (s2, a2) =>
+              let frames := headerFramesOf (writtenFrames a2)
+              let a ← checkFramesEq "H2S1 response trailers multi-frame: no empty final DATA frame is emitted"
+                (#[] : Array Codec.Frame) (dataFrames a2)
+              let b ← checkTrue "H2S1 response trailers multi-frame: the block is split into HEADERS plus CONTINUATION"
+                (frames.size >= 2)
+              let c ← match frames[0]? with
+                | some first =>
+                    checkTrue "H2S1 response trailers multi-frame: HEADERS carries END_STREAM without END_HEADERS"
+                      (first.frameType == .headers && hasEndStream first && !hasEndHeaders first
+                        && first.streamId == 1)
+                | none => failRow "H2S1 response trailers multi-frame: HEADERS is present" "no frame"
+              let lastOk :=
+                match frames[frames.size - 1]? with
+                | some last =>
+                    last.frameType == .continuation && hasEndHeaders last && !hasEndStream last
+                      && last.streamId == 1
+                | none => false
+              let d ← checkTrue
+                "H2S1 response trailers multi-frame: the final CONTINUATION carries END_HEADERS and no END_STREAM"
+                lastOk
+              let middleOk := Id.run do
+                let mut ok := true
+                let mut index := 0
+                while index < frames.size do
+                  match frames[index]? with
+                  | some frame =>
+                    if frame.streamId != 1 then ok := false
+                    if frame.payload.size > maxFrame then ok := false
+                    if index + 1 == frames.size then
+                      if hasEndStream frame then ok := false
+                    else
+                      if hasEndHeaders frame then ok := false
+                    if index != 0 && hasEndStream frame then ok := false
+                  | none => ok := false
+                  index := index + 1
+                return ok
+              let e ← checkTrue
+                "H2S1 response trailers multi-frame: only HEADERS carries END_STREAM and every frame obeys the peer max frame size"
+                middleOk
+              let f ← match decodedHeaderFields (headerBlockOf frames) with
+                | .error message => failRow "H2S1 response trailers multi-frame: decoded fields" message
+                | .ok fields =>
+                    checkEq "H2S1 response trailers multi-frame: decoded fields in order"
+                      expected fields
+              let g ← checkOutcomesEq "H2S1 response trailers multi-frame: publishes .ok ()"
+                #[ (1, .ok ()) ] (publishes a2)
+              pure (premise && bodyBefore && a && b && c && d && e && f && g)
+
+def responseTrailersZeroWindowCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  let client : ClientSettings := { initialWindowSize := 0 }
+  match readyForResponse client with
+  | .error error =>
+      failRow "H2S1 response trailers zero-window: the response stream is ready" (reprStr error)
+  | .ok ready =>
+      match step ready (.responseChunk 1 "hello".toUTF8 false) with
+      | .error error =>
+          failRow "H2S1 response trailers zero-window: body chunk is buffered" (reprStr error)
+      | .ok (s1, a1) =>
+          let a ← checkFramesEq "H2S1 response trailers zero-window: buffered body emits no DATA"
+            (#[] : Array Codec.Frame) (dataFrames a1)
+          match step s1 (.responseTrailers 1 trailers) with
+          | .error error =>
+              failRow "H2S1 response trailers zero-window: trailers are accepted" (reprStr error)
+          | .ok (s2, a2) =>
+              let b ← checkFramesEq "H2S1 response trailers zero-window: no trailing HEADERS or END_STREAM is emitted while body is buffered"
+                (#[] : Array Codec.Frame) (writtenFrames a2)
+              let c ← checkEq "H2S1 response trailers zero-window: responsePendingBytes reflects the buffered body"
+                5 (s2.responsePendingBytes 1)
+              let d ← checkTrue "H2S1 response trailers zero-window: the stream stays active"
+                (s2.streamActive 1)
+              match step s2 (.frame (windowUpdateFrame 1 5)) with
+              | .error error =>
+                  failRow "H2S1 response trailers zero-window: WINDOW_UPDATE is accepted" (reprStr error)
+              | .ok (s3, a3) =>
+                  let frames := writtenFrames a3
+                  let data := dataFrames a3
+                  let e ← checkEq "H2S1 response trailers zero-window: exactly one body DATA frame drains"
+                    1 data.size
+                  let f ← checkTrue "H2S1 response trailers zero-window: the body DATA precedes the trailing block and is non-final"
+                    (match data with
+                      | #[frame] => frame.payload == "hello".toUTF8 && !hasEndStream frame
+                        && match frames[frames.size - 1]? with
+                            | some last => last.frameType == .headers
+                            | none => false
+                      | _ => false)
+                  let g ← checkTrailingHeadersBlock "H2S1 response trailers zero-window"
+                    (headerFramesOf frames) 1 expectedTrailerPairs
+                  let h ← checkOutcomesEq "H2S1 response trailers zero-window: publishes .ok ()"
+                    #[ (1, .ok ()) ] (publishes a3)
+                  pure (a && b && c && d && e && f && g && h)
+
+def responseTrailersBodylessCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  match readyForResponse defaultClient with
+  | .error error =>
+      failRow "H2S1 response trailers bodyless: the response stream is ready" (reprStr error)
+  | .ok ready =>
+      let a ←
+        match step ready (.responseTrailers 1 trailers) with
+        | .error error =>
+            failRow "H2S1 response trailers bodyless: trailers after a bodyless head are accepted"
+              (reprStr error)
+        | .ok (s1, a1) =>
+            let frames := writtenFrames a1
+            let b1 ← checkFramesEq "H2S1 response trailers bodyless: no DATA frame is emitted"
+              (#[] : Array Codec.Frame) (dataFrames a1)
+            let b2 ← checkTrailingHeadersBlock "H2S1 response trailers bodyless"
+              (headerFramesOf frames) 1 expectedTrailerPairs
+            let b3 ← checkOutcomesEq "H2S1 response trailers bodyless: publishes .ok ()"
+              #[ (1, .ok ()) ] (publishes a1)
+            let b4 ← checkTrue "H2S1 response trailers bodyless: the stream retires"
+              (!s1.streamActive 1)
+            pure (b1 && b2 && b3 && b4)
+      -- A final empty body chunk completes the response; trailers afterwards are refused as .invalidEvent.
+      let c ← match readyForResponseWith defaultClient false with
+        | .error error =>
+            failRow "H2S1 response trailers final-chunk refusal: open stream is ready" (reprStr error)
+        | .ok openReady =>
+            match step openReady (.responseChunk 1 ByteArray.empty true) with
+            | .error error =>
+                failRow "H2S1 response trailers final-chunk refusal: empty final chunk is accepted"
+                  (reprStr error)
+            | .ok (s1, a1) =>
+                let finalData ← checkTrue
+                  "H2S1 response trailers final-chunk refusal: the empty final DATA frame completes the body"
+                  (match dataFrames a1 with
+                    | #[frame] => frame.payload.isEmpty && hasEndStream frame
+                    | _ => false)
+                let refused ← checkInvalidEventRefusal
+                  "H2S1 response trailers final-chunk refusal: trailers after the final body chunk are refused as .invalidEvent"
+                  (step s1 (.responseTrailers 1 trailers))
+                let active ← checkTrue
+                  "H2S1 response trailers final-chunk refusal: the stream stays active on the peer-open side"
+                  (s1.streamActive 1)
+                pure (finalData && refused && active)
+      pure (a && c)
+
+def responseTrailersRefusalCase (label : String) (badHeaders : Array Http.Header) : IO Bool := do
+  let goodPairs : Array (String × String) := #[("X-Good", "keep"), ("x-ok", "yes")]
+  let expectedGood : Array (String × String) := #[("x-good", "keep"), ("x-ok", "yes")]
+  let goodTrailers ← buildTrailerHeaders goodPairs
+  let client : ClientSettings := { initialWindowSize := 0 }
+  match readyForResponse client with
+  | .error error => failRow (label ++ ": the response stream is ready") (reprStr error)
+  | .ok ready =>
+      match step ready (.responseChunk 1 "ab".toUTF8 false) with
+      | .error error => failRow (label ++ ": body chunk is buffered") (reprStr error)
+      | .ok (s1, _) =>
+          let refused ← checkInvalidEventRefusal
+            (label ++ ": refused as typed .invalidEvent") (step s1 (.responseTrailers 1 badHeaders))
+          let pending ← checkEq (label ++ ": buffered body is unaffected") 2 (s1.responsePendingBytes 1)
+          let active ← checkTrue (label ++ ": the stream remains active") (s1.streamActive 1)
+          let control ← match step s1 (.responseTrailers 1 goodTrailers) with
+            | .error error =>
+                failRow (label ++ ": valid trailer control succeeds") (reprStr error)
+            | .ok (s2, a2) =>
+                let noEarly ← checkFramesEq (label ++ ": valid control emits nothing under zero window")
+                  (#[] : Array Codec.Frame) (writtenFrames a2)
+                let pendingStill ← checkEq (label ++ ": valid control keeps the buffered body")
+                  2 (s2.responsePendingBytes 1)
+                match step s2 (.frame (windowUpdateFrame 1 2)) with
+                | .error error =>
+                    failRow (label ++ ": valid control drains on WINDOW_UPDATE") (reprStr error)
+                | .ok (_, a3) =>
+                    let drained ← checkTrue (label ++ ": valid control drains body DATA then trailing HEADERS")
+                      (match dataFrames a3 with
+                        | #[frame] => frame.payload == "ab".toUTF8 && !hasEndStream frame
+                        | _ => false)
+                    let blockOk ← checkTrailingHeadersBlock (label ++ ": valid control") 
+                      (headerFramesOf (writtenFrames a3)) 1 expectedGood
+                    let published ← checkOutcomesEq (label ++ ": valid control publishes .ok ()")
+                      #[ (1, .ok ()) ] (publishes a3)
+                    pure (noEarly && pendingStill && drained && blockOk && published)
+          pure (refused && pending && active && control)
+
+def responseTrailersBeforeHeadCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  let state0 := initialState defaultServer defaultClient
+  match openStreamExcept state0 1 (encodeBlock (basicRequestFields "/before-head")) false with
+  | .error error =>
+      failRow "H2S1 response trailers before head: opening the stream succeeds" (reprStr error)
+  | .ok (openState, _) =>
+      let refused ← checkInvalidEventRefusal
+        "H2S1 response trailers before head: trailers before the response head are refused as .invalidEvent"
+        (step openState (.responseTrailers 1 trailers))
+      let active ← checkTrue "H2S1 response trailers before head: the stream remains active"
+        (openState.streamActive 1)
+      let control ← match step openState (.responseHead 1 { code := 200 } #[] false) with
+        | .error error =>
+            failRow "H2S1 response trailers before head: valid head control is accepted" (reprStr error)
+        | .ok (s1, _) =>
+            match step s1 (.responseTrailers 1 trailers) with
+            | .error error =>
+                failRow "H2S1 response trailers before head: valid trailers control is accepted"
+                  (reprStr error)
+            | .ok (_, a2) =>
+                checkTrailingHeadersBlock "H2S1 response trailers before head: valid control"
+                  (headerFramesOf (writtenFrames a2)) 1 expectedTrailerPairs
+      pure (refused && active && control)
+
+def responseTrailersAfterLocalCloseCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  let a ← match openResponseStreamWith defaultClient false with
+    | .error error =>
+        failRow "H2S1 response trailers after local close: open stream is ready" (reprStr error)
+    | .ok ready =>
+        match step ready (.responseHead 1 { code := 200 } #[] true) with
+        | .error error =>
+            failRow "H2S1 response trailers after local close: endStream head control is accepted"
+              (reprStr error)
+        | .ok (closed, actions) =>
+            let headOk ← checkTrue "H2S1 response trailers after local close: endStream head writes HEADERS with END_STREAM"
+              (match headerFramesOf (writtenFrames actions) with
+                | #[frame] => frame.frameType == .headers && hasEndStream frame
+                | _ => false)
+            let refused ← checkInvalidEventRefusal
+              "H2S1 response trailers after local close: trailers after an endStream head are refused as .invalidEvent"
+              (step closed (.responseTrailers 1 trailers))
+            let active ← checkTrue "H2S1 response trailers after local close: stream stays active while remote is open"
+              (closed.streamActive 1)
+            pure (headOk && refused && active)
+  -- Paired valid control: head non-final then trailers.
+  let c ← match readyForResponseWith defaultClient false with
+    | .error error =>
+        failRow "H2S1 response trailers after local close: valid control stream is ready"
+          (reprStr error)
+    | .ok ready =>
+        match step ready (.responseTrailers 1 trailers) with
+        | .error error =>
+            failRow "H2S1 response trailers after local close: valid control succeeds" (reprStr error)
+        | .ok (_, actions) =>
+            checkTrailingHeadersBlock
+              "H2S1 response trailers after local close: valid control" 
+              (headerFramesOf (writtenFrames actions)) 1 expectedTrailerPairs
+  pure (a && c)
+
+def responseTrailersDuplicateAndBodyAfterCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  let client : ClientSettings := { initialWindowSize := 0 }
+  match readyForResponse client with
+  | .error error =>
+      failRow "H2S1 response trailers duplicate: the response stream is ready" (reprStr error)
+  | .ok ready =>
+      match step ready (.responseChunk 1 "ab".toUTF8 false) with
+      | .error error => failRow "H2S1 response trailers duplicate: body buffered" (reprStr error)
+      | .ok (s1, _) =>
+          match step s1 (.responseTrailers 1 trailers) with
+          | .error error =>
+              failRow "H2S1 response trailers duplicate: first valid trailers accepted" (reprStr error)
+          | .ok (s2, _) =>
+              let dup ← checkInvalidEventRefusal
+                "H2S1 response trailers duplicate: a second trailers event is refused as .invalidEvent"
+                (step s2 (.responseTrailers 1 trailers))
+              let bodyAfter ← checkInvalidEventRefusal
+                "H2S1 response trailers duplicate: a body chunk after valid trailers is refused as .invalidEvent"
+                (step s2 (.responseChunk 1 "cd".toUTF8 false))
+              let pending ← checkEq "H2S1 response trailers duplicate: refused events leave pending unchanged"
+                2 (s2.responsePendingBytes 1)
+              let control ← match step s2 (.frame (windowUpdateFrame 1 2)) with
+                | .error error =>
+                    failRow "H2S1 response trailers duplicate: WINDOW_UPDATE control drains" (reprStr error)
+                | .ok (_, a3) =>
+                    let drained ← checkTrue
+                      "H2S1 response trailers duplicate: valid control emits body DATA then trailing HEADERS"
+                      (match dataFrames a3 with
+                        | #[frame] => frame.payload == "ab".toUTF8 && !hasEndStream frame
+                        | _ => false)
+                    let blockOk ← checkTrailingHeadersBlock
+                      "H2S1 response trailers duplicate: valid control"
+                      (headerFramesOf (writtenFrames a3)) 1 expectedTrailerPairs
+                    pure (drained && blockOk)
+              pure (dup && bodyAfter && pending && control)
+
+def responseTrailersFieldRefusalsCase : IO Bool := do
+  let pseudoStatus ←
+    match Http.Header.of? ":status" "200" with
+    | .error (.nonTokenName _) =>
+        passRow "H2S1 response trailers pseudo-header name :status is refused at the public Header construction boundary"
+    | .ok _ =>
+        failRow "H2S1 response trailers pseudo-header name :status is refused at the public Header construction boundary"
+          "the header was accepted"
+    | .error other =>
+        failRow "H2S1 response trailers pseudo-header name :status is refused at the public Header construction boundary"
+          (reprStr other)
+  let pseudoPath ←
+    match Http.Header.of? ":path" "/" with
+    | .error (.nonTokenName _) =>
+        passRow "H2S1 response trailers pseudo-header name :path is refused at the public Header construction boundary"
+    | .ok _ =>
+        failRow "H2S1 response trailers pseudo-header name :path is refused at the public Header construction boundary"
+          "the header was accepted"
+    | .error other =>
+        failRow "H2S1 response trailers pseudo-header name :path is refused at the public Header construction boundary"
+          (reprStr other)
+  let cases : Array (String × Array (String × String)) :=
+    #[ ("connection", #[("X-Good", "keep"), ("Connection", "close")]),
+       ("keep-alive", #[("X-Good", "keep"), ("keep-alive", "timeout=5")]),
+       ("proxy-connection", #[("X-Good", "keep"), ("Proxy-Connection", "keep-alive")]),
+       ("transfer-encoding", #[("X-Good", "keep"), ("Transfer-Encoding", "chunked")]),
+       ("upgrade", #[("X-Good", "keep"), ("UPGRADE", "h2c")]),
+       ("te", #[("X-Good", "keep"), ("TE", "trailers")]) ]
+  let mut ok := true
+  for entry in cases do
+    match buildHeaders entry.2.toList with
+    | .error error =>
+        ok := (← failRow s!"H2S1 response trailers field refusal ({entry.1}): fixture builds"
+          (reprStr error)) && ok
+    | .ok headers =>
+        ok := (← responseTrailersRefusalCase
+          s!"H2S1 response trailers field refusal ({entry.1})" headers) && ok
+  pure (pseudoStatus && pseudoPath && ok)
+
+def responseTrailersResetAndFailAllCase : IO Bool := do
+  let trailers ← buildTrailerHeaders trailerPairs
+  let client : ClientSettings := { initialWindowSize := 0 }
+  let a ← match readyForResponse client with
+    | .error error =>
+        failRow "H2S1 response trailers reset: the response stream is ready" (reprStr error)
+    | .ok ready =>
+        match step ready (.responseChunk 1 "abc".toUTF8 false) with
+        | .error error => failRow "H2S1 response trailers reset: body buffered" (reprStr error)
+        | .ok (s1, _) =>
+            match step s1 (.responseTrailers 1 trailers) with
+            | .error error =>
+                failRow "H2S1 response trailers reset: pending trailers accepted" (reprStr error)
+            | .ok (s2, _) =>
+                let resetCode : UInt32 := 8
+                match step s2 (.frame (rstStreamFrame 1 resetCode)) with
+                | .error error =>
+                    failRow "H2S1 response trailers reset: RST_STREAM retires the stream" (reprStr error)
+                | .ok (retired, a2) =>
+                    let frames := writtenFrames a2
+                    let noHeader ← checkEq "H2S1 response trailers reset: no trailing HEADERS is written on reset"
+                      0 (headerFramesOf frames).size
+                    let noEnd ← checkTrue "H2S1 response trailers reset: no END_STREAM frame is written on reset"
+                      (!frames.any hasEndStream)
+                    let published ← checkOutcomesEq
+                      "H2S1 response trailers reset: the stream publishes its reset outcome"
+                      #[ (1, .error (.protocol (.reset resetCode))) ] (publishes a2)
+                    let inactive ← checkTrue "H2S1 response trailers reset: the stream is retired"
+                      (!retired.streamActive 1)
+                    let ignored ← match step retired (.responseTrailers 1 trailers) with
+                      | .error error =>
+                          failRow "H2S1 response trailers reset: retired stream ignores local events"
+                            (reprStr error)
+                      | .ok (_, a3) =>
+                          checkFramesEq
+                            "H2S1 response trailers reset: retired stream's trailers emit nothing"
+                            (#[] : Array Codec.Frame) (writtenFrames a3)
+                    pure (noHeader && noEnd && published && inactive && ignored)
+  let b ← match readyForResponse client with
+    | .error error =>
+        failRow "H2S1 response trailers failAll: the response stream is ready" (reprStr error)
+    | .ok ready =>
+        match step ready (.responseChunk 1 "xy".toUTF8 false) with
+        | .error error => failRow "H2S1 response trailers failAll: body buffered" (reprStr error)
+        | .ok (s1, _) =>
+            match step s1 (.responseTrailers 1 trailers) with
+            | .error error =>
+                failRow "H2S1 response trailers failAll: pending trailers accepted" (reprStr error)
+            | .ok (s2, _) =>
+                let failure : ServerError := .protocol (.flowControl "trailer failure")
+                let (closed, outcomes) := failAll s2 failure
+                let once ← checkOutcomesEq
+                  "H2S1 response trailers failAll: failAll publishes the typed error once for the pending stream"
+                  #[ (1, .error failure) ] outcomes
+                let closedOk ← checkTrue "H2S1 response trailers failAll: connection is closed"
+                  closed.isClosed
+                let (_, again) := failAll closed failure
+                let noMore ← checkOutcomesEq "H2S1 response trailers failAll: a second failAll publishes nothing"
+                  #[] again
+                let pendingZero ← checkEq
+                  "H2S1 response trailers failAll: no pending trailer/body state survives the failed connection"
+                  0 (closed.responsePendingBytes 1)
+                pure (once && closedOk && noMore && pendingZero)
+  pure (a && b)
+
+def encodeResponseTrailersCase : IO Bool := do
+  let pairs : Array (String × String) :=
+    #[("X-Trail-A", "one"), ("Connection", "close"),
+      ("x-trail-b", "two"), ("Te", "trailers")]
+  let trailers ← buildTrailerHeaders pairs
+  let block := Http.H2.Server.encodeResponseTrailers trailers
+  let expected : Array (String × String) := #[("x-trail-a", "one"), ("x-trail-b", "two")]
+  let a ← match decodedHeaderFields block with
+    | .error message => failRow "H2S1 encodeResponseTrailers: decoded fields" message
+    | .ok fields =>
+        checkEq
+          "H2S1 encodeResponseTrailers: lowercases names, preserves values and order, omits pseudo and connection-specific fields"
+          expected fields
+  let emptyBlock := Http.H2.Server.encodeResponseTrailers #[]
+  let b ← checkEqBytes "H2S1 encodeResponseTrailers: an empty trailer list encodes to an empty block"
+    ByteArray.empty emptyBlock
+  pure (a && b)
+
+def responseTrailersCase : IO Bool := do
+  let a ← responseTrailersValidPostBodyCase
+  let b ← responseTrailersMultiFrameCase
+  let c ← responseTrailersZeroWindowCase
+  let d ← responseTrailersBodylessCase
+  let e ← responseTrailersBeforeHeadCase
+  let f ← responseTrailersAfterLocalCloseCase
+  let g ← responseTrailersDuplicateAndBodyAfterCase
+  let h ← responseTrailersFieldRefusalsCase
+  let i ← responseTrailersResetAndFailAllCase
+  let j ← encodeResponseTrailersCase
+  pure (a && b && c && d && e && f && g && h && i && j)
+
 end H2ServerCoreContract
 
 open H2ServerCoreContract
@@ -1102,6 +1653,7 @@ def main : IO UInt32 := do
   ok := (← responseWindowPartialCase) && ok
   ok := (← responseEmptyFinalCase) && ok
   ok := (← responsePendingBoundCase) && ok
+  ok := (← responseTrailersCase) && ok
   if ok then do
     IO.println "H2S1 pure server connection core contract: all assertions passed"
     pure 0
