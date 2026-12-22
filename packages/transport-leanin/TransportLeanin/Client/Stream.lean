@@ -72,7 +72,7 @@ structure HandleState where
 /-- The raw backend handle for one concrete attempt. -/
 inductive RawHandleBackend where
   | h1 (pool : H1Pool) (state : Std.Mutex HandleState) (limit : Nat)
-  | h2 (conn : H2Connection) (handleId : Nat)
+  | h2 (conn : H2Connection) (handle : H2Handle)
       (kind : Http.Session.StreamKind) (limit : Nat)
 
 /-- The mutable policy state shared by one owner-bound policy stream handle. -/
@@ -161,8 +161,8 @@ private def rawStreamId? (binding : OwnerBinding) (backend : RawHandleBackend) :
   let _ := binding
   match backend with
   | .h1 _ _ _ => pure (.ok none)
-  | .h2 conn handleId _ _ =>
-      match ← H2Connection.streamId? conn handleId with
+  | .h2 conn handle _ _ =>
+      match ← H2Connection.streamId? conn handle with
       | .ok id? => pure (.ok id?)
       | .error err => pure (.error (.stream (.transport err)))
 
@@ -173,16 +173,16 @@ private def rawNext? (binding : OwnerBinding) (backend : RawHandleBackend) :
   let _ := binding
   match backend with
   | .h1 _ _ _ => pure (.ok none)
-  | .h2 conn handleId kind _ =>
+  | .h2 conn handle kind _ =>
       match kind with
       | .awaitOnly => pure (.ok none)
       | .duplex =>
-          match ← H2Connection.nextPiece conn handleId with
+          match ← H2Connection.nextPiece conn handle with
           | .ok none => pure (.ok none)
           | .ok (some bytes) => pure (.ok (some (.piece (.data bytes))))
           | .error err => pure (.error (.stream (.transport err)))
       | .subscription =>
-          match ← H2Connection.nextPiece conn handleId with
+          match ← H2Connection.nextPiece conn handle with
           | .ok none => pure (.ok none)
           | .ok (some bytes) => pure (.ok (some (.message bytes)))
           | .error err => pure (.error (.stream (.transport err)))
@@ -191,8 +191,8 @@ private def rawAwait (binding : OwnerBinding) (backend : RawHandleBackend) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) Response) := do
   match backend with
-  | .h2 conn handleId _ limit =>
-      match ← H2Connection.awaitResponse conn handleId with
+  | .h2 conn handle _ limit =>
+      match ← H2Connection.awaitResponse conn handle with
       | .error err => pure (.error (.stream (.transport err)))
       | .ok result =>
           match result with
@@ -258,10 +258,10 @@ private def rawComplete (binding : OwnerBinding) (backend : RawHandleBackend) :
   let _ := binding
   match backend with
   | .h1 _ _ _ => pure (.ok ())
-  | .h2 conn handleId kind _ =>
+  | .h2 conn handle kind _ =>
       match kind with
       | .subscription =>
-          match ← H2Connection.completeStream conn handleId with
+          match ← H2Connection.completeStream conn handle with
           | .ok () => pure (.ok ())
           | .error err => pure (.error (.stream (.transport err)))
       | _ => pure (.ok ())
@@ -270,8 +270,8 @@ private def rawCancel (binding : OwnerBinding) (backend : RawHandleBackend) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
   match backend with
-  | .h2 conn handleId _ _ =>
-      match ← H2Connection.cancelStream conn handleId with
+  | .h2 conn handle _ _ =>
+      match ← H2Connection.cancelStream conn handle with
       | .ok () => pure (.ok ())
       | .error err => pure (.error (.stream (.transport err)))
   | .h1 pool state _ => do
@@ -290,8 +290,8 @@ private def rawDeadline (binding : OwnerBinding) (backend : RawHandleBackend) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
   match backend with
-  | .h2 conn handleId _ _ =>
-      match ← H2Connection.deadlineStream conn handleId with
+  | .h2 conn handle _ _ =>
+      match ← H2Connection.deadlineStream conn handle with
       | .ok () => pure (.ok ())
       | .error err => pure (.error (.stream (.transport err)))
   | .h1 pool state _ => do
@@ -371,6 +371,7 @@ private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBacke
               match ← signAttempt pb.settings hops (attempt + 1) base with
               | .error signerFailure => pure (.error (streamSignerFailure signerFailure))
               | .ok nextSigned => do
+                  let _ ← rawCancel binding raw
                   let limit := pb.options.maxBodyBytes.getD pb.baseLimit
                   let submitRequest := observeStreamRequestBody nextSigned bodyStarted?
                   match ← pb.openRaw submitRequest pb.kind limit with
