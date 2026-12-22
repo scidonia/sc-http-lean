@@ -10119,7 +10119,7 @@ receive-five@@@five receive surfaces are `recvOnDeliverRoute` (lines 3289-3299),
 eager-gate@@@`eagerRecvGateOpen` (lines 1971-1978) checks route live, explicit close unset
 controlled-dispatch@@@`recv?`, `recvWithPinned` and `recvWith?` through `controlledRecv` (lines 2483-2503) and `recvAsync` and `recvOnDeliverRoute` attempt `Io.ownerBufferedRead` first
 fallback-dispatch@@@a decline or closed gate runs `fastControlledRecv` (line 2132) or the existing read path, while controls-present runs `generalControlledRecv` (line 2255)
-classify-lowering@@@`LeanIn/Async.lean` `classifyPinnedRecvOp` (lines 1162-1219)
+classify-lowering@@@`LeanIn/Async.lean` `classifyPinnedRecvOp` (lines 1183-1216)
 eager-plan@@@`PinnedConnEagerAwaitPlan` helpers (`LeanIn/Runtime/Net.lean` lines 3599-3606
 await-helpers@@@lines 3769-3789 `awaitEagerRecvWith?` and lines 3800-3815 `awaitEagerRecvAsync`
 await-fallback@@@otherwise run the existing `(PinnedConn.route c).awaitOp` fallback

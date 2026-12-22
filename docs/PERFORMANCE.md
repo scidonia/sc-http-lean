@@ -8050,7 +8050,7 @@ attempt `Io.ownerBufferedRead` first and settle buffered data or observed end of
 decline or closed gate runs `fastControlledRecv` (line 2132) or the existing read path, while
 controls-present runs `generalControlledRecv` (line 2255). The narrow internal compiler lowering for
 a carried no-controls `PinnedConn.recvWith?`/`recvAsync` wait in a compiled pinned body is
-`LeanIn/Async.lean` `classifyPinnedRecvOp` (lines 1162-1219) and the emitted internal
+`LeanIn/Async.lean` `classifyPinnedRecvOp` (lines 1183-1216) and the emitted internal
 `PinnedConnEagerAwaitPlan` helpers (`LeanIn/Runtime/Net.lean` lines 3599-3606 `PinnedConnEagerAwaitPlan`,
 lines 3745-3758 `eagerAwaitGateOpen` gate, lines 3769-3789 `awaitEagerRecvWith?`
 and lines 3800-3815 `awaitEagerRecvAsync`), which settle inline only on equal connection identity,
