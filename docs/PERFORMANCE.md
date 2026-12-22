@@ -8504,9 +8504,12 @@ a clean base `b6582d78412046f3323ec1e9902525bad01c3983` tree materialized with L
   `ok` record line including `PCS8|ok|closeStream=ok|postCloseRequest=error:closed|postCloseResponse=error:closed|openStream2=ok|dirtyClose=ok|openAfterDirty=error:closed|peerEof=1`;
   queue `SJ1` through `SJ6` each exited 0 with `fields and controls hold` records including SJ5
   fallback controls (`mailboxSubmit=submitted|mailboxFull=full|mailboxTakeOrder=a|mailboxPostCancel=closed|channelSend=sent|channelRecv=a|channelClosedSend=closed|channelClosedRecv=closed|poolRan=yes|mpscOfferA=accepted|mpscOfferB=full|mpscTakeOrder=a`)
-  and SJ6 borrowed/refused ownership stress; ownership `SJ1` through `SJ6` each exited 0 with
-  `fields and controls hold` records including SJ6 static counts `newRows=16`, `awaitabilityRows=670`,
-  `refusalRows=82`; chosen-worker CW1 through CW6 each recorded `ok` with worker/lane/targeted-wake
+  and SJ6 borrowed/refused ownership stress; ownership `SJ1` through `SJ5` each exited 0 with
+  `fields and controls hold` records, and ownership `SJ6` exited 0 with a `sjo6` static consistency
+  record whose fields include `status=ok`, `newRows=16`, `awaitabilityRows=670`, `refusalRows=82`,
+  `classHeadings=10`, `machineDirectRows=21`, `pinsAgree=yes`, `selectorRefusal=yes` and
+  `error=none` (alongside the awaitability and refusal SHA fields); chosen-worker CW1 through CW6
+  each recorded `ok` with worker/lane/targeted-wake
   and refusal facts. CW7 failed on the pristine `v0.30.0` tag: `README.md` line 367 carries the new
   `0.30.0` release bullet containing `chosen-worker`, which the CW7 forbidden-token regex matches,
   while the exact-line exclusion at `tests/chosen-worker-placement-contract.sh` lines 350-378
@@ -8518,7 +8521,8 @@ a clean base `b6582d78412046f3323ec1e9902525bad01c3983` tree materialized with L
   (`performance-doc-shape.sh` 391 PASS, `route-matrix-shape.sh` 33 PASS, `agents-inventory.sh` 157
   PASS, `h1-verification-shape.sh` 47 PASS), including the recorded v0.30.0 section checks, stale
   `v0.29.3` current-pin controls and preserved historical rows. `treefmt --ci` on the changed paths
-  traversed 11 files, formatted 0 changed and exited 0 with no new formatting finding; whole-tree
+  traversed 26 files, emitted 11 files for processing, formatted 11 files (0 changed) and exited 0
+  with no new formatting finding; whole-tree
   pre-existing findings remain unrelated and untouched.
 
 ### Limits, reference-instance status, and cadence

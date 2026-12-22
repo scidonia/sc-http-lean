@@ -10491,7 +10491,7 @@ cw7@@@CW7 failed on the pristine `v0.30.0` tag: `README.md` line 367 carries the
 measure-not@@@Queue `MEASURE` was not run; no timing, ratio or threshold claim is made
 shape-result@@@the four shape scripts (`performance-doc-shape.sh`, `route-matrix-shape.sh`, `agents-inventory.sh`, `h1-verification-shape.sh`) exited 0 with 628 PASS and 0 FAIL (`performance-doc-shape.sh` 391 PASS, `route-matrix-shape.sh` 33 PASS, `agents-inventory.sh` 157 PASS, `h1-verification-shape.sh` 47 PASS)
 shape-checks@@@recorded v0.30.0 section checks, stale `v0.29.3` current-pin controls and preserved historical rows
-treefmt-result@@@`treefmt --ci` on the changed paths traversed 11 files, formatted 0 changed and exited 0 with no new formatting finding
+treefmt-result@@@`treefmt --ci` on the changed paths traversed 26 files, emitted 11 files for processing, formatted 11 files (0 changed) and exited 0 with no new formatting finding
 limits-workstation@@@workstation development-loop results on a shared host
 limits-values@@@values are recorded, never asserted
 limits-canonical@@@make no release or canonical claim
