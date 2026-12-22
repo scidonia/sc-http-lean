@@ -353,12 +353,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.29.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.29.2"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.29.1` release (`1141cf43eb44188f6f35176e4cd71dced090b129`), which contains
+check executable needs. LeanIn is the `v0.29.2` release (`f9f2456d9c563628c08cf2b2bd275c703e232d55`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -389,6 +389,24 @@ callgrind/paired P295 records are upstream; wall time is inconclusive and no thr
 made. Existing `PinnedConn.send` and `PinnedConn.sendAll` call sites benefit when owner-lane and
 eager-eligible without source change; `sendAsync`/`sendAllAsync` remain the existing
 queued/machine-await path.
+
+The `v0.29.2` patch release from `v0.29.1` carries #297: an owner-lane eager pinned receive fast
+path on the existing `PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWithPinned`, `recvWith?` and
+`recvAsync` APIs, with no public API, signature, typed-outcome, awaitability-row or semantic
+change. The eager path uses a new owner-read slot and the lock-free atomic `np_ticket_next`,
+removing per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal, per-read
+Lean ticket lock, and per-loop table/poll mutex work from eager receive; the native `sub_lock`
+park/wake/application handshake remains (+2 `uv_mutex_lock` per read). Decline (foreign, closed,
+busy or stopped), direct-view, timed or stalled, and awaited Join receives keep the existing
+general/fallback path unchanged; the `recvAsync` mutex/condvar arbiter is unchanged. OWN8-OWN12
+contracts and P297 callgrind records are upstream; callgrind gives deterministic symbol-count
+evidence only, with no wall-time, throughput, ratio or threshold claim, and there is no
+lossless-cancelable receive promise. Retained #298 residuals are stop registration/`commitStopItemCore`,
+`Leaf.watchCancel`/context-cancel observer, `Task.Cancel.new`, `ProcessWaits.register`, pinned
+scheduling `pinnedTaken`, mailbox basemutex/pthread costs, the metered executor `fireMetered` lock,
+and remaining owner-read fast-path costs. The package's WebSocket and carrier reads go through
+`LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?`, outside the five `PinnedConn` surfaces and
+unchanged at `v0.29.2`; no production source adaptation is needed and no HTTP feature is adopted.
 
 ## API
 
@@ -559,7 +577,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.29.1` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.29.2` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the

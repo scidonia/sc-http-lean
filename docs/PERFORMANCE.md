@@ -46,7 +46,7 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`. The earlier `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+The current LeanIn pin is `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`. The earlier `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 and `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` are preserved as history,
 and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
 response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
@@ -78,7 +78,7 @@ runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded bac
 recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is
 `bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet.
 
-A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history.
+A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history.
 
 ## Construction
 
@@ -7848,6 +7848,160 @@ the tracked repository, adapted only with the built binary path. The `lake build
 These are workstation development-loop results on a shared host; values are recorded, never asserted.
 They make no release or canonical claim, and no reference-instance rows are recorded or claimed.
 Historical v0.29.0 and earlier sections and rows remain preserved as history and are not re-measured
+by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+changes.
+
+## Recorded LeanIn v0.29.2 pin adoption and runtime verification
+
+This section records the LeanIn `v0.29.2` pin adoption and runtime verification on the verified code
+composition of base `c8fb6cc61bb991c6da0b6696e02eafcfaf09376b` plus commits
+`9e4f2163788b46566fe3507f79475899a0f536e2` (pin declarations and manifests) and
+`2d5d7afa3186e1102e07d3473e5f3d7d1c4648c7` (comment-only current-pin source updates). Measured
+production and bench code state is `2d5d7afa3186e1102e07d3473e5f3d7d1c4648c7` (production and bench
+code final); documentation is recorded on top of that code state, and later documentation-only
+changes do not change the measured code or binaries. All figures are recorded as printed and never
+asserted in bench drivers.
+
+### Measured code state, pins, and host construction
+
+LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55` (tag `v0.29.2`, merge PR #299
+`f9f2456d9c563628c08cf2b2bd275c703e232d55`, release ref `origin/release/0.29.2` at commit
+`af4672c06f66fd9799eefcd61fd5486d87a5c8e7`); `sc_tls` `v0.8.0` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2` unchanged. Six lakefiles declare LeanIn directly at
+`v0.29.2`: `packages/transport-leanin/lakefile.lean`, `packages/http-server-leanin/lakefile.lean`,
+`packages/http-server-leanin/check/contracts/lakefile.lean`, `packages/websocket-leanin/lakefile.lean`,
+`bench/lakefile.lean` and `tests/suite/lakefile.lean`. The six LeanIn-bearing manifests
+(`packages/transport-leanin`, `packages/http-server-leanin`,
+`packages/http-server-leanin/check/contracts`, `packages/websocket-leanin`, `bench` and `tests/suite`)
+each read back LeanIn rev `f9f2456d9c563628c08cf2b2bd275c703e232d55` and inputRev `v0.29.2` with
+`inherited: false`; each records the inherited `«leanin-core»` entry at the package-relative path
+`.lake/packages/leanin/leanin-core` (`inherited: true`) and no `«leanin-core-proofs»` entry. The
+materialized LeanIn checkout in all six packages reads back HEAD
+`f9f2456d9c563628c08cf2b2bd275c703e232d55` and exact tag `v0.29.2`.
+
+Upstream `v0.29.2` audit (#297, owner-lane eager pinned receive fast path): in
+`LeanIn/Runtime/Net.lean` the five receive surfaces are `recvOnDeliverRoute` (lines 3208-3211),
+`recv?` (lines 1978-2010), `recvWithPinned` (lines 2518-2523), `recvWith?` (lines 2480-2485) and
+`recvAsync` (from line 2582). `controlledRecv` (lines 2435-2448) dispatches a no-controls owner-lane
+receive (`deadline = none` and `stop = none`) to `fastControlledRecv` (lines 2084-2161), otherwise
+to `generalControlledRecv` (line 2207), whose `deadline = none` arm still calls
+`Io.recvWithdrawable`; `recvOnDeliverRoute` and `recv?` call `Io.recvRaw`, while default
+`recvWith?`, `recvWithPinned` and `recvAsync` call `Io.recvWithdrawable`. In
+`LeanIn/Runtime/Io.lean` the owner-read externs `npCtxOwnerRead`/`npCtxOwnerReadTake`
+(`np_ctx_owner_read`/`np_ctx_owner_read_take`) are at lines 738-742, the ticket contract and
+source `npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4096-4118, `ownerReadDone` and
+event 29 dispatch at lines 4612-4635 and 5497, `ownerReadRouteOpen` at lines 9314-9318,
+`Io.recvRaw` owner-read admission at lines 9387-9397 and `Io.recvWithdrawable` owner-read
+admission with exact-ticket withdrawal at lines 9401-9430. In `c/netuv.c` the owner-read event is
+`EV_OWNER_READ` (lines 182-184), the atomic read-order guard is `read_guard` (lines 312-316), the
+owner-read slot entry is `owner_read_entry_t` with its tiny atomic spin lock (lines 555-571), the
+process-wide lock-free ticket source `np_ticket_next` is at lines 1043-1055, the owner-read array
+and live mirror are at lines 1118-1119, `sub_lock` is at line 1161 with its park/wake/application
+uses at lines 1191-1195 and 1248-1257, `np_ctx_owner_read` is at lines 7012-7081 and
+`np_ctx_owner_read_take` at lines 7087-7112. Release and behavior references are
+`docs/releases/0.29.2.md`, `docs/pinned-conn.md` lines 216-222 (owner-lane direct raw receive fast
+path, remaining costs and limits), and `docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6778;
+contract and evidence references are `tests/pinned-owner-lane-contract.md` (OWN12 lines 1696-1869,
+OWN8 lines 1871-1950, OWN11 lines 1952-2056, retained OWN9/OWN10 lines 1449-1694),
+`tests/pinned-owner-lane-contract.sh`, `tests/pinned-owner-lane/OWN12-caller.lean` and
+`tests/pinned-owner-lane/OWN9-measure.lean`.
+
+Verified lock-free result: the five existing `PinnedConn` receive surfaces gain an internal eager
+owner-lane receive path through the new owner-read slot and lock-free atomic `np_ticket_next`. On
+the eager path, per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal (zero
+`np_ctx_raw_register_t`/`np_ctx_raw_take_t` increments on head fast runs), the per-read Lean ticket
+lock (zero `lean_io_basemutex_lock`/`unlock` increments on the fast mode) and per-loop table/poll
+mutex work are removed. OWN12 probes assert `np_ctx_owner_read=1`, `np_ctx_owner_read_take=1` and
+`np_uv_ctx_take_t=1`; P297 records on `recv-fast` N=0 to 1000 increments of +1000 for
+`np_ctx_owner_read`, `np_ctx_owner_read_take` and `np_uv_ctx_take_t`, and on `recv-with-fast` N=0 to
+200 +200 for `np_ctx_owner_read`/`np_ctx_owner_read_take`. The native `sub_lock`
+park/wake/application handshake remains: +2 `uv_mutex_lock`/read (P297 `uv_mutex_lock` 6000 to 2000
+on `recv-fast` N=0 to 1000 and 1200 to 400 on `recv-with-fast` N=0 to 200; `pthread_mutex_lock`
+10000 to 2000 and 3000 to 1400 respectively). The general/fallback path is unchanged for a decline
+(foreign, closed, busy or stopped), direct-view, timed/stalled and awaited Join receives; P297
+`recv-fallback` N=0 to 1 records one declined `np_ctx_owner_read`, zero owner take and positive
+general-path raw-registry increments. There is no public API, signature, typed-outcome,
+awaitability-row or semantic change (`LeanIn/Runtime/Net.lean` is byte-identical between `v0.29.1`
+and `v0.29.2`), and no lossless-cancelable receive promise: withdrawal clears the exact owner-read
+callback and makes completion inert, but an accepted native read cannot be recalled and delivered
+bytes remain in the shim buffer for the next read. Callgrind is deterministic symbol-count evidence
+only, with a bounded `-1 <= lean_io_condvar_wait/notify_all setup-floor increment <= 1` band and
+exact zero for the Lean mutex family, raw registry and direct families; no wall time was measured
+and no threshold, ratio, throughput or cross-invocation claim is made.
+
+Retained residuals routed from H1P/H2A measurements to upstream #298, recorded here without local
+change: stop registration `onStopItem`/`commitStopItemCore`, `Leaf.watchCancel`/context-cancel
+observer, `Task.Cancel.new`, `ProcessWaits.register`, pinned scheduling `pinnedTaken`, mailbox
+basemutex 41.07/request and pthread 60.18/request costs, and the metered executor
+`Sched.Executor.newMetered`/`Executor.fireMetered` per-fired-item basemutex lock (the receive
+callgrind fixture uses unmetered `Sched.Executor.new`; `recv-fallback` retains the metered harness).
+Remaining owner-read fast-path costs are owner-thread TLS admission and `direct_gate` atomics, the
+per-entry atomic spin bit (`owner_read_entry_t.lock`, `owner_read_lock`/`unlock`) for exact-ticket
+cross-thread withdrawal against owner completion, the lock-free `np_ticket_next` atomic exchange
+loop, the native `sub_lock` park/wake/application handshake (+2 `uv_mutex_lock`/read), foreign
+withdrawal's existing context-registry lock (`ctx_acquire`), and the retained direct-gate, timed,
+stalled, direct-view and general controlled-receive paths; `recvAsync`'s mutex/condvar arbiter is
+unchanged and the P297 `recv-with-fast` claim covers `recvWithPinned`. No general weak-memory proof
+is claimed, and accepted native bytes cannot be recalled.
+
+Downstream adoption audit (read-only; no production behavior change): production
+`PinnedConn.recvWith?` call sites in `packages/http-server-leanin/HttpServerLeanin/H2.lean`
+(`readDirectMachine` line 798, `readerLoopMachine` line 838), `HttpServerLeanin/Server.lean`
+(`recvWithMachine` line 179, `readHeadBufferedPinned` line 2920, `bufferBodyPinned` line 2979),
+`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` (line 324) and
+`packages/transport-leanin/TransportLeanin/H2/Outbound.lean` (line 557) benefit without source
+change when route controls are the default empty controls (`deadline = none`, `stop = none`), taking
+`controlledRecv -> fastControlledRecv -> Io.recvWithdrawable`; deadline- or stop-controlled calls use
+the general controlled path, whose `deadline = none` stop-only arm may still take the owner-read
+admission. Contract sites in `packages/http-server-leanin/check/H2PinnedRawOpContract.lean`
+(`recvAsync` line 648, default `recvWith?` line 682, `recv?` line 817, direct `recvWith?` line
+1044, `recvAsync` direct steps lines 1092 and 1129) exercise these public paths. WebSocket and
+transport carrier reads (`packages/websocket-leanin/WebSocketLeanin/Socket.lean`,
+`TransportLeanin/Exchange.lean` and `TransportLeanin/H2/Carrier.lean`) go through
+`LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?` (`ReadSlot.recv?` with `Runtime.Leaf.race`), which
+is outside the five `PinnedConn` surfaces and byte-identical between `v0.29.1` and `v0.29.2`, so
+they gain no eager-path benefit without a separate source change; none is adopted. No production
+source behavior changes, no HTTP route is adopted, and the H1P/H2A branches are untouched.
+
+Host `guanyin`, Linux `6.18.68` x86_64, `nproc=32`, host load average at verification close
+`1.53 2.79 2.26`, a shared host. The verification ran directly on the shared host without a
+separate scope. Printed tool versions: Lean 4.35.0 commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0`, h2load `nghttp2/1.70.0` (the same
+pinned dev shell as the earlier recorded runs).
+
+### Exact commands and observed results
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+lake build controls
+bash tests/pinned-owner-lane-contract.sh OWN8
+bash tests/pinned-owner-lane-contract.sh OWN9
+bash tests/pinned-owner-lane-contract.sh OWN10
+bash tests/pinned-owner-lane-contract.sh OWN11
+bash tests/pinned-owner-lane-contract.sh OWN12
+```
+
+The `stress.sh` and `test_idle_eof2.sh` commands are the preserved #217 probe scripts kept outside
+the tracked repository, adapted only with the built binary path. The `lake build controls` and
+`tests/pinned-owner-lane-contract.sh` commands ran in a clean LeanIn `v0.29.2` checkout.
+
+- Bench build: built `bench-serving` and `bench-h1-compat` (411 jobs), exit 0.
+- Preserved #217 stress (`bash stress.sh <binary> 2 10 1 1`, two workers, ten iterations, warmup 1 s, measure 1 s): all 10/10 iterations recorded `h2load_rc=0` and `server_rc=0` with 0 failed, 0 errored and 0 timeout requests and request counts 108610, 109853, 110007, 106568, 104544, 109810, 108781, 104119, 107451 and 109133 (1078876 succeeded requests total); no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF.
+- Idle-peer EOF probe (`bash test_idle_eof2.sh`, 4 iterations, workers=2, adapted only with the built binary path in an external working directory, stdin writer closed): `EXITED rc=0` in every iteration after 0.1 s, with no hang or core.
+- Standard full gate (root build 51 jobs; eight `tests/*/Check.lean` checks all assertions passed with 1924 PASS lines; `tests/suite` build 443 jobs; 199 suite PASS rows): exit 0 with total PASS=2123 FAIL=0 GAP=0.
+- Root Http import closure: exit 0 with 6 PASS; 49 discovered modules resolved; 746-module transitive closure contains no LeanIn or Std.Async module; 2113 `Http.H2`-family declarations reference no forbidden effects.
+- Focused downstream contracts all exited 0: `http-server-leanin` contracts (1408 PASS total on the recorded run: h1-fastpath-adoption, h1-route-fastpath and h2-pinned-raw-op; the `recv?`/`recvAsync` owner-lane rows print one PASS per received piece, so a rerun printed 1406 with every assertion passed); nested mailbox-lanehandoff, server-pinned-recv and h2-pinned-recv contracts (12 PASS total); `transport-leanin` OutboundPinnedRecv, OutboundMailbox, H2OutboundLaneHandoff, H2OutboundLaneRelease, OwnerAffinity, ConnectWakeKey, ConnectPlacement and H2OutboundSession contracts (78 PASS total); ten `tests/suite` trace contracts (tracepair, racetrace, sendtrace, pooltrace, wstrace, h1trace, h2trace, spawnshelltrace, pumptrace and servershelltrace; 39 PASS total); `websocket-leanin` socket, receive, connect and close contracts (130 PASS total).
+- Upstream LeanIn `v0.29.2`: `lake build controls` built 163 jobs; `bash tests/pinned-owner-lane-contract.sh OWN8`, `OWN9`, `OWN10`, `OWN11` and `OWN12` each exited 0 and printed one validated record line, including the OWN12 eager-receive callgrind relations (`np_ctx_owner_read`/`np_ctx_owner_read_take`/`np_uv_ctx_take_t` +1 per read, zero raw/direct/Lean-mutex symbols on the fast mode, positive fallback control).
+
+### Limits, reference-instance status, and cadence
+
+These are workstation development-loop results on a shared host; values are recorded, never asserted.
+They make no release or canonical claim, and no reference-instance rows are recorded or claimed.
+Historical v0.29.1 and earlier sections and rows remain preserved as history and are not re-measured
 by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
 changes.
 

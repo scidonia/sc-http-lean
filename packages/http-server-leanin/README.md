@@ -61,16 +61,16 @@ continuation.
 ## Requirements
 
 The package is its own Lake workspace. It requires the root `http` package, the existing LeanIn
-client adapter for its pool and carrier types, and LeanIn directly at the `v0.29.1` release tag:
+client adapter for its pool and carrier types, and LeanIn directly at the `v0.29.2` release tag:
 
 ```lean
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
-require leanin from git "https://github.com/scidonia/leanin"@"v0.29.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.29.2"
 ```
 
-The manifest records LeanIn at revision `1141cf43eb44188f6f35176e4cd71dced090b129` for the
-`v0.29.1` tag and resolves the inherited `«leanin-core»` package-relative at
+The manifest records LeanIn at revision `f9f2456d9c563628c08cf2b2bd275c703e232d55` for the
+`v0.29.2` tag and resolves the inherited `«leanin-core»` package-relative at
 `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry; the workspace's `sc_tls`
 entry stays at `v0.8.0`, inherited through `transport-leanin`. The `v0.29.0` release line from
 `v0.26.1` carries #285 (`leanin-core`/`leanin-core-proofs` package split with the one self-contained
@@ -98,7 +98,28 @@ are unchanged. No public API is removed, no downstream production source adaptat
 and no new HTTP feature is adopted. The package's
 `http-server-leanin-h2-pinned-raw-op-contract` check covers the public `PinnedConn` awaited
 send/receive operations, their per-call controls, cancellation and close races, and the
-caller-owned `Runtime.servePinned` owner-lane and stop-drain behavior at this pin. The root
+caller-owned `Runtime.servePinned` owner-lane and stop-drain behavior at this pin.
+
+The `v0.29.2` patch release from `v0.29.1` carries #297 (owner-lane eager pinned receive fast path
+on the existing `PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWithPinned`, `recvWith?` and
+`recvAsync` APIs with no public API, signature, typed-outcome, awaitability-row or semantic
+change). The eager path uses a new owner-read slot and the lock-free atomic `np_ticket_next`,
+removing per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal, per-read
+Lean ticket lock, and per-loop table/poll mutex work from eager receive; the native `sub_lock`
+park/wake/application handshake remains (+2 `uv_mutex_lock` per read). Decline (foreign, closed,
+busy or stopped), direct-view, timed or stalled, and awaited Join receives keep the existing
+general/fallback path unchanged; the `recvAsync` mutex/condvar arbiter is unchanged. OWN8-OWN12
+contracts and P297 callgrind records are upstream; callgrind gives deterministic symbol-count
+evidence only, with no wall-time, throughput, ratio or threshold claim, and there is no
+lossless-cancelable receive promise. Retained #298 residuals are stop registration/`commitStopItemCore`,
+`Leaf.watchCancel`/context-cancel observer, `Task.Cancel.new`, `ProcessWaits.register`, pinned
+scheduling `pinnedTaken`, mailbox basemutex/pthread costs, the metered executor `fireMetered` lock,
+and remaining owner-read fast-path costs. The package's `PinnedConn.recvWith?` routes (HTTP/2
+direct and reader machines, buffered H1 route head and body reads) gain the eager path without
+source change when route controls are the default empty controls; deadline- or stop-controlled
+routes use the general controlled path, whose `deadline = none` stop-only arm may still take the
+owner-read admission. Carried v0.29.1 fixes are unchanged; no public API is removed, no downstream
+production source adaptation is needed, and no new HTTP feature is adopted. The root
 `http` package has no dependencies and does not require this package,
 so the build runs from the package directory. The root dev shell provides the pinned toolchain,
 `libuv`, and OpenSSL the linked check executables need.
@@ -717,7 +738,7 @@ acceptors, one per carrier/worker. It is the route the focused `h2-carrier-group
 `PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no
 observation call.
 
-`serveH2SinglePinnedStreaming` is the caller-owned h2c route on LeanIn `v0.29.1`'s public `Runtime.servePinned`.
+`serveH2SinglePinnedStreaming` is the caller-owned h2c route on LeanIn `v0.29.2`'s public `Runtime.servePinned`.
 It takes the caller's `CarrierLoop`, executor, handler context, address, `H2StreamingHandler Context`,
 required `onFailure : H2Failure → IO Unit`, `H2InlineOptions` (default `{}`: `serverSettings`,
 `readControls`, and `inlineResponsePrefetch : Bool := false`), optional `count? : Option Nat` and
@@ -1457,9 +1478,9 @@ Script, contract and executable filenames stay unchanged.
 
 ## LeanIn upstream mapping and semantics
 
-The package routes wrap LeanIn runtime primitives at the pinned `v0.29.1` release; the earlier
+The package routes wrap LeanIn runtime primitives at the pinned `v0.29.2` release; the earlier
 adapted `LeanIn/Http` `v0.10.1` blobs remain documented in `THIRD_PARTY.md`. Upstream
-`LeanIn.Http` is removed at pinned `v0.29.1`, so no module in the package imports
+`LeanIn.Http` is removed at pinned `v0.29.2`, so no module in the package imports
 `LeanIn.Http`; the runtime names used are stable primitives and `runtime names unchanged`.
 Decision: no LeanIn upstream rename issue is warranted by this mapping; the package names
 describe the route matrix while runtime primitives keep their upstream names.

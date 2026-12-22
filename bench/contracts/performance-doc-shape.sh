@@ -8390,7 +8390,7 @@ S3_FACTS
 
 s3_old_fact_needles() {
   cat <<'S3_OLD_FACTS'
-intro-old-pin@@@The current LeanIn pin is `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`.
+intro-old-pin@@@The current LeanIn pin is `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`.
 intro-old-final@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
 intro-final-rerun@@@final re-run
 intro-history@@@history
@@ -8950,7 +8950,7 @@ s3_emit_clean_fixture() {
   cat <<'S3_CLEAN_INTRO'
 # H1 verification fixture
 
-The current LeanIn pin is `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
+The current LeanIn pin is `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
 S3_CLEAN_INTRO
   printf '%s\n\n' "$s3_intro_pointer"
   cat <<'S3_CLEAN_SECTIONS'
@@ -9178,16 +9178,19 @@ nv_prev_heading='## Final v0.26.0 workstation development-loop verification (Lea
 nv_matched_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
 nv_current_heading='## Recorded LeanIn v0.29.0 pin adoption and runtime verification'
 nv_latest_heading='## Recorded LeanIn v0.29.1 pin adoption and runtime verification'
+nv_latest2_heading='## Recorded LeanIn v0.29.2 pin adoption and runtime verification'
 nv_hist_heading='## Historical benchmark naming'
 nv_repro_heading='## Reproducing'
-nv_open_pin='The current LeanIn pin is `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`.'
+nv_open_pin='The current LeanIn pin is `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`.'
 nv_open_sctls='The current `sc_tls` pin is `v0.8.0`'
-nv_open_pointer='**Recorded LeanIn v0.29.1 pin adoption and runtime verification**'
+nv_open_pointer='**Recorded LeanIn v0.29.2 pin adoption and runtime verification**'
 nv_open_preserved_pointer='**Recorded LeanIn v0.28.1 pin adoption and runtime verification**'
 nv_open_preserved_pointer_c29='**Recorded LeanIn v0.29.0 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c295='**Recorded LeanIn v0.29.1 pin adoption and runtime verification**'
 nv_stale_open_pin='The current LeanIn pin is `v0.26.1`'
 nv_stale_open_pin_v028='The current LeanIn pin is `v0.28.1`'
 nv_stale_open_pin_v029='The current LeanIn pin is `v0.29.0`'
+nv_stale_open_pin_v0291='The current LeanIn pin is `v0.29.1`'
 nv_stale_measured_state='Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`'
 nv_stale_at_measured_state='at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`'
 
@@ -9252,7 +9255,7 @@ nv_check_opening() {
   local path="$1" flat bad=0
   flat="$(nv_opening_flat "$path")"
   if [[ $flat != *"$nv_open_pin"* ]]; then
-    printf 'FAIL opening-nv: current LeanIn v0.29.1 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: current LeanIn v0.29.2 pin statement missing or altered in PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat != *"$nv_open_sctls"* ]]; then
@@ -9260,7 +9263,11 @@ nv_check_opening() {
     bad=1
   fi
   if [[ $flat != *"$nv_open_pointer"* ]]; then
-    printf 'FAIL opening-nv: pointer to the recorded v0.29.1 pin adoption section missing from PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: pointer to the recorded v0.29.2 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer_c295"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.29.1 pin adoption section missing from PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat != *"$nv_open_preserved_pointer_c29"* ]]; then
@@ -9271,7 +9278,7 @@ nv_check_opening() {
     printf 'FAIL opening-nv: preserved pointer to the recorded v0.28.1 pin adoption section missing from PERFORMANCE opening\n' >&2
     bad=1
   fi
-  if [[ $flat == *"$nv_stale_open_pin"* ]] || [[ $flat == *"$nv_stale_open_pin_v028"* ]] || [[ $flat == *"$nv_stale_open_pin_v029"* ]]; then
+  if [[ $flat == *"$nv_stale_open_pin"* ]] || [[ $flat == *"$nv_stale_open_pin_v028"* ]] || [[ $flat == *"$nv_stale_open_pin_v029"* ]] || [[ $flat == *"$nv_stale_open_pin_v0291"* ]]; then
     printf 'FAIL opening-nv: stale current LeanIn pin statement remains in PERFORMANCE opening\n' >&2
     bad=1
   fi
@@ -9283,7 +9290,7 @@ nv_check_opening() {
 }
 
 nv_check_headings() {
-  local path="$1" bad=0 count prev_line new_line matched_line current_line latest_line hist_line repro_line
+  local path="$1" bad=0 count prev_line new_line matched_line current_line latest_line latest2_line hist_line repro_line
   count="$(grep -cxF -- "$nv_heading" "$path" || true)"
   if [ "${count:-0}" -ne 1 ]; then
     printf 'FAIL headings-nv: recorded v0.28.1 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
@@ -9294,14 +9301,15 @@ nv_check_headings() {
   matched_line="$(awk -v h="$nv_matched_heading" '$0 == h {print NR; exit}' "$path")"
   current_line="$(awk -v h="$nv_current_heading" '$0 == h {print NR; exit}' "$path")"
   latest_line="$(awk -v h="$nv_latest_heading" '$0 == h {print NR; exit}' "$path")"
+  latest2_line="$(awk -v h="$nv_latest2_heading" '$0 == h {print NR; exit}' "$path")"
   hist_line="$(awk -v h="$nv_hist_heading" '$0 == h {print NR; exit}' "$path")"
   repro_line="$(awk -v h="$nv_repro_heading" '$0 == h {print NR; exit}' "$path")"
-  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$matched_line" ] || [ -z "$current_line" ] || [ -z "$latest_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
-    printf 'FAIL headings-nv: required headings missing for line order (final verification, v0.28.1 pin adoption, matched-worker matrix, v0.29.0 pin adoption, v0.29.1 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$matched_line" ] || [ -z "$current_line" ] || [ -z "$latest_line" ] || [ -z "$latest2_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-nv: required headings missing for line order (final verification, v0.28.1 pin adoption, matched-worker matrix, v0.29.0 pin adoption, v0.29.1 pin adoption, v0.29.2 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
     bad=1
-  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$matched_line" ] && [ "$matched_line" -lt "$current_line" ] && [ "$current_line" -lt "$latest_line" ] && [ "$latest_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
-    printf 'FAIL headings-nv: heading line order invalid (final verification %s, v0.28.1 pin adoption %s, matched-worker %s, v0.29.0 pin adoption %s, v0.29.1 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
-      "$prev_line" "$new_line" "$matched_line" "$current_line" "$latest_line" "$hist_line" "$repro_line" >&2
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$matched_line" ] && [ "$matched_line" -lt "$current_line" ] && [ "$current_line" -lt "$latest_line" ] && [ "$latest_line" -lt "$latest2_line" ] && [ "$latest2_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-nv: heading line order invalid (final verification %s, v0.28.1 pin adoption %s, matched-worker %s, v0.29.0 pin adoption %s, v0.29.1 pin adoption %s, v0.29.2 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$matched_line" "$current_line" "$latest_line" "$latest2_line" "$hist_line" "$repro_line" >&2
     bad=1
   fi
   if [ -z "$(nv_section "$path")" ]; then
@@ -9817,8 +9825,257 @@ c295_check_guards() {
   return "$bad"
 }
 
+# --- Recorded LeanIn v0.29.2 pin adoption and runtime verification ---
+c296_heading="$nv_latest2_heading"
+c296_prev_heading="$c295_heading"
+c296_hist_heading="$nv_hist_heading"
+c296_repro_heading="$nv_repro_heading"
+c296_stale_pin='LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`'
+c296_section() {
+  awk -v h="$c296_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c296_flat_section() {
+  c296_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c296_fact_needles() {
+  cat <<'C296_FACTS'
+measured-state@@@Measured production and bench code state is `2d5d7afa3186e1102e07d3473e5f3d7d1c4648c7` (production and bench code final)
+measured-composition-base@@@base `c8fb6cc61bb991c6da0b6696e02eafcfaf09376b`
+measured-composition-pin@@@`9e4f2163788b46566fe3507f79475899a0f536e2` (pin declarations and manifests)
+measured-composition-src@@@`2d5d7afa3186e1102e07d3473e5f3d7d1c4648c7` (comment-only current-pin source updates)
+docs-state@@@documentation is recorded on top of that code state
+leanin-pin@@@LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`
+tag-merge@@@tag `v0.29.2`, merge PR #299
+release-ref@@@release ref `origin/release/0.29.2` at commit `af4672c06f66fd9799eefcd61fd5486d87a5c8e7`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged
+six-declarations@@@Six lakefiles declare LeanIn directly at `v0.29.2`
+bench-lakefile@@@`bench/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+six-manifests@@@The six LeanIn-bearing manifests
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+materialized-head@@@materialized LeanIn checkout in all six packages reads back HEAD `f9f2456d9c563628c08cf2b2bd275c703e232d55` and exact tag `v0.29.2`
+receive-five@@@five receive surfaces are `recvOnDeliverRoute` (lines 3208-3211), `recv?` (lines 1978-2010), `recvWithPinned` (lines 2518-2523), `recvWith?` (lines 2480-2485) and `recvAsync` (from line 2582)
+receive-helpers@@@`controlledRecv` (lines 2435-2448) dispatches a no-controls owner-lane
+fast-controlled@@@`fastControlledRecv` (lines 2084-2161)
+general-controlled@@@`generalControlledRecv` (line 2207)
+upstream-io-externs@@@`npCtxOwnerRead`/`npCtxOwnerReadTake` (`np_ctx_owner_read`/`np_ctx_owner_read_take`) are at lines 738-742
+upstream-ticket@@@the ticket contract and source `npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4096-4118
+upstream-owner-done@@@`ownerReadDone` and event 29 dispatch at lines 4612-4635 and 5497
+upstream-route-open@@@`ownerReadRouteOpen` at lines 9314-9318
+upstream-recvraw@@@`Io.recvRaw` owner-read admission at lines 9387-9397
+upstream-withdrawable@@@`Io.recvWithdrawable` owner-read admission with exact-ticket withdrawal at lines 9401-9430
+netuv-event@@@`EV_OWNER_READ` (lines 182-184)
+netuv-guard@@@`read_guard` (lines 312-316)
+netuv-entry@@@`owner_read_entry_t` with its tiny atomic spin lock (lines 555-571)
+netuv-ticket@@@lock-free ticket source `np_ticket_next` is at lines 1043-1055
+netuv-mirror@@@owner-read array and live mirror are at lines 1118-1119
+netuv-sublock@@@`sub_lock` is at line 1161 with its park/wake/application uses at lines 1191-1195 and 1248-1257
+netuv-owner-read@@@`np_ctx_owner_read` is at lines 7012-7081 and `np_ctx_owner_read_take` at lines 7087-7112
+release-doc@@@`docs/releases/0.29.2.md`
+pinned-doc@@@`docs/pinned-conn.md` lines 216-222
+p297-doc@@@`docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6778
+own12-md@@@OWN12 lines 1696-1869
+own8-md@@@OWN8 lines 1871-1950
+own11-md@@@OWN11 lines 1952-2056
+own9-10-md@@@retained OWN9/OWN10 lines 1449-1694
+contracts-files@@@`tests/pinned-owner-lane-contract.sh`, `tests/pinned-owner-lane/OWN12-caller.lean` and `tests/pinned-owner-lane/OWN9-measure.lean`
+eager-removed@@@per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal
+ticket-lock-removed@@@the per-read Lean ticket lock (zero `lean_io_basemutex_lock`/`unlock` increments on the fast mode) and per-loop table/poll mutex work are removed
+owner-probes@@@OWN12 probes assert `np_ctx_owner_read=1`, `np_ctx_owner_read_take=1` and `np_uv_ctx_take_t=1`
+p297-fast@@@P297 records on `recv-fast` N=0 to 1000 increments of +1000 for `np_ctx_owner_read`, `np_ctx_owner_read_take` and `np_uv_ctx_take_t`
+p297-with-fast@@@on `recv-with-fast` N=0 to 200 +200 for `np_ctx_owner_read`/`np_ctx_owner_read_take`
+sub-lock-plus2@@@+2 `uv_mutex_lock`/read (P297 `uv_mutex_lock` 6000 to 2000
+fallback-unchanged@@@The general/fallback path is unchanged for a decline
+fallback-probe@@@`recv-fallback` N=0 to 1 records one declined `np_ctx_owner_read`, zero owner take and positive general-path raw-registry increments
+no-api-change@@@There is no public API, signature, typed-outcome, awaitability-row or semantic change
+net-byte-identical@@@`LeanIn/Runtime/Net.lean` is byte-identical between `v0.29.1` and `v0.29.2`
+no-lossless@@@no lossless-cancelable receive promise
+callgrind-band@@@bounded `-1 <= lean_io_condvar_wait/notify_all setup-floor increment <= 1` band
+walltime@@@no wall time was measured and no threshold, ratio, throughput or cross-invocation claim is made
+residual-stop@@@stop registration `onStopItem`/`commitStopItemCore`
+residual-watch@@@`Leaf.watchCancel`/context-cancel observer
+residual-cancel@@@`Task.Cancel.new`
+residual-waits@@@`ProcessWaits.register`
+residual-pinned@@@pinned scheduling `pinnedTaken`
+residual-mailbox@@@mailbox basemutex 41.07/request and pthread 60.18/request costs
+residual-meter@@@`Sched.Executor.newMetered`/`Executor.fireMetered` per-fired-item basemutex lock
+residual-fast@@@owner-thread TLS admission and `direct_gate` atomics
+residual-spin@@@per-entry atomic spin bit (`owner_read_entry_t.lock`, `owner_read_lock`/`unlock`)
+residual-foreign@@@foreign withdrawal's existing context-registry lock (`ctx_acquire`)
+downstream-http@@@`packages/http-server-leanin/HttpServerLeanin/H2.lean` (`readDirectMachine` line 798, `readerLoopMachine` line 838)
+downstream-server@@@`HttpServerLeanin/Server.lean` (`recvWithMachine` line 179, `readHeadBufferedPinned` line 2920, `bufferBodyPinned` line 2979)
+downstream-h2conn@@@`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` (line 324)
+downstream-outbound@@@`packages/transport-leanin/TransportLeanin/H2/Outbound.lean` (line 557)
+downstream-benefit@@@benefit without source change when route controls are the default empty controls
+downstream-contracts@@@Contract sites in `packages/http-server-leanin/check/H2PinnedRawOpContract.lean`
+downstream-ws@@@WebSocket and transport carrier reads (`packages/websocket-leanin/WebSocketLeanin/Socket.lean`, `TransportLeanin/Exchange.lean` and `TransportLeanin/H2/Carrier.lean`)
+downstream-no-benefit@@@outside the five `PinnedConn` surfaces and byte-identical between `v0.29.1` and `v0.29.2`
+downstream-nochange@@@No production source behavior changes, no HTTP route is adopted, and the H1P/H2A branches are untouched
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+host-nproc@@@`nproc=32`
+host-load@@@`1.53 2.79 2.26`
+scope-actual@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+bench-build@@@411 jobs
+stress-command@@@bash stress.sh <binary> 2 10 1 1
+eof-command@@@bash test_idle_eof2.sh
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+stress-counts@@@108610, 109853, 110007, 106568, 104544, 109810, 108781, 104119, 107451 and 109133 (1078876 succeeded requests total)
+eof-iterations@@@4 iterations
+eof-workers@@@workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+eof-no-hang@@@no hang or core
+full-gate-build@@@root build 51 jobs
+full-gate-checks@@@eight `tests/*/Check.lean` checks all assertions passed with 1924 PASS lines
+full-gate-suite-build@@@`tests/suite` build 443 jobs
+full-gate-suite@@@199 suite PASS rows
+full-gate-result@@@total PASS=2123 FAIL=0 GAP=0
+import-closure-result@@@Root Http import closure: exit 0 with 6 PASS
+import-closure-modules@@@49 discovered modules resolved
+import-closure-746@@@746-module transitive closure contains no LeanIn or Std.Async module
+import-closure-h2@@@2113 `Http.H2`-family declarations reference no forbidden effects
+contracts-http-server@@@`http-server-leanin` contracts (1408 PASS total on the recorded run: h1-fastpath-adoption, h1-route-fastpath and h2-pinned-raw-op; the `recv?`/`recvAsync` owner-lane rows print one PASS per received piece, so a rerun printed 1406 with every assertion passed)
+contracts-nested@@@nested mailbox-lanehandoff, server-pinned-recv and h2-pinned-recv contracts (12 PASS total)
+contracts-transport@@@OutboundPinnedRecv, OutboundMailbox, H2OutboundLaneHandoff, H2OutboundLaneRelease, OwnerAffinity, ConnectWakeKey, ConnectPlacement and H2OutboundSession contracts (78 PASS total)
+contracts-suite@@@ten `tests/suite` trace contracts (tracepair, racetrace, sendtrace, pooltrace, wstrace, h1trace, h2trace, spawnshelltrace, pumptrace and servershelltrace; 39 PASS total)
+contracts-websocket@@@socket, receive, connect and close contracts (130 PASS total)
+upstream-build@@@`lake build controls` built 163 jobs
+upstream-selectors@@@`bash tests/pinned-owner-lane-contract.sh OWN8`, `OWN9`, `OWN10`, `OWN11` and `OWN12` each exited 0 and printed one validated record line, including the OWN12 eager-receive callgrind relations
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@Historical v0.29.1 and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+C296_FACTS
+}
+
+c296_command_needles() {
+  cat <<'C296_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+lake build controls
+bash tests/pinned-owner-lane-contract.sh OWN8
+bash tests/pinned-owner-lane-contract.sh OWN9
+bash tests/pinned-owner-lane-contract.sh OWN10
+bash tests/pinned-owner-lane-contract.sh OWN11
+bash tests/pinned-owner-lane-contract.sh OWN12
+C296_COMMANDS
+}
+
+c296_check_headings() {
+  local path="$1" bad=0 count prev_line hist_line repro_line
+  count="$(grep -cxF -- "$c296_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c296: recorded v0.29.2 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c296_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c296_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c296_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c296_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c296: required headings missing for line order (v0.29.1 pin adoption, v0.29.2 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c296: heading line order invalid (v0.29.1 pin adoption %s, v0.29.2 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c296_section "$path")" ]; then
+    printf 'FAIL headings-c296: recorded v0.29.2 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c296_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c296_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c296: recorded v0.29.2 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c296: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c296_fact_needles)"
+  if [[ $flat == *"$c296_stale_pin"* ]]; then
+    printf 'FAIL facts-c296: stale v0.29.1 pin sentence remains in v0.29.2 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c296_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c296_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c296: recorded v0.29.2 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c296: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c296_command_needles)"
+  return "$bad"
+}
+
+c296_guard_process_vocab() {
+  c296_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c296_guard_local_path() {
+  c296_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c296_guard_escape() {
+  c296_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c296_guard_tmp_path() {
+  c296_section "$1" | grep -qF -- '/tmp/'
+}
+c296_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c296_section "$path")" ]; then
+    printf 'FAIL guards-c296: recorded v0.29.2 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c296_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c296: process or plan vocabulary in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c296_guard_local_path "$path"; then
+    printf 'FAIL guards-c296: machine-local or scratch path in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c296_guard_escape "$path"; then
+    printf 'FAIL guards-c296: escape artifact in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c296_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c296: /tmp/ literal in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
 nv_emit_clean_fixture() {
-  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
+  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
   printf '## Construction\n\nConstruction text.\n\n'
   printf '## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)\n\nPrevious section text.\n\n'
   printf '%s\n\n' "$nv_heading"
@@ -9855,6 +10112,17 @@ nv_emit_clean_fixture() {
     [ -z "$nv_line" ] && continue
     printf '%s\n' "$nv_line"
   done <<<"$(c295_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\n' "$c296_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c296_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c296_command_needles)"
   printf '```\n\n'
   cat <<'NV_CLEAN_TAIL'
 ## Historical benchmark naming
@@ -9924,12 +10192,16 @@ nv_remove_literal 'documentation was recorded at `23889a14d1b83684bdf8448ec42853
 nv_control_check missing-measured-docs nv_check_facts "$nv_control_tmp/dirty-measured-docs.md" "$nv_control_clean" dirty-fail
 nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$nv_control_clean" "$nv_control_tmp/dirty-command.md"
 nv_control_check missing-stress-command nv_check_commands "$nv_control_tmp/dirty-command.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.29.1`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
+sed 's/The current LeanIn pin is `v0.29.2`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
 nv_control_check stale-opening-pin nv_check_opening "$nv_control_tmp/dirty-stale-open-pin.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.29.1`/The current LeanIn pin is `v0.28.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v028.md"
+sed 's/The current LeanIn pin is `v0.29.2`/The current LeanIn pin is `v0.28.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v028.md"
 nv_control_check stale-opening-pin-v028 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v028.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.29.1`/The current LeanIn pin is `v0.29.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v029.md"
+sed 's/The current LeanIn pin is `v0.29.2`/The current LeanIn pin is `v0.29.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v029.md"
 nv_control_check stale-opening-pin-v029 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v029.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.29.2`/The current LeanIn pin is `v0.29.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0291.md"
+nv_control_check stale-opening-pin-v0291 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0291.md" "$nv_control_clean" dirty-fail
+nv_remove_literal '**Recorded LeanIn v0.29.1 pin adoption and runtime verification**' "$nv_control_clean" "$nv_control_tmp/dirty-missing-preserved-v0291-pointer.md"
+nv_control_check missing-preserved-v0291-pointer nv_check_opening "$nv_control_tmp/dirty-missing-preserved-v0291-pointer.md" "$nv_control_clean" dirty-fail
 awk '/^## Construction$/{print "at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`."; print; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-opening-measured-state.md"
 nv_control_check stale-opening-measured-state nv_check_opening "$nv_control_tmp/dirty-stale-opening-measured-state.md" "$nv_control_clean" dirty-fail
 awk -v h="$nv_heading" '$0 == h {print; print "Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`."; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-section-measured-state.md"
@@ -10026,6 +10298,49 @@ awk -v h="$c295_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}'
 c295_control_check new-section-escape c295_check_guards "$nv_control_tmp/c295-dirty-escape.md" "$c295_control_clean" dirty-fail
 awk -v h="$c295_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-tmp.md"
 c295_control_check new-section-tmp-path c295_check_guards "$nv_control_tmp/c295-dirty-tmp.md" "$c295_control_clean" dirty-fail
+
+c296_control_clean="$nv_control_clean"
+c296_control_fail=0
+c296_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c296: %s detector result unexpected\n' "$name" >&2
+    c296_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c296: %s\n' "$name"
+}
+c296_control_check clean-headings c296_check_headings "$c296_control_clean" "$c296_control_clean" clean-pass
+c296_control_check clean-facts c296_check_facts "$c296_control_clean" "$c296_control_clean" clean-pass
+c296_control_check clean-commands c296_check_commands "$c296_control_clean" "$c296_control_clean" clean-pass
+c296_control_check clean-guards c296_check_guards "$c296_control_clean" "$c296_control_clean" clean-pass
+awk -v h="$c296_heading" '$0 == h {next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-missing-heading.md"
+c296_control_check missing-heading c296_check_headings "$nv_control_tmp/c296-dirty-missing-heading.md" "$c296_control_clean" dirty-fail
+awk -v prev="$c296_prev_heading" -v new="$c296_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-order-heading.md"
+c296_control_check wrong-heading-order c296_check_headings "$nv_control_tmp/c296-dirty-order-heading.md" "$c296_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`' "$c296_control_clean" "$nv_control_tmp/c296-dirty-fact.md"
+c296_control_check missing-pin-fact c296_check_facts "$nv_control_tmp/c296-dirty-fact.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`."; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-stale-pin.md"
+c296_control_check stale-v0291-pin-fact c296_check_facts "$nv_control_tmp/c296-dirty-stale-pin.md" "$c296_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c296_control_clean" "$nv_control_tmp/c296-dirty-command.md"
+c296_control_check missing-stress-command c296_check_commands "$nv_control_tmp/c296-dirty-command.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "planner"; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-vocab.md"
+c296_control_check new-section-vocab c296_check_guards "$nv_control_tmp/c296-dirty-vocab.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-path.md"
+c296_control_check new-section-local-path c296_check_guards "$nv_control_tmp/c296-dirty-path.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-escape.md"
+c296_control_check new-section-escape c296_check_guards "$nv_control_tmp/c296-dirty-escape.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-tmp.md"
+c296_control_check new-section-tmp-path c296_check_guards "$nv_control_tmp/c296-dirty-tmp.md" "$c296_control_clean" dirty-fail
 rm -rf -- "$nv_control_tmp"
 if [ "$nv_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-nv: recorded v0.28.1 pin adoption detector controls failed\n' >&2
@@ -10039,6 +10354,10 @@ if [ "$c295_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-c295: recorded v0.29.1 pin adoption detector controls failed\n' >&2
   fail=1
 fi
+if [ "$c296_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c296: recorded v0.29.2 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
 
 group_fail=0
 nv_check_opening "$doc" || {
@@ -10046,7 +10365,7 @@ nv_check_opening "$doc" || {
   group_fail=1
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.29.1 current pin, sc_tls v0.8.0 current pin, current and preserved pin-adoption pointers\n'
+  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.29.2 current pin, sc_tls v0.8.0 current pin, current and preserved pin-adoption pointers\n'
 fi
 group_fail=0
 nv_check_headings "$doc" || {
@@ -10054,7 +10373,7 @@ nv_check_headings "$doc" || {
   group_fail=1
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS headings-nv: recorded LeanIn v0.28.1, v0.29.0 and v0.29.1 pin adoption headings appear once in order around the matched-worker section before Historical benchmark naming\n'
+  printf 'PASS headings-nv: recorded LeanIn v0.28.1, v0.29.0, v0.29.1 and v0.29.2 pin adoption headings appear once in order around the matched-worker section before Historical benchmark naming\n'
 fi
 group_fail=0
 nv_check_facts "$doc" || {
@@ -10143,6 +10462,38 @@ c295_check_guards "$doc" || {
 }
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-c295: recorded v0.29.1 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c296_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c296: recorded LeanIn v0.29.2 pin adoption heading appears once after v0.29.1 and before Historical benchmark naming\n'
+fi
+group_fail=0
+c296_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c296: measured state/pins, declarations/manifests/core facts, #297 audit references, lock-free and fallback facts, residuals, downstream audit, host/tool facts, #217 outcomes, full-gate/import-closure/contract/upstream results, and limits/cadence facts present\n'
+fi
+group_fail=0
+c296_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c296: bench build, #217 stress/idle-peer EOF, full-gate, import-closure, and upstream OWN8-OWN12 commands recorded\n'
+fi
+group_fail=0
+c296_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c296: recorded v0.29.2 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
 fi
 # --- Historical benchmark naming annotations and canonical current prose ---
 group_fail=0
