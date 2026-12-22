@@ -30,6 +30,7 @@ import Http.WebSocket.Base64
 import Http.WebSocket.Frame
 import Http.WebSocket.Handshake
 import Http.WebSocket.Message
+import Http.WebSocket.Session
 import Std.Sync.Mutex
 import TransportLeanin
 import WebSocketLeanin.Config
@@ -63,38 +64,10 @@ structure ReceiveControls where
   readDeadline : Option Std.Time.Millisecond.Offset := none
 
 private structure State where
-  /-- Bytes already read from the carrier that do not yet form one complete frame. -/
-  pending : Http.WebSocket.Message.Pending := {}
-  /-- A receive owns the admission bit. -/
-  reading : Bool := false
-  /-- An application send is pending: admitted, waiting for the write slot, or writing. Close
-  admission is refused while one is pending. -/
-  pendingApplicationWrites : Nat := 0
-  /-- One carrier write owns the write slot. Every carrier write — application frames, pongs, the
-  close frame and the peer-close echo — takes this slot, so no two writes overlap. -/
-  writeActive : Bool := false
-  /-- Computations waiting for the write slot, in admission order. Each cell is resolved when the
-  slot is handed over. -/
-  writeWaiters : List (LeanIn.Task.Join Unit) := []
-  /-- The frame layer ended: this side has closed, the carrier has ended, or a failure ended the
-  client. A failed carrier release still leaves this set, so no later read or write resumes
-  protocol processing. -/
-  ended : Bool := false
-  /-- The carrier's release completed; a later `close` is a no-op. A failed release leaves this
-  unset, so a later `close` retries it even though the frame layer has ended. -/
-  closed : Bool := false
-  /-- This side's `close` started the close handshake: the branch that admitted the read and began
-  writing the close frame, not a no-op or release-retry branch. -/
-  localClose : Bool := false
-  /-- The peer's close frame was observed. -/
-  peerClosed : Bool := false
-  /-- The peer's successfully parsed close frame, with its code and reason, once observed. -/
-  peerCloseInfo : Option Http.WebSocket.CloseInfo := none
-  /-- The fragmented message being collected, if one is. -/
-  reassembly : Http.WebSocket.Message.Reassembly := {}
-  /-- A ping's payload whose pong could not be written before a spent receive budget. The pong is
-  resumed at the start of a later receive, after that receive's budget is re-checked. -/
-  deferredPong : Option ByteArray := none
+  /-- The canonical pure session state driving this client's decisions. -/
+  session : Http.WebSocket.Session.State := {}
+  /-- The join cell paired with each parked write waiter token, in admission order. -/
+  waiterCells : List (Http.WebSocket.Session.WaiterToken × LeanIn.Task.Join Unit) := []
 
 /-- A WebSocket client over one taken-over HTTP carrier. -/
 structure Client where
@@ -133,126 +106,110 @@ private def liftTransport {α : Type} (action : TransportLeanin.EA α) : EA α :
   | .ok value => pure value
   | .error cause => throw (.transport cause)
 
-private def readState (client : Client) : IO State := client.state.atomically do
-  return (← get)
+private def sessionPolicy : Http.WebSocket.Session.Policy :=
+  Http.WebSocket.Session.Policy.ordered
 
-/-- Consume exactly `count` octets of the leading frame from the pending queue. The queue's own
-`consume` advances past them and compacts amortized, so consuming a frame never copies the
-unconsumed tail. -/
-private def consumePending (client : Client) (count : Nat) : IO Unit :=
+private def readSession (client : Client) : IO Http.WebSocket.Session.State :=
   client.state.atomically do
-    let state ← get
-    set { state with pending := state.pending.consume count }
+    return (← get).session
+
+private def updateSession (client : Client)
+    (change : Http.WebSocket.Session.State → Http.WebSocket.Session.State) : IO Unit :=
+  client.state.atomically do
+    let current ← get
+    set { current with session := change current.session }
 
 private def appendPending (client : Client) (bytes : ByteArray) : IO Unit :=
-  client.state.atomically do
-    let state ← get
-    set { state with pending := state.pending.append bytes }
-
-/-- Replace the fragmented-message state the shared message layer returned. -/
-private def setReassembly (client : Client)
-    (reassembly : Http.WebSocket.Message.Reassembly) : IO Unit :=
-  client.state.atomically do
-    let state ← get
-    set { state with reassembly }
+  updateSession client fun state => state.appendPending bytes
 
 /-- Record a ping payload whose pong still has to be written. -/
 private def recordDeferredPong (client : Client) (payload : ByteArray) : IO Unit :=
-  client.state.atomically do
-    let state ← get
-    set { state with deferredPong := some payload }
+  updateSession client fun state => state.recordDeferredPong payload
 
 /-- Clear the deferred pong after its frame has been written. -/
 private def clearDeferredPong (client : Client) : IO Unit :=
-  client.state.atomically do
-    let state ← get
-    set { state with deferredPong := none }
+  updateSession client fun state => state.clearDeferredPong
 
 /-- When the pump-top budget check expires and the leading pending frame is already a complete
 ping, record its payload as the deferred pong and consume that frame, so a later receive resumes
 the pong instead of losing it. A frame that is not a complete ping is left pending. -/
-private def deferPendingPing (client : Client) (state : State) : IO Unit :=
-  match state.pending.readyFrame? with
-  | none => pure ()
-  | some bytes =>
-      match Http.WebSocket.decode bytes with
-      | .ok (.complete frame _) =>
-          match frame.opcode with
-          | .ping => do
-              recordDeferredPong client frame.payload
-              consumePending client bytes.size
-          | _ => pure ()
-      | _ => pure ()
+private def deferPendingPing (client : Client) : IO Unit :=
+  updateSession client (Http.WebSocket.Session.State.deferPendingPing sessionPolicy)
 
 /-- Record that the frame layer ended: this side closed, the carrier ended, or a failure ended
 the client. -/
 private def markEnded (client : Client) (peer : Bool) : IO Unit :=
   client.state.atomically do
-    let state ← get
-    set { state with ended := true, peerClosed := state.peerClosed || peer }
-
-/-- Record the peer's successfully parsed close frame. -/
-private def recordPeerCloseInfo (client : Client) (info : Http.WebSocket.CloseInfo) : IO Unit :=
-  client.state.atomically do
-    let state ← get
-    set { state with peerCloseInfo := some info }
+    let current ← get
+    let result := Http.WebSocket.Session.markEnded sessionPolicy current.session peer
+    set { current with session := result.state }
 
 /-- Record that the carrier's release completed. -/
 private def markClosed (client : Client) : IO Unit :=
   client.state.atomically do
-    let state ← get
-    set { state with ended := true, closed := true }
+    let current ← get
+    let result := Http.WebSocket.Session.markClosed sessionPolicy current.session
+    set { current with session := result.state }
 
 private def markFailed (client : Client) : IO Unit :=
   client.state.atomically do
-    let state ← get
-    set { state with ended := true, reassembly := {} }
+    let current ← get
+    let result := Http.WebSocket.Session.markFailed sessionPolicy current.session
+    set { current with session := result.state }
 
 private def admitRead (client : Client) : IO (Except Error Bool) :=
   client.state.atomically do
-    let state ← get
-    if state.ended then
-      return .ok false
-    if state.reading then
-      return .error .busy
-    set { state with reading := true }
-    return .ok true
+    let current ← get
+    match Http.WebSocket.Session.admitRead current.session with
+    | .ended _ => return .ok false
+    | .busy => return .error .busy
+    | .admitted session =>
+        set { current with session }
+        return .ok true
 
 private def releaseRead (client : Client) : IO Unit :=
-  client.state.atomically do
-    let state ← get
-    set { state with reading := false }
+  updateSession client Http.WebSocket.Session.releaseRead
 
 /-- The error a send reports after the frame layer has ended. -/
 private def closedError : Error :=
   .transport (.receiveFailed "the websocket client is closed")
+
+/-- Map a session failure class onto this client's error channel. -/
+private def failureError : Http.WebSocket.Session.Failure → Error
+  | .protocol message => .protocol message
+  | .messageLimit bound => .messageLimit bound
+  | .fragmentLimit bound => .fragmentLimit bound
+  | .busy => .busy
+  | .closed => closedError
+  | .cancelled => .transport (.protocolFailed .cancelled)
+  | .deadlineExpired => .transport (.protocolFailed .deadlineExpired)
+  | .transport message => .transport (.receiveFailed message)
 
 /-- Reserve one application send: refuse after the frame layer ended with the existing closed error,
 refuse after a close committed with the local `.busy` refusal, and otherwise count the pending send
 so close admission stays refused until it finishes. -/
 private def reserveApplicationWrite (client : Client) : IO (Except Error Unit) := do
   client.state.atomically do
-    let state ← get
-    if state.ended then
-      return .error closedError
-    if state.localClose then
-      return .error .busy
-    set { state with pendingApplicationWrites := state.pendingApplicationWrites + 1 }
-    return .ok ()
+    let current ← get
+    match Http.WebSocket.Session.admitApplicationWrite sessionPolicy current.session with
+    | .refused failure => return .error (failureError failure)
+    | .admitted session =>
+        set { current with session }
+        return .ok ()
 
 /-- Release the application-send reservation after the send's write completed or failed. -/
 private def releaseApplicationWrite (client : Client) : IO Unit := do
   client.state.atomically do
-    let state ← get
-    set { state with
-      pendingApplicationWrites :=
-        if state.pendingApplicationWrites > 0 then state.pendingApplicationWrites - 1 else 0 }
+    let current ← get
+    let result :=
+      Http.WebSocket.Session.releaseApplicationWrite sessionPolicy current.session
+    set { current with session := result.state }
 
 /-- What acquiring the carrier write slot did. -/
 private inductive WriteAdmission where
   | acquired
   | ended
-  | parked
+  | parked (token : Http.WebSocket.Session.WaiterToken)
 
 /-- The current step's own route, for delivering a slot handover as an item on the firing worker's
 queue. -/
@@ -263,47 +220,68 @@ private def currentPush : EA (LeanIn.Task.Item → BaseIO Unit) :=
 private def awaitJoinCell (cell : LeanIn.Task.Join Unit) : EA Unit :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx (fun () ctx' => k (.ok ()) ctx')⟩
 
+/-- Take the join cell paired with a waiter token when the slot is handed over. -/
+private def takeWaiterCell (client : Client)
+    (token : Http.WebSocket.Session.WaiterToken) : IO (Option (LeanIn.Task.Join Unit)) :=
+  client.state.atomically do
+    let current ← get
+    let found? := (current.waiterCells.find? (fun entry => entry.1 == token)).map (·.2)
+    set { current with
+      waiterCells := (current.waiterCells.filter (fun entry => entry.1 != token)) }
+    return found?
+
+/-- Resolve the join cell of the waiter token whose turn starts now, if any. -/
+private def resolveWaiter (client : Client)
+    (token? : Option Http.WebSocket.Session.WaiterToken) : EA Unit := do
+  match token? with
+  | none => pure ()
+  | some token =>
+      match ← liftIO (takeWaiterCell client token) with
+      | none => pure ()
+      | some cell =>
+          let push ← currentPush
+          liftIO (LeanIn.Task.Join.resolveFirst cell push ())
+
 /-- Hand the write slot to the oldest waiting computation, or clear it when none waits. -/
 private def releaseWriteSlot (client : Client) : EA Unit := do
   let next? ← liftIO (client.state.atomically do
-    let state ← get
-    match state.writeWaiters with
-    | [] =>
-        set { state with writeActive := false }
-        return (none : Option (LeanIn.Task.Join Unit))
-    | cell :: rest =>
-        set { state with writeActive := true, writeWaiters := rest }
-        return some cell)
-  match next? with
-  | none => pure ()
-  | some cell =>
-      let push ← currentPush
-      liftIO (LeanIn.Task.Join.resolveFirst cell push ())
+    let current ← get
+    let result := Http.WebSocket.Session.releaseWriteSlot current.session
+    set { current with session := result.state }
+    return result.nextWaiter)
+  resolveWaiter client next?
 
 /-- Acquire the one carrier write slot, waiting in admission order without blocking the carrier
 thread. A slot acquired after the frame layer ended is released again and reported closed. -/
 private def acquireWriteSlot (client : Client) : EA Unit := do
   let cell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
   let outcome ← liftIO (client.state.atomically do
-    let state ← get
-    if state.ended then
-      return WriteAdmission.ended
-    if !state.writeActive && state.writeWaiters.isEmpty then
-      set { state with writeActive := true }
-      return WriteAdmission.acquired
-    else
-      set { state with writeWaiters := state.writeWaiters ++ [cell] }
-      return WriteAdmission.parked)
+    let current ← get
+    match Http.WebSocket.Session.acquireWriteSlot current.session with
+    | .ended _ => return WriteAdmission.ended
+    | .acquired session =>
+        set { current with session }
+        return WriteAdmission.acquired
+    | .parked session token =>
+        set { current with
+          session := session,
+          waiterCells := current.waiterCells ++ [(token, cell)] }
+        return WriteAdmission.parked token)
   match outcome with
   | .acquired => pure ()
   | .ended => throw closedError
-  | .parked =>
+  | .parked _ =>
       awaitJoinCell cell
-      let state ← liftIO (readState client)
-      if state.ended then
-        releaseWriteSlot client
-        throw closedError
-      pure ()
+      let decision ← liftIO (client.state.atomically do
+        let current ← get
+        let decision := Http.WebSocket.Session.resumeParkedWrite current.session
+        set { current with session := decision.state }
+        return decision)
+      match decision.admitted with
+      | true => pure ()
+      | false =>
+          resolveWaiter client decision.releasedTo
+          throw closedError
 
 /-- Release the taken-over carrier, recording success. A release failure is returned as a value
 so the caller can report it beside the failure that ended the operation; a transport failure
@@ -417,33 +395,21 @@ private def sendControlFrame (client : Client) (frame : Http.WebSocket.Frame) : 
 /-- Admit a close: a released carrier is a no-op, an ended client retries only its release, an
 active read, pending application write or committed close is the local `.busy` refusal with no
 mutation, and otherwise the close commits this side's local close and read admission atomically. -/
-private inductive CloseAdmission where
-  | closed
-  | retryRelease
-  | busy
-  | admitted
-
-private def admitClose (client : Client) : IO CloseAdmission := do
+private def admitClose (client : Client) : IO Http.WebSocket.Session.CloseAdmission := do
   client.state.atomically do
-    let state ← get
-    if state.closed then
-      return .closed
-    if state.ended then
-      return .retryRelease
-    if state.reading || state.pendingApplicationWrites > 0 || state.localClose then
-      return .busy
-    set { state with reading := true, localClose := true }
-    return .admitted
+    let current ← get
+    let decision := Http.WebSocket.Session.admitClose sessionPolicy current.session
+    match decision with
+    | .admitted session => set { current with session }
+    | _ => pure ()
+    return decision
 
-/-- Map the shared message layer's refusal onto this client's error channel. A protocol refusal
-ends the carrier like any other protocol failure; a bound refusal stays a terminal bound failure
-rather than becoming a protocol one. -/
-private def failRefusal {α : Type} (client : Client)
-    (refusal : Http.WebSocket.Message.Refusal) : EA α :=
-  match refusal with
-  | .protocol message => failProtocol client message
-  | .messageLimit bound => failWith client (.messageLimit bound)
-  | .fragmentLimit bound => failWith client (.fragmentLimit bound)
+/-- Map the shared session's failure class onto this client's error channel and end the carrier.
+A protocol refusal behaves like any other protocol failure; a bound refusal stays a terminal bound
+failure rather than becoming a protocol one. -/
+private def failFailure {α : Type} (client : Client)
+    (failure : Http.WebSocket.Session.Failure) : EA α :=
+  failWith client (failureError failure)
 
 /-! ## Receiving and reassembly -/
 
@@ -507,6 +473,20 @@ private def stopRequested (controls : Option ReceiveControls) : EA Bool :=
   | some controls =>
       liftIO (BaseIO.toIO (LeanIn.Task.Cancel.isSet controls.stop.token))
 
+/-- Consume one complete frame and apply the session's receive-path step to it. -/
+private def stepReceive (client : Client) (bytes : ByteArray) (frame : Http.WebSocket.Frame) :
+    IO (Except Http.WebSocket.Session.Failure Http.WebSocket.Session.ReceiveFrameAction) :=
+  client.state.atomically do
+    let current ← get
+    let consumed := current.session.consumePending bytes.size
+    match Http.WebSocket.Session.stepReceiveFrame sessionPolicy client.bounds consumed frame with
+    | .error failure =>
+        set { current with session := consumed }
+        return .error failure
+    | .ok (session, action) =>
+        set { current with session }
+        return .ok action
+
 mutual
 
 /-- Read one complete frame's worth of input, or return the message it completes.
@@ -533,7 +513,7 @@ frame is refused from its header, before the payload is decoded or even awaited.
 breaks the message sequence stays a protocol failure rather than becoming a bound failure. -/
 private partial def pump (client : Client) (controls : Option ReceiveControls)
     (budget : Option Budget) : EA (Option Message) := do
-  let state ← liftIO (readState client)
+  let state ← liftIO (readSession client)
   if state.ended then
     return none
   match state.deferredPong with
@@ -549,32 +529,27 @@ private partial def pump (client : Client) (controls : Option ReceiveControls)
   catch error =>
     match error with
     | .transport (.protocolFailed .deadlineExpired) =>
-        liftIO (deferPendingPing client state)
+        liftIO (deferPendingPing client)
         throw error
     | _ => throw error
-  match state.pending.announcement? with
-  | .error error => failProtocol client (describeFrameError error)
-  | .ok (some header) => do
-      match Http.WebSocket.Message.sequenceRefusal? state.reassembly header.opcode with
-      | some message => failProtocol client message
-      | none =>
-          match Http.WebSocket.Message.boundRefusal? client.bounds state.reassembly header with
-          | some refusal => failRefusal client refusal
-          | none => pure ()
-  | .ok none => pure ()
+  match Http.WebSocket.Session.checkLeadingHeader client.bounds state .receive with
+  | some failure => failFailure client failure
+  | none => pure ()
   match state.pending.readyFrame? with
   | none => readMore client controls budget
   | some bytes =>
       match Http.WebSocket.decode bytes with
       | .error error => failProtocol client (describeFrameError error)
       | .ok (.complete frame _) => do
-          liftIO (consumePending client bytes.size)
-          let delivered ← handleFrame client state controls budget frame
-          match delivered with
-          | some message => do
-              ensureWithinBudget client budget
-              pure (some message)
-          | none => pure none
+          match ← liftIO (stepReceive client bytes frame) with
+          | .error failure => failFailure client failure
+          | .ok action =>
+              let delivered ← handleFrame client controls budget action
+              match delivered with
+              | some message => do
+                  ensureWithinBudget client budget
+                  pure (some message)
+              | none => pure none
       | .ok .incomplete => readMore client controls budget
 
 /-- One carrier read under the remaining bound measured immediately before it, so time spent
@@ -607,8 +582,8 @@ private partial def readMore (client : Client) (controls : Option ReceiveControl
       liftIO (appendPending client bytes)
       pump client controls budget
   | none => do
-      let state ← liftIO (readState client)
-      if state.reassembly.fragmented.isSome || state.pending.bytes > 0 then
+      let state ← liftIO (readSession client)
+      if state.insideMessage then
         failWith client (.transport (.receiveFailed "the carrier ended inside a message"))
       else do
         liftIO (markEnded client false)
@@ -616,48 +591,43 @@ private partial def readMore (client : Client) (controls : Option ReceiveControl
         | some cause => throw (.transport cause)
         | none => pure none
 
-private partial def handleFrame (client : Client) (state : State)
+private partial def handleFrame (client : Client)
     (controls : Option ReceiveControls) (budget : Option Budget)
-    (frame : Http.WebSocket.Frame) : EA (Option Message) := do
-  match frame.opcode with
-  | .ping => do
+    (action : Http.WebSocket.Session.ReceiveFrameAction) : EA (Option Message) := do
+  match action with
+  | .answerPing payload => do
       try
         ensureWithinBudget client budget
       catch error =>
         match error with
         | .transport (.protocolFailed .deadlineExpired) =>
-            liftIO (recordDeferredPong client frame.payload)
+            liftIO (recordDeferredPong client payload)
             throw error
         | _ => throw error
       if ← stopRequested controls then do
-        liftIO (recordDeferredPong client frame.payload)
+        liftIO (recordDeferredPong client payload)
         throw (.transport (.protocolFailed .cancelled))
-      sendControlFrame client { fin := true, opcode := .pong, payload := frame.payload }
+      sendControlFrame client { fin := true, opcode := .pong, payload := payload }
       ensureWithinBudget client budget
       pump client controls budget
-  | .pong => pump client controls budget
-  | .close =>
-      match Http.WebSocket.closeInfo frame with
-      | .error error => failProtocol client (describeFrameError error)
-      | .ok info => do
-          liftIO (recordPeerCloseInfo client info)
-          -- Echo the close with no status: a received code such as 1010 is not a client-sendable
-          -- wire code, and RFC 6455 accepts a close frame without a payload.
-          ensureWithinBudget client budget
-          sendControlFrame client { fin := true, opcode := .close, payload := ByteArray.empty }
-          ensureWithinBudget client budget
-          liftIO (markEnded client true)
-          match ← releaseCarrier client with
-          | some cause => throw (.transport cause)
-          | none => pure (some (.close info.code info.reason))
-  | .text | .binary | .continuation =>
-      match Http.WebSocket.Message.step client.bounds state.reassembly frame with
-      | .error refusal => failRefusal client refusal
-      | .ok (reassembly, message?) => do
-          liftIO (setReassembly client reassembly)
-          match message? with
-          | some message => pure (some message)
-          | none => pump client controls budget
+  | .continue => pump client controls budget
+  | .deliver message => pure (some message)
+  | .peerClose info => do
+      let echo ← liftIO (client.state.atomically do
+        let current ← get
+        let (session, echo) := current.session.claimPeerCloseEcho
+        set { current with session }
+        return echo)
+      -- Echo the close with no status: a received code such as 1010 is not a client-sendable
+      -- wire code, and RFC 6455 accepts a close frame without a payload.
+      ensureWithinBudget client budget
+      if echo then
+        sendControlFrame client { fin := true, opcode := .close, payload := ByteArray.empty }
+      ensureWithinBudget client budget
+      liftIO (markEnded client true)
+      match ← releaseCarrier client with
+      | some cause => throw (.transport cause)
+      | none => pure (some (.close info.code info.reason))
 
 end
 
@@ -672,12 +642,26 @@ private def neverSetStop : IO (LeanIn.Task.Task Unit) := do
 /-- Write a recorded deferred pong once through the serialized write admission, clearing the
 recorded payload only after the frame is written. -/
 private def flushDeferredPong (client : Client) : EA Unit := do
-  let state ← liftIO (readState client)
+  let state ← liftIO (readSession client)
   match state.deferredPong with
   | none => pure ()
   | some payload => do
       sendControlFrame client { fin := true, opcode := .pong, payload := payload }
       liftIO (clearDeferredPong client)
+
+/-- Consume one complete frame and apply the session's close-handshake step to it. -/
+private def stepClosing (client : Client) (bytes : ByteArray) (frame : Http.WebSocket.Frame) :
+    IO (Except Http.WebSocket.Session.Failure Http.WebSocket.Session.CloseFrameAction) :=
+  client.state.atomically do
+    let current ← get
+    let consumed := current.session.consumePending bytes.size
+    match Http.WebSocket.Session.stepCloseFrame sessionPolicy client.bounds consumed frame with
+    | .error failure =>
+        set { current with session := consumed }
+        return .error failure
+    | .ok (session, action) =>
+        set { current with session }
+        return .ok action
 
 mutual
 
@@ -695,7 +679,7 @@ input is handled, so a spent or sub-millisecond remainder ends the client with t
 even when the peer's close is already buffered, and ping or pong recursion rechecks the same
 total budget. -/
 private partial def awaitClose (client : Client) (budget : Option Budget) : EA Unit := do
-  let state ← liftIO (readState client)
+  let state ← liftIO (readSession client)
   if state.ended then
     pure ()
   else do
@@ -712,45 +696,28 @@ private partial def awaitClose (client : Client) (budget : Option Budget) : EA U
         match left? with
         | some _ => pure ()
         | none => failWith client (.transport (.protocolFailed .deadlineExpired))
-    match state.pending.announcement? with
-    | .error error => failProtocol client (describeFrameError error)
-    | .ok (some header) => do
-        if !header.opcode.isControl then
-          match Http.WebSocket.Message.sequenceRefusal? state.reassembly header.opcode with
-          | some message => failProtocol client message
-          | none =>
-              match Http.WebSocket.Message.boundRefusal? client.bounds state.reassembly header with
-              | some refusal => failRefusal client refusal
-              | none => pure ()
-        else pure ()
-    | .ok none => pure ()
+    match Http.WebSocket.Session.checkLeadingHeader client.bounds state .closeHandshake with
+    | some failure => failFailure client failure
+    | none => pure ()
     match state.pending.readyFrame? with
     | none => readMoreClose client budget
     | some bytes =>
         match Http.WebSocket.decode bytes with
         | .error error => failProtocol client (describeFrameError error)
         | .ok (.complete frame _) => do
-            liftIO (consumePending client bytes.size)
-            match frame.opcode with
-            | .close =>
-                match Http.WebSocket.closeInfo frame with
-                | .error error => failProtocol client (describeFrameError error)
-                | .ok info => do
-                    liftIO (recordPeerCloseInfo client info)
+            match ← liftIO (stepClosing client bytes frame) with
+            | .error failure => failFailure client failure
+            | .ok action =>
+                match action with
+                | .peerClosed _ =>
                     liftIO (markEnded client true)
                     match ← releaseCarrier client with
                     | some cause => throw (.transport cause)
                     | none => pure ()
-            | .ping => do
-                sendControlFrame client { fin := true, opcode := .pong, payload := frame.payload }
-                awaitClose client budget
-            | .pong => awaitClose client budget
-            | .text | .binary | .continuation =>
-                match Http.WebSocket.Message.advance client.bounds state.reassembly frame with
-                | .error refusal => failRefusal client refusal
-                | .ok reassembly => do
-                    liftIO (setReassembly client reassembly)
+                | .answerPing payload => do
+                    sendControlFrame client { fin := true, opcode := .pong, payload := payload }
                     awaitClose client budget
+                | .continue => awaitClose client budget
         | .ok .incomplete => readMoreClose client budget
 
 /-- One carrier read while waiting for the peer's close. End of carrier before the close frame is
@@ -842,12 +809,8 @@ private def failUpgrade {α : Type} (stream : TransportLeanin.Stream) (error : E
 and the configured message and fragment limits apply. This is the one construction path `connect`
 and the test seam share. -/
 private def fromTakeover (takeover : TransportLeanin.Takeover) (config : Config) : EA Client := do
-  let pending : Http.WebSocket.Message.Pending :=
-    if takeover.prefetched.isEmpty then {}
-    else
-      { chunks := #[takeover.prefetched],
-        bytes := takeover.prefetched.size }
-  let state ← liftIO (Std.Mutex.new ({ pending } : State))
+  let state ← liftIO (Std.Mutex.new
+    ({ session := Http.WebSocket.Session.State.initial takeover.prefetched } : State))
   let bounds : Http.WebSocket.Message.Bounds :=
     { maxMessageBytes := config.maxMessageBytes,
       maxMessageFragments := config.maxMessageFragments }
@@ -965,29 +928,29 @@ def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Mes
 ended the client. -/
 def ended? (client : Client) : BaseIO Bool :=
   client.state.atomically do
-    return (← get).ended
+    return (← get).session.ended?
 
 /-- Whether the carrier's release completed. -/
 def closed? (client : Client) : BaseIO Bool :=
   client.state.atomically do
-    return (← get).closed
+    return (← get).session.closed?
 
 /-- Whether this side's `close` started the close handshake: the branch that admitted the read and
 began writing the close frame. A peer-initiated close never sets it. -/
 def localClose? (client : Client) : BaseIO Bool :=
   client.state.atomically do
-    return (← get).localClose
+    return (← get).session.localClose?
 
 /-- Whether the peer's close frame was observed. -/
 def peerClosed? (client : Client) : BaseIO Bool :=
   client.state.atomically do
-    return (← get).peerClosed
+    return (← get).session.peerClosed?
 
 /-- The peer's successfully parsed close frame, with its code and reason, or `none` when no close
 frame was observed. -/
 def peerCloseInfo? (client : Client) : BaseIO (Option Http.WebSocket.CloseInfo) :=
   client.state.atomically do
-    return (← get).peerCloseInfo
+    return (← get).session.peerCloseInfo?
 
 /-- Close the client: send a close frame, await the peer's answering close frame under the
 caller's controls, and release the carrier. Close admission is atomic: an active receive, a
@@ -1011,14 +974,14 @@ wire set, and a reason over the control-frame size are protocol refusals. -/
 def close (client : Client) (code : Option Nat := some 1000) (reason : String := "") :
     EA Unit := do
   match ← liftIO (admitClose client) with
-  | .closed => pure ()
-  | .retryRelease =>
+  | .alreadyClosed _ => pure ()
+  | .retryRelease _ =>
       -- The handshake already ended and its release failed; retry only the release.
       match ← releaseCarrier client with
       | some cause => throw (.transport cause)
       | none => pure ()
   | .busy => throw .busy
-  | .admitted =>
+  | .admitted _ =>
       try
         let budget ←
           match client.closeTimeout with

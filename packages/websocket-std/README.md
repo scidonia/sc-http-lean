@@ -5,6 +5,34 @@ resolves, connects, performs the HTTP upgrade, and hands the still-open carrier 
 It opens no socket and drives no TLS session of its own. An upgraded carrier remains owned by this
 client; it is never pooled.
 
+## Canonical session core
+
+The client's frame, admission, close, and reassembly decisions live in the pure
+`Http.WebSocket.Session` module under the root `http` package, shared with `websocket-leanin`.
+That module has no I/O, carrier, or runtime types, and the `Http` import closure remains free of
+`LeanIn`, `TransportLeanin`, and `Std.Async`. It owns the session state and transitions: pending
+input, header validation, frame and reassembly steps, ping and deferred-pong ordering, read and
+write admission, close admission and commit, peer-close observation and echo-once bookkeeping,
+ended and closed flags, the neutral `Failure` mapping, and the socket-view read splitting.
+
+`WebSocketStd.Client` holds a `Http.WebSocket.Session.State` plus its own promise cells and uses
+the `Policy.exclusive` preset: one exclusive application writer with control writes queued
+behind it, an absolute close-budget instant, no deferred-pong slot, a per-read deadline, and no
+retained peer-close info. The adapter retains the private dispatcher, carrier I/O, deadlines and
+teardown timing, mutex guarding, promise resolution, error construction, and the opaque client
+handle; public behavior is unchanged. The session module's `CarrierOp` and outcome types name the
+carrier read, write, release, and turn operations as pure data; the adapter calls the session
+transitions directly rather than executing an operation interpreter.
+
+Two pure contracts under `check/` pin this core: `SessionCoreContract.lean` exercises the
+neutral transitions under both policies, and `SessionPolicyParityContract.lean` compares
+`Policy.ordered` and `Policy.exclusive` on identical inputs to pin their shared outcomes and
+their documented policy differences. From the repository root they run together with:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packages/websocket-std/check/SessionCoreContract.lean && lake env lean --run packages/websocket-std/check/SessionPolicyParityContract.lean'
+```
+
 ## Connecting
 
 `WebSocketStd.connect config url` accepts a `ws://` or `wss://` URL. Success returns a

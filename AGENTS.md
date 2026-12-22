@@ -2384,6 +2384,17 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
   ```
 
+- `websocket-std` session core contracts. Two pure contracts under
+  `packages/websocket-std/check/` pin `Http.WebSocket.Session`:
+  `SessionCoreContract.lean` exercises the neutral transitions under both policies, and
+  `SessionPolicyParityContract.lean` compares `Policy.ordered` and `Policy.exclusive` on
+  identical inputs to pin shared outcomes and documented policy differences. Both run from the
+  repository root after building `Http`.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packages/websocket-std/check/SessionCoreContract.lean && lake env lean --run packages/websocket-std/check/SessionPolicyParityContract.lean'
+  ```
+
 - HTTP/1.1 interop against nginx. The suite starts one nginx on three dynamically allocated
   `127.0.0.1` ports with a temporary document root and logs, and a stalling C stub compiled into
   that same temporary root. It drives the public `Http.Session.Session.run` through

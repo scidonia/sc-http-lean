@@ -9,6 +9,25 @@ receive reads server frames, answers pings with pongs, reassembles a fragmented 
 `Config.maxMessageBytes` and `Config.maxMessageFragments`, validates UTF-8 over the assembled text,
 and performs the close handshake; a close frame is answered and the carrier is released.
 
+## Canonical session core
+
+The client's frame, admission, close, and reassembly decisions live in the pure
+`Http.WebSocket.Session` module under the root `http` package, shared with `websocket-std`. That
+module has no I/O, carrier, or runtime types, and the `Http` import closure remains free of
+`LeanIn`, `TransportLeanin`, and `Std.Async`. It owns the session state and transitions: pending
+input, header validation, frame and reassembly steps, ping and deferred-pong ordering, read and
+write admission, close admission and commit, peer-close observation and echo-once bookkeeping,
+ended and closed flags, the neutral `Failure` mapping, and the socket-view read splitting.
+
+`WebSocketLeanin.Client` holds a `Http.WebSocket.Session.State` plus its own waiter cells and
+uses the `Policy.ordered` preset: ordered serialized write admission, a close budget measured
+relative to close entry on the carrier's captured clock, the deferred-pong slot, per-call receive
+controls, and recorded peer-close info. The adapter retains all carrier I/O, timing, mutex
+guarding, join-cell waiter resolution, error construction, and the public API and byte-stream
+view; public behavior is unchanged. The session module's `CarrierOp` and outcome types name the
+carrier read, write, release, and turn operations as pure data; the adapter calls the session
+transitions directly rather than executing an operation interpreter.
+
 ## Byte-stream view
 
 `WebSocketLeanin.Socket` presents the same connection as an ordinary connected byte stream. `over`
@@ -109,6 +128,16 @@ nix develop "path:$PWD" -c bash -c 'cd packages/websocket-leanin && lake build W
 
 `ConcurrentWritersContract` also takes the path of a compiled `check/fixtures/concurrent-peer.c`
 as its final argument; the contract file's header carries the compile line.
+
+The pure session core is pinned by two contracts under `packages/websocket-std/check/`:
+`SessionCoreContract.lean` exercises the neutral transitions under both policies, and
+`SessionPolicyParityContract.lean` compares `Policy.ordered` and `Policy.exclusive` on identical
+inputs to pin their shared outcomes and their documented policy differences. From the repository
+root they run together with:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packages/websocket-std/check/SessionCoreContract.lean && lake env lean --run packages/websocket-std/check/SessionPolicyParityContract.lean'
+```
 
 ## Failures
 
