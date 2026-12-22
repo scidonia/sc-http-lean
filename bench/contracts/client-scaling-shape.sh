@@ -29,7 +29,11 @@
 # std-standalone timing, handshake cold/reuse, sweeps, delegated C1
 # backpressure, and a standalone Node cluster wrapper accept and
 # failure-propagation control; direct LeanIn raw client row and normalized
-# cinv-timing grammar/bindings; native scratch cache shape, Main.lean identity,
+# cinv-timing grammar/bindings with the appended ordered sampler and loop
+# fields total_wall_s, max_ns, sampler_kind=bounded-log-histogram,
+# sampler_buckets=514, task_count, and lane_loops (lane:id pairs whose loop
+# counts sum to task_count) after source_next_ns, before server_cpu_s in the
+# timing row; native scratch cache shape, Main.lean identity,
 # provenance, materialized dependency pins and build reuse; generated LeanIn
 # scratch lake-manifest.json carrying the pinned adapter manifest's inherited
 # `«leanin-core»` entry with type path, inherited true, copy false, manifestFile
@@ -152,13 +156,15 @@ declare -a CINV_CLIENT_KEYS=(client mode execution protocol workload arm runtime
   pending_limit handshake warmup_s measure_s requests wall_s completed failed
   busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns
-  run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns)
+  run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns
+  total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
 declare -a CINV_TIMING_KEYS=(round arm client mode execution protocol workload
   runtime workers declared_workers connections max_connections m concurrency
   pending_limit handshake warmup_s measure_s requests wall_s completed failed
   busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns
   run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns
+  total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops
   server_cpu_s load_before load_after peer_port pinning)
 
 in_array() {
@@ -605,12 +611,50 @@ validate_cinv_driver_fields() {
     return 1
     ;;
   esac
-  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s; do
+  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s; do
     if ! is_num3 "${KV[$key]:-}"; then
       ERR="$label: $key not three decimals: ${KV[$key]:-}"
       return 1
     fi
   done
+  if ! is_uint "${KV[max_ns]:-}"; then
+    ERR="$label: max_ns not unsigned integer: ${KV[max_ns]:-}"
+    return 1
+  fi
+  [ "${KV[sampler_kind]:-}" = bounded-log-histogram ] || {
+    ERR="$label: sampler_kind=${KV[sampler_kind]:-} expected bounded-log-histogram"
+    return 1
+  }
+  if ! is_pos_uint "${KV[sampler_buckets]:-}"; then
+    ERR="$label: sampler_buckets not positive integer: ${KV[sampler_buckets]:-}"
+    return 1
+  fi
+  if [ "${KV[sampler_buckets]}" != 514 ]; then
+    ERR="$label: sampler_buckets=${KV[sampler_buckets]} expected 514"
+    return 1
+  fi
+  if ! is_pos_uint "${KV[task_count]:-}"; then
+    ERR="$label: task_count not positive integer: ${KV[task_count]:-}"
+    return 1
+  fi
+  if ! [[ ${KV[lane_loops]:-} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+    ERR="$label: lane_loops is malformed: ${KV[lane_loops]:-}"
+    return 1
+  fi
+  local -a lane_pairs=()
+  local lane_pair lane_loops_sum=0
+  IFS=',' read -r -a lane_pairs <<<"${KV[lane_loops]}"
+  for lane_pair in "${lane_pairs[@]}"; do
+    lane_loops_sum=$((lane_loops_sum + 10#${lane_pair#*:}))
+  done
+  if [ "$lane_loops_sum" -ne "$((10#${KV[task_count]}))" ]; then
+    ERR="$label: lane_loops loop sum $lane_loops_sum != task_count ${KV[task_count]}"
+    return 1
+  fi
+  if [ "$((10#${KV[max_ns]}))" -lt "$((10#${KV[p99_ns]}))" ]; then
+    ERR="$label: max_ns < p99_ns: ${KV[max_ns]} < ${KV[p99_ns]}"
+    return 1
+  fi
   [ "$((10#${KV[completed]}))" -gt 0 ] || {
     ERR="$label: completed must be > 0"
     return 1
@@ -656,7 +700,7 @@ validate_cinv_against_cscale() {
 
 validate_cinv_client_line() {
   local line="$1"
-  parse_keyed_line "$line" cinv-client 39 "${CINV_CLIENT_KEYS[@]}" || return 1
+  parse_keyed_line "$line" cinv-client 45 "${CINV_CLIENT_KEYS[@]}" || return 1
   validate_cinv_driver_fields "cinv-client" || return 1
   validate_cinv_against_cscale "cinv-client" || return 1
   return 0
@@ -664,7 +708,7 @@ validate_cinv_client_line() {
 
 validate_cinv_timing_line() {
   local line="$1" key
-  parse_keyed_line "$line" cinv-timing 45 "${CINV_TIMING_KEYS[@]}" || return 1
+  parse_keyed_line "$line" cinv-timing 51 "${CINV_TIMING_KEYS[@]}" || return 1
   validate_cinv_driver_fields "cinv-timing" || return 1
   [ "${KV[round]:-}" = 1 ] || {
     ERR="cinv-timing: round=${KV[round]:-} expected 1"
@@ -1845,6 +1889,8 @@ make_syn_direct_leanin() {
   SYN[observed_connections_max]=1 SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active
   SYN[duplex_211]=not-applicable SYN[backpressure_construction]=none
   SYN[source_harness]=client-scaling-leanin-driver SYN[source_row]=synthetic/direct.row
+  SYN[total_wall_s]=0.500 SYN[max_ns]=3000 SYN[sampler_kind]=bounded-log-histogram
+  SYN[sampler_buckets]=514 SYN[task_count]=1 SYN[lane_loops]=0:1
 }
 make_syn_std_timing() {
   SYN=() SYN_BP_SUFFIX=0
@@ -1863,26 +1909,39 @@ make_syn_std_timing() {
 }
 emit_syn_cinv_client() {
   local requests=$((10#${SYN[completed]} + 10#${SYN[failed]} + 10#${SYN[busy]}))
-  printf 'cinv-client client=leanin mode=timing execution=%s protocol=%s workload=%s arm=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0\n' \
+  printf 'cinv-client client=leanin mode=timing execution=%s protocol=%s workload=%s arm=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 total_wall_s=%s max_ns=%s sampler_kind=%s sampler_buckets=%s task_count=%s lane_loops=%s\n' \
     "${SYN[execution]}" "${SYN[protocol]}" "${SYN[workload]}" "${SYN[arm]}" \
     "${SYN[workers]}" "${SYN[declared_workers]}" "${SYN[connections]}" \
     "${SYN[max_connections]}" "${SYN[m]}" "${SYN[concurrency]}" "${SYN[pending_limit]}" \
     "${SYN[handshake]}" "${SYN[warmup_s]}" "${SYN[measure_s]}" "$requests" "${SYN[wall_s]}" \
     "${SYN[completed]}" "${SYN[failed]}" "${SYN[busy]}" "${SYN[req_s]}" \
-    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}"
+    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" \
+    "${SYN[total_wall_s]}" "${SYN[max_ns]}" "${SYN[sampler_kind]}" \
+    "${SYN[sampler_buckets]}" "${SYN[task_count]}" "${SYN[lane_loops]}"
 }
 emit_syn_cinv_timing() {
   local requests=$((10#${SYN[completed]} + 10#${SYN[failed]} + 10#${SYN[busy]}))
-  printf 'cinv-timing round=1 arm=%s client=leanin mode=timing execution=%s protocol=%s workload=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 server_cpu_s=%s load_before=%s load_after=%s peer_port=%s pinning=%s\n' \
+  printf 'cinv-timing round=1 arm=%s client=leanin mode=timing execution=%s protocol=%s workload=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 total_wall_s=%s max_ns=%s sampler_kind=%s sampler_buckets=%s task_count=%s lane_loops=%s server_cpu_s=%s load_before=%s load_after=%s peer_port=%s pinning=%s\n' \
     "${SYN[arm]}" "${SYN[execution]}" "${SYN[protocol]}" "${SYN[workload]}" \
     "${SYN[workers]}" "${SYN[declared_workers]}" "${SYN[connections]}" \
     "${SYN[max_connections]}" "${SYN[m]}" "${SYN[concurrency]}" "${SYN[pending_limit]}" \
     "${SYN[handshake]}" "${SYN[warmup_s]}" "${SYN[measure_s]}" "$requests" "${SYN[wall_s]}" \
     "${SYN[completed]}" "${SYN[failed]}" "${SYN[busy]}" "${SYN[req_s]}" \
-    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" "${SYN[server_cpu_s]}" \
-    "${SYN[load_before]}" "${SYN[load_after]}" "${SYN[peer_port]}" "${SYN[pinning]}"
+    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" \
+    "${SYN[total_wall_s]}" "${SYN[max_ns]}" "${SYN[sampler_kind]}" \
+    "${SYN[sampler_buckets]}" "${SYN[task_count]}" "${SYN[lane_loops]}" \
+    "${SYN[server_cpu_s]}" "${SYN[load_before]}" "${SYN[load_after]}" \
+    "${SYN[peer_port]}" "${SYN[pinning]}"
 }
 
+drop_syn_key_token() {
+  local key="$1"
+  awk -v k="$key=" '{ out=""; for (i=1; i<=NF; i++) { if (index($i,k) != 1) out = (out == "" ? $i : out " " $i) } print out }'
+}
+extract_syn_key_token() {
+  local line="$1" key="$2"
+  awk -v k="$key=" '{ for (i=1; i<=NF; i++) if (index($i,k) == 1) { print $i; exit } }' <<<"$line"
+}
 seed_syn_direct_raw() {
   local base="$1" client_line="$2" timing_line="$3"
   printf '%s\n' "$client_line" >"$base.client.out"
@@ -2136,6 +2195,96 @@ run_synthetic_controls() {
     elif [[ $ERR != *wall_s* ]]; then
       log_fail "synthetic direct raw negative mismatch-row-client: unexpected error: $ERR"
     fi
+
+    rbase="$raw_dir/tail-binding"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    printf '%s\n' "${direct_timing_line/ total_wall_s=0.500 / total_wall_s=0.501 }" >"$rbase.row"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative tail-binding: accepted"
+    elif [[ $ERR != *total_wall_s* ]]; then
+      log_fail "synthetic direct raw negative tail-binding: unexpected error: $ERR"
+    fi
+
+    local tail_keys=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+    local tail_tokens="" tk
+    for tk in "${tail_keys[@]}"; do
+      tail_tokens+=" $(extract_syn_key_token "$direct_timing_line" "$tk")"
+    done
+    local -a cinv_neg_names=() cinv_neg_lines=() cinv_neg_frags=() cinv_neg_kinds=()
+    cinv_neg_names+=(wrong-sampler-kind buckets-513 buckets-zero total-wall-short total-wall-text \
+      max-ns-negative max-ns-text max-ns-lt-p99 task-count-zero task-count-text \
+      lane-loops-dash lane-loops-colon lane-loops-sum reorder-tail extra-tail-token)
+    cinv_neg_kinds+=(client client client client client client client client client client \
+      client client client client client)
+    cinv_neg_lines+=(
+      "${direct_client_line/ sampler_kind=bounded-log-histogram / sampler_kind=array }"
+      "${direct_client_line/ sampler_buckets=514 / sampler_buckets=513 }"
+      "${direct_client_line/ sampler_buckets=514 / sampler_buckets=0 }"
+      "${direct_client_line/ total_wall_s=0.500 / total_wall_s=0.5 }"
+      "${direct_client_line/ total_wall_s=0.500 / total_wall_s=abc }"
+      "${direct_client_line/ max_ns=3000 / max_ns=-1 }"
+      "${direct_client_line/ max_ns=3000 / max_ns=abc }"
+      "${direct_client_line/ p99_ns=2000 / p99_ns=9000 }"
+      "${direct_client_line/ task_count=1 / task_count=0 }"
+      "${direct_client_line/ task_count=1 / task_count=abc }"
+      "${direct_client_line/ lane_loops=0:1/ lane_loops=0-1}"
+      "${direct_client_line/ lane_loops=0:1/ lane_loops=0:}"
+      "${direct_client_line/ lane_loops=0:1/ lane_loops=0:2}"
+      "${direct_client_line/ sampler_kind=bounded-log-histogram sampler_buckets=514 / sampler_buckets=514 sampler_kind=bounded-log-histogram }"
+      "$direct_client_line sampler_buckets=514"
+    )
+    cinv_neg_frags+=(sampler_kind "expected 514" "sampler_buckets not positive" total_wall_s total_wall_s \
+      max_ns max_ns "max_ns < p99_ns" task_count task_count lane_loops lane_loops \
+      "lane_loops loop sum" position "expected 45 tokens")
+    local missing_key
+    for missing_key in "${tail_keys[@]}"; do
+      cinv_neg_names+=("missing-${missing_key}")
+      cinv_neg_kinds+=(client)
+      cinv_neg_lines+=("$(printf '%s\n' "$direct_client_line" | drop_syn_key_token "$missing_key")")
+      cinv_neg_frags+=("expected 45 tokens")
+    done
+    local timing_without_tail timing_tail_moved
+    timing_without_tail="$(printf '%s\n' "$direct_timing_line" | drop_syn_key_token total_wall_s)"
+    for tk in max_ns sampler_kind sampler_buckets task_count lane_loops; do
+      timing_without_tail="$(printf '%s\n' "$timing_without_tail" | drop_syn_key_token "$tk")"
+    done
+    timing_tail_moved="$timing_without_tail$tail_tokens"
+    cinv_neg_names+=(timing-missing-task-count timing-tail-after-pinning timing-max-ns-lt-p99 timing-extra-tail)
+    cinv_neg_kinds+=(timing timing timing timing)
+    cinv_neg_lines+=(
+      "$(printf '%s\n' "$direct_timing_line" | drop_syn_key_token task_count)"
+      "$timing_tail_moved"
+      "${direct_timing_line/ max_ns=3000 / max_ns=1000 }"
+      "$direct_timing_line sampler_buckets=514"
+    )
+    cinv_neg_frags+=("expected 51 tokens" total_wall_s "max_ns < p99_ns" "expected 51 tokens")
+    local ni negline negkind negfrag
+    for ni in "${!cinv_neg_names[@]}"; do
+      label="${cinv_neg_names[$ni]}"
+      negline="${cinv_neg_lines[$ni]}"
+      negkind="${cinv_neg_kinds[$ni]}"
+      negfrag="${cinv_neg_frags[$ni]}"
+      if [ "$negline" = "$direct_client_line" ] || [ "$negline" = "$direct_timing_line" ]; then
+        log_fail "synthetic cinv negative $label: fixture mutation did not apply"
+        continue
+      fi
+      if [ "$negkind" = client ]; then
+        if validate_cinv_client_line "$negline"; then
+          log_fail "synthetic cinv negative $label: invalid client row was accepted"
+        elif [[ $ERR != *"$negfrag"* ]]; then
+          log_fail "synthetic cinv negative $label: rejected with unexpected error: $ERR"
+        fi
+      else
+        if validate_cinv_timing_line "$negline"; then
+          log_fail "synthetic cinv negative $label: invalid timing row was accepted"
+        elif [[ $ERR != *"$negfrag"* ]]; then
+          log_fail "synthetic cinv negative $label: rejected with unexpected error: $ERR"
+        fi
+      fi
+    done
+    # Restore CSC after the direct row was parsed for the positive pair.
+    parse_cscale_line "$direct_line" || log_fail "synthetic direct raw setup: lost direct cscale row: $ERR"
+    phase_done "$before" "synthetic cinv appended-field negative controls: ${#cinv_neg_names[@]} malformed/missing/reordered/relation rows rejected"
   fi
   phase_done "$before" "synthetic direct LeanIn raw controls: valid pair accepted; missing/extra files, token order, relation and binding negatives rejected"
 

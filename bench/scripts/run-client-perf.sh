@@ -641,9 +641,19 @@ validate_and_append_row() {
       ;;
     esac
   fi
+  local row_client=""
+  if [ "${#tokens[@]}" -ge 2 ] && [[ ${tokens[1]} == client=* ]]; then
+    row_client="${tokens[1]#client=}"
+  fi
+  local -i is_leanin=0
+  if [ "$row_client" = "leanin" ]; then is_leanin=1; fi
   local -a raw_keys=(client protocol workload runtime workers declared_workers
     connections max_connections m concurrency pending_limit handshake warmup_s
     measure_s wall_s completed failed busy req_s p50_ns p99_ns)
+  if [ "$is_leanin" -eq 1 ]; then
+    raw_keys+=(window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s max_ns
+      sampler_kind sampler_buckets task_count lane_loops)
+  fi
   local expected_tokens=$((1 + ${#raw_keys[@]} + 2 * is_h2bp))
   if [ "${#tokens[@]}" -ne "$expected_tokens" ]; then
     row_fail "$base" "expected $expected_tokens tokens, got ${#tokens[@]}"
@@ -662,9 +672,10 @@ validate_and_append_row() {
       return 1
     fi
   done
+  local suffix_idx=$((1 + ${#raw_keys[@]}))
   if [ "$is_h2bp" -eq 1 ]; then
-    if [ "${tokens[22]}" != "backpressure_prefix_bytes=98304" ] ||
-      [ "${tokens[23]}" != "backpressure_cancel=true" ]; then
+    if [ "${tokens[$suffix_idx]}" != "backpressure_prefix_bytes=98304" ] ||
+      [ "${tokens[$((suffix_idx + 1))]}" != "backpressure_cancel=true" ]; then
       row_fail "$base" "LeanIn H2 backpressure suffix keys missing or malformed"
       return 1
     fi
@@ -680,6 +691,19 @@ validate_and_append_row() {
   local r_wall_s="${tokens[15]#*=}" r_completed="${tokens[16]#*=}"
   local r_failed="${tokens[17]#*=}" r_busy="${tokens[18]#*=}"
   local r_req_s="${tokens[19]#*=}" r_p50_ns="${tokens[20]#*=}" r_p99_ns="${tokens[21]#*=}"
+  local r_window_cpu_s="" r_pre_cpu_s="" r_total_cpu_s="" r_total_wall_s=""
+  local r_max_ns="" r_sampler_kind="" r_sampler_buckets="" r_task_count="" r_lane_loops=""
+  if [ "$is_leanin" -eq 1 ]; then
+    r_window_cpu_s="${tokens[22]#*=}"
+    r_pre_cpu_s="${tokens[23]#*=}"
+    r_total_cpu_s="${tokens[24]#*=}"
+    r_total_wall_s="${tokens[25]#*=}"
+    r_max_ns="${tokens[26]#*=}"
+    r_sampler_kind="${tokens[27]#*=}"
+    r_sampler_buckets="${tokens[28]#*=}"
+    r_task_count="${tokens[29]#*=}"
+    r_lane_loops="${tokens[30]#*=}"
+  fi
 
   local field
   for field in r_workers r_declared r_connections r_m r_concurrency r_pending \
@@ -695,6 +719,32 @@ validate_and_append_row() {
       return 1
     fi
   done
+  if [ "$is_leanin" -eq 1 ]; then
+    for field in r_window_cpu_s r_pre_cpu_s r_total_cpu_s r_total_wall_s; do
+      if ! [[ ${!field} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+        row_fail "$base" "$field is not a three-decimal number: '${!field}'"
+        return 1
+      fi
+    done
+    if ! [[ $r_max_ns =~ ^[0-9]+$ ]]; then
+      row_fail "$base" "max_ns is not an unsigned integer: '$r_max_ns'"
+      return 1
+    fi
+    for field in r_sampler_buckets r_task_count; do
+      if ! [[ ${!field} =~ ^[1-9][0-9]*$ ]]; then
+        row_fail "$base" "$field is not a positive integer: '${!field}'"
+        return 1
+      fi
+    done
+    if [ "$r_sampler_kind" != "bounded-log-histogram" ]; then
+      row_fail "$base" "sampler_kind=$r_sampler_kind expected bounded-log-histogram"
+      return 1
+    fi
+    if ! [[ $r_lane_loops =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+      row_fail "$base" "lane_loops is malformed: '$r_lane_loops'"
+      return 1
+    fi
+  fi
   if ! [[ $r_maxconn == default || $r_maxconn =~ ^[1-9][0-9]*$ ]]; then
     row_fail "$base" "max_connections is not default or a positive integer: '$r_maxconn'"
     return 1

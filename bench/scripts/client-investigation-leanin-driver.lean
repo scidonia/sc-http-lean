@@ -135,16 +135,6 @@ def formatRate3 (completed measureNanos : Nat) : String :=
       let scaled := (completed * 1000000000000 + measureNanos / 2) / measureNanos
       return s!"{scaled / 1000}.{padLeft3 (scaled % 1000)}"
 
-def percentile (sorted : Array Nat) (percent : Nat) : Nat :=
-  Id.run do
-    if sorted.isEmpty then
-      return 0
-    else
-      let n := sorted.size
-      let rank := (percent * n + 99) / 100
-      let index := if rank == 0 then 0 else rank - 1
-      return sorted[index.min (n - 1)]!
-
 def parseSelfStatTicks (content : String) : Option Nat :=
   match content.splitOn ") " with
   | [] => none
@@ -166,6 +156,111 @@ def readSelfCpuTicks : IO Nat := do
 
 def formatCpuTicks (ticks : Nat) : String :=
   formatMillis3 (ticks * 10)
+
+/-! ## Bounded log histogram sampler -/
+
+def samplerSubBuckets : Nat := 16
+def samplerOctaves : Nat := 32
+def samplerOverflowBucket : Nat := 1 + samplerSubBuckets * samplerOctaves
+def samplerBuckets : Nat := samplerOverflowBucket + 1
+def samplerKind : String := "bounded-log-histogram"
+
+def latencyBucket (nanos : Nat) : Nat :=
+  if nanos == 0 then
+    0
+  else
+    let octave := Nat.log2 nanos
+    if octave >= samplerOctaves then
+      samplerOverflowBucket
+    else
+      let base := 1 <<< octave
+      let offset := nanos - base
+      let sub := (offset * samplerSubBuckets) / base
+      1 + octave * samplerSubBuckets + sub
+
+def bucketUpperBound (bucket maxNanos : Nat) : Nat :=
+  if bucket == 0 then
+    0
+  else if bucket == samplerOverflowBucket then
+    maxNanos
+  else
+    let idx := bucket - 1
+    let octave := idx / samplerSubBuckets
+    let sub := idx % samplerSubBuckets
+    let base := 1 <<< octave
+    let upper := base + ((sub + 1) * base) / samplerSubBuckets
+    min upper maxNanos
+
+structure Histogram where
+  counts : Array Nat := Array.replicate samplerBuckets 0
+  count : Nat := 0
+  sum : Nat := 0
+  max : Nat := 0
+deriving Inhabited
+
+def Histogram.merge (left right : Histogram) : Histogram :=
+  { counts := (Array.range samplerBuckets).map fun i =>
+      left.counts[i]! + right.counts[i]!
+    count := left.count + right.count
+    sum := left.sum + right.sum
+    max := Nat.max left.max right.max }
+
+def Histogram.insert (hist : Histogram) (nanos : Nat) : Histogram :=
+  let idx := latencyBucket nanos
+  { counts := hist.counts.set! idx (hist.counts[idx]! + 1)
+    count := hist.count + 1
+    sum := hist.sum + nanos
+    max := Nat.max hist.max nanos }
+
+def Histogram.quantile (hist : Histogram) (percent : Nat) : Nat :=
+  Id.run do
+    if hist.count == 0 then
+      return 0
+    else
+      let rank := (percent * hist.count + 99) / 100
+      let target := if rank == 0 then 0 else rank - 1
+      let mut cumulative := 0
+      for i in [0:samplerBuckets] do
+        cumulative := cumulative + hist.counts[i]!
+        if cumulative > target then
+          return bucketUpperBound i hist.max
+      return hist.max
+
+structure HistogramCells where
+  buckets : Array (IO.Ref Nat)
+  countRef : IO.Ref Nat
+  sumRef : IO.Ref Nat
+  maxRef : IO.Ref Nat
+
+def HistogramCells.new : IO HistogramCells := do
+  let bucketRefs ← (List.range samplerBuckets).mapM fun _ => IO.mkRef (0 : Nat)
+  let countRef ← IO.mkRef (0 : Nat)
+  let sumRef ← IO.mkRef (0 : Nat)
+  let maxRef ← IO.mkRef (0 : Nat)
+  pure { buckets := bucketRefs.toArray, countRef := countRef, sumRef := sumRef, maxRef := maxRef }
+
+def HistogramCells.record (cells : HistogramCells) (nanos : Nat) : IO Unit := do
+  let idx := latencyBucket nanos
+  let bucketRef ← match cells.buckets[idx]? with
+    | some r => pure r
+    | none => throw (IO.userError s!"sampler bucket {idx} out of range")
+  let current ← bucketRef.get
+  bucketRef.set (current + 1)
+  let count ← cells.countRef.get
+  cells.countRef.set (count + 1)
+  let sum ← cells.sumRef.get
+  cells.sumRef.set (sum + nanos)
+  let currentMax ← cells.maxRef.get
+  if nanos > currentMax then
+    cells.maxRef.set nanos
+
+def HistogramCells.snapshot (cells : HistogramCells) : IO Histogram := do
+  let counts ← cells.buckets.toList.mapM fun r => r.get
+  pure {
+    counts := counts.toArray
+    count := ← cells.countRef.get
+    sum := ← cells.sumRef.get
+    max := ← cells.maxRef.get }
 
 /-! ## Driver-owned body source instrumentation -/
 
@@ -252,10 +347,10 @@ structure WorkerStats where
   completed : Nat := 0
   failed : Nat := 0
   busy : Nat := 0
-  samples : Array Nat := #[]
-  h2OpenSamples : Array Nat := #[]
-  h2PullSamples : Array Nat := #[]
-  runSamples : Array Nat := #[]
+  samples : Histogram := {}
+  h2OpenSamples : Histogram := {}
+  h2PullSamples : Histogram := {}
+  runSamples : Histogram := {}
   h2OpenTotalNs : Nat := 0
   h2PullTotalNs : Nat := 0
   runTotalNs : Nat := 0
@@ -272,10 +367,10 @@ def WorkerStats.merge (left right : WorkerStats) : WorkerStats :=
   { completed := left.completed + right.completed
     failed := left.failed + right.failed
     busy := left.busy + right.busy
-    samples := left.samples ++ right.samples
-    h2OpenSamples := left.h2OpenSamples ++ right.h2OpenSamples
-    h2PullSamples := left.h2PullSamples ++ right.h2PullSamples
-    runSamples := left.runSamples ++ right.runSamples
+    samples := left.samples.merge right.samples
+    h2OpenSamples := left.h2OpenSamples.merge right.h2OpenSamples
+    h2PullSamples := left.h2PullSamples.merge right.h2PullSamples
+    runSamples := left.runSamples.merge right.runSamples
     h2OpenTotalNs := left.h2OpenTotalNs + right.h2OpenTotalNs
     h2PullTotalNs := left.h2PullTotalNs + right.h2PullTotalNs
     runTotalNs := left.runTotalNs + right.runTotalNs
@@ -291,22 +386,22 @@ def WorkerStats.record (stats : WorkerStats) (sample : OpSample)
       if counting then
         let base := { stats with
           completed := stats.completed + 1
-          samples := stats.samples.push latencyNanos }
+          samples := stats.samples.insert latencyNanos }
         let base :=
           match sample.h2OpenNs with
           | some ns => { base with
-              h2OpenSamples := base.h2OpenSamples.push ns
+              h2OpenSamples := base.h2OpenSamples.insert ns
               h2OpenTotalNs := base.h2OpenTotalNs + ns }
           | none => base
         let base :=
           match sample.h2PullNs with
           | some ns => { base with
-              h2PullSamples := base.h2PullSamples.push ns
+              h2PullSamples := base.h2PullSamples.insert ns
               h2PullTotalNs := base.h2PullTotalNs + ns }
           | none => base
         match sample.runNs with
         | some ns => { base with
-            runSamples := base.runSamples.push ns
+            runSamples := base.runSamples.insert ns
             runTotalNs := base.runTotalNs + ns }
         | none => base
       else stats
@@ -317,6 +412,94 @@ def WorkerStats.record (stats : WorkerStats) (sample : OpSample)
           failed := stats.failed + 1
           errors := if stats.errors.size < 5 then stats.errors.push detail
                     else stats.errors }
+
+structure WorkerCells where
+  completedRef : IO.Ref Nat
+  failedRef : IO.Ref Nat
+  busyRef : IO.Ref Nat
+  errorsRef : IO.Ref (Array String)
+  samples : HistogramCells
+  h2OpenSamples : HistogramCells
+  h2PullSamples : HistogramCells
+  runSamples : HistogramCells
+  h2OpenTotalRef : IO.Ref Nat
+  h2PullTotalRef : IO.Ref Nat
+  runTotalRef : IO.Ref Nat
+
+def WorkerCells.new : IO WorkerCells := do
+  let completedRef ← IO.mkRef (0 : Nat)
+  let failedRef ← IO.mkRef (0 : Nat)
+  let busyRef ← IO.mkRef (0 : Nat)
+  let errorsRef ← IO.mkRef (#[] : Array String)
+  let samples ← HistogramCells.new
+  let h2OpenSamples ← HistogramCells.new
+  let h2PullSamples ← HistogramCells.new
+  let runSamples ← HistogramCells.new
+  let h2OpenTotalRef ← IO.mkRef (0 : Nat)
+  let h2PullTotalRef ← IO.mkRef (0 : Nat)
+  let runTotalRef ← IO.mkRef (0 : Nat)
+  pure {
+    completedRef := completedRef
+    failedRef := failedRef
+    busyRef := busyRef
+    errorsRef := errorsRef
+    samples := samples
+    h2OpenSamples := h2OpenSamples
+    h2PullSamples := h2PullSamples
+    runSamples := runSamples
+    h2OpenTotalRef := h2OpenTotalRef
+    h2PullTotalRef := h2PullTotalRef
+    runTotalRef := runTotalRef }
+
+def WorkerCells.record (cells : WorkerCells) (sample : OpSample)
+    (counting : Bool) (latencyNanos : Nat) : IO Unit := do
+  match sample.outcome with
+  | .ok =>
+      if counting then do
+        let completed ← cells.completedRef.get
+        cells.completedRef.set (completed + 1)
+        cells.samples.record latencyNanos
+        match sample.h2OpenNs with
+        | some ns => do
+            cells.h2OpenSamples.record ns
+            let total ← cells.h2OpenTotalRef.get
+            cells.h2OpenTotalRef.set (total + ns)
+        | none => pure ()
+        match sample.h2PullNs with
+        | some ns => do
+            cells.h2PullSamples.record ns
+            let total ← cells.h2PullTotalRef.get
+            cells.h2PullTotalRef.set (total + ns)
+        | none => pure ()
+        match sample.runNs with
+        | some ns => do
+            cells.runSamples.record ns
+            let total ← cells.runTotalRef.get
+            cells.runTotalRef.set (total + ns)
+        | none => pure ()
+  | .busy => do
+      let busy ← cells.busyRef.get
+      cells.busyRef.set (busy + 1)
+  | .failed detail => do
+      let failed ← cells.failedRef.get
+      cells.failedRef.set (failed + 1)
+      let errors ← cells.errorsRef.get
+      if errors.size < 5 then
+        cells.errorsRef.set (errors.push detail)
+
+def WorkerCells.snapshot (cells : WorkerCells) : IO WorkerStats := do
+  pure {
+    completed := ← cells.completedRef.get
+    failed := ← cells.failedRef.get
+    busy := ← cells.busyRef.get
+    samples := ← cells.samples.snapshot
+    h2OpenSamples := ← cells.h2OpenSamples.snapshot
+    h2PullSamples := ← cells.h2PullSamples.snapshot
+    runSamples := ← cells.runSamples.snapshot
+    h2OpenTotalNs := ← cells.h2OpenTotalRef.get
+    h2PullTotalNs := ← cells.h2PullTotalRef.get
+    runTotalNs := ← cells.runTotalRef.get
+    errors := ← cells.errorsRef.get }
 
 /-! ## Response validation -/
 
@@ -886,36 +1069,66 @@ def waitForStdinEof : IO Unit := do
   let _ ← (← IO.getStdin).readToEnd
   pure ()
 
-partial def exactLoop (op : Nat → LeanIn.Task.Async OpSample) (target : Nat)
-    (counting : Bool) (seq : Nat) (stats : WorkerStats) :
+partial def exactLoopGo (op : Nat → LeanIn.Task.Async OpSample) (target : Nat)
+    (counting : Bool) (seq : Nat) (cells : WorkerCells) :
     LeanIn.Task.Async WorkerStats := do
   if seq >= target then
-    pure stats
+    LeanIn.Task.Async.ofIO cells.snapshot
   else do
     let started ← LeanIn.Task.Async.ofIO IO.monoNanosNow
     let sample ← op seq
     let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-    exactLoop op target counting (seq + 1)
-      (stats.record sample counting (ended - started))
+    LeanIn.Task.Async.ofIO (cells.record sample counting (ended - started))
+    exactLoopGo op target counting (seq + 1) cells
 
-partial def timedLoop (op : Nat → LeanIn.Task.Async OpSample) (endNanos : Nat)
-    (counting : Bool) (seq : Nat) (stats : WorkerStats) :
+def exactLoop (op : Nat → LeanIn.Task.Async OpSample) (target : Nat)
+    (counting : Bool) (seq : Nat) :
+    LeanIn.Task.Async WorkerStats := do
+  let cells ← LeanIn.Task.Async.ofIO WorkerCells.new
+  exactLoopGo op target counting seq cells
+
+partial def timedLoopGo (op : Nat → LeanIn.Task.Async OpSample) (endNanos : Nat)
+    (counting : Bool) (seq : Nat) (cells : WorkerCells) :
     LeanIn.Task.Async WorkerStats := do
   let now ← LeanIn.Task.Async.ofIO IO.monoNanosNow
   if now >= endNanos then
-    pure stats
+    LeanIn.Task.Async.ofIO cells.snapshot
   else do
     let started ← LeanIn.Task.Async.ofIO IO.monoNanosNow
     let sample ← op seq
     let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-    timedLoop op endNanos counting (seq + 1)
-      (stats.record sample counting (ended - started))
+    LeanIn.Task.Async.ofIO (cells.record sample counting (ended - started))
+    timedLoopGo op endNanos counting (seq + 1) cells
+
+def timedLoop (op : Nat → LeanIn.Task.Async OpSample) (endNanos : Nat)
+    (counting : Bool) (seq : Nat) :
+    LeanIn.Task.Async WorkerStats := do
+  let cells ← LeanIn.Task.Async.ofIO WorkerCells.new
+  timedLoopGo op endNanos counting seq cells
 
 def workerCountFor (total workers w : Nat) : Nat :=
   Id.run do
     let base := total / workers
     let rem := total % workers
     return base + (if w < rem then 1 else 0)
+
+def joinComma (parts : List String) : String :=
+  match parts with
+  | [] => ""
+  | x :: xs => xs.foldl (fun acc s => acc ++ "," ++ s) x
+
+def laneLoopCounts (plan : Plan) : List (Nat × Nat) :=
+  if plan.arm == "lean-standalone" || plan.arm == "lean-originpool" then
+    [(0, plan.concurrency)]
+  else
+    (List.range plan.workers).map fun w =>
+      (w, workerCountFor plan.concurrency plan.workers w)
+
+def laneLoopsToken (plan : Plan) : String :=
+  joinComma ((laneLoopCounts plan).map fun entry => s!"{entry.1}:{entry.2}")
+
+def taskCountFor (plan : Plan) : Nat :=
+  (laneLoopCounts plan).foldl (fun acc entry => acc + entry.2) 0
 
 def runExactTasks (op : Nat → LeanIn.Task.Async OpSample) (taskCount total : Nat)
     (counting : Bool) : LeanIn.Task.Async WorkerStats := do
@@ -927,7 +1140,7 @@ def runExactTasks (op : Nat → LeanIn.Task.Async OpSample) (taskCount total : N
       let quota := workerCountFor total taskCount t
       if quota > 0 then do
         let task ← LeanIn.Task.Async.spawn
-          (exactLoop op quota counting 0 {})
+          (exactLoop op quota counting 0)
         tasks := tasks.push task
     let mut totalStats : WorkerStats := {}
     for task in tasks do
@@ -940,7 +1153,7 @@ def runTimedTasks (op : Nat → LeanIn.Task.Async OpSample) (taskCount : Nat)
   let mut tasks : Array (LeanIn.Task.Task WorkerStats) := #[]
   for _ in [0:taskCount] do
     let task ← LeanIn.Task.Async.spawn
-      (timedLoop op endNanos counting 0 {})
+      (timedLoop op endNanos counting 0)
     tasks := tasks.push task
   let mut totalStats : WorkerStats := {}
   for task in tasks do
@@ -961,7 +1174,39 @@ def runUnpinnedIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     LeanIn.Task.Join.resolveFirst cell push value))
   awaitJoinCell cell
 
-/-- Run one pinned worker program per lane with an exact per-worker request quota. -/
+/-- Run `count` concurrent timed loops on one pinned worker lane. -/
+def runTimedLoopsOnLane (op : Nat → LeanIn.Task.Async OpSample) (endNanos : Nat)
+    (counting : Bool) (laneIdx count : Nat) : LeanIn.Task.Async WorkerStats := do
+  let mut tasks : Array (LeanIn.Task.Task WorkerStats) := #[]
+  for j in [0:count] do
+    let task ← LeanIn.Task.Async.spawn
+      (timedLoop op endNanos counting (laneIdx * 1000000 + j))
+    tasks := tasks.push task
+  let mut totalStats : WorkerStats := {}
+  for task in tasks do
+    let stats ← LeanIn.Task.Async.await task
+    totalStats := totalStats.merge stats
+  pure totalStats
+
+/-- Run `count` concurrent exact loops on one pinned worker lane, splitting the exact
+request quota across the total offered concurrency by `workerCountFor`. -/
+def runExactLoopsOnLane (op : Nat → LeanIn.Task.Async OpSample) (total concurrency : Nat)
+    (counting : Bool) (count offset : Nat) : LeanIn.Task.Async WorkerStats := do
+  let mut tasks : Array (LeanIn.Task.Task WorkerStats) := #[]
+  for j in [0:count] do
+    let loopIndex := offset + j
+    let quota := workerCountFor total concurrency loopIndex
+    let task ← LeanIn.Task.Async.spawn
+      (exactLoop op quota counting 0)
+    tasks := tasks.push task
+  let mut totalStats : WorkerStats := {}
+  for task in tasks do
+    let stats ← LeanIn.Task.Async.await task
+    totalStats := totalStats.merge stats
+  pure totalStats
+
+/-- Run one pinned worker program per lane, carrying that lane's share of the offered
+concurrency as concurrent exact loops. -/
 def runPinnedExact {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
     (op : Nat → LeanIn.Task.Async OpSample) (total : Nat) (counting : Bool) :
     LeanIn.Task.Async (Except String WorkerStats) := do
@@ -969,14 +1214,17 @@ def runPinnedExact {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
     pure (.ok {})
   else do
     let mut entries : Array (LeanIn.Runtime.PinnedEntry WorkerStats) := #[]
+    let mut loopOffset := 0
     for w in [0:plan.workers] do
-      let quota := workerCountFor total plan.workers w
-      if quota > 0 then do
-        let body := pinnedAsync (exactLoop op quota counting 0 {})
+      let count := workerCountFor plan.concurrency plan.workers w
+      if count > 0 then do
+        let body := pinnedAsync
+          (runExactLoopsOnLane op total plan.concurrency counting count loopOffset)
         match ← LeanIn.Runtime.Pinned.startOn e w body with
         | .error refusal =>
             return .error s!"Pinned.startOn worker {w} refused: {reprStr refusal}"
         | .ok entry => entries := entries.push entry
+      loopOffset := loopOffset + count
     let mut totalStats : WorkerStats := {}
     for entry in entries do
       match ← LeanIn.Runtime.PinnedEntry.await entry with
@@ -986,16 +1234,20 @@ def runPinnedExact {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
       | .laneStopped => return .error "worker entry settled laneStopped"
     pure (.ok totalStats)
 
+/-- Run one pinned worker program per lane, carrying that lane's share of the offered
+concurrency as concurrent timed loops. -/
 def runPinnedTimed {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
     (op : Nat → LeanIn.Task.Async OpSample) (endNanos : Nat) (counting : Bool) :
     LeanIn.Task.Async (Except String WorkerStats) := do
   let mut entries : Array (LeanIn.Runtime.PinnedEntry WorkerStats) := #[]
   for w in [0:plan.workers] do
-    let body := pinnedAsync (timedLoop op endNanos counting 0 {})
-    match ← LeanIn.Runtime.Pinned.startOn e w body with
-    | .error refusal =>
-        return .error s!"Pinned.startOn worker {w} refused: {reprStr refusal}"
-    | .ok entry => entries := entries.push entry
+    let count := workerCountFor plan.concurrency plan.workers w
+    if count > 0 then do
+      let body := pinnedAsync (runTimedLoopsOnLane op endNanos counting w count)
+      match ← LeanIn.Runtime.Pinned.startOn e w body with
+      | .error refusal =>
+          return .error s!"Pinned.startOn worker {w} refused: {reprStr refusal}"
+      | .ok entry => entries := entries.push entry
   let mut totalStats : WorkerStats := {}
   for entry in entries do
     match ← LeanIn.Runtime.PinnedEntry.await entry with
@@ -1333,29 +1585,30 @@ def runInvestigation (plan : Plan) (sourceMutex : Std.Mutex SourceCounters) :
 def formatMeterRow (plan : Plan) (meter : MeterReading) : String :=
   s!"cinv-meter client=leanin mode={plan.mode} protocol={plan.protocol} workload={plan.workload} arm={plan.arm} workers={plan.workers} ready={meter.ready} parked={meter.parked} carriers={meter.carriers} fired={meter.fired} busy_ns={meter.busyNanos} busy_s={formatNanosSeconds3 meter.busyNanos} poll_count={meter.pollCount}"
 
-def formatRow (plan : Plan) (result : InvResult) : String :=
+def formatRow (plan : Plan) (result : InvResult) (totalWallNanos : Nat) : String :=
   Id.run do
     let stats := result.stats
-    let sorted := stats.samples.qsort (fun a b => a < b)
-    let p50 := percentile sorted 50
-    let p99 := percentile sorted 99
-    let sortedOpen := stats.h2OpenSamples.qsort (fun a b => a < b)
-    let openP50 := percentile sortedOpen 50
-    let sortedPull := stats.h2PullSamples.qsort (fun a b => a < b)
-    let pullP50 := percentile sortedPull 50
-    let sortedRun := stats.runSamples.qsort (fun a b => a < b)
-    let runP50 := percentile sortedRun 50
+    let p50 := stats.samples.quantile 50
+    let p99 := stats.samples.quantile 99
+    let openP50 := stats.h2OpenSamples.quantile 50
+    let pullP50 := stats.h2PullSamples.quantile 50
+    let runP50 := stats.runSamples.quantile 50
     let reqS := formatRate3 stats.completed result.measureNanos
     let wallS := formatNanosSeconds3 result.wallNanos
+    let totalWallS := formatNanosSeconds3 totalWallNanos
     let warmS := formatNanosSeconds3 result.warmupNanos
     let measS := formatNanosSeconds3 result.measureNanos
     let windowCpu := formatCpuTicks result.windowCpuTicks
     let preCpu := formatCpuTicks result.preCpuTicks
     let totalCpu := formatCpuTicks result.totalCpuTicks
-    return s!"cinv-client client=leanin mode={plan.mode} execution={plan.execution} protocol={plan.protocol} workload={plan.workload} arm={plan.arm} runtime=leanin workers={plan.workers} declared_workers={plan.declaredWorkers} connections={plan.connections} max_connections={plan.maxConnectionsLabel} m={plan.m} concurrency={plan.concurrency} pending_limit={plan.pendingLimit} handshake={plan.handshake} warmup_s={warmS} measure_s={measS} requests={stats.attempted} wall_s={wallS} completed={stats.completed} failed={stats.failed} busy={stats.busy} req_s={reqS} p50_ns={p50} p99_ns={p99} window_cpu_s={windowCpu} pre_window_cpu_s={preCpu} total_cpu_s={totalCpu} h2_open_p50_ns={openP50} h2_open_total_ns={stats.h2OpenTotalNs} h2_pull_p50_ns={pullP50} h2_pull_total_ns={stats.h2PullTotalNs} run_p50_ns={runP50} run_total_ns={stats.runTotalNs} source_open_calls={result.source.openCalls} source_next_calls={result.source.nextCalls} source_open_ns={result.source.openNs} source_next_ns={result.source.nextNs}"
+    let maxNs := stats.samples.max
+    let taskCount := taskCountFor plan
+    let laneLoops := laneLoopsToken plan
+    return s!"cinv-client client=leanin mode={plan.mode} execution={plan.execution} protocol={plan.protocol} workload={plan.workload} arm={plan.arm} runtime=leanin workers={plan.workers} declared_workers={plan.declaredWorkers} connections={plan.connections} max_connections={plan.maxConnectionsLabel} m={plan.m} concurrency={plan.concurrency} pending_limit={plan.pendingLimit} handshake={plan.handshake} warmup_s={warmS} measure_s={measS} requests={stats.attempted} wall_s={wallS} completed={stats.completed} failed={stats.failed} busy={stats.busy} req_s={reqS} p50_ns={p50} p99_ns={p99} window_cpu_s={windowCpu} pre_window_cpu_s={preCpu} total_cpu_s={totalCpu} h2_open_p50_ns={openP50} h2_open_total_ns={stats.h2OpenTotalNs} h2_pull_p50_ns={pullP50} h2_pull_total_ns={stats.h2PullTotalNs} run_p50_ns={runP50} run_total_ns={stats.runTotalNs} source_open_calls={result.source.openCalls} source_next_calls={result.source.nextCalls} source_open_ns={result.source.openNs} source_next_ns={result.source.nextNs} total_wall_s={totalWallS} max_ns={maxNs} sampler_kind={samplerKind} sampler_buckets={samplerBuckets} task_count={taskCount} lane_loops={laneLoops}"
 
 def runMain (args : List String) : IO UInt32 := do
   try
+    let driverStart ← IO.monoNanosNow
     let options ← parseArgsAux args {}
     if options.help then
       IO.println usage
@@ -1371,7 +1624,8 @@ def runMain (args : List String) : IO UInt32 := do
           match result.meter? with
           | some meter => IO.println (formatMeterRow plan meter)
           | none => pure ()
-          let row := formatRow plan result
+          let rowEnd ← IO.monoNanosNow
+          let row := formatRow plan result (rowEnd - driverStart)
           IO.println row
           (← IO.getStdout).flush
           for error in result.stats.errors do

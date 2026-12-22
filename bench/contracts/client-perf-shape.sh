@@ -28,8 +28,13 @@
 # `cperf-headroom` row after each hyper-multi row, with construction-bound
 # fields, client/server CPU and load fields, `completed > 0`, `failed = 0`,
 # `busy = 0`, `p50_ns <= p99_ns`, numeric/topology formats, raw `.row` files
-# carrying one 21-key raw row (23-key LeanIn H2 backpressure with `cold` and
-# suffix keys), peer PORT lines, metadata.txt header/sections, pinning
+# carrying one 21-key legacy raw row for std/node/hyper arms, a 30-key LeanIn
+# raw row that appends window_cpu_s, pre_window_cpu_s, total_cpu_s,
+# total_wall_s, max_ns, sampler_kind=bounded-log-histogram, sampler_buckets=514,
+# task_count, and lane_loops (lane:id pairs whose loop counts sum to task_count)
+# after p99_ns, and a 32-key LeanIn H2 backpressure raw row with `cold` and the
+# 98304 prefix/cancel suffix keys last after lane_loops, peer PORT lines,
+# metadata.txt header/sections, pinning
 # metadata, and no leftover generated driver directories or processes.
 # The bounded duplex selection exercises the stable Lean arms lean-client-n1,
 # lean-client-n2, lean-standalone, and lean-originpool and exempts exactly the
@@ -66,6 +71,8 @@ BP_SUFFIX_KEYS=(backpressure_prefix_bytes backpressure_cancel)
 RAW_KEYS=(client protocol workload runtime workers declared_workers connections
   max_connections m concurrency pending_limit handshake warmup_s measure_s
   wall_s completed failed busy req_s p50_ns p99_ns)
+LEANIN_RAW_TAIL_KEYS=(window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s
+  max_ns sampler_kind sampler_buckets task_count lane_loops)
 RAW_BP_SUFFIX_KEYS=(backpressure_prefix_bytes backpressure_cancel)
 declare -A headroom_total=()
 declare -A hyper_cperf_total=()
@@ -165,6 +172,15 @@ arm_client() {
   node-h1 | node-h2) printf 'node' ;;
   hyper-h1-single | hyper-h1-multi | hyper-h2-single | hyper-h2-multi) printf 'hyper' ;;
   esac
+}
+
+is_leanin_arm() {
+  case "$1" in
+  lean-client-n1 | lean-client-n2 | lean-client-n4 | lean-client-n8 | lean-standalone | lean-originpool)
+    return 0
+    ;;
+  esac
+  return 1
 }
 
 arm_runtime() {
@@ -756,8 +772,10 @@ check_cperf_row() {
 }
 
 # Validate one raw cperf-client row in a per-job .row file: pinned 21-key
-# common schema (23 for LeanIn H2 backpressure with suffix after p99_ns),
-# numeric/relation formats, and bound construction.
+# legacy raw schema for std/node/hyper arms; 30-key LeanIn raw rows that append
+# the CPU/sampler/construction tail after p99_ns; 32-key LeanIn H2
+# backpressure raw rows whose 98304 prefix/cancel suffix keys come last after
+# lane_loops; plus numeric/relation formats and bound construction.
 # $1 line, $2 arm, $3 proto, $4 workload, $5 workers, $6 connections,
 # $7 max_connections, $8 m, $9 concurrency, ${10} pending_limit,
 # ${11} scheduled handshake, ${12} warmup_s (3-decimal), ${13} measure_s.
@@ -782,7 +800,23 @@ check_raw_row() {
     raw_error "leading, trailing or repeated whitespace"
     return 1
   fi
+  local row_client="" tok_scan
+  for tok_scan in "${toks[@]}"; do
+    case "$tok_scan" in
+    client=*)
+      row_client="${tok_scan#client=}"
+      break
+      ;;
+    esac
+  done
+  local is_leanin=0
+  if is_leanin_arm "$arm" || [ "$row_client" = leanin ]; then
+    is_leanin=1
+  fi
   local -a keys=("${RAW_KEYS[@]}")
+  if [ "$is_leanin" -eq 1 ]; then
+    keys+=("${LEANIN_RAW_TAIL_KEYS[@]}")
+  fi
   if is_leanin_h2bp "$arm" "$proto" "$workload"; then
     keys+=("${RAW_BP_SUFFIX_KEYS[@]}")
   fi
@@ -848,6 +882,46 @@ check_raw_row() {
       return 1
     fi
   done
+  if [ "$is_leanin" -eq 1 ]; then
+    for key in window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s; do
+      if ! [[ ${v[$key]} =~ $dec3_re ]]; then
+        raw_error "$key is not a nonnegative three-decimal number: ${v[$key]}"
+        return 1
+      fi
+    done
+    if ! [[ ${v[max_ns]} =~ $uint_re ]]; then
+      raw_error "max_ns is not an unsigned integer: ${v[max_ns]}"
+      return 1
+    fi
+    for key in sampler_buckets task_count; do
+      if ! [[ ${v[$key]} =~ $pos_re ]]; then
+        raw_error "$key is not a positive integer: ${v[$key]}"
+        return 1
+      fi
+    done
+    if [ "${v[sampler_kind]}" != "bounded-log-histogram" ]; then
+      raw_error "sampler_kind=${v[sampler_kind]} expected bounded-log-histogram"
+      return 1
+    fi
+    if [ "${v[sampler_buckets]}" != "514" ]; then
+      raw_error "sampler_buckets=${v[sampler_buckets]} expected 514"
+      return 1
+    fi
+    if ! [[ ${v[lane_loops]} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+      raw_error "lane_loops is malformed: ${v[lane_loops]}"
+      return 1
+    fi
+    local lane_sum
+    lane_sum="$(awk -v s="${v[lane_loops]}" 'BEGIN { n=split(s, parts, ","); sum=0; for (i=1; i<=n; i++) { split(parts[i], lp, ":"); sum += lp[2] + 0 } print sum }')"
+    if [ "$lane_sum" -ne "${v[task_count]}" ]; then
+      raw_error "lane_loops loop sum $lane_sum != task_count ${v[task_count]}"
+      return 1
+    fi
+    if ! awk -v a="${v[max_ns]}" -v b="${v[p99_ns]}" 'BEGIN { exit !(a + 0 >= b + 0) }'; then
+      raw_error "max_ns < p99_ns: ${v[max_ns]} < ${v[p99_ns]}"
+      return 1
+    fi
+  fi
   if ! [[ ${v[max_connections]} =~ $maxconn_re ]]; then
     raw_error "max_connections is not default or a positive integer: ${v[max_connections]}"
     return 1
@@ -1318,9 +1392,9 @@ synthetic_control cperf-source-arm-on-lean-rejected reject check_cperf_row \
   "$synthetic_cperf_h1 source_arm=lean-client-n1" \
   cperf 1 lean-client-n1 h1 bodyless 1 1 1 default 1 8 64 none 0.050 0.050
 
-synthetic_raw_h1='cperf-client client=leanin protocol=h1 workload=bodyless runtime=leanin workers=1 declared_workers=1 connections=1 max_connections=default m=1 concurrency=8 pending_limit=64 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.150 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000'
-synthetic_raw_h1bp='cperf-client client=leanin protocol=h1 workload=backpressure runtime=leanin workers=1 declared_workers=1 connections=1 max_connections=1 m=1 concurrency=8 pending_limit=64 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.300 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000'
-synthetic_raw_h2bp='cperf-client client=leanin protocol=h2 workload=backpressure runtime=leanin workers=1 declared_workers=1 connections=1 max_connections=default m=8 concurrency=1 pending_limit=64 handshake=cold warmup_s=0.050 measure_s=0.050 wall_s=0.300 completed=2 failed=0 busy=0 req_s=20.000 p50_ns=1000 p99_ns=2000 backpressure_prefix_bytes=98304 backpressure_cancel=true'
+synthetic_raw_h1='cperf-client client=leanin protocol=h1 workload=bodyless runtime=leanin workers=1 declared_workers=1 connections=1 max_connections=default m=1 concurrency=8 pending_limit=64 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.150 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000 window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.150 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=8 lane_loops=0:8'
+synthetic_raw_h1bp='cperf-client client=leanin protocol=h1 workload=backpressure runtime=leanin workers=1 declared_workers=1 connections=1 max_connections=1 m=1 concurrency=8 pending_limit=64 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.300 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000 window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.300 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=8 lane_loops=0:8'
+synthetic_raw_h2bp='cperf-client client=leanin protocol=h2 workload=backpressure runtime=leanin workers=1 declared_workers=1 connections=1 max_connections=default m=8 concurrency=1 pending_limit=64 handshake=cold warmup_s=0.050 measure_s=0.050 wall_s=0.300 completed=2 failed=0 busy=0 req_s=20.000 p50_ns=1000 p99_ns=2000 window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.300 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=1 lane_loops=0:1 backpressure_prefix_bytes=98304 backpressure_cancel=true'
 synthetic_raw_std='cperf-client client=std protocol=h1 workload=small runtime=std workers=1 declared_workers=1 connections=1 max_connections=1 m=1 concurrency=8 pending_limit=64 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.200 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000'
 synthetic_raw_node='cperf-client client=node protocol=h1 workload=small runtime=single workers=1 declared_workers=1 connections=1 max_connections=default m=1 concurrency=8 pending_limit=8 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.200 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000'
 synthetic_raw_hyper='cperf-client client=hyper protocol=h1 workload=bodyless runtime=multi workers=4 declared_workers=4 connections=1 max_connections=default m=1 concurrency=8 pending_limit=8 handshake=none warmup_s=0.050 measure_s=0.050 wall_s=0.150 completed=10 failed=0 busy=0 req_s=100.000 p50_ns=1000 p99_ns=2000'
@@ -1401,8 +1475,14 @@ synthetic_control raw-h2bp-cancel-false reject check_raw_row \
 synthetic_control raw-h2bp-suffix-order reject check_raw_row \
   "${synthetic_raw_h2bp/backpressure_prefix_bytes=98304 backpressure_cancel=true/backpressure_cancel=true backpressure_prefix_bytes=98304}" \
   lean-standalone h2 backpressure 1 1 default 8 1 64 none 0.050 0.050
+synthetic_raw_h2bp_no_suffix="${synthetic_raw_h2bp/ backpressure_prefix_bytes=98304 backpressure_cancel=true/}"
+synthetic_raw_h2bp_suffix_before_p99="${synthetic_raw_h2bp_no_suffix/ p99_ns=2000 / backpressure_prefix_bytes=98304 backpressure_cancel=true p99_ns=2000 }"
+synthetic_raw_h2bp_suffix_before_tail="${synthetic_raw_h2bp_no_suffix/ p99_ns=2000 / p99_ns=2000 backpressure_prefix_bytes=98304 backpressure_cancel=true }"
 synthetic_control raw-h2bp-suffix-before-p99 reject check_raw_row \
-  "${synthetic_raw_h2bp/p99_ns=2000 backpressure_prefix_bytes=98304 backpressure_cancel=true/backpressure_prefix_bytes=98304 backpressure_cancel=true p99_ns=2000}" \
+  "$synthetic_raw_h2bp_suffix_before_p99" \
+  lean-standalone h2 backpressure 1 1 default 8 1 64 none 0.050 0.050
+synthetic_control raw-h2bp-suffix-before-tail reject check_raw_row \
+  "$synthetic_raw_h2bp_suffix_before_tail" \
   lean-standalone h2 backpressure 1 1 default 8 1 64 none 0.050 0.050
 synthetic_control raw-h1bp-with-suffix reject check_raw_row \
   "$synthetic_raw_h1bp backpressure_prefix_bytes=98304 backpressure_cancel=true" \
@@ -1413,6 +1493,84 @@ synthetic_control raw-h1-duplex-unsupported reject check_raw_row "$synthetic_raw
   lean-client-n1 h1 duplex 1 1 default 1 8 64 none 0.050 0.050
 synthetic_control raw-node-h1-h2-unsupported reject check_raw_row "$synthetic_raw_node" \
   node-h1 h2 bodyless 1 1 default 1 8 8 none 0.050 0.050
+
+# Appended LeanIn sampler/construction fields on h1/h1bp/h2bp and their
+# legacy-row separation.
+synthetic_control raw-missing-total-wall reject check_raw_row \
+  "${synthetic_raw_h1/ total_wall_s=0.150/}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-missing-sampler-buckets reject check_raw_row \
+  "${synthetic_raw_h1/ sampler_buckets=514/}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-missing-task-count reject check_raw_row \
+  "${synthetic_raw_h1/ task_count=8/}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-missing-lane-loops reject check_raw_row \
+  "${synthetic_raw_h1/ lane_loops=0:8/}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-h1-missing-tail reject check_raw_row \
+  "${synthetic_raw_h1/ window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.150 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=8 lane_loops=0:8/}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-wrong-sampler-kind reject check_raw_row \
+  "${synthetic_raw_h1/sampler_kind=bounded-log-histogram/sampler_kind=array}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-sampler-buckets-513 reject check_raw_row \
+  "${synthetic_raw_h1/sampler_buckets=514/sampler_buckets=513}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-sampler-buckets-zero reject check_raw_row \
+  "${synthetic_raw_h1/sampler_buckets=514/sampler_buckets=0}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-bad-total-wall-short reject check_raw_row \
+  "${synthetic_raw_h1/total_wall_s=0.150/total_wall_s=0.15}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-bad-total-wall-text reject check_raw_row \
+  "${synthetic_raw_h1/total_wall_s=0.150/total_wall_s=abc}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-bad-max-ns-negative reject check_raw_row \
+  "${synthetic_raw_h1/max_ns=3000/max_ns=-1}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-bad-max-ns-text reject check_raw_row \
+  "${synthetic_raw_h1/max_ns=3000/max_ns=abc}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-max-ns-lt-p99 reject check_raw_row \
+  "${synthetic_raw_h1/max_ns=3000/max_ns=1000}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-task-count-zero reject check_raw_row \
+  "${synthetic_raw_h1/task_count=8/task_count=0}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-task-count-text reject check_raw_row \
+  "${synthetic_raw_h1/task_count=8/task_count=abc}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-lane-loops-malformed reject check_raw_row \
+  "${synthetic_raw_h1/lane_loops=0:8/lane_loops=0-8}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-lane-loops-colon reject check_raw_row \
+  "${synthetic_raw_h1/lane_loops=0:8/lane_loops=0:}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-lane-loops-sum-mismatch reject check_raw_row \
+  "${synthetic_raw_h1/lane_loops=0:8/lane_loops=0:7}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-tail-key-order reject check_raw_row \
+  "${synthetic_raw_h1/sampler_kind=bounded-log-histogram sampler_buckets=514/sampler_buckets=514 sampler_kind=bounded-log-histogram}" \
+  lean-client-n1 h1 bodyless 1 1 default 1 8 64 none 0.050 0.050
+synthetic_control raw-std-with-tail reject check_raw_row \
+  "$synthetic_raw_std window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.200 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=8 lane_loops=0:8" \
+  std-standalone h1 small 1 1 1 1 8 64 none 0.050 0.050
+synthetic_control raw-node-with-tail reject check_raw_row \
+  "$synthetic_raw_node window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.200 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=8 lane_loops=0:8" \
+  node-h1 h1 small 1 1 default 1 8 8 none 0.050 0.050
+synthetic_control raw-hyper-with-tail reject check_raw_row \
+  "$synthetic_raw_hyper window_cpu_s=0.010 pre_window_cpu_s=0.000 total_cpu_s=0.010 total_wall_s=0.150 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=8 lane_loops=0:8" \
+  hyper-h1-multi h1 bodyless 4 1 default 1 8 8 none 0.050 0.050
+synthetic_control raw-h2bp-wrong-sampler-kind reject check_raw_row \
+  "${synthetic_raw_h2bp/sampler_kind=bounded-log-histogram/sampler_kind=array}" \
+  lean-standalone h2 backpressure 1 1 default 8 1 64 none 0.050 0.050
+synthetic_control raw-h2bp-task-count-zero reject check_raw_row \
+  "${synthetic_raw_h2bp/task_count=1/task_count=0}" \
+  lean-standalone h2 backpressure 1 1 default 8 1 64 none 0.050 0.050
+synthetic_control raw-h2bp-bad-total-wall reject check_raw_row \
+  "${synthetic_raw_h2bp/total_wall_s=0.300/total_wall_s=0.3}" \
+  lean-standalone h2 backpressure 1 1 default 8 1 64 none 0.050 0.050
 
 run_help_case() {
   local label="$1" flag="$2"

@@ -202,7 +202,8 @@ row_keys=(client mode execution protocol workload arm runtime workers declared_w
   requests wall_s completed failed busy req_s p50_ns p99_ns window_cpu_s
   pre_window_cpu_s total_cpu_s h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns
   h2_pull_total_ns run_p50_ns run_total_ns source_open_calls source_next_calls
-  source_open_ns source_next_ns)
+  source_open_ns source_next_ns total_wall_s max_ns sampler_kind sampler_buckets
+  task_count lane_loops)
 
 leanin_dynlibs=(
   --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so
@@ -2412,10 +2413,22 @@ validate_raw_leanin_row() {
     [[ ${KV[$field]} =~ ^[0-9]+$ ]] ||
       fail "$label: raw $field is not an unsigned integer: ${KV[$field]}"
   done
-  for field in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s; do
+  for field in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s; do
     [[ ${KV[$field]} =~ ^[0-9]+\.[0-9]{3}$ ]] ||
       fail "$label: raw $field is not a three-decimal number: ${KV[$field]}"
   done
+  for field in max_ns; do
+    [[ ${KV[$field]} =~ ^[0-9]+$ ]] ||
+      fail "$label: raw $field is not an unsigned integer: ${KV[$field]}"
+  done
+  for field in sampler_buckets task_count; do
+    [[ ${KV[$field]} =~ ^[1-9][0-9]*$ ]] ||
+      fail "$label: raw $field is not a positive integer: ${KV[$field]}"
+  done
+  [ "${KV[sampler_kind]}" = "bounded-log-histogram" ] ||
+    fail "$label: raw sampler_kind=${KV[sampler_kind]} expected bounded-log-histogram"
+  [[ ${KV[lane_loops]} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]] ||
+    fail "$label: raw lane_loops is malformed: ${KV[lane_loops]}"
   [ "${KV[warmup_s]}" = "$exp_warmup3" ] || fail "$label: raw warmup_s=${KV[warmup_s]} expected $exp_warmup3"
   [ "${KV[measure_s]}" = "$exp_measure3" ] || fail "$label: raw measure_s=${KV[measure_s]} expected $exp_measure3"
   [ "$((10#${KV[completed]}))" -gt 0 ] || fail "$label: raw completed must be > 0"
@@ -2569,18 +2582,24 @@ run_leanin_row() {
     completed failed busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s \
     requests h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns \
     run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns \
+    total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops \
     server_cpu_s load_before load_after peer_port pinning; do
     kv_req "$key" "$label"
   done
   for key in round workers declared_workers connections m concurrency pending_limit completed \
     failed busy p50_ns p99_ns requests peer_port h2_open_p50_ns h2_open_total_ns \
     h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns source_open_calls \
-    source_next_calls source_open_ns source_next_ns; do
+    source_next_calls source_open_ns source_next_ns max_ns sampler_buckets task_count; do
     kv_uint "$key" "$label"
   done
-  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s server_cpu_s; do
+  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s \
+    total_wall_s server_cpu_s; do
     kv_3dec "$key" "$label"
   done
+  [ "${KV[sampler_kind]}" = "bounded-log-histogram" ] ||
+    fail "$label: sampler_kind=${KV[sampler_kind]} expected bounded-log-histogram"
+  [[ ${KV[lane_loops]} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]] ||
+    fail "$label: lane_loops is malformed: ${KV[lane_loops]}"
   kv_num load_before "$label"
   kv_num load_after "$label"
   [ "${KV[round]}" = "1" ] || fail "$label: round=${KV[round]} expected 1"
