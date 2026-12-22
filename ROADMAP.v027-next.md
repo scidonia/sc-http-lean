@@ -76,6 +76,14 @@ counts.
   wait item `L295` to pin/adopt v0.29.1 and verify the #295 lock-free send path; `H1P`, `H2A`,
   and `V` depend on it. H1P/H2A remain partial until both the pin and their strict lock-free
   acceptance are complete.
+- **L297 patch wait reached (revision 9).** LeanIn v0.29.2 published (tag `v0.29.2` on merge
+  `f9f2456d9c563628c08cf2b2bd275c703e232d55`, PR #299 merged, release commit `af4672c`) as a
+  patch-class release carrying #297 owner-lane eager pinned receive fast path on existing
+  `PinnedConn` receive APIs; no public API/signature/awaitability/semantic change. Add wait item
+  `L297` to pin/adopt v0.29.2 and verify #297 plus retained #298 residual classification;
+  `H1P`, `H2A`, and `V` depend on it. Strict lock-free acceptance remains partial until #298 or
+  an explicit scope ruling resolves the retained stop/watchCancel/ProcessWaits/pinnedTaken and
+  mailbox locks.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -587,12 +595,58 @@ counts.
       "commit": "deps: pin LeanIn v0.29.1 and verify owner-lane send fast path"
     },
     {
+      "id": "L297",
+      "title": "Wait for and pin LeanIn v0.29.2 lock-free owner-lane receive patch",
+      "outcome": "Prerequisite satisfied: LeanIn v0.29.2 published (tag v0.29.2 on merge commit f9f2456d9c563628c08cf2b2bd275c703e232d55; PR #299 merged; release commit af4672c; GitHub Release created). Patch-class #297: existing PinnedConn.recvOnDeliverRoute/recv?/recvWithPinned/recvWith?/recvAsync gain an internal eager owner-lane receive path with new owner-read slot and np_ticket_next removing carrierLoops/raw-direct-registry/Lean-ticket-lock/per-loop table-poll lock work from eager receive; native sub_lock handshake remains (+2 uv_mutex_lock per read), general fallback unchanged; no public API/signature/awaitability-row/semantic change. Retained stop/commitStopItemCore/Leaf.watchCancel/Task.Cancel.new/ProcessWaits.register/pinnedTaken and mailbox basemutex/pthread residuals remain documented/routed to #298. Pins/adopts v0.29.2 across all LeanIn surfaces, updates current-pin docs/comments/shape contracts preserving historical rows, runs focused OWN8-OWN12/eager-receive contracts, standard full gate, #217/idle-EOF checks, and records residual classification.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md",
+        "bench/lakefile.lean",
+        "bench/contracts/h1-verification-shape.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Patch pin after L295; overlaps pin manifests and current-pin docs with L295/H1P/H2A/V surfaces; preserve historical rows/annotations and reconcile at replay.",
+      "evidence": [
+        "LeanIn v0.29.2 tag pinned with materialized rev read-back across all manifests; sc_tls unchanged; #297 eager receive path audited and retained #298 residuals recorded",
+        "focused OWN8-OWN12/eager-receive contracts, standard full gate, #217/idle-peer EOF, and current-pin docs/shape contracts green on final bytes"
+      ],
+      "commit": "deps: pin LeanIn v0.29.2 and verify owner-lane receive fast path"
+    },
+    {
       "id": "H1P",
       "title": "Adopt LeanIn v0.29 owner-lane primitives in H1 pinned/streaming/dispatch routes (lock-free fast path)",
       "outcome": "H1 pinned buffered/streaming and dispatch inline/mailbox routes use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch/mailbox bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
       "dependsOn": [
         "L29",
         "L295",
+        "L297",
         "E1"
       ],
       "ownedPaths": [
@@ -695,6 +749,7 @@ counts.
       "dependsOn": [
         "L29",
         "L295",
+        "L297",
         "H2R",
         "H2C"
       ],
@@ -736,6 +791,7 @@ counts.
         "E1",
         "L29",
         "L295",
+        "L297",
         "H1P",
         "H1Q",
         "H2R",
