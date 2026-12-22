@@ -85,6 +85,27 @@ structure Response where
   /-- The live response body, or `none` for a response with no body bytes. -/
   body : Option BodySource := none
 
+/-- The head a streaming response plan commits and flushes before its producer runs: the version,
+status, and field lines the adapter writes. It carries no body source because the plan's producer
+delivers the body pieces through the adapter's response sink. -/
+structure StreamingResponseHead where
+  /-- The protocol version the adapter writes. -/
+  version : Version := .http11
+  /-- The status the adapter writes. -/
+  status : Status
+  /-- The field lines the adapter writes, in the order the handler assembled them. -/
+  headers : Array Header := #[]
+deriving Repr, BEq
+
+/-- Whether a response sink accepted one sink operation. `ok` means the piece was accepted or the
+observation completed while the response was open; `closed` means the response is ended,
+downstream-cancelled or reset, or the route stopped. It carries no reason string and no transport
+failure: each route reports its transport and protocol failures through its own failure channel. -/
+inductive ResponseSinkStatus where
+  | ok
+  | closed
+deriving Repr, BEq, DecidableEq
+
 /-- A handler: the adapter-supplied context, the request, and the response the server returns.
 The context type is the adapter's, so this library needs no runtime of its own; a handler is an
 effectful value the adapter selects and calls once per request. The request body is a live reader

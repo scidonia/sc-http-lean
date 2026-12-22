@@ -7,7 +7,9 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
+import LeanIn.Runtime.StreamJob
 import LeanIn.Runtime.Time
+import LeanIn.Task.Slot
 import LeanIn.Task.Error
 import LeanIn.Task.Registry
 
@@ -15,6 +17,7 @@ namespace HttpServerLeanin
 
 open Http
 open HttpServerLeanin.Dispatch
+
 
 abbrev BufferedHandler (Context : Type) :=
   Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
@@ -81,6 +84,144 @@ abbrev PinnedStreamingUpgradeHandler (Context Channel : Type) :=
 @[deprecated "use HttpServerLeanin.PinnedStreamingUpgradeHandler" (since := "2026-12-20")]
 abbrev PinnedUpgradeHandler (Context Channel : Type) :=
   PinnedStreamingUpgradeHandler Context Channel
+
+/-- One response-sink operation carried from the producer to the connection's owner-lane driver.
+Each operation carries the completion cell the producer waits on; the driver performs the operation
+on the owner lane and settles the cell with its status. -/
+private inductive ResponseSinkOp where
+  | ready (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | write (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus) (bytes : ByteArray)
+  | end (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | waitClosed (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+  | status (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+
+/-- The private state behind one streaming response sink: its capacity-1 producer-to-owner job
+queue, the sink's open/closed observation, and the single pending `waitClosed` completion. -/
+private structure ResponseSinkImpl where
+  job : LeanIn.Runtime.StreamJob ResponseSinkOp
+  closed : IO.Ref Bool
+  pendingWait : IO.Ref (Option (LeanIn.Task.Slot Http.Server.ResponseSinkStatus))
+
+private structure ResponseSinkSpec where
+  ty : Type
+  ofImpl : ResponseSinkImpl → ty
+  toImpl : ty → ResponseSinkImpl
+
+private def responseSinkSpecImpl : ResponseSinkSpec where
+  ty := ResponseSinkImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque responseSinkSpec : ResponseSinkSpec := responseSinkSpecImpl
+
+/-- A streaming response sink: an opaque runtime token over one committed response's mutable
+open/closed state and producer queue. No constructor, field, or eliminator is public; the producer
+holds a value and calls `ready`, `write`, `end`, `waitClosed`, and `status`, whose operations run
+through the accepting connection's owner-lane driver. -/
+def ResponseSink : Type := responseSinkSpec.ty
+
+namespace ResponseSink
+
+private def ofImpl (impl : ResponseSinkImpl) : ResponseSink := responseSinkSpec.ofImpl impl
+
+private def toImpl (sink : ResponseSink) : ResponseSinkImpl := responseSinkSpec.toImpl sink
+
+/-- Submit one sink operation to the owner-lane driver and wait for its completion. A sink already
+closed returns `.closed` before queueing. -/
+private def submit (sink : ResponseSink) (make : LeanIn.Task.Slot Http.Server.ResponseSinkStatus →
+    ResponseSinkOp) : LeanIn.Runtime.Pinned Http.Server.ResponseSinkStatus := do
+  let impl := ResponseSink.toImpl sink
+  if ← LeanIn.Runtime.Pinned.liftIO impl.closed.get then
+    pure .closed
+  else do
+    let completion ← LeanIn.Runtime.Pinned.liftIO
+      (LeanIn.Task.Slot.new : IO (LeanIn.Task.Slot Http.Server.ResponseSinkStatus))
+    match ← LeanIn.Runtime.Pinned.awaitTask
+        (LeanIn.Runtime.StreamJob.push impl.job (make completion)) with
+    | .pushed => LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await completion)
+    | .closed => pure .closed
+    | .busy => pure .closed
+    | .full => pure .closed
+
+/-- Whether the sink can accept a body piece without unbounded buffering: `.ok` when the response
+is open and the owner lane has capacity, `.closed` once the response ended, downstream closed or
+reset it, or the route stopped. It consumes no capacity. -/
+def ready (sink : ResponseSink) : LeanIn.Runtime.Pinned Http.Server.ResponseSinkStatus :=
+  submit sink ResponseSinkOp.ready
+
+/-- Write one body piece in order under backpressure: `.ok` after the piece is accepted and
+flushed, `.closed` when the sink is closed. An empty piece emits no bytes and returns `.ok` while
+open. -/
+def write (sink : ResponseSink) (bytes : ByteArray) :
+    LeanIn.Runtime.Pinned Http.Server.ResponseSinkStatus :=
+  submit sink fun completion => ResponseSinkOp.write completion bytes
+
+/-- Write the plan's declared trailers and terminal framing and close the sink: `.ok` when the
+response ended, `.closed` when the sink was already closed. -/
+def «end» (sink : ResponseSink) : LeanIn.Runtime.Pinned Http.Server.ResponseSinkStatus :=
+  submit sink ResponseSinkOp.end
+
+/-- Wait until the response closes, returning `.closed`; a closed sink returns immediately. The
+wait parks the producer without occupying a carrier thread or the owner lane. -/
+def waitClosed (sink : ResponseSink) : LeanIn.Runtime.Pinned Http.Server.ResponseSinkStatus :=
+  submit sink ResponseSinkOp.waitClosed
+
+/-- The sink's current open/closed observation: `.ok` while open, `.closed` after end,
+downstream closure or route stop. -/
+def status (sink : ResponseSink) : LeanIn.Runtime.Pinned Http.Server.ResponseSinkStatus :=
+  submit sink ResponseSinkOp.status
+
+end ResponseSink
+
+/-- A response plan for one streaming response: the trailers the response declares before its first
+body byte, and the producer value that writes the body through the sink. -/
+structure PinnedResponsePlan where
+  /-- Trailer fields declared with the plan; validated before any response byte is written. -/
+  trailers : Array Http.Header := #[]
+  /-- The producer that writes the response body through the sink. -/
+  produce : ResponseSink → LeanIn.Runtime.Pinned Unit
+
+/-- What a response-plan handler returns for one request: an ordinary finite response written by
+the existing response writer, or a streaming head and plan the route commits and flushes before
+running its producer. -/
+inductive ResponsePlan where
+  /-- A finite response, delivered through the existing response writer unchanged. -/
+  | finite (response : Http.Server.Response)
+  /-- A streaming response: the head committed and flushed before the producer runs, and the plan
+  whose producer writes pieces and trailers through the sink. -/
+  | streaming (head : Http.Server.StreamingResponseHead) (plan : PinnedResponsePlan)
+
+/-- One observation from a streaming request body cursor: a decoded piece, a chunked trailer
+section, the end of the body, or a typed failure detail. -/
+inductive PinnedBodyRead where
+  /-- Body bytes as the decoder delivered them. -/
+  | piece (bytes : ByteArray)
+  /-- The chunked trailer section, delivered once before `end`; never empty. -/
+  | trailers (trailers : Array Http.Header)
+  /-- The body has ended. -/
+  | end
+  /-- The body or its trailer section failed; the detail says why. -/
+  | error (detail : String)
+deriving BEq
+
+/-- A live request body cursor on a streaming response-plan route, exposing chunked trailer fields
+before the body's end. -/
+structure PinnedStreamingBodyReader where
+  /-- The next observation from the request body. -/
+  next : LeanIn.Runtime.Pinned PinnedBodyRead
+
+/-- A request as a streaming response-plan route delivers it: the parsed head and a live cursor
+over the body bytes and any chunked trailer section on the connection's owner lane. -/
+structure PinnedStreamingRequest where
+  /-- The parsed head. -/
+  head : Http.H1.RequestHead
+  /-- A live cursor over the request body and its trailers. -/
+  body : PinnedStreamingBodyReader
+
+/-- A handler on a streaming response-plan route: the caller's own context and the request, in the
+pinned effect, returning either a finite response or a streaming head and producer plan. -/
+abbrev PinnedResponsePlanHandler (Context : Type) :=
+  Context → PinnedStreamingRequest → LeanIn.Runtime.Pinned ResponsePlan
 
 /-- The bounds one serving route applies to each request's head, field lines, and body. The head
 and field caps default to the wire codec's own defaults; the body cap defaults to `none`, which
@@ -1362,6 +1503,9 @@ private structure PinnedBodyCursor where
   /-- Whether the chunked trailer section crossed the configured field cap. The route suppresses
   the handler's response for that failure, as it does for a body-cap overflow. -/
   trailerLimited : IO.Ref Bool
+  /-- The chunked trailer section parsed with the body's completion, still unexposed to the
+  streaming response-plan request reader. -/
+  pendingTrailers : IO.Ref (Option (Array Http.Header))
 
 /-- A cursor at the start of a request body whose first input is the head's remainder. -/
 private def PinnedBodyCursor.new (pc : LeanIn.Runtime.PinnedConn)
@@ -1377,17 +1521,29 @@ private def PinnedBodyCursor.new (pc : LeanIn.Runtime.PinnedConn)
   let received ← IO.mkRef 0
   let overflowed ← IO.mkRef false
   let trailerLimited ← IO.mkRef false
+  let pendingTrailers ← IO.mkRef (none : Option (Array Http.Header))
   pure { pc := pc, clock := clock, readControls := readControls, limits := limits
          maxBodyBytes := maxBodyBytes, decoder := decoder
          pending := pendingRef, finished := finished, failure := failure, rest := rest
-         received := received, overflowed := overflowed, trailerLimited := trailerLimited }
+         received := received, overflowed := overflowed, trailerLimited := trailerLimited
+         pendingTrailers := pendingTrailers }
 
-/-- Finish the body with its final bytes and the input beyond it. -/
-private def PinnedBodyCursor.finishWith (cursor : PinnedBodyCursor) (bytes rest : ByteArray) :
-    IO Http.BodyRead := do
+/-- Finish the body with its final bytes, its chunked trailer section, and the input beyond it. -/
+private def PinnedBodyCursor.finishWith (cursor : PinnedBodyCursor) (bytes rest : ByteArray)
+    (trailers : Array Http.Header := #[]) : IO Http.BodyRead := do
   cursor.rest.set rest
   cursor.finished.set true
+  if !trailers.isEmpty then cursor.pendingTrailers.set (some trailers)
   if bytes.isEmpty then pure .end else pure (.piece bytes)
+
+/-- Take the chunked trailer section once for a streaming request reader. -/
+private def PinnedBodyCursor.takeTrailers (cursor : PinnedBodyCursor) :
+    IO (Option (Array Http.Header)) := do
+  match ← cursor.pendingTrailers.get with
+  | some trailers =>
+      cursor.pendingTrailers.set none
+      pure (some trailers)
+  | none => pure none
 
 /-- Report one failure, and remember it so a later pull reports the same detail. -/
 private def PinnedBodyCursor.fail (cursor : PinnedBodyCursor) (detail : String) :
@@ -1444,10 +1600,10 @@ private def PinnedBodyCursor.step (cursor : PinnedBodyCursor) : IO PinnedBodySte
             match ← cursor.admit bytes with
             | (piece, some maxBytes) => pure (.answer (← cursor.overflowRead piece maxBytes))
             | (_, none) => pure (.answer (.piece bytes))
-        | .completed bytes _trailers rest =>
+        | .completed bytes trailers rest =>
             match ← cursor.admit bytes with
             | (piece, some maxBytes) => pure (.answer (← cursor.overflowRead piece maxBytes))
-            | (_, none) => pure (.answer (← cursor.finishWith bytes rest))
+            | (_, none) => pure (.answer (← cursor.finishWith bytes rest trailers))
         | .error (.tooManyHeaderFields _) =>
             cursor.trailerLimited.set true
             pure (.answer (← cursor.fail
@@ -1475,10 +1631,10 @@ private partial def PinnedBodyCursor.next (cursor : PinnedBodyCursor) :
       | .ok (some none) =>
           pinnedLiftIO cursor.pc (do
             match Http.Wire.RequestBody.endOfInput nextState with
-            | .completed bytes _trailers rest =>
+            | .completed bytes trailers rest =>
                 match ← cursor.admit bytes with
                 | (piece, some maxBytes) => cursor.overflowRead piece maxBytes
-                | (_, none) => cursor.finishWith bytes rest
+                | (_, none) => cursor.finishWith bytes rest trailers
             | .error error =>
                 cursor.fail s!"request body framing refused: {reprStr error}"
             | _ =>
@@ -1513,6 +1669,24 @@ bodyful request reports from its live cursor. -/
 private def RequestCursor.next : RequestCursor → LeanIn.Runtime.Pinned Http.BodyRead
   | .empty _ => pure .end
   | .live cursor => cursor.next
+
+/-- The next observation from a streaming response-plan request body: chunked trailer fields are
+exposed once after the final body piece and before `end`. -/
+private partial def PinnedBodyCursor.nextStreaming (cursor : PinnedBodyCursor) :
+    LeanIn.Runtime.Pinned PinnedBodyRead := do
+  match ← cursor.next with
+  | .piece bytes => pure (.piece bytes)
+  | .end =>
+      match ← pinnedLiftIO cursor.pc cursor.takeTrailers with
+      | some trailers => pure (.trailers trailers)
+      | none => pure .end
+  | .error detail => pure (.error detail)
+
+/-- The next observation from a streaming response-plan request body: a bodyless request has ended
+without IO, and a bodyful request reports pieces, its chunked trailer section, then `end`. -/
+private def RequestCursor.nextStreaming : RequestCursor → LeanIn.Runtime.Pinned PinnedBodyRead
+  | .empty _ => pure .end
+  | .live cursor => cursor.nextStreaming
 
 /-- Pull the request body cursor to its completion after the response, so the bytes beyond the
 body are the next request's rather than this one's. `none` means the body did not complete: its
@@ -1757,6 +1931,866 @@ private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
             let _ ← writeResponsePinned pc pool head.method none response
             pure none
 
+/-! ## Streaming response plans
+
+  A streaming response plan commits and flushes its head on the connection's owner lane, then runs
+  its producer as a child of that owner lane. The producer submits each sink operation to a
+  capacity-1 `StreamJob`; the owner-lane driver services the job, `PinnedConn.readEvent` readiness
+  and producer completion in one `selectOwner` loop. The capacity-1 queue is the per-stream
+  backpressure: at most one piece is in flight, and an idle or gated producer holds no blocking
+  pool thread. Downstream peer close or reset closes the sink, cancels the producer and ends the
+  connection without a terminal chunk; normal completion ends the declared framing and keeps the
+  connection reusable when the request framing, method and response version allow it. -/
+
+/-- Whether a field is forbidden in an HTTP/1.1 trailer section: connection-specific fields,
+framing fields, and fields that describe the message target. -/
+private def streamingTrailerForbidden (name : String) : Bool :=
+  let lower := name.toLower
+  lower == "connection" || lower == "keep-alive" || lower == "proxy-connection"
+    || lower == "transfer-encoding" || lower == "upgrade" || lower == "te"
+    || lower == "content-length" || lower == "trailer" || lower == "host"
+
+/-- Validate the plan's response trailers before any response byte: every field must re-validate
+at the point it leaves and must not be forbidden in a trailer section. -/
+private def validateStreamingTrailers (trailers : Array Http.Header) :
+    Except IO.Error Unit := do
+  for trailer in trailers do
+    match trailer.validate with
+    | .error error =>
+        throw (.userError
+          s!"invalid response trailer field {trailer.name}: {reprStr error}")
+    | .ok () => pure ()
+    if streamingTrailerForbidden trailer.name then
+      throw (.userError
+        s!"the response trailer field {trailer.name} is not permitted in a trailer section")
+  pure ()
+
+/-- The raw one-character-per-octet carrier bytes of a validated field value, matching the H1
+head encoder's carrier spelling rather than UTF-8-re-encoding obs-text. -/
+private def carrierOctets (carrier : String) : ByteArray :=
+  ByteArray.mk (carrier.toList.map fun c => UInt8.ofNat c.toNat).toArray
+
+/-- Encode the terminal chunk together with the chunked trailer section: `0\r\n`, each trailer
+field line, and the final empty line. -/
+private def encodeChunkedTerminal (trailers : Array Http.Header) : ByteArray :=
+  if trailers.isEmpty then lastChunk
+  else Id.run do
+    let mut pieces : Array ByteArray := #[String.toUTF8 "0\r\n"]
+    for header in trailers do
+      pieces := pieces.push (String.toUTF8 header.name)
+      pieces := pieces.push (String.toUTF8 ": ")
+      pieces := pieces.push (carrierOctets header.value)
+      pieces := pieces.push (String.toUTF8 "\r\n")
+    pieces := pieces.push (String.toUTF8 "\r\n")
+    Http.Wire.concatBytes pieces
+
+/-- One validated streaming response head and the framing the driver writes its body with. -/
+private structure PreparedStreamingHead where
+  /-- The body framing chosen from the declared length, method, status and version. -/
+  framing : ResponseFraming
+  /-- The declared `Content-Length`, when the head carries one. -/
+  declared : Option Nat
+  /-- Whether the connection remains reusable after a complete response. -/
+  keepAlive : Bool
+  /-- The encoded response head bytes to commit and flush before the producer runs. -/
+  headBytes : ByteArray
+
+/-- Validate one streaming response head and its plan trailers against the route's status,
+field, length and framing policy, and encode the head. Informational statuses, handler
+`Transfer-Encoding`, duplicate or invalid lengths, 204 or nonzero-205 lengths, non-chunked
+trailers and forbidden trailer fields are all refused before any response byte is written. A
+HEAD request, a bodyless status, and 205 never run the producer, and non-empty trailers on them
+are refused here because they require chunked framing. -/
+private def prepareStreamingHead (method : Http.Method)
+    (reuseRequest? : Option RequestHeadScan)
+    (head : Http.Server.StreamingResponseHead)
+    (plan : PinnedResponsePlan) :
+    Except IO.Error PreparedStreamingHead := do
+  if head.status.isInformational then
+    throw (.userError
+      s!"the response status {head.status.code} is informational; this route writes one final response")
+  let responseScan := scanResponseHeaders head.headers
+  if responseScan.hasTransferEncoding then
+    throw (.userError
+      "the response carries Transfer-Encoding, which this route does not write")
+  let declared ←
+    match responseScan.declaredLength with
+    | .ok value => pure value
+    | .error error => throw error
+  validateStreamingTrailers plan.trailers
+  let (framing, framingHeader?) ← do
+    if statusForbidsContent head.status then
+      match declared with
+      | some length =>
+          if length == 0 then pure ()
+          else
+            throw (.userError
+              s!"a 205 response must not declare Content-Length {length}; it carries no content")
+      | none => pure ()
+      pure (ResponseFraming.noBody, noContentFramingHeader declared)
+    else do
+      let headOnly := method == .head || head.status.isNoBody
+      let forbidsContentLength := head.status.code == 204
+      if forbidsContentLength && declared.isSome then
+        throw (.userError
+          s!"the response status {head.status.code} must not carry Content-Length")
+      if headOnly then
+        pure (ResponseFraming.noBody, none)
+      else
+        match declared with
+        | some length => pure (ResponseFraming.fixed length, none)
+        | none =>
+            if head.version == Http.Version.http11 then
+              pure (ResponseFraming.chunked, some ("Transfer-Encoding", "chunked"))
+            else
+              pure (ResponseFraming.closeDelimited, none)
+  if !plan.trailers.isEmpty then
+    match framing with
+    | .chunked => pure ()
+    | _ =>
+        throw (.userError
+          "the response plan declares trailers, which require chunked response framing")
+  let persist :=
+    match reuseRequest? with
+    | none => false
+    | some requestScan => reusableConnection requestScan head.version responseScan
+  let keepAlive :=
+    match framing with
+    | .closeDelimited => false
+    | _ => persist
+  let mut headers := responseScan.headers
+  match framingHeader? with
+  | some (name, value) =>
+      let header ←
+        match makeHeaderValue name value with
+        | .ok header => pure header
+        | .error error => throw error
+      headers := headers.push header
+  | none => pure ()
+  if !keepAlive then
+    let closeHeader ←
+      match makeHeaderValue "Connection" "close" with
+      | .ok header => pure header
+      | .error error => throw error
+    headers := headers.push closeHeader
+  let headBytes ←
+    match Http.H1.encodeResponseHead head.status headers head.version "" with
+    | .error error =>
+        throw (.userError s!"cannot encode the response head: {reprStr error}")
+    | .ok headBytes => pure headBytes
+  pure { framing := framing, declared := declared, keepAlive := keepAlive
+         headBytes := headBytes }
+
+/-- What one cancelable read child reports to its owner-lane select arm: readable bytes, the
+peer's close or reset, the intentional stop or owner close, or an open-connection failure. -/
+private inductive StreamingReadArm where
+  | readable (bytes : ByteArray)
+  | peerClose
+  | peerReset
+  | stopped
+  | closed
+  | failed (error : IO.Error)
+
+/-- One live cancelable read child, its join cell and the caller stop arm that cancels its
+`recvWithPinned` receive and makes the child settle normally on the owner lane. -/
+private structure StreamingReadWait where
+  child : LeanIn.Runtime.PinnedTask Unit
+  cell : LeanIn.Task.Join StreamingReadArm
+  stop : LeanIn.Task.Task Unit
+
+/-- What one cancelable job-wait child reports to its owner-lane select arm: the job's owner
+readiness or the child's own failure. -/
+private inductive StreamingJobArm where
+  | ready (ready : LeanIn.Runtime.StreamJob.OwnerReady)
+  | failed (error : IO.Error)
+
+/-- One live cancelable job-wait child and the join cell its result is selected on. -/
+private structure StreamingJobWait where
+  child : LeanIn.Runtime.PinnedTask Unit
+  cell : LeanIn.Task.Join StreamingJobArm
+
+/-- The runtime state one streaming response driver keeps for its sink and producer. -/
+private structure StreamingDriverRuntime where
+  /-- The capacity-1 producer-to-owner job queue. -/
+  job : LeanIn.Runtime.StreamJob ResponseSinkOp
+  /-- Whether the response sink is closed, by end, downstream closure or route stop. -/
+  closed : IO.Ref Bool
+  /-- The single pending `waitClosed` completion, resolved when the sink closes. -/
+  pendingWait : IO.Ref (Option (LeanIn.Task.Slot Http.Server.ResponseSinkStatus))
+  /-- The strict owner wake registration attached to this response. -/
+  registration : LeanIn.Runtime.WakeRegistration
+  /-- The completion cell the producer child resolves on every return or failure. -/
+  doneJoin : LeanIn.Task.Join (Except IO.Error Unit)
+  /-- The spawned producer child handle, stored once it is spawned. -/
+  childRef : IO.Ref (Option (LeanIn.Runtime.PinnedTask Unit))
+  /-- The live cancelable read wait, canceled and drained before the connection body returns. -/
+  readWaitRef : IO.Ref (Option StreamingReadWait)
+  /-- The live cancelable stream-job wait, canceled and drained before the body returns. -/
+  jobWaitRef : IO.Ref (Option StreamingJobWait)
+  /-- The route clock each streaming read uses. -/
+  clock : LeanIn.Runtime.Clock
+
+/-- Close the sink in owner-lane state and resolve any pending `waitClosed` completion with
+`.closed`. Idempotent: a later close finds no pending waiter and leaves the closed observation. -/
+private def markSinkClosedIO (rt : StreamingDriverRuntime) : IO Unit := do
+  rt.closed.set true
+  match ← rt.pendingWait.get with
+  | some completion =>
+      rt.pendingWait.set none
+      let _ ← LeanIn.Task.Slot.complete completion .closed
+      pure ()
+  | none => pure ()
+
+/-- Complete one sink operation's completion cell with its status. -/
+private def completeSinkOp (completion : LeanIn.Task.Slot Http.Server.ResponseSinkStatus)
+    (status : Http.Server.ResponseSinkStatus) : LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.liftIO do
+    let _ ← LeanIn.Task.Slot.complete completion status
+    pure ()
+
+/-- Release the capacity-1 job permit once the owner has finished one taken operation. -/
+private def settleSinkJob (job : LeanIn.Runtime.StreamJob ResponseSinkOp) :
+    LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.liftIO do
+    let _ ← LeanIn.Runtime.StreamJob.settle job 1
+    pure ()
+
+/-- What a streaming send attempt observed: the bytes were accepted, the downstream connection is
+already closed or reset, or the transport failed while the connection was still open. -/
+private inductive StreamSendResult where
+  | sent
+  | downstreamClosed
+  | failed (error : IO.Error)
+
+/-- Run one owner-lane send and classify a failure by the connection's closed/peer-close/reset
+state, so a peer that closed while a piece raced the send closes the sink rather than surfacing a
+spurious write error, while an open-connection transport failure keeps its typed error. -/
+private def streamingSend (pc : LeanIn.Runtime.PinnedConn)
+    (send : LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Runtime.Pinned StreamSendResult := do
+  try
+    send
+    pure .sent
+  catch error =>
+    let state ← LeanIn.Runtime.PinnedConn.state pc
+    if state.closed || state.peerClosed || state.peerReset then
+      pure .downstreamClosed
+    else
+      pure (.failed error)
+
+/-- One owner-lane sink-driver step: keep driving the response with this written byte count, or
+end the connection because downstream closed during a send. -/
+private inductive SinkStep where
+  | continue (written : Nat)
+  | endConnection
+
+/-- Perform one sink operation on the owner lane: `ready` and `status` report the sink state,
+`write` writes one piece under the framing, `end` writes the terminal framing and trailers, and
+`waitClosed` records its completion for the next closure event. -/
+private def performSinkOp (pc : LeanIn.Runtime.PinnedConn) (rt : StreamingDriverRuntime)
+    (prepared : PreparedStreamingHead) (trailers : Array Http.Header)
+    (written : Nat) (op : ResponseSinkOp) :
+    LeanIn.Runtime.Pinned SinkStep := do
+  match op with
+  | .ready completion =>
+      let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+      completeSinkOp completion (if closed then .closed else .ok)
+      settleSinkJob rt.job
+      pure (.continue written)
+  | .status completion =>
+      let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+      completeSinkOp completion (if closed then .closed else .ok)
+      settleSinkJob rt.job
+      pure (.continue written)
+  | .waitClosed completion =>
+      let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+      if closed then
+        completeSinkOp completion .closed
+        settleSinkJob rt.job
+        pure (.continue written)
+      else
+        LeanIn.Runtime.Pinned.liftIO do
+          match ← rt.pendingWait.get with
+          | some old =>
+              let _ ← LeanIn.Task.Slot.complete old .closed
+              pure ()
+          | none => pure ()
+          rt.pendingWait.set (some completion)
+        settleSinkJob rt.job
+        pure (.continue written)
+  | .write completion bytes =>
+      let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+      if closed then
+        completeSinkOp completion .closed
+        settleSinkJob rt.job
+        pure (.continue written)
+      else if bytes.isEmpty then
+        completeSinkOp completion .ok
+        settleSinkJob rt.job
+        pure (.continue written)
+      else
+        match prepared.framing with
+        | .fixed length =>
+            if written + bytes.size > length then
+              LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+              completeSinkOp completion .closed
+              settleSinkJob rt.job
+              throw (.userError
+                s!"the response body exceeds its declared Content-Length {length}: {written + bytes.size} bytes were supplied")
+            else
+              let result ← streamingSend pc
+                (LeanIn.Runtime.PinnedConn.send pc bytes)
+              match result with
+              | .sent =>
+                  completeSinkOp completion .ok
+                  settleSinkJob rt.job
+                  pure (.continue (written + bytes.size))
+              | .downstreamClosed =>
+                  LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                  completeSinkOp completion .closed
+                  settleSinkJob rt.job
+                  pure .endConnection
+              | .failed error =>
+                  LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                  completeSinkOp completion .closed
+                  settleSinkJob rt.job
+                  throw error
+        | .chunked =>
+            let result ← streamingSend pc
+              (LeanIn.Runtime.PinnedConn.sendAll pc
+                #[chunkSizeLine bytes.size, bytes, chunkDataEnd])
+            match result with
+            | .sent =>
+                completeSinkOp completion .ok
+                settleSinkJob rt.job
+                pure (.continue (written + bytes.size))
+            | .downstreamClosed =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .closed
+                settleSinkJob rt.job
+                pure .endConnection
+            | .failed error =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .closed
+                settleSinkJob rt.job
+                throw error
+        | .closeDelimited =>
+            let result ← streamingSend pc
+              (LeanIn.Runtime.PinnedConn.send pc bytes)
+            match result with
+            | .sent =>
+                completeSinkOp completion .ok
+                settleSinkJob rt.job
+                pure (.continue (written + bytes.size))
+            | .downstreamClosed =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .closed
+                settleSinkJob rt.job
+                pure .endConnection
+            | .failed error =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .closed
+                settleSinkJob rt.job
+                throw error
+        | .noBody =>
+            -- A bodyless response never runs its producer; refusing here guards that policy.
+            LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+            completeSinkOp completion .closed
+            settleSinkJob rt.job
+            throw (.userError
+              "the response body has no body framing; the producer must not write body bytes")
+  | .end completion =>
+      let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+      if closed then
+        completeSinkOp completion .closed
+        settleSinkJob rt.job
+        pure (.continue written)
+      else
+        match prepared.framing with
+        | .fixed length =>
+            if written != length then
+              LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+              completeSinkOp completion .closed
+              settleSinkJob rt.job
+              throw (.userError
+                s!"the response body ended after {written} of {length} declared bytes")
+            else
+              LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+              completeSinkOp completion .ok
+              settleSinkJob rt.job
+              pure (.continue written)
+        | .chunked =>
+            let result ← streamingSend pc
+              (LeanIn.Runtime.PinnedConn.send pc (encodeChunkedTerminal trailers))
+            match result with
+            | .sent =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .ok
+                settleSinkJob rt.job
+                pure (.continue written)
+            | .downstreamClosed =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .closed
+                settleSinkJob rt.job
+                pure .endConnection
+            | .failed error =>
+                LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+                completeSinkOp completion .closed
+                settleSinkJob rt.job
+                throw error
+        | _ =>
+            LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+            completeSinkOp completion .ok
+            settleSinkJob rt.job
+            pure (.continue written)
+
+/-- End a response whose producer returned normally without calling `end`, writing the declared
+terminal framing and trailers and marking the sink closed. A fixed length that under-supplied its
+declared count is refused with the existing writer's exact error before any terminal byte. -/
+private def autoEndStreamingResponse (pc : LeanIn.Runtime.PinnedConn)
+    (rt : StreamingDriverRuntime) (prepared : PreparedStreamingHead)
+    (trailers : Array Http.Header) (written : Nat) :
+    LeanIn.Runtime.Pinned SinkStep := do
+  let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+  if closed then pure (.continue written)
+  else
+    match prepared.framing with
+    | .fixed length =>
+        if written != length then
+          LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+          throw (.userError
+            s!"the response body ended after {written} of {length} declared bytes")
+        else
+          LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+          pure (.continue written)
+    | .chunked =>
+        let result ← streamingSend pc
+          (LeanIn.Runtime.PinnedConn.send pc (encodeChunkedTerminal trailers))
+        match result with
+        | .sent =>
+            LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+            pure (.continue written)
+        | .downstreamClosed =>
+            LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+            pure .endConnection
+        | .failed error =>
+            LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+            throw error
+    | _ =>
+        LeanIn.Runtime.Pinned.liftIO (markSinkClosedIO rt)
+        pure (.continue written)
+
+/-- Whether a transport error message names a peer reset. -/
+private def streamingIsResetMessage (message : String) : Bool :=
+  (message.splitOn "ECONNRESET").length > 1 ||
+  (message.splitOn "connection reset").length > 1 ||
+  (message.splitOn "Connection reset").length > 1
+
+/-- The child body of one cancelable read wait: perform one owner-lane controlled receive with a
+caller stop arm, map its typed outcome to a read arm, and resolve the select cell. Firing the stop
+arm withdraws the Lean read registration and settles the child normally on the owner lane. -/
+private def streamingReadChild (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (size : Nat) (stop : LeanIn.Task.Task Unit)
+    (cell : LeanIn.Task.Join StreamingReadArm) :
+    LeanIn.Runtime.Pinned Unit := do
+  let outcome : StreamingReadArm ←
+    try
+      match ← LeanIn.Runtime.PinnedConn.recvWithPinned pc clock
+          { size := UInt64.ofNat size, deadline := none, stop := some stop } with
+      | .ok (some (some bytes)) => pure (.readable bytes)
+      | .ok (some none) => pure .peerClose
+      | .ok none =>
+          pure (.failed (.userError "the streaming response connection read expired"))
+      | .error .cancelled => pure .stopped
+      | .error .closed => pure .closed
+      | .error .deadline =>
+          pure (.failed (.userError "the streaming response connection read expired"))
+      | .error (.io message) =>
+          if streamingIsResetMessage message then pure .peerReset
+          else pure (.failed (.userError message))
+      | .error error =>
+          pure (.failed (.userError (netMessage error)))
+    catch error =>
+      pure (.failed error)
+  LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Join.resolveFirst cell (ownerPush pc) outcome)
+
+/-- Spawn one cancelable owner-lane read wait and return its child handle, select cell and stop
+arm. -/
+private def startStreamingRead (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (size : Nat) :
+    LeanIn.Runtime.Pinned StreamingReadWait := do
+  let cell ← LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join StreamingReadArm))
+  let stopCell ← LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let stopToken ← LeanIn.Runtime.Pinned.liftIO LeanIn.Task.Cancel.new
+  let stop : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
+  let child ← LeanIn.Runtime.Pinned.spawn (streamingReadChild pc clock size stop cell)
+  pure { child := child, cell := cell, stop := stop }
+
+/-- The child body of one cancelable stream-job wait: await the job's owner readiness and resolve
+the select cell. Cancellation removes its owner waiter and drains the child before exit. -/
+private def streamingJobChild (pc : LeanIn.Runtime.PinnedConn)
+    (job : LeanIn.Runtime.StreamJob ResponseSinkOp)
+    (cell : LeanIn.Task.Join StreamingJobArm) :
+    LeanIn.Runtime.Pinned Unit := do
+  let outcome : StreamingJobArm ←
+    try
+      let ready ← LeanIn.Runtime.Pinned.awaitTask
+        (LeanIn.Runtime.StreamJob.awaitOwner job)
+      pure (.ready ready)
+    catch error =>
+      pure (.failed error)
+  LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Join.resolveFirst cell (ownerPush pc) outcome)
+
+/-- Spawn one cancelable owner-lane stream-job wait and return its child handle and select cell. -/
+private def startStreamingJobWait (pc : LeanIn.Runtime.PinnedConn)
+    (job : LeanIn.Runtime.StreamJob ResponseSinkOp) :
+    LeanIn.Runtime.Pinned StreamingJobWait := do
+  let cell ← LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join StreamingJobArm))
+  let child ← LeanIn.Runtime.Pinned.spawn (streamingJobChild pc job cell)
+  pure { child := child, cell := cell }
+
+/-- Drain one owner-lane wait child whose cell arm already won: its result was resolved, and the
+await consumes the child's terminal on the owner lane so no task remains live. -/
+private def drainStreamingChild (child : LeanIn.Runtime.PinnedTask Unit) :
+    LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.Pinned.handle
+    (show LeanIn.Runtime.Pinned Unit from do
+      let _ ← LeanIn.Runtime.Pinned.await child
+      pure ())
+    (fun _ => pure ())
+
+/-- Which arm of the streaming owner-lane select became ready. -/
+private inductive StreamingDriverSelection where
+  | read (arm : StreamingReadArm)
+  | job (arm : StreamingJobArm)
+  | producer (result : Except IO.Error Unit)
+
+/-- Whether the retained next-request input still needs a read: an empty input or a partial head
+needs more, while a parseable complete head — or any complete malformed or over-limit head the
+request loop will refuse — must not consume further reads that a following request's body or
+keep-alive exchange needs. -/
+private def streamingNeedsMoreInput (requestLimits : RequestLimits) (retained : ByteArray) :
+    Bool :=
+  if retained.size >= requestLimits.maxHeadBytes then false
+  else
+    match Http.H1.parseRequestHead requestLimits.wire retained with
+    | .error .headIncomplete => true
+    | _ => false
+
+/-- Retain readable bytes while the response is open, bounded by the route's `maxHeadBytes`: each
+new read is sized to fit the remaining bound, and no read is started once the retained input
+already carries a complete next request head or fills the bound. -/
+private def nextStreamingReadSize (requestLimits : RequestLimits) (retained : ByteArray) :
+    Option Nat :=
+  if !streamingNeedsMoreInput requestLimits retained then none
+  else
+    let remaining := requestLimits.maxHeadBytes - retained.size
+    some (if remaining < 65536 then remaining else 65536)
+
+/-- The streaming response owner-lane driver: start retained job and read arms, select on them
+and producer completion, perform each job operation on the owner lane, retain readable bytes, and
+end the connection on peer close or reset. Producer completion ends the response with the plan's
+trailers when the producer left it open; a reusable connection then waits for the pending read's
+next-request bytes or closure before returning them to the HTTP request loop. -/
+private partial def streamingDriverLoop (pc : LeanIn.Runtime.PinnedConn)
+    (rt : StreamingDriverRuntime) (prepared : PreparedStreamingHead)
+    (trailers : Array Http.Header) (retained : ByteArray)
+    (requestLimits : RequestLimits) (written : Nat) :
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  let readWait? ← LeanIn.Runtime.Pinned.liftIO rt.readWaitRef.get
+  let pendingRead ←
+    match readWait? with
+    | some wait => pure (some wait)
+    | none =>
+        match nextStreamingReadSize requestLimits retained with
+        | some size =>
+            let wait ← startStreamingRead pc rt.clock size
+            LeanIn.Runtime.Pinned.liftIO (rt.readWaitRef.set (some wait))
+            pure (some wait)
+        | none => pure none
+  let jobWait? ← LeanIn.Runtime.Pinned.liftIO rt.jobWaitRef.get
+  let pendingJob ←
+    match jobWait? with
+    | some wait => pure (some wait)
+    | none =>
+        let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
+        if closed then pure none
+        else
+          let wait ← startStreamingJobWait pc rt.job
+          LeanIn.Runtime.Pinned.liftIO (rt.jobWaitRef.set (some wait))
+          pure (some wait)
+  let readArm? : Option (LeanIn.Runtime.SelectArm StreamingDriverSelection) :=
+    match pendingRead with
+    | some wait =>
+        some (LeanIn.Runtime.SelectArm.cell wait.cell StreamingDriverSelection.read)
+    | none => none
+  let jobArm? : Option (LeanIn.Runtime.SelectArm StreamingDriverSelection) :=
+    match pendingJob with
+    | some wait =>
+        some (LeanIn.Runtime.SelectArm.cell wait.cell StreamingDriverSelection.job)
+    | none => none
+  let arms : List (LeanIn.Runtime.SelectArm StreamingDriverSelection) :=
+    (match readArm? with | some arm => [arm] | none => []) ++
+    (match jobArm? with | some arm => [arm] | none => []) ++
+    [LeanIn.Runtime.SelectArm.cell rt.doneJoin StreamingDriverSelection.producer]
+  match arms with
+  | [] => pure none
+  | primary :: rest =>
+      match ← LeanIn.Runtime.Pinned.awaitTask
+          (LeanIn.Runtime.selectOwner primary rest) with
+      | .error refusal =>
+          throw (.userError
+            s!"the streaming response select was refused: {reprStr refusal}")
+      | .ok selection =>
+          match selection with
+          | .read arm =>
+              match pendingRead with
+              | none =>
+                  throw (.userError
+                    "the streaming response read arm won without a pending read wait")
+              | some wait =>
+                  pinnedLiftIO pc (rt.readWaitRef.set none)
+                  drainStreamingChild wait.child
+                  match arm with
+                  | .readable bytes =>
+                      streamingDriverLoop pc rt prepared trailers (retained ++ bytes)
+                        requestLimits written
+                  | .peerClose => pure none
+                  | .peerReset => pure none
+                  | .stopped => throw (.userError LeanIn.Runtime.pinnedClosedMessage)
+                  | .closed => throw (.userError LeanIn.Runtime.pinnedClosedMessage)
+                  | .failed error => throw error
+          | .job arm =>
+              match pendingJob with
+              | none =>
+                  throw (.userError
+                    "the streaming response owner wait arm won without a pending job wait")
+              | some wait =>
+                  pinnedLiftIO pc (rt.jobWaitRef.set none)
+                  drainStreamingChild wait.child
+                  match arm with
+                  | .failed error => throw error
+                  | .ready ready =>
+                      match ready with
+                      | .work =>
+                          let batch ← LeanIn.Runtime.Pinned.liftIO
+                            (LeanIn.Runtime.StreamJob.takeBatch rt.job 1)
+                          match batch with
+                          | .batch items =>
+                              match items with
+                              | [] =>
+                                  streamingDriverLoop pc rt prepared trailers retained
+                                    requestLimits written
+                              | op :: extra =>
+                                  let step ← performSinkOp pc rt prepared trailers written op
+                                  if !extra.isEmpty then
+                                    LeanIn.Runtime.Pinned.liftIO do
+                                      let _ ← LeanIn.Runtime.StreamJob.settle rt.job extra.length
+                                      pure ()
+                                  match step with
+                                  | .continue written' =>
+                                      streamingDriverLoop pc rt prepared trailers retained
+                                        requestLimits written'
+                                  | .endConnection => pure none
+                          | .empty =>
+                              streamingDriverLoop pc rt prepared trailers retained
+                                requestLimits written
+                          | .closed => pure none
+                      | .sealed => pure none
+                      | .closed => pure none
+                      | .busy =>
+                          throw (.userError
+                            "the streaming response owner wait found an existing waiter")
+          | .producer result =>
+              match result with
+              | .error error => throw error
+              | .ok () =>
+                  match ← autoEndStreamingResponse pc rt prepared trailers written with
+                  | .endConnection => pure none
+                  | .continue _ =>
+                      if !prepared.keepAlive then pure none
+                      else
+                        match pendingRead with
+                        | none => pure (some retained)
+                        | some wait =>
+                            match ← LeanIn.Runtime.Pinned.awaitTask
+                                (LeanIn.Runtime.selectOwner
+                                  (LeanIn.Runtime.SelectArm.cell wait.cell
+                                    StreamingDriverSelection.read) []) with
+                            | .error refusal =>
+                                throw (.userError
+                                  s!"the streaming response read could not be resumed: {reprStr refusal}")
+                            | .ok (.read arm) =>
+                                pinnedLiftIO pc (rt.readWaitRef.set none)
+                                drainStreamingChild wait.child
+                                match arm with
+                                | .readable bytes => pure (some (retained ++ bytes))
+                                | .peerClose => pure none
+                                | .peerReset => pure none
+                                | .stopped => throw (.userError LeanIn.Runtime.pinnedClosedMessage)
+                                | .closed => throw (.userError LeanIn.Runtime.pinnedClosedMessage)
+                                | .failed error => throw error
+                            | .ok _ =>
+                                throw (.userError
+                                  "the streaming response read select returned an unexpected arm")
+
+/-- The producer child: run the plan's producer under one error capture, resolve the driver's
+producer-completion cell once, and return. The driver performs all connection I/O; the producer
+only submits sink operations and awaits their completion. -/
+private def streamingProducerChild (pc : LeanIn.Runtime.PinnedConn)
+    (plan : PinnedResponsePlan) (sink : ResponseSink)
+    (doneJoin : LeanIn.Task.Join (Except IO.Error Unit)) :
+    LeanIn.Runtime.Pinned Unit := do
+  let result : Except IO.Error Unit ←
+    try
+      plan.produce sink
+      pure (.ok ())
+    catch error =>
+      pure (.error error)
+  LeanIn.Runtime.Pinned.liftIO
+    (LeanIn.Task.Join.resolveFirst doneJoin (ownerPush pc) result)
+
+/-- The streaming response teardown: close the sink and resolve any waiting `waitClosed`, cancel
+the producer child if it is not finished, cancel the job queue, and close the owner wake
+registration. Its bookkeeping runs through `PinnedConn.awaitLeaf` on the owner lane, which still
+runs inline when an executor stop has already taken the connection's stop registrations, so a
+stopped route closes its job and registration without refusing its finalizer. -/
+private def teardownStreamingDriver (pc : LeanIn.Runtime.PinnedConn)
+    (rt : StreamingDriverRuntime) : LeanIn.Runtime.Pinned Unit := do
+  pinnedLiftIO pc (markSinkClosedIO rt)
+  match ← pinnedLiftIO pc rt.readWaitRef.get with
+  | some wait =>
+      pinnedLiftIO pc (rt.readWaitRef.set none)
+      pinnedLiftIO pc (LeanIn.Task.Cancel.cancel wait.stop.token)
+      drainStreamingChild wait.child
+  | none => pure ()
+  match ← pinnedLiftIO pc rt.jobWaitRef.get with
+  | some wait =>
+      pinnedLiftIO pc (rt.jobWaitRef.set none)
+      pinnedLiftIO pc (LeanIn.Runtime.StreamJob.cancel rt.job)
+      drainStreamingChild wait.child
+  | none => pure ()
+  let done? ← pinnedLiftIO pc rt.doneJoin.value?
+  if done?.isNone then
+    match ← pinnedLiftIO pc rt.childRef.get with
+    | some child =>
+        LeanIn.Runtime.Pinned.handle
+          (LeanIn.Runtime.Pinned.cancel child
+            (.userError "the streaming response route closed before the producer finished"))
+          (fun _ => pure ())
+    | none => pure ()
+  pinnedLiftIO pc (LeanIn.Runtime.StreamJob.cancel rt.job)
+  pinnedLiftIO pc (LeanIn.Runtime.WakeRegistration.close rt.registration)
+
+/-- Run the streaming driver with its teardown on every exit, preserving the driver's own
+outcome or failure after the sink, job, producer and wake registration are closed. -/
+private def runStreamingDriverWithTeardown (pc : LeanIn.Runtime.PinnedConn)
+    (rt : StreamingDriverRuntime) (driver : LeanIn.Runtime.Pinned (Option ByteArray)) :
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  let outcome : Except IO.Error (Option ByteArray) ←
+    try
+      pure (.ok (← driver))
+    catch error =>
+      pure (.error error)
+  teardownStreamingDriver pc rt
+  match outcome with
+  | .ok result => pure result
+  | .error error => throw error
+
+/-- Finish one streaming response plan: drain the request body first so the connection policy and
+byte-cap/trailer-cap suppression match the existing writer, validate and commit the head, then run
+the producer under the owner-lane driver. Head-only responses commit the head alone and never run
+the producer. -/
+private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (requestLimits : RequestLimits) (head : Http.H1.RequestHead)
+    (requestScan : RequestHeadScan) (cursor : RequestCursor)
+    (streamHead : Http.Server.StreamingResponseHead) (plan : PinnedResponsePlan) :
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  let (rest?, suppress) ←
+    match cursor with
+    | .empty rest => pure (some rest, false)
+    | .live bodyCursor =>
+        let rest? ← drainRequestBodyPinned bodyCursor
+        let overflowed ← pinnedLiftIO pc bodyCursor.overflowed.get
+        let trailerLimited ← pinnedLiftIO pc bodyCursor.trailerLimited.get
+        pure (rest?, overflowed || trailerLimited)
+  if suppress then pure none
+  else
+    let reuseRequest? := if rest?.isSome then some requestScan else none
+    let prepared ←
+      match prepareStreamingHead head.method reuseRequest? streamHead plan with
+      | .ok prepared => pure prepared
+      | .error error => throw error
+    -- Commit and flush the head on the owner lane before the producer can run.
+    LeanIn.Runtime.PinnedConn.send pc prepared.headBytes
+    let headOnly := head.method == .head || streamHead.status.isNoBody
+      || statusForbidsContent streamHead.status
+    if headOnly then
+      if prepared.keepAlive then pure rest? else pure none
+    else do
+      let registration ←
+        match ← LeanIn.Runtime.PinnedConn.attachWake pc with
+        | .attached registration => pure registration
+        | .refused reason =>
+            throw (.userError
+              s!"the streaming response could not attach the connection wake route: {reprStr reason}")
+      let doneJoin ← LeanIn.Runtime.Pinned.liftIO
+        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
+      let job ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Runtime.StreamJob.new 1)
+      let attachError? ← LeanIn.Runtime.Pinned.liftIO do
+        try
+          LeanIn.Runtime.StreamJob.attachOwner job
+            (LeanIn.Runtime.WakeRegistration.target registration)
+          pure (none : Option IO.Error)
+        catch error => pure (some error)
+      match attachError? with
+      | some error =>
+          LeanIn.Runtime.Pinned.liftIO
+            (LeanIn.Runtime.WakeRegistration.close registration)
+          throw error
+      | none =>
+          let closed ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+          let pendingWait ← LeanIn.Runtime.Pinned.liftIO
+            (IO.mkRef (none : Option (LeanIn.Task.Slot Http.Server.ResponseSinkStatus)))
+          let childRef ← LeanIn.Runtime.Pinned.liftIO
+            (IO.mkRef (none : Option (LeanIn.Runtime.PinnedTask Unit)))
+          let readWaitRef ← LeanIn.Runtime.Pinned.liftIO
+            (IO.mkRef (none : Option StreamingReadWait))
+          let jobWaitRef ← LeanIn.Runtime.Pinned.liftIO
+            (IO.mkRef (none : Option StreamingJobWait))
+          let sink := ResponseSink.ofImpl
+            { job := job, closed := closed, pendingWait := pendingWait }
+          let rt : StreamingDriverRuntime :=
+            { job := job, closed := closed, pendingWait := pendingWait
+              registration := registration, doneJoin := doneJoin, childRef := childRef
+              readWaitRef := readWaitRef, jobWaitRef := jobWaitRef, clock := clock }
+          let retained := rest?.getD ByteArray.empty
+          let driver : LeanIn.Runtime.Pinned (Option ByteArray) := do
+            let child ← LeanIn.Runtime.Pinned.spawn
+              (streamingProducerChild pc plan sink doneJoin)
+            LeanIn.Runtime.Pinned.liftIO (childRef.set (some child))
+            streamingDriverLoop pc rt prepared plan.trailers retained requestLimits 0
+          runStreamingDriverWithTeardown pc rt driver
+
+/-- Finish one response plan: a finite plan delegates to the existing response writer unchanged,
+while a streaming plan commits the head and drives its producer through the owner-lane sink. -/
+private def finishPlanPinned (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) (requestLimits : RequestLimits)
+    (head : Http.H1.RequestHead) (requestScan : RequestHeadScan) (afterHead : ByteArray)
+    (cursor : RequestCursor) (plan : ResponsePlan) :
+    LeanIn.Runtime.Pinned (Option ByteArray) :=
+  match plan with
+  | .finite response =>
+      finishResponsePinned pc pool clock controls head requestScan afterHead cursor response
+  | .streaming streamHead streamPlan =>
+      finishStreamingPinned pc clock requestLimits head requestScan cursor streamHead streamPlan
+
 /-- Run one valid handover on the pinned connection: validate the request's framing and the
 handler's response head, write only the handler's head, and run the pinned continuation over the
 same accepted connection. A refused handover is delivered to `onRefusal` as its typed value before
@@ -1946,6 +2980,35 @@ def serve {cap : Nat} {Context : Type}
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   serveH1CarrierGroupPinnedStreaming executor handlerContext p address handler requestLimits
     count? forceHandoff announce readControls
+
+/-- Serve HTTP/1 response plans on LeanIn's pinned group-carrier route. The parameters, request
+limits, refusals, connection reuse policy and failure containment are `serveH1CarrierGroupPinnedStreaming`'s;
+the handler receives a `PinnedStreamingRequest`, whose body cursor also exposes a chunked request
+trailer section before `end`, and returns a `ResponsePlan`. A `.finite` plan is written exactly as
+`serveH1CarrierGroupPinnedStreaming` writes its response, while a `.streaming` plan commits and
+flushes its head on the connection's owner lane, then runs its producer against an opaque
+`ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and `status` operations are serviced by
+the connection's owner-lane driver through a capacity-1 `StreamJob` and `PinnedConn.readEvent`.
+The streaming path never uses the route's blocking pool: a gated stream holds no pool worker.
+Response trailers are validated before any response byte and written after the chunked terminal
+chunk; peer close or reset closes the sink, cancels the producer and ends the connection without a
+terminal chunk. -/
+def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : PinnedResponsePlanHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  servePinnedWithControls executor p address count? forceHandoff announce readControls
+    (fun pool clock recvControls pc =>
+      handleConnectionPinned pool clock recvControls
+        (fun head cursor => handler handlerContext
+          { head := head, body := { next := cursor.nextStreaming } })
+        (finishPlanPinned pc pool clock recvControls requestLimits) requestLimits
+        pc ByteArray.empty)
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
 written exactly as `serveH1CarrierGroupPinnedStreaming` writes it: an exact attested eager fixed
@@ -2881,6 +3944,87 @@ def serveSinglePinnedStreaming {cap : Nat} {Context : Type}
     IO (Except LeanIn.Runtime.PinnedServeFailure Unit) :=
   serveH1SinglePinnedStreaming loop executor handlerContext address handler
     requestLimits count? announce onBodyFailure onAccepted? readControls
+
+/-- Serve one accepted connection on the single-acceptor streaming sink route: the
+`onAccepted?` observation, per-request dispatch to the caller's `PinnedResponsePlanHandler`, and
+failures contained to the connection and reported once to `onBodyFailure` are
+`serveH1SinglePinnedStreaming`'s. -/
+private def serveSinglePinnedStreamingSinkConnection {Context : Type}
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (requestLimits : RequestLimits)
+    (context : Context) (handler : PinnedResponsePlanHandler Context)
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  match onAccepted? with
+  | none => pure ()
+  | some observe =>
+      let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+      pinnedLiftIO pc (observe loop?)
+  try
+    handleConnectionPinned pool clock controls
+      (fun head cursor => handler context
+        { head := head, body := { next := cursor.nextStreaming } })
+      (finishPlanPinned pc pool clock controls requestLimits) requestLimits
+      pc ByteArray.empty
+  catch error =>
+    pinnedLiftIO pc (onBodyFailure error)
+
+/-- Serve HTTP/1 response plans on LeanIn's caller-owned pinned serving route, with `n = 1`: one
+acceptor on the caller-owned `CarrierLoop`, every accepted connection a `PinnedConn` body on
+worker 0's owner lane, and `serveH1SinglePinnedStreaming`'s typed refusals, stop-safe drain,
+listener close-once and failure containment. The handler receives a `PinnedStreamingRequest`
+whose body cursor also exposes chunked request trailers before `end`, and returns a
+`ResponsePlan`. A `.finite` plan is written by the existing response writer; a `.streaming` plan
+commits and flushes its head before its producer runs against the opaque `ResponseSink`, driven
+by the owner-lane `StreamJob`/`readEvent`/`selectOwner` loop without submitting any streaming work
+to the route's width-4 blocking pool. The blocking pool remains for finite `BodySource`
+compatibility and is shut down after the route returns or throws exactly as in
+`serveH1SinglePinnedStreaming`. -/
+def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : PinnedResponsePlanHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (readControls : ReadControls := {}) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
+  let (clock, controls) := resolveReadControls hooks readControls
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun pc =>
+      serveSinglePinnedStreamingSinkConnection pool clock controls requestLimits
+        handlerContext handler onBodyFailure onAccepted? pc
+  let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
+    try
+      pure (.ok (← LeanIn.Runtime.servePinned loop executor hooks address count? announce body))
+    catch servingError => pure (.error servingError)
+  let shutdownFailure? : Option IO.Error ←
+    try
+      pool.shutdownAndWait
+      pure none
+    catch shutdownError => pure (some shutdownError)
+  match outcome, shutdownFailure? with
+  | .error servingError, some poolError =>
+      throw (.userError
+        s!"{servingError}; shutting down the response-source blocking pool also failed: {poolError}")
+  | .error servingError, none => throw servingError
+  | .ok (.ok ()), some poolError => pure (.error (.failed poolError))
+  | .ok (.error (.failed cause)), some poolError =>
+      pure (.error (.failed (.userError
+        s!"{cause}; shutting down the response-source blocking pool also failed: {poolError}")))
+  | .ok (.error (.refused refusal)), some poolError =>
+      throw (.userError
+        s!"the pinned serve route was refused ({reprStr refusal}); shutting down the response-source blocking pool also failed: {poolError}")
+  | .ok result, none => pure result
 
 /-! ## The carrier-group pinned buffered route
 

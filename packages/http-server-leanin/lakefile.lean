@@ -376,3 +376,13 @@ lean_exe «http-server-leanin-h1-route-fastpath-contract» where
   root := `H1RouteFastPathContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The streaming response-sink route contract: check-owned loopback clients and an HTTP/2 peer
+drive the public owner-lane streaming response sink/plan routes of both protocols, observing head
+commitment before producers, backpressured pieces, trailers, request trailers, close/reset/stop
+cancellation and no blocking-pool pinning. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-proxy-streaming-sink-contract» where
+  root := `ProxyStreamingSinkContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
