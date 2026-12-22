@@ -40,6 +40,9 @@ counts.
 - **Issue mapping.** `H1C` closes #141 and contributes to #143; `H1P`/`H1Q` address #142/#143;
   `B1` closes #218; `V` closes the performance trackers once their acceptance holds on final
   bytes. Existing #211/#213 remain separate follow-ups unless their paths are touched.
+- **Client harness manifest fix (#220, B2).** The native client harnesses add LeanIn's inherited
+  `«leanin-core»` entry for v0.29.x package-layout pins and a bounded contract build check; `V`
+  depends on it before final client reference rows.
 - **H1C documentation amendment (revision 2).** H1C adds `README.md` and `docs/PERFORMANCE.md`
   to its ownership for minimal doc-only reconciliation of the new public `BodySource` API
   (README module overview row and a historical-scope/current-limitation note at the recorded
@@ -861,6 +864,34 @@ counts.
       "commit": "http-server-leanin: adopt LeanIn async/owner-lane primitives in H2 routes"
     },
     {
+      "id": "B2",
+      "title": "Fix native client harness manifests for LeanIn leanin-core (#220)",
+      "outcome": "Native client harness manifests include LeanIn's inherited `«leanin-core»` entry for v0.29.x package-layout pins (run-client-scaling.sh, run-client-investigation.sh, and the checked run-client-perf.sh path when native scratch manifests apply), preserving generated manifest/toolchain/provenance checks; bounded shape contracts cover native-driver manifest generation/build on the pinned manifests; affected client harness smoke/contracts green; closes #220.",
+      "dependsOn": [
+        "B1"
+      ],
+      "ownedPaths": [
+        "bench/scripts/run-client-scaling.sh",
+        "bench/scripts/run-client-investigation.sh",
+        "bench/scripts/run-client-perf.sh",
+        "bench/contracts/client-scaling-shape.sh",
+        "bench/contracts/client-investigation-shape.sh",
+        "bench/contracts/client-perf-shape.sh",
+        "bench/contracts/client-fastpath-shape.sh",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Owns client harness scripts and their shape contracts; V runs final client reference and docs; reconcile shape-contract wording if needed.",
+      "evidence": [
+        "native client scaling driver builds on blocked LeanIn v0.29.2 pin with generated manifest containing inherited «leanin-core»; run-client-investigation native driver checked; bounded contract covers manifest field/build",
+        "client-scaling/investigation/perf/fastpath shape contracts and affected client harness smoke green"
+      ],
+      "commit": "bench: include leanin-core in native client harness manifests"
+    },
+    {
       "id": "V",
       "title": "v0.27.0 final verification and matched-thread reference performance record",
       "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved.",
@@ -868,6 +899,7 @@ counts.
         "H1C",
         "H2C",
         "B1",
+        "B2",
         "E1",
         "L29",
         "L295",
