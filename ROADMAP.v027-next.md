@@ -108,6 +108,7 @@ counts.
   inherited `«leanin-core»` entry and derived leanin-core package-file check), updating the
   pinned `performance-doc-shape.sh` fact in lockstep and preserving historical rows; final
   client numbers remain with `V`/`B3`.
+- **B3 shared-surface amendment.** B3 adds `bench/scripts/run-client-fastpath-ab.sh` to its owned paths so the A/B wrapper's canonical `cperf` and timing `cinv-timing` parsers accept the new standardized tail fields added by A1/A2, with `client-fastpath-shape.sh` covering real row schemas instead of only synthetic stubs; existing canonical/timing modes and controls are preserved. Option B (reverting A1/A2 row schema) is rejected.
 - **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
   long-lived streaming pass-through (H1/H2 width-4 blocking-pool starvation of a 5th gated SSE
   stream, H2 one-piece lookahead, H2 inline serialization/prefetch delay, missing H2 response
@@ -1093,6 +1094,7 @@ counts.
         "bench/contracts/client-fastpath-shape.sh",
         "bench/contracts/performance-doc-shape.sh",
         "bench/contracts/agents-inventory.sh",
+        "bench/scripts/run-client-fastpath-ab.sh",
         "bench/anchor-node/",
         "bench/anchor-hyper/",
         "docs/PERFORMANCE.md",
