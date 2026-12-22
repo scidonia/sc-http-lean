@@ -54,7 +54,12 @@
   the peer's `INITIAL_WINDOW_SIZE`-seeded stream send window and the connection send window, capped
   by the peer's `MAX_FRAME_SIZE`; bytes beyond available credit stay buffered until a later
   `WINDOW_UPDATE` or SETTINGS change grants credit, and `END_STREAM` is placed on the final DATA
-  frame (or an empty DATA frame for a body that ends with no further bytes). A peer `WINDOW_UPDATE`
+  frame (or an empty DATA frame for a body that ends with no further bytes). The buffered unsent
+  response body of one stream is bounded by `maxResponsePendingBytes`: a response chunk whose
+  addition would leave that stream's pending octets above the bound is refused as a local
+  `.invalidEvent`, while a chunk that leaves it at or below the bound is accepted. `State` exposes
+  `responsePendingBytes` and `responseCredit` so a driver can grant bounded response credit and
+  wait for send-window or buffering drain to release it. A peer `WINDOW_UPDATE`
   credits the connection or one stream, and a SETTINGS `INITIAL_WINDOW_SIZE` change adjusts every
   active stream's send window by the difference; a delta that would take an active stream's send
   window above 2^31 - 1 is the same connection-level `ProtocolError.flowControl` refusal the
@@ -535,6 +540,12 @@ the fragment count; the primary bound on the fragmented block's accumulated payl
 `maxHeaderListSize`, refused at assembly as `HpackError.headerListTooLarge`. -/
 def maxHeaderBlockFrames : Nat := 1024
 
+/-- The most response body octets one stream may have buffered and unsent at once. A response
+body piece whose addition would leave the stream's unsent pending bytes above this bound is
+refused as a local `.invalidEvent`; at or below the bound it is accepted and buffered as the
+stream's send window allows. -/
+def maxResponsePendingBytes : Nat := 65536
+
 /-- The unsent response body bytes, mirroring the client core's upload buffer: `pending` holds
 buffered bytes, `offset` skips the already-framed prefix, and `complete` is set once the final
 piece has arrived. -/
@@ -677,6 +688,26 @@ def State.withheldReceiveCredit (state : State) (id : UInt32) : Nat :=
 def State.unconsumedBodyOctets (state : State) (id : UInt32) : Nat :=
   match findStream? state.streams id with
   | some stream => stream.unconsumed
+  | none => 0
+
+/-- The response body octets buffered for stream `id` and not yet framed into DATA: the unsent
+remainder of its pending response body, `0` when the stream has no buffered body or has retired.
+A stream with some pending octets is bounded by `maxResponsePendingBytes`. -/
+def State.responsePendingBytes (state : State) (id : UInt32) : Nat :=
+  match findStream? state.streams id with
+  | some stream =>
+    match stream.responseBody with
+    | some body => body.pending.size - body.offset
+    | none => 0
+  | none => 0
+
+/-- The remaining response pending budget for stream `id`: `maxResponsePendingBytes` minus its
+current `responsePendingBytes`, saturating at `0` when the stream already holds the bound. A
+retired or otherwise inactive stream reports `0`, so a driver that computes a grant only for an
+active stream sees no credit for one that has ended. -/
+def State.responseCredit (state : State) (id : UInt32) : Nat :=
+  match findStream? state.streams id with
+  | some _ => maxResponsePendingBytes - state.responsePendingBytes id
   | none => 0
 
 /-- Whether `id` names a client stream this connection opened and has since retired: a nonzero odd
@@ -1304,11 +1335,15 @@ private def handleResponseChunk (state : State) (id : UInt32) (piece : ByteArray
       throw (.invalidEvent
         s!"stream {id} received a response body piece after its response ended")
     else
+      let pending := state.responsePendingBytes id
       match stream.responseBody with
       | some body =>
         if body.complete then
           throw (.invalidEvent
             s!"stream {id} received a response body piece after the final piece")
+        else if pending + piece.size > maxResponsePendingBytes then
+          throw (.invalidEvent
+            s!"stream {id} response body piece of {piece.size} octets would leave {pending + piece.size} octets pending, above the {maxResponsePendingBytes}-octet bound")
         else
           let body := appendResponseBody body piece last
           let stream := { stream with responseBody := some body }
@@ -1317,12 +1352,16 @@ private def handleResponseChunk (state : State) (id : UInt32) (piece : ByteArray
           let (final, actions) := drainResponses state [id]
           pure (final, actions)
       | none =>
-        let body := appendResponseBody {} piece last
-        let stream := { stream with responseBody := some body }
-        let state :=
-          { state with streams := updateStream state.streams id (fun _ => stream) }
-        let (final, actions) := drainResponses state [id]
-        pure (final, actions)
+        if pending + piece.size > maxResponsePendingBytes then
+          throw (.invalidEvent
+            s!"stream {id} response body piece of {piece.size} octets would leave {pending + piece.size} octets pending, above the {maxResponsePendingBytes}-octet bound")
+        else
+          let body := appendResponseBody {} piece last
+          let stream := { stream with responseBody := some body }
+          let state :=
+            { state with streams := updateStream state.streams id (fun _ => stream) }
+          let (final, actions) := drainResponses state [id]
+          pure (final, actions)
 
 /-- Handle a handler's consumption report: reduce the stream's unconsumed body octets and return
 the stream and connection receive credit the consumed octets release. The padding and framing

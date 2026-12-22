@@ -15,24 +15,26 @@
   Given: each case builds its own `ServerSettings`/`ClientSettings` and initial state; no case
   depends on another's side effects.
 
-  When: the cases drive the five recorded scenario groups: the handshake answer and refusal,
+  When: the cases drive the six recorded scenario groups: the handshake answer and refusal,
   the request-head parser's accepted, refused, fragmented and trailers outcomes, DATA body
   delivery with offset contiguity and withheld receive credit, connection-level flow-control
-  refusal and once-only `failAll` outcomes, and the response send window's credit release and
-  final DATA framing.
+  refusal and once-only `failAll` outcomes, the response send window's credit release and final
+  DATA framing, and the bounded zero-window response pending buffer.
 
   Then: each case asserts its own exact relation — the expected settings, answer frames,
   RequestHead fields and typed RequestHeadError, body piece offsets/bytes and WINDOW_UPDATE
   increments derived from the wire sizes, `.protocol (.flowControl _)` and once-only terminal
-  outcomes, and the DATA payloads, flags and WINDOW_UPDATE increments under the peer's window.
+  outcomes, the DATA payloads, flags and WINDOW_UPDATE increments under the peer's window, and
+  the response pending accessors with typed `.invalidEvent` refusal above the 65536-octet bound.
 
   Why: the pure core's own promises — exact WINDOW_UPDATE increments, refusal typing, failAll
-  once-only behavior, and offset contiguity — are deterministic at this boundary and cannot be
-  isolated through the route contracts.
+  once-only behavior, offset contiguity, and the bounded pending response buffer — are
+  deterministic at this boundary and cannot be isolated through the route contracts.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-server-core-contract && lake exe http-server-leanin-h2-server-core-contract'
 -/
+import Lean
 import Http.H2
 
 open Http
@@ -40,6 +42,37 @@ open Http.H2
 open Http.H2.Server
 
 namespace H2ServerCoreContract
+
+/-! ## Response accessor probe
+
+  The slice-3 response accessors are absent at the pre-change revision, so a static reference
+  there would be a compile failure rather than the assertion red the contract observes. This
+  compile-time probe defines a snapshot function that reads the public accessors when the
+  environment carries them and reports their absence otherwise; the same contract bytes compile
+  and run against both revisions. -/
+
+open Lean Elab Command in
+elab "declare_response_accessor_snapshot" : command => do
+  let env ← Lean.getEnv
+  let present :=
+    (env.find? `Http.H2.Server.maxResponsePendingBytes).isSome
+      && (env.find? `Http.H2.Server.State.responsePendingBytes).isSome
+      && (env.find? `Http.H2.Server.State.responseCredit).isSome
+  let decl ←
+    if present then
+      `(command| def $(Lean.mkIdent `responseAccessorSnapshot)
+          (state : Http.H2.Server.State) (id : UInt32) :
+          Option (Nat × Nat × Nat) :=
+          some (Http.H2.Server.maxResponsePendingBytes,
+            Http.H2.Server.State.responsePendingBytes state id,
+            Http.H2.Server.State.responseCredit state id))
+    else
+      `(command| def $(Lean.mkIdent `responseAccessorSnapshot)
+          (_state : Http.H2.Server.State) (_id : UInt32) :
+          Option (Nat × Nat × Nat) := none)
+  elabCommand decl
+
+declare_response_accessor_snapshot
 
 /-! ## Reporting -/
 
@@ -820,6 +853,153 @@ def readyForResponse (client : ClientSettings) : Except ServerError State := do
   let (s2, _) ← step s1 (.responseHead 1 status #[] false)
   pure s2
 
+def responseBytesOfSize (size seed : Nat) : ByteArray :=
+  Id.run do
+    let mut out := ByteArray.empty
+    let mut i := 0
+    while i < size do
+      out := out.push ((seed + i) % 251 + 1).toUInt8
+      i := i + 1
+    return out
+
+def checkResponseAccessors (label : String) (state : State) (id : UInt32)
+    (expectedPending expectedCredit : Nat) : IO Bool := do
+  match responseAccessorSnapshot state id with
+  | some (maxPending, pending, credit) =>
+      let a ← checkEq (label ++ ": maxResponsePendingBytes") 65536 maxPending
+      let b ← checkEq (label ++ ": responsePendingBytes") expectedPending pending
+      let c ← checkEq (label ++ ": responseCredit") expectedCredit credit
+      pure (a && b && c)
+  | none =>
+      failRow (label ++ ": public response accessors are present")
+        "maxResponsePendingBytes/State.responsePendingBytes/State.responseCredit are absent at this revision (new surface)"
+
+def checkInvalidEventRefusal (label : String)
+    (result : Except ServerError (State × Array Action)) : IO Bool :=
+  match result with
+  | .error (.invalidEvent _) => passRow label
+  | .error other =>
+      failRow label s!"expected .error (.invalidEvent _), got .error {reprStr other}"
+  | .ok _ =>
+      failRow label "expected .error (.invalidEvent _), got an accepted step"
+
+def responsePendingBoundCase : IO Bool := do
+  let bound := 65536
+  let zeroWindow : ClientSettings := { initialWindowSize := 0 }
+  let mut ok := true
+  match readyForResponse zeroWindow with
+  | .error error =>
+      let _ ← failRow "H2S1 pending bound: request stream is ready" (reprStr error)
+      pure false
+  | .ok ready =>
+      -- Initial accessors: no buffered body, full bound available.
+      ok := (← checkResponseAccessors "H2S1 pending bound: initially"
+        ready 1 0 bound) && ok
+      -- In-bound chunks totaling exactly the bound are accepted while the stream window is zero.
+      let firstHalf := responseBytesOfSize 32768 1
+      let secondHalf := responseBytesOfSize 32768 2
+      match step ready (.responseChunk 1 firstHalf false) with
+      | .error error =>
+          ok := (← failRow "H2S1 pending bound: first half at the bound is accepted"
+            (reprStr error)) && ok
+      | .ok (s1, a1) =>
+          ok := (← checkFramesEq "H2S1 pending bound: a zero-window chunk emits no DATA action"
+            (#[] : Array Codec.Frame) (dataFrames a1)) && ok
+          ok := (← checkResponseAccessors "H2S1 pending bound: after 32768 buffered"
+            s1 1 32768 (bound - 32768)) && ok
+          match step s1 (.responseChunk 1 secondHalf false) with
+          | .error error =>
+              ok := (← failRow "H2S1 pending bound: second half reaches exactly the bound"
+                (reprStr error)) && ok
+          | .ok (s2, a2) =>
+              ok := (← checkFramesEq "H2S1 pending bound: reaching the bound emits no DATA action"
+                (#[] : Array Codec.Frame) (dataFrames a2)) && ok
+              ok := (← checkResponseAccessors "H2S1 pending bound: at exactly the bound"
+                s2 1 bound 0) && ok
+              -- One octet beyond the bound is refused as a typed local event refusal.
+              let overOne := responseBytesOfSize 1 3
+              let refused := step s2 (.responseChunk 1 overOne false)
+              ok := (← checkInvalidEventRefusal
+                "H2S1 pending bound: one octet beyond the bound is refused as .invalidEvent"
+                refused) && ok
+              ok := (← checkResponseAccessors
+                "H2S1 pending bound: the refused chunk is not buffered and the bound stays full"
+                s2 1 bound 0) && ok
+      -- An over-bound first chunk from an empty pending buffer is refused, not buffered.
+      let overFirst := responseBytesOfSize (bound + 1) 4
+      let refusedFirst := step ready (.responseChunk 1 overFirst false)
+      ok := (← checkInvalidEventRefusal
+        "H2S1 pending bound: an over-bound first chunk is refused as .invalidEvent"
+        refusedFirst) && ok
+      ok := (← checkResponseAccessors
+        "H2S1 pending bound: the refused first chunk leaves pending at zero"
+        ready 1 0 bound) && ok
+      -- A partial fill accepted, then the exact remainder accepted to reach the bound.
+      let partialChunk := responseBytesOfSize 100 5
+      match step ready (.responseChunk 1 partialChunk false) with
+      | .error error =>
+          ok := (← failRow "H2S1 pending bound: an in-bound partial chunk is accepted"
+            (reprStr error)) && ok
+      | .ok (s3, _) =>
+          ok := (← checkResponseAccessors "H2S1 pending bound: partial fill accessors"
+            s3 1 100 (bound - 100)) && ok
+          let remainder := responseBytesOfSize (bound - 100) 6
+          match step s3 (.responseChunk 1 remainder false) with
+          | .error error =>
+              ok := (← failRow "H2S1 pending bound: the remainder to the bound is accepted"
+                (reprStr error)) && ok
+          | .ok (s4, _) =>
+              ok := (← checkResponseAccessors "H2S1 pending bound: exact remainder reaches the bound"
+                s4 1 bound 0) && ok
+              let refusedAgain := step s4 (.responseChunk 1 (responseBytesOfSize 1 7) false)
+              ok := (← checkInvalidEventRefusal
+                "H2S1 pending bound: another chunk after the exact remainder is refused as .invalidEvent"
+                refusedAgain) && ok
+      -- Existing send-window remainder is reflected by the accessors, and retirement reports 0.
+      let creditWindow : ClientSettings := { initialWindowSize := 4 }
+      match readyForResponse creditWindow with
+      | .error error =>
+          ok := (← failRow "H2S1 pending bound: windowed response stream is ready"
+            (reprStr error)) && ok
+      | .ok windowReady =>
+          let body := "abcdef".toUTF8
+          match step windowReady (.responseChunk 1 body true) with
+          | .error error =>
+              ok := (← failRow "H2S1 pending bound: windowed response chunk is accepted"
+                (reprStr error)) && ok
+          | .ok (w1, _) =>
+              let firstLen := min body.size 4
+              let remainder := body.size - firstLen
+              ok := (← checkResponseAccessors
+                "H2S1 pending bound: accessors report the buffered remainder above the window"
+                w1 1 remainder (bound - remainder)) && ok
+              match step w1 (.frame (windowUpdateFrame 1 1)) with
+              | .error error =>
+                  ok := (← failRow "H2S1 pending bound: WINDOW_UPDATE is accepted"
+                    (reprStr error)) && ok
+              | .ok (w2, _) =>
+                  ok := (← checkResponseAccessors
+                    "H2S1 pending bound: accessors shrink after a WINDOW_UPDATE drains one octet"
+                    w2 1 (remainder - 1) (bound - (remainder - 1))) && ok
+                  match step w2 (.frame (windowUpdateFrame 1 1)) with
+                  | .error error =>
+                      ok := (← failRow "H2S1 pending bound: final WINDOW_UPDATE is accepted"
+                        (reprStr error)) && ok
+                  | .ok (w3, _) =>
+                      ok := (← checkResponseAccessors
+                        "H2S1 pending bound: a completed retired stream reports pending and credit 0"
+                        w3 1 0 0) && ok
+      -- A reset stream reports pending and credit 0.
+      match step ready (.frame (rstStreamFrame 1 8)) with
+      | .error error =>
+          ok := (← failRow "H2S1 pending bound: RST_STREAM retires the stream"
+            (reprStr error)) && ok
+      | .ok (retired, _) =>
+          ok := (← checkResponseAccessors
+            "H2S1 pending bound: a reset retired stream reports pending and credit 0"
+            retired 1 0 0) && ok
+      pure ok
+
 def responseWindowPartialCase : IO Bool := do
   let credit := 4
   let client : ClientSettings := { initialWindowSize := credit }
@@ -921,6 +1101,7 @@ def main : IO UInt32 := do
   ok := (← failAllOutcomesCase) && ok
   ok := (← responseWindowPartialCase) && ok
   ok := (← responseEmptyFinalCase) && ok
+  ok := (← responsePendingBoundCase) && ok
   if ok then do
     IO.println "H2S1 pure server connection core contract: all assertions passed"
     pure 0
