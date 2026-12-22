@@ -54,7 +54,20 @@
   the peer's `INITIAL_WINDOW_SIZE`-seeded stream send window and the connection send window, capped
   by the peer's `MAX_FRAME_SIZE`; bytes beyond available credit stay buffered until a later
   `WINDOW_UPDATE` or SETTINGS change grants credit, and `END_STREAM` is placed on the final DATA
-  frame (or an empty DATA frame for a body that ends with no further bytes). A peer `WINDOW_UPDATE`
+  frame (or an empty DATA frame for a body that ends with no further bytes). A response that ends
+  with trailing headers instead frames its body DATA without `END_STREAM` and emits a trailing
+  HEADERS block carrying `END_STREAM` once every buffered body octet has drained under the stream
+  and connection send windows, split into HEADERS plus CONTINUATION frames past the peer's
+  `SETTINGS_MAX_FRAME_SIZE`, with the regular trailer fields lowercased and no pseudo-header or
+  connection-specific field. Response trailers are accepted only after the response head and
+  before local close or a final body chunk; a pseudo-header field, a connection-specific field,
+  trailers before the response head, trailers after local close or a final piece, and a duplicate
+  trailers block are refused as a local `.invalidEvent`. The buffered unsent
+  response body of one stream is bounded by `maxResponsePendingBytes`: a response chunk whose
+  addition would leave that stream's pending octets above the bound is refused as a local
+  `.invalidEvent`, while a chunk that leaves it at or below the bound is accepted. `State` exposes
+  `responsePendingBytes` and `responseCredit` so a driver can grant bounded response credit and
+  wait for send-window or buffering drain to release it. A peer `WINDOW_UPDATE`
   credits the connection or one stream, and a SETTINGS `INITIAL_WINDOW_SIZE` change adjusts every
   active stream's send window by the difference; a delta that would take an active stream's send
   window above 2^31 - 1 is the same connection-level `ProtocolError.flowControl` refusal the
@@ -471,6 +484,20 @@ def encodeResponseHead (status : Http.Status) (headers : Array Http.Header) : By
   (Codec.Hpack.encodeHeaderList (pseudo ++ regular)
     Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
 
+/-- Encode a response trailers block: the regular fields with their names lowercased, preserving
+field values and order, with no `:status` pseudo-header and no connection-specific field. The
+block uses the without-indexing representation against the static table and does not mutate a
+dynamic table, matching `encodeResponseHead`. -/
+def encodeResponseTrailers (trailers : Array Http.Header) : ByteArray :=
+  let regular := trailers.filterMap fun header =>
+    let name := Codec.Bytes.asciiLowerBytes header.name
+    if Codec.Bytes.startsWithByte name 0x3A || responseConnectionSpecific name then
+      none
+    else
+      some (⟨name, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
+  (Codec.Hpack.encodeHeaderList regular
+    Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
+
 /-- Split a header block into a HEADERS frame and CONTINUATION frames, each payload at most
 `maxFrameSize` octets. `END_STREAM` is set on the HEADERS frame only, and `END_HEADERS` on the
 frame that carries the block's last octets. -/
@@ -506,6 +533,9 @@ inductive Event where
       (endStream : Bool)
   /-- One response body piece from the handler, with whether it is the final piece. -/
   | responseChunk (streamId : UInt32) (piece : ByteArray) (last : Bool)
+  /-- The handler's response trailers: after the response head and before any body-end framing,
+  they end the response with a trailing HEADERS block once buffered body DATA has drained. -/
+  | responseTrailers (streamId : UInt32) (trailers : Array Http.Header)
   /-- The handler consumed `octets` of the stream's delivered request body; response-flow-control
   and request-stream receive credit may now be returned. -/
   | bodyConsumed (streamId : UInt32) (octets : Nat)
@@ -535,6 +565,12 @@ the fragment count; the primary bound on the fragmented block's accumulated payl
 `maxHeaderListSize`, refused at assembly as `HpackError.headerListTooLarge`. -/
 def maxHeaderBlockFrames : Nat := 1024
 
+/-- The most response body octets one stream may have buffered and unsent at once. A response
+body piece whose addition would leave the stream's unsent pending bytes above this bound is
+refused as a local `.invalidEvent`; at or below the bound it is accepted and buffered as the
+stream's send window allows. -/
+def maxResponsePendingBytes : Nat := 65536
+
 /-- The unsent response body bytes, mirroring the client core's upload buffer: `pending` holds
 buffered bytes, `offset` skips the already-framed prefix, and `complete` is set once the final
 piece has arrived. -/
@@ -542,6 +578,9 @@ private structure ResponseBody where
   pending : ByteArray := ByteArray.empty
   offset : Nat := 0
   complete : Bool := false
+  /-- The response's trailing headers, once a trailers event arrived. Their presence makes the
+  stream's post-body framing a trailing HEADERS block instead of an empty final DATA frame. -/
+  trailers : Option (Array Http.Header) := none
 
 /-- One active request stream's server-side protocol state. -/
 private structure StreamState where
@@ -679,6 +718,26 @@ def State.unconsumedBodyOctets (state : State) (id : UInt32) : Nat :=
   | some stream => stream.unconsumed
   | none => 0
 
+/-- The response body octets buffered for stream `id` and not yet framed into DATA: the unsent
+remainder of its pending response body, `0` when the stream has no buffered body or has retired.
+A stream with some pending octets is bounded by `maxResponsePendingBytes`. -/
+def State.responsePendingBytes (state : State) (id : UInt32) : Nat :=
+  match findStream? state.streams id with
+  | some stream =>
+    match stream.responseBody with
+    | some body => body.pending.size - body.offset
+    | none => 0
+  | none => 0
+
+/-- The remaining response pending budget for stream `id`: `maxResponsePendingBytes` minus its
+current `responsePendingBytes`, saturating at `0` when the stream already holds the bound. A
+retired or otherwise inactive stream reports `0`, so a driver that computes a grant only for an
+active stream sees no credit for one that has ended. -/
+def State.responseCredit (state : State) (id : UInt32) : Nat :=
+  match findStream? state.streams id with
+  | some _ => maxResponsePendingBytes - state.responsePendingBytes id
+  | none => 0
+
 /-- Whether `id` names a client stream this connection opened and has since retired: a nonzero odd
 identifier at most the highest identifier it has opened. The first use of a higher stream
 identifier implicitly closes every lower idle client stream (RFC 9113 §5.1.1), so this recognizes
@@ -790,14 +849,22 @@ private def drainResponseStep (state : State) (id : UInt32) (fuel : Nat) :
           let remaining := body.pending.size - body.offset
           if remaining == 0 then
             if body.complete then
-              let frame : Codec.Frame :=
-                { frameType := .data
-                  flags := Codec.Flags.endStream
-                  streamId := id
-                  payload := ByteArray.empty }
-              let stream := { stream with responseBody := none, localClosed := true }
-              let (final, retire) := finishLocalClose state id stream
-              (final, #[Action.writeFrame frame] ++ retire)
+              match body.trailers with
+              | some trailers =>
+                let block := encodeResponseTrailers trailers
+                let frames := responseHeaderFrames id block true state.clientMaxFrameSize
+                let stream := { stream with responseBody := none, localClosed := true }
+                let (final, retire) := finishLocalClose state id stream
+                (final, frames.map Action.writeFrame ++ retire)
+              | none =>
+                let frame : Codec.Frame :=
+                  { frameType := .data
+                    flags := Codec.Flags.endStream
+                    streamId := id
+                    payload := ByteArray.empty }
+                let stream := { stream with responseBody := none, localClosed := true }
+                let (final, retire) := finishLocalClose state id stream
+                (final, #[Action.writeFrame frame] ++ retire)
             else
               (state, #[])
           else
@@ -806,7 +873,7 @@ private def drainResponseStep (state : State) (id : UInt32) (fuel : Nat) :
               (state, #[])
             else
               let chunk := min remaining (Int.toNat available)
-              let last := body.complete && chunk == remaining
+              let last := body.complete && body.trailers.isNone && chunk == remaining
               let payload := body.pending.extract body.offset (body.offset + chunk)
               let frame : Codec.Frame :=
                 { frameType := .data
@@ -1304,11 +1371,15 @@ private def handleResponseChunk (state : State) (id : UInt32) (piece : ByteArray
       throw (.invalidEvent
         s!"stream {id} received a response body piece after its response ended")
     else
+      let pending := state.responsePendingBytes id
       match stream.responseBody with
       | some body =>
         if body.complete then
           throw (.invalidEvent
             s!"stream {id} received a response body piece after the final piece")
+        else if pending + piece.size > maxResponsePendingBytes then
+          throw (.invalidEvent
+            s!"stream {id} response body piece of {piece.size} octets would leave {pending + piece.size} octets pending, above the {maxResponsePendingBytes}-octet bound")
         else
           let body := appendResponseBody body piece last
           let stream := { stream with responseBody := some body }
@@ -1317,7 +1388,73 @@ private def handleResponseChunk (state : State) (id : UInt32) (piece : ByteArray
           let (final, actions) := drainResponses state [id]
           pure (final, actions)
       | none =>
-        let body := appendResponseBody {} piece last
+        if pending + piece.size > maxResponsePendingBytes then
+          throw (.invalidEvent
+            s!"stream {id} response body piece of {piece.size} octets would leave {pending + piece.size} octets pending, above the {maxResponsePendingBytes}-octet bound")
+        else
+          let body := appendResponseBody {} piece last
+          let stream := { stream with responseBody := some body }
+          let state :=
+            { state with streams := updateStream state.streams id (fun _ => stream) }
+          let (final, actions) := drainResponses state [id]
+          pure (final, actions)
+
+/-- Check one response trailers block against HTTP/2's trailer field rules: a pseudo-header field
+(any name starting `:`) and a connection-specific field (`connection`, `keep-alive`,
+`proxy-connection`, `transfer-encoding`, `upgrade`, `te`) are refused as a local `.invalidEvent`.
+Names are compared after ASCII lowercasing so an uppercase spelling cannot slip past. -/
+private def validateResponseTrailers (id : UInt32) (trailers : Array Http.Header) :
+    Except ServerError Unit := do
+  for header in trailers do
+    let name := Codec.Bytes.storedOctets header.name
+    let lowered := Codec.Bytes.asciiLowerBytes header.name
+    if Codec.Bytes.startsWithByte name 0x3A then
+      throw (.invalidEvent
+        s!"stream {id} response trailers carried pseudo-header field {header.name}")
+    else if responseConnectionSpecific lowered then
+      throw (.invalidEvent
+        s!"stream {id} response trailers carried connection-specific field {header.name}")
+
+/-- Handle a handler's response trailers: validate that the response head has been sent, the
+stream is not locally closed, no final body piece has already completed the body, and no trailers
+block arrived before; check every field; then mark the body complete with the trailers and emit
+the trailing HEADERS block (with `END_HEADERS` and `END_STREAM`, split into CONTINUATION frames by
+the peer's maximum frame size) once any buffered body DATA has drained under flow control. An
+empty body whose head was sent without `END_STREAM` is accepted, and under a zero send window the
+trailing HEADERS block stays pending until a later window credit drains the body DATA. -/
+private def handleResponseTrailers (state : State) (id : UInt32)
+    (trailers : Array Http.Header) : Except ServerError (State × Array Action) := do
+  match findStream? state.streams id with
+  | none => pure (state, #[])
+  | some stream =>
+    if !stream.responseStarted then
+      throw (.invalidEvent
+        s!"stream {id} received response trailers before its response head")
+    else if stream.localClosed then
+      throw (.invalidEvent
+        s!"stream {id} received response trailers after its response ended")
+    else
+      match stream.responseBody with
+      | some body =>
+        if body.trailers.isSome then
+          throw (.invalidEvent
+            s!"stream {id} received response trailers more than once")
+        else if body.complete then
+          throw (.invalidEvent
+            s!"stream {id} received response trailers after the final response body piece")
+        else do
+          validateResponseTrailers id trailers
+          let body := { body with complete := true, trailers := some trailers }
+          let stream := { stream with responseBody := some body }
+          let state :=
+            { state with streams := updateStream state.streams id (fun _ => stream) }
+          let (final, actions) := drainResponses state [id]
+          pure (final, actions)
+      | none => do
+        validateResponseTrailers id trailers
+        let body : ResponseBody :=
+          { pending := ByteArray.empty, offset := 0, complete := true,
+            trailers := some trailers }
         let stream := { stream with responseBody := some body }
         let state :=
           { state with streams := updateStream state.streams id (fun _ => stream) }
@@ -1366,6 +1503,8 @@ def step (state : State) (event : Event) :
     handleResponseHead state id status headers endStream
   | .responseChunk id piece last =>
     handleResponseChunk state id piece last
+  | .responseTrailers id trailers =>
+    handleResponseTrailers state id trailers
   | .bodyConsumed id octets =>
     handleBodyConsumed state id octets
 

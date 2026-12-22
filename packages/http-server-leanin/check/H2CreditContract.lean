@@ -27,8 +27,17 @@
   A bodyless sibling completes through the direct worker outside the bodyful mailbox while the
   bodyful stream's credit stays withheld, then releases its exact request credit after the gate.
 
+  The same file also drives the response-credit route rows over both `.inline` and `.mailbox`
+  dispatch: H2K2 zero-window pending bound and backpressure (zero peer window, 12x8192-octet
+  counting source, HEADERS only, exactly 8 pulls/65536 octets at the snapshot, then stream and
+  connection WINDOW_UPDATE release the full 98304-octet body and resume pulls to completion);
+  H2K3 reset during the credit wait (RST_STREAM stops at 8 pulls, later WINDOW_UPDATE still
+  pulls nothing, sibling completes); H2K4 read-control stop during the credit wait (typed
+  read-stopped stream and connection failure, no later pull or DATA); and H2K5 normal-window
+  control (uniform HEADERS, non-final body DATA, empty final DATA framing).
+
   Run from the repository root:
-    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-credit-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-credit-contract'
+    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-credit-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h2-credit-contract'
 -/
 import Http.H2
 import Http.Server
@@ -632,7 +641,7 @@ def bodylessK1Child : IO Bool := do
     | "" => pure false
     | path => do
         let ok ← checkStageCounts
-          "H2K1 bodyless-sibling-bodyful-credit-withheld: stage crossing counts for request=1" path 1 4 3
+          "H2K1 bodyless-sibling-bodyful-credit-withheld: stage crossing counts for request=1" path 1 4 5
         removeStageDump path
         pure ok
   pure (armOk && stageOk)
@@ -645,6 +654,559 @@ def runStageChild (rowId : String) : IO Bool := do
         "the H2_STAGE_CHILD_ROW value names no bodyless row"
       pure false
 
+/-! ## Slice 3 route rows — zero-window pending bound, reset/stop, normal control -/
+
+structure PullLog where
+  state : Std.Mutex (Nat × Array String)
+  cv : Std.Condvar
+
+def PullLog.new : IO PullLog := do
+  let state ← Std.Mutex.new (0, (#[] : Array String))
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def PullLog.record (log : PullLog) (entry : String) (isPull : Bool) : IO Unit :=
+  log.state.atomically do
+    match ← get with
+    | (count, entries) =>
+      set (if isPull then count + 1 else count, entries.push entry)
+      log.cv.notifyAll
+
+def PullLog.snapshot (log : PullLog) : IO (Array String) :=
+  log.state.atomically do
+    match ← get with
+    | (_, entries) => pure entries
+
+def PullLog.waitAtLeast (log : PullLog) (n : Nat) : IO Unit :=
+  log.state.atomicallyOnce log.cv
+    (pred := do
+      match ← get with
+      | (count, _) => return count >= n)
+    (k := do pure ())
+
+def scriptedPiecesSource (pieces : Array ByteArray) (length : Option Nat)
+    (log : PullLog) : Http.BodySource :=
+  { length := length
+    openReader := do
+      log.record "open" false
+      let index ← IO.mkRef 0
+      let ended ← IO.mkRef false
+      pure { next := do
+        let current ← index.get
+        if current < pieces.size then do
+          index.set (current + 1)
+          let piece := pieces[current]!
+          log.record s!"piece:{piece.size}" true
+          pure (.piece piece)
+        else do
+          let already ← ended.modifyGet fun done => (done, true)
+          if !already then log.record "end" false
+          pure .end } }
+
+def responsePieces (count size seed : Nat) : Array ByteArray :=
+  (Array.range count).map fun index => bytesOfSize size (seed + index * 17)
+
+def concatPieces (pieces : Array ByteArray) : ByteArray :=
+  pieces.foldl (fun acc piece => acc ++ piece) ByteArray.empty
+
+def zeroWindowSettings : Array Http.H2.Codec.Settings.Setting :=
+  #[{ id := .enablePush, value := 0 },
+    { id := .initialWindowSize, value := 0 }]
+
+def contractHeaderPairs : Array (String × String) :=
+  #[("x-contract", "h2-credit")]
+
+def buildContractHeaders : IO (Array Http.Header) := do
+  let mut headers : Array Http.Header := #[]
+  for pair in contractHeaderPairs do
+    match Http.Header.of? pair.1 pair.2 with
+    | .ok header => headers := headers.push header
+    | .error error =>
+        throw (IO.userError s!"the check header pair was refused: {reprStr error}")
+  pure headers
+
+def contractResponse (headers : Array Http.Header) (log : PullLog)
+    (pieceCount pieceSize seed : Nat) : Http.Server.Response :=
+  let pieces := responsePieces pieceCount pieceSize seed
+  { status := { code := 200 }, headers := headers,
+    body := some (scriptedPiecesSource pieces (some (pieceCount * pieceSize)) log) }
+
+def resetPath : String := "/reset"
+def controlPath : String := "/control"
+
+def creditBoundHandler (headers : Array Http.Header) (log : PullLog) :
+    H2StreamingHandler Unit :=
+  fun _ request => do
+    if request.head.path == resetPath then
+      pure (contractResponse headers log 12 8192 3)
+    else if request.head.path == controlPath then
+      pure (contractResponse headers log 1 200 9)
+    else
+      pure { status := { code := 204 }, headers := #[], body := none }
+
+def resetSpec : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.credit-bound",
+    path := resetPath }
+
+def resetSiblingSpec : RequestSpec :=
+  { streamId := 3, method := "GET", scheme := "http", authority := "h2.credit-bound",
+    path := "/sibling" }
+
+def controlSpec : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.credit-bound",
+    path := controlPath }
+
+def pingFrame : Frame :=
+  { frameType := .ping, flags := Http.H2.Codec.Flags.none, streamId := 0,
+    payload := ByteArray.mk #[0, 1, 2, 3, 4, 5, 6, 7] }
+
+def isPingAck (frame : Frame) : Bool :=
+  frame.frameType == .ping
+    && Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.ack
+
+partial def awaitPingAck (peer : PeerClient) :
+    LeanIn.Task.EAsync IO.Error Frame := do
+  let frame ← peer.nextFrame
+  if isPingAck frame then pure frame else awaitPingAck peer
+
+partial def readResponseFrom (peer : PeerClient) (streamId : UInt32)
+    (build : ResponseBuild) : LeanIn.Task.EAsync IO.Error WireResponse := do
+  if build.complete then
+    pure { status := build.status, fields := build.fields, body := build.body,
+           trailers := build.trailers }
+  else
+    match ← PeerClient.nextFrame? peer with
+    | none => throw (.userError "the server closed before the stream response completed")
+    | some frame =>
+        if frame.streamId == streamId then
+          match feedFrameToResponse build frame with
+          | .error message => throw (.userError message)
+          | .ok next => readResponseFrom peer streamId next
+        else
+          readResponseFrom peer streamId build
+
+partial def collectFramesUntilClose (peer : PeerClient) :
+    LeanIn.Task.EAsync IO.Error (Array Frame × ByteArray) := do
+  match ← PeerClient.nextFrame? peer with
+  | some _ => collectFramesUntilClose peer
+  | none => do
+      let leftover ← eio peer.buffer.get
+      let frames ← eio peer.log.get
+      pure (frames, leftover)
+
+def newReadStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← LeanIn.Task.Cancel.new
+  pure { cell := cell, token := token }
+
+def fireReadStop (stop : LeanIn.Task.Task Unit) : IO Unit :=
+  LeanIn.Task.Cancel.cancel stop.token
+
+def stopFailureDetail : String :=
+  reprStr ((Http.H2.Server.ServerError.transport
+    (Http.H2.TransportError.readFailed "the HTTP/2 connection read was stopped")) :
+    Http.H2.Server.ServerError)
+
+def hasEndStreamFlag (frame : Frame) : Bool :=
+  Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream
+
+def responseFramesFor (frames : Array Frame) (streamId : UInt32) : Array Frame :=
+  let streamOwn := streamFramesFor frames streamId
+  streamOwn.filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .continuation
+      || frame.frameType == .data
+
+def dataFramesFor (frames : Array Frame) (streamId : UInt32) : Array Frame :=
+  (responseFramesFor frames streamId).filter fun frame => frame.frameType == .data
+
+def responseDataBytesFor (frames : Array Frame) (streamId : UInt32) : ByteArray :=
+  let dataFrames := dataFramesFor frames streamId
+  dataFrames.foldl (fun acc frame => acc ++ frame.payload) ByteArray.empty
+
+def checkHeadersOnlyZeroWindow (label : String) (frames : Array Frame)
+    (streamId : UInt32) : IO Bool := do
+  let streamOwn := streamFramesFor frames streamId
+  let mut ok := true
+  ok := (← checkTrue s!"{label}: the stream carries at least one response frame"
+    (!streamOwn.isEmpty)) && ok
+  ok := (← checkTrue s!"{label}: every stream frame is HEADERS or CONTINUATION"
+    (streamOwn.all fun frame =>
+      frame.frameType == .headers || frame.frameType == .continuation)) && ok
+  ok := (← checkTrue s!"{label}: no stream frame carries END_STREAM"
+    (streamOwn.all fun frame => !hasEndStreamFlag frame)) && ok
+  ok := (← checkEq s!"{label}: the stream writes no DATA frame under the zero window"
+    0 (dataFramesFor frames streamId).size) && ok
+  pure ok
+
+def checkUniformResponseFraming (label : String) (frames : Array Frame)
+    (streamId : UInt32) (expectedBody : ByteArray) : IO Bool := do
+  let responseFrames := responseFramesFor frames streamId
+  let dataFrames := responseFrames.filter fun frame => frame.frameType == .data
+  let headerFrames := responseFrames.filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .continuation
+  let mut ok := true
+  let startsWithHeaders :=
+    match responseFrames[0]? with
+    | some frame => frame.frameType == .headers
+    | none => false
+  ok := (← checkTrue s!"{label}: response starts with HEADERS frames"
+    (!headerFrames.isEmpty && startsWithHeaders)) && ok
+  ok := (← checkTrue s!"{label}: response HEADERS carry no END_STREAM"
+    (headerFrames.all fun frame => !hasEndStreamFlag frame)) && ok
+  ok := (← checkEqBytes s!"{label}: concatenated DATA payload matches the constructed body"
+    expectedBody (responseDataBytesFor frames streamId)) && ok
+  let endStreamData := dataFrames.filter fun frame => hasEndStreamFlag frame
+  ok := (← checkEq s!"{label}: exactly one DATA frame carries END_STREAM"
+    1 endStreamData.size) && ok
+  let finalFrame? := dataFrames.toList.getLast?
+  let finalIsEmptyEndStream :=
+    match finalFrame? with
+    | some frame => frame.payload.isEmpty && hasEndStreamFlag frame
+    | none => false
+  ok := (← checkTrue
+    s!"{label}: the final DATA frame is empty and carries END_STREAM"
+    finalIsEmptyEndStream) && ok
+  let earlierData :=
+    if dataFrames.isEmpty then (#[] : Array Frame)
+    else dataFrames.extract 0 (dataFrames.size - 1)
+  ok := (← checkTrue
+    s!"{label}: every earlier DATA frame is non-empty and non-final"
+    (earlierData.all fun frame => !frame.payload.isEmpty && !hasEndStreamFlag frame)) && ok
+  pure ok
+
+def checkFrameArraysEq (label : String) (expected actual : Array Frame) : IO Bool :=
+  if expected == actual then do
+    reportPass label
+    pure true
+  else do
+    reportFailure label s!"expected {describeFrames expected}, got {describeFrames actual}"
+    pure false
+
+def expectedResponseHeadFrame (streamId : UInt32) (status : Http.Status)
+    (headers : Array Http.Header) (endStream : Bool := false) : Frame :=
+  let flags :=
+    if endStream then
+      Http.H2.Codec.Flags.union Http.H2.Codec.Flags.endHeaders Http.H2.Codec.Flags.endStream
+    else Http.H2.Codec.Flags.endHeaders
+  { frameType := .headers, flags := flags, streamId := streamId,
+    payload := Http.H2.Server.encodeResponseHead status headers }
+
+structure BoundObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  framesBeforeUpdate : Array Frame
+  sourceLogBefore : Array String
+  response : WireResponse
+  allFrames : Array Frame
+  sourceLogAfter : Array String
+
+def zeroWindowBoundClient (log : PullLog) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error BoundObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake zeroWindowSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[resetSpec.frame true]
+  let head ← peer.nextFrame
+  eio (log.waitAtLeast 8)
+  peer.sendFrames #[pingFrame]
+  let _ack ← awaitPingAck peer
+  let sourceLogBefore ← eio (log.snapshot)
+  let framesBeforeUpdate ← eio peer.log.get
+  let build ← match feedFrameToResponse ({} : ResponseBuild) head with
+    | .ok build => pure build
+    | .error message => throw (.userError message)
+  peer.sendFrames #[windowUpdateFrame 1 131072, windowUpdateFrame 0 131072]
+  let response ← readResponseFrom peer 1 build
+  let allFrames ← eio peer.log.get
+  let sourceLogAfter ← eio (log.snapshot)
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      framesBeforeUpdate := framesBeforeUpdate, sourceLogBefore := sourceLogBefore,
+      response := response, allFrames := allFrames, sourceLogAfter := sourceLogAfter }
+
+structure ResetObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  framesBeforeReset : Array Frame
+  sourceLogBefore : Array String
+  siblingResponse : WireResponse
+  framesAfterReset : Array Frame
+  sourceLogAfter : Array String
+
+def zeroWindowResetClient (log : PullLog) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ResetObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake zeroWindowSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[resetSpec.frame true]
+  let _head ← peer.nextFrame
+  eio (log.waitAtLeast 8)
+  peer.sendFrames #[pingFrame]
+  let _ack ← awaitPingAck peer
+  let sourceLogBefore ← eio (log.snapshot)
+  let framesBeforeReset ← eio peer.log.get
+  let indexBeforeReset ← PeerClient.logSize peer
+  peer.sendFrames #[rstStreamFrame 1 8, resetSiblingSpec.frame true]
+  let siblingResponse ← readResponse peer resetSiblingSpec.streamId
+  peer.sendFrames #[windowUpdateFrame 1 131072, windowUpdateFrame 0 131072, pingFrame]
+  let _barrier ← awaitPingAck peer
+  let framesAfterReset ← peer.framesSentSince indexBeforeReset
+  let sourceLogAfter ← eio (log.snapshot)
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      framesBeforeReset := framesBeforeReset, sourceLogBefore := sourceLogBefore,
+      siblingResponse := siblingResponse, framesAfterReset := framesAfterReset,
+      sourceLogAfter := sourceLogAfter }
+
+structure StopObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  framesBeforeStop : Array Frame
+  sourceLogBefore : Array String
+  framesAfterStop : Array Frame
+  leftover : ByteArray
+  sourceLogAfter : Array String
+
+def zeroWindowStopClient (stop : LeanIn.Task.Task Unit) (log : PullLog) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error StopObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake zeroWindowSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[resetSpec.frame true]
+  let _head ← peer.nextFrame
+  eio (log.waitAtLeast 8)
+  peer.sendFrames #[pingFrame]
+  let _ack ← awaitPingAck peer
+  let sourceLogBefore ← eio (log.snapshot)
+  let framesBeforeStop ← eio peer.log.get
+  let indexBeforeStop ← PeerClient.logSize peer
+  eio (fireReadStop stop)
+  let (_, leftover) ← collectFramesUntilClose peer
+  let framesAfterStop ← peer.framesSentSince indexBeforeStop
+  let sourceLogAfter ← eio (log.snapshot)
+  try PeerClient.close peer catch _error => pure ()
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      framesBeforeStop := framesBeforeStop, sourceLogBefore := sourceLogBefore,
+      framesAfterStop := framesAfterStop, leftover := leftover,
+      sourceLogAfter := sourceLogAfter }
+
+structure ControlObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  response : WireResponse
+  frames : Array Frame
+  sourceLog : Array String
+
+def controlClient (log : PullLog) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ControlObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[controlSpec.frame true]
+  let response ← readResponse peer controlSpec.streamId
+  let frames ← eio peer.log.get
+  let sourceLog ← eio (log.snapshot)
+  peer.close
+  pure
+    { firstFrame := firstFrame, secondFrame := secondFrame,
+      response := response, frames := frames, sourceLog := sourceLog }
+
+def dispatchLabel (dispatch : H2Dispatch) : String :=
+  match dispatch with
+  | .inline => "inline"
+  | .mailbox => "mailbox"
+
+def runBoundRow (dispatch : H2Dispatch) : IO Bool := do
+  let label := s!"H2K2 response-zero-window-pending-bound ({dispatchLabel dispatch})"
+  let headers ← buildContractHeaders
+  let log ← PullLog.new
+  let expectedBody := concatPieces (responsePieces 12 8192 3)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2Route 1 (creditBoundHandler headers log) options
+      (zeroWindowBoundClient log) with
+  | .error error => do
+      reportFailure s!"{label}: the route and client complete" (toString error)
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        s!"{label}: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        s!"{label}: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      ok := (← checkHeadersOnlyZeroWindow
+        s!"{label}: while the stream window is zero" observed.framesBeforeUpdate 1) && ok
+      let expectedSnapshot : Array String :=
+        #["open"] ++ Array.replicate 8 "piece:8192"
+      ok := (← checkEq
+        s!"{label}: the source log at the snapshot has only open and 8 pieces (65536 bytes, no 9th pull or end)"
+        expectedSnapshot observed.sourceLogBefore) && ok
+      ok := (← checkStatus s!"{label}: completed response status" 200 observed.response) && ok
+      ok := (← checkEq
+        s!"{label}: completed response regular fields match the constructed headers"
+        contractHeaderPairs observed.response.fields) && ok
+      ok := (← checkBody s!"{label}: completed response body equals the 12 concatenated pieces"
+        expectedBody observed.response) && ok
+      ok := (← checkUniformResponseFraming
+        s!"{label}: completed response framing" observed.allFrames 1 expectedBody) && ok
+      let expectedCompletedLog : Array String :=
+        #["open"] ++ Array.replicate 12 "piece:8192" ++ #["end"]
+      ok := (← checkEq
+        s!"{label}: WINDOW_UPDATE releases credit and resumes pulls to the completed source log"
+        expectedCompletedLog observed.sourceLogAfter) && ok
+      pure ok
+
+def runResetRow (dispatch : H2Dispatch) : IO Bool := do
+  let label := s!"H2K3 response-zero-window-reset-during-credit-wait ({dispatchLabel dispatch})"
+  let headers ← buildContractHeaders
+  let log ← PullLog.new
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2Route 1 (creditBoundHandler headers log) options
+      (zeroWindowResetClient log) with
+  | .error error => do
+      reportFailure s!"{label}: the route and client complete" (toString error)
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        s!"{label}: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        s!"{label}: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      ok := (← checkHeadersOnlyZeroWindow
+        s!"{label}: while the stream window is zero and the pump waits for credit"
+        observed.framesBeforeReset 1) && ok
+      let expectedSnapshot : Array String :=
+        #["open"] ++ Array.replicate 8 "piece:8192"
+      ok := (← checkEq
+        s!"{label}: the source log before reset has only open and 8 pieces"
+        expectedSnapshot observed.sourceLogBefore) && ok
+      ok := (← checkStatus
+        s!"{label}: sibling stream 3 completes after the reset" 204 observed.siblingResponse) && ok
+      ok := (← checkEq
+        s!"{label}: no response frame for the reset stream after RST_STREAM"
+        0 (streamFramesFor observed.framesAfterReset 1).size) && ok
+      ok := (← checkEq
+        s!"{label}: no DATA frame is written anywhere after the reset stream is retired"
+        0 ((observed.framesAfterReset.filter fun frame =>
+          frame.frameType == .data).size)) && ok
+      ok := (← checkEq
+        s!"{label}: a later WINDOW_UPDATE for the reset stream still causes no further source pull"
+        expectedSnapshot observed.sourceLogAfter) && ok
+      ok := (← checkEq
+        s!"{label}: the source log after reset equals the pre-reset snapshot"
+        observed.sourceLogBefore observed.sourceLogAfter) && ok
+      pure ok
+
+def runStopRow (dispatch : H2Dispatch) : IO Bool := do
+  let label := s!"H2K4 response-zero-window-stop-during-credit-wait ({dispatchLabel dispatch})"
+  let headers ← buildContractHeaders
+  let log ← PullLog.new
+  let stop ← newReadStop
+  let failures ← Std.Mutex.new (#[] : Array FailureObservation)
+  let options : HttpServerLeanin.H2Options :=
+    { dispatch := dispatch, readControls := { stop? := some stop } }
+  match ← withH2RouteObservingFailures 1 (creditBoundHandler headers log) failures options
+      (zeroWindowStopClient stop log) with
+  | .error error => do
+      reportFailure s!"{label}: the route and client complete and close" (toString error)
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        s!"{label}: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        s!"{label}: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      ok := (← checkHeadersOnlyZeroWindow
+        s!"{label}: while the stream window is zero and the pump waits for credit"
+        observed.framesBeforeStop 1) && ok
+      let expectedSnapshot : Array String :=
+        #["open"] ++ Array.replicate 8 "piece:8192"
+      ok := (← checkEq
+        s!"{label}: the source log before stop has only open and 8 pieces"
+        expectedSnapshot observed.sourceLogBefore) && ok
+      ok := (← checkEq
+        s!"{label}: no response frame for the stopped stream after the read-control stop"
+        0 (streamFramesFor observed.framesAfterStop 1).size) && ok
+      ok := (← checkTrue
+        s!"{label}: the wire after stop carries only GOAWAY frames (no HEADERS or DATA)"
+        (observed.framesAfterStop.all fun frame => frame.frameType == .goAway)) && ok
+      ok := (← checkEqBytes
+        s!"{label}: no unread partial frame bytes remain after close"
+        ByteArray.empty observed.leftover) && ok
+      ok := (← checkEq
+        s!"{label}: no source pull occurs after the stop during the credit wait"
+        expectedSnapshot observed.sourceLogAfter) && ok
+      let failuresSnapshot ← snapshotFailures failures
+      let expectedFailures : Array FailureObservation :=
+        #[FailureObservation.stream 1 stopFailureDetail,
+          FailureObservation.connection stopFailureDetail]
+      ok := (← checkEq
+        s!"{label}: the failure register records the active stream and the typed read-stopped connection failure"
+        expectedFailures failuresSnapshot) && ok
+      pure ok
+
+def runControlRow (dispatch : H2Dispatch) : IO Bool := do
+  let label := s!"H2K5 response-normal-window-control ({dispatchLabel dispatch})"
+  let headers ← buildContractHeaders
+  let log ← PullLog.new
+  let expectedBody := bytesOfSize 200 9
+  let expectedHead := expectedResponseHeadFrame 1 { code := 200 } headers false
+  let expectedFrames : Array Frame :=
+    #[expectedHead, dataFrame 1 expectedBody false, dataFrame 1 ByteArray.empty true]
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2Route 1 (creditBoundHandler headers log) options
+      (controlClient log) with
+  | .error error => do
+      reportFailure s!"{label}: the route and client complete" (toString error)
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        s!"{label}: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        s!"{label}: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      ok := (← checkStatus s!"{label}: response status" 200 observed.response) && ok
+      ok := (← checkEq
+        s!"{label}: parsed regular fields match the constructed headers"
+        contractHeaderPairs observed.response.fields) && ok
+      ok := (← checkBody s!"{label}: parsed body equals the constructed 200-octet piece"
+        expectedBody observed.response) && ok
+      ok := (← checkFrameArraysEq
+        s!"{label}: response frames equal HEADERS, non-final body DATA, empty final DATA"
+        expectedFrames (responseFramesFor observed.frames 1)) && ok
+      ok := (← checkEq
+        s!"{label}: the source log is open, one 200-octet piece, end"
+        (#["open", "piece:200", "end"] : Array String) observed.sourceLog) && ok
+      pure ok
+
+def runCreditBoundRows : IO Bool := do
+  let dispatches : Array H2Dispatch := #[.inline, .mailbox]
+  let mut ok := true
+  for dispatch in dispatches do
+    ok := (← runBoundRow dispatch) && ok
+    ok := (← runResetRow dispatch) && ok
+    ok := (← runStopRow dispatch) && ok
+    ok := (← runControlRow dispatch) && ok
+  pure ok
+
 end H2CreditContract
 
 open H2CreditContract
@@ -655,7 +1217,8 @@ def main : IO UInt32 := do
     | none => do
         let existing ← run
         let bodylessSibling ← runBodylessK1
-        pure (existing && bodylessSibling)
+        let boundRows ← runCreditBoundRows
+        pure (existing && bodylessSibling && boundRows)
   if passed then do
     IO.println "H2C2 credit contract: all assertions passed"
     pure 0

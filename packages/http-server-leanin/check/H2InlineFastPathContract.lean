@@ -37,6 +37,12 @@
   the response to completion.
 
   Then:
+    Non-head-only response bodies use one uniform frame shape: each non-empty source piece (or the
+    attested bytes as one piece) is emitted immediately as a non-final DATA frame, zero-sized
+    source pieces produce no DATA frame, and completion writes exactly one empty final DATA frame
+    carrying END_STREAM. Under a zero initial stream send window, unchanged core coalescing
+    releases the buffered completed body as one final DATA frame carrying END_STREAM when
+    WINDOW_UPDATE grants credit. Head-only and bodyless responses write HEADERS with END_STREAM.
     H2FP1 `fast-wire-parity` (serveH2CarrierGroupPinnedStreamingInline, route opted in) — an exact declared length of 200
       (one or several pieces), 4096 (at the bound), zero (0), an early end, and an overrun serve
       the same parsed status, ordered regular fields, body bytes, and exact response frame
@@ -60,16 +66,16 @@
     H2FP4 `flow-control` — under route opt-in, with a zero initial stream send window an eligible
       response writes HEADERS only, its fast source log is exactly `open` then `piece:200` (one
       open, no terminal `.end`), a bodyless sibling completes, and a `WINDOW_UPDATE` releases the
-      exact body bytes with frame parity; a normal-window control carries the same eligible source
-      boundary.
+      exact body bytes as one coalesced final DATA frame; a normal-window control carries the same
+      eligible source boundary with the uniform non-final-plus-empty-final shape.
     H2FP5 `typed-failures` — under route opt-in, a pre-response handler failure and
       invalid/informational status policy failures stay stream-local
       `RST_STREAM(INTERNAL_ERROR)` with typed stream callback details and a served follow-up; an
       eligible source whose `openReader` throws or whose first `next` returns `.error`/throws
       writes HEADERS (no `END_STREAM`) then one GOAWAY with the mapped code and active-stream plus
-      connection callback rows; pull-then-error lookahead withholds the held last piece with
-      generic parity; an overrun fallback serves all bytes; a paired fast success control carries
-      the eligible source boundary.
+      connection callback rows; pull-then-error emits each earlier non-empty piece as non-final
+      DATA before the failure with generic parity; an overrun fallback serves all bytes; a paired
+      fast success control carries the eligible source boundary.
     H2FP6 `reset-stop` — under route opt-in, a peer reset of an incomplete request stream retires
       it without handler invocation or late response frames while a sibling completes on the same
       connection; a pre-fired read-control stop prevents handler invocation and reports the typed
@@ -91,8 +97,14 @@
       opens zero times.
     H2FP11 `attested-inline-flow-control` — with a zero initial stream send window the attested
       source opens zero times, stream 1 writes HEADERS only until `WINDOW_UPDATE` releases the
-      exact body bytes, the bodyless sibling completes, and normal-window and one-open generic
-      controls carry the same wire output.
+      exact body bytes as one coalesced final DATA frame, the bodyless sibling completes, and
+      normal-window (uniform non-final-plus-empty-final) and one-open generic zero-window
+      controls carry the same headers and body payload. The default generic streaming-pump
+      zero-window control may legally complete as either one coalesced final DATA frame or a
+      non-final body DATA frame followed by an empty final DATA frame, while the opt-in prefetch
+      generic and attested zero-window arms keep the deterministic single-final coalesced shape;
+      attested and generic frames are compared by semantic parity (HEADERS, concatenated DATA
+      payload bytes, END_STREAM on the final DATA frame, and parsed status/fields/body).
     H2FP12 `attested-inline-headonly-bodyless` — HEAD, 204, 205, 304, and bodyless responses
       write HEADERS with END_STREAM and open the source zero times, while a paired GET opens
       the attested source zero times and its generic control once.
@@ -112,7 +124,14 @@
       sibling completes, and its attested response opens zero times with generic parity.
     H2FP17 `attested-mailbox-flow-control` — with a zero initial stream send window the attested
       mailbox source opens zero times and HEADERS precedes DATA until WINDOW_UPDATE releases the
-      exact body, with bodyless sibling, normal-window, and one-open generic controls.
+      exact body as one coalesced final DATA frame, with bodyless sibling, normal-window
+      (uniform non-final-plus-empty-final), and one-open generic zero-window controls carrying
+      the same headers and body payload. The generic mailbox streaming-pump zero-window control
+      may legally complete as either one coalesced final DATA frame or a non-final body DATA frame
+      followed by an empty final DATA frame, while the attested zero-window arm keeps the
+      deterministic single-final coalesced shape; attested and generic frames are compared by
+      semantic parity (HEADERS, concatenated DATA payload bytes, END_STREAM on the final DATA
+      frame, and parsed status/fields/body).
     H2FP18 `attested-mailbox-headonly-bodyless` — HEAD, 204, 205, 304, and bodyless responses
       write HEADERS with END_STREAM and open the source zero times, while a paired GET opens the
       attested source zero times with generic and inline attested parity.
@@ -120,8 +139,18 @@
       failures, peer reset suppression, connection-refusal failAll callbacks, and a throwing
       attested source stay at the public boundary while attested positive controls and throwing
       completion open the source zero times with generic and inline parity.
+    H2FP20 `immediate-data-no-lookahead` — with a non-attested source that yields piece 1
+      immediately and gates before piece 2, the peer observes DATA carrying piece 1 with
+      END_STREAM unset while the gate is still held and before piece 2 is pulled, under both the
+      inline route and the mailbox route; after gate release each remaining non-empty piece is
+      non-final DATA in order, zero-sized source pieces produce no DATA frame, and exactly one
+      empty final DATA frame carries END_STREAM; a paired HEAD control writes HEADERS with
+      END_STREAM and opens the source zero times.
 
-  Why: with the default `inlineResponsePrefetch := false`, every non-attested inline response body
+  Why: every non-head-only response body uses uniform framing (each non-empty piece as non-final
+  DATA written immediately with no one-piece lookahead, zero-sized pieces skipped, then one empty
+  final DATA frame carrying END_STREAM), with the attested zero-open and one-batch mechanics
+  preserved. With the default `inlineResponsePrefetch := false`, every non-attested inline response body
   source keeps the streaming machine (HEADERS before the source is opened or pulled, and a
   terminal `.end` pull), an eligible attested eager source is delivered from its attested bytes
   on the owner lane regardless of `inlineResponsePrefetch`, non-attested mailbox responses still
@@ -381,6 +410,112 @@ def responseFramesFor (frames : Array Frame) (streamId : UInt32) : Array Frame :
   (streamFramesFor frames streamId).filter fun frame =>
     frame.frameType == .headers || frame.frameType == .continuation
       || frame.frameType == .data
+
+def responseHeaderFramesFor (frames : Array Frame) (streamId : UInt32) : Array Frame :=
+  (responseFramesFor frames streamId).filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .continuation
+
+def responseDataBytes (frames : Array Frame) (streamId : UInt32) : ByteArray :=
+  ((responseFramesFor frames streamId).filter fun frame => frame.frameType == .data).foldl
+    (fun acc frame => acc ++ frame.payload) ByteArray.empty
+
+def responseFrameHasEndStream (frame : Frame) : Bool :=
+  Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream
+
+/-- A response body ends with exactly one DATA frame carrying END_STREAM, and that frame is the
+last response frame for the stream; no earlier response frame carries END_STREAM. -/
+def checkEndStreamOnlyOnFinalData (label : String) (frames : Array Frame)
+    (streamId : UInt32) : IO Bool := do
+  let responseFrames := responseFramesFor frames streamId
+  let mut ok := true
+  ok := (← checkTrue s!"{label}: the stream has at least one DATA frame"
+    (responseFrames.any fun frame => frame.frameType == .data)) && ok
+  match responseFrames.toList.getLast? with
+  | none => do
+      reportFailure s!"{label}: the final response frame is DATA carrying END_STREAM"
+        "no response frame was observed for the stream"
+      ok := false
+  | some lastFrame =>
+      ok := (← checkTrue s!"{label}: the final response frame is DATA carrying END_STREAM"
+        (lastFrame.frameType == Http.H2.Codec.FrameType.data
+          && responseFrameHasEndStream lastFrame)) && ok
+  let endStreamFrames := responseFrames.filter responseFrameHasEndStream
+  ok := (← checkEq s!"{label}: exactly one response frame carries END_STREAM"
+    1 endStreamFrames.size) && ok
+  pure ok
+
+/-- A zero-window generic streaming-pump response may legally finish as either one coalesced
+final DATA frame carrying the whole body and END_STREAM, or the whole non-empty body as a
+non-final DATA frame followed by one empty final DATA frame carrying END_STREAM. The legal shape
+must carry the fixture headers, status, and body bytes, exactly one END_STREAM on the final DATA
+frame, and non-empty payload on every non-final DATA frame. -/
+def checkZeroWindowDualShape (label : String) (frames : Array Frame) (streamId : UInt32)
+    (head : Frame) (body : ByteArray) : IO Bool := do
+  let responseFrames := responseFramesFor frames streamId
+  let coalesced : Array Frame := #[head, dataFrame streamId body true]
+  let uniform : Array Frame :=
+    #[head, dataFrame streamId body false, dataFrame streamId ByteArray.empty true]
+  let mut ok := true
+  if responseFrames == coalesced || responseFrames == uniform then
+    reportPass
+      s!"{label}: response frames equal a legal zero-window shape (coalesced final DATA or non-final body DATA then empty final DATA)"
+  else do
+    reportFailure
+      s!"{label}: response frames equal a legal zero-window shape (coalesced final DATA or non-final body DATA then empty final DATA)"
+      s!"got {describeFrames responseFrames}"
+    ok := false
+  ok := (← checkEndStreamOnlyOnFinalData label frames streamId) && ok
+  let nonFinalData := responseFrames.filter fun frame =>
+    frame.frameType == .data && !responseFrameHasEndStream frame
+  ok := (← checkTrue s!"{label}: every non-final DATA frame carries non-empty payload"
+    (nonFinalData.all fun frame => frame.payload.size > 0)) && ok
+  ok := (← checkEqBytes s!"{label}: concatenated DATA payload bytes equal the constructed body"
+    body (responseDataBytes frames streamId)) && ok
+  pure ok
+
+/-- Before WINDOW_UPDATE releases credits, attested and generic zero-window arms must agree on
+their HEADERS frames, carry no DATA payload bytes, and write no END_STREAM frame. -/
+def checkZeroWindowBeforeParity (label : String) (attestedFrames genericFrames : Array Frame)
+    (streamId : UInt32) : IO Bool := do
+  let mut ok := true
+  ok := (← checkFramesEq
+    s!"{label}: before WINDOW_UPDATE attested and generic HEADERS frames are equal"
+    (responseHeaderFramesFor attestedFrames streamId)
+    (responseHeaderFramesFor genericFrames streamId)) && ok
+  ok := (← checkEqBytes
+    s!"{label}: before WINDOW_UPDATE attested and generic DATA payload bytes are equal"
+    (responseDataBytes attestedFrames streamId)
+    (responseDataBytes genericFrames streamId)) && ok
+  let attestedEnds :=
+    (responseFramesFor attestedFrames streamId).filter responseFrameHasEndStream
+  let genericEnds :=
+    (responseFramesFor genericFrames streamId).filter responseFrameHasEndStream
+  ok := (← checkTrue
+    s!"{label}: before WINDOW_UPDATE neither attested nor generic carries an END_STREAM frame"
+    (attestedEnds.isEmpty && genericEnds.isEmpty)) && ok
+  pure ok
+
+/-- Semantic parity between two response encodings of the same body: same HEADERS frames, same
+concatenated DATA payload bytes, END_STREAM only on the final DATA frame in both, and the same
+parsed status, regular fields, and body bytes. -/
+def checkResponseSemanticParity (label : String) (leftFrames rightFrames : Array Frame)
+    (streamId : UInt32) (leftResponse rightResponse : WireResponse) : IO Bool := do
+  let mut ok := true
+  ok := (← checkFramesEq s!"{label}: response HEADERS frames are equal"
+    (responseHeaderFramesFor leftFrames streamId)
+    (responseHeaderFramesFor rightFrames streamId)) && ok
+  ok := (← checkEqBytes s!"{label}: concatenated DATA payload bytes are equal"
+    (responseDataBytes leftFrames streamId)
+    (responseDataBytes rightFrames streamId)) && ok
+  ok := (← checkEndStreamOnlyOnFinalData s!"{label} left" leftFrames streamId) && ok
+  ok := (← checkEndStreamOnlyOnFinalData s!"{label} right" rightFrames streamId) && ok
+  ok := (← checkEq s!"{label}: parsed statuses are equal"
+    leftResponse.status rightResponse.status) && ok
+  ok := (← checkEq s!"{label}: parsed regular fields are equal"
+    leftResponse.fields rightResponse.fields) && ok
+  ok := (← checkEqBytes s!"{label}: parsed bodies are equal"
+    leftResponse.body rightResponse.body) && ok
+  pure ok
 
 def goAwayFramesOf (frames : Array Frame) : Array Frame :=
   frames.filter fun frame => frame.frameType == .goAway
@@ -793,16 +928,17 @@ def runFastWireParity : IO Bool := do
     let onePiece ← runParityPair s!"{label} small-one-piece" "/small-one-piece"
       pairs200 (some 200) [.piece body200] body200
       #["open", "piece:200"] #["open", "piece:200", "end"]
-      #[head200, dataFrame 1 body200 true] true
+      #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true] true
     let multiPiece ← runParityPair s!"{label} small-multi-piece" "/small-multi-piece"
       pairs200 (some 200) [.piece p80, .piece p70, .piece p50] (p80 ++ p70 ++ p50)
       #["open", "piece:80", "piece:70", "piece:50"]
       #["open", "piece:80", "piece:70", "piece:50", "end"]
-      #[head200, dataFrame 1 p80 false, dataFrame 1 p70 false, dataFrame 1 p50 true] true
+      #[head200, dataFrame 1 p80 false, dataFrame 1 p70 false, dataFrame 1 p50 false,
+        dataFrame 1 ByteArray.empty true] true
     let atLimit ← runParityPair s!"{label} at-limit" "/at-limit"
       pairs4096 (some 4096) [.piece body4096] body4096
       #["open", "piece:4096"] #["open", "piece:4096", "end"]
-      #[head4096, dataFrame 1 body4096 true] true
+      #[head4096, dataFrame 1 body4096 false, dataFrame 1 ByteArray.empty true] true
     let zeroLength ← runParityPair s!"{label} zero-length" "/zero-length"
       pairs0 (some 0) [.end] ByteArray.empty
       #["open", "end"] #["open", "end"]
@@ -810,11 +946,11 @@ def runFastWireParity : IO Bool := do
     let earlyEnd ← runParityPair s!"{label} early-end" "/early-end"
       pairsEarly (some 200) [.piece p80, .end] p80
       #["open", "piece:80", "end"] #["open", "piece:80", "end"]
-      #[headEarly, dataFrame 1 p80 true] false
+      #[headEarly, dataFrame 1 p80 false, dataFrame 1 ByteArray.empty true] false
     let overrun ← runParityPair s!"{label} overrun" "/overrun"
       pairsOverrun (some 100) [.piece big200, .end] big200
       #["open", "piece:200", "end"] #["open", "piece:200", "end"]
-      #[headOverrun, dataFrame 1 big200 true] false
+      #[headOverrun, dataFrame 1 big200 false, dataFrame 1 ByteArray.empty true] false
     pure (onePiece && multiPiece && atLimit && zeroLength && earlyEnd && overrun)
   catch error =>
     reportFailure s!"{label}: the row completed without a setup or client failure"
@@ -852,7 +988,8 @@ def runInlineEntryPoints : IO Bool := do
     let expectedBodyLog : Array String := #["open", "piece:200"]
     let expectedMailboxLog : Array String := #["open", "piece:200", "end"]
     let head ← expectedHeadForPairs 1 200 pairs false
-    let expectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[head, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let request : RequestSpec :=
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/entry" }
@@ -1131,7 +1268,8 @@ def runDefaultGatedKnownSmall (label : String) (requestPath : String)
         ok := (← checkEqBytes s!"{label}: parsed body equals the constructed fixture body"
           p64 observed.response.body) && ok
         ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
-          #[head, dataFrame 1 p64 true] (responseFramesFor observed.frames 1)) && ok
+          #[head, dataFrame 1 p64 false, dataFrame 1 ByteArray.empty true]
+          (responseFramesFor observed.frames 1)) && ok
         ok := (← checkSourceLog label #["open", "gate", "piece:64", "end"]
           observed.sourceLog) && ok
         ok := (← checkEq s!"{label}: the source is opened exactly once"
@@ -1190,7 +1328,8 @@ def runOptInGatedKnownSmall (label : String) (requestPath : String)
         ok := (← checkEqBytes s!"{label}: parsed body equals the constructed fixture body"
           p64 observed.response.body) && ok
         ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
-          #[head, dataFrame 1 p64 true] (responseFramesFor observed.frames 1)) && ok
+          #[head, dataFrame 1 p64 false, dataFrame 1 ByteArray.empty true]
+          (responseFramesFor observed.frames 1)) && ok
         ok := (← checkEq s!"{label}: the source is opened exactly once"
           1 (countEntries observed.sourceLog "open")) && ok
         ok := (← checkSourceLog label #["open", "gate", "piece:64"]
@@ -1244,7 +1383,8 @@ def runFallbackGated : IO Bool := do
         ok := (← checkEqBytes s!"{label}: parsed body equals the constructed fixture body"
           p64 observed.response.body) && ok
         ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
-          #[head, dataFrame 1 p64 true] (responseFramesFor observed.frames 1)) && ok
+          #[head, dataFrame 1 p64 false, dataFrame 1 ByteArray.empty true]
+          (responseFramesFor observed.frames 1)) && ok
         ok := (← checkSourceLog label #["open", "gate", "piece:64", "end"]
           observed.sourceLog) && ok
         pure ok
@@ -1265,11 +1405,11 @@ def runFallbackDefaultStreamingAndGated : IO Bool := do
     let default200 ← runDefaultStreamingPair s!"{label} 3e(i) default-streaming-200"
       "/default-200" pairs200 200 [.piece body200] body200
       #["open", "piece:200", "end"] #["open", "piece:200"]
-      #[head200, dataFrame 1 body200 true]
+      #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let default64 ← runDefaultStreamingPair s!"{label} 3e(i) default-streaming-64"
       "/default-64" pairs64 64 [.piece p64] p64
       #["open", "piece:64", "end"] #["open", "piece:64"]
-      #[head64, dataFrame 1 p64 true]
+      #[head64, dataFrame 1 p64 false, dataFrame 1 ByteArray.empty true]
     let pairsOpen : Array (String × String) := #[("X-Check", "small-gated-open")]
     let pairsPull : Array (String × String) := #[("X-Check", "small-gated-pull")]
     let gatedOpen ← runDefaultGatedKnownSmall s!"{label} 3e(ii) default-gated-open"
@@ -1300,7 +1440,8 @@ def runFallbackControls : IO Bool := do
       pairsOver (some 4097) [.piece p2048, .piece p2049, .end] (p2048 ++ p2049)
       #["open", "piece:2048", "piece:2049", "end"]
       #["open", "piece:2048", "piece:2049", "end"]
-      #[headOver, dataFrame 1 p2048 false, dataFrame 1 p2049 true] false
+      #[headOver, dataFrame 1 p2048 false, dataFrame 1 p2049 false,
+        dataFrame 1 ByteArray.empty true] false
     let gated ← runFallbackGated
     let body200 := bytesOfSize 200 11
     let pairsT1 : Array (String × String) :=
@@ -1312,17 +1453,17 @@ def runFallbackControls : IO Bool := do
     let trailerT1 ← runParityPair s!"{label} 3c trailer-t1" "/trailer-t1"
       pairsT1 (some 200) [.piece body200] body200
       #["open", "piece:200", "end"] #["open", "piece:200", "end"]
-      #[headT1, dataFrame 1 body200 true] false
+      #[headT1, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true] false
     let trailerT2 ← runParityPair s!"{label} 3c trailer-t2" "/trailer-t2"
       pairsT2 (some 200) [.piece body200] body200
       #["open", "piece:200", "end"] #["open", "piece:200", "end"]
-      #[headT2, dataFrame 1 body200 true] false
+      #[headT2, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true] false
     let pairs200 : Array (String × String) := #[("Content-Length", "200")]
     let head200 ← expectedHeadForPairs 1 200 pairs200 false
     let eligibleControl ← runParityPair s!"{label} 3d eligible-control" "/eligible-control"
       pairs200 (some 200) [.piece body200] body200
       #["open", "piece:200"] #["open", "piece:200", "end"]
-      #[head200, dataFrame 1 body200 true] true
+      #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true] true
     let defaultStreamingAndGated ← runFallbackDefaultStreamingAndGated
     pure (overLimit && gated && trailerT1 && trailerT2 && eligibleControl
       && defaultStreamingAndGated)
@@ -1395,7 +1536,9 @@ def runFlowControl : IO Bool := do
     let pairs : Array (String × String) := #[("Content-Length", "200")]
     let head ← expectedHeadForPairs 1 200 pairs false
     let emptyHead ← expectedHeadForPairs 3 200 (#[] : Array (String × String)) true
-    let expectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let zeroWindowExpectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[head, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let options : H2InlineOptions := { inlineResponsePrefetch := true }
 
     -- 4a zero initial stream send window
@@ -1441,7 +1584,7 @@ def runFlowControl : IO Bool := do
           body200 observed.response.body) && ok
         ok := (← checkFramesEq
           s!"{label} 4a after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-          expectedFrames (streamFramesFor observed.frames 1)) && ok
+          zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && ok
         let pieceEntries := observed.sourceLog.filter fun entry => entry.startsWith "piece:"
         ok := (← checkEq
           s!"{label} 4a: the source is opened exactly once"
@@ -1496,9 +1639,13 @@ def runFlowControl : IO Bool := do
               s!"{label} 4a and 4b: parsed bodies are equal"
               observed.response.body observedA.response.body) && ok
             ok := (← checkFramesEq
-              s!"{label} 4a and 4b: stream 1 response frame sequences are equal"
-              (streamFramesFor observed.frames 1)
-              (streamFramesFor observedA.frames 1)) && ok
+              s!"{label} 4a and 4b: stream 1 HEADERS frames are equal"
+              (responseHeaderFramesFor observed.frames 1)
+              (responseHeaderFramesFor observedA.frames 1)) && ok
+            ok := (← checkEqBytes
+              s!"{label} 4a and 4b: stream 1 DATA payload bytes are equal"
+              (responseDataBytes observed.frames 1)
+              (responseDataBytes observedA.frames 1)) && ok
         | none => ok := false
     pure ok
   catch error =>
@@ -1620,7 +1767,7 @@ def runTypedFailurePreResponse : IO Bool := do
         let followHead ← expectedHeadForPairs 3 200 fixedPairs false
         ok := (← checkFramesEq
           s!"{label} follow-up stream 3: response frames equal the expected sequence"
-          #[followHead, dataFrame 3 body200 true]
+          #[followHead, dataFrame 3 body200 false, dataFrame 3 ByteArray.empty true]
           (responseFramesFor observed.frames 3)) && ok
         ok := (← checkFastSourceLog s!"{label} follow-up stream 3"
           #["open", "piece:200"] observed.followupLog) && ok
@@ -1762,7 +1909,7 @@ def runTypedFailurePolicy : IO Bool := do
         let followHead ← expectedHeadForPairs 5 200 fixedPairs false
         ok := (← checkFramesEq
           s!"{label} follow-up stream 5: response frames equal the expected sequence"
-          #[followHead, dataFrame 5 body200 true]
+          #[followHead, dataFrame 5 body200 false, dataFrame 5 ByteArray.empty true]
           (responseFramesFor observed.frames 5)) && ok
         ok := (← checkFastSourceLog s!"{label} follow-up stream 5"
           #["open", "piece:200"] observed.followupLog) && ok
@@ -1937,7 +2084,7 @@ def runTypedFailures : IO Bool := do
       #["open", "piece:100", "error:scripted second read failure"]
       #["open", "piece:100", "error:scripted second read failure"]
       (.invalidEvent "scripted second read failure")
-      #[head200] 1 2
+      #[head200, dataFrame 1 p100a false] 1 2
     let pairs300 : Array (String × String) := #[("Content-Length", "300")]
     let head300 ← expectedHeadForPairs 1 200 pairs300 false
     let p1 := bytesOfSize 100 29
@@ -1950,20 +2097,20 @@ def runTypedFailures : IO Bool := do
       #["open", "piece:100", "piece:100", "error:scripted third read failure"]
       #["open", "piece:100", "piece:100", "error:scripted third read failure"]
       (.invalidEvent "scripted third read failure")
-      #[head300, dataFrame 1 p1 false] 1 2
+      #[head300, dataFrame 1 p1 false, dataFrame 1 p2 false] 1 2
     let big200 := bytesOfSize 200 15
     let pairsOverrun : Array (String × String) := #[("X-Check", "overrun")]
     let headOverrun ← expectedHeadForPairs 1 200 pairsOverrun false
     let overrunParity ← runParityPair s!"{label} 5h overrun-fallback" "/overrun"
       pairsOverrun (some 100) [.piece big200, .end] big200
       #["open", "piece:200", "end"] #["open", "piece:200", "end"]
-      #[headOverrun, dataFrame 1 big200 true] false
+      #[headOverrun, dataFrame 1 big200 false, dataFrame 1 ByteArray.empty true] false
     let body200 := bytesOfSize 200 11
     let headFast ← expectedHeadForPairs 1 200 pairs200 false
     let fastControl ← runParityPair s!"{label} 5i fast-success-control" "/fast"
       pairs200 (some 200) [.piece body200] body200
       #["open", "piece:200"] #["open", "piece:200", "end"]
-      #[headFast, dataFrame 1 body200 true] true
+      #[headFast, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true] true
     pure (preResponse && policy && openFailure && nextError && nextThrow && heldFirst
       && heldLast && overrunParity && fastControl)
   catch error =>
@@ -2075,7 +2222,8 @@ def runResetStop : IO Bool := do
             body200 observed.response.body) && ok
           ok := (← checkFramesEq
             s!"{label} 6a: stream 3 response frames equal the expected sequence"
-            #[head, dataFrame 3 body200 true] (responseFramesFor observed.frames 3)) && ok
+            #[head, dataFrame 3 body200 false, dataFrame 3 ByteArray.empty true]
+            (responseFramesFor observed.frames 3)) && ok
           ok := (← checkFastSourceLog s!"{label} 6a stream 3"
             #["open", "piece:200"] observed.sourceLog) && ok
 
@@ -2146,13 +2294,20 @@ def oversizeGatedClient (request : RequestSpec) (gate : SourceGate)
   let (firstFrame, secondFrame) ← performHandshake peer Http.H2.clientSettings
   peer.sendFrames #[request.frame true]
   let head ← peer.nextFrame
+  let firstData ← peer.nextFrame
   let released ← eio (gate.isReleased)
   let gateHeld := !released
   eio (gate.waitEntered)
   let framesBefore ← eio peer.log.get
   let sourceLogBefore ← eio log.get
   eio (SourceGate.release gate)
-  let response ← readResponseWithFirst peer request.streamId head
+  let build0 : ResponseBuild ← match feedFrameToResponse ({ } : ResponseBuild) head with
+    | .error message => throw (.userError message)
+    | .ok build => pure build
+  let build1 : ResponseBuild ← match feedFrameToResponse build0 firstData with
+    | .error message => throw (.userError message)
+    | .ok build => pure build
+  let response ← readResponseToCompletion peer request.streamId build1
   let frames ← eio peer.log.get
   let sourceLog ← eio log.get
   try PeerClient.close peer catch _error => pure ()
@@ -2252,8 +2407,8 @@ def checkOversizeObservation (label : String) (observed : GatedReleaseObservatio
     (head : Frame) (big5000 : ByteArray) : IO Bool := do
   let mut ok := true
   ok := (← checkFramesEq
-    s!"{label}: while the source gate is held, stream 1 frames are exactly HEADERS with no DATA"
-    #[head] (streamFramesFor observed.framesBefore 1)) && ok
+    s!"{label}: while the source gate is held, stream 1 frames are HEADERS and the non-final oversized DATA"
+    #[head, dataFrame 1 big5000 false] (streamFramesFor observed.framesBefore 1)) && ok
   ok := (← checkEq
     s!"{label}: while the source gate is held, the source log is exactly the open, oversized pull, and gate wait"
     #["open", "piece:5000", "gate"] observed.sourceLogBefore) && ok
@@ -2270,7 +2425,8 @@ def checkOversizeObservation (label : String) (observed : GatedReleaseObservatio
     s!"{label}: parsed body equals the constructed oversized piece"
     big5000 observed.response.body) && ok
   ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
-    #[head, dataFrame 1 big5000 true] (responseFramesFor observed.frames 1)) && ok
+    #[head, dataFrame 1 big5000 false, dataFrame 1 ByteArray.empty true]
+    (responseFramesFor observed.frames 1)) && ok
   pure ok
 
 def runGatedLargeCase (label : String) (length : Option Nat) :
@@ -2336,7 +2492,8 @@ def checkLargeObservation (label : String) (observed : GatedReleaseObservations)
   ok := (← checkEqBytes s!"{label}: parsed body equals the concatenated constructed pieces"
     (p1 ++ p2 ++ p3) observed.response.body) && ok
   ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
-    #[head, dataFrame 1 p1 false, dataFrame 1 p2 false, dataFrame 1 p3 true]
+    #[head, dataFrame 1 p1 false, dataFrame 1 p2 false, dataFrame 1 p3 false,
+      dataFrame 1 ByteArray.empty true]
     (responseFramesFor observed.frames 1)) && ok
   pure ok
 
@@ -2395,7 +2552,7 @@ def runBoundedBuffering : IO Bool := do
     let fastControl ← runParityPair s!"{label} 7c paired-fast-control" "/fast"
       pairs (some 200) [.piece body200] body200
       #["open", "piece:200"] #["open", "piece:200", "end"]
-      #[head, dataFrame 1 body200 true] true
+      #[head, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true] true
     ok := fastControl && ok
     pure ok
   catch error =>
@@ -2622,7 +2779,11 @@ def runAttestedLoggingParity (label : String) (request : RequestSpec)
     (options : H2InlineOptions) (pairs : Array (String × String))
     (bytes : ByteArray) : IO Bool := do
   let expectedHead ← expectedHeadForPairs 1 200 pairs false
-  let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 bytes true]
+  let expectedFrames : Array Frame :=
+    if bytes.isEmpty then
+      #[expectedHead, dataFrame 1 ByteArray.empty true]
+    else
+      #[expectedHead, dataFrame 1 bytes false, dataFrame 1 ByteArray.empty true]
   let genericLogExpected : Array String :=
     if bytes.isEmpty then #["open", "end"]
     else if options.inlineResponsePrefetch then #["open", s!"piece:{bytes.size}"]
@@ -2666,7 +2827,11 @@ def runAttestedThrowingCase (label : String) (request : RequestSpec)
     (options : H2InlineOptions) (pairs : Array (String × String))
     (bytes : ByteArray) : IO Bool := do
   let expectedHead ← expectedHeadForPairs 1 200 pairs false
-  let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 bytes true]
+  let expectedFrames : Array Frame :=
+    if bytes.isEmpty then
+      #[expectedHead, dataFrame 1 ByteArray.empty true]
+    else
+      #[expectedHead, dataFrame 1 bytes false, dataFrame 1 ByteArray.empty true]
   let run ← executeInlineTolerant request options
     (fun log => responseWithHeaders 200 pairs (some (attestedThrowingSource bytes log)))
   let mut ok := (← checkInlineTolerantStandard label options run)
@@ -2987,7 +3152,8 @@ def runAttestedInlineEntryPoints : IO Bool := do
     let body200 := bytesOfSize 200 11
     let pairs : Array (String × String) := #[("Content-Length", "200")]
     let head ← expectedHeadForPairs 1 200 pairs false
-    let expectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[head, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let request : RequestSpec :=
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/entry-attested" }
@@ -3130,23 +3296,23 @@ def runAttestedFallbackGates : IO Bool := do
       ok := (← runFallbackAttestedPair s!"{rowPrefix} moved-length"
         options pairs200 (fun log => attestedMovedLengthSource body200 log)
         (some 201) body200 #["open", "piece:200", "end"]
-        #[head200, dataFrame 1 body200 true]) && ok
+        #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runFallbackAttestedPair s!"{rowPrefix} over-limit-4097"
         options pairs4097 (fun log => attestedLoggingSource body4097 log)
         (some 4097) body4097 #["open", "piece:4097", "end"]
-        #[head4097, dataFrame 1 body4097 true]) && ok
+        #[head4097, dataFrame 1 body4097 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runFallbackAttestedPair s!"{rowPrefix} trailer-Trailer"
         options pairsT1 (fun log => attestedLoggingSource body200 log)
         (some 200) body200 #["open", "piece:200", "end"]
-        #[headT1, dataFrame 1 body200 true]) && ok
+        #[headT1, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runFallbackAttestedPair s!"{rowPrefix} trailer-tRaIlEr"
         options pairsT2 (fun log => attestedLoggingSource body200 log)
         (some 200) body200 #["open", "piece:200", "end"]
-        #[headT2, dataFrame 1 body200 true]) && ok
+        #[headT2, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runFallbackAttestedPair s!"{rowPrefix} unknown-length"
         options pairs200 (fun log => attestedUnknownLengthSource body200 log)
         none body200 #["open", "piece:200", "end"]
-        #[head200, dataFrame 1 body200 true]) && ok
+        #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runAttestedLoggingParity s!"{rowPrefix} paired-attested-control"
         pairedRequest options pairs200 body200) && ok
     pure ok
@@ -3200,7 +3366,9 @@ def runAttestedInlineFlowControl : IO Bool := do
     let pairs : Array (String × String) := #[("Content-Length", "200")]
     let head ← expectedHeadForPairs 1 200 pairs false
     let emptyHead ← expectedHeadForPairs 3 200 (#[] : Array (String × String)) true
-    let expectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let zeroWindowExpectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[head, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let optionCases : Array (String × H2InlineOptions) :=
       #[("default", ({} : H2InlineOptions)),
         ("opt-in", ({ inlineResponsePrefetch := true } : H2InlineOptions))]
@@ -3260,7 +3428,7 @@ def runAttestedInlineFlowControl : IO Bool := do
             body200 observed.response.body) && zeroOk
           zeroOk := (← checkFramesEq
             s!"{armLabel} attested zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-            expectedFrames (streamFramesFor observed.frames 1)) && zeroOk
+            zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && zeroOk
           zeroOk := (← checkEq
             s!"{armLabel} attested zero-window: the source is opened zero times"
             0 (countEntries observed.sourceLog "open")) && zeroOk
@@ -3319,9 +3487,13 @@ def runAttestedInlineFlowControl : IO Bool := do
                 s!"{armLabel} zero and normal windows: parsed bodies are equal"
                 normalObserved.response.body zeroObserved.response.body) && normalOk
               normalOk := (← checkFramesEq
-                s!"{armLabel} zero and normal windows: stream 1 frames are equal"
-                (streamFramesFor normalObserved.frames 1)
-                (streamFramesFor zeroObserved.frames 1)) && normalOk
+                s!"{armLabel} zero and normal windows: stream 1 HEADERS frames are equal"
+                (responseHeaderFramesFor normalObserved.frames 1)
+                (responseHeaderFramesFor zeroObserved.frames 1)) && normalOk
+              normalOk := (← checkEqBytes
+                s!"{armLabel} zero and normal windows: stream 1 DATA payload bytes are equal"
+                (responseDataBytes normalObserved.frames 1)
+                (responseDataBytes zeroObserved.frames 1)) && normalOk
 
       -- generic zero-window control arm
       let genericLog ← IO.mkRef (#[] : Array String)
@@ -3363,9 +3535,14 @@ def runAttestedInlineFlowControl : IO Bool := do
           genericOk := (← checkEqBytes
             s!"{armLabel} generic zero-window after WINDOW_UPDATE: parsed body equals the constructed fixture body"
             body200 observed.response.body) && genericOk
-          genericOk := (← checkFramesEq
-            s!"{armLabel} generic zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-            expectedFrames (streamFramesFor observed.frames 1)) && genericOk
+          if options.inlineResponsePrefetch then
+            genericOk := (← checkFramesEq
+              s!"{armLabel} generic zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
+              zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && genericOk
+          else
+            genericOk := (← checkZeroWindowDualShape
+              s!"{armLabel} generic zero-window after WINDOW_UPDATE"
+              observed.frames 1 head body200) && genericOk
           genericOk := (← checkEq
             s!"{armLabel} generic zero-window: the source is opened exactly once"
             1 (countEntries observed.sourceLog "open")) && genericOk
@@ -3375,14 +3552,13 @@ def runAttestedInlineFlowControl : IO Bool := do
           match zeroRun.clientResult with
           | .error _ => pure ()
           | .ok zeroObserved => do
-              genericOk := (← checkFramesEq
-                s!"{armLabel} attested and generic zero-window: stream 1 frames are equal"
-                (streamFramesFor zeroObserved.frames 1)
-                (streamFramesFor observed.frames 1)) && genericOk
-              genericOk := (← checkFramesEq
-                s!"{armLabel} attested and generic zero-window: before WINDOW_UPDATE stream 1 frames are equal"
-                (streamFramesFor zeroObserved.beforeFrames 1)
-                (streamFramesFor observed.beforeFrames 1)) && genericOk
+              genericOk := (← checkResponseSemanticParity
+                s!"{armLabel} attested and generic zero-window"
+                zeroObserved.frames observed.frames 1
+                zeroObserved.response observed.response) && genericOk
+              genericOk := (← checkZeroWindowBeforeParity
+                s!"{armLabel} attested and generic zero-window"
+                zeroObserved.beforeFrames observed.beforeFrames 1) && genericOk
       ok := zeroOk && normalOk && genericOk && ok
     pure ok
   catch error =>
@@ -3519,7 +3695,8 @@ def runAttestedGatedArm (label : String) (options : H2InlineOptions) : IO Bool :
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/attested-gated" }
     let expectedHead ← expectedHeadForPairs 1 200 pairs false
-    let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let releaseTask ← startGateReleaseTimer gate
     let response ← responseWithHeaders 200 pairs
       (some (attestedGatedSource body200 gate gateEntered log))
@@ -3567,7 +3744,8 @@ def runGatedUnknownFallbackArm (label : String) (options : H2InlineOptions) : IO
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/gated-unknown" }
     let expectedHead ← expectedHeadForPairs 1 200 pairs false
-    let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let log ← IO.mkRef (#[] : Array String)
     let response ← responseWithHeaders 200 pairs
       (some (scriptedSource none [.piece body200, .end] (some gate) log))
@@ -3769,7 +3947,11 @@ def runMailboxAttestedLoggingParity (label : String) (request : RequestSpec)
     (options : H2Options) (pairs : Array (String × String))
     (bytes : ByteArray) : IO (Bool × Option Exchange) := do
   let expectedHead ← expectedHeadForPairs 1 200 pairs false
-  let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 bytes true]
+  let expectedFrames : Array Frame :=
+    if bytes.isEmpty then
+      #[expectedHead, dataFrame 1 ByteArray.empty true]
+    else
+      #[expectedHead, dataFrame 1 bytes false, dataFrame 1 ByteArray.empty true]
   let genericLogExpected : Array String :=
     if bytes.isEmpty then #["open", "end"]
     else #["open", s!"piece:{bytes.size}", "end"]
@@ -3839,7 +4021,11 @@ def runMailboxAttestedThrowingCase (label : String) (request : RequestSpec)
     (options : H2Options) (pairs : Array (String × String))
     (bytes : ByteArray) : IO Bool := do
   let expectedHead ← expectedHeadForPairs 1 200 pairs false
-  let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 bytes true]
+  let expectedFrames : Array Frame :=
+    if bytes.isEmpty then
+      #[expectedHead, dataFrame 1 ByteArray.empty true]
+    else
+      #[expectedHead, dataFrame 1 bytes false, dataFrame 1 ByteArray.empty true]
   let run ← executeMailboxTolerant request options
     (fun log => responseWithHeaders 200 pairs (some (attestedThrowingSource bytes log)))
   let mut ok := (← checkMailboxTolerantStandard label options run)
@@ -3967,23 +4153,23 @@ def runAttestedMailboxFallbackGates : IO Bool := do
       ok := (← runMailboxFallbackPair s!"{rowPrefix} moved-length"
         options pairs200 (fun log => attestedMovedLengthSource body200 log)
         (some 201) body200 #["open", "piece:200", "end"]
-        #[head200, dataFrame 1 body200 true]) && ok
+        #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runMailboxFallbackPair s!"{rowPrefix} over-limit-4097"
         options pairs4097 (fun log => attestedLoggingSource body4097 log)
         (some 4097) body4097 #["open", "piece:4097", "end"]
-        #[head4097, dataFrame 1 body4097 true]) && ok
+        #[head4097, dataFrame 1 body4097 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runMailboxFallbackPair s!"{rowPrefix} trailer-Trailer"
         options pairsT1 (fun log => attestedLoggingSource body200 log)
         (some 200) body200 #["open", "piece:200", "end"]
-        #[headT1, dataFrame 1 body200 true]) && ok
+        #[headT1, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runMailboxFallbackPair s!"{rowPrefix} trailer-tRaIlEr"
         options pairsT2 (fun log => attestedLoggingSource body200 log)
         (some 200) body200 #["open", "piece:200", "end"]
-        #[headT2, dataFrame 1 body200 true]) && ok
+        #[headT2, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       ok := (← runMailboxFallbackPair s!"{rowPrefix} unknown-length"
         options pairs200 (fun log => attestedUnknownLengthSource body200 log)
         none body200 #["open", "piece:200", "end"]
-        #[head200, dataFrame 1 body200 true]) && ok
+        #[head200, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]) && ok
       let (pairedOk, _) ← runMailboxAttestedLoggingParity
         s!"{rowPrefix} paired-attested-control" pairedRequest options pairs200 body200
       ok := pairedOk && ok
@@ -4196,7 +4382,8 @@ def runAttestedMailboxBodyfulRequest : IO Bool := do
     let trailerPairs : Array (String × String) := #[("x-trailer", "done")]
     let pairs : Array (String × String) := #[("Content-Length", "200")]
     let expectedHead ← expectedHeadForPairs 1 200 pairs false
-    let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let emptyHead3 ← expectedHeadForPairs 3 200 (#[] : Array (String × String)) true
     let optionCases : Array (String × H2Options) :=
       #[("default", mailboxOptions false), ("opt-in", mailboxOptions true)]
@@ -4341,7 +4528,9 @@ def runAttestedMailboxFlowControl : IO Bool := do
     let pairs : Array (String × String) := #[("Content-Length", "200")]
     let head ← expectedHeadForPairs 1 200 pairs false
     let emptyHead ← expectedHeadForPairs 3 200 (#[] : Array (String × String)) true
-    let expectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let zeroWindowExpectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[head, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let optionCases : Array (String × H2Options) :=
       #[("default", mailboxOptions false), ("opt-in", mailboxOptions true)]
     let emptyResponse : Http.Server.Response :=
@@ -4405,7 +4594,7 @@ def runAttestedMailboxFlowControl : IO Bool := do
                 body200 observed.response.body) && ok
               ok := (← checkFramesEq
                 s!"{armLabel} attested zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-                expectedFrames (streamFramesFor observed.frames 1)) && ok
+                zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && ok
               ok := (← checkEq
                 s!"{armLabel} attested zero-window: the source is opened zero times"
                 0 (countEntries observed.sourceLog "open")) && ok
@@ -4471,9 +4660,13 @@ def runAttestedMailboxFlowControl : IO Bool := do
                     s!"{armLabel} zero and normal windows: parsed bodies are equal"
                     normalObserved.response.body zeroObserved.response.body) && ok
                   ok := (← checkFramesEq
-                    s!"{armLabel} zero and normal windows: stream 1 frames are equal"
-                    (streamFramesFor normalObserved.frames 1)
-                    (streamFramesFor zeroObserved.frames 1)) && ok
+                    s!"{armLabel} zero and normal windows: stream 1 HEADERS frames are equal"
+                    (responseHeaderFramesFor normalObserved.frames 1)
+                    (responseHeaderFramesFor zeroObserved.frames 1)) && ok
+                  ok := (← checkEqBytes
+                    s!"{armLabel} zero and normal windows: stream 1 DATA payload bytes are equal"
+                    (responseDataBytes normalObserved.frames 1)
+                    (responseDataBytes zeroObserved.frames 1)) && ok
 
       -- generic mailbox zero-window control arm
       let genericLog ← IO.mkRef (#[] : Array String)
@@ -4521,9 +4714,9 @@ def runAttestedMailboxFlowControl : IO Bool := do
               ok := (← checkEqBytes
                 s!"{armLabel} generic zero-window after WINDOW_UPDATE: parsed body equals the constructed fixture body"
                 body200 observed.response.body) && ok
-              ok := (← checkFramesEq
-                s!"{armLabel} generic zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-                expectedFrames (streamFramesFor observed.frames 1)) && ok
+              ok := (← checkZeroWindowDualShape
+                s!"{armLabel} generic zero-window after WINDOW_UPDATE"
+                observed.frames 1 head body200) && ok
               ok := (← checkEq
                 s!"{armLabel} generic zero-window: the source is opened exactly once"
                 1 (countEntries observed.sourceLog "open")) && ok
@@ -4533,23 +4726,13 @@ def runAttestedMailboxFlowControl : IO Bool := do
               match zeroObs? with
               | none => pure ()
               | some zeroObserved => do
-                  ok := (← checkFramesEq
-                    s!"{armLabel} attested and generic zero-window: stream 1 frames are equal"
-                    (streamFramesFor zeroObserved.frames 1)
-                    (streamFramesFor observed.frames 1)) && ok
-                  ok := (← checkFramesEq
-                    s!"{armLabel} attested and generic zero-window: before WINDOW_UPDATE stream 1 frames are equal"
-                    (streamFramesFor zeroObserved.beforeFrames 1)
-                    (streamFramesFor observed.beforeFrames 1)) && ok
-                  ok := (← checkEq
-                    s!"{armLabel} attested and generic zero-window: parsed statuses are equal"
-                    zeroObserved.response.status observed.response.status) && ok
-                  ok := (← checkEq
-                    s!"{armLabel} attested and generic zero-window: parsed regular fields are equal"
-                    zeroObserved.response.fields observed.response.fields) && ok
-                  ok := (← checkEqBytes
-                    s!"{armLabel} attested and generic zero-window: parsed bodies are equal"
-                    zeroObserved.response.body observed.response.body) && ok
+                  ok := (← checkResponseSemanticParity
+                    s!"{armLabel} attested and generic zero-window"
+                    zeroObserved.frames observed.frames 1
+                    zeroObserved.response observed.response) && ok
+                  ok := (← checkZeroWindowBeforeParity
+                    s!"{armLabel} attested and generic zero-window"
+                    zeroObserved.beforeFrames observed.beforeFrames 1) && ok
     pure ok
   catch error =>
     reportFailure s!"{label}: the row completed without a setup or client failure"
@@ -4721,7 +4904,8 @@ def runMailboxPreResponseFailure (label : String) (options : H2Options)
     (pairs : Array (String × String)) (body200 : ByteArray) : IO Bool := do
   try
     let fixedHead ← expectedHeadForPairs 3 200 pairs false
-    let expectedFrames : Array Frame := #[fixedHead, dataFrame 3 body200 true]
+    let expectedFrames : Array Frame :=
+      #[fixedHead, dataFrame 3 body200 false, dataFrame 3 ByteArray.empty true]
     let fixedLog ← IO.mkRef (#[] : Array String)
     let fixedResponse ← responseWithHeaders 200 pairs
       (some (attestedLoggingSource body200 fixedLog))
@@ -4811,7 +4995,8 @@ def runMailboxPolicyFailure (label : String) (options : H2Options)
   try
     let body1 := bytesOfSize 1 5
     let followHead ← expectedHeadForPairs 5 200 pairs false
-    let expectedFrames : Array Frame := #[followHead, dataFrame 5 body200 true]
+    let expectedFrames : Array Frame :=
+      #[followHead, dataFrame 5 body200 false, dataFrame 5 ByteArray.empty true]
     let invalidLog ← IO.mkRef (#[] : Array String)
     let informationalLog ← IO.mkRef (#[] : Array String)
     let fixedLog ← IO.mkRef (#[] : Array String)
@@ -5120,7 +5305,8 @@ def runMailboxPreResponseReset (label : String) (options : H2Options)
     (pairs : Array (String × String)) (body200 : ByteArray) : IO Bool := do
   try
     let head3 ← expectedHeadForPairs 3 200 pairs false
-    let expectedFrames : Array Frame := #[head3, dataFrame 3 body200 true]
+    let expectedFrames : Array Frame :=
+      #[head3, dataFrame 3 body200 false, dataFrame 3 ByteArray.empty true]
     let emptyResponse : Http.Server.Response :=
       { status := { code := 200 }, headers := #[], body := none }
     let mut ok := true
@@ -5400,7 +5586,8 @@ def runMailboxThrowingAttestedFailures (label : String) (options : H2Options)
     (attestedControl? : Option Exchange) : IO Bool := do
   try
     let expectedHead ← expectedHeadForPairs 1 200 pairs false
-    let expectedFrames : Array Frame := #[expectedHead, dataFrame 1 body200 true]
+    let expectedFrames : Array Frame :=
+      #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
     let request : RequestSpec :=
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.mailbox",
         path := "/fixed" }
@@ -5487,6 +5674,225 @@ def runAttestedMailboxResetFailures : IO Bool := do
       (describeErrorText error)
     pure false
 
+/-! ## H2FP20 — immediate-data-no-lookahead -/
+
+structure ImmediateDataObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  headFrame : Frame
+  firstDataFrame : Frame
+  gateHeldAtFirstData : Bool
+  framesBefore : Array Frame
+  sourceLogBefore : Array String
+  response : WireResponse
+  frames : Array Frame
+  sourceLog : Array String
+
+def immediateDataClient (request : RequestSpec) (gate : SourceGate)
+    (log : IO.Ref (Array String)) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ImmediateDataObservations := do
+  let peer ← PeerClient.connect port
+  let (firstFrame, secondFrame) ← performHandshake peer Http.H2.clientSettings
+  peer.sendFrames #[request.frame true]
+  let headFrame ← peer.nextFrame
+  let firstDataFrame ← peer.nextFrame
+  let released ← eio (gate.isReleased)
+  let gateHeld := !released
+  let framesBefore ← eio peer.log.get
+  let sourceLogBefore ← eio log.get
+  eio (SourceGate.release gate)
+  let build0 : ResponseBuild ← match feedFrameToResponse ({ } : ResponseBuild) headFrame with
+    | .error message => throw (.userError message)
+    | .ok build => pure build
+  let build1 : ResponseBuild ← match feedFrameToResponse build0 firstDataFrame with
+    | .error message => throw (.userError message)
+    | .ok build => pure build
+  let response ← readResponseToCompletion peer request.streamId build1
+  let frames ← eio peer.log.get
+  let sourceLog ← eio log.get
+  try PeerClient.close peer catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame, headFrame := headFrame,
+         firstDataFrame := firstDataFrame, gateHeldAtFirstData := gateHeld,
+         framesBefore := framesBefore, sourceLogBefore := sourceLogBefore,
+         response := response, frames := frames, sourceLog := sourceLog }
+
+def immediateDataScript (p1 p2 : ByteArray) (gate : SourceGate) : List BodyStep :=
+  [.piece p1, .wait gate, .piece ByteArray.empty, .piece p2, .piece ByteArray.empty, .end]
+
+def checkImmediateDataObservation (label : String) (head : Frame)
+    (p1 p2 : ByteArray) (pairs : Array (String × String))
+    (observed : ImmediateDataObservations) : IO Bool := do
+  let mut ok := true
+  ok := (← checkFramesEq
+    s!"{label}: piece 1 DATA carries END_STREAM unset and piece 1 bytes"
+    #[dataFrame 1 p1 false] #[observed.firstDataFrame]) && ok
+  ok := (← checkTrue
+    s!"{label}: piece 1 DATA is observed while the second-pull gate is still held"
+    observed.gateHeldAtFirstData) && ok
+  ok := (← checkFramesEq
+    s!"{label}: before gate release the decoded response frames are HEADERS then non-final piece 1 DATA"
+    #[head, dataFrame 1 p1 false] (responseFramesFor observed.framesBefore 1)) && ok
+  ok := (← checkTrue
+    s!"{label}: before gate release the source is open and has pulled piece 1 only"
+    (observed.sourceLogBefore.contains "open"
+      && observed.sourceLogBefore.contains s!"piece:{p1.size}"
+      && !(observed.sourceLogBefore.contains s!"piece:{p2.size}")
+      && !(observed.sourceLogBefore.contains "end"))) && ok
+  ok := (← checkStatus s!"{label}: status 200" 200 observed.response) && ok
+  ok := (← checkEq s!"{label}: regular fields match the fixture headers"
+    (expectedFields pairs) observed.response.fields) && ok
+  ok := (← checkEqBytes s!"{label}: parsed body equals the non-empty pieces in order"
+    (p1 ++ p2) observed.response.body) && ok
+  ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
+    #[head, dataFrame 1 p1 false, dataFrame 1 p2 false,
+      dataFrame 1 ByteArray.empty true]
+    (responseFramesFor observed.frames 1)) && ok
+  let stream1Frames := responseFramesFor observed.frames 1
+  let nonFinalData := stream1Frames.filter fun frame =>
+    frame.frameType == .data
+      && !(Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream)
+  ok := (← checkTrue
+    s!"{label}: zero-sized source pieces produce no non-final DATA frame"
+    (nonFinalData.all fun frame => frame.payload.size > 0)) && ok
+  let finalData := stream1Frames.filter fun frame =>
+    frame.frameType == .data
+      && Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream
+  ok := (← checkEq s!"{label}: exactly one final DATA frame ends the response"
+    1 finalData.size) && ok
+  ok := (← checkTrue
+    s!"{label}: the final DATA frame carries no payload"
+    (finalData.all fun frame => frame.payload.size == 0)) && ok
+  let expectedLog : Array String :=
+    #["open", s!"piece:{p1.size}", "gate", "piece:0", s!"piece:{p2.size}", "piece:0", "end"]
+  ok := (← checkSourceLog label expectedLog observed.sourceLog) && ok
+  pure ok
+
+def runImmediateDataNoLookahead : IO Bool := do
+  let label := "H2FP20 immediate-data-no-lookahead"
+  try
+    let p1 := bytesOfSize 64 23
+    let p2 := bytesOfSize 80 29
+    let total := p1.size + p2.size
+    let pairs : Array (String × String) := #[("Content-Length", s!"{total}")]
+    let request : RequestSpec :=
+      { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+        path := "/immediate" }
+    let mut ok := true
+
+    -- inline route arm
+    do
+      let gate ← SourceGate.new
+      let _watchdog ← startWatchdog gate
+      let log ← IO.mkRef (#[] : Array String)
+      let response ← responseWithHeaders 200 pairs
+        (some (scriptedSource (some total) (immediateDataScript p1 p2 gate) none log))
+      let head := expectedHeadFromResponse 1 response false
+      let options : H2InlineOptions := {}
+      let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+        (fun port => immediateDataClient request gate log port)
+      match run.clientResult with
+      | .error error => do
+          reportFailure s!"{label} inline: the route and client complete"
+            (describeErrorText error)
+          ok := false
+      | .ok observed => do
+          ok := (← checkRouteOutcomeOk s!"{label} inline: the route returns .ok ()"
+            run.routeOutcome?) && ok
+          ok := (← checkAnnouncedLoopback
+            s!"{label} inline: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+            run.announced?) && ok
+          ok := (← checkInlineHandshake s!"{label} inline" options
+            observed.firstFrame observed.secondFrame) && ok
+          ok := (← checkImmediateDataObservation s!"{label} inline" head p1 p2 pairs
+            observed) && ok
+
+    -- mailbox route arm
+    do
+      let gate ← SourceGate.new
+      let _watchdog ← startWatchdog gate
+      let log ← IO.mkRef (#[] : Array String)
+      let response ← responseWithHeaders 200 pairs
+        (some (scriptedSource (some total) (immediateDataScript p1 p2 gate) none log))
+      let head := expectedHeadFromResponse 1 response false
+      let options : H2Options := { dispatch := .mailbox }
+      let run ← withMailboxRoute 1 (responseHandler response) (fun _ => pure ()) options
+        (fun port => immediateDataClient request gate log port)
+      match run.clientResult with
+      | .error error => do
+          reportFailure s!"{label} mailbox: the route and client complete"
+            (describeErrorText error)
+          ok := false
+      | .ok observed => do
+          ok := (← checkRouteOutcomeOk s!"{label} mailbox: the route returns .ok ()"
+            run.routeOutcome?) && ok
+          ok := (← checkAnnouncedLoopback
+            s!"{label} mailbox: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+            run.announced?) && ok
+          ok := (← checkH2Handshake s!"{label} mailbox" options
+            observed.firstFrame observed.secondFrame) && ok
+          ok := (← checkImmediateDataObservation s!"{label} mailbox" head p1 p2 pairs
+            observed) && ok
+
+    -- paired head-only controls: HEADERS with END_STREAM and zero opens
+    do
+      let headRequest : RequestSpec :=
+        { streamId := 1, method := "HEAD", scheme := "http", authority := "h2.inline",
+          path := "/immediate-head" }
+      let headPairs : Array (String × String) := #[("X-Check", "head-control")]
+      let headExpected ← expectedHeadForPairs 1 200 headPairs true
+      let gate ← SourceGate.new
+      let _watchdog ← startWatchdog gate
+      let log ← IO.mkRef (#[] : Array String)
+      let response ← responseWithHeaders 200 headPairs
+        (some (scriptedSource (some total) (immediateDataScript p1 p2 gate) none log))
+      let options : H2InlineOptions := {}
+      let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+        (fun port => exchangeClient headRequest log port)
+      match run.clientResult with
+      | .error error => do
+          reportFailure s!"{label} head-only inline: the route and client complete"
+            (describeErrorText error)
+          ok := false
+      | .ok observed => do
+          ok := (← checkRouteOutcomeOk s!"{label} head-only inline: the route returns .ok ()"
+            run.routeOutcome?) && ok
+          ok := (← checkInlineHandshake s!"{label} head-only inline" options
+            observed.firstFrame observed.secondFrame) && ok
+          ok := (← checkExchange s!"{label} head-only inline" headPairs ByteArray.empty
+            #[headExpected] (#[] : Array String) false observed) && ok
+
+    do
+      let headRequest : RequestSpec :=
+        { streamId := 1, method := "HEAD", scheme := "http", authority := "h2.mailbox",
+          path := "/immediate-head" }
+      let headPairs : Array (String × String) := #[("X-Check", "head-control")]
+      let headExpected ← expectedHeadForPairs 1 200 headPairs true
+      let gate ← SourceGate.new
+      let _watchdog ← startWatchdog gate
+      let log ← IO.mkRef (#[] : Array String)
+      let response ← responseWithHeaders 200 headPairs
+        (some (scriptedSource (some total) (immediateDataScript p1 p2 gate) none log))
+      let options : H2Options := { dispatch := .mailbox }
+      let run ← withMailboxRoute 1 (responseHandler response) (fun _ => pure ()) options
+        (fun port => exchangeClient headRequest log port)
+      match run.clientResult with
+      | .error error => do
+          reportFailure s!"{label} head-only mailbox: the route and client complete"
+            (describeErrorText error)
+          ok := false
+      | .ok observed => do
+          ok := (← checkRouteOutcomeOk s!"{label} head-only mailbox: the route returns .ok ()"
+            run.routeOutcome?) && ok
+          ok := (← checkH2Handshake s!"{label} head-only mailbox" options
+            observed.firstFrame observed.secondFrame) && ok
+          ok := (← checkExchange s!"{label} head-only mailbox" headPairs ByteArray.empty
+            #[headExpected] (#[] : Array String) false observed) && ok
+    pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
 /-! ## Contract run -/
 
 def run : IO Bool := do
@@ -5509,13 +5915,14 @@ def run : IO Bool := do
   let attestedMailboxFlowControl ← runAttestedMailboxFlowControl
   let attestedMailboxHeadOnlyBodyless ← runAttestedMailboxHeadOnlyBodyless
   let attestedMailboxResetFailures ← runAttestedMailboxResetFailures
+  let immediateDataNoLookahead ← runImmediateDataNoLookahead
   pure (fastWireParity && inlineEntryPoints && fallbackControls && flowControl
     && typedFailures && resetStop && boundedBuffering && attestedWireParity
     && attestedEntryPoints && attestedFallbackGates && attestedFlowControl
     && attestedHeadOnlyBodyless && attestedGatedSource && attestedMailboxWireParity
     && attestedMailboxFallbackGates && attestedMailboxBodyfulRequest
     && attestedMailboxFlowControl && attestedMailboxHeadOnlyBodyless
-    && attestedMailboxResetFailures)
+    && attestedMailboxResetFailures && immediateDataNoLookahead)
 
 end H2InlineFastPathContract
 

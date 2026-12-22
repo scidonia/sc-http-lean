@@ -3203,6 +3203,12 @@ require_harness_fact harness-serve-shared '`HttpServerLeanin.serveH1SinglePinned
 require_harness_fact harness-existing-h1-shared 'The `bench-serving --mode h1-single-pinned-buffered` mode drives `serveH1SinglePinnedBuffered` and is preserved for the historical 20-arm serving matrix; it is not a scaling arm of this driver.'
 require_harness_fact harness-h2-route '`HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` is the carrier-group/pinned/streaming/h2 route'
 require_harness_fact harness-h2-shared '`HttpServerLeanin.serveH2SinglePinnedStreaming` is the single/pinned/streaming/h2 caller-owned route'
+require_harness_fact harness-h2-reader-child 'Both dispatch selections spawn one compiled connection reader child on the owner lane feeding the connection event channel'
+require_harness_fact harness-h2-off-owner-pump 'a non-fast inline streaming response'"'"'s body pump runs off-owner so the owner observes a peer reset during a live response'
+require_harness_fact harness-h2-pool-width 'width `serveH2SharedPoolWidth` (16)'
+require_harness_fact harness-h2-credit-bound '`Http.H2.Server.maxResponsePendingBytes` (65536) through `State.responseCredit`'
+require_harness_fact harness-h2-uniform-framing 'every non-head-only trailer-free response uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing'
+require_harness_fact harness-h2-trailers '`serveH2CarrierGroupPinnedStreamingInlineTrailers` takes an `H2TrailerStreamingHandler` over `H2Response`'
 require_harness_fact harness-h2-shared-not-arm 'it is not a scaling arm'
 require_harness_fact harness-out-of-scope 'the single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) remain out of scope of this driver and are not scaling arms.'
 if guard_harness_owner_pinned <(printf '%s' "$harness_flat"); then
@@ -4939,6 +4945,7 @@ require_h2io_fact history-preserved 'All earlier sections above are preserved as
 require_h2io_fact owner-lane-actions 'owner-lane synchronous work performed in step in the compiled connection machine'
 require_h2io_fact owner-lane-actions-list '`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`, `publishStreamIO`, inline work consumption, and failure bookkeeping'
 require_h2io_fact direct-read-inline "direct-read inline connection loop, where \`.inline\` reads directly through \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its reader child and event channel"
+require_h2io_fact direct-read-historical-annotation 'historical at LeanIn v0.26.1; on the current code both dispatch selections spawn one compiled reader child on the owner lane feeding the connection event channel'
 require_h2io_fact lazy-cursor 'lazy inline request-body cursor and copy reductions'
 require_h2io_fact lazy-bodyless 'bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
 require_h2io_fact lazy-head-index 'the consumption queue advances by a head index without array copies'
@@ -4946,6 +4953,8 @@ require_h2io_fact lazy-buffer-copies 'buffer append/drop avoid copies when the b
 require_h2io_fact stage-counters 'The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts.'
 require_h2io_fact stage-inline-zero 'Every inline request sample reports `spawns=0` and `channel=0`'
 require_h2io_fact stage-mailbox-spawns '`.mailbox` request sample reports `spawns>=1`'
+require_h2io_fact current-mailbox-counter '`spawns=4` and `channel=5` for a non-attested streaming response'
+require_h2io_fact current-trailer-refusal 'head-only nonempty-trailer pre-byte stream-local refusal'
 require_h2io_fact retained-blocking-pool "retained response path still sends every response body source through the route's blocking-pool hop"
 require_h2io_fact retained-commit-stop 'LeanIn `v0.26.1`'"'"'s foreign `commitStop` stop registration and carrier wake'
 require_h2io_fact retained-no-probe 'no public owner-origin await or restart-free handler probe exists at that pin'
