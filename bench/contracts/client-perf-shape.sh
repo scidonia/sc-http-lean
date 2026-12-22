@@ -2515,7 +2515,7 @@ run_selection hyper-multi-2round 2 0.1 0.3 300 \
 
 # Lean non-std arms: non-backpressure workloads excluding duplex on both
 # H1/H2, sweeps, and handshakes.
-run_selection lean-a 1 0.1 0.3 300 \
+run_selection lean-a 1 0.1 0.3 600 \
   'lean-client-n1,lean-client-n2,lean-client-n4' \
   'bodyless,small,upload,streaming,subscription,handshake'
 run_selection lean-n8 1 0.1 0.3 300 \
