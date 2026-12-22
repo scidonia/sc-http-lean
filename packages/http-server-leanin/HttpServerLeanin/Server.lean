@@ -3,6 +3,7 @@ import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Upgrade
 import Http.H1
 import Http.Server
+import LeanIn.Runtime.AtomicUInt64
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Clock
@@ -2827,30 +2828,30 @@ runs inline when an executor stop has already taken the connection's stop regist
 stopped route closes its job and registration without refusing its finalizer. -/
 private def teardownStreamingDriver (pc : LeanIn.Runtime.PinnedConn)
     (rt : StreamingDriverRuntime) : LeanIn.Runtime.Pinned Unit := do
-  pinnedLiftIO pc (markSinkClosedIO rt)
-  match ← pinnedLiftIO pc rt.readWaitRef.get with
+  pinnedCallback pc (markSinkClosedIO rt)
+  match ← pinnedCallback pc rt.readWaitRef.get with
   | some wait =>
-      pinnedLiftIO pc (rt.readWaitRef.set none)
-      pinnedLiftIO pc (LeanIn.Task.Cancel.cancel wait.stop.token)
+      pinnedCallback pc (rt.readWaitRef.set none)
+      pinnedCallback pc (LeanIn.Task.Cancel.cancel wait.stop.token)
       drainStreamingChild wait.child
   | none => pure ()
-  match ← pinnedLiftIO pc rt.jobWaitRef.get with
+  match ← pinnedCallback pc rt.jobWaitRef.get with
   | some wait =>
-      pinnedLiftIO pc (rt.jobWaitRef.set none)
-      pinnedLiftIO pc (LeanIn.Runtime.StreamJob.cancel rt.job)
+      pinnedCallback pc (rt.jobWaitRef.set none)
+      pinnedCallback pc (LeanIn.Runtime.StreamJob.cancel rt.job)
       drainStreamingChild wait.child
   | none => pure ()
-  let done? ← pinnedLiftIO pc rt.doneJoin.value?
+  let done? ← pinnedCallback pc rt.doneJoin.value?
   if done?.isNone then
-    match ← pinnedLiftIO pc rt.childRef.get with
+    match ← pinnedCallback pc rt.childRef.get with
     | some child =>
         LeanIn.Runtime.Pinned.handle
           (LeanIn.Runtime.Pinned.cancel child
             (.userError "the streaming response route closed before the producer finished"))
           (fun _ => pure ())
     | none => pure ()
-  pinnedLiftIO pc (LeanIn.Runtime.StreamJob.cancel rt.job)
-  pinnedLiftIO pc (LeanIn.Runtime.WakeRegistration.close rt.registration)
+  pinnedCallback pc (LeanIn.Runtime.StreamJob.cancel rt.job)
+  pinnedCallback pc (LeanIn.Runtime.WakeRegistration.close rt.registration)
 
 /-- Run the streaming driver with its teardown on every exit, preserving the driver's own
 outcome or failure after the sink, job, producer and wake registration are closed. -/
@@ -4139,7 +4140,7 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
   | none => pure ()
   | some observe =>
       let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
-      pinnedLiftIO pc (observe loop?)
+      pinnedCallback pc (observe loop?)
   try
     handleConnectionPinned pool clock controls
       (fun head cursor => handler context
@@ -4147,7 +4148,7 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
       (finishPlanPinned pc pool clock controls requestLimits) requestLimits
       pc ByteArray.empty
   catch error =>
-    pinnedLiftIO pc (onBodyFailure error)
+    pinnedCallback pc (onBodyFailure error)
 
 /-- Serve HTTP/1 response plans on LeanIn's caller-owned pinned serving route, with `n = 1`: one
 acceptor on the caller-owned `CarrierLoop`, every accepted connection a `PinnedConn` body on
@@ -4858,18 +4859,19 @@ private def serveWithAdmission (gate? : Option AdmissionGate)
         pure result
       else pure ()
 
-/-! ## The dispatched route's teardown and per-request state
+/-! ## The dispatched routes' teardown and per-request state
 
-  The dispatched route composes two drains: LeanIn's group drain inside
-  `serveGroupCarriersWithReport`, and the route's own handler drain for one ticket per dispatched
-  request. A ticket covers the handler execution, the response write on the connection's owner
-  lane (including any blocking-pool body pull) and the connection's reuse/close decision, so the
-  drain closes only after every in-flight response write has returned or failed. Teardown steps
-  run on a dedicated OS thread with a local `Task.Async` driver for `Drain.close`, so the
-  group's own carrier join cannot stop the carriers underneath handler cancellation cleanup,
-  mailbox drain-loop exit or blocking-pool shutdown. -/
+  Each dispatch selection composes LeanIn's group drain inside `serveGroupCarriersWithReport`
+  and its own route-owned handler drain for one ticket per dispatched request. The inline
+  selection handles requests on the connection's owner lane through the owner-lane fast path
+  below: one unpublished `OwnerLaneCell` per connection, four per-connection atomic words,
+  atomic route counters and an atomic `DispatchDrain`, with an optional per-connection slow
+  cancellation control allocated only when the route can request cancellation. The mailbox
+  selection retains the bounded mailbox path: request state and route counters under their
+  base locks, the route drain, and the connection parked on `PinnedConn.awaitLeaf` while the
+  offered handler job runs off the owner lane. -/
 
-/-- The mailbox handler's typed result for one request, delivered from the job wrapper to the
+/-- The mailbox handler's typed result for one request, delivered from the job to the
 connection waiting in `PinnedConn.awaitLeaf`. -/
 private inductive MailboxResult where
   | served (response : Http.Server.Response)
@@ -4886,8 +4888,42 @@ private inductive RequestStage where
   | writing
   | finished
 
-/-- One dispatched request's locked state: its ticket, cancellation token and flags, first-wins
-terminal outcome, mailbox handler task handle and registered `awaitLeaf` resume callback. -/
+/-- One response awaiting its owner-lane write: inline response finishes through the request
+cursor, mailbox response carries the buffered body's rest bytes. -/
+private inductive PendingResponse where
+  | inline (cursor : RequestCursor) (response : Http.Server.Response)
+  | mailbox (rest : ByteArray) (response : Http.Server.Response)
+
+/-- What claimed a route's teardown, first-wins. -/
+private inductive DispatchedTrigger where
+  | stopToken
+  | inlineFailure (error : IO.Error)
+  | naturalReturn
+
+/-- What the teardown thread reported for steps 1–4; the route adds step 5 at group return. -/
+private structure TeardownResult where
+  stopStatus : StepStatus
+  handlers : LeanIn.Runtime.Drain.Report
+  drainStatus : StepStatus
+  mailboxStatus : StepStatus
+  mailboxReport? : Option MailboxCloseReport
+  poolStatus : StepStatus
+
+private def emptyDrainReport : LeanIn.Runtime.Drain.Report :=
+  { kind := .closed, accepted := 0, settled := 0, cancelRequested := 0, cancelFailures := 0 }
+
+/-- The dedicated cancellation error a running mailbox handler task is settled with. The job
+classifies cancellation from the request control, never from this error's text. -/
+private def handlerCancellationError : IO.Error :=
+  .userError "HttpServerLeanin.serveDispatched: the handler was cancelled"
+
+/-! ## The dispatched mailbox route (bounded mailbox path retained from base)
+
+  The mailbox selection buffers the request body on the owner lane and runs the handler job
+  off the connection's lane through the route mailbox, parking the connection on
+  `PinnedConn.awaitLeaf`. Its request state, route counts, drain and teardown coordinator keep
+  the base lock/register mechanics; the inline selection below uses its own owner-lane path. -/
+
 private structure RequestData where
   stage : RequestStage := .created
   /-- Whether this request belongs to the mailbox selection (a separate handler task handle). -/
@@ -5040,11 +5076,6 @@ private def DispatchCounts.snapshot (c : DispatchCounts) :
   c.withLock do
     pure (← c.handlers.get, ← c.refusedConnections.get)
 
-/-- The dedicated cancellation error a running mailbox handler task is settled with. The wrapper
-classifies cancellation by the request state, never by this error's text. -/
-private def handlerCancellationError : IO.Error :=
-  .userError "HttpServerLeanin.serveDispatched: the handler was cancelled"
-
 /-- Record one dispatched request's terminal outcome first-wins, count it, and settle its ticket
 first-wins outside the request lock. The count is recorded before settlement so a joining route
 never observes a settled route handler with an unrecorded outcome. -/
@@ -5141,83 +5172,6 @@ private def requestCancelAction (state : RequestState) (counts : DispatchCounts)
       | some token => LeanIn.Task.Cancel.cancel token
       | none => pure ()
 
-private inductive InlineTurn where
-  | response
-  | cancelled
-
-/-- Re-check one inline request after its handler returned: cancellation that won while running
-suppresses the response, records `cancelledRunning` and settles the ticket; otherwise the request
-enters the response path and the response writes normally. -/
-private def RequestState.inlineAfterHandlerResponse (state : RequestState)
-    (counts : DispatchCounts) : IO InlineTurn := do
-  let (turn, won, ticket?) ← state.withLock do
-    let d ← state.data.get
-    if d.outcome?.isSome then
-      let ticket? := d.ticket?
-      state.data.set { d with ticket? := none,
-                              ticketSettled := d.ticketSettled || ticket?.isSome }
-      pure (InlineTurn.cancelled, false, ticket?)
-    else if d.cancelRequested then
-      let ticket? := d.ticket?
-      state.data.set
-        { d with outcome? := some .cancelledRunning, stage := .finished,
-                 ticket? := none,
-                 ticketSettled := d.ticketSettled || ticket?.isSome }
-      pure (InlineTurn.cancelled, true, ticket?)
-    else
-      state.data.set { d with stage := .writing }
-      pure (InlineTurn.response, false, none)
-  if won then
-    counts.recordOutcome .cancelledRunning
-  match ticket? with
-  | some ticket =>
-      let _ ← LeanIn.Runtime.Drain.Ticket.settle ticket
-      pure ()
-  | none => pure ()
-  pure turn
-
-private inductive InlineErrorTurn where
-  | failed
-  | cancelled
-
-/-- Classify one inline request whose handler threw: cancellation that won while running
-suppresses the error and records `cancelledRunning`; otherwise the request records
-`handlerFailed` and settles its ticket before the route claims teardown. -/
-private def RequestState.inlineAfterHandlerError (state : RequestState)
-    (counts : DispatchCounts) (error : IO.Error) : IO InlineErrorTurn := do
-  let (turn, won, ticket?) ← state.withLock do
-    let d ← state.data.get
-    if d.outcome?.isSome then
-      let ticket? := d.ticket?
-      state.data.set { d with ticket? := none,
-                              ticketSettled := d.ticketSettled || ticket?.isSome }
-      pure (InlineErrorTurn.cancelled, false, ticket?)
-    else if d.cancelRequested then
-      let ticket? := d.ticket?
-      state.data.set
-        { d with outcome? := some .cancelledRunning, stage := .finished,
-                 ticket? := none,
-                 ticketSettled := d.ticketSettled || ticket?.isSome }
-      pure (InlineErrorTurn.cancelled, true, ticket?)
-    else
-      let ticket? := d.ticket?
-      state.data.set
-        { d with outcome? := some (.handlerFailed error), stage := .finished,
-                 ticket? := none,
-                 ticketSettled := d.ticketSettled || ticket?.isSome }
-      pure (InlineErrorTurn.failed, true, ticket?)
-  match turn with
-  | .failed =>
-      if won then counts.recordOutcome (.handlerFailed error)
-  | .cancelled =>
-      if won then counts.recordOutcome .cancelledRunning
-  match ticket? with
-  | some ticket =>
-      let _ ← LeanIn.Runtime.Drain.Ticket.settle ticket
-      pure ()
-  | none => pure ()
-  pure turn
-
 private inductive MailboxCompletion where
   | served
   | cancelled
@@ -5266,24 +5220,6 @@ private def RequestState.mailboxAfterFailure (state : RequestState)
       if won then counts.recordOutcome (.handlerFailed error)
   | _ => pure ()
   pure completion
-
-/-- What claimed a route's teardown, first-wins. -/
-private inductive DispatchedTrigger where
-  | stopToken
-  | inlineFailure (error : IO.Error)
-  | naturalReturn
-
-/-- What the teardown thread reported for steps 1–4; the route adds step 5 at group return. -/
-private structure TeardownResult where
-  stopStatus : StepStatus
-  handlers : LeanIn.Runtime.Drain.Report
-  drainStatus : StepStatus
-  mailboxStatus : StepStatus
-  mailboxReport? : Option MailboxCloseReport
-  poolStatus : StepStatus
-
-private def emptyDrainReport : LeanIn.Runtime.Drain.Report :=
-  { kind := .closed, accepted := 0, settled := 0, cancelRequested := 0, cancelFailures := 0 }
 
 /-- The shared teardown coordinator state, all under the coordinator's lock. -/
 private structure TeardownState where
@@ -5590,75 +5526,6 @@ private structure DispatchedRoute (cap : Nat) (Context : Type) where
   /-- The route's per-call controls for connection reads. -/
   recvControls : LeanIn.Runtime.PinnedRecvControls
 
-/-- One response awaiting its owner-lane write: inline response finishes through the request
-cursor, mailbox response carries the buffered body's rest bytes. -/
-private inductive PendingResponse where
-  | inline (cursor : RequestCursor) (response : Http.Server.Response)
-  | mailbox (rest : ByteArray) (response : Http.Server.Response)
-
-/-- Dispatch one inline request on the connection's owner lane: admit its ticket, transition
-the request to running before invoking the handler, and classify the handler's result by the
-request state. Cancellation that won while running suppresses the response or error and
-records `cancelledRunning`; an actual handler error settles the ticket and claims the route
-teardown, holding the connection body until cleanup completes before rethrowing the original
-error. -/
-private def dispatchInlineRequest {cap : Nat} {Context : Type}
-    (route : DispatchedRoute cap Context) (handler : DispatchHandler Context)
-    (pc : LeanIn.Runtime.PinnedConn) (head : Http.H1.RequestHead)
-    (cursor : RequestCursor) :
-    LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)) := do
-  let created? ← pinnedLiftIO pc do
-    if ← route.coordinator.isStopped then
-      route.counts.recordOutcome .refused
-      pure (none : Option (LeanIn.Task.Cancel × RequestState))
-    else do
-      let cancel ← LeanIn.Task.Cancel.new
-      let state ← RequestState.new (some cancel) false
-      pure (some (cancel, state))
-  match created? with
-  | none => pure none
-  | some (cancel, state) =>
-      let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
-      let started ← pinnedLiftIO pc do
-        let admitted ← state.withLock do
-          match (← LeanIn.Runtime.Drain.admit route.handlers
-              (requestCancelAction state route.counts route.push) :
-                LeanIn.Runtime.Drain.Admission) with
-          | .refused => pure false
-          | .accepted ticket =>
-              let d ← state.data.get
-              state.data.set { d with ticket? := some ticket, stage := .admitted }
-              pure true
-        if !admitted then
-          route.counts.recordOutcome .refused
-          pure false
-        else
-          state.tryStart
-      if !started then
-        -- Cancellation won between admission and handler start: the cancel action recorded
-        -- `cancelledBeforeStart` and settled the ticket; no handler runs and no response is written.
-        pure none
-      else do
-        let request : DispatchRequest :=
-          { head := head, lane? := lane?, body := .live cursor.next, cancel? := some cancel }
-        let result : Except IO.Error Http.Server.Response ←
-          try
-            pure (.ok (← handler route.handlerContext request))
-          catch error => pure (.error error)
-        match result with
-        | .ok response =>
-            match ← pinnedLiftIO pc (state.inlineAfterHandlerResponse route.counts) with
-            | .response => pure (some (state, PendingResponse.inline cursor response))
-            | .cancelled => pure none
-        | .error error =>
-            match ← pinnedLiftIO pc (state.inlineAfterHandlerError route.counts error) with
-            | .cancelled => pure none
-            | .failed =>
-                let _ ← pinnedLiftIO pc
-                  (route.coordinator.claimTrigger (.inlineFailure error))
-                route.coordinator.awaitCleanup pc
-                throw error
-
 /-- The compiled mailbox job body: check the request state before starting (a job cancelled while
 queued or withheld skips the handler entirely), spawn the handler computation on the shared
 executor, record the task handle and cancel it if cancellation was granted before the handle was
@@ -5949,61 +5816,10 @@ private def serveDispatchedConnectionBody {cap : Nat} {Context : Type}
   match outcome with
   | .ok () => pure ()
   | .error error => throw error
-
-/-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
-interface, returning the route's observational teardown report beside the existing pair.
-`DispatchSelection.inline` runs the handler on the connection's owner lane with the same
-pipeline, refusal, limits, framing, reuse and handler-error behavior `serveH1CarrierGroupPinnedStreaming` has: a handler that
-raises writes no response byte, ends the connection, and LeanIn stops accepting.
-
-`DispatchSelection.mailbox` drains the request body on the owner lane into a buffer, then offers
-the handler computation to the selection's bounded mailbox as a job that spawns the handler off
-the connection's lane and awaits its completion. The connection's progress is withheld through
-`PinnedConn.awaitLeaf` until the job's outcome returns to the owner lane — a full mailbox
-therefore withholds that connection without parking its lane — and the owner lane then writes a
-successful response with the same reuse policy and keep-alive loop the inline path uses. A
-handler computation that fails closes its connection without writing a response byte and calls
-the mailbox's required `onHandlerFailure` callback; the route keeps serving the remaining
-connections. That differs deliberately from the inline route's stop-accepting handler-error
-behavior.
-
-Every dispatched request holds one ticket in the route handler drain from admission through its
-response write or no-response close decision. Teardown is claimed first-wins by the optional
-`options.stop?` token, an actual inline handler failure, or natural group return; the route then
-stops accepting handlers, closes the handler drain under `options.teardown` (`.settle` waits
-every ticket without cancelling, `.abort` requests cancellation once, and `.cancelAfter` cancels
-at the caller-supplied `Clock`'s deadline without reading a live clock), shuts the mailbox down
-when the selection is `.mailbox`, shuts the blocking pool down and waits for it, and observes the
-group's own connection drain at group return. The returned `DispatchReport` carries the terminal
-`CloseOutcome`, one `StepRecord` per teardown step in fixed order, the group and handler drain
-reports, first-wins handler outcome counts, generated refused-connection count, and `mailbox?` —
-the `MailboxCloseReport` for a clean `.mailbox` close, `none` for inline or a failed
-`closeMailboxes` step. A per-request `cancel?` token is fired with `Task.Cancel.cancel` for a
-running handler, and a running mailbox handler's task is also cancelled with `Task.Task.cancel`.
-`options.stop?` stops route admission and handlers, not LeanIn's listener: a connection
-LeanIn accepts after stop is closed at the route boundary with zero request bytes read and zero
-response bytes written, counted in `refusedConnections`, and a request read on an accepted
-keep-alive connection after stop is refused with zero response bytes, counted in
-`handlerOutcomes.refused`. Inline handlers that ignore cancellation keep their ticket unsettled
-and close waits for it; an idle keep-alive connection parked in a request read is not
-interrupted; and a blocking-pool response-body producer that never returns keeps its response
-write and the pool wait open.
-
-`options.admission?` bounds the connections currently being served on both selection branches:
-`some n` refuses a connection accepted while `n` connections are already being served — the
-connection is closed at the accept boundary on its own owner without a request byte read or a
-response byte written, and the route keeps serving the connections it admitted — while `none`
-admits every accepted connection. The count is occupancy, so a refused connection frees no slot
-and a connection's slot is released when its keep-alive session ends. The trailing `readControls`
-supplies the per-call controls for the route's request-head and request-body reads; its default
-preserves the existing read behavior, and `options.stop?` remains route teardown only, so an idle
-keep-alive read is not interrupted unless the caller supplies `readControls.stop?`. `serveH1CarrierGroupPinnedStreaming` and
-`serveH1CarrierGroupPinnedStreamingUpgrade` take no `DispatchOptions`; both accept the same trailing `readControls` parameter
-for their request reads. -/
-def serveH1CarrierGroupPinnedDispatchWithReport {cap : Nat} {Context : Type}
+private def serveDispatchedMailboxRoute {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
-    (selection : DispatchSelection Context)
+    (mailbox : RequestMailbox Context)
     (options : DispatchOptions := {})
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
@@ -6018,10 +5834,7 @@ def serveH1CarrierGroupPinnedDispatchWithReport {cap : Nat} {Context : Type}
   let (clock, recvControls) := resolveReadControls hooks readControls
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
   let handlers ← LeanIn.Runtime.Drain.new
-  let mailbox? : Option (Mailbox (LeanIn.Task.Async Unit)) :=
-    match selection with
-    | .inline _ => none
-    | .mailbox mailbox => some mailbox.mailbox
+  let mailbox? : Option (Mailbox (LeanIn.Task.Async Unit)) := some mailbox.mailbox
   let coordinator ← TeardownCoordinator.new handlers options.teardown pool mailbox?
   let counts ← DispatchCounts.new
   let push := LeanIn.Runtime.sharedPush executor
@@ -6031,13 +5844,8 @@ def serveH1CarrierGroupPinnedDispatchWithReport {cap : Nat} {Context : Type}
       coordinator := coordinator, counts := counts, clock := clock,
       recvControls := recvControls }
   let connectionBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
-    match selection with
-    | .inline handler =>
-        fun pc => serveDispatchedConnectionBody route
-          (fun pc head cursor => dispatchInlineRequest route handler pc head cursor) pc
-    | .mailbox mailbox =>
-        fun pc => serveDispatchedConnectionBody route
-          (fun pc head cursor => dispatchMailboxRequest route mailbox pc head cursor) pc
+    fun pc => serveDispatchedConnectionBody route
+      (fun pc head cursor => dispatchMailboxRequest route mailbox pc head cursor) pc
   let announceWithSignal : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
     fun boundAddr listenerRoute => do
       coordinator.markCarriersLive
@@ -6129,6 +5937,1154 @@ def serveH1CarrierGroupPinnedDispatchWithReport {cap : Nat} {Context : Type}
           handlers := teardown.handlers, handlerOutcomes := handlerOutcomes,
           refusedConnections := refusedConnections, mailbox? := teardown.mailboxReport? }
       pure (carriers, outcome, report)
+
+/-! ## The inline dispatch selection's owner-lane fast path and per-request state -/
+
+/-- The per-connection state whose operations run only on the connection's owner lane: the
+current request's generation, stage, ticket flag and recorded outcome, and the connection's
+cached accepted-loop identity. No thread other than the owner lane reads or writes this cell. -/
+private structure DispatchConnectionState where
+  generation : Nat := 0
+  stage : RequestStage := .finished
+  ticketActive : Bool := false
+  outcome? : Option HandlerOutcome := none
+  /-- The connection's accepted-loop identity, read once at connection start. -/
+  acceptedLoopId? : Option Nat := none
+
+private instance : Nonempty DispatchConnectionState :=
+  ⟨{ }⟩
+
+private def atomNew (initial : UInt64) : IO LeanIn.Runtime.AtomicUInt64 :=
+  LeanIn.Runtime.AtomicUInt64.new initial
+
+private def atomLoad (cell : LeanIn.Runtime.AtomicUInt64) : IO UInt64 :=
+  liftM (LeanIn.Runtime.AtomicUInt64.loadAcquire cell)
+
+private def atomStore (cell : LeanIn.Runtime.AtomicUInt64) (value : UInt64) : IO Unit :=
+  liftM (LeanIn.Runtime.AtomicUInt64.storeRelease cell value)
+
+private def atomAdd (cell : LeanIn.Runtime.AtomicUInt64) (delta : UInt64) : IO UInt64 :=
+  liftM (LeanIn.Runtime.AtomicUInt64.fetchAddRelaxed cell delta)
+
+/-- The 64-bit decrement for an atomic admission guard. -/
+private def decrementOne : UInt64 := 0xFFFFFFFFFFFFFFFF
+
+private def encodePhase (gen : Nat) (stage : RequestStage) (active : Bool) : UInt64 :=
+  let stageNat : Nat :=
+    match stage with
+    | .created => 0
+    | .admitted => 1
+    | .running => 2
+    | .writing => 3
+    | .finished => 4
+  UInt64.ofNat (gen * 16 + stageNat + (if active then 8 else 0))
+
+/-- Decode a phase word into its generation, stage and ticket-active flag. -/
+private def decodePhase (word : UInt64) : Nat × RequestStage × Bool :=
+  let value := word.toNat
+  let gen := value / 16
+  let rest := value % 16
+  let active := rest >= 8
+  let stage :=
+    match rest % 8 with
+    | 0 => RequestStage.created
+    | 1 => RequestStage.admitted
+    | 2 => RequestStage.running
+    | 3 => RequestStage.writing
+    | _ => RequestStage.finished
+  (gen, stage, active)
+
+private def closeKindCode (kind : LeanIn.Runtime.Drain.CloseKind) : UInt64 :=
+  match kind with
+  | .closed => 1
+  | .aborted => 2
+  | .timedOut => 3
+
+private def closeKindName (code : UInt64) : LeanIn.Runtime.Drain.CloseKind :=
+  match code with
+  | 1 => .closed
+  | 2 => .aborted
+  | _ => .timedOut
+
+/-- The cancellation-only publication state of one connection in a cancellation-capable
+route: the current request's generation, its request token, and whether a cancel action
+already won the race to cancel it. -/
+private structure CancelPublication where
+  generation : Nat := 0
+  token? : Option LeanIn.Task.Cancel := none
+  cancelWon : Bool := false
+  tokenFired : Bool := false
+
+/-- The slow cancellation control allocated once per connection only when the route is
+cancellation-capable (`options.stop?` present or a non-`.settle` teardown policy). Owner-lane
+requests publish their token and task handle under its lock, and the teardown cancel action
+takes it to fire cancellation exactly once per request. -/
+private structure DispatchCancelControl where
+  lock : Std.BaseMutex
+  state : IO.Ref CancelPublication
+
+private def DispatchCancelControl.new : IO DispatchCancelControl := do
+  let lock ← Std.BaseMutex.new
+  let state ← IO.mkRef ({} : CancelPublication)
+  pure { lock := lock, state := state }
+
+private def DispatchCancelControl.withLock {α : Type} (c : DispatchCancelControl)
+    (act : IO α) : IO α := do
+  c.lock.lock
+  try
+    act
+  finally
+    c.lock.unlock
+
+/-- Publish the request token for a new generation, clearing the previous request's publish. -/
+private def DispatchCancelControl.publishToken (c : DispatchCancelControl) (gen : Nat)
+    (token : LeanIn.Task.Cancel) : IO Unit :=
+  c.withLock do
+    c.state.set { generation := gen, token? := some token }
+
+/-- Fire a running request's cancellation: mark the publication won, take the token if it has
+not yet been fired, then fire it outside the slow lock. -/
+private def DispatchCancelControl.cancelRunning (c : DispatchCancelControl) (gen : Nat) :
+    IO Unit := do
+  let token? : Option LeanIn.Task.Cancel ←
+    c.withLock do
+      let st ← c.state.get
+      if st.generation != gen then pure none
+      else
+        let token? :=
+          match st.token? with
+          | some token => if st.tokenFired then none else some token
+          | none => none
+        c.state.set
+          { st with cancelWon := true,
+                    tokenFired := st.tokenFired || token?.isSome }
+        pure token?
+  match token? with
+  | some token => LeanIn.Task.Cancel.cancel token
+  | none => pure ()
+
+/-- The per-connection cross-thread control, allocated once at connection start: the four
+atomics the owner lane and a teardown cancel action share, the optional slow cancellation
+control, and the immutable connection handle and owner-lane state cell used by targeted
+owner-lane result delivery. -/
+private structure DispatchConnControl where
+  cancelRequested : LeanIn.Runtime.AtomicUInt64
+  terminalClaim : LeanIn.Runtime.AtomicUInt64
+  phaseWord : LeanIn.Runtime.AtomicUInt64
+  settleWord : LeanIn.Runtime.AtomicUInt64
+  cancelControl? : Option DispatchCancelControl
+
+private def DispatchConnControl.new (cancelCapable : Bool) :
+    IO DispatchConnControl := do
+  let cancelRequested ← atomNew 0
+  let terminalClaim ← atomNew 0
+  let phaseWord ← atomNew 0
+  let settleWord ← atomNew 0
+  let cancelControl? ← if cancelCapable then some <$> DispatchCancelControl.new else pure none
+  pure { cancelRequested := cancelRequested, terminalClaim := terminalClaim,
+         phaseWord := phaseWord, settleWord := settleWord, cancelControl? := cancelControl? }
+
+/-- One accepted connection's registry slot: its control handle and the teardown cancellation
+action that cancels or ignores its current request. -/
+private structure DispatchConnectionSlot where
+  control : DispatchConnControl
+  cancel : IO Unit
+
+/-- The route's handler-outcome counts and refused-connection count, all atomics. -/
+private structure InlineDispatchCounts where
+  completed : LeanIn.Runtime.AtomicUInt64
+  failed : LeanIn.Runtime.AtomicUInt64
+  cancelledBeforeStart : LeanIn.Runtime.AtomicUInt64
+  cancelledRunning : LeanIn.Runtime.AtomicUInt64
+  refused : LeanIn.Runtime.AtomicUInt64
+  refusedConnections : LeanIn.Runtime.AtomicUInt64
+
+private def InlineDispatchCounts.new : IO InlineDispatchCounts := do
+  pure { completed := ← atomNew 0, failed := ← atomNew 0,
+         cancelledBeforeStart := ← atomNew 0, cancelledRunning := ← atomNew 0,
+         refused := ← atomNew 0, refusedConnections := ← atomNew 0 }
+
+private def InlineDispatchCounts.recordOutcome (c : InlineDispatchCounts)
+    (outcome : HandlerOutcome) : IO Unit := do
+  match outcome with
+  | .completed => let _ ← atomAdd c.completed 1; pure ()
+  | .handlerFailed _ => let _ ← atomAdd c.failed 1; pure ()
+  | .cancelledBeforeStart => let _ ← atomAdd c.cancelledBeforeStart 1; pure ()
+  | .cancelledRunning => let _ ← atomAdd c.cancelledRunning 1; pure ()
+  | .refused => let _ ← atomAdd c.refused 1; pure ()
+
+private def InlineDispatchCounts.recordRefusedConnection (c : InlineDispatchCounts) : IO Unit := do
+  let _ ← atomAdd c.refusedConnections 1
+  pure ()
+
+private def InlineDispatchCounts.snapshot (c : InlineDispatchCounts) :
+    IO (HandlerCounts × Nat) := do
+  let completed ← atomLoad c.completed
+  let failed ← atomLoad c.failed
+  let cancelledBeforeStart ← atomLoad c.cancelledBeforeStart
+  let cancelledRunning ← atomLoad c.cancelledRunning
+  let refused ← atomLoad c.refused
+  let refusedConnections ← atomLoad c.refusedConnections
+  pure ({ completed := completed.toNat, failed := failed.toNat,
+          cancelledBeforeStart := cancelledBeforeStart.toNat,
+          cancelledRunning := cancelledRunning.toNat, refused := refused.toNat },
+        refusedConnections.toNat)
+
+/-- The slow teardown state of a `DispatchDrain`, touched only by close and its deadline
+callback under `closeLock`. -/
+private structure DrainCloseState where
+  closeClaimed : Bool := false
+  kindCode : UInt64 := 0
+  deadlineToken? : Option LeanIn.Task.Cancel := none
+  deadlineWon : Bool := false
+  retire? : Option (IO Unit) := none
+
+/-- How a `DispatchDrain.close` starts: its kind is already decided, it waits for settlements,
+it cancels now, or it arms a `.cancelAfter` deadline. -/
+private inductive DrainCloseStart where
+  | decided (kind : LeanIn.Runtime.Drain.CloseKind)
+  | waiting
+  | cancelNow (kind : LeanIn.Runtime.Drain.CloseKind)
+  | arm (clock : LeanIn.Runtime.Clock) (after : Std.Time.Millisecond.Offset)
+      (token : LeanIn.Task.Cancel)
+
+/-- The route-owned handler drain: atomic admission, acceptance, settlement and counts on the
+request path, with policy close, cancellation and deadline handling only on the slow teardown
+path. -/
+private structure DispatchDrain where
+  admissionOpen : LeanIn.Runtime.AtomicUInt64
+  admitting : LeanIn.Runtime.AtomicUInt64
+  accepted : LeanIn.Runtime.AtomicUInt64
+  settled : LeanIn.Runtime.AtomicUInt64
+  closeKind : LeanIn.Runtime.AtomicUInt64
+  cancelRequested : LeanIn.Runtime.AtomicUInt64
+  cancelFailures : LeanIn.Runtime.AtomicUInt64
+  cancelOutstanding : LeanIn.Runtime.AtomicUInt64
+  cancelBatchDone : LeanIn.Runtime.AtomicUInt64
+  policy : LeanIn.Runtime.Drain.Policy
+  closeLock : Std.Mutex DrainCloseState
+
+private def DispatchDrain.new (policy : LeanIn.Runtime.Drain.Policy) : IO DispatchDrain := do
+  let admissionOpen ← atomNew 1
+  let admitting ← atomNew 0
+  let accepted ← atomNew 0
+  let settled ← atomNew 0
+  let closeKind ← atomNew 0
+  let cancelRequested ← atomNew 0
+  let cancelFailures ← atomNew 0
+  let cancelOutstanding ← atomNew 0
+  let cancelBatchDone ← atomNew 0
+  let closeLock ← Std.Mutex.new ({} : DrainCloseState)
+  pure { admissionOpen := admissionOpen, admitting := admitting, accepted := accepted,
+         settled := settled, closeKind := closeKind, cancelRequested := cancelRequested,
+         cancelFailures := cancelFailures, cancelOutstanding := cancelOutstanding,
+         cancelBatchDone := cancelBatchDone, policy := policy, closeLock := closeLock }
+
+private def DispatchDrain.stopAccepting (d : DispatchDrain) : IO Unit := do
+  atomStore d.admissionOpen 0
+
+/-- Begin one request's ticket admission atomically with stop: the admitting guard is held until
+the caller finishes publishing the request, and a close waits for it before snapshotting
+accepted and invoking cancel actions. -/
+private def DispatchDrain.beginAdmit (d : DispatchDrain) : IO Bool := do
+  let _ ← atomAdd d.admitting 1
+  if (← atomLoad d.admissionOpen) == 0 then
+    let _ ← atomAdd d.admitting decrementOne
+    pure false
+  else
+    let _ ← atomAdd d.accepted 1
+    pure true
+
+private def DispatchDrain.endAdmit (d : DispatchDrain) : IO Unit := do
+  let _ ← atomAdd d.admitting decrementOne
+  pure ()
+
+private partial def DispatchDrain.waitAdmitting (d : DispatchDrain) : IO Unit := do
+  if (← atomLoad d.admitting) == 0 then pure ()
+  else
+    IO.sleep 1
+    d.waitAdmitting
+
+/-- Settle one request's ticket first-wins: the claimant clears the phase ticket flag and
+increments the route's settled counter, and a later call changes nothing. -/
+private def settleDispatchedTicket (d : DispatchDrain) (control : DispatchConnControl)
+    (gen : Nat) : IO Bool := do
+  let prior ← atomAdd control.settleWord 1
+  if prior == 0 then
+    let _ ← atomAdd d.settled 1
+    atomStore control.phaseWord (encodePhase gen .finished false)
+    pure true
+  else
+    pure false
+
+/-- Synchronize with the owner-lane ticket publications before reading the drain counts: the
+coordinator slot snapshot's lock pairs with connection registration/unregistration, and an
+acquire load of each registered connection's phase word pairs with the release store after its
+admission and settlement counter updates. -/
+private def DispatchDrain.syncCounts (d : DispatchDrain)
+    (snapshot : IO (List DispatchConnectionSlot)) : IO (UInt64 × UInt64) := do
+  let slots ← snapshot
+  for slot in slots do
+    let _ ← atomLoad slot.control.phaseWord
+  let accepted ← atomLoad d.accepted
+  let settled ← atomLoad d.settled
+  pure (accepted, settled)
+
+/-- The teardown thread's wait for every accepted ticket to settle and every cancel action
+batch to finish, claiming `.closed` when a `.cancelAfter` deadline completed first. -/
+private partial def DispatchDrain.waitForClose (d : DispatchDrain)
+    (snapshot : IO (List DispatchConnectionSlot)) : IO Unit := do
+  let (accepted, settled) ← d.syncCounts snapshot
+  let kind ← atomLoad d.closeKind
+  let outstanding ← atomLoad d.cancelOutstanding
+  let batchDone ← atomLoad d.cancelBatchDone
+  let batchSettled := kind == closeKindCode .closed || batchDone != 0
+  if kind != 0 && accepted == settled && outstanding == 0 && batchSettled then
+    pure ()
+  else do
+    if kind == 0 && accepted == settled && outstanding == 0 then
+      let (claimed?, token?, retire?) ← d.closeLock.atomically do
+        let cs ← get
+        if cs.kindCode != 0 then
+          pure (false, (none : Option LeanIn.Task.Cancel), cs.retire?)
+        else
+          set { cs with kindCode := closeKindCode .closed,
+                        deadlineWon := true, retire? := none }
+          pure (true, cs.deadlineToken?, cs.retire?)
+      if claimed? then
+        atomStore d.closeKind (closeKindCode .closed)
+        match token? with
+        | some token => LeanIn.Task.Cancel.set token
+        | none => pure ()
+        match retire? with
+        | some retire => retire
+        | none => pure ()
+    IO.sleep 1
+    d.waitForClose snapshot
+
+/-- Run one cancel-action batch over the registered connection slots: take a snapshot of the
+slots, count one cancel request for every slot whose ticket is active, run its cancel action,
+and count a thrown cancel action without stopping the rest. The outstanding guard keeps close
+waiting until the batch has finished. -/
+private def DispatchDrain.runCancelActions (d : DispatchDrain)
+    (snapshot : IO (List DispatchConnectionSlot)) : IO Unit := do
+  let _ ← atomAdd d.cancelOutstanding 1
+  let failed ←
+    try
+      let slots ← snapshot
+      for slot in slots do
+        let phase ← atomLoad slot.control.phaseWord
+        let (_, _, active) := decodePhase phase
+        if active then do
+          let _ ← atomAdd d.cancelRequested 1
+          try
+            slot.cancel
+          catch _error =>
+            let _ ← atomAdd d.cancelFailures 1
+            pure ()
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  let _ ← atomAdd d.cancelOutstanding decrementOne
+  atomStore d.cancelBatchDone 1
+  match failed with
+  | some error => throw error
+  | none => pure ()
+
+private def DispatchDrain.snapshotReport (d : DispatchDrain) :
+    IO LeanIn.Runtime.Drain.Report := do
+  let kind ← atomLoad d.closeKind
+  let accepted ← atomLoad d.accepted
+  let settled ← atomLoad d.settled
+  let cancelRequested ← atomLoad d.cancelRequested
+  let cancelFailures ← atomLoad d.cancelFailures
+  pure { kind := closeKindName kind, accepted := accepted.toNat, settled := settled.toNat,
+         cancelRequested := cancelRequested.toNat, cancelFailures := cancelFailures.toNat }
+
+/-- Close the drain under its policy: stop admission, wait for an in-flight admission leaf,
+then either wait for settlement, cancel the registered connections' live requests, or arm the
+supplied clock's deadline and wait. The returned report always has `settled == accepted`. -/
+private def DispatchDrain.close (d : DispatchDrain)
+    (snapshot : IO (List DispatchConnectionSlot)) : IO LeanIn.Runtime.Drain.Report := do
+  d.stopAccepting
+  d.waitAdmitting
+  let deadlineToken? ←
+    match d.policy with
+    | .cancelAfter _ _ => some <$> LeanIn.Task.Cancel.new
+    | _ => pure none
+  let (accepted, settled) ← d.syncCounts snapshot
+  let start ← d.closeLock.atomically do
+    let cs ← get
+    if cs.closeClaimed then
+      pure DrainCloseStart.waiting
+    else
+      match d.policy with
+      | .settle =>
+          if settled == accepted then
+            set { cs with closeClaimed := true, kindCode := closeKindCode .closed }
+            pure (DrainCloseStart.decided .closed)
+          else
+            set { cs with closeClaimed := true }
+            pure DrainCloseStart.waiting
+      | .abort =>
+          set { cs with closeClaimed := true, kindCode := closeKindCode .aborted }
+          pure (DrainCloseStart.cancelNow .aborted)
+      | .cancelAfter clock after =>
+          if settled == accepted then
+            set { cs with closeClaimed := true, kindCode := closeKindCode .closed }
+            pure (DrainCloseStart.decided .closed)
+          else
+            match deadlineToken? with
+            | some token =>
+                set { cs with closeClaimed := true, deadlineToken? := some token }
+                pure (DrainCloseStart.arm clock after token)
+            | none => pure DrainCloseStart.waiting
+  match start with
+  | .decided kind =>
+      atomStore d.closeKind (closeKindCode kind)
+      d.waitForClose snapshot
+  | .waiting =>
+      d.waitForClose snapshot
+  | .cancelNow kind =>
+      atomStore d.closeKind (closeKindCode kind)
+      d.runCancelActions snapshot
+      d.waitForClose snapshot
+  | .arm clock after token =>
+      let fire : IO Unit := do
+        let (acc, sett) ← d.syncCounts snapshot
+        let decision ← d.closeLock.atomically do
+          let cs ← get
+          if cs.kindCode != 0 then
+            pure ((0 : UInt64), false)
+          else if sett == acc then
+            set { cs with kindCode := closeKindCode .closed, deadlineWon := true }
+            pure (closeKindCode .closed, false)
+          else
+            set { cs with kindCode := closeKindCode .timedOut, deadlineWon := true }
+            pure (closeKindCode .timedOut, true)
+        let (code, cancelNow) := decision
+        if code != 0 then atomStore d.closeKind code
+        if cancelNow then d.runCancelActions snapshot else pure ()
+      let retire ← clock.scheduleCancel after token fire (pure ())
+      let retireNow ← d.closeLock.atomically do
+        let cs ← get
+        if cs.kindCode != 0 || cs.deadlineWon then
+          set { cs with retire? := none }
+          pure true
+        else
+          set { cs with retire? := some retire }
+          pure false
+      if retireNow then
+        LeanIn.Task.Cancel.set token
+        retire
+      d.waitForClose snapshot
+  d.snapshotReport
+
+private def cancelRunningRequest (control : DispatchConnControl) (gen : Nat) : IO Unit := do
+  atomStore control.cancelRequested 1
+  match control.cancelControl? with
+  | some cc => cc.cancelRunning gen
+  | none => pure ()
+
+/-- The teardown cancel action for one connection's current request. A not-started request
+wins the terminal claim, records `cancelledBeforeStart` and settles its ticket; a running
+request has its token fired; a request already in the response path ignores the cancellation. -/
+private def dispatchCancelAction (drain : DispatchDrain) (counts : InlineDispatchCounts)
+    (control : DispatchConnControl) : IO Unit := do
+  let phase ← atomLoad control.phaseWord
+  let (gen, stage, active) := decodePhase phase
+  if !active then pure ()
+  else
+    match stage with
+    | .created | .admitted =>
+        let prior ← atomAdd control.terminalClaim 1
+        if prior == 0 then
+          counts.recordOutcome .cancelledBeforeStart
+          let _ ← settleDispatchedTicket drain control gen
+        else
+          cancelRunningRequest control gen
+    | .running => cancelRunningRequest control gen
+    | .writing | .finished => pure ()
+
+/-- The shared teardown coordinator state, all under the coordinator's lock. -/
+private structure InlineTeardownState where
+  stopped : Bool := false
+  trigger? : Option DispatchedTrigger := none
+  stopStatus : StepStatus := .clean
+  recordedHandlerFailure? : Option IO.Error := none
+  carriersLive : Bool := false
+  threadHandle? : Option (_root_.Task (Except IO.Error TeardownResult)) := none
+  cleanupDone : Bool := false
+  waiters : List (LeanIn.Runtime.PinnedConn.LeafResult Unit → IO Unit) := []
+  slots : List (Nat × DispatchConnectionSlot) := []
+  nextSlotId : Nat := 0
+
+private structure InlineTeardownCoordinator where
+  lock : Std.BaseMutex
+  state : IO.Ref InlineTeardownState
+  drain : DispatchDrain
+  pool : LeanIn.Runtime.BlockingPool
+  stoppedFlag : LeanIn.Runtime.AtomicUInt64
+  teardownPendingFlag : LeanIn.Runtime.AtomicUInt64
+
+private def InlineTeardownCoordinator.new (drain : DispatchDrain)
+    (pool : LeanIn.Runtime.BlockingPool) : IO InlineTeardownCoordinator := do
+  let lock ← Std.BaseMutex.new
+  let state ← IO.mkRef ({} : InlineTeardownState)
+  let stoppedFlag ← atomNew 0
+  let teardownPendingFlag ← atomNew 0
+  pure { lock := lock, state := state, drain := drain, pool := pool,
+         stoppedFlag := stoppedFlag, teardownPendingFlag := teardownPendingFlag }
+
+private def InlineTeardownCoordinator.withLock {α : Type} (c : InlineTeardownCoordinator)
+    (act : IO α) : IO α := do
+  c.lock.lock
+  try
+    act
+  finally
+    c.lock.unlock
+
+/-- Publish the coordinator's stopped and teardown-pending flags from a state under its lock,
+so the request path observes them with acquire loads and no coordinator lock. -/
+private def InlineTeardownCoordinator.refreshFlags (c : InlineTeardownCoordinator)
+    (st : InlineTeardownState) : IO Unit := do
+  atomStore c.stoppedFlag (if st.stopped then 1 else 0)
+  atomStore c.teardownPendingFlag
+    (if st.trigger?.isSome && !st.cleanupDone then 1 else 0)
+
+private def InlineTeardownCoordinator.registerSlot (c : InlineTeardownCoordinator)
+    (slot : DispatchConnectionSlot) : IO Nat :=
+  c.withLock do
+    let st ← c.state.get
+    let id := st.nextSlotId
+    c.state.set { st with nextSlotId := id + 1, slots := (id, slot) :: st.slots }
+    pure id
+
+private def InlineTeardownCoordinator.unregisterSlot (c : InlineTeardownCoordinator) (id : Nat) : IO Unit :=
+  c.withLock do
+    let st ← c.state.get
+    c.state.set { st with slots := st.slots.filter fun entry => entry.1 != id }
+
+private def InlineTeardownCoordinator.snapshotSlots (c : InlineTeardownCoordinator) :
+    IO (List DispatchConnectionSlot) :=
+  c.withLock do
+    let st ← c.state.get
+    pure (st.slots.map fun entry => entry.2)
+
+/-- Resolve every connection body parked on cleanup completion and mark cleanup complete, so a
+later body observes completion immediately. -/
+private def InlineTeardownCoordinator.markCleanupComplete (c : InlineTeardownCoordinator) : IO Unit := do
+  let waiters ← c.withLock do
+    let st ← c.state.get
+    let st' := { st with cleanupDone := true, waiters := [] }
+    c.state.set st'
+    c.refreshFlags st'
+    pure st.waiters
+  for resume in waiters do
+    resume (.value ())
+
+/-- The dedicated teardown thread's program for an inline route: record the pre-recorded
+stop-accepting step, close the route's handler drain under its policy, record the
+mailbox-shutdown step as not needed, then shut the blocking pool down and wait for it. Each
+step captures its `IO.Error` into its status without stopping the remaining safe cleanup;
+connection bodies parked on cleanup completion are resolved after steps 1–4. -/
+private def inlineTeardownThreadMain (c : InlineTeardownCoordinator) : IO TeardownResult := do
+  let stopStatus ← c.withLock do
+    pure (← c.state.get).stopStatus
+  let (handlers, drainStatus) ←
+    try
+      let report ← c.drain.close c.snapshotSlots
+      pure (report, (StepStatus.clean : StepStatus))
+    catch error => pure (emptyDrainReport, (StepStatus.failed error : StepStatus))
+  let mailboxStatus : StepStatus := .notNeeded
+  let mailboxReport? : Option MailboxCloseReport := none
+  let poolStatus ←
+    try
+      c.pool.shutdown
+      c.pool.shutdownAndWait
+      pure (StepStatus.clean : StepStatus)
+    catch error => pure (StepStatus.failed error : StepStatus)
+  c.markCleanupComplete
+  pure { stopStatus := stopStatus, handlers := handlers, drainStatus := drainStatus,
+         mailboxStatus := mailboxStatus, mailboxReport? := mailboxReport?,
+         poolStatus := poolStatus }
+
+/-- Spawn the single teardown thread if carriers are live and a trigger is claimed. The caller
+holds the coordinator lock. -/
+private def inlineSpawnTeardownLocked (c : InlineTeardownCoordinator) (st : InlineTeardownState) :
+    IO InlineTeardownState := do
+  if st.carriersLive && st.trigger?.isSome && st.threadHandle?.isNone then
+    let task ← IO.asTask (inlineTeardownThreadMain c) _root_.Task.Priority.dedicated
+    pure { st with threadHandle? := some task }
+  else
+    pure st
+
+/-- Claim the route teardown first-wins: set the route stop flag, stop handler admission, record
+the trigger and spawn the teardown thread once carriers are live. A later trigger records a
+handler failure if none was recorded yet but changes no first-wins trigger. -/
+private def InlineTeardownCoordinator.claimTrigger (c : InlineTeardownCoordinator)
+    (trigger : DispatchedTrigger) : IO Bool :=
+  c.withLock do
+    let st ← c.state.get
+    let recorded? :=
+      match trigger with
+      | .inlineFailure error =>
+          match st.recordedHandlerFailure? with
+          | some _ => st.recordedHandlerFailure?
+          | none => some error
+      | _ => st.recordedHandlerFailure?
+    if st.trigger?.isSome then
+      let st' := { st with stopped := true, recordedHandlerFailure? := recorded? }
+      c.state.set st'
+      c.refreshFlags st'
+      pure false
+    else
+      let status ←
+        try
+          c.drain.stopAccepting
+          pure (StepStatus.clean : StepStatus)
+        catch error => pure (StepStatus.failed error : StepStatus)
+      let st' : InlineTeardownState :=
+        { st with stopped := true, trigger? := some trigger, stopStatus := status,
+                  recordedHandlerFailure? := recorded? }
+      let st'' ← inlineSpawnTeardownLocked c st'
+      c.state.set st''
+      c.refreshFlags st''
+      pure true
+
+/-- Mark the group's carriers live, after the listener is bound and before any accept, and
+spawn a teardown thread whose trigger was claimed during startup. -/
+private def InlineTeardownCoordinator.markCarriersLive (c : InlineTeardownCoordinator) : IO Unit :=
+  c.withLock do
+    let st ← c.state.get
+    let st' := { st with carriersLive := true }
+    let st'' ← inlineSpawnTeardownLocked c st'
+    c.state.set st''
+    c.refreshFlags st''
+
+/-- Fast atomic observation of whether route admission is stopped. -/
+private def InlineTeardownCoordinator.isStoppedFast (c : InlineTeardownCoordinator) : IO Bool := do
+  pure ((← atomLoad c.stoppedFlag) == 1)
+
+/-- Fast atomic observation of whether a trigger has been claimed and cleanup has not
+completed. -/
+private def InlineTeardownCoordinator.teardownPendingFast (c : InlineTeardownCoordinator) : IO Bool := do
+  pure ((← atomLoad c.teardownPendingFlag) == 1)
+
+private def InlineTeardownCoordinator.recordedHandlerFailure? (c : InlineTeardownCoordinator) :
+    IO (Option IO.Error) :=
+  c.withLock do
+    pure (← c.state.get).recordedHandlerFailure?
+
+private def InlineTeardownCoordinator.carriersLive? (c : InlineTeardownCoordinator) : IO Bool :=
+  c.withLock do
+    pure (← c.state.get).carriersLive
+
+/-- Park the connection body on the coordinator's cleanup-completion waiter registry. An
+already-complete cleanup resumes immediately. A closed connection ends the wait without
+claiming completion. -/
+private def InlineTeardownCoordinator.awaitCleanup (c : InlineTeardownCoordinator)
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  let result : LeanIn.Runtime.PinnedConn.LeafResult Unit ←
+    LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) pc fun resume => do
+      let immediate ← c.withLock do
+        let st ← c.state.get
+        if st.cleanupDone then
+          pure true
+        else
+          c.state.set { st with waiters := st.waiters ++ [resume] }
+          pure false
+      if immediate then
+        resume (.value ())
+  match result with
+  | .value () => pure ()
+  | .error _ => pure ()
+  | .abort _ => pure ()
+
+/-- Join the teardown thread spawned for this route. -/
+private def InlineTeardownCoordinator.joinThread (c : InlineTeardownCoordinator) :
+    IO TeardownResult := do
+  let handle? ← c.withLock do
+    pure (← c.state.get).threadHandle?
+  match handle? with
+  | some task =>
+      match ← IO.wait task with
+      | .ok result => pure result
+      | .error error => throw error
+  | none =>
+      throw (IO.userError
+        "HttpServerLeanin.serveDispatchedWithReport: the teardown thread was not started")
+
+/-- The startup-error path before carriers start: set the route stop flag and stop handler
+admission without spawning or joining a teardown thread. -/
+private def InlineTeardownCoordinator.abortBeforeCarriers (c : InlineTeardownCoordinator) : IO Unit := do
+  c.withLock do
+    let st ← c.state.get
+    let _ : Except IO.Error Unit ←
+      try
+        c.drain.stopAccepting
+        pure (Except.ok ())
+      catch error => pure (Except.error error)
+    let st' := { st with stopped := true }
+    c.state.set st'
+    c.refreshFlags st'
+
+/-- The route's shared serving state. -/
+private structure InlineDispatchedRoute (cap : Nat) (Context : Type) where
+  handlerContext : Context
+  requestLimits : RequestLimits
+  pool : LeanIn.Runtime.BlockingPool
+  gate? : Option AdmissionGate
+  drain : DispatchDrain
+  coordinator : InlineTeardownCoordinator
+  counts : InlineDispatchCounts
+  /-- The route clock applied to each connection read. -/
+  clock : LeanIn.Runtime.Clock
+  /-- The route's per-call controls for connection reads. -/
+  recvControls : LeanIn.Runtime.PinnedRecvControls
+  /-- Whether the route can request request cancellation, enabling its slow cancel control. -/
+  cancelCapable : Bool
+
+/-- One connection's owner-lane state cell and cross-thread control, passed to its dispatch
+step. -/
+private structure DispatchConnection where
+  stateCell : LeanIn.Runtime.OwnerLaneCell DispatchConnectionState
+  control : DispatchConnControl
+
+/-- One inline response awaiting its owner-lane write through the request cursor. -/
+private structure InlinePendingResponse where
+  cursor : RequestCursor
+  response : Http.Server.Response
+
+/-- Dispatch one inline request on the connection's owner lane: claim admission and ticket
+with atomics in one owner-lane `liftIO` leaf, invoke the handler directly, classify the result
+in one fused leaf with count-before-settlement ordering, and on an actual failure settle the
+ticket, claim the route teardown and hold the connection body until cleanup completes before
+rethrowing the original error. -/
+private def dispatchInlineRequest {cap : Nat} {Context : Type}
+    (route : InlineDispatchedRoute cap Context) (handler : DispatchHandler Context)
+    (pc : LeanIn.Runtime.PinnedConn) (conn : DispatchConnection)
+    (head : Http.H1.RequestHead) (cursor : RequestCursor) :
+    LeanIn.Runtime.Pinned (Option InlinePendingResponse) := do
+  let started? ← pinnedLiftIO pc do
+    if ← route.coordinator.isStoppedFast then
+      route.counts.recordOutcome .refused
+      pure (none : Option (Nat × LeanIn.Task.Cancel × Option Nat))
+    else do
+      let admitted ← route.drain.beginAdmit
+      if !admitted then
+        route.counts.recordOutcome .refused
+        pure (none : Option (Nat × LeanIn.Task.Cancel × Option Nat))
+      else do
+        let control := conn.control
+        let state : DispatchConnectionState ← liftM conn.stateCell.get
+        let gen := state.generation + 1
+        let tokenResult : Except IO.Error LeanIn.Task.Cancel ←
+          try
+            atomStore control.terminalClaim 0
+            atomStore control.cancelRequested 0
+            atomStore control.settleWord 0
+            atomStore control.phaseWord (encodePhase gen .running true)
+            let _ ← atomAdd control.terminalClaim 1
+            let cancel ← LeanIn.Task.Cancel.new
+            match control.cancelControl? with
+            | some cc => cc.publishToken gen cancel
+            | none => pure ()
+            pure (.ok cancel)
+          catch error => pure (.error error)
+        match tokenResult with
+        | .error error =>
+            route.counts.recordOutcome (.handlerFailed error)
+            let _ ← settleDispatchedTicket route.drain control gen
+            route.drain.endAdmit
+            throw error
+        | .ok cancel =>
+            let state' :=
+              { state with generation := gen, stage := .running, ticketActive := true,
+                           outcome? := none }
+            liftM (conn.stateCell.set state')
+            route.drain.endAdmit
+            pure (some (gen, cancel, state'.acceptedLoopId?))
+  match started? with
+  | none => pure none
+  | some (gen, cancel, lane?) =>
+      let request : DispatchRequest :=
+        { head := head, lane? := lane?, body := .live cursor.next, cancel? := some cancel }
+      let result : Except IO.Error Http.Server.Response ←
+        try
+          pure (.ok (← handler route.handlerContext request))
+        catch error => pure (.error error)
+      match result with
+      | .ok response =>
+          let turn ← pinnedLiftIO pc do
+            let control := conn.control
+            if (← atomLoad control.cancelRequested) == 1 then
+              route.counts.recordOutcome .cancelledRunning
+              let state : DispatchConnectionState ← liftM conn.stateCell.get
+              liftM (conn.stateCell.set
+                { state with stage := .finished, outcome? := some .cancelledRunning,
+                              ticketActive := false })
+              let _ ← settleDispatchedTicket route.drain control gen
+              pure (false)
+            else do
+              let state : DispatchConnectionState ← liftM conn.stateCell.get
+              liftM (conn.stateCell.set
+                { state with stage := .writing, outcome? := none, ticketActive := true })
+              atomStore control.phaseWord (encodePhase gen .writing true)
+              pure true
+          if turn then pure (some { cursor := cursor, response := response })
+          else pure none
+      | .error error =>
+          let turn ← pinnedLiftIO pc do
+            let control := conn.control
+            if (← atomLoad control.cancelRequested) == 1 then
+              route.counts.recordOutcome .cancelledRunning
+              let state : DispatchConnectionState ← liftM conn.stateCell.get
+              liftM (conn.stateCell.set
+                { state with stage := .finished, outcome? := some .cancelledRunning,
+                              ticketActive := false })
+              let _ ← settleDispatchedTicket route.drain control gen
+              pure (false)
+            else do
+              route.counts.recordOutcome (.handlerFailed error)
+              let state : DispatchConnectionState ← liftM conn.stateCell.get
+              liftM (conn.stateCell.set
+                { state with stage := .finished, outcome? := some (.handlerFailed error),
+                              ticketActive := false })
+              let _ ← settleDispatchedTicket route.drain control gen
+              pure true
+          if turn then
+            let _ ← pinnedLiftIO pc
+              (route.coordinator.claimTrigger (.inlineFailure error))
+            route.coordinator.awaitCleanup pc
+            throw error
+          else pure none
+
+/-- Finish one written request on the owner lane in one fused step: record the outcome count,
+mark the owner state finished, settle the ticket first-wins, and optionally read the route stop
+flag for the keep-alive decision. -/
+private def finishWrittenRequest {cap : Nat} {Context : Type}
+    (route : InlineDispatchedRoute cap Context) (conn : DispatchConnection)
+    (outcome : HandlerOutcome) (checkStopped : Bool) : IO Bool := do
+  let control := conn.control
+  let state : DispatchConnectionState ← liftM conn.stateCell.get
+  let gen := state.generation
+  route.counts.recordOutcome outcome
+  liftM (conn.stateCell.set
+    { state with stage := .finished, outcome? := some outcome, ticketActive := false })
+  let _ ← settleDispatchedTicket route.drain control gen
+  if checkStopped then route.coordinator.isStoppedFast else pure false
+
+/-- Serve one accepted connection through the dispatched route: parse heads, validate framing
+and limits, create the lazy bodyless or live body cursor, dispatch one request, write its response
+while its ticket is open, settle the ticket after the write or failure, and observe route stop
+before reading the next keep-alive request. -/
+private partial def inlineHandleDispatchedConnection {cap : Nat} {Context : Type}
+    (route : InlineDispatchedRoute cap Context)
+    (dispatch : LeanIn.Runtime.PinnedConn → DispatchConnection →
+      Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned (Option InlinePendingResponse))
+    (conn : DispatchConnection)
+    (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
+    LeanIn.Runtime.Pinned Unit := do
+  match ← readHeadPinned pc route.clock route.recvControls route.requestLimits pending with
+  | .endOfConnection => pure ()
+  | .limit => do
+      if ← pinnedLiftIO pc route.coordinator.isStoppedFast then
+        pinnedLiftIO pc (route.counts.recordOutcome .refused)
+        pure ()
+      else do
+        let _ ← writeResponsePinned pc route.pool .get none headLimitRefusal
+        pure ()
+  | .ok head afterHead => do
+      if ← pinnedLiftIO pc route.coordinator.isStoppedFast then
+        pinnedLiftIO pc (route.counts.recordOutcome .refused)
+        pure ()
+      else do
+        let requestScan := requestHeadScan head
+        match requestScan.refusal? with
+        | some status => do
+            let _ ← writeResponsePinned pc route.pool head.method none
+              (refusalResponse head status)
+            pure ()
+        | none => do
+            if requestScan.fixedBodyOverLimit route.requestLimits then do
+              let _ ← writeResponsePinned pc route.pool head.method none
+                (refusalResponse head { code := 413 })
+              pure ()
+            else do
+              let cursor ←
+                if requestScan.bodyless then
+                  pure (RequestCursor.empty afterHead)
+                else do
+                  let decoder ←
+                    match requestScan.decoder? with
+                    | .ok state => pure state
+                    | .error error =>
+                        throw (.userError s!"request body framing refused: {reprStr error}")
+                  let live ← pinnedLiftIO pc
+                    (PinnedBodyCursor.new pc route.clock route.recvControls
+                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead)
+                  pure (RequestCursor.live live)
+              let turn? ←
+                try
+                  dispatch pc conn head cursor
+                catch error => do
+                  cursor.release pc
+                  throw error
+              match turn? with
+              | none => do
+                  cursor.release pc
+                  pure ()
+              | some pendingResponse => do
+                  let written : Except IO.Error (Option ByteArray) ←
+                    try
+                      let rest? ←
+                        finishResponsePinned pc route.pool route.clock route.recvControls
+                          head requestScan afterHead pendingResponse.cursor pendingResponse.response
+                      pure (.ok rest?)
+                    catch error => pure (.error error)
+                  match written with
+                  | .ok rest? =>
+                      match rest? with
+                      | none =>
+                          let _ ← pinnedLiftIO pc
+                            (finishWrittenRequest route conn .completed false)
+                          pure ()
+                      | some rest =>
+                          if ← pinnedLiftIO pc
+                            (finishWrittenRequest route conn .completed true)
+                          then pure ()
+                          else
+                            inlineHandleDispatchedConnection route dispatch conn pc rest
+                  | .error error => do
+                      pendingResponse.cursor.release pc
+                      let _ ← pinnedLiftIO pc
+                        (finishWrittenRequest route conn (.handlerFailed error) false)
+                      throw error
+
+/-- One accepted connection's body on the dispatched route: refuse it empty and count it when
+route admission is stopped, otherwise serve it under the accept admission gate with one
+owner-lane state cell, control handle and registry slot created and removed once per
+connection, and park in `PinnedConn.awaitLeaf` on cleanup completion only when the atomic
+teardown-pending flag is set when the body exits. -/
+private def inlineServeDispatchedConnectionBody {cap : Nat} {Context : Type}
+    (route : InlineDispatchedRoute cap Context)
+    (dispatch : LeanIn.Runtime.PinnedConn → DispatchConnection →
+      Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned (Option InlinePendingResponse))
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  let stopped ← pinnedLiftIO pc route.coordinator.isStoppedFast
+  let outcome : Except IO.Error Unit ←
+    try
+      if stopped then
+        pinnedLiftIO pc route.counts.recordRefusedConnection
+        pure (.ok ())
+      else do
+        serveWithAdmission route.gate? pc do
+          let stateCell ← pinnedLiftIO pc
+            (LeanIn.Runtime.OwnerLaneCell.new ({} : DispatchConnectionState))
+          let controlCreated : Except IO.Error DispatchConnControl ←
+            try
+              pure (.ok (← pinnedLiftIO pc
+                (DispatchConnControl.new route.cancelCapable)))
+            catch error => pure (.error error)
+          match controlCreated with
+          | .error error =>
+              pinnedLiftIO pc
+                (show IO Unit from liftM
+                  (LeanIn.Runtime.OwnerLaneCell.markOnPublish stateCell))
+              throw error
+          | .ok control =>
+              let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+              pinnedLiftIO pc do
+                let st : DispatchConnectionState ← liftM stateCell.get
+                liftM (stateCell.set { st with acceptedLoopId? := lane? })
+              let conn : DispatchConnection :=
+                { stateCell := stateCell, control := control }
+              let slotId ← pinnedLiftIO pc
+                (route.coordinator.registerSlot
+                  { control := control,
+                    cancel := dispatchCancelAction route.drain route.counts control })
+              let handlerOutcome : Except IO.Error Unit ←
+                try
+                  let _ ← inlineHandleDispatchedConnection route dispatch conn pc ByteArray.empty
+                  pure (.ok ())
+                catch error => pure (.error error)
+              pinnedLiftIO pc do
+                route.coordinator.unregisterSlot slotId
+                let st : DispatchConnectionState ← liftM stateCell.get
+                liftM (stateCell.set
+                  { st with generation := st.generation + 1, stage := .finished,
+                              ticketActive := false })
+                liftM (LeanIn.Runtime.OwnerLaneCell.markOnPublish stateCell)
+              match handlerOutcome with
+              | .ok () => pure ()
+              | .error error => throw error
+        pure (.ok ())
+    catch error => pure (.error error)
+  if ← pinnedLiftIO pc route.coordinator.teardownPendingFast then
+    route.coordinator.awaitCleanup pc
+  match outcome with
+  | .ok () => pure ()
+  | .error error => throw error
+
+/-- Serve the inline selection through the owner-lane fast path: per-connection state in one
+`OwnerLaneCell`, route counters and handler drain on atomics, teardown observing atomic flags,
+and the handler running on the connection's owner lane. The mailbox step is `notNeeded` and
+`mailbox?` is `none` in the returned report. -/
+private def serveDispatchedInlineRoute {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (handler : DispatchHandler Context)
+    (options : DispatchOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit × DispatchReport) := do
+  let gate? ← match options.admission? with
+    | some bound => some <$> AdmissionGate.new bound
+    | none => pure none
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let (clock, recvControls) := resolveReadControls hooks readControls
+  let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
+  let drain ← DispatchDrain.new options.teardown
+  let coordinator ← InlineTeardownCoordinator.new drain pool
+  let counts ← InlineDispatchCounts.new
+  let cancelCapable : Bool :=
+    options.stop?.isSome ||
+      match options.teardown with
+      | .settle => false
+      | _ => true
+  let route : InlineDispatchedRoute cap Context :=
+    { handlerContext := handlerContext, requestLimits := requestLimits, pool := pool,
+      gate? := gate?, drain := drain, coordinator := coordinator, counts := counts,
+      clock := clock, recvControls := recvControls, cancelCapable := cancelCapable }
+  let connectionBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun pc => inlineServeDispatchedConnectionBody route
+      (fun pc conn head cursor => dispatchInlineRequest route handler pc conn head cursor) pc
+  let announceWithSignal : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+    fun boundAddr listenerRoute => do
+      coordinator.markCarriersLive
+      announce boundAddr listenerRoute
+  let watchId? ← match options.stop? with
+    | none => pure (none : Option Nat)
+    | some token =>
+        LeanIn.Task.Cancel.watch token (do
+          let _ ← coordinator.claimTrigger .stopToken
+          pure ())
+  let unwatch : IO Unit := do
+    match options.stop?, watchId? with
+    | some token, some id => LeanIn.Task.Cancel.unwatch token id
+    | _, _ => pure ()
+  let groupAttempt :
+      Except IO.Error
+        (LeanIn.Runtime.Carriers cap × Except IO.Error Unit × LeanIn.Runtime.Drain.Report) ←
+    try
+      pure (.ok (← LeanIn.Runtime.serveGroupCarriersWithReport executor hooks p address
+        count? forceHandoff announceWithSignal connectionBody))
+    catch error => pure (.error error)
+  match groupAttempt with
+  | .error outerError =>
+      let live ← coordinator.carriersLive?
+      if live then
+        let _ ← coordinator.claimTrigger .naturalReturn
+        let _ ← coordinator.joinThread
+        unwatch
+        throw outerError
+      else
+        coordinator.abortBeforeCarriers
+        (try
+           pool.shutdown
+           pool.shutdownAndWait
+         catch _error => pure ())
+        unwatch
+        throw outerError
+  | .ok (carriers, outcome, groupReport) =>
+      let _ ← coordinator.claimTrigger .naturalReturn
+      let teardown ← coordinator.joinThread
+      unwatch
+      let recordedFailure? ← coordinator.recordedHandlerFailure?
+      let waitStatus : StepStatus :=
+        if groupReport.accepted == groupReport.settled then
+          match outcome with
+          | .ok () => .clean
+          | .error error =>
+              match recordedFailure? with
+              | some _ => .clean
+              | none => .failed error
+        else
+          match outcome with
+          | .error error => .failed error
+          | .ok () =>
+              .failed (.userError
+                "HttpServerLeanin.serveDispatchedWithReport: the group returned with accepted connections not settled")
+      let steps : List StepRecord :=
+        [ { step := .stopAccepting, status := teardown.stopStatus },
+          { step := .drainHandlers, status := teardown.drainStatus },
+          { step := .closeMailboxes, status := teardown.mailboxStatus },
+          { step := .closeBlockingPool, status := teardown.poolStatus },
+          { step := .waitConnections, status := waitStatus } ]
+      let (handlerOutcomes, refusedConnections) ← counts.snapshot
+      let closeOutcome : CloseOutcome :=
+        match steps.find? (fun record =>
+            match record.status with
+            | .failed _ => true
+            | _ => false) with
+        | some record =>
+            match record.status with
+            | .failed error => .stepFailed record.step error
+            | _ => .closed
+        | none =>
+            match recordedFailure? with
+            | some error => .handlerFailed error
+            | none =>
+                match teardown.handlers.kind with
+                | .aborted => .aborted
+                | .timedOut => .timedOut
+                | .closed => .closed
+      let report : DispatchReport :=
+        { outcome := closeOutcome, steps := steps, group := groupReport,
+          handlers := teardown.handlers, handlerOutcomes := handlerOutcomes,
+          refusedConnections := refusedConnections, mailbox? := none }
+      pure (carriers, outcome, report)
+
+/-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
+interface, returning the route's observational teardown report beside the existing pair.
+`DispatchSelection.inline` runs the handler on the connection's owner lane through the
+owner-lane fast path: per-connection request state lives in one `OwnerLaneCell`, route counters
+and handler drain use atomics, and teardown observes atomic flags with no coordinator lock on
+the request path. `DispatchSelection.mailbox` keeps the bounded mailbox path: the request body
+is buffered on the owner lane and the handler job runs off the connection's lane through the
+route mailbox, with the connection parked on `PinnedConn.awaitLeaf` until the result returns.
+
+Both selections share the route's pipeline, refusal, limits, framing, reuse and handler-error
+behavior, the accept-boundary `options.admission?` occupancy bound, and the trailing
+`readControls` for request reads. Teardown is claimed first-wins by the optional `options.stop?`
+token, an actual inline handler failure, or natural group return; the route stops accepting
+handlers, closes the handler drain under `options.teardown`, shuts the mailbox down for the
+mailbox selection (`closeMailboxes` is `notNeeded` for inline), shuts the blocking pool down and
+waits for it, and observes the group's own connection drain at group return. The returned
+`DispatchReport` carries the terminal `CloseOutcome`, one `StepRecord` per teardown step in
+fixed order, the group and handler drain reports, first-wins handler outcome counts, generated
+refused-connection count, and `mailbox?` (`none` for inline). -/
+def serveH1CarrierGroupPinnedDispatchWithReport {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (selection : DispatchSelection Context)
+    (options : DispatchOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit × DispatchReport) := do
+  match selection with
+  | .inline handler =>
+      serveDispatchedInlineRoute executor handlerContext p address handler options requestLimits
+        count? forceHandoff announce readControls
+  | .mailbox mailbox =>
+      serveDispatchedMailboxRoute executor handlerContext p address mailbox options requestLimits
+        count? forceHandoff announce readControls
 
 /-- Deprecated alias of `serveH1CarrierGroupPinnedDispatchWithReport`. -/
 @[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport" (since := "2026-12-20")]
