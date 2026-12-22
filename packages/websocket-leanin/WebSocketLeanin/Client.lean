@@ -38,6 +38,8 @@ import Http.WebSocket.Handshake
 import Http.WebSocket.Message
 import Http.WebSocket.SendQueue
 import Http.WebSocket.Session
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.LaneProvenance
 import Std.Sync.Mutex
 import TransportLeanin
 import WebSocketLeanin.Config
@@ -87,6 +89,10 @@ private structure State where
   nextMailboxId : Nat := 0
   /-- The client's mailboxes, keyed by id. -/
   mailboxes : Array MailboxEntry := #[]
+  /-- The runtime lane that created this client (executor instance, normalized worker), when one was bound. -/
+  ownerLane : Option (Nat × Nat) := none
+  /-- Whether a background pump owns this client's read admission. -/
+  pumpActive : Bool := false
 
 /-- A WebSocket client over one taken-over HTTP carrier. -/
 structure Client where
@@ -155,6 +161,11 @@ private def liftTransport {α : Type} (action : TransportLeanin.EA α) : EA α :
 private def sessionPolicy : Http.WebSocket.Session.Policy :=
   Http.WebSocket.Session.Policy.ordered
 
+/-- Whether a background pump currently owns this client's read admission. -/
+def pumpActive? (client : Client) : BaseIO Bool :=
+  client.state.atomically do
+    return (← get).pumpActive
+
 private def readSession (client : Client) : IO Http.WebSocket.Session.State :=
   client.state.atomically do
     return (← get).session
@@ -222,15 +233,26 @@ private def markFailed (client : Client) : IO (Array (LeanIn.Task.Join Unit)) :=
     set { fenced.1 with session := result.state }
     return fenced.2
 
-private def admitRead (client : Client) : IO (Except Error Bool) :=
+private def admitReadCore (client : Client) (allowPumpActive : Bool) :
+    IO (Except Error Bool) :=
   client.state.atomically do
     let current ← get
+    if current.pumpActive && !allowPumpActive then
+      return .error .busy
     match Http.WebSocket.Session.admitRead current.session with
     | .ended _ => return .ok false
     | .busy => return .error .busy
     | .admitted session =>
         set { current with session }
         return .ok true
+
+private def admitRead (client : Client) : IO (Except Error Bool) :=
+  admitReadCore client false
+
+/-- Admit the background pump's own receive, bypassing the pump-active refusal that keeps
+direct receives off a client while a pump owns its read admission. -/
+private def admitReadForPump (client : Client) : IO (Except Error Bool) :=
+  admitReadCore client true
 
 private def releaseRead (client : Client) : IO Unit :=
   updateSession client Http.WebSocket.Session.releaseRead
@@ -938,6 +960,8 @@ private def admitClose (client : Client) :
     IO (Http.WebSocket.Session.CloseAdmission × Array (LeanIn.Task.Join Unit)) := do
   client.state.atomically do
     let current ← get
+    if current.pumpActive then
+      return (Http.WebSocket.Session.CloseAdmission.busy, #[])
     let decision := Http.WebSocket.Session.admitClose sessionPolicy current.session
     match decision with
     | .admitted session =>
@@ -1361,8 +1385,10 @@ private def failUpgrade {α : Type} (stream : TransportLeanin.Stream) (error : E
 and the configured message and fragment limits apply. This is the one construction path `connect`
 and the test seam share. -/
 private def fromTakeover (takeover : TransportLeanin.Takeover) (config : Config) : EA Client := do
+  let ownerLane ← liftIO (BaseIO.toIO LeanIn.Sched.LaneProvenance.currentLane?)
   let state ← liftIO (Std.Mutex.new
-    ({ session := Http.WebSocket.Session.State.initial takeover.prefetched } : State))
+    ({ session := Http.WebSocket.Session.State.initial takeover.prefetched,
+       ownerLane := ownerLane } : State))
   let bounds : Http.WebSocket.Message.Bounds :=
     { maxMessageBytes := config.maxMessageBytes,
       maxMessageFragments := config.maxMessageFragments }
@@ -1464,14 +1490,15 @@ stopped or expired one did not.
 `none` means the carrier has ended or the client has already closed; a second concurrent receive
 is `.busy` and leaves the carrier to the first; any other failure closes the carrier and is
 reported once, as in `receive?`. -/
-def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Message) := do
+private def receiveWithCore? (client : Client) (controls : ReceiveControls)
+    (forPump : Bool) : EA (Option Message) := do
   let budget ←
     match controls.readDeadline with
     | none => pure none
     | some span => do
         let origin ← liftTransport (TransportLeanin.Takeover.readOrigin? client.takeover)
         pure (some ({ origin := origin, span := span } : Budget))
-  match ← liftIO (admitRead client) with
+  match ← liftIO (if forPump then admitReadForPump client else admitRead client) with
   | .error .busy => throw .busy
   | .error error => throw error
   | .ok false => pure none
@@ -1483,6 +1510,9 @@ def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Mes
       catch error =>
         liftIO (releaseRead client)
         throw error
+
+def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Message) :=
+  receiveWithCore? client controls false
 
 /-- Whether a receive's relative budget has any whole millisecond left; a spent or sub-millisecond
 remainder reports `false` without ending the client. -/
@@ -1541,7 +1571,10 @@ messages returns the collected prefix and leaves the remaining frames untouched.
 releases the read admission. -/
 def receiveBatch? (client : Client) (maxMessages : Nat) : EA (Array Message) := do
   if maxMessages == 0 then
-    return #[]
+    if ← liftIO (pumpActive? client) then
+      throw .busy
+    else
+      return #[]
   match ← liftIO (admitRead client) with
   | .error .busy => throw .busy
   | .error error => throw error
@@ -1561,7 +1594,10 @@ and between-buffered prefix semantics as `receiveBatch?`. -/
 def receiveBatchWith? (client : Client) (controls : ReceiveControls)
     (maxMessages : Nat) : EA (Array Message) := do
   if maxMessages == 0 then
-    return #[]
+    if ← liftIO (pumpActive? client) then
+      throw .busy
+    else
+      return #[]
   let budget ←
     match controls.readDeadline with
     | none => pure none
@@ -1680,6 +1716,349 @@ def close (client : Client) (code : Option Nat := some 1000) (reason : String :=
       catch error =>
         liftIO (releaseRead client)
         throw error
+
+/-! ## Background pump and keepalive -/
+
+/-- Configuration for one background pump over a client. -/
+structure PumpConfig where
+  /-- The bounded delivery mailbox capacity. Must be positive. -/
+  capacity : Nat := 64
+  /-- The relative read bound of each pump receive, or `none` for an unbounded wait. When a
+  receive's bound expires, the pump sends one keepalive ping and continues. -/
+  pingInterval : Option Std.Time.Millisecond.Offset := none
+  /-- The keepalive ping payload; at most 125 octets. -/
+  pingPayload : ByteArray := "keepalive".toUTF8
+  /-- The batch width `Pump.nextBatch?` uses when called without an explicit maximum. -/
+  maxBatch : Nat := 16
+
+/-- How a background pump's loop ended. -/
+inductive PumpTerminal where
+  /-- The peer sent a close frame; its code and reason are preserved. -/
+  | peerClose (info : Http.WebSocket.CloseInfo)
+  /-- The carrier ended cleanly. -/
+  | eof
+  /-- `Pump.stop` ended the loop. -/
+  | stopped
+  /-- The loop ended on a typed failure. -/
+  | failed (error : Error)
+deriving Repr, BEq
+
+private structure PumpMailboxState where
+  /-- Buffered data messages in FIFO delivery order. -/
+  messages : List Message := []
+  /-- The loop's terminal outcome, once known. -/
+  terminal : Option PumpTerminal := none
+  /-- Whether `Pump.stop` has been requested. -/
+  stopRequested : Bool := false
+  /-- Parked `Pump.next?` waiters, woken when a message arrives or the loop ends. -/
+  itemWaiters : List (LeanIn.Task.Join Unit) := []
+  /-- Parked pump-loop space waiters, woken when a consumer frees a slot or `Pump.stop` runs. -/
+  spaceWaiters : List (LeanIn.Task.Join Unit) := []
+
+private structure PumpCore where
+  client : Client
+  config : PumpConfig
+  stopTask : LeanIn.Task.Task Unit
+  ownerPush : LeanIn.Task.Item → BaseIO Unit
+  mailbox : Std.Mutex PumpMailboxState
+
+/-- A background pump over one WebSocket client.
+
+The pump owns the client's read admission while active: direct receives and direct close are
+refused with the local `.busy` error until the pump stops or ends. `Pump.next?`/`Pump.nextBatch?`
+must be awaited through the machine on the pump's owner worker, so waiter resolutions run through
+the pump's stored owner route. -/
+structure Pump where
+  private mk ::
+  private client : Client
+  private config : PumpConfig
+  private stopTask : LeanIn.Task.Task Unit
+  private ownerPush : LeanIn.Task.Item → BaseIO Unit
+  private mailbox : Std.Mutex PumpMailboxState
+  private child : LeanIn.Task.Task (Except Error Unit)
+
+private def wakeCellsAt (push : LeanIn.Task.Item → BaseIO Unit)
+    (cells : Array (LeanIn.Task.Join Unit)) : EA Unit := do
+  for cell in cells do
+    liftIO (LeanIn.Task.Join.resolveFirst cell push ())
+
+private def pumpStopFlag (core : PumpCore) : IO Bool :=
+  core.mailbox.atomically do
+    return (← get).stopRequested
+
+private inductive PumpOffer where
+  | stopped
+  | delivered (waiters : Array (LeanIn.Task.Join Unit))
+  | parked (cell : LeanIn.Task.Join Unit)
+
+/-- Offer one received data message to the bounded mailbox: deliver FIFO and wake item waiters
+when there is room, park with the message held when full, or report stop. -/
+private def pumpOffer (core : PumpCore) (message : Message)
+    (cell : LeanIn.Task.Join Unit) : IO PumpOffer :=
+  core.mailbox.atomically do
+    let state ← get
+    if state.stopRequested then
+      return .stopped
+    else if state.messages.length < core.config.capacity then
+      let waiters := state.itemWaiters.toArray
+      set { state with messages := state.messages ++ [message], itemWaiters := [] }
+      return .delivered waiters
+    else
+      set { state with spaceWaiters := state.spaceWaiters ++ [cell] }
+      return .parked cell
+
+private inductive PumpNextAttempt where
+  | item (message : Message) (space : Array (LeanIn.Task.Join Unit))
+  | terminal (terminal : PumpTerminal)
+  | parked (cell : LeanIn.Task.Join Unit)
+
+private def pumpNextAttempt (pump : Pump) (cell : LeanIn.Task.Join Unit) :
+    IO PumpNextAttempt :=
+  pump.mailbox.atomically do
+    let state ← get
+    match state.messages with
+    | message :: rest =>
+        let space := state.spaceWaiters.toArray
+        set { state with messages := rest, spaceWaiters := [] }
+        return .item message space
+    | [] =>
+        match state.terminal with
+        | some terminal => return .terminal terminal
+        | none =>
+            set { state with itemWaiters := state.itemWaiters ++ [cell] }
+            return .parked cell
+
+private inductive PumpPop where
+  | item (message : Message) (space : Array (LeanIn.Task.Join Unit))
+  | empty
+
+private def pumpTryPop (pump : Pump) : IO PumpPop :=
+  pump.mailbox.atomically do
+    let state ← get
+    match state.messages with
+    | message :: rest =>
+        let space := state.spaceWaiters.toArray
+        set { state with messages := rest, spaceWaiters := [] }
+        return .item message space
+    | [] => return .empty
+
+private def pumpFinish (core : PumpCore) (terminal : PumpTerminal) : EA Unit := do
+  let (items, spaces) ← liftIO (core.mailbox.atomically do
+    let state ← get
+    let chosen := match state.terminal with
+      | some existing => existing
+      | none => terminal
+    let items := state.itemWaiters.toArray
+    let spaces := state.spaceWaiters.toArray
+    set { state with
+      terminal := some chosen,
+      itemWaiters := [],
+      spaceWaiters := [] }
+    return (items, spaces))
+  liftIO (core.client.state.atomically do
+    let current ← get
+    set { current with pumpActive := false })
+  wakeCellsAt core.ownerPush items
+  wakeCellsAt core.ownerPush spaces
+
+private partial def pumpLoop (core : PumpCore) (held? : Option Message) :
+    EA PumpTerminal := do
+  match held? with
+  | some message => do
+      if ← liftIO (pumpStopFlag core) then
+        pure .stopped
+      else do
+        let cell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+        match ← liftIO (pumpOffer core message cell) with
+        | .stopped => pure .stopped
+        | .delivered waiters => do
+            wakeCellsAt core.ownerPush waiters
+            pumpLoop core none
+        | .parked _ => do
+            awaitJoinCell cell
+            pumpLoop core (some message)
+  | none => do
+      if ← liftIO (pumpStopFlag core) then
+        pure .stopped
+      else do
+        let controls : ReceiveControls :=
+          { stop := core.stopTask, readDeadline := core.config.pingInterval }
+        let outcome : Except Error (Option Message) ←
+          try
+            let message? ← receiveWithCore? core.client controls true
+            pure (.ok message?)
+          catch error =>
+            pure (.error error)
+        match outcome with
+        | .ok none => pure .eof
+        | .ok (some (.close code reason)) =>
+            pure (.peerClose { code := code, reason := reason })
+        | .ok (some message) => pumpLoop core (some message)
+        | .error error =>
+            if error.isCancelled then
+              pure .stopped
+            else if error.isDeadlineExpired then do
+              if ← liftIO (pumpStopFlag core) then
+                pure .stopped
+              else
+                try
+                  sendPing core.client core.config.pingPayload
+                  pumpLoop core none
+                catch pingError =>
+                  let stopped ← liftIO (pumpStopFlag core)
+                  pure (if stopped then .stopped else .failed pingError)
+            else
+              pure (.failed error)
+
+private partial def pumpRun (core : PumpCore) : EA Unit := do
+  let terminal ←
+    try
+      pumpLoop core none
+    catch error => do
+      let stopped ← liftIO (pumpStopFlag core)
+      pure (if stopped then .stopped else .failed error)
+  pumpFinish core terminal
+
+/-- Start a background pump on `client` over `executor`'s owner worker.
+
+The call must run on the connection's recorded owner lane, must name the connection owner's
+worker, and must name the same executor instance; otherwise it is refused with the typed local
+`.busy` error and nothing is spawned, no stop token is set, and the client state is unchanged.
+`capacity` must be positive and `pingPayload` at most 125 octets, otherwise the call is refused
+with a typed `.protocol` error before any spawn or state change. A second pump while one is
+active, or a client with an active read or committed close, is `.busy`.
+
+The pump spawns one background child computation on the current (owner) worker through
+`MonadAsync.spawn`, owns read admission while active, delivers data messages to a bounded FIFO
+mailbox, answers pings and peer closes through `receiveWith?`, sends keepalive pings on a receive
+deadline, and ends on `Pump.stop`, peer close, clean carrier end, cancellation, or a typed
+failure. -/
+def startPump {cap : Nat} (client : Client) (executor : LeanIn.Runtime.Executor cap)
+    (worker : Nat) (config : PumpConfig := {}) : EA Pump := do
+  let owner? ← liftIO (client.state.atomically do
+    return (← get).ownerLane)
+  let current? ← liftIO (BaseIO.toIO LeanIn.Sched.LaneProvenance.currentLane?)
+  let authorized :=
+    match owner?, current? with
+    | some (ownerInst, ownerWorker), some (curInst, curWorker) =>
+        ownerInst == curInst && ownerWorker == curWorker &&
+        LeanIn.Sched.Executor.ownerInstanceId executor == ownerInst &&
+        worker == ownerWorker
+    | _, _ => false
+  if !authorized then
+    throw .busy
+  if config.capacity == 0 then
+    throw (.protocol "pump capacity must be positive")
+  if config.pingPayload.size > 125 then
+    throw (.protocol "ping payload exceeds 125 octets")
+  let admitted ← liftIO (client.state.atomically do
+    let current ← get
+    if current.pumpActive || current.session.reading || current.session.localClose then
+      return false
+    else
+      set { current with pumpActive := true }
+      return true)
+  if !admitted then
+    throw .busy
+  let stopCell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let stopToken ← liftIO LeanIn.Task.Cancel.new
+  let stopTask : LeanIn.Task.Task Unit := ⟨stopCell, stopToken⟩
+  let mailbox ← liftIO (Std.Mutex.new ({} : PumpMailboxState))
+  let push ← currentPush
+  let core : PumpCore :=
+    { client := client, config := config, stopTask := stopTask,
+      ownerPush := push, mailbox := mailbox }
+  let child ← (LeanIn.Task.MonadAsync.spawn (pumpRun core) :
+    EA (LeanIn.Task.Task (Except Error Unit)))
+  pure ⟨client, config, stopTask, push, mailbox, child⟩
+
+/-- The configured batch width `Pump.nextBatch?` uses by default. -/
+def Pump.maxBatch (pump : Pump) : Nat := pump.config.maxBatch
+
+/-- The pump loop's terminal outcome, or `none` while it is still running. -/
+def Pump.terminal? (pump : Pump) : BaseIO (Option PumpTerminal) :=
+  pump.mailbox.atomically do
+    return (← get).terminal
+
+private partial def pumpNextLoop (pump : Pump) : EA (Option Message) := do
+  let cell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  match ← liftIO (pumpNextAttempt pump cell) with
+  | .item message space => do
+      wakeCellsAt pump.ownerPush space
+      pure (some message)
+  | .terminal terminal =>
+      match terminal with
+      | .failed error => throw error
+      | _ => pure none
+  | .parked _ => do
+      awaitJoinCell cell
+      pumpNextLoop pump
+
+/-- Pop the next delivered data message, draining buffered messages FIFO first.
+
+With the mailbox empty: a `.failed` terminal rethrows its typed error, while `peerClose`, `eof`,
+and `stopped` return `none`. While nonterminal and empty, the call parks until a message arrives
+or the loop ends. Must be awaited on the pump's owner worker. -/
+def Pump.next? (pump : Pump) : EA (Option Message) :=
+  pumpNextLoop pump
+
+private partial def pumpNextBatchLoop (pump : Pump) (maxMessages : Nat)
+    (collected : Array Message) : EA (Array Message) := do
+  if collected.size >= maxMessages then
+    pure collected
+  else
+    match ← liftIO (pumpTryPop pump) with
+    | .empty => pure collected
+    | .item message space => do
+        wakeCellsAt pump.ownerPush space
+        pumpNextBatchLoop pump maxMessages (collected.push message)
+
+/-- Pop between one and `maxMessages` delivered messages: the first waits for an item or terminal
+exactly as `Pump.next?`, and later messages drain buffered entries without waiting. `maxMessages =
+0` returns `#[]`. With no explicit maximum, `PumpConfig.maxBatch` is used. Must be awaited on the
+pump's owner worker. -/
+def Pump.nextBatch? (pump : Pump) (maxMessages : Nat := pump.maxBatch) :
+    EA (Array Message) := do
+  if maxMessages == 0 then
+    pure #[]
+  else
+    match ← pumpNextLoop pump with
+    | none => pure #[]
+    | some first => pumpNextBatchLoop pump maxMessages #[first]
+
+/-- Stop the pump: set its stop flag and stop token, wake its parked receive as a cancellation
+consuming no byte, mark the terminal outcome `stopped` if none is recorded yet, and wake both item
+and space waiters. Never blocks on a full mailbox and does not await the child loop. -/
+def Pump.stop (pump : Pump) : EA Unit := do
+  let (items, spaces) ← liftIO (pump.mailbox.atomically do
+    let state ← get
+    let terminal := match state.terminal with
+      | some _ => state.terminal
+      | none => some (PumpTerminal.stopped)
+    let items := state.itemWaiters.toArray
+    let spaces := state.spaceWaiters.toArray
+    set { state with
+      stopRequested := true,
+      terminal := terminal,
+      itemWaiters := [],
+      spaceWaiters := [] }
+    return (items, spaces))
+  liftIO (LeanIn.Task.Cancel.cancel pump.stopTask.token)
+  liftIO (LeanIn.Task.Join.resolveFirst pump.stopTask.cell pump.ownerPush ())
+  wakeCellsAt pump.ownerPush items
+  wakeCellsAt pump.ownerPush spaces
+
+/-- Stop the pump and wait for its child loop to finish, then close the client through the
+ordinary close semantics. The child's outcome is ignored after it has settled; stopping first
+clears pump-active so the close admission is not refused as busy, and a peer close that already
+released the carrier makes the close a no-op. -/
+def Pump.close (pump : Pump) : EA Unit := do
+  Pump.stop pump
+  try
+    let (_ : Unit) ← (LeanIn.Task.MonadAwait.await pump.child : EA Unit)
+    pure ()
+  catch _ => pure ()
+  WebSocketLeanin.close pump.client
 
 /-! ## The injection seam -/
 

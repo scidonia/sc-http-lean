@@ -203,6 +203,8 @@ or performs one carrier read. -/
 private partial def readImpl (sock : Socket) (controls : Option ReceiveControls) (size : UInt64) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) := do
   refuseLocalClose sock
+  if ← liftBase (WebSocketLeanin.pumpActive? sock.client) then
+    throw (.busy : StreamError)
   let request := Http.WebSocket.Session.SocketView.readSize size
   let buffered ← liftBase (loadBuffer sock)
   if !buffered.isEmpty then
@@ -238,6 +240,8 @@ when the socket accumulates a retained offset. -/
 private partial def readViewImpl (sock : Socket) (controls : Option ReceiveControls)
     (size : UInt64) : LeanIn.Task.EAsync StreamError (Option Http.WebSocket.ByteView) := do
   refuseLocalClose sock
+  if ← liftBase (WebSocketLeanin.pumpActive? sock.client) then
+    throw (.busy : StreamError)
   let request := Http.WebSocket.Session.SocketView.readSize size
   let buffered ← liftBase (loadBuffer sock)
   if !buffered.isEmpty then
