@@ -1355,12 +1355,26 @@ require_package_route_fact serve-single-pinned-containment 'A connection-scoped 
 require_package_route_fact serve-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
 require_package_route_fact serve-single-pinned-pool 'Blocking-pool shutdown runs once after `Runtime.servePinned` returns or throws and its failure is never swallowed; with a successful shutdown the runtime'"'"'s result returns unchanged.'
 require_package_route_fact serve-single-pinned-controls '`count?` bounds accepts, `announce` reports the bound address and listener route once, `onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane (`none` makes no observation call), and `readControls` governs the head and live body reads with an empty default using the route'"'"'s own live clock, no per-read deadline and no stop arm.'
-require_package_route_fact serve-single-pinned-contract-bullet 'The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.'
+require_package_route_fact serve-single-pinned-contract-bullet 'The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its behavior in 346 PASS assertions across rows R1–R8 with no measured values asserted; R8 covers the streaming-response-sink route owner-lane affinity, typed refusals, containment and stop-drain.'
 require_package_route_fact serve-single-pinned-check-description 'The H1 single-pinned streaming contract drives the public `HttpServerLeanin.serveH1SinglePinnedStreaming` route over check-owned loopback for single/pinned/streaming/h1'
-require_package_route_fact serve-single-pinned-pass-rows '282 PASS across rows R1–R7'
+require_package_route_fact serve-single-pinned-pass-rows '346 PASS across rows R1–R8'
 require_package_route_fact import-closure-single-pinned 'the H1 single-queued contract, the H1 single-pinned streaming contract, the H1 fast-path adoption contract'
-require_package_route_fact route-count-eight-core 'the package'"'"'s nine core HTTP/1.1 routes'
-require_package_route_fact route-list-eight-core '(`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch` and `serveH1CarrierGroupPinnedDispatchWithReport`)'
+require_package_route_fact route-count-eight-core 'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points)'
+require_package_route_fact route-count-eleven-http1 'eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings'
+require_package_route_fact route-list-eight-core '`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch`, `serveH1CarrierGroupPinnedDispatchWithReport`, `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`'
+require_package_route_fact streaming-sink-routes '`serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink`'
+require_package_route_fact streaming-sink-contract-target 'http-server-leanin-proxy-streaming-sink-contract'
+require_package_route_fact streaming-sink-contract-count '1316 PASS assertions across rows PS1–PS10'
+require_package_route_fact streaming-sink-types '`Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`'
+require_package_route_fact streaming-sink-h1-types '`HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`'
+require_package_route_fact streaming-sink-h2-types '`HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`'
+require_package_route_fact streaming-sink-semantics 'commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation'
+require_package_route_fact streaming-sink-no-pool 'capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream'
+require_package_route_fact h1-fastpath-1135 '1135 assertions including R6 finite streaming-response-sink route parity'
+require_package_route_fact h2-credit-h2k6 'H2K6 adds streaming-sink zero-window credit-bound write-slice/resume rows and H2K7 streaming-sink reset-during-credit-wait rows on both `.inline` and `.mailbox` dispatch'
+require_package_route_fact h2-credit-198 '198 PASS assertions across rows H2K1–H2K7'
+require_package_route_fact h2-reset-h2r3 'H2R3/H2R4 cover streaming-sink reset/GOAWAY cancellation, `.closed` operations, no late frames and sibling completion on both dispatch selections'
+require_package_route_fact h2-reset-86 '86 PASS assertions across rows H2R1–H2R4'
 package_check_block="$(awk '
   /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
   inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -1384,7 +1398,9 @@ else
     'lake build http-server-leanin-h1-single-pinned-streaming-contract &&' \
     'lake exe http-server-leanin-h1-single-pinned-streaming-contract &&' \
     'lake build http-server-leanin-h1-route-fastpath-contract &&' \
-    'lake exe http-server-leanin-h1-route-fastpath-contract &&'; do
+    'lake exe http-server-leanin-h1-route-fastpath-contract &&' \
+    'lake build http-server-leanin-proxy-streaming-sink-contract &&' \
+    'lake exe http-server-leanin-proxy-streaming-sink-contract &&'; do
     if ! printf '%s\n' "$package_check_block" | grep -qF -- "$line"; then
       printf 'FAIL package-check: missing line %s\n' "$line" >&2
       fail=1

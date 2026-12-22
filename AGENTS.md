@@ -309,7 +309,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `sorryAx`.
 - The caller supplies the executor, its own handler context, the carrier count, and the address to
   `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`, `serveH1CarrierGroupPinnedDispatch`, `serveH2CarrierGroupPinnedStreaming` and
-  `serveH2CarrierGroupPinnedStreamingInline`. LeanIn's group binds the listener,
+  `serveH2CarrierGroupPinnedStreamingInline`, and their streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink`. LeanIn's group binds the listener,
   starts one dedicated worker per carrier, and delivers every accepted connection as a
   `PinnedConn`. The pinned routes read each connection through `PinnedConn.recvWith?` under the
   route's clock and per-call controls: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`,
@@ -523,7 +523,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   its owner lane (`none` makes no observation call), and `readControls` governs the head and live
   body reads with an empty default using the route's own live clock, no per-read deadline and no
   stop arm. The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its
-  behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.
+  behavior in 346 PASS assertions across rows R1–R8 with no measured values asserted; R8 covers the streaming-response-sink route owner-lane affinity, typed refusals, containment and stop-drain.
+- H1/H2 streaming-response-sink sibling routes. The package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points); the five streaming-response-sink sibling entry points are
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`,
+  `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and
+  `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset.
 - H1 route fast-path behavior. On the pinned H1 streaming, upgrade, dispatch inline/mailbox and
   buffered routes, a response body source is eligible for the eager fixed path only when
   `BodySource.eagerBytes?` returns bytes whose size equals the source's declared `length` and the
@@ -540,7 +544,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   bookkeeping uses fused owner-lane leaves, and mailbox drain loops perform post-job
   settle/count/reoffer work in fewer awaited actions while preserving admission, cancellation,
   teardown, report and FIFO semantics. The public loopback contract
-  `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, bodyless/bodyful
+  `http-server-leanin-h1-route-fastpath-contract` pins 1135 assertions including R6 finite streaming-response-sink route parity for fast/generic parity, bodyless/bodyful
   cursor parity, fallback and error controls, and upgrade handover bytes; existing route,
   dispatch, mailbox and HTTP/2 mailbox contracts remain the preservation checks.
 - Pre-existing C9 check timing note: the C9b `(serve)` refusal-end row observes a race-dependent
@@ -1085,7 +1089,7 @@ Run every command through the flake from the repository root.
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 pinned-buffered group
   contract, the H1 single-queued contract, the H1 single-pinned streaming contract, the H1
-  fast-path adoption contract, the H1 route fast-path contract, the HTTP/2
+  fast-path adoption contract, the H1 route fast-path contract, the proxy streaming-sink contract, the HTTP/2
   inline fast-path, shared-serve and caller-owned serve contracts, and the import-closure check
   run from the package directory;
   each route check binds
@@ -1127,6 +1131,8 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-fastpath-adoption-contract &&
     lake build http-server-leanin-h1-route-fastpath-contract &&
     lake exe http-server-leanin-h1-route-fastpath-contract &&
+    lake build http-server-leanin-proxy-streaming-sink-contract &&
+    lake exe http-server-leanin-proxy-streaming-sink-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-h2-inline-fastpath-contract &&
@@ -1218,8 +1224,8 @@ Run every command through the flake from the repository root.
   default-control route; typed `.refused .stoppedLane`, `.nonOwner` and `.unregisteredThread`
   outcomes beside a valid serve control; and stop-drain leaving the route in flight until a gated
   response source releases, containing the closed-settlement error once and returning `.ok ()`;
-  it prints one `PASS`/`FAIL` line per assertion (282 PASS across rows R1–R7) and asserts no
-  measured values.
+  it prints one `PASS`/`FAIL` line per assertion (346 PASS across rows R1–R8) and asserts no
+  measured values; R8 covers the streaming-response-sink route owner-lane affinity, typed refusals, containment and stop-drain.
   The H1 route fast-path contract drives the public
   `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`,
   `HttpServerLeanin.serveH1SinglePinnedStreaming`,
@@ -1233,8 +1239,9 @@ Run every command through the flake from the repository root.
   controls in raw wire and parsed status, headers and body; bodyless and bodyful request-cursor
   parity, keep-alive and pipelined rest bytes, throwing eager sources, moved-attestation fallback,
   declared-length mismatches, generic error containment and gated fallback controls, and upgrade
-  handover continuation bytes are pinned across rows R1–R5 (including R4-e, R5-f and R5-g); it
-  prints one `PASS`/`FAIL` line per assertion and exits nonzero on failure.
+  handover continuation bytes are pinned across rows R1–R6 (including R4-e, R5-f, R5-g and R6 finite streaming-response-sink route parity); it
+  prints 1135 PASS assertions for the route fast-path contract and one `PASS`/`FAIL` line per assertion, exiting nonzero on failure.
+  The `http-server-leanin-proxy-streaming-sink-contract` drives the five H1/H2 streaming-response-sink sibling routes over check-owned loopback, covering H1/H2 head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset across both dispatch selections; it prints 1316 PASS assertions across rows PS1–PS10 and asserts no measured values.
   The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
   `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
   entry with loopback client streaming over a check-owned loopback peer, the public
@@ -1249,7 +1256,7 @@ Run every command through the flake from the repository root.
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the H1
   single-pinned streaming contract, the H1 fast-path adoption contract, the H1 route fast-path
-  contract, the HTTP/2 inline
+  contract, the proxy streaming-sink contract, the HTTP/2 inline
   fast-path contract's module, the HTTP/2
   shared-serve contract's module, the HTTP/2 caller-owned serve contract's module, the HTTP/2
   pinned raw-op contract's module and `c12`'s check module for it, without running the `c12`
@@ -1428,14 +1435,14 @@ Run every command through the flake from the repository root.
   to completion), H2K3 reset during the credit wait (stops at 8 pulls, later `WINDOW_UPDATE`
   still pulls nothing, sibling completes), H2K4 read-control stop during the credit wait (typed
   read-stopped stream and connection failure, no later pull or DATA), and H2K5 normal-window
-  uniform HEADERS/non-final DATA/empty final DATA control; H2K1 expects stage counts
-  `spawns=4` and `channel=5`. The `h2-reset-drain-contract` covers reset
+  uniform HEADERS/non-final DATA/empty final DATA control; H2K6 adds streaming-sink zero-window credit-bound write-slice/resume rows and H2K7 streaming-sink reset-during-credit-wait rows on both `.inline` and `.mailbox` dispatch; H2K1 expects stage counts
+  `spawns=4` and `channel=5`, and the contract prints 198 PASS assertions across rows H2K1–H2K7. The `h2-reset-drain-contract` covers reset
   stream draining: no queued work starts for a reset bodyful stream, its first post-reset body
   observation is the reset error rather than a queued piece, and no late frame is written for
   it; for a bodyless mailbox stream a reset before the deferred worker start (H2R1) spawns no
   worker and records no handler start, a handler already started observes its constant `.end`
   cursor after reset (H2R2) and post-reset response frames are suppressed, and a sibling
-  completes. The `h2-body-order-contract`
+  completes; H2R3/H2R4 cover streaming-sink reset/GOAWAY cancellation, `.closed` operations, no late frames and sibling completion on both dispatch selections, and the contract prints 86 PASS assertions across rows H2R1–H2R4. The `h2-body-order-contract`
   covers offset-contiguous body delivery from fragmented padded and unpadded DATA frames equal to
   the sent octets, a byte-identical one-frame control, the `.trailers` variant, and H2B1 pairing a
   bodyless stream on the direct mailbox worker with a bodyful stream order and uniform non-final
@@ -3146,15 +3153,16 @@ package appears in the ordinary build graph.
   surface changes; `Io.stop` now aborts registered carrier loops as well as the default context.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
-  response encoding, and import no `LeanIn.Http` module; the package's nine core HTTP/1.1 routes
-  (`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`,
-  `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch` and
-  `serveH1CarrierGroupPinnedDispatchWithReport`) keep using the
+  response encoding, and import no `LeanIn.Http` module; the package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points): its eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings
+  `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`,
+  `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch`, `serveH1CarrierGroupPinnedDispatchWithReport`, `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) keep using the
   shared `Http` parser, framing, and encoder, and
   `serveH2CarrierGroupPinnedStreaming` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core,
   with trailer-aware siblings `serveH2CarrierGroupPinnedStreamingTrailers`,
   `serveH2CarrierGroupPinnedStreamingInlineTrailers`, and
-  `serveH2SinglePinnedStreamingTrailers` over `H2Response`/`H2TrailerStreamingHandler`.
+  `serveH2SinglePinnedStreamingTrailers` over `H2Response`/`H2TrailerStreamingHandler`. The five streaming-response-sink sibling entry points
+  `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`,
+  `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts; they expose runtime-neutral `Http.Server.StreamingResponseHead`/`Http.Server.ResponseSinkStatus`, opaque `ResponseSink`/`H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`), `PinnedResponsePlan`/`ResponsePlan`/`PinnedResponsePlanHandler`, `PinnedStreamingRequest`/`PinnedBodyRead`/`PinnedStreamingBodyReader`, and `H2ResponsePlan`/`H2ResponsePlanResult`/`H2ResponsePlanHandler`, commit/flush heads before producers, use capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and keep `.finite` delivery unchanged.
 
   The `TransportLeanin.Pool` dispatched-call context swapped its owner-wake push to
   `tryPushPinnedRaw` because a 0.14-era foreign pinned push did not wake a native-poll-parked

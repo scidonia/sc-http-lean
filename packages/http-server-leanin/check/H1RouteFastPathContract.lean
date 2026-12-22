@@ -117,6 +117,10 @@
        request cancellation row records the handler's `BufferedRequest.cancel?` token, cancels it,
        releases the parked handler, reads zero response bytes to EOF, and reports one
        `cancelledRunning` outcome with empty `onHandlerFailure` and no failed or completed count.
+    R6 `group-pinned-streaming-sink finite fast-path parity` — the new group streaming-sink route
+       serves `.finite` plans with an attested eager fixed source, opens zero readers, and emits
+       exact wire bytes equal to the existing group streaming route's same-run controls for GET,
+       HEAD and bodyless 204 responses; bodyless and HEAD responses open no reader.
 
   Run from the package directory:
     lake build http-server-leanin-h1-route-fastpath-contract &&
@@ -5040,6 +5044,136 @@ def runR5 : IO Bool := do
   pure (aRow && bRow && cRow && dMoved && dNext && dThrow && eRow && fRow
     && gAdmission && gStop && gCancel)
 
+/-! ## R6: group-pinned-streaming-sink finite fast-path parity -/
+
+def withGroupSinkRoute {α : Type} (connections : Nat)
+    (handler : PinnedResponsePlanHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {}) : IO (GroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink executor () 1
+          (LeanIn.Runtime.loopback 0) handler
+          (requestLimits := requestLimits) (count? := some connections)
+          (announce := fun address _ => Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeResult := .error error }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _error => pure ()
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .error error, routeResult := served }
+      | .ok value => do
+          let served : Except IO.Error Unit ← match ← IO.wait server with
+            | .ok () => pure (.ok ())
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .ok value, routeResult := served }
+
+def r6Label : String := "R6 group-pinned-streaming-sink finite fast-path parity"
+
+def r6HeadCloseRequest (target : String) : ByteArray :=
+  ("HEAD " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+def runR6FiniteFastPath : IO Bool := do
+  let label := r6Label
+  let getTarget := "/r6/finite/get"
+  let headTarget := "/r6/finite/head"
+  let bodylessTarget := "/r6/finite/bodyless"
+  let getBody : ByteArray := "H1RouteFastPath-R6-get-body".toUTF8
+  let headBody : ByteArray := "H1RouteFastPath-R6-head-body".toUTF8
+  let sinkOpens ← IO.mkRef (0 : Nat)
+  let controlOpens ← IO.mkRef (0 : Nat)
+  let sinkHandler : PinnedResponsePlanHandler Unit := fun () request => do
+    let target := request.head.target
+    if target == getTarget then
+      pure (.finite { status := { code := 200 },
+                      body := some (instrumentedEagerSource getBody sinkOpens) })
+    else if target == headTarget then
+      pure (.finite { status := { code := 200 },
+                      body := some (instrumentedEagerSource headBody sinkOpens) })
+    else if target == bodylessTarget then
+      pure (.finite { status := { code := 204 } })
+    else
+      throw (.userError s!"the R6 sink handler received an unexpected target {target}")
+  let controlHandler : PinnedStreamingHandler Unit := fun () request => do
+    let target := request.head.target
+    if target == getTarget then
+      pure { status := { code := 200 }, body := some (instrumentedEagerSource getBody controlOpens) }
+    else if target == headTarget then
+      pure { status := { code := 200 }, body := some (instrumentedEagerSource headBody controlOpens) }
+    else if target == bodylessTarget then
+      pure { status := { code := 204 } }
+    else
+      throw (.userError s!"the R6 control handler received an unexpected target {target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray) := do
+    let getWire ← withClient port fun client => sendReadToEnd client (getRequest getTarget true)
+    let headWire ← withClient port fun client =>
+      sendReadToEnd client (r6HeadCloseRequest headTarget)
+    let bodylessWire ← withClient port fun client =>
+      sendReadToEnd client (getRequest bodylessTarget true)
+    pure (getWire, headWire, bodylessWire)
+  let sinkRun ← withGroupSinkRoute 3 sinkHandler client
+  let controlRun ← withGroupRoute 3 controlHandler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk (label ++ " sink route") sinkRun.routeResult) && ok
+  ok := (← checkGroupRouteOk (label ++ " existing route control") controlRun.routeResult) && ok
+  match ← checkClientOk s!"{label}: sink exchanges complete" sinkRun.clientResult,
+      ← checkClientOk s!"{label}: control exchanges complete" controlRun.clientResult with
+  | some (sinkGet, sinkHead, sinkBodyless), some (ctlGet, ctlHead, ctlBodyless) => do
+      ok := (← checkEqBytes s!"{label}: GET eager wire equals the existing route control"
+        ctlGet sinkGet) && ok
+      ok := (← checkEqBytes s!"{label}: HEAD eager wire equals the existing route control"
+        ctlHead sinkHead) && ok
+      ok := (← checkEqBytes s!"{label}: bodyless 204 wire equals the existing route control"
+        ctlBodyless sinkBodyless) && ok
+      ok := (← checkFixedResponse s!"{label} GET eager response" sinkGet 200 getBody (some false)) && ok
+      match parseWireResponse sinkHead .head with
+      | .error detail => do
+          reportFailure s!"{label}: HEAD eager response decodes" detail
+          ok := false
+      | .ok parsed => do
+          ok := (← checkEq s!"{label}: HEAD eager response status" 200 parsed.statusCode) && ok
+          ok := (← checkEqBytes s!"{label}: HEAD eager response carries no body"
+            ByteArray.empty parsed.body) && ok
+      match parseWireResponse sinkBodyless with
+      | .error detail => do
+          reportFailure s!"{label}: bodyless 204 response decodes" detail
+          ok := false
+      | .ok parsed => do
+          ok := (← checkEq s!"{label}: bodyless response status" 204 parsed.statusCode) && ok
+          ok := (← checkEqBytes s!"{label}: bodyless response carries no body"
+            ByteArray.empty parsed.body) && ok
+      ok := (← checkEq s!"{label}: sink route eager and bodyless source open count" 0
+        (← sinkOpens.get)) && ok
+      ok := (← checkEq s!"{label}: existing route eager control open count" 0
+        (← controlOpens.get)) && ok
+      pure ok
+  | _, _ => pure false
+
 /-! ## Entry -/
 
 def runAll : IO UInt32 := do
@@ -5048,10 +5182,11 @@ def runAll : IO UInt32 := do
   let r3 ← runR3
   let r4 ← runR4
   let r5 ← runR5
+  let r6 ← runSafe r6Label runR6FiniteFastPath
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   IO.println s!"H1 route fast-path contract: {passes} PASS, {failures} FAIL"
-  if r1 && r2 && r3 && r4 && r5 && failures == 0 then do
+  if r1 && r2 && r3 && r4 && r5 && r6 && failures == 0 then do
     IO.println "H1 route fast-path contract: all assertions passed"
     pure 0
   else do
