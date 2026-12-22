@@ -108,6 +108,18 @@ counts.
   inherited `«leanin-core»` entry and derived leanin-core package-file check), updating the
   pinned `performance-doc-shape.sh` fact in lockstep and preserving historical rows; final
   client numbers remain with `V`/`B3`.
+- **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
+  long-lived streaming pass-through (H1/H2 width-4 blocking-pool starvation of a 5th gated SSE
+  stream, H2 one-piece lookahead, H2 inline serialization/prefetch delay, missing H2 response
+  trailers/credit-bounded writer, H1/H2 client early-head/trailer/incremental gaps). Per Maren,
+  sc-http-lean does not ship a proxy route/product; it provides general primitives. `P1` starts
+  now (H2 streaming correctness/no-lookahead/non-serializing inline/bounded writer/trailers);
+  `P2` adds the owner-lane server streaming response sink after `P1` (using landed v0.29
+  lane/await/stream-job primitives; #302/#298 owner-lane client bridge and native stream-job
+  remaining asks stay separate); `P3` adds client head/trailer events and H1 incremental facade
+  response after `C1`/`C2`, before `C3`; `P4` adds the generic bridge contract/consumer fixture
+  and matched benchmark rows after `B3`/`P2`/`P3`. `V` depends on all four. The consumer fixture
+  under tests/bench is an application example, not a library route.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -1042,7 +1054,8 @@ counts.
       "dependsOn": [
         "H2C",
         "C1",
-        "C2"
+        "C2",
+        "P3"
       ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Client.lean",
@@ -1052,7 +1065,7 @@ counts.
       "profile": "Standard",
       "workflow": "build-first",
       "overlap": "advisory",
-      "overlapNote": "C1 -> C3 serialize shared client state/runtime paths; C2 precedes for H1 response cost; C3 may adopt v0.29.2/v0.29.3 receive/send primitives and records remaining LeanIn asks.",
+      "overlapNote": "C1 -> P3 -> C3 serialize shared client state/runtime paths; C2 precedes for H1 response cost; C3 may adopt v0.29.2/v0.29.3 receive/send primitives and records remaining LeanIn asks.",
       "evidence": [
         "per-request Stop/Join/Cancel/Pinned/owner-check counts and Ir reduced with client contracts/paired measurements recorded; no correctness/backpressure/cancel regression",
         "remaining runtime overhead classified with exact LeanIn API asks reported to LeanIn; client full gate green"
@@ -1097,6 +1110,145 @@ counts.
       "commit": "bench: fix client-scaling driver measurement and record matched-client matrix"
     },
     {
+      "id": "P1",
+      "title": "H2 streaming response correctness: no lookahead, non-serializing inline streaming, bounded response writer, and trailers (#226)",
+      "outcome": "H2 mailbox and inline response pumps emit each source piece immediately as non-final DATA and finish with an empty/END_STREAM chunk (no one-piece lookahead); inline dispatch does not serialize independent long-lived streaming streams and can observe downstream reset during a live response (or long-lived streaming explicitly uses a non-serializing dispatch while preserving the single-stream eager fast path); Http.H2.Server response writing is credit/queue-bounded so a slow or zero-window downstream cannot grow unsent response pending without bound and backpressure reaches the route; H2 response trailers are representable, encoded, validated after body, and delivered through route events; existing eager/attested, flow-control, reset/GOAWAY/stop/cancel/typed-failure, body-order/credit/failure contracts extended and green; no proxy route/product added; closes #226.",
+      "dependsOn": [
+        "H2R"
+      ],
+      "ownedPaths": [
+        "Http/H2/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H2BodyOrderContract.lean",
+        "packages/http-server-leanin/check/H2CallerOwnedServeContract.lean",
+        "packages/http-server-leanin/check/H2CreditContract.lean",
+        "packages/http-server-leanin/check/H2DispatchContract.lean",
+        "packages/http-server-leanin/check/H2FailureContract.lean",
+        "packages/http-server-leanin/check/H2InlineFastPathContract.lean",
+        "packages/http-server-leanin/check/H2OutboundSeamContract.lean",
+        "packages/http-server-leanin/check/H2Peer.lean",
+        "packages/http-server-leanin/check/H2PinnedRawOpContract.lean",
+        "packages/http-server-leanin/check/H2PrefaceContract.lean",
+        "packages/http-server-leanin/check/H2ResetDrainContract.lean",
+        "packages/http-server-leanin/check/H2SeamContract.lean",
+        "packages/http-server-leanin/check/H2ServerCoreContract.lean",
+        "packages/http-server-leanin/check/H2SharedServeContract.lean",
+        "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean",
+        "tests/h2"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After H2R; edits H2.lean and H2 contracts before P2/H2A; H2A is preserved/unmerged and rebases after P1/P2; no proxy route/product.",
+      "evidence": [
+        "no-lookahead immediate DATA + final END_STREAM, concurrent inline streaming non-serialization/reset observation, zero-window bounded pending/backpressure, and response trailers wire/contract parity green",
+        "existing H2 contracts and standard full gate green on final bytes; measured TTFB/inter-token/pending-bound evidence recorded"
+      ],
+      "commit": "http-server-leanin: fix H2 streaming response ordering, flow control, and trailers"
+    },
+    {
+      "id": "P2",
+      "title": "Server owner-lane streaming response sink primitive (#227)",
+      "outcome": "Adds a general owner-lane streaming response sink/plan alongside the existing eager finite BodySource path, with committed/flushed head, backpressured ready/write pieces, end/trailers, and waitClosed/cancel observation; no blocking-pool thread pinned per idle/gated stream; H1/H2 routes use landed v0.29 owner-lane/stream-job primitives and propagate downstream cancel/reset/close to stop source/upstream work (H1 peer-close observation where available; remaining #302 public owner-lane readiness/peer-close asks reported separately); H1 chunked response trailers and request-trailer exposure (or explicit refusal) plus route contracts for >4 concurrent idle/gated streams, bounded memory/backpressure, eager vs gated behavior, cancellation, and no pool-thread pinning; preserves existing framing/status/header policy and routes; no proxy route/product added; closes #227.",
+      "dependsOn": [
+        "P1"
+      ],
+      "ownedPaths": [
+        "Http/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/C6StreamingContract.lean",
+        "packages/http-server-leanin/check/C12SseContract.lean",
+        "packages/http-server-leanin/check/H1MachineContract.lean",
+        "packages/http-server-leanin/check/H1PinnedBufferedGroupContract.lean",
+        "packages/http-server-leanin/check/H1RouteFastPathContract.lean",
+        "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
+        "packages/http-server-leanin/check/H1SharedLoopContract.lean",
+        "packages/http-server-leanin/check/H1SinglePinnedStreamingContract.lean",
+        "packages/http-server-leanin/check/H1SingleQueuedContract.lean",
+        "packages/http-server-leanin/check/H2BodyOrderContract.lean",
+        "packages/http-server-leanin/check/H2CreditContract.lean",
+        "packages/http-server-leanin/check/H2DispatchContract.lean",
+        "packages/http-server-leanin/check/H2InlineFastPathContract.lean",
+        "packages/http-server-leanin/check/H2ResetDrainContract.lean",
+        "packages/http-server-leanin/check/ProxyStreamingSinkContract.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After P1; edits Server.lean/H2.lean before H1P/H2A; H1P/H2A preserved branches rebase after P1/P2; no proxy route/product; #302/#298 remaining LeanIn asks stay tracked separately.",
+      "evidence": [
+        "N>4 concurrent idle/gated streams on H1/H2 routes receive first data without blocking-pool starvation; eager/attested and finite paths unchanged; downstream cancel/reset/stop propagates and bounded backpressure/memory contracts green",
+        "H1/H2 route contracts, new streaming sink contract, and standard full gate green on final bytes; measured callgrind/lock/wake and concurrency evidence recorded"
+      ],
+      "commit": "http-server-leanin: add owner-lane streaming response sink primitive"
+    },
+    {
+      "id": "P3",
+      "title": "Client streaming head/trailer events and H1 incremental response (#228)",
+      "outcome": "Client streaming event surface exposes response head before DATA, incremental DATA pieces, trailers, and end while preserving typed errors/deadlines/cancel/reuse/drain; H2 publishes early response head from Http.H2.Multiplexer and preserves trailers through H2Connection, pooled facade, and terminal response; H1 facade/pool exposes incremental response head+pieces (reusing Exchange.openStream/Stream.read? or pool carrier stream) with keep-alive reuse/close-on-abandon preservation and documents or implements request-body write-first/duplex limits; existing C1/C2 fixes and client profiles/pools preserved; loopback delayed-token SSE client tests cover head/pieces/trailers/cancel/reuse; public LeanIn #302 owner-lane client bridge remains separate; closes #228.",
+      "dependsOn": [
+        "C1",
+        "C2",
+        "P1",
+        "P2",
+        "B3"
+      ],
+      "ownedPaths": [
+        "Http/Value.lean",
+        "Http/Session.lean",
+        "Http/Session/",
+        "Http/H2/Multiplexer.lean",
+        "packages/transport-leanin/TransportLeanin/Client.lean",
+        "packages/transport-leanin/TransportLeanin/Client/",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/H2/",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/transport-leanin/check/",
+        "tests/client/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After C1/C2 and before C3; overlaps shared client state/HTTP session paths by dependency order; public owner-lane Pinned client ops/bridge are #302 and not in scope.",
+      "evidence": [
+        "H2 streaming tests observe response head before first DATA and trailers at end; H1 facade/pool streaming tests observe head+pieces before end and preserve reuse/close-on-abandon; delayed-token SSE/cancel/deadline tests green",
+        "existing client/HTTP contracts and full gate green on final bytes; paired/Ir evidence recorded without changing connection reuse or error semantics"
+      ],
+      "commit": "transport-leanin: expose client streaming head, trailers, and H1 incremental responses"
+    },
+    {
+      "id": "P4",
+      "title": "Streaming proxy primitives contract and consumer fixture (#229)",
+      "outcome": "Adds a generic streaming bridge contract/helper (not a library serveProxy route or proxy policy/config) and a consumer fixture under tests/bench that composes the server streaming sink, client streaming exchange, and bridge to pass through delayed-token SSE responses with little/no buffering; loopback upstream faults/configurable gaps; contracts cover TTFB/inter-token/no lookahead, >4 concurrent long-lived streams, bounded memory/backpressure both ways, downstream cancel/upstream cancel, upstream reset/timeout/GOAWAY terminal mapping, headers/status/trailers, request streaming/H1 limits/H2 duplex, connection reuse/drain; matched benchmark rows record per-token p50/p99, TTFB, streams/sec, concurrent streams, RSS, source pulls, client/server CPU across H1/H2 downstream/upstream cells with production Node/hyper comparisons separate; shape contract added; no proxy product route/policy shipped; closes #229.",
+      "dependsOn": [
+        "B3",
+        "P2",
+        "P3"
+      ],
+      "ownedPaths": [
+        "fixtures/proxy/",
+        "tests/proxy/",
+        "bench/proxy/",
+        "bench/scripts/run-proxy-streaming.sh",
+        "bench/scripts/proxy-streaming-fixture.lean",
+        "bench/scripts/proxy-upstream.mjs",
+        "bench/contracts/proxy-streaming-shape.sh",
+        "bench/lakefile.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After B3/P2/P3; new fixture/bench paths; consumer fixture is an application example, not a library proxy route; V records final reference rows and docs.",
+      "evidence": [
+        "consumer fixture passes delayed-token SSE/no-lookahead/TTFB, >4 concurrent streams, bounded backpressure/memory, bidirectional cancel, upstream reset/timeout/GOAWAY, headers/status/trailers, request streaming/limits, reuse/drain assertions on all four protocol cells",
+        "matched fixture benchmark rows and shape contract green; full gate green on final bytes; no proxy route/policy/config added to the library"
+      ],
+      "commit": "tests/bench: add streaming proxy primitive contract and consumer fixture"
+    },
+    {
       "id": "V",
       "title": "v0.27.0 final verification and matched-thread reference performance record",
       "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved.",
@@ -1117,7 +1269,11 @@ counts.
         "H1P",
         "H1Q",
         "H2R",
-        "H2A"
+        "H2A",
+        "P1",
+        "P2",
+        "P3",
+        "P4"
       ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
