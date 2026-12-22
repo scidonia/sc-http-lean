@@ -3,8 +3,9 @@
 # shellcheck disable=SC2329
 # Contract: the client scaling harness and Node cluster anchor expose a bounded
 # external CLI with fixed-order row grammar, pre-work refusals, construction and
-# aggregate/child relations, raw output artifacts, and clean process/directory
-# teardown.
+# aggregate/child relations, raw output artifacts, clean process/directory
+# teardown, and a native LeanIn scratch cache whose generated lake-manifest.json
+# carries the pinned adapter manifest's inherited `«leanin-core»` entry.
 #
 # Actor: a caller running the contract from the repository root inside one
 # dev-shell invocation, invoking bench/scripts/run-client-scaling.sh and
@@ -29,10 +30,17 @@
 # backpressure, and a standalone Node cluster wrapper accept and
 # failure-propagation control; direct LeanIn raw client row and normalized
 # cinv-timing grammar/bindings; native scratch cache shape, Main.lean identity,
-# provenance, materialized dependency pins and build reuse; trap-restored
-# --no-build refusal controls (provenance, binary, materialized dependency)
-# before --out creation or peer start; synthetic positive/negative parser,
-# relation, label and raw-file controls. Live LeanIn H2 duplex execution is not
+# provenance, materialized dependency pins and build reuse; generated LeanIn
+# scratch lake-manifest.json carrying the pinned adapter manifest's inherited
+# `«leanin-core»` entry with type path, inherited true, copy false, manifestFile
+# lake-manifest.json, scope "", and configFile/dir equal to
+# packages/transport-leanin/lake-manifest.json, plus the manifest-derived
+# leanin-core package file in the cached leanin checkout; synthetic manifest
+# positive/missing-entry/wrong-dir controls with named diagnostics;
+# trap-restored --no-build refusal controls (provenance, binary, materialized
+# dependency) before --out creation or peer start; synthetic positive/negative
+# parser, relation, label and raw-file controls. Live LeanIn H2 duplex
+# execution is not
 # required because the known receive-cancellation race (#211) makes it
 # nondeterministic; the contract asserts the n4/n8 refusal wording with
 # stable-arm names and direct interpreted timing provenance. No leftover temp
@@ -184,7 +192,7 @@ for file in bench/scripts/run-client-scaling.sh \
     exit 1
   fi
 done
-for tool in bash node timeout awk sed grep sort head tail tr cut paste getconf nproc \
+for tool in bash node python3 timeout awk sed grep sort head tail tr cut paste getconf nproc \
   hostname date uname sleep mkdir rm cp mv touch seq wc cat mktemp find taskset cargo \
   lake lean git cmp sha256sum stat; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -305,6 +313,231 @@ manifest_field() {
       }
     }
   ' "$file" 2>/dev/null
+}
+
+MANIFEST_ERR=""
+manifest_entry_diagnostic() {
+  # $1 manifest path, $2 pinned adapter manifest path. Sets MANIFEST_ERR.
+  local manifest="$1" pinned="$2" diag rc=0
+  MANIFEST_ERR=""
+  diag="$(python3 - "$manifest" "$pinned" <<'PY' 2>&1
+import json, sys
+
+manifest_path, pinned_path = sys.argv[1], sys.argv[2]
+
+
+def load(path, role):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception as exc:
+        print(f"{role} manifest unreadable: {path}: {exc}")
+        sys.exit(1)
+
+
+def entries(data):
+    pkgs = data.get("packages") if isinstance(data, dict) else None
+    return pkgs if isinstance(pkgs, list) else []
+
+
+scratch = load(manifest_path, "scratch")
+pinned = load(pinned_path, "pinned adapter")
+pinned_entries = [
+    e for e in entries(pinned)
+    if isinstance(e, dict) and e.get("name") == "«leanin-core»"
+]
+if not pinned_entries:
+    print(f"pinned adapter manifest {pinned_path} lacks entry «leanin-core»")
+    sys.exit(1)
+pinned_entry = pinned_entries[0]
+scratch_entries = [
+    e for e in entries(scratch)
+    if isinstance(e, dict) and e.get("name") == "«leanin-core»"
+]
+if not scratch_entries:
+    print("missing entry «leanin-core»")
+    sys.exit(1)
+if len(scratch_entries) > 1:
+    print(f"duplicate entry «leanin-core»: {len(scratch_entries)} entries")
+    sys.exit(1)
+entry = scratch_entries[0]
+if "configFile" not in pinned_entry:
+    print(f"pinned adapter manifest {pinned_path} entry «leanin-core» lacks configFile")
+    sys.exit(1)
+if "dir" not in pinned_entry:
+    print(f"pinned adapter manifest {pinned_path} entry «leanin-core» lacks dir")
+    sys.exit(1)
+expected = {
+    "type": "path",
+    "inherited": True,
+    "copy": False,
+    "manifestFile": "lake-manifest.json",
+    "scope": "",
+    "configFile": pinned_entry["configFile"],
+    "dir": pinned_entry["dir"],
+}
+for field, want in expected.items():
+    if field not in entry:
+        print(f"entry «leanin-core» missing field {field} (expected {want!r})")
+        sys.exit(1)
+    got = entry[field]
+    if type(got) is not type(want) or got != want:
+        print(f"entry «leanin-core» field {field}={got!r} expected {want!r}")
+        sys.exit(1)
+PY
+)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    MANIFEST_ERR="$(printf '%s\n' "$diag" | tail -n 1)"
+    if [ -z "$MANIFEST_ERR" ]; then MANIFEST_ERR="manifest validator failed"; fi
+    return 1
+  fi
+  return 0
+}
+
+manifest_lacks_entry_diagnostic() {
+  # $1 manifest path, $2 entry name. Sets MANIFEST_ERR.
+  local manifest="$1" name="$2" diag rc=0
+  MANIFEST_ERR=""
+  diag="$(python3 - "$manifest" "$name" <<'PY' 2>&1
+import json, sys
+
+manifest_path, name = sys.argv[1], sys.argv[2]
+try:
+    with open(manifest_path, encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception as exc:
+    print(f"manifest unreadable: {manifest_path}: {exc}")
+    sys.exit(1)
+pkgs = data.get("packages") if isinstance(data, dict) else None
+if not isinstance(pkgs, list):
+    print(f"manifest packages missing or not a list: {manifest_path}")
+    sys.exit(1)
+for entry in pkgs:
+    if isinstance(entry, dict) and entry.get("name") == name:
+        print(f"unexpected entry {name!r} present in {manifest_path}")
+        sys.exit(1)
+PY
+)" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    MANIFEST_ERR="$(printf '%s\n' "$diag" | tail -n 1)"
+    if [ -z "$MANIFEST_ERR" ]; then MANIFEST_ERR="manifest entry check failed"; fi
+    return 1
+  fi
+  return 0
+}
+
+manifest_leanin_core_relfile() {
+  local pinned="$1" dir rel
+  dir="$(python3 - "$pinned" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+for entry in data.get("packages", []):
+    if isinstance(entry, dict) and entry.get("name") == "«leanin-core»":
+        print(entry.get("dir", ""))
+        break
+PY
+)" || return 1
+  case "$dir" in
+    .lake/packages/leanin/*)
+      rel="${dir#.lake/packages/leanin/}"
+      printf '%s/lakefile.lean' "$rel"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+check_generated_leanin_manifest() {
+  local label="$1" manifest="$2" rel file
+  if ! manifest_entry_diagnostic "$manifest" packages/transport-leanin/lake-manifest.json; then
+    log_fail "$label manifest: $MANIFEST_ERR"
+  fi
+  if ! rel="$(manifest_leanin_core_relfile packages/transport-leanin/lake-manifest.json)"; then
+    log_fail "$label manifest: pinned adapter entry «leanin-core» dir missing or outside .lake/packages/leanin/"
+    return 0
+  fi
+  file="${manifest%/*}/.lake/packages/leanin/$rel"
+  if [ ! -f "$file" ]; then
+    log_fail "$label cache: cached leanin dependency missing manifest-derived package file .lake/packages/leanin/$rel"
+  fi
+}
+
+check_manifest_lacks_entry() {
+  local label="$1" manifest="$2" name="$3"
+  if ! manifest_lacks_entry_diagnostic "$manifest" "$name"; then
+    log_fail "$label manifest: $MANIFEST_ERR"
+    return 1
+  fi
+  return 0
+}
+
+write_synthetic_manifest_fixtures() {
+  local out_dir="$1"
+  mkdir -p "$out_dir" || return 1
+  python3 - "$out_dir" packages/transport-leanin/lake-manifest.json <<'PY'
+import copy, json, sys
+
+out_dir, pinned_path = sys.argv[1], sys.argv[2]
+with open(pinned_path, encoding="utf-8") as handle:
+    pinned = json.load(handle)
+entries = [
+    e for e in pinned.get("packages", [])
+    if isinstance(e, dict) and e.get("name") == "«leanin-core»"
+]
+if not entries:
+    print("pinned adapter manifest lacks entry «leanin-core»", file=sys.stderr)
+    sys.exit(1)
+entry = entries[0]
+other = {
+    "type": "path",
+    "scope": "",
+    "name": "other",
+    "manifestFile": "lake-manifest.json",
+    "inherited": False,
+    "dir": "other",
+    "copy": False,
+    "configFile": "lakefile.lean",
+}
+base = {"version": "1.3.0", "packagesDir": ".lake/packages", "name": "synthetic-manifest-shape"}
+
+
+def write(name, packages):
+    data = dict(base, packages=packages)
+    with open(f"{out_dir}/{name}", "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=1)
+        handle.write("\n")
+
+
+write("positive.json", [copy.deepcopy(entry)])
+write("missing-entry.json", [other])
+wrong = copy.deepcopy(entry)
+wrong["dir"] = str(entry.get("dir", "")) + "-wrong"
+write("wrong-dir.json", [wrong])
+PY
+}
+
+run_leanin_manifest_controls() {
+  local dir="$tmp_dir/leanin-manifest-controls"
+  if ! write_synthetic_manifest_fixtures "$dir"; then
+    log_fail "synthetic manifest controls: fixture generation failed"
+    return 0
+  fi
+  if ! manifest_entry_diagnostic "$dir/positive.json" packages/transport-leanin/lake-manifest.json; then
+    log_fail "synthetic manifest positive: expected accepted fixture rejected: $MANIFEST_ERR"
+  fi
+  if manifest_entry_diagnostic "$dir/missing-entry.json" packages/transport-leanin/lake-manifest.json; then
+    log_fail "synthetic manifest missing-entry: fixture without «leanin-core» was accepted"
+  elif [[ $MANIFEST_ERR != *'missing entry «leanin-core»'* ]]; then
+    log_fail "synthetic manifest missing-entry: rejection lacked missing entry name: $MANIFEST_ERR"
+  fi
+  if manifest_entry_diagnostic "$dir/wrong-dir.json" packages/transport-leanin/lake-manifest.json; then
+    log_fail "synthetic manifest wrong-dir: fixture with mismatched dir was accepted"
+  elif [[ $MANIFEST_ERR != *'field dir='* ]]; then
+    log_fail "synthetic manifest wrong-dir: rejection did not name dir field mismatch: $MANIFEST_ERR"
+  fi
 }
 
 validate_cinv_driver_fields() {
@@ -1969,6 +2202,13 @@ run_synthetic_controls() {
   fi
   phase_done "$before" "synthetic cluster failure-row positive control: failed aggregate/children accepted with failure flag"
 
+  # LeanIn scratch manifest shape controls: positive fixture derived from the
+  # pinned adapter entry accepted; missing-entry and wrong-dir fixtures rejected
+  # with named diagnostics.
+  before=$fail
+  run_leanin_manifest_controls
+  phase_done "$before" "synthetic LeanIn manifest controls: pinned inherited «leanin-core» entry accepted; missing-entry and wrong-dir fixtures rejected with named diagnostics"
+
   # Ensure fixtures are removed by the contract trap at exit (directory is under tmp_dir).
   if [ ! -d "$syn_dir" ]; then
     log_fail "synthetic fixtures directory unexpectedly absent before exit"
@@ -2893,6 +3133,7 @@ check_native_cache_shape() {
       log_fail "$label cache: provenance is not 64 lowercase hex digits: ${prov:-<empty>}"
     fi
   fi
+  check_generated_leanin_manifest "$label cache" "$NATIVE_CACHE_DIR/lake-manifest.json"
   for dep in leanin sc_tls; do
     dir="$NATIVE_CACHE_DIR/.lake/packages/$dep"
     if [ ! -d "$dir" ]; then
@@ -2913,7 +3154,7 @@ check_native_cache_shape() {
       log_fail "$label cache: materialized dependency $dep has modified tracked files: $status"
     fi
   done
-  phase_done "$before" "$label cache shape: Main.lean identity, lake files, executable, provenance and materialized dependency pins"
+  phase_done "$before" "$label cache shape: Main.lean identity, lake files, generated LeanIn manifest inherited «leanin-core» entry, cached leanin-core package file, executable, provenance and materialized dependency pins"
 }
 
 snapshot_native_cache_identity() {
