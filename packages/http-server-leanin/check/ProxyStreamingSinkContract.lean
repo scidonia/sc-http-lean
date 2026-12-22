@@ -71,6 +71,18 @@
        inline paths, zero reader opens, inline prefetch behavior, head-only/bodyless HEADERS
        `END_STREAM` with no source open, finite trailer framing, and single-route parity;
        `.streaming` head-only never invokes the producer.
+    PS9 `cross-route-concurrency-no-pool` — twenty concurrent loopback streams exceed the H1
+       finite width and H2 width on the H1 group route p=1 and H2 group routes under mailbox and
+       inline dispatch: all twenty committed heads are observed while every producer is gated,
+       gates release independently in a fixed permutation, each stream emits its first DATA and
+       completes with its exact payload in that release order, and no pool-thread pinning is
+       assumed.
+    PS10 `bounded-backpressure-credit` — the H1 group sink producer shows one write completing
+       before the next starts with exact per-write chunk order and no lookahead beside an attested
+       eager finite control; the H2 sink route at a zero/small stream window observes no DATA
+       beyond granted window credit, a blocked write waiting for WINDOW_UPDATE before exact
+       resumed slices, reset during the wait returning sink operations `.closed` with no late
+       reset-stream frames, beside an attested eager finite sibling control.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-proxy-streaming-sink-contract && timeout --kill-after=1s 120s lake exe http-server-leanin-proxy-streaming-sink-contract'
@@ -3195,6 +3207,841 @@ def runPs8 : IO Bool := do
   pure (attestedMailbox && attestedInline && prefetchOk && headMailbox && headInline
     && headInlineRoute && headSingle && trailersMailbox && trailersInline && singleParity)
 
+/-! ## PS9: cross-route concurrency and no-pool-pinning observation -/
+
+structure Ps9ProducerRecord where
+  target : String := ""
+  bodyRead : String := ""
+  readyStatus? : Option ResponseSinkStatus := none
+  write1Status? : Option ResponseSinkStatus := none
+  write2Status? : Option ResponseSinkStatus := none
+  endStatus? : Option ResponseSinkStatus := none
+
+def ps9N : Nat := 20
+def ps9Label : String := "PS9 cross-route-concurrency-no-pool"
+
+def ps9H1Paths : Array String :=
+  (Array.range ps9N).map fun i => s!"/ps9/h1/{i}"
+
+def ps9H2Paths : Array String :=
+  (Array.range ps9N).map fun i => s!"/ps9/h2/{i}"
+
+def ps9Piece1 (route : String) (i : Nat) : ByteArray :=
+  s!"{route}-stream-{i}-first".toUTF8
+
+def ps9GetE {α : Type} (arr : Array α) (i : Nat) (what : String) :
+    LeanIn.Task.EAsync IO.Error α :=
+  match arr[i]? with
+  | some value => pure value
+  | none => throw (.userError s!"the PS9 check is missing {what} at index {i}")
+
+def ps9GetIO {α : Type} (arr : Array α) (i : Nat) (what : String) : IO α :=
+  match arr[i]? with
+  | some value => pure value
+  | none => throw (.userError s!"the PS9 check is missing {what} at index {i}")
+
+def ps9Piece2 (route : String) (i : Nat) : ByteArray :=
+  s!"{route}-stream-{i}-second".toUTF8
+
+def ps9ReleaseOrderNat : Array Nat :=
+  (Array.range ps9N).map fun j => (j * 7 + 3) % ps9N
+
+structure Ps9H1HeadObservation where
+  index : Nat
+  statusCode : Nat
+  headers : Array Header
+  rest : ByteArray
+
+structure Ps9H1Completion where
+  index : Nat
+  completionIndex : Nat
+  wire : ByteArray
+
+structure Ps9H1Outcome where
+  signals : Array String
+  heads : Array Ps9H1HeadObservation
+  releaseOrder : Array Nat
+  completionOrder : Array Nat
+  completions : Array Ps9H1Completion
+
+def ps9H1Client (port : Nat) (signal : Signal String) (gates : Array Gate) :
+    LeanIn.Task.EAsync IO.Error Ps9H1Outcome := do
+  let mut clients : Array LeanIn.Net.Tcp.Client := #[]
+  for i in (Array.range ps9N) do
+    let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    let _ ← (LeanIn.Net.Tcp.send client (getCloseRequest (ps9H1Paths[i]!)) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    clients := clients.push client
+  let mut signals := (#[] : Array String)
+  for _ in (Array.range ps9N) do
+    signals := signals.push (← Signal.awaitE signal)
+  let mut heads : Array Ps9H1HeadObservation := #[]
+  let mut headWires : Array ByteArray := #[]
+  for i in (Array.range ps9N) do
+    let client ← ps9GetE clients i "H1 client"
+    let (headWire, head, rest) ← readHeadPrefix client ByteArray.empty
+    heads := heads.push { index := i, statusCode := head.status.code,
+                          headers := head.headers, rest := rest }
+    headWires := headWires.push headWire
+  let mut completionOrder : Array Nat := #[]
+  let mut completions : Array Ps9H1Completion := #[]
+  for i in ps9ReleaseOrderNat do
+    let gate ← ps9GetE gates i "H1 gate"
+    let client ← ps9GetE clients i "H1 client"
+    monadLift (gate.release : IO Unit)
+    let rest ← readToEnd client
+    let wire := headWires[i]! ++ rest
+    completions := completions.push
+      { index := i, completionIndex := completionOrder.size, wire := wire }
+    completionOrder := completionOrder.push i
+    try LeanIn.Net.Tcp.close client catch _error => pure ()
+  pure { signals := signals, heads := heads, releaseOrder := ps9ReleaseOrderNat,
+         completionOrder := completionOrder, completions := completions }
+
+def runPs9H1 : IO Bool := do
+  let label := ps9Label ++ " h1-group-p1"
+  let headers ← (Array.range ps9N).mapM fun i => mkHeader "x-stream" (toString i)
+  let gates ← (Array.range ps9N).mapM fun _ => Gate.new
+  let records ← (Array.range ps9N).mapM fun _ => IO.mkRef ({} : Ps9ProducerRecord)
+  let signal ← Signal.new String
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    match ps9H1Paths.findIdx? (fun path => path == request.head.target) with
+    | none => throw (.userError s!"the PS9 H1 handler received an unexpected target {request.head.target}")
+    | some i =>
+        match headers[i]?, gates[i]?, records[i]? with
+        | some header, some gate, some record =>
+          let read ← request.body.next
+          let bodyTag : String :=
+            match read with
+            | .piece _ => "piece"
+            | .trailers _ => "trailers"
+            | .end => "end"
+            | .error _ => "error"
+          pinnedIO (record.modify fun r => { r with target := request.head.target, bodyRead := bodyTag })
+          let head : StreamingResponseHead :=
+            { version := Version.http11, status := { code := 200 }, headers := #[header] }
+          let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+            let ready ← ResponseSink.ready sink
+            pinnedIO (record.modify fun r => { r with readyStatus? := some ready })
+            Signal.sendPinned signal s!"gated-{i}"
+            Gate.waitPinned gate
+            let write1 ← ResponseSink.write sink (ps9Piece1 "h1" i)
+            pinnedIO (record.modify fun r => { r with write1Status? := some write1 })
+            let write2 ← ResponseSink.write sink (ps9Piece2 "h1" i)
+            pinnedIO (record.modify fun r => { r with write2Status? := some write2 })
+            let ended ← ResponseSink.end sink
+            pinnedIO (record.modify fun r => { r with endStatus? := some ended })
+          pure (.streaming head { trailers := #[], produce := producer })
+        | _, _, _ => throw (.userError "the PS9 H1 check is missing prebuilt headers, gates or records")
+  let client (port : Nat) := ps9H1Client port signal gates
+  let run ← withGroupSinkRoute ps9N handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match ← checkClientOk s!"{label}: all 20 loopback clients complete" run.clientResult with
+  | none => pure false
+  | some outcome => do
+      ok := (← checkEq s!"{label}: all 20 producers signalled gated" ps9N outcome.signals.size) && ok
+      ok := (← checkThat s!"{label}: every producer signal is the gated signal"
+        s!"observed signals {reprStr outcome.signals}"
+        (outcome.signals.all fun message => message.startsWith "gated-")) && ok
+      ok := (← checkEq s!"{label}: all 20 heads observed" ps9N outcome.heads.size) && ok
+      let teHeader ← mkHeader "Transfer-Encoding" "chunked"
+      let closeHeader ← mkHeader "Connection" "close"
+      let mut headsOk := true
+      for i in (Array.range ps9N) do
+        let head? := outcome.heads.findSome? fun head =>
+          if head.index == i then some head else none
+        match head? with
+        | none => do
+            reportFailure s!"{label}: head for stream {i} present" "no head was observed"
+            headsOk := false
+        | some head => do
+            let header ← mkHeader "x-stream" (toString i)
+            headsOk := (← checkEq s!"{label} stream {i}: committed status" 200 head.statusCode) && headsOk
+            headsOk := (← checkEq s!"{label} stream {i}: committed headers"
+              #[header, teHeader, closeHeader] head.headers) && headsOk
+            headsOk := (← checkEqBytes s!"{label} stream {i}: no body bytes before gate release"
+              ByteArray.empty head.rest) && headsOk
+      ok := headsOk && ok
+      ok := (← checkEq s!"{label}: each stream completed once in the gate release order"
+        ps9ReleaseOrderNat outcome.completionOrder) && ok
+      let mut wiresOk := true
+      for i in (Array.range ps9N) do
+        let completion? := outcome.completions.findSome? fun completion =>
+          if completion.index == i then some completion else none
+        match completion? with
+        | none => do
+            reportFailure s!"{label}: stream {i} completion present" "no completion was observed"
+            wiresOk := false
+        | some completion => do
+            match decodeResponse completion.wire with
+            | .error detail => do
+                reportFailure s!"{label}: stream {i} response decodes" detail
+                wiresOk := false
+            | .ok parsed => do
+                wiresOk := (← checkEqBytes s!"{label} stream {i}: exact payload"
+                  (ps9Piece1 "h1" i ++ ps9Piece2 "h1" i) parsed.body) && wiresOk
+                match Http.Wire.findHeadEnd completion.wire with
+                | none => do
+                    reportFailure s!"{label}: stream {i} head is complete" "no head end was found"
+                    wiresOk := false
+                | some index => do
+                    let bodyWire := completion.wire.extract (index + 4) completion.wire.size
+                    wiresOk := (← checkEqBytes
+                      s!"{label} stream {i}: exact chunk order with one chunk per write"
+                      (chunkFrame (ps9Piece1 "h1" i) ++ chunkFrame (ps9Piece2 "h1" i)
+                        ++ lastChunkBytes) bodyWire) && wiresOk
+      ok := wiresOk && ok
+      let mut recordsOk := true
+      for i in (Array.range ps9N) do
+        let recordRef ← ps9GetIO records i "H1 producer record"
+        let record ← recordRef.get
+        recordsOk := (← checkEq s!"{label} stream {i}: handler target"
+          (ps9H1Paths[i]!) record.target) && recordsOk
+        recordsOk := (← checkEq s!"{label} stream {i}: bodyless request cursor ended"
+          "end" record.bodyRead) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: ready .ok" .ok record.readyStatus?) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: first write .ok" .ok record.write1Status?) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: second write .ok" .ok record.write2Status?) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: end .ok" .ok record.endStatus?) && recordsOk
+      ok := recordsOk && ok
+      IO.println s!"PS9 OBS h1-group-p1 streams={ps9N} headsBeforeData={outcome.heads.size} firstData={outcome.completions.size} completed={outcome.completions.size} releaseOrder={reprStr outcome.releaseOrder} completionOrder={reprStr outcome.completionOrder}"
+      pure ok
+
+structure Ps9H2HeadObservation where
+  streamId : UInt32
+  status : Option Nat
+  fields : Array (String × String)
+
+structure Ps9H2StreamResult where
+  streamId : UInt32
+  completionIndex : Nat
+  response : H2Peer.WireResponse
+
+structure Ps9H2Outcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  signals : Array String
+  heads : Array Ps9H2HeadObservation
+  framesBeforeRelease : Array H2Frame
+  releaseOrder : Array UInt32
+  completionOrder : Array UInt32
+  results : Array Ps9H2StreamResult
+  allFrames : Array H2Frame
+
+partial def ps9H2ReadUntilHeads (peer : H2Peer.PeerClient)
+    (builds : Array (UInt32 × H2Peer.ResponseBuild)) :
+    LeanIn.Task.EAsync IO.Error (Array (UInt32 × H2Peer.ResponseBuild)) := do
+  if builds.all fun entry => entry.2.status.isSome && entry.2.pending.isNone then
+    pure builds
+  else
+    match ← H2Peer.PeerClient.nextFrame? peer with
+    | none => throw (.userError "the server closed before all 20 heads arrived")
+    | some frame =>
+        if builds.any fun entry => entry.1 == frame.streamId then
+          match H2Peer.updateBuild builds frame.streamId frame with
+          | .error message => throw (.userError message)
+          | .ok next => ps9H2ReadUntilHeads peer next
+        else
+          ps9H2ReadUntilHeads peer builds
+
+partial def ps9H2AdvanceStream (peer : H2Peer.PeerClient)
+    (builds : Array (UInt32 × H2Peer.ResponseBuild)) (target : UInt32) :
+    LeanIn.Task.EAsync IO.Error (Array (UInt32 × H2Peer.ResponseBuild)) := do
+  match builds.find? fun entry => entry.1 == target with
+  | none => throw (.userError s!"no response build exists for stream {streamIdText target}")
+  | some entry =>
+      if entry.2.complete then pure builds
+      else
+        match ← H2Peer.PeerClient.nextFrame? peer with
+        | none => throw (.userError s!"the server closed before stream {streamIdText target} completed")
+        | some frame =>
+            if builds.any fun entry => entry.1 == frame.streamId then
+              match H2Peer.updateBuild builds frame.streamId frame with
+              | .error message => throw (.userError message)
+              | .ok next => ps9H2AdvanceStream peer next target
+            else
+              ps9H2AdvanceStream peer builds target
+
+where
+  streamIdText (id : UInt32) : String := toString id.toNat
+
+def ps9H2ResponseOfBuild (build : H2Peer.ResponseBuild) : H2Peer.WireResponse :=
+  { status := build.status, fields := build.fields, body := build.body, trailers := build.trailers }
+
+def ps9H2Client (port : Nat) (signal : H2Peer.Signal String)
+    (gates : Array H2Peer.Gate) :
+    LeanIn.Task.EAsync IO.Error Ps9H2Outcome := do
+  let peer ← H2Peer.PeerClient.connect port
+  let (firstFrame, secondFrame) ← h2Handshake peer Http.H2.clientSettings
+  let streamIds : Array UInt32 :=
+    (Array.range ps9N).map fun i => UInt32.ofNat (2 * i + 1)
+  let requestFrames := (Array.range ps9N).map fun i =>
+    let spec : H2Peer.RequestSpec :=
+      { streamId := streamIds[i]!, method := "GET", scheme := "http",
+        authority := "h2.ps9", path := ps9H2Paths[i]! }
+    spec.frame true
+  peer.sendFrames requestFrames
+  let mut signals := (#[] : Array String)
+  for _ in (Array.range ps9N) do
+    signals := signals.push (← H2Peer.Signal.await signal)
+  let initialBuilds : Array (UInt32 × H2Peer.ResponseBuild) :=
+    streamIds.map fun streamId => (streamId, ({} : H2Peer.ResponseBuild))
+  let headedBuilds ← ps9H2ReadUntilHeads peer initialBuilds
+  let heads : Array Ps9H2HeadObservation :=
+    headedBuilds.map fun entry =>
+      { streamId := entry.1, status := entry.2.status, fields := entry.2.fields }
+  let framesBeforeRelease ← monadLift (peer.log.get : IO (Array H2Frame))
+  let releaseOrder : Array UInt32 :=
+    ps9ReleaseOrderNat.map fun index => streamIds[index]!
+  let mut builds := headedBuilds
+  let mut completionOrder : Array UInt32 := #[]
+  let mut results : Array Ps9H2StreamResult := #[]
+  for streamId in releaseOrder do
+    let index := (streamId.toNat - 1) / 2
+    let gate ← ps9GetE gates index "H2 gate"
+    monadLift (gate.release : IO Unit)
+    builds ← ps9H2AdvanceStream peer builds streamId
+    let some entry := builds.find? fun entry => entry.1 == streamId
+      | throw (.userError s!"stream {streamId.toNat} build missing after completion")
+    results := results.push
+      { streamId := streamId, completionIndex := completionOrder.size,
+        response := ps9H2ResponseOfBuild entry.2 }
+    completionOrder := completionOrder.push streamId
+  let allFrames ← monadLift (peer.log.get : IO (Array H2Frame))
+  try peer.close catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame, signals := signals,
+         heads := heads, framesBeforeRelease := framesBeforeRelease,
+         releaseOrder := releaseOrder, completionOrder := completionOrder,
+         results := results, allFrames := allFrames }
+
+def runPs9H2 (dispatch : H2Dispatch) : IO Bool := do
+  let dispatchName := match dispatch with | .inline => "inline" | .mailbox => "mailbox"
+  let label := ps9Label ++ s!" h2-{dispatchName}"
+  let headers ← (Array.range ps9N).mapM fun i => mkHeader "x-stream" (toString i)
+  let gates ← (Array.range ps9N).mapM fun _ => H2Peer.Gate.new
+  let records ← (Array.range ps9N).mapM fun _ => IO.mkRef ({} : Ps9ProducerRecord)
+  let signal ← H2Peer.Signal.new String
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    let streamId := request.streamId.toNat
+    if streamId == 0 || (streamId - 1) % 2 != 0 || (streamId - 1) / 2 >= ps9N then
+      throw (.userError s!"the PS9 H2 handler received unexpected stream {streamId}")
+    let i := (streamId - 1) / 2
+    if request.head.path != ps9H2Paths[i]! then
+      throw (.userError s!"the PS9 H2 handler received unexpected path {request.head.path}")
+    match headers[i]?, gates[i]?, records[i]? with
+    | some header, some gate, some record =>
+      let read ← request.body.next
+      let bodyTag : String :=
+        match read with
+        | .piece _ _ _ => "piece"
+        | .trailers _ => "trailers"
+        | .end => "end"
+        | .error _ => "error"
+      monadLift ((record.modify fun r => { r with target := request.head.path, bodyRead := bodyTag }) : IO Unit)
+      let head : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[header] }
+      let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        let ready ← H2ResponseSink.ready sink
+        monadLift ((record.modify fun r => { r with readyStatus? := some ready }) : IO Unit)
+        H2Peer.Signal.send signal s!"gated-{i}"
+        H2Peer.Gate.wait gate
+        let write1 ← H2ResponseSink.write sink (ps9Piece1 "h2" i)
+        monadLift ((record.modify fun r => { r with write1Status? := some write1 }) : IO Unit)
+        let write2 ← H2ResponseSink.write sink (ps9Piece2 "h2" i)
+        monadLift ((record.modify fun r => { r with write2Status? := some write2 }) : IO Unit)
+        let ended ← H2ResponseSink.end sink
+        monadLift ((record.modify fun r => { r with endStatus? := some ended }) : IO Unit)
+        pure ()
+      pure (.streaming head { trailers := #[], produce := producer })
+    | _, _, _ => throw (.userError "the PS9 H2 check is missing prebuilt headers, gates or records")
+  let client (port : Nat) := ps9H2Client port signal gates
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← checkEq s!"{label}: all 20 producers signalled gated" ps9N outcome.signals.size) && ok
+      ok := (← checkThat s!"{label}: every producer signal is the gated signal"
+        s!"observed signals {reprStr outcome.signals}"
+        (outcome.signals.all fun message => message.startsWith "gated-")) && ok
+      let streamIds : Array UInt32 :=
+        (Array.range ps9N).map fun i => UInt32.ofNat (2 * i + 1)
+      let mut headsOk := true
+      for i in (Array.range ps9N) do
+        let streamId := streamIds[i]!
+        let head? := outcome.heads.findSome? fun head =>
+          if head.streamId == streamId then some head else none
+        match head? with
+        | none => do
+            reportFailure s!"{label}: head for stream {streamId.toNat} present" "no head was observed"
+            headsOk := false
+        | some head => do
+            headsOk := (← checkEq s!"{label} stream {i}: committed status"
+              (some 200) head.status) && headsOk
+            headsOk := (← checkEq s!"{label} stream {i}: committed fields"
+              (#[("x-stream", toString i)] : Array (String × String)) head.fields) && headsOk
+      ok := headsOk && ok
+      let beforeFrames := outcome.framesBeforeRelease.filter fun frame =>
+        streamIds.any fun streamId => frame.streamId == streamId
+      let mut beforeOk := true
+      beforeOk := (← checkThat s!"{label}: while all producers are gated every stream frame is HEADERS/CONTINUATION with no END_STREAM"
+        s!"observed {H2Peer.describeFrames beforeFrames}"
+        (beforeFrames.all fun frame =>
+          (frame.frameType == .headers || frame.frameType == .continuation)
+            && !h2HasEndStream frame)) && beforeOk
+      ok := beforeOk && ok
+      ok := (← checkEq s!"{label}: each stream completed in the gate release order"
+        outcome.releaseOrder outcome.completionOrder) && ok
+      let mut resultsOk := true
+      for i in (Array.range ps9N) do
+        let streamId := streamIds[i]!
+        let result? := outcome.results.findSome? fun result =>
+          if result.streamId == streamId then some result else none
+        match result? with
+        | none => do
+            reportFailure s!"{label}: stream {i} response present" "no response was observed"
+            resultsOk := false
+        | some result => do
+            let response := result.response
+            resultsOk := (← checkEqBytes s!"{label} stream {i}: exact payload"
+              (ps9Piece1 "h2" i ++ ps9Piece2 "h2" i) response.body) && resultsOk
+            resultsOk := (← checkEq s!"{label} stream {i}: status" (some 200) response.status) && resultsOk
+            resultsOk := (← checkEq s!"{label} stream {i}: fields"
+              (#[("x-stream", toString i)] : Array (String × String)) response.fields) && resultsOk
+            resultsOk := (← h2CheckFinalEmptyEndStream s!"{label} stream {i}: framing"
+              outcome.allFrames streamId) && resultsOk
+      ok := resultsOk && ok
+      let mut recordsOk := true
+      for i in (Array.range ps9N) do
+        let recordRef ← ps9GetIO records i "H2 producer record"
+        let record ← recordRef.get
+        recordsOk := (← checkEq s!"{label} stream {i}: handler target"
+          (ps9H2Paths[i]!) record.target) && recordsOk
+        recordsOk := (← checkEq s!"{label} stream {i}: bodyless request cursor ended"
+          "end" record.bodyRead) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: ready .ok" .ok record.readyStatus?) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: first write .ok" .ok record.write1Status?) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: second write .ok" .ok record.write2Status?) && recordsOk
+        recordsOk := (← checkSinkStatus s!"{label} stream {i}: end .ok" .ok record.endStatus?) && recordsOk
+      ok := recordsOk && ok
+      IO.println s!"PS9 OBS h2-{dispatchName} streams={ps9N} headsBeforeData={outcome.heads.size} firstData={outcome.results.size} completed={outcome.results.size} releaseOrder={reprStr outcome.releaseOrder} completionOrder={reprStr outcome.completionOrder}"
+      pure ok
+
+def runPs9 : IO Bool := do
+  let h1Ok ← runPs9H1
+  let mailboxOk ← runPs9H2 .mailbox
+  let inlineOk ← runPs9H2 .inline
+  pure (h1Ok && mailboxOk && inlineOk)
+
+/-! ## PS10: bounded backpressure and zero/small-window credit/resume/reset -/
+
+def ps10Label : String := "PS10 bounded-backpressure-credit"
+
+def ps10H1StreamPath : String := "/ps10/h1-stream"
+def ps10H1ControlPath : String := "/ps10/h1-control"
+def ps10H1Piece1 : ByteArray := "ps10-h1-piece-one".toUTF8
+def ps10H1Piece2 : ByteArray := "ps10-h1-piece-two".toUTF8
+def ps10H1ControlBody : ByteArray := "ps10-h1-eager-control".toUTF8
+
+structure Ps10H1Record where
+  readyStatus? : Option ResponseSinkStatus := none
+  write1Status? : Option ResponseSinkStatus := none
+  write2Status? : Option ResponseSinkStatus := none
+  endStatus? : Option ResponseSinkStatus := none
+  events : Array String := #[]
+
+structure Ps10H1StreamOutcome where
+  headWire : ByteArray
+  head : Http.Wire.ResponseHead
+  headRest : ByteArray
+  chunk1 : ByteArray
+  chunk2 : ByteArray
+  terminalRest : ByteArray
+
+def ps10H1Client (port : Nat) (signal : Signal String) (g0 g1 g2 : Gate) :
+    LeanIn.Task.EAsync IO.Error (Ps10H1StreamOutcome × ByteArray) := do
+  let streamOutcome ← withClient port fun client => do
+    let _ <- (LeanIn.Net.Tcp.send client (getCloseRequest ps10H1StreamPath) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    let _ <- Signal.awaitE signal
+    let (headWire, head, rest) ← readHeadPrefix client ByteArray.empty
+    monadLift (g0.release : IO Unit)
+    let _ <- Signal.awaitE signal
+    let chunk1 ← readAtLeastBytes client (chunkFrame ps10H1Piece1).size rest
+    monadLift (g1.release : IO Unit)
+    let _ <- Signal.awaitE signal
+    let chunk2 ← readAtLeastBytes client (chunkFrame ps10H1Piece2).size ByteArray.empty
+    monadLift (g2.release : IO Unit)
+    let _ <- Signal.awaitE signal
+    let terminalRest ← readToEnd client
+    pure { headWire := headWire, head := head, headRest := rest, chunk1 := chunk1,
+           chunk2 := chunk2, terminalRest := terminalRest }
+  let controlWire ← withClient port fun client =>
+    sendRequestReadAll client (getCloseRequest ps10H1ControlPath)
+  pure (streamOutcome, controlWire)
+
+def runPs10H1 : IO Bool := do
+  let label := ps10Label ++ " h1-one-piece-in-flight"
+  let planHeader ← mkHeader "x-plan" "ps10"
+  let g0 ← Gate.new
+  let g1 ← Gate.new
+  let g2 ← Gate.new
+  let signal ← Signal.new String
+  let recordRef ← IO.mkRef ({} : Ps10H1Record)
+  let opensRef ← IO.mkRef (0 : Nat)
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    if request.head.target == ps10H1StreamPath then
+      let _read ← request.body.next
+      let head : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[planHeader] }
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let ready ← ResponseSink.ready sink
+        pinnedIO (recordRef.modify fun r => { r with readyStatus? := some ready })
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "ready" })
+        Signal.sendPinned signal "gated"
+        Gate.waitPinned g0
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "write1-start" })
+        let write1 ← ResponseSink.write sink ps10H1Piece1
+        pinnedIO (recordRef.modify fun r => { r with write1Status? := some write1 })
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "write1-ok" })
+        Signal.sendPinned signal "wrote1"
+        Gate.waitPinned g1
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "write2-start" })
+        let write2 ← ResponseSink.write sink ps10H1Piece2
+        pinnedIO (recordRef.modify fun r => { r with write2Status? := some write2 })
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "write2-ok" })
+        Signal.sendPinned signal "wrote2"
+        Gate.waitPinned g2
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "end-start" })
+        let ended ← ResponseSink.end sink
+        pinnedIO (recordRef.modify fun r => { r with endStatus? := some ended })
+        pinnedIO (recordRef.modify fun r => { r with events := r.events.push "end-ok" })
+        Signal.sendPinned signal "ended"
+      pure (.streaming head { trailers := #[], produce := producer })
+    else if request.head.target == ps10H1ControlPath then
+      pure (.finite { status := { code := 200 }, body := some (instrumentedEagerSource ps10H1ControlBody opensRef) })
+    else
+      throw (.userError s!"the PS10 H1 handler received an unexpected target {request.head.target}")
+  let client (port : Nat) := ps10H1Client port signal g0 g1 g2
+  let run ← withGroupSinkRoute 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  match ← checkClientOk s!"{label}: loopback streaming and control clients complete" run.clientResult with
+  | none => pure false
+  | some (streamOutcome, controlWire) => do
+      let planHeader2 ← mkHeader "x-plan" "ps10"
+      let teHeader ← mkHeader "Transfer-Encoding" "chunked"
+      let closeHeader ← mkHeader "Connection" "close"
+      ok := (← checkEq s!"{label}: head status" 200 streamOutcome.head.status.code) && ok
+      ok := (← checkEq s!"{label}: head headers equal the plan head plus route framing"
+        #[planHeader2, teHeader, closeHeader] streamOutcome.head.headers) && ok
+      ok := (← checkEqBytes s!"{label}: no body bytes arrive while the producer is gated"
+        ByteArray.empty streamOutcome.headRest) && ok
+      ok := (← checkEqBytes s!"{label}: first write emits its exact chunk before write two starts"
+        (chunkFrame ps10H1Piece1) streamOutcome.chunk1) && ok
+      ok := (← checkEqBytes s!"{label}: second write emits its exact chunk in order"
+        (chunkFrame ps10H1Piece2) streamOutcome.chunk2) && ok
+      ok := (← checkEqBytes s!"{label}: end emits the terminal chunk with no lookahead"
+        lastChunkBytes streamOutcome.terminalRest) && ok
+      let fullWire := streamOutcome.headWire ++ streamOutcome.chunk1
+        ++ streamOutcome.chunk2 ++ streamOutcome.terminalRest
+      match decodeResponse fullWire with
+      | .error detail => do
+          reportFailure s!"{label}: complete streamed wire decodes" detail
+          ok := false
+      | .ok parsed => do
+          ok := (← checkEqBytes s!"{label}: decoded body equals the two written pieces"
+            (ps10H1Piece1 ++ ps10H1Piece2) parsed.body) && ok
+      let record ← recordRef.get
+      ok := (← checkSinkStatus s!"{label}: ready .ok" .ok record.readyStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: first write .ok" .ok record.write1Status?) && ok
+      ok := (← checkSinkStatus s!"{label}: second write .ok" .ok record.write2Status?) && ok
+      ok := (← checkSinkStatus s!"{label}: end .ok" .ok record.endStatus?) && ok
+      ok := (← checkEq s!"{label}: producer log records write-one completion before write-two start"
+        (#["ready", "write1-start", "write1-ok", "write2-start", "write2-ok",
+           "end-start", "end-ok"] : Array String) record.events) && ok
+      match decodeResponse controlWire with
+      | .error detail => do
+          reportFailure s!"{label}: finite eager control response decodes" detail
+          ok := false
+      | .ok control => do
+          ok := (← checkEq s!"{label}: finite eager control status" 200 control.statusCode) && ok
+          ok := (← checkEqBytes s!"{label}: finite eager control body"
+            ps10H1ControlBody control.body) && ok
+      ok := (← checkEq s!"{label}: attested eager control opened zero readers"
+        0 (← opensRef.get)) && ok
+      IO.println s!"PS10 OBS h1-one-piece-in-flight streams=1 writeCompletionsBeforeNextWrite=1 chunks=2 completed=1"
+      pure ok
+
+def ps10BytesOfSize (size seed : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  let mut i := 0
+  while i < size do
+    out := out.push ((seed + i) % 251 + 1).toUInt8
+    i := i + 1
+  return out
+
+def ps10ZeroWindowSettings : Array Http.H2.Codec.Settings.Setting :=
+  #[{ id := .enablePush, value := 0 }, { id := .initialWindowSize, value := 0 }]
+
+def ps10H2Payload : ByteArray := ps10BytesOfSize 65600 7
+def ps10H2SiblingBody : ByteArray := "ps10-h2-sibling-eager".toUTF8
+def ps10H2CreditPath : String := "/ps10/credit"
+def ps10H2ResetPath : String := "/ps10/reset"
+def ps10H2SiblingPath : String := "/ps10/sibling"
+
+def h2UpdateBarrier (peer : H2Peer.PeerClient) (streamId : UInt32) (increment : Nat)
+    (build : H2Peer.ResponseBuild) :
+    LeanIn.Task.EAsync IO.Error (H2Peer.ResponseBuild × Array H2Frame) := do
+  peer.sendFrames #[H2Peer.windowUpdateFrame streamId increment,
+    H2Peer.windowUpdateFrame 0 increment, h2PingFrame]
+  h2ReadUntilPingAck peer streamId build #[]
+
+structure Ps10H2Record where
+  writeStatus? : Option ResponseSinkStatus := none
+  statusAfter? : Option ResponseSinkStatus := none
+  waitClosedStatus? : Option ResponseSinkStatus := none
+  endStatus? : Option ResponseSinkStatus := none
+  events : Array String := #[]
+
+structure Ps10H2CreditOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  headStatus : Option Nat
+  headFields : Array (String × String)
+  framesStage0 : Array H2Frame
+  framesStage1 : Array H2Frame
+  framesStage2 : Array H2Frame
+  framesStage3 : Array H2Frame
+  recordStage0 : Ps10H2Record
+  recordStage1 : Ps10H2Record
+  finalRecord : Ps10H2Record
+  response : H2Peer.WireResponse
+  allFrames : Array H2Frame
+
+def ps10H2CreditClient (port : Nat) (signal : H2Peer.Signal String)
+    (recordRef : IO.Ref Ps10H2Record) :
+    LeanIn.Task.EAsync IO.Error Ps10H2CreditOutcome := do
+  let peer ← H2Peer.PeerClient.connect port
+  let (firstFrame, secondFrame) ← h2Handshake peer ps10ZeroWindowSettings
+  let spec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.ps10",
+      path := ps10H2CreditPath }
+  peer.sendFrames #[spec.frame true]
+  let build0 ← h2ReadResponseHead peer 1 {}
+  let _ <- H2Peer.Signal.await signal
+  let (buildA, framesStage0) ← h2Barrier peer 1 build0
+  let recordStage0 ← monadLift (recordRef.get : IO Ps10H2Record)
+  let (buildB, framesStage1) ← h2UpdateBarrier peer 1 1000 buildA
+  let recordStage1 ← monadLift (recordRef.get : IO Ps10H2Record)
+  let (buildC, framesStage2) ← h2UpdateBarrier peer 1 8192 buildB
+  let (buildD, framesStage3) ← h2UpdateBarrier peer 1 56408 buildC
+  let _ <- H2Peer.Signal.await signal
+  let response ← h2ReadResponseFrom peer 1 buildD
+  let finalRecord ← monadLift (recordRef.get : IO Ps10H2Record)
+  let allFrames ← monadLift (peer.log.get : IO (Array H2Frame))
+  try peer.close catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         headStatus := build0.status, headFields := build0.fields,
+         framesStage0 := framesStage0, framesStage1 := framesStage1,
+         framesStage2 := framesStage2, framesStage3 := framesStage3,
+         recordStage0 := recordStage0, recordStage1 := recordStage1,
+         finalRecord := finalRecord, response := response, allFrames := allFrames }
+
+def runPs10H2Credit (dispatch : H2Dispatch) : IO Bool := do
+  let dispatchName := match dispatch with | .inline => "inline" | .mailbox => "mailbox"
+  let label := ps10Label ++ s!" h2-credit-{dispatchName}"
+  let recordRef ← IO.mkRef ({} : Ps10H2Record)
+  let signal ← H2Peer.Signal.new String
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path != ps10H2CreditPath then
+      throw (.userError s!"the PS10 credit handler received an unexpected path {request.head.path}")
+    let head : StreamingResponseHead :=
+      { version := Version.http11, status := { code := 200 }, headers := #[] }
+    let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+      monadLift ((recordRef.modify fun r => { r with events := r.events.push "write-start" }) : IO Unit)
+      H2Peer.Signal.send signal "write-start"
+      let writeStatus ← H2ResponseSink.write sink ps10H2Payload
+      monadLift ((recordRef.modify fun r => { r with writeStatus? := some writeStatus }) : IO Unit)
+      monadLift ((recordRef.modify fun r => { r with events := r.events.push "write-returned" }) : IO Unit)
+      let endStatus ← H2ResponseSink.end sink
+      monadLift ((recordRef.modify fun r => { r with endStatus? := some endStatus }) : IO Unit)
+      monadLift ((recordRef.modify fun r => { r with events := r.events.push "end-returned" }) : IO Unit)
+      H2Peer.Signal.send signal "done"
+      pure ()
+    pure (.streaming head { trailers := #[], produce := producer })
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  let client (port : Nat) := ps10H2CreditClient port signal recordRef
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← checkEq s!"{label}: response status" (some 200) outcome.headStatus) && ok
+      ok := (← checkEq s!"{label}: response fields" (#[] : Array (String × String)) outcome.headFields) && ok
+      ok := (← checkEq s!"{label}: zero-window stage emits no DATA"
+        0 (h2DataFrames outcome.framesStage0 1).size) && ok
+      ok := (← checkTrue s!"{label}: zero-window record shows only the blocked write"
+        (!outcome.recordStage0.events.contains "write-returned"
+          && outcome.recordStage0.writeStatus?.isNone)) && ok
+      let stage1Bytes := h2ResponseDataBytes outcome.framesStage1 1
+      ok := (← checkEqBytes s!"{label}: first WINDOW_UPDATE releases the first 1000 bytes"
+        (ps10H2Payload.extract 0 1000) stage1Bytes) && ok
+      ok := (← checkTrue s!"{label}: the blocked write completes after the first WINDOW_UPDATE"
+        (outcome.recordStage1.events.contains "write-returned")) && ok
+      let stage2Bytes := h2ResponseDataBytes outcome.framesStage2 1
+      ok := (← checkEqBytes s!"{label}: second WINDOW_UPDATE releases the next 8192 bytes"
+        (ps10H2Payload.extract 1000 9192) stage2Bytes) && ok
+      let stage3Bytes := h2ResponseDataBytes outcome.framesStage3 1
+      ok := (← checkEqBytes s!"{label}: third WINDOW_UPDATE releases the remaining bytes in order"
+        (ps10H2Payload.extract 9192 65600) stage3Bytes) && ok
+      ok := (← checkEqBytes s!"{label}: completed response body equals the full payload"
+        ps10H2Payload outcome.response.body) && ok
+      ok := (← checkEq s!"{label}: final response status" (some 200) outcome.response.status) && ok
+      let dataFrames := h2DataFrames outcome.allFrames 1
+      let finalFrame? := dataFrames.toList.getLast?
+      let finalOk := match finalFrame? with
+        | some frame => h2HasEndStream frame
+        | none => false
+      let earlier :=
+        if dataFrames.isEmpty then (#[] : Array H2Frame)
+        else dataFrames.extract 0 (dataFrames.size - 1)
+      let earlierOk := earlier.all fun frame => !frame.payload.isEmpty && !h2HasEndStream frame
+      ok := (← checkTrue s!"{label}: final DATA carries END_STREAM and earlier DATA is non-final"
+        (finalOk && earlierOk)) && ok
+      ok := (← checkEq s!"{label}: final producer log" (#["write-start", "write-returned", "end-returned"] : Array String)
+        outcome.finalRecord.events) && ok
+      ok := (← checkSinkStatus s!"{label}: write returns .ok" .ok outcome.finalRecord.writeStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: end returns .ok" .ok outcome.finalRecord.endStatus?) && ok
+      IO.println s!"PS10 OBS h2-credit-{dispatchName} payload=65600 zeroWindowData=0 stages=1000,8192,56408 completed=1"
+      pure ok
+
+structure Ps10H2ResetOutcome where
+  firstFrame : H2Frame
+  secondFrame : H2Frame
+  framesBeforeReset : Array H2Frame
+  framesAfterReset : Array H2Frame
+  siblingResponse : H2Peer.WireResponse
+  recordBefore : Ps10H2Record
+  finalRecord : Ps10H2Record
+  allFrames : Array H2Frame
+
+def ps10H2ResetClient (port : Nat) (signal : H2Peer.Signal String)
+    (recordRef : IO.Ref Ps10H2Record) :
+    LeanIn.Task.EAsync IO.Error Ps10H2ResetOutcome := do
+  let peer ← H2Peer.PeerClient.connect port
+  let (firstFrame, secondFrame) ← h2Handshake peer ps10ZeroWindowSettings
+  let resetSpec : H2Peer.RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.ps10",
+      path := ps10H2ResetPath }
+  let siblingSpec : H2Peer.RequestSpec :=
+    { streamId := 3, method := "GET", scheme := "http", authority := "h2.ps10",
+      path := ps10H2SiblingPath }
+  peer.sendFrames #[resetSpec.frame true]
+  let build0 ← h2ReadResponseHead peer 1 {}
+  let _ <- H2Peer.Signal.await signal
+  let (buildA, _framesBeforeBarrier) ← h2Barrier peer 1 build0
+  let framesBeforeReset ← monadLift (peer.log.get : IO (Array H2Frame))
+  let recordBefore ← monadLift (recordRef.get : IO Ps10H2Record)
+  let resetIndex ← peer.logSize
+  peer.sendFrames #[H2Peer.rstStreamFrame 1 8, siblingSpec.frame true,
+    H2Peer.windowUpdateFrame 3 65535]
+  let siblingResponse ← H2Peer.readResponse peer 3
+  let _ <- H2Peer.Signal.await signal
+  let (buildB, _framesAfterBarrier) ← h2Barrier peer 1 buildA
+  let framesAfterReset ← peer.framesSentSince resetIndex
+  let finalRecord ← monadLift (recordRef.get : IO Ps10H2Record)
+  let allFrames ← monadLift (peer.log.get : IO (Array H2Frame))
+  try peer.close catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         framesBeforeReset := framesBeforeReset, framesAfterReset := framesAfterReset,
+         siblingResponse := siblingResponse, recordBefore := recordBefore,
+         finalRecord := finalRecord, allFrames := allFrames }
+
+def runPs10H2Reset (dispatch : H2Dispatch) : IO Bool := do
+  let dispatchName := match dispatch with | .inline => "inline" | .mailbox => "mailbox"
+  let label := ps10Label ++ s!" h2-reset-{dispatchName}"
+  let recordRef ← IO.mkRef ({} : Ps10H2Record)
+  let opensRef ← IO.mkRef (0 : Nat)
+  let signal ← H2Peer.Signal.new String
+  let handler : H2ResponsePlanHandler Unit := fun () request => do
+    if request.head.path == ps10H2ResetPath then
+      let head : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[] }
+      let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        monadLift ((recordRef.modify fun r => { r with events := r.events.push "write-start" }) : IO Unit)
+        H2Peer.Signal.send signal "write-start"
+        let writeStatus ← H2ResponseSink.write sink ps10H2Payload
+        monadLift ((recordRef.modify fun r => { r with writeStatus? := some writeStatus }) : IO Unit)
+        monadLift ((recordRef.modify fun r => { r with events := r.events.push "write-returned" }) : IO Unit)
+        let statusAfter ← H2ResponseSink.status sink
+        monadLift ((recordRef.modify fun r => { r with statusAfter? := some statusAfter }) : IO Unit)
+        let waitClosed ← H2ResponseSink.waitClosed sink
+        monadLift ((recordRef.modify fun r => { r with waitClosedStatus? := some waitClosed }) : IO Unit)
+        let endStatus ← H2ResponseSink.end sink
+        monadLift ((recordRef.modify fun r => { r with endStatus? := some endStatus }) : IO Unit)
+        monadLift ((recordRef.modify fun r => { r with events := r.events.push "done" }) : IO Unit)
+        H2Peer.Signal.send signal "done"
+        pure ()
+      pure (.streaming head { trailers := #[], produce := producer })
+    else if request.head.path == ps10H2SiblingPath then
+      pure (.finite { head := { status := { code := 200 }, body := some (instrumentedEagerSource ps10H2SiblingBody opensRef) }, trailers := #[] })
+    else
+      throw (.userError s!"the PS10 reset handler received an unexpected path {request.head.path}")
+  let failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let options : HttpServerLeanin.H2Options := { dispatch := dispatch }
+  let client (port : Nat) := ps10H2ResetClient port signal recordRef
+  match ← withH2SinkGroupRoute 1 handler failures options client with
+  | .error error => do
+      reportFailure s!"{label}: the sink route and peer complete" (describeErrorText error)
+      pure false
+  | .ok outcome => do
+      let mut ok := true
+      ok := (← h2CheckSettingsFrame s!"{label}: server SETTINGS frame" options outcome.firstFrame) && ok
+      ok := (← h2CheckSettingsAck s!"{label}: server SETTINGS ACK" outcome.secondFrame) && ok
+      ok := (← checkEq s!"{label}: no DATA before reset under zero window"
+        0 (h2DataFrames outcome.framesBeforeReset 1).size) && ok
+      ok := (← checkEq s!"{label}: pre-reset record shows only the blocked write"
+        (#["write-start"] : Array String) outcome.recordBefore.events) && ok
+      ok := (← checkEqBytes s!"{label}: sibling finite eager body is exact"
+        ps10H2SiblingBody outcome.siblingResponse.body) && ok
+      ok := (← checkEq s!"{label}: sibling finite eager status" (some 200) outcome.siblingResponse.status) && ok
+      ok := (← checkEq s!"{label}: sibling attested eager source opened zero readers"
+        0 (← opensRef.get)) && ok
+      ok := (← h2CheckFinalEmptyEndStream s!"{label}: sibling finite eager framing" outcome.allFrames 3) && ok
+      ok := (← checkEq s!"{label}: no response frames for the reset stream after RST_STREAM"
+        0 (h2ResponseFrames outcome.framesAfterReset 1).size) && ok
+      ok := (← checkEq s!"{label}: post-reset producer log"
+        (#["write-start", "write-returned", "done"] : Array String) outcome.finalRecord.events) && ok
+      ok := (← checkSinkStatus s!"{label}: pending write returns .closed"
+        .closed outcome.finalRecord.writeStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: status returns .closed"
+        .closed outcome.finalRecord.statusAfter?) && ok
+      ok := (← checkSinkStatus s!"{label}: waitClosed returns .closed"
+        .closed outcome.finalRecord.waitClosedStatus?) && ok
+      ok := (← checkSinkStatus s!"{label}: end returns .closed"
+        .closed outcome.finalRecord.endStatus?) && ok
+      IO.println s!"PS10 OBS h2-reset-{dispatchName} zeroWindowDataBeforeReset=0 resetLateFrames=0 siblingCompleted=1"
+      pure ok
+
+def runPs10 : IO Bool := do
+  let h1Ok ← runPs10H1
+  let creditMailbox ← runPs10H2Credit .mailbox
+  let creditInline ← runPs10H2Credit .inline
+  let resetMailbox ← runPs10H2Reset .mailbox
+  let resetInline ← runPs10H2Reset .inline
+  pure (h1Ok && creditMailbox && creditInline && resetMailbox && resetInline)
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -3213,10 +4060,12 @@ def runAll : IO UInt32 := do
   let ps6 ← runSafe ps6Label runPs6
   let ps7 ← runSafe ps7Label runPs7
   let ps8 ← runSafe ps8Label runPs8
+  let ps9 ← runSafe ps9Label runPs9
+  let ps10 ← runSafe ps10Label runPs10
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   IO.println s!"Proxy streaming sink contract: {passes} PASS, {failures} FAIL"
-  if ps1 && ps2 && ps3 && ps4 && ps5 && ps6 && ps7 && ps8 && failures == 0 then do
+  if ps1 && ps2 && ps3 && ps4 && ps5 && ps6 && ps7 && ps8 && ps9 && ps10 && failures == 0 then do
     IO.println "Proxy streaming sink contract: all assertions passed"
     pure 0
   else do
