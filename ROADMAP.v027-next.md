@@ -973,8 +973,7 @@ counts.
       "title": "H1 client single-pass byte-oriented response-head parsing (#223)",
       "outcome": "H1 client response-head processing parses the head once (or uses a conservative equivalent with full error parity), replaces repeated findHeadEnd/splitCrlf/hasBareLf/isCrlfAt rescans and ByteArray.toList/String.ofList conversions with a single-pass byte-oriented parser using byte validators/String.ofByteArray, preserves 1xx/101/malformed/incomplete/split-read error precedence, and records Ir/req/allocation/throughput evidence; closes #223.",
       "dependsOn": [
-        "H1C",
-        "C1"
+        "H1C"
       ],
       "ownedPaths": [
         "Http/Engine.lean",
