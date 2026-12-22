@@ -14,6 +14,15 @@ namespace WebSocketLeanin
 /-- The outbound queue configuration type, re-exported from the shared pure WebSocket core. -/
 abbrev SendQueueConfig := Http.WebSocket.SendQueueConfig
 
+/-- The outbound application message kind, re-exported from the shared pure WebSocket core. -/
+abbrev OutboundKind := Http.WebSocket.OutboundKind
+
+/-- One outbound application message: exactly one WebSocket message/frame sequence. -/
+abbrev OutboundMessage := Http.WebSocket.OutboundMessage
+
+/-- The outcome of an application enqueue attempt, re-exported from the shared pure core. -/
+abbrev EnqueueOutcome := Http.WebSocket.EnqueueOutcome
+
 /-- The carrier configuration and the bound on one message. The embedded `TransportLeanin.Config`
 carries a function-valued `resolver` field, so `Config` carries no derived `Repr` or `BEq`
 instance. -/

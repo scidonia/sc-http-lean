@@ -71,11 +71,22 @@ structure ReceiveControls where
   /-- The relative budget for this receive, or `none` for no relative bound. -/
   readDeadline : Option Std.Time.Millisecond.Offset := none
 
+/-- One mailbox's configuration, queue state, and parked offer waiters. -/
+private structure MailboxEntry where
+  id : Nat
+  config : SendQueueConfig
+  queue : Http.WebSocket.QueueState := {}
+  waiters : List (LeanIn.Task.Join Unit) := []
+
 private structure State where
   /-- The canonical pure session state driving this client's decisions. -/
   session : Http.WebSocket.Session.State := {}
   /-- The join cell paired with each parked write waiter token, in admission order. -/
   waiterCells : List (Http.WebSocket.Session.WaiterToken × LeanIn.Task.Join Unit) := []
+  /-- The next mailbox identifier to allocate. -/
+  nextMailboxId : Nat := 0
+  /-- The client's mailboxes, keyed by id. -/
+  mailboxes : Array MailboxEntry := #[]
 
 /-- A WebSocket client over one taken-over HTTP carrier. -/
 structure Client where
@@ -94,6 +105,25 @@ structure Client where
   private maxOutboundMessageBytes : Option Nat
   /-- The largest chunk `Socket.write` sends in one binary message. -/
   private writeChunkBytes : Nat
+
+/-- One mailbox drain result. -/
+structure FlushResult where
+  /-- Wire frames written by this flush. -/
+  framesWritten : Nat
+  /-- Wire bytes written by this flush. -/
+  bytesWritten : Nat
+  /-- The mailbox's cumulative highest written application sequence, or `0` when none. -/
+  writtenSeq : Nat
+  /-- Whether the mailbox is closed to new enqueues. -/
+  closed : Bool
+deriving Repr, Inhabited
+
+/-- A handle to one of a client's outbound mailboxes. -/
+structure SendMailbox where
+  /-- The client owning this mailbox. -/
+  client : Client
+  /-- The mailbox's stable identifier within the client. -/
+  id : Nat
 
 /-! ## Small lifts and state transitions -/
 
@@ -152,26 +182,45 @@ the pong instead of losing it. A frame that is not a complete ping is left pendi
 private def deferPendingPing (client : Client) : IO Unit :=
   updateSession client (Http.WebSocket.Session.State.deferPendingPing sessionPolicy)
 
+/-- Fence every mailbox and detach its parked offer waiters, returning their cells.
+`markCommitted` also records a close commit on each mailbox. -/
+private def fenceMailboxes (state : State) (markCommitted : Bool) :
+    State × Array (LeanIn.Task.Join Unit) :=
+  let entries := state.mailboxes.map fun entry =>
+    let queue := { entry.queue with
+      closeFence := true
+      closeCommitted := entry.queue.closeCommitted || markCommitted }
+    ({ entry with queue := queue, waiters := [] }, entry.waiters.toArray)
+  let cells := entries.foldl (fun acc pair => acc ++ pair.2) #[]
+  ({ state with mailboxes := entries.map (·.1) }, cells)
+
 /-- Record that the frame layer ended: this side closed, the carrier ended, or a failure ended
-the client. -/
-private def markEnded (client : Client) (peer : Bool) : IO Unit :=
+the client. Every mailbox is fenced and its parked offer waiters are returned for waking. -/
+private def markEnded (client : Client) (peer : Bool) : IO (Array (LeanIn.Task.Join Unit)) :=
   client.state.atomically do
     let current ← get
     let result := Http.WebSocket.Session.markEnded sessionPolicy current.session peer
-    set { current with session := result.state }
+    let fenced := fenceMailboxes current false
+    set { fenced.1 with session := result.state }
+    return fenced.2
 
-/-- Record that the carrier's release completed. -/
-private def markClosed (client : Client) : IO Unit :=
+/-- Record that the carrier's release completed. Every mailbox is fenced and its parked offer
+waiters are returned for waking. -/
+private def markClosed (client : Client) : IO (Array (LeanIn.Task.Join Unit)) :=
   client.state.atomically do
     let current ← get
     let result := Http.WebSocket.Session.markClosed sessionPolicy current.session
-    set { current with session := result.state }
+    let fenced := fenceMailboxes current false
+    set { fenced.1 with session := result.state }
+    return fenced.2
 
-private def markFailed (client : Client) : IO Unit :=
+private def markFailed (client : Client) : IO (Array (LeanIn.Task.Join Unit)) :=
   client.state.atomically do
     let current ← get
     let result := Http.WebSocket.Session.markFailed sessionPolicy current.session
-    set { current with session := result.state }
+    let fenced := fenceMailboxes current false
+    set { fenced.1 with session := result.state }
+    return fenced.2
 
 private def admitRead (client : Client) : IO (Except Error Bool) :=
   client.state.atomically do
@@ -232,6 +281,15 @@ queue. -/
 private def currentPush : EA (LeanIn.Task.Item → BaseIO Unit) :=
   ⟨fun k ctx => k (.ok ctx.resume) ctx⟩
 
+/-- Wake a batch of parked offer waiters with the current step's route. -/
+private def wakeCells (cells : Array (LeanIn.Task.Join Unit)) : EA Unit := do
+  if cells.isEmpty then
+    pure ()
+  else
+    let push ← currentPush
+    for cell in cells do
+      liftIO (LeanIn.Task.Join.resolveFirst cell push ())
+
 /-- Park on a join cell without blocking the carrier thread. -/
 private def awaitJoinCell (cell : LeanIn.Task.Join Unit) : EA Unit :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx (fun () ctx' => k (.ok ()) ctx')⟩
@@ -267,9 +325,9 @@ private def releaseWriteSlot (client : Client) : EA Unit := do
     return result.nextWaiter)
   resolveWaiter client next?
 
-/-- Acquire the one carrier write slot, waiting in admission order without blocking the carrier
-thread. A slot acquired after the frame layer ended is released again and reported closed. -/
-private def acquireWriteSlot (client : Client) : EA Unit := do
+/-- Try to acquire the one carrier write slot, waiting in admission order without blocking the
+carrier thread. Returns `false` without throwing when the frame layer ended. -/
+private def tryAcquireWriteSlot (client : Client) : EA Bool := do
   let cell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
   let outcome ← liftIO (client.state.atomically do
     let current ← get
@@ -284,8 +342,8 @@ private def acquireWriteSlot (client : Client) : EA Unit := do
           waiterCells := current.waiterCells ++ [(token, cell)] }
         return WriteAdmission.parked token)
   match outcome with
-  | .acquired => pure ()
-  | .ended => throw closedError
+  | .acquired => pure true
+  | .ended => pure false
   | .parked _ =>
       awaitJoinCell cell
       let decision ← liftIO (client.state.atomically do
@@ -294,10 +352,18 @@ private def acquireWriteSlot (client : Client) : EA Unit := do
         set { current with session := decision.state }
         return decision)
       match decision.admitted with
-      | true => pure ()
+      | true => pure true
       | false =>
           resolveWaiter client decision.releasedTo
-          throw closedError
+          pure false
+
+/-- Acquire the one carrier write slot, waiting in admission order without blocking the carrier
+thread. A slot acquired after the frame layer ended is released again and reported closed. -/
+private def acquireWriteSlot (client : Client) : EA Unit := do
+  if ← tryAcquireWriteSlot client then
+    pure ()
+  else
+    throw closedError
 
 /-- Release the taken-over carrier, recording success. A release failure is returned as a value
 so the caller can report it beside the failure that ended the operation; a transport failure
@@ -314,7 +380,7 @@ private def releaseCarrier (client : Client) : EA (Option TransportLeanin.Error)
   match outcome with
   | some cleanup => pure (some cleanup)
   | none => do
-      liftIO (markClosed client)
+      wakeCells (← liftIO (markClosed client))
       pure none
 
 /-- The failure to report: `error` alone, or both causes when releasing the carrier also failed. -/
@@ -326,7 +392,7 @@ private def withCleanup (error : Error) (cleanup : Option TransportLeanin.Error)
 /-- Mark the client failed, release its carrier, and report the failure together with a failed
 release rather than replacing either cause. -/
 private def failWith {α : Type} (client : Client) (error : Error) : EA α := do
-  liftIO (markFailed client)
+  wakeCells (← liftIO (markFailed client))
   let cleanup ← releaseCarrier client
   throw (withCleanup error cleanup)
 
@@ -375,11 +441,11 @@ private def finishFrameWrite (client : Client)
   match outcome with
   | .ok none => pure ()
   | .ok (some cause) =>
-      liftIO (markFailed client)
+      wakeCells (← liftIO (markFailed client))
       let cleanup ← releaseCarrier client
       throw (withCleanup (.transport cause) cleanup)
   | .error error =>
-      liftIO (markFailed client)
+      wakeCells (← liftIO (markFailed client))
       let cleanup ← releaseCarrier client
       throw (withCleanup error cleanup)
 
@@ -466,17 +532,419 @@ private def sendControlFrame (client : Client) (frame : Http.WebSocket.Frame) : 
   let outcome ← writeFrameWithSlot client frame
   finishFrameWrite client outcome
 
+/-! ## Mailboxes and batch sends -/
+
+private def findMailbox? (state : State) (id : Nat) : Option MailboxEntry :=
+  state.mailboxes.find? (fun entry => entry.id == id)
+
+private def updateMailbox (state : State) (id : Nat)
+    (change : MailboxEntry → MailboxEntry) : State :=
+  { state with
+    mailboxes := state.mailboxes.map fun entry =>
+      if entry.id == id then change entry else entry }
+
+private def mailboxClosed (session : Http.WebSocket.Session.State)
+    (entry : MailboxEntry) : Bool :=
+  session.ended || session.localClose || entry.queue.closeFence
+
+/-- Open a new outbound mailbox on `client`. The handle carries the client and the mailbox's
+stable id; multiple mailboxes coexist without cross-mailbox ordering. -/
+def openMailbox (client : Client) (config : SendQueueConfig := client.writeQueue) : IO SendMailbox := do
+  let id ← client.state.atomically do
+    let current ← get
+    let id := current.nextMailboxId
+    let entry : MailboxEntry := { id := id, config := config }
+    set { current with
+      nextMailboxId := id + 1,
+      mailboxes := current.mailboxes.push entry }
+    return id
+  pure { client := client, id := id }
+
+/-- Non-blocking, off-lane-safe enqueue: `.accepted seq` when admitted, `.full` when the
+mailbox bounds refuse, and `.closed` after any close fence or the session ended. -/
+def SendMailbox.tryEnqueue (mailbox : SendMailbox) (message : OutboundMessage) :
+    IO Http.WebSocket.EnqueueOutcome := do
+  mailbox.client.state.atomically do
+    let current ← get
+    match findMailbox? current mailbox.id with
+    | none => return Http.WebSocket.EnqueueOutcome.closed
+    | some entry =>
+        if mailboxClosed current.session entry then
+          return Http.WebSocket.EnqueueOutcome.closed
+        else
+          let (outcome, queue) :=
+            Http.WebSocket.tryEnqueue entry.config entry.queue message
+          match outcome with
+          | .accepted seq =>
+              set (updateMailbox current mailbox.id fun e => { e with queue := queue })
+              return Http.WebSocket.EnqueueOutcome.accepted seq
+          | .full => return Http.WebSocket.EnqueueOutcome.full
+          | .closed => return Http.WebSocket.EnqueueOutcome.closed
+
+private inductive OfferStep where
+  | settled (outcome : Http.WebSocket.EnqueueOutcome)
+  | parked (cell : LeanIn.Task.Join Unit)
+
+private def offerAttempt (mailbox : SendMailbox) (message : OutboundMessage)
+    (cell : LeanIn.Task.Join Unit) : IO OfferStep := do
+  mailbox.client.state.atomically do
+    let current ← get
+    match findMailbox? current mailbox.id with
+    | none => return .settled .closed
+    | some entry =>
+        if mailboxClosed current.session entry then
+          return .settled .closed
+        else
+          let (outcome, queue) :=
+            Http.WebSocket.tryEnqueue entry.config entry.queue message
+          match outcome with
+          | .accepted _ | .closed =>
+              set (updateMailbox current mailbox.id fun e => { e with queue := queue })
+              return .settled outcome
+          | .full =>
+              set (updateMailbox current mailbox.id fun e =>
+                { e with waiters := e.waiters ++ [cell] })
+              return .parked cell
+
+private partial def offerLoop (mailbox : SendMailbox) (message : OutboundMessage) :
+    EA Http.WebSocket.EnqueueOutcome := do
+  let cell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  match ← liftIO (offerAttempt mailbox message cell) with
+  | .settled outcome => pure outcome
+  | .parked cell => do
+      awaitJoinCell cell
+      offerLoop mailbox message
+
+/-- Wait for space on the mailbox, or return `.closed` after the close fence or session end. -/
+def SendMailbox.offer (mailbox : SendMailbox) (message : OutboundMessage) :
+    EA Http.WebSocket.EnqueueOutcome :=
+  offerLoop mailbox message
+
+/-- Number of admitted application messages waiting in the mailbox. -/
+def SendMailbox.pending (mailbox : SendMailbox) : BaseIO Nat :=
+  mailbox.client.state.atomically do
+    match findMailbox? (← get) mailbox.id with
+    | none => return 0
+    | some entry => return Http.WebSocket.pending entry.queue
+
+/-- Total payload octets held by the mailbox's queues. -/
+def SendMailbox.queuedBytes (mailbox : SendMailbox) : BaseIO Nat :=
+  mailbox.client.state.atomically do
+    match findMailbox? (← get) mailbox.id with
+    | none => return 0
+    | some entry => return Http.WebSocket.queuedBytes entry.queue
+
+/-- The next application sequence number the mailbox will assign. -/
+def SendMailbox.nextSeq (mailbox : SendMailbox) : BaseIO Nat :=
+  mailbox.client.state.atomically do
+    match findMailbox? (← get) mailbox.id with
+    | none => return 1
+    | some entry => return entry.queue.nextSeq
+
+private def splitQueueEntries (entries : Array Http.WebSocket.QueueEntry) :
+    Array Http.WebSocket.QueueEntry × Array Http.WebSocket.QueueEntry ×
+      Array Http.WebSocket.QueueEntry :=
+  entries.foldl (fun (controls, application, closes) entry =>
+    if entry.kind.isPriorityControl then
+      (controls.push entry, application, closes)
+    else if entry.kind.isApplication then
+      (controls, application.push entry, closes)
+    else
+      (controls, application, closes.push entry)) (#[], #[], #[])
+
+private def restoreQueueEntries (entries : Array Http.WebSocket.QueueEntry)
+    (queue : Http.WebSocket.QueueState) : Http.WebSocket.QueueState :=
+  let (controls, application, closes) := splitQueueEntries entries
+  let bytes := entries.foldl (fun acc entry => acc + entry.payload.size) 0
+  { queue with
+    controls := controls ++ queue.controls
+    application := application ++ queue.application
+    closes := closes ++ queue.closes
+    queuedBytes := queue.queuedBytes + bytes }
+
+private def oversizedEntry? (bound : Nat) (entries : Array Http.WebSocket.QueueEntry) :
+    Option Nat :=
+  entries.foldl (fun acc entry =>
+    match acc with
+    | some _ => acc
+    | none =>
+        if entry.kind.isApplication && entry.payload.size > bound then
+          some bound
+        else
+          none) none
+
+private def entryFrames (client : Client) (entry : Http.WebSocket.QueueEntry) :
+    Array Http.WebSocket.Frame :=
+  match entry.kind with
+  | .text =>
+      Http.WebSocket.fragmentOutbound .text entry.payload client.outboundFragmentBytes
+  | .binary =>
+      Http.WebSocket.fragmentOutbound .binary entry.payload client.outboundFragmentBytes
+  | .ping | .pong | .close | .closeEcho =>
+      #[{ fin := true, opcode := entry.kind.opcode, payload := entry.payload }]
+
+private structure FlushCommit where
+  writtenSeq : Nat
+  closed : Bool
+  waiters : Array (LeanIn.Task.Join Unit)
+
+private def flushMailboxEntries (client : Client) (mailbox : SendMailbox)
+    (config : SendQueueConfig) (entries : Array Http.WebSocket.QueueEntry) : EA FlushResult := do
+  let encoded ←
+    try
+      let mut framesWritten := 0
+      let mut bytesWritten := 0
+      let mut outcome : Except Error (Option TransportLeanin.Error) := .ok none
+      if config.coalesce then do
+        let mut allFrames : Array Http.WebSocket.Frame := #[]
+        for entry in entries do
+          let frames := entryFrames client entry
+          framesWritten := framesWritten + frames.size
+          allFrames := allFrames ++ frames
+        match ← encodeApplicationFrames allFrames with
+        | .error error => outcome := .error error
+        | .ok bytes =>
+            bytesWritten := bytes.size
+            outcome := ← writeBytesRaw client bytes
+      else do
+        let mut stopped := false
+        for entry in entries do
+          if !stopped then do
+            let frames := entryFrames client entry
+            match ← encodeApplicationFrames frames with
+            | .error error =>
+                outcome := .error error
+                stopped := true
+            | .ok bytes =>
+                framesWritten := framesWritten + frames.size
+                bytesWritten := bytesWritten + bytes.size
+                match ← writeBytesRaw client bytes with
+                | .ok none => pure ()
+                | .ok (some cause) =>
+                    outcome := .ok (some cause)
+                    stopped := true
+                | .error error =>
+                    outcome := .error error
+                    stopped := true
+      pure (framesWritten, bytesWritten, outcome)
+    catch error =>
+      releaseWriteSlot client
+      throw error
+  let (framesWritten, bytesWritten, outcome) := encoded
+  releaseWriteSlot client
+  match outcome with
+  | .ok none => do
+      let commit ← liftIO (client.state.atomically do
+        let current ← get
+        match findMailbox? current mailbox.id with
+        | none => return ({ writtenSeq := 0, closed := true, waiters := #[] } : FlushCommit)
+        | some entry =>
+            let queue := Http.WebSocket.markWritten entry.queue entries
+            let closed := mailboxClosed current.session { entry with queue := queue }
+            set (updateMailbox current mailbox.id fun e =>
+              { e with queue := queue, waiters := [] })
+            return { writtenSeq := queue.writtenSeq, closed := closed,
+                     waiters := entry.waiters.toArray })
+      wakeCells commit.waiters
+      pure { framesWritten := framesWritten, bytesWritten := bytesWritten,
+             writtenSeq := commit.writtenSeq, closed := commit.closed }
+  | _ => do
+      finishFrameWrite client outcome
+      pure { framesWritten := 0, bytesWritten := 0, writtenSeq := 0, closed := true }
+
+private def mailboxWrittenSeq (state : State) (id : Nat) : Nat :=
+  match findMailbox? state id with
+  | some entry => entry.queue.writtenSeq
+  | none => 0
+
+private def closedMailboxFlush (client : Client) (mailbox : SendMailbox) : IO FlushResult :=
+  client.state.atomically do
+    let current ← get
+    return { framesWritten := 0, bytesWritten := 0,
+             writtenSeq := mailboxWrittenSeq current mailbox.id, closed := true }
+
+private def earlyClosedMailboxFlush (client : Client) (mailbox : SendMailbox) :
+    IO (Option FlushResult) :=
+  client.state.atomically do
+    let current ← get
+    if current.session.ended || current.session.closed then
+      return some { framesWritten := 0, bytesWritten := 0,
+                    writtenSeq := mailboxWrittenSeq current mailbox.id, closed := true }
+    else
+      return none
+
+private inductive FlushTake where
+  | missing
+  | ended (writtenSeq : Nat)
+  | batch (config : SendQueueConfig) (queueAfter : Http.WebSocket.QueueState)
+      (entries : Array Http.WebSocket.QueueEntry) (closed : Bool)
+
+private def takeForFlush (client : Client) (mailbox : SendMailbox) : IO FlushTake :=
+  client.state.atomically do
+    let current ← get
+    match findMailbox? current mailbox.id with
+    | none => return .missing
+    | some entry =>
+        if current.session.ended || current.session.closed then
+          return .ended entry.queue.writtenSeq
+        else
+          let (queueAfter, entries) := Http.WebSocket.takeBatch entry.config entry.queue
+          let closed := mailboxClosed current.session entry
+          set (updateMailbox current mailbox.id fun e => { e with queue := queueAfter })
+          return .batch entry.config queueAfter entries closed
+
+private def flushMailboxOn (client : Client) (mailbox : SendMailbox) : EA FlushResult := do
+  match ← liftIO (earlyClosedMailboxFlush client mailbox) with
+  | some result => pure result
+  | none =>
+      match ← tryAcquireWriteSlot client with
+      | false => liftIO (closedMailboxFlush client mailbox)
+      | true =>
+          let take ← liftIO (takeForFlush client mailbox)
+          match take with
+          | .missing => do
+              releaseWriteSlot client
+              pure { framesWritten := 0, bytesWritten := 0, writtenSeq := 0, closed := true }
+          | .ended writtenSeq => do
+              releaseWriteSlot client
+              pure { framesWritten := 0, bytesWritten := 0,
+                     writtenSeq := writtenSeq, closed := true }
+          | .batch config queueAfter entries closedAtTake =>
+              if entries.isEmpty then do
+                releaseWriteSlot client
+                let endedNow ← liftIO (client.state.atomically do
+                  let current ← get
+                  return current.session.ended || current.session.closed)
+                pure { framesWritten := 0, bytesWritten := 0,
+                       writtenSeq := queueAfter.writtenSeq,
+                       closed := closedAtTake || endedNow }
+              else
+                match client.maxOutboundMessageBytes with
+                | some bound =>
+                    match oversizedEntry? bound entries with
+                    | some bound => do
+                        liftIO (client.state.atomically do
+                          let current ← get
+                          set (updateMailbox current mailbox.id fun e =>
+                            { e with queue := restoreQueueEntries entries e.queue }))
+                        releaseWriteSlot client
+                        throw (.messageLimit bound)
+                    | none => flushMailboxEntries client mailbox config entries
+                | none => flushMailboxEntries client mailbox config entries
+
+/-- Drain one bounded batch from a mailbox on the client's serialized write path. The write slot
+is taken first, so concurrent flushes and batch sends never interleave inside a coalesced write.
+While the client is open or locally closing before carrier release, admitted application frames
+drain FIFO even after the close fence and `closed` reports the fence state. Once the session has
+ended or the carrier has been released, the flush performs no write and returns a zero result
+with the mailbox's current `writtenSeq` and `closed = true`, leaving admitted entries untouched.
+An oversized application message is refused with `.messageLimit`, leaving the queue intact. -/
+def flushMailbox (client : Client) (mailbox : SendMailbox) : EA FlushResult :=
+  flushMailboxOn client mailbox
+
+/-- Drain this mailbox through its owning client. -/
+def SendMailbox.flush (mailbox : SendMailbox) : EA FlushResult :=
+  flushMailbox mailbox.client mailbox
+
+/-- Drain every mailbox's admitted frames in bounded batches until no mailbox makes progress. -/
+private partial def drainAllMailboxes (client : Client) : EA Unit := do
+  let ids ← liftIO (client.state.atomically do
+    return (← get).mailboxes.map (·.id))
+  let mut progress := false
+  for id in ids do
+    let result ←
+      try
+        flushMailbox client { client := client, id := id }
+      catch error =>
+        match error with
+        | .messageLimit _ => failWith client error
+        | _ => throw error
+    if result.framesWritten > 0 then
+      progress := true
+  if progress then
+    drainAllMailboxes client
+
+/-- Reserve one batch send: refuse after the frame layer ended or a close committed with the
+existing closed transport error, and otherwise count the pending write so close admission stays
+refused until the write completes. -/
+private def reserveBatchWrite (client : Client) : IO (Except Error Unit) := do
+  client.state.atomically do
+    let current ← get
+    if current.session.ended || current.session.localClose then
+      return .error closedError
+    else
+      set { current with
+        session := { current.session with
+          pendingApplicationWrites := current.session.pendingApplicationWrites + 1 } }
+      return .ok ()
+
+/-- Send an ordered batch of application messages as one coalesced carrier write. The close fence
+(ended or committed close) refuses with the closed transport error before any encoding or write; an
+oversized message is refused with the nonterminal `.messageLimit` before encoding or writing. -/
+def sendBatch (client : Client) (messages : Array OutboundMessage) : EA Unit := do
+  if messages.isEmpty then
+    if ← liftIO (client.state.atomically do
+        let current ← get
+        return current.session.ended || current.session.localClose) then
+      throw closedError
+    else
+      pure ()
+  else do
+    match ← liftIO (reserveBatchWrite client) with
+    | .error error => throw error
+    | .ok () =>
+        let mut oversized : Option Error := none
+        for message in messages do
+          match client.maxOutboundMessageBytes with
+          | some bound =>
+              if message.payload.size > bound && oversized.isNone then
+                oversized := some (.messageLimit bound)
+          | none => pure ()
+        match oversized with
+        | some error => do
+            liftIO (releaseApplicationWrite client)
+            throw error
+        | none => do
+            let mut frames : Array Http.WebSocket.Frame := #[]
+            for message in messages do
+              frames := frames ++ Http.WebSocket.fragmentOutbound
+                message.kind message.payload client.outboundFragmentBytes
+            let outcome? : Except Error (Except Error (Option TransportLeanin.Error)) ←
+              try
+                let outcome ← writeApplicationFramesWithSlot client frames
+                pure (.ok outcome)
+              catch error =>
+                pure (.error error)
+            liftIO (releaseApplicationWrite client)
+            match outcome? with
+            | .error error => throw error
+            | .ok outcome => finishFrameWrite client outcome
+
+/-- Send one control ping. A payload over 125 octets is refused with a typed protocol error before
+any write, leaving the client usable. The ping takes priority over unflushed mailbox frames because
+it writes through the serialized control path immediately; it never interleaves inside a coalesced
+write. -/
+def sendPing (client : Client) (payload : ByteArray) : EA Unit := do
+  if payload.size > 125 then
+    throw (.protocol "ping payload exceeds 125 octets")
+  else
+    sendControlFrame client { fin := true, opcode := .ping, payload := payload }
+
 /-- Admit a close: a released carrier is a no-op, an ended client retries only its release, an
 active read, pending application write or committed close is the local `.busy` refusal with no
-mutation, and otherwise the close commits this side's local close and read admission atomically. -/
-private def admitClose (client : Client) : IO Http.WebSocket.Session.CloseAdmission := do
+mutation, and otherwise the close commits this side's local close and read admission atomically,
+fences every mailbox, and returns the mailbox offer waiters to wake. -/
+private def admitClose (client : Client) :
+    IO (Http.WebSocket.Session.CloseAdmission × Array (LeanIn.Task.Join Unit)) := do
   client.state.atomically do
     let current ← get
     let decision := Http.WebSocket.Session.admitClose sessionPolicy current.session
     match decision with
-    | .admitted session => set { current with session }
-    | _ => pure ()
-    return decision
+    | .admitted session =>
+        let fenced := fenceMailboxes current true
+        set { fenced.1 with session := session }
+        return (decision, fenced.2)
+    | _ => return (decision, #[])
 
 /-- Map the shared session's failure class onto this client's error channel and end the carrier.
 A protocol refusal behaves like any other protocol failure; a bound refusal stays a terminal bound
@@ -657,7 +1125,7 @@ private partial def readMore (client : Client) (controls : Option ReceiveControl
       if receiveScoped controls error then
         throw error
       else do
-        liftIO (markFailed client)
+        wakeCells (← liftIO (markFailed client))
         let cleanup ← releaseCarrier client
         throw (withCleanup error cleanup)
   match observed with
@@ -669,7 +1137,7 @@ private partial def readMore (client : Client) (controls : Option ReceiveControl
       if state.insideMessage then
         failWith client (.transport (.receiveFailed "the carrier ended inside a message"))
       else do
-        liftIO (markEnded client false)
+        wakeCells (← liftIO (markEnded client false))
         match ← releaseCarrier client with
         | some cause => throw (.transport cause)
         | none => pure none
@@ -708,7 +1176,7 @@ private partial def handleFrame (client : Client)
       if echo then
         sendControlFrame client { fin := true, opcode := .close, payload := ByteArray.empty }
       ensureWithinBudget client budget
-      liftIO (markEnded client true)
+      wakeCells (← liftIO (markEnded client true))
       match ← releaseCarrier client with
       | some cause => throw (.transport cause)
       | none => pure (some (.close info.code info.reason))
@@ -774,7 +1242,7 @@ private partial def awaitClose (client : Client) (budget : Option Budget) : EA U
           try
             remaining? client budget
           catch error =>
-            liftIO (markFailed client)
+            wakeCells (← liftIO (markFailed client))
             let cleanup ← releaseCarrier client
             throw (withCleanup error cleanup)
         match left? with
@@ -794,7 +1262,7 @@ private partial def awaitClose (client : Client) (budget : Option Budget) : EA U
             | .ok action =>
                 match action with
                 | .peerClosed _ =>
-                    liftIO (markEnded client true)
+                    wakeCells (← liftIO (markEnded client true))
                     match ← releaseCarrier client with
                     | some cause => throw (.transport cause)
                     | none => pure ()
@@ -822,7 +1290,7 @@ private partial def readMoreClose (client : Client) (budget : Option Budget) : E
               liftTransport (TransportLeanin.Takeover.readWith? client.takeover stop (some left))
           | none => throw (.transport (.protocolFailed .deadlineExpired))
     catch error =>
-      liftIO (markFailed client)
+      wakeCells (← liftIO (markFailed client))
       let cleanup ← releaseCarrier client
       throw (withCleanup error cleanup)
   match observed with
@@ -1179,7 +1647,8 @@ later `close` retries only the release. A reason without a code, a code outside 
 wire set, and a reason over the control-frame size are protocol refusals. -/
 def close (client : Client) (code : Option Nat := some 1000) (reason : String := "") :
     EA Unit := do
-  match ← liftIO (admitClose client) with
+  let (decision, waiters) ← liftIO (admitClose client)
+  match decision with
   | .alreadyClosed _ => pure ()
   | .retryRelease _ =>
       -- The handshake already ended and its release failed; retry only the release.
@@ -1188,6 +1657,7 @@ def close (client : Client) (code : Option Nat := some 1000) (reason : String :=
       | none => pure ()
   | .busy => throw .busy
   | .admitted _ =>
+      wakeCells waiters
       try
         let budget ←
           match client.closeTimeout with
@@ -1202,6 +1672,7 @@ def close (client : Client) (code : Option Nat := some 1000) (reason : String :=
           | .ok frame => pure frame
           | .error error =>
               failWith client (.protocol (describeFrameError error))
+        drainAllMailboxes client
         flushDeferredPong client
         sendControlFrame client frame
         awaitClose client budget
