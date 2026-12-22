@@ -2844,7 +2844,8 @@ fi
 
 interpreted_build_flags=()
 if [ -f packages/transport-leanin/.lake/build/lib/lean/TransportLeanin.olean ] &&
-  [ -f packages/transport-std/.lake/build/lib/lean/TransportStd.olean ]; then
+  [ -f packages/transport-std/.lake/build/lib/lean/TransportStd.olean ] &&
+  [ -f packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so ]; then
   interpreted_build_flags=(--no-build)
 fi
 native_leanin_build_flags=()
