@@ -891,7 +891,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no
   observation call.
 - Caller-owned HTTP/2 route. `serveH2SinglePinnedStreaming` serves h2c HTTP/2 on the caller's own `CarrierLoop`
-  through LeanIn `v0.29.2`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
+  through LeanIn `v0.29.3`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
   its own handler context, the address, an `H2StreamingHandler` and the required `onFailure`, with
   `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch : Bool := false`;
   fixed `.inline` dispatch), optional `count?` and `announce`, and the route returns
@@ -3005,7 +3005,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 ## Dependencies
 
 The adapter and server packages pin their native dependencies. All six LeanIn-bearing manifests
-directly pin LeanIn at the same `v0.29.2` tag: `transport-leanin`, `http-server-leanin`,
+directly pin LeanIn at the same `v0.29.3` tag: `transport-leanin`, `http-server-leanin`,
 `websocket-leanin`, the nested `http-server-leanin/check/contracts` package, and `bench` and
 `tests/suite`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
 `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core`, and no `«leanin-core-proofs»`
@@ -3045,13 +3045,13 @@ package appears in the ordinary build graph.
 
 - `transport-leanin`, `websocket-leanin`, `http-server-leanin`, the nested
   `http-server-leanin/check/contracts` package, `bench` and `tests/suite` pin LeanIn to the
-  `v0.29.2` release tag (`f9f2456d9c563628c08cf2b2bd275c703e232d55`). It carries
+  `v0.29.3` release tag (`e83aa820b12af55dc103430cdbb37ba3b8d097ae`). It carries
   `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.29.2` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.29.3` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.8.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -3116,7 +3116,7 @@ package appears in the ordinary build graph.
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
-  itself superseded at the current `v0.29.2` pin by the `LaneHandoff.Mpsc` owner-wake path
+  itself superseded at the current `v0.29.3` pin by the `LaneHandoff.Mpsc` owner-wake path
   described above, which removes the read cell, wake cell and `Runtime.select` park. This
   note records the upstream retirement and the dispatcher's historical adoption.
 
@@ -3252,9 +3252,9 @@ package appears in the ordinary build graph.
   retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
   path (#232 S2) remains deferred.
 
-  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.26.1`, `v0.27.0`, `v0.27.1`, `v0.28.0`, `v0.28.1`, `v0.29.0`, `v0.29.1` and `v0.29.2`
-  are the releases on the current line; the current pin is `v0.29.2` at commit
-  `f9f2456d9c563628c08cf2b2bd275c703e232d55` (release ref `af4672c`).
+  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.26.1`, `v0.27.0`, `v0.27.1`, `v0.28.0`, `v0.28.1`, `v0.29.0`, `v0.29.1`, `v0.29.2` and `v0.29.3`
+  are the releases on the current line; the current pin is `v0.29.3` at commit
+  `e83aa820b12af55dc103430cdbb37ba3b8d097ae` (release commit `8af4528`).
   `v0.24.0` adds controlled no-loss UDP receive and caches the
   `NETUV_RAW_CHECK` flag at context init. `v0.25.0` adds echo-path allocation/refcount/GC and
   lock/waiter-registration reductions (#243, #244), the public `Task.Async.currentOwnerLane?` and
@@ -3389,6 +3389,39 @@ package appears in the ordinary build graph.
   upstream OWN8-OWN12, and bounded #217 stress and idle-peer EOF verification run green at
   this pin, with results recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.29.2 pin
   adoption and runtime verification**.
+
+  LeanIn `v0.29.3` is a patch release carrying #300: a no-controls owner-lane eager
+  receive/settlement fast path on the direct `PinnedConn.recvOnDeliverRoute`, `recv?`,
+  `recvWithPinned`, `recvWith?` and `recvAsync` APIs and the narrow internal compiled carried
+  pinned-body `route.awaitOp` receive shape for `recvWith?`/`recvAsync`. Already-buffered bytes
+  or observed EOF settle inline on the owner lane through the new internal
+  `np_ctx_owner_read_buffered` export (`OwnerBufferedRead`/`OwnerBufferedReadPlan`/
+  `ownerBufferedRead` bridge), removing per-request `OwnerStop` registration/commit,
+  `Leaf.watchCancel`, `Task.Cancel.new`, `ProcessWaits.register` and pinned scheduling
+  `pinnedTaken` on that common no-controls shape; no public API, signature, awaitability-row,
+  typed-outcome, stop, fresh-token or fallback-semantics change. A decline, controls-present
+  (deadline or stop), parked or empty buffer, first EOF before EOF observation,
+  closed/cancelled/error gate, or aliased/stored/ascribed/different-`PinnedConn` operand keeps
+  the existing typed fallback (`fastControlledRecv`/general controlled receive or
+  `(PinnedConn.route c).awaitOp`). Retained residuals remain mailbox/`Task.Join`/`Drain`,
+  native `sub_lock` (+2 `uv_mutex_lock`/read), owner-thread TLS admission/direct-gate atomics,
+  per-entry atomic spin bit, `np_ticket_next`, foreign withdrawal context-registry lock,
+  generic `Pinned.placeOn`/`route.run` wrapper floors, and the metered executor `fireMetered`
+  lock; there is no lossless-cancelable receive promise and no general weak-memory proof.
+  OWN8-OWN14 contracts, including OWN13/OWN14 eager zero-delta and callgrind relations, and
+  P300 callgrind records are upstream; callgrind supplies deterministic symbol-count evidence
+  only, with no wall-time, throughput, ratio or threshold claim. All six LeanIn-bearing
+  lakefiles, including `bench/lakefile.lean` and `tests/suite/lakefile.lean`, declare LeanIn
+  directly at `v0.29.3`, and all six manifests resolve inherited `«leanin-core»`
+  package-relatively at `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»`
+  entry. Production carried `PinnedConn.recvWith?` call sites gain the eager path without
+  source change when route controls are the default empty controls; WebSocket and transport
+  carrier reads through `LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?` are outside the five
+  surfaces and unchanged. No public API is removed, no downstream production Lean source
+  adaptation is needed, and no new HTTP feature is adopted. The standard full gate, focused
+  contracts, upstream OWN8-OWN14, and bounded #217 stress and idle-peer EOF verification run
+  green at this pin, with results recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn
+  v0.29.3 pin adoption and runtime verification**.
 
 ### LeanIn 0.10 follow-ups
 
