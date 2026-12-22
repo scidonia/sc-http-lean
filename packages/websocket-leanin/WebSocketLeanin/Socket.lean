@@ -46,6 +46,7 @@
   and measuring the budget on the carrier's captured clock, so `BufReader.read?` and
   `BufReader.recvUntil?` observe stop, deadline, and typed outcomes through the view.
 -/
+import Http.WebSocket.ByteView
 import Http.WebSocket.Session
 import LeanIn.Net.Transport
 import WebSocketLeanin.Client
@@ -57,13 +58,18 @@ namespace WebSocketLeanin
 /-- A WebSocket connection presented as an ordinary connected byte stream.
 
 The view holds the message-level client it draws from and the one retained suffix: octets one read
-delivered past its request, kept for the next read. Both fields are public, and every operation is
-a function over them. -/
+delivered past its request, kept for the next read. `unread` and the defaulted `retained` field are
+public, and every operation is a function over them; `Socket.over` creates the retained-offset
+ref alongside `unread`, while a socket literal that omits `retained` falls back to `unread`. -/
 structure Socket where
   /-- The message-level client whose frame consumption and sends the view uses. -/
   client : Client
   /-- Octets one read delivered past its request, retained for the next read. -/
   unread : IO.Ref ByteArray
+  /-- The retained-offset backing state, when the view was built by `Socket.over`. Its presence
+  lets `readView?` and `readWithView?` take views without copying the unconsumed suffix.
+  `Socket.over` creates it; a socket literal constructed without it falls back to `unread`. -/
+  retained : Option (IO.Ref Http.WebSocket.RetainedBuffer) := none
 
 namespace Socket
 
@@ -106,7 +112,8 @@ Both surfaces drain the same frame cursor, so mixed use delivers contiguous octe
 sequences its reads. The view starts with no retained bytes. -/
 def over (client : Client) : BaseIO Socket := do
   let unread ← IO.mkRef ByteArray.empty
-  return { client, unread }
+  let retained ← IO.mkRef Http.WebSocket.RetainedBuffer.empty
+  return { client, unread, retained := some retained }
 
 /-- Connect to `url`, complete the HTTP upgrade internally, and return the connected view.
 
@@ -139,29 +146,71 @@ private def refuseWrittenClose (sock : Socket) : LeanIn.Task.EAsync StreamError 
     if peerClosed then
       throw .closed
 
+/-- Load the unconsumed bytes as a retained buffer. When the socket carries a retained-offset ref
+it is read directly; a socket literal without one falls back to wrapping `unread` in a fresh
+retained buffer, so no retained bytes are lost. -/
+private def loadBuffer (sock : Socket) : BaseIO Http.WebSocket.RetainedBuffer := do
+  match sock.retained with
+  | some ref => ref.get
+  | none => return Http.WebSocket.RetainedBuffer.ofByteArray (← sock.unread.get)
+
+/-- Store a retained suffix taken by a view read. The retained ref is updated without copying the
+suffix; the legacy `unread` mirror is updated only when no retained ref exists. -/
+private def storeViewBuffer (sock : Socket)
+    (buffer : Http.WebSocket.RetainedBuffer) : BaseIO Unit := do
+  match sock.retained with
+  | some ref => ref.set buffer
+  | none => sock.unread.set buffer.view.toByteArray
+
+/-- Store a retained suffix taken by a `ByteArray` read, updating both the retained ref and the
+legacy `unread` mirror so the public field keeps its meaning. -/
+private def storeByteArrayBuffer (sock : Socket)
+    (buffer : Http.WebSocket.RetainedBuffer) : BaseIO Unit := do
+  match sock.retained with
+  | some ref =>
+      ref.set buffer
+      sock.unread.set buffer.view.toByteArray
+  | none => sock.unread.set buffer.view.toByteArray
+
 /-- Append one received message's octets to any retained bytes, take the leading `request` octets
-of the result, and retain the rest. The message's octets stay in order whether they arrived as one
-message or a fragment sequence. -/
+of the result, and retain the rest; the returned `ByteArray` copies only the taken extent. The
+message's octets stay in order whether they arrived as one message or a fragment sequence. -/
 private def takeMessage (sock : Socket) (bytes : ByteArray) (request : Nat) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) := do
-  let buffered ← liftBase sock.unread.get
-  let combined := if buffered.isEmpty then bytes else buffered ++ bytes
-  let (taken, rest) := Http.WebSocket.Session.SocketView.splitBytes combined request
-  liftBase (sock.unread.set rest)
-  return some taken
+  let buffer ← liftBase (loadBuffer sock)
+  let combined := buffer.append bytes
+  match combined.takeView? request with
+  | none => pure none
+  | some (taken, rest) =>
+      liftBase (storeByteArrayBuffer sock rest)
+      pure (some taken.toByteArray)
 
-/-- Read up to `size` octets of the stream. A delivered message whose octets are empty while
-`unread` is empty is skipped by another receive on the same route; each skip consumes one frame
+/-- Append one received message's octets to any retained bytes, take the leading `request` octets
+of the result as a borrowed view, and retain the rest without copying the suffix. -/
+private def takeMessageView (sock : Socket) (bytes : ByteArray) (request : Nat) :
+    LeanIn.Task.EAsync StreamError (Option Http.WebSocket.ByteView) := do
+  let buffer ← liftBase (loadBuffer sock)
+  let combined := buffer.append bytes
+  match combined.takeView? request with
+  | none => pure none
+  | some (taken, rest) =>
+      liftBase (storeViewBuffer sock rest)
+      pure (some taken)
+
+/-- Read up to `size` octets of the stream. A delivered message whose octets are empty while no
+bytes are retained is skipped by another receive on the same route; each skip consumes one frame
 or performs one carrier read. -/
 private partial def readImpl (sock : Socket) (controls : Option ReceiveControls) (size : UInt64) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) := do
   refuseLocalClose sock
   let request := Http.WebSocket.Session.SocketView.readSize size
-  let buffered ← liftBase sock.unread.get
+  let buffered ← liftBase (loadBuffer sock)
   if !buffered.isEmpty then
-    let (taken, rest) := Http.WebSocket.Session.SocketView.splitBytes buffered request
-    liftBase (sock.unread.set rest)
-    return some taken
+    match buffered.takeView? request with
+    | none => pure ()
+    | some (taken, rest) =>
+        liftBase (storeByteArrayBuffer sock rest)
+        return some taken.toByteArray
   let received ←
     match controls with
     | none => mapError (WebSocketLeanin.receive? sock.client)
@@ -174,6 +223,41 @@ private partial def readImpl (sock : Socket) (controls : Option ReceiveControls)
   | some (.binary value) =>
       if value.isEmpty then readImpl sock controls size
       else takeMessage sock value request
+  | some (.close _ _) => pure none
+  | none => do
+      let peerClosed ← liftBase (WebSocketLeanin.peerClosed? sock.client)
+      if peerClosed then
+        pure none
+      else
+        throw (.protocol "the carrier ended without the peer's close frame")
+
+/-- Borrowing-view counterpart of `readImpl`: the same local-close refusal, empty-message skip,
+peer-close `none`, carrier-end protocol failure, and stop/deadline propagation, returning a
+`ByteView` that borrows the immutable backing array without copying the taken or retained suffix
+when the socket accumulates a retained offset. -/
+private partial def readViewImpl (sock : Socket) (controls : Option ReceiveControls)
+    (size : UInt64) : LeanIn.Task.EAsync StreamError (Option Http.WebSocket.ByteView) := do
+  refuseLocalClose sock
+  let request := Http.WebSocket.Session.SocketView.readSize size
+  let buffered ← liftBase (loadBuffer sock)
+  if !buffered.isEmpty then
+    match buffered.takeView? request with
+    | none => pure ()
+    | some (taken, rest) =>
+        liftBase (storeViewBuffer sock rest)
+        return some taken
+  let received ←
+    match controls with
+    | none => mapError (WebSocketLeanin.receive? sock.client)
+    | some controls => mapError (WebSocketLeanin.receiveWith? sock.client controls)
+  match received with
+  | some (.text value) =>
+      let octets := value.toUTF8
+      if octets.isEmpty then readViewImpl sock controls size
+      else takeMessageView sock octets request
+  | some (.binary value) =>
+      if value.isEmpty then readViewImpl sock controls size
+      else takeMessageView sock value request
   | some (.close _ _) => pure none
   | none => do
       let peerClosed ← liftBase (WebSocketLeanin.peerClosed? sock.client)
@@ -229,12 +313,34 @@ def readWith? (sock : Socket) (controls : ReceiveControls) (size : UInt64) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) :=
   readImpl sock (some controls) size
 
+/-- Read up to `size` octets of the stream as a borrowed `ByteView`, or `none` at end of stream.
+
+This is `read?` with the same local-close refusal, zero-size 65,536-octet default, empty-message
+skip, peer-close `none`, carrier-end `.protocol` failure, and typed refusal mapping, except that
+the returned view borrows the immutable backing bytes and an unconsumed suffix is kept in the
+retained-offset state without copying it. Dropping the view loses no unread bytes, and a later
+read or append never mutates the array the view spans. -/
+def readView? (sock : Socket) (size : UInt64) :
+    LeanIn.Task.EAsync StreamError (Option Http.WebSocket.ByteView) :=
+  readViewImpl sock none size
+
+/-- Read up to `size` octets under one receive's `ReceiveControls` as a borrowed `ByteView`.
+
+The stop and relative-deadline outcomes are `readWith?`'s, and the returned view has `readView?`'s
+no-copy retained-offset lifetime. -/
+def readWithView? (sock : Socket) (controls : ReceiveControls) (size : UInt64) :
+    LeanIn.Task.EAsync StreamError (Option Http.WebSocket.ByteView) :=
+  readViewImpl sock (some controls) size
+
 /-- Send `bytes` as one or more complete binary data messages, in order, stopping at the first
-failure. -/
+failure. The chunk bound is the client's configured `Config.socketWriteChunkBytes`, falling back
+to `writeFrameBytes` when configured as zero. -/
 private partial def sendChunks (client : Client) (bytes : ByteArray) (offset total : Nat) :
     LeanIn.Task.EAsync StreamError Unit := do
   if offset < total then
-    let count := min writeFrameBytes (total - offset)
+    let configured := WebSocketLeanin.socketWriteChunkBytes client
+    let bound := if configured == 0 then writeFrameBytes else configured
+    let count := min bound (total - offset)
     let chunk :=
       if offset == 0 && count == bytes.size then bytes
       else bytes.extract offset (offset + count)
@@ -250,8 +356,9 @@ peer close refuses with the typed `.closed`; the peer-close cause is named by `p
 because `.closed` carries no payload. A close frame that arrived on the wire but was not yet
 observed by a read is not covered until a read observes it; a write in that window reaches the
 ended carrier and fails terminally. An empty buffer writes no message and returns `0`. Otherwise
-the buffer is split into consecutive chunks of at most `writeFrameBytes` octets and each chunk is
-sent as one complete binary data message through `Client.sendBinary`, in order; the peer
+the buffer is split into consecutive chunks of at most `Config.socketWriteChunkBytes` octets
+(default 1 MiB, preserving the historical `writeFrameBytes` bound) and each chunk is sent as one
+complete binary data message through `Client.sendBinary`, in order; the peer
 reassembles the byte stream from message order alone. One view write may therefore fragment across
 several complete data messages, because peers and intermediaries enforce message-size limits. Any
 send failure maps through `Error.toStreamError` and is terminal. On success the count is the whole

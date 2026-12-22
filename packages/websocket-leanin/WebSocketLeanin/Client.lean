@@ -9,6 +9,11 @@
   Every read and write after the handoff is the `Takeover`'s, so `receive?` reads under the
   caller's captured `Controls`; the additive `receiveWith?` applies a `ReceiveControls` — a stop
   token and a relative budget measured at the receive's invocation — to one receive instead.
+  The additive `receiveBatch?`/`receiveBatchWith?` drain already-buffered complete messages under
+  one read admission, and `receiveView?`/`receiveViewWith?` deliver a borrowed `MessageView`.
+  Outbound application sends fragment at `Config.outboundFragmentBytes` (zero keeps one frame),
+  check `Config.maxOutboundMessageBytes` as a nonterminal refusal before encoding or writing, and
+  write the encoded frames as one carrier write.
   Frames are decoded by the shared `Http.WebSocket` codec, and the pure message layer is
   `Http.WebSocket.Message`: input
   accumulation, fragmentation sequencing, the message and fragment bounds — the latter also
@@ -27,9 +32,11 @@
 -/
 import Http.Value
 import Http.WebSocket.Base64
+import Http.WebSocket.ByteView
 import Http.WebSocket.Frame
 import Http.WebSocket.Handshake
 import Http.WebSocket.Message
+import Http.WebSocket.SendQueue
 import Http.WebSocket.Session
 import Std.Sync.Mutex
 import TransportLeanin
@@ -47,7 +54,8 @@ abbrev EA := LeanIn.Task.EAsync Error
 `code` is the peer's wire code when it sent one. -/
 abbrev Message := Http.WebSocket.Message
 
-/-- The controls one `receiveWith?` call applies to its receive.
+/-- The controls one `receiveWith?`/`receiveBatchWith?`/`Socket.readWithView?` call applies to its
+receive.
 
 `stop` is the caller's token for this receive: setting it ends a parked carrier read as a
 cancellation, not as a peer close. `readDeadline` is the relative budget for the whole receive,
@@ -78,6 +86,14 @@ structure Client where
   private bounds : Http.WebSocket.Message.Bounds
   /-- The total close-handshake wait budget, or `none` for an unbounded wait. -/
   private closeTimeout : Option Std.Time.Millisecond.Offset
+  /-- The outbound queue configuration for the additive batch and mailbox send paths. -/
+  private writeQueue : SendQueueConfig
+  /-- The outbound application fragment payload bound; zero sends one frame. -/
+  private outboundFragmentBytes : Nat
+  /-- The outbound application message payload bound, or `none` when unbounded. -/
+  private maxOutboundMessageBytes : Option Nat
+  /-- The largest chunk `Socket.write` sends in one binary message. -/
+  private writeChunkBytes : Nat
 
 /-! ## Small lifts and state transitions -/
 
@@ -367,17 +383,75 @@ private def finishFrameWrite (client : Client)
       let cleanup ← releaseCarrier client
       throw (withCleanup error cleanup)
 
-/-- Write one application frame through the serialized carrier write admission. Admission checks
-the closed and local-close states atomically before the frame is built, encodes one masked frame,
-and holds the write slot across the carrier write. -/
-private def sendApplicationFrame (client : Client)
-    (makeFrame : Unit → Http.WebSocket.Frame) : EA Unit := do
+/-- Encode one application message's frames with a fresh four-octet mask key per frame and batch
+them into one owned buffer. Encoding a refusal is reported as a typed protocol error. -/
+private def encodeApplicationFrames (frames : Array Http.WebSocket.Frame) :
+    EA (Except Error ByteArray) := do
+  let mut pairs : Array (ByteArray × Http.WebSocket.Frame) := #[]
+  for frame in frames do
+    let mask ← liftIO (IO.getRandomBytes 4)
+    pairs := pairs.push (mask, frame)
+  match Http.WebSocket.encodeBatch pairs with
+  | .error error => pure (.error (.protocol (describeFrameError error)))
+  | .ok bytes => pure (.ok bytes)
+
+/-- Write already-encoded bytes over the carrier, converting a transport write failure to a value
+until the caller has released the write slot. -/
+private def writeBytesRaw (client : Client) (bytes : ByteArray) :
+    EA (Except Error (Option TransportLeanin.Error)) := do
+  try
+    liftTransport (TransportLeanin.Takeover.write client.takeover bytes)
+    pure (.ok none)
+  catch error =>
+    match error with
+    | .transport cause => pure (.ok (some cause))
+    | other => pure (.error other)
+
+/-- Encode an application message's frames and write their concatenated bytes as one carrier
+write while holding the carrier write slot, releasing the slot on every success, refusal and
+failure. -/
+private def writeApplicationFramesWithSlot (client : Client)
+    (frames : Array Http.WebSocket.Frame) :
+    EA (Except Error (Option TransportLeanin.Error)) := do
+  acquireWriteSlot client
+  let outcome ←
+    try
+      let encoded ← encodeApplicationFrames frames
+      match encoded with
+      | .error error => pure (.error error)
+      | .ok bytes => writeBytesRaw client bytes
+    catch error =>
+      releaseWriteSlot client
+      throw error
+  releaseWriteSlot client
+  pure outcome
+
+/-- Refuse an outbound application message whose payload octets exceed the configured
+`Config.maxOutboundMessageBytes`, before admission, encoding, or carrier write. The refusal is the
+typed `Error.messageLimit bound` and leaves the client and carrier usable. -/
+def checkOutboundMessageLimit (client : Client) (payloadBytes : Nat) : EA Unit := do
+  match client.maxOutboundMessageBytes with
+  | none => pure ()
+  | some bound =>
+      if payloadBytes > bound then
+        throw (.messageLimit bound)
+      else
+        pure ()
+
+/-- Write one application message through the serialized carrier write admission. The payload
+limit is checked first as a nonterminal local refusal, then admission checks the closed and
+local-close states atomically, the message is fragmented at the configured bound, each frame is
+masked with a fresh key, and the encoded frames travel as one carrier write under the slot. -/
+private def sendApplicationPayload (client : Client)
+    (kind : Http.WebSocket.OutboundKind) (payload : ByteArray) : EA Unit := do
+  checkOutboundMessageLimit client payload.size
   match ← liftIO (reserveApplicationWrite client) with
   | .error error => throw error
   | .ok () =>
+      let frames := Http.WebSocket.fragmentOutbound kind payload client.outboundFragmentBytes
       let outcome? : Except Error (Except Error (Option TransportLeanin.Error)) ←
         try
-          let outcome ← writeFrameWithSlot client (makeFrame ())
+          let outcome ← writeApplicationFramesWithSlot client frames
           pure (.ok outcome)
         catch error =>
           pure (.error error)
@@ -512,7 +586,7 @@ a new message, less what a fragmented message already holds — so an oversized 
 frame is refused from its header, before the payload is decoded or even awaited. A frame that
 breaks the message sequence stays a protocol failure rather than becoming a bound failure. -/
 private partial def pump (client : Client) (controls : Option ReceiveControls)
-    (budget : Option Budget) : EA (Option Message) := do
+    (budget : Option Budget) (bufferedOnly : Bool) : EA (Option Message) := do
   let state ← liftIO (readSession client)
   if state.ended then
     return none
@@ -529,14 +603,19 @@ private partial def pump (client : Client) (controls : Option ReceiveControls)
   catch error =>
     match error with
     | .transport (.protocolFailed .deadlineExpired) =>
-        liftIO (deferPendingPing client)
+        if !bufferedOnly then
+          liftIO (deferPendingPing client)
         throw error
     | _ => throw error
   match Http.WebSocket.Session.checkLeadingHeader client.bounds state .receive with
   | some failure => failFailure client failure
   | none => pure ()
   match state.pending.readyFrame? with
-  | none => readMore client controls budget
+  | none =>
+      if bufferedOnly then
+        pure none
+      else
+        readMore client controls budget
   | some bytes =>
       match Http.WebSocket.decode bytes with
       | .error error => failProtocol client (describeFrameError error)
@@ -544,13 +623,17 @@ private partial def pump (client : Client) (controls : Option ReceiveControls)
           match ← liftIO (stepReceive client bytes frame) with
           | .error failure => failFailure client failure
           | .ok action =>
-              let delivered ← handleFrame client controls budget action
+              let delivered ← handleFrame client controls budget bufferedOnly action
               match delivered with
               | some message => do
                   ensureWithinBudget client budget
                   pure (some message)
               | none => pure none
-      | .ok .incomplete => readMore client controls budget
+      | .ok .incomplete =>
+          if bufferedOnly then
+            pure none
+          else
+            readMore client controls budget
 
 /-- One carrier read under the remaining bound measured immediately before it, so time spent
 handling prefetched or buffered input is charged to the receive's budget rather than granted to
@@ -580,7 +663,7 @@ private partial def readMore (client : Client) (controls : Option ReceiveControl
   match observed with
   | some bytes => do
       liftIO (appendPending client bytes)
-      pump client controls budget
+      pump client controls budget false
   | none => do
       let state ← liftIO (readSession client)
       if state.insideMessage then
@@ -593,6 +676,7 @@ private partial def readMore (client : Client) (controls : Option ReceiveControl
 
 private partial def handleFrame (client : Client)
     (controls : Option ReceiveControls) (budget : Option Budget)
+    (bufferedOnly : Bool)
     (action : Http.WebSocket.Session.ReceiveFrameAction) : EA (Option Message) := do
   match action with
   | .answerPing payload => do
@@ -609,8 +693,8 @@ private partial def handleFrame (client : Client)
         throw (.transport (.protocolFailed .cancelled))
       sendControlFrame client { fin := true, opcode := .pong, payload := payload }
       ensureWithinBudget client budget
-      pump client controls budget
-  | .continue => pump client controls budget
+      pump client controls budget bufferedOnly
+  | .continue => pump client controls budget bufferedOnly
   | .deliver message => pure (some message)
   | .peerClose info => do
       let echo ← liftIO (client.state.atomically do
@@ -814,7 +898,9 @@ private def fromTakeover (takeover : TransportLeanin.Takeover) (config : Config)
   let bounds : Http.WebSocket.Message.Bounds :=
     { maxMessageBytes := config.maxMessageBytes,
       maxMessageFragments := config.maxMessageFragments }
-  pure ⟨takeover, state, bounds, config.closeTimeout⟩
+  pure ⟨takeover, state, bounds, config.closeTimeout, config.writeQueue,
+    config.outboundFragmentBytes, config.maxOutboundMessageBytes,
+    config.socketWriteChunkBytes⟩
 
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
@@ -854,17 +940,25 @@ def connect (config : Config) (url : String) (controls : TransportLeanin.Control
   | none =>
       failUpgrade stream (.protocol "the upgrade response did not hand over its carrier")
 
-/-- Send one text message as a single masked text frame. Concurrent sends on one client are
+/-- Send one text message. With the default `Config.outboundFragmentBytes := 0` the message is one
+masked text frame; a positive fragment bound splits the UTF-8 payload into masked data and
+continuation frames sent in order as one carrier write. `Config.maxOutboundMessageBytes`, when
+`some bound`, refuses a larger payload before encoding or writing with the typed
+`Error.messageLimit bound` and leaves the client usable. Concurrent sends on one client are
 serialized through the client's write admission; a send after a close committed is refused locally
 with `.busy` before encoding, and a send after the frame layer ended reports the closed transport
 error. -/
 def sendText (client : Client) (value : String) : EA Unit :=
-  sendApplicationFrame client fun () => { fin := true, opcode := .text, payload := value.toUTF8 }
+  sendApplicationPayload client .text value.toUTF8
 
-/-- Send one binary message as a single masked binary frame, byte for byte, under the same write
-admission and close refusal as `sendText`. -/
+/-- Send one binary message, byte for byte, under the same fragmentation, payload bound, write
+admission, and close refusal as `sendText`. -/
 def sendBinary (client : Client) (value : ByteArray) : EA Unit :=
-  sendApplicationFrame client fun () => { fin := true, opcode := .binary, payload := value }
+  sendApplicationPayload client .binary value
+
+/-- The configured carrier chunk bound `Socket.write` splits writes at. -/
+def socketWriteChunkBytes (client : Client) : Nat :=
+  client.writeChunkBytes
 
 /-- Receive one message, answering a ping with a pong and sequencing fragments under the bound.
 
@@ -878,7 +972,7 @@ def receive? (client : Client) : EA (Option Message) := do
   | .ok false => pure none
   | .ok true =>
       try
-        let message ← pump client none none
+        let message ← pump client none none false
         liftIO (releaseRead client)
         pure message
       catch error =>
@@ -915,12 +1009,124 @@ def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Mes
   | .ok false => pure none
   | .ok true =>
       try
-        let message ← pump client (some controls) budget
+        let message ← pump client (some controls) budget false
         liftIO (releaseRead client)
         pure message
       catch error =>
         liftIO (releaseRead client)
         throw error
+
+/-- Whether a receive's relative budget has any whole millisecond left; a spent or sub-millisecond
+remainder reports `false` without ending the client. -/
+private def budgetAvailable (client : Client) (budget : Option Budget) : EA Bool := do
+  match budget with
+  | none => pure true
+  | some _ =>
+      try
+        ensureWithinBudget client budget
+        pure true
+      catch error =>
+        match error with
+        | .transport (.protocolFailed .deadlineExpired) => pure false
+        | _ => throw error
+
+/-- Drain up to `maxMessages` messages under one already-held read admission: the first blocks
+exactly as `pump` does, and every later message comes only from already-buffered complete frames
+without another carrier read. -/
+private def receiveBatchLoop (client : Client) (controls : Option ReceiveControls)
+    (budget : Option Budget) (maxMessages : Nat) : EA (Array Message) := do
+  match ← pump client controls budget false with
+  | none => pure #[]
+  | some first => do
+      let mut collected : Array Message := #[first]
+      let mut finished := false
+      while !finished && collected.size < maxMessages do
+        if ← stopRequested controls then
+          finished := true
+        else if !(← budgetAvailable client budget) then
+          finished := true
+        else
+          let next? ←
+            try
+              pure (some (← pump client controls budget true))
+            catch error =>
+              if receiveScoped controls error then
+                pure none
+              else
+                throw error
+          match next? with
+          | none => finished := true
+          | some none => finished := true
+          | some (some message) => collected := collected.push message
+      pure collected
+
+/-- Receive up to `maxMessages` complete messages under one read admission.
+
+`maxMessages = 0` returns `#[]` without taking admission or consuming input. Otherwise the first
+message blocks exactly as `receive?` does, including the captured-controls stop and deadline
+outcomes; subsequent messages are drained in order from already-buffered complete frames up to the
+cap with no further carrier read, while pings, pongs, and close frames are handled as usual. When
+the cap is reached, no complete frame remains, or the frame layer ended, the collected messages
+are returned and any buffered remainder is left for the next receive. A closed or ended client
+returns `#[]`. On a caller-controlled receive, a stop or spent budget between buffered
+messages returns the collected prefix and leaves the remaining frames untouched. Every outcome
+releases the read admission. -/
+def receiveBatch? (client : Client) (maxMessages : Nat) : EA (Array Message) := do
+  if maxMessages == 0 then
+    return #[]
+  match ← liftIO (admitRead client) with
+  | .error .busy => throw .busy
+  | .error error => throw error
+  | .ok false => pure #[]
+  | .ok true =>
+      try
+        let collected ← receiveBatchLoop client none none maxMessages
+        liftIO (releaseRead client)
+        pure collected
+      catch error =>
+        liftIO (releaseRead client)
+        throw error
+
+/-- Receive up to `maxMessages` complete messages under caller per-receive controls, measured once
+at this call's entry before admission, with the same batching, cap-leftover, first-wake no-byte,
+and between-buffered prefix semantics as `receiveBatch?`. -/
+def receiveBatchWith? (client : Client) (controls : ReceiveControls)
+    (maxMessages : Nat) : EA (Array Message) := do
+  if maxMessages == 0 then
+    return #[]
+  let budget ←
+    match controls.readDeadline with
+    | none => pure none
+    | some span => do
+        let origin ← liftTransport (TransportLeanin.Takeover.readOrigin? client.takeover)
+        pure (some ({ origin := origin, span := span } : Budget))
+  match ← liftIO (admitRead client) with
+  | .error .busy => throw .busy
+  | .error error => throw error
+  | .ok false => pure #[]
+  | .ok true =>
+      try
+        let collected ← receiveBatchLoop client (some controls) budget maxMessages
+        liftIO (releaseRead client)
+        pure collected
+      catch error =>
+        liftIO (releaseRead client)
+        throw error
+
+/-- Receive one message as a `MessageView`: a binary payload borrows its backing array without
+copying, while text and close messages are preserved. -/
+def receiveView? (client : Client) : EA (Option Http.WebSocket.MessageView) := do
+  match ← receive? client with
+  | none => pure none
+  | some message => pure (some (Http.WebSocket.MessageView.ofMessage message))
+
+/-- Receive one message under caller per-receive controls as a `MessageView`, wrapping
+`receiveWith?` with the same view representation as `receiveView?`. -/
+def receiveViewWith? (client : Client) (controls : ReceiveControls) :
+    EA (Option Http.WebSocket.MessageView) := do
+  match ← receiveWith? client controls with
+  | none => pure none
+  | some message => pure (some (Http.WebSocket.MessageView.ofMessage message))
 
 /-! ## Observable state -/
 

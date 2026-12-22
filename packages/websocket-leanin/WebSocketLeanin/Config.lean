@@ -7,8 +7,12 @@
   shared session.
 -/
 import TransportLeanin.Config
+import Http.WebSocket.SendQueue
 
 namespace WebSocketLeanin
+
+/-- The outbound queue configuration type, re-exported from the shared pure WebSocket core. -/
+abbrev SendQueueConfig := Http.WebSocket.SendQueueConfig
 
 /-- The carrier configuration and the bound on one message. The embedded `TransportLeanin.Config`
 carries a function-valued `resolver` field, so `Config` carries no derived `Repr` or `BEq`
@@ -34,5 +38,21 @@ structure Config where
   releases the carrier. `none` preserves the unbounded wait. The close-frame write itself is not
   cancelable. -/
   closeTimeout : Option Std.Time.Millisecond.Offset := none
+  /-- The bounds and coalescing policy for the outbound queue used by the additive batch and
+  mailbox send paths. The existing `sendText`/`sendBinary` sends are unaffected by this field. -/
+  writeQueue : SendQueueConfig := {}
+  /-- The largest payload octets one outbound application fragment carries in `sendText` and
+  `sendBinary`. Zero keeps the existing single-frame message; a positive bound splits a larger
+  message into RFC 6455 continuation frames of at most this many payload octets. -/
+  outboundFragmentBytes : Nat := 0
+  /-- The largest application message payload `sendText` and `sendBinary` accept, in payload
+  octets (UTF-8 bytes for text, raw bytes for binary). `none` keeps the existing unbounded
+  outbound behavior; `some bound` refuses a larger message with the typed `Error.messageLimit
+  bound` before encoding or writing, leaving the client usable. -/
+  maxOutboundMessageBytes : Option Nat := none
+  /-- The largest chunk `Socket.write` sends in one complete binary data message. The default
+  preserves the existing 1 MiB split; a non-default value changes the view's carrier write chunk
+  bound. Zero falls back to the 1 MiB default. -/
+  socketWriteChunkBytes : Nat := 1048576
 
 end WebSocketLeanin
