@@ -225,7 +225,7 @@ else
   require_doc_intro_fact final-section-pointer 'Recorded workstation development-loop final verification (LeanIn v0.26.0)'
   require_doc_intro_fact final-rerun-wording 'final re-run'
   require_doc_intro_fact baselines-remain-history 'history'
-  require_doc_intro_fact current-leanin-pin 'The current LeanIn pin is `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`.'
+  require_doc_intro_fact current-leanin-pin 'The current LeanIn pin is `v0.29.3` at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`.'
   require_doc_intro_fact historical-leanin-final-rerun 'historical LeanIn `v0.26.0` final re-run at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`'
   require_doc_intro_fact leanin-pin-preserved '8e75510b78165c89c7d1f1207c4e1de42dc093f8'
   require_doc_baseline_fact baseline-timestamp 'oldshape-meta timestamp=2026-12-18T15:31:21Z'

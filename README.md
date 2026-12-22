@@ -626,7 +626,7 @@ arms drive (`bench-serving --mode h2-carrier-group-pinned-streaming-inline --wor
 `PinnedConn.acceptedLoopId?` on each connection's owner lane; `none` performs no observation
 call.
 
-`serveH2SinglePinnedStreaming` is the caller-owned h2c route on LeanIn `v0.29.2`'s public `Runtime.servePinned`.
+`serveH2SinglePinnedStreaming` is the caller-owned h2c route on LeanIn `v0.29.3`'s public `Runtime.servePinned`.
 The caller supplies its own `CarrierLoop`, executor, handler context, address, `H2StreamingHandler Context`
 and required `onFailure`, with `H2InlineOptions` (`serverSettings`, `readControls`, fixed
 `.inline` dispatch, and `inlineResponsePrefetch : Bool := false`), `count?` and `announce`, and
@@ -1089,8 +1089,8 @@ suite trace contracts, the package seam contracts, and the `websocket-leanin` ch
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.8.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin`,
 `http-server-leanin`, the nested `http-server-leanin/check/contracts` package, `bench` and
-`tests/suite` pin LeanIn at `v0.29.2`
-(`f9f2456d9c563628c08cf2b2bd275c703e232d55`). The
+`tests/suite` pin LeanIn at `v0.29.3`
+(`e83aa820b12af55dc103430cdbb37ba3b8d097ae`). The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` pins the public
 `Pinned.start`/`startOn`/`PinnedEntry` entry, the worker/owner-lane observations and the qualifying
 `serveH1SinglePinnedBuffered` direct-op counts.
