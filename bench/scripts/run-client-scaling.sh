@@ -27,8 +27,10 @@
 #     concurrent timed loops per lane (standalone/originpool keep offered-concurrency
 #     drive); native rows build a persistent scratch executable under untracked
 #     `bench/results/client-scaling/native-build/leanin/` with Main.lean byte-copied
-#     from the template, a generated lakefile/manifest, copied lean-toolchain and
-#     materialized .lake/packages/{leanin,sc_tls} verified against manifest pins, and a
+#     from the template, a generated lakefile/manifest (carrying the pinned adapter
+#     manifest's inherited `«leanin-core»` entry when that pin declares it), copied
+#     lean-toolchain and materialized .lake/packages/{leanin,sc_tls} verified against
+#     manifest pins (including leanin-core when declared), and a
 #     64-hex provenance fingerprint at .lake/cscale-provenance; matching provenance and
 #     an executable binary reuse the cache without running lake build. Interpreted rows
 #     run the template via `lake env lean --run` and need no native cache. --no-build
@@ -270,9 +272,11 @@ Construction:
     run bench/scripts/client-scaling-leanin-driver.lean directly against the per-row
     peer (source_harness=client-scaling-leanin-driver). native builds/reuses a scratch
     executable under bench/results/client-scaling/native-build/leanin/ with Main.lean
-    copied from the template, generated lakefile.lean/lake-manifest.json, copied
-    lean-toolchain, materialized .lake/packages/{leanin,sc_tls} verified against the
-    manifest pins and a 64-hex provenance fingerprint at .lake/cscale-provenance;
+    copied from the template, generated lakefile.lean/lake-manifest.json (carrying the
+    pinned adapter manifest's inherited `«leanin-core»` entry when that pin declares it),
+    copied lean-toolchain, materialized .lake/packages/{leanin,sc_tls} verified against
+    the manifest pins (including leanin-core when declared) and a 64-hex provenance
+    fingerprint at .lake/cscale-provenance;
     interpreted runs the template via lake env lean --run and needs no native cache.
     --no-build direct native rows require matching provenance, executable binary
     .lake/build/bin/cscale_leanin_driver and valid materialized dependencies, or
@@ -580,7 +584,7 @@ git_dirty_tracked() {
 }
 
 ensure_materialized_dep() {
-  local label="$1" src="$2" dst="$3" want_rev="$4"
+  local label="$1" src="$2" dst="$3" want_rev="$4" required_subpath="${5:-}"
   [ -d "$src" ] ||
     fail "missing materialized dependency $label at $src for native build (expected manifest rev $want_rev)"
   local git_ok=0
@@ -602,6 +606,9 @@ ensure_materialized_dep() {
     if [ "$src_status" -ne 0 ]; then
       fail "materialized dependency $label at $src has modified tracked files (expected clean at manifest rev $want_rev)"
     fi
+  fi
+  if [ -n "$required_subpath" ] && [ ! -f "$src/$required_subpath" ]; then
+    fail "materialized dependency $label at $src is missing $required_subpath (expected package files at manifest rev $want_rev)"
   fi
   if [ -d "$dst" ] && [ "$git_ok" -eq 1 ]; then
     local cached_head cached_status
@@ -638,10 +645,13 @@ ensure_materialized_dep() {
       fail "cached dependency $label at $dst has modified tracked files after refresh (expected clean at manifest rev $want_rev)"
     fi
   fi
+  if [ -n "$required_subpath" ] && [ ! -f "$dst/$required_subpath" ]; then
+    fail "cached dependency $label at $dst is missing $required_subpath (expected package files at manifest rev $want_rev)"
+  fi
 }
 
 verify_materialized_dep() {
-  local label="$1" dst="$2" want_rev="$3"
+  local label="$1" dst="$2" want_rev="$3" required_subpath="${4:-}"
   if [ ! -d "$dst" ]; then
     fail "missing materialized dependency $label at $dst for --no-build (expected manifest rev $want_rev; rerun without --no-build)"
   fi
@@ -660,6 +670,9 @@ verify_materialized_dep() {
     if [ "$status" -ne 0 ]; then
       fail "materialized dependency $label at $dst has modified tracked files (expected clean at manifest rev $want_rev; rerun without --no-build)"
     fi
+  fi
+  if [ -n "$required_subpath" ] && [ ! -f "$dst/$required_subpath" ]; then
+    fail "materialized dependency $label at $dst is missing $required_subpath for --no-build (expected package files at manifest rev $want_rev; rerun without --no-build)"
   fi
 }
 
@@ -738,6 +751,8 @@ prepare_leanin_native_driver() {
   local pkg_manifest="packages/transport-leanin/lake-manifest.json"
   local adapter_path="../../../../../packages/transport-leanin"
   local sc_tls_rev sc_tls_irev leanin_rev leanin_irev
+  local leanin_core_dir="" leanin_core_config="" leanin_core_required=""
+  local leanin_core_rel="" leanin_core_entry=""
   sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
   sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
   leanin_rev="$(manifest_field "$pkg_manifest" leanin rev)"
@@ -745,6 +760,30 @@ prepare_leanin_native_driver() {
   [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] &&
     [ -n "$leanin_rev" ] && [ -n "$leanin_irev" ] ||
     fail "could not read leanin/sc_tls pin revisions from $pkg_manifest"
+  leanin_core_dir="$(manifest_field "$pkg_manifest" '«leanin-core»' dir)"
+  if [ -n "$leanin_core_dir" ]; then
+    leanin_core_config="$(manifest_field "$pkg_manifest" '«leanin-core»' configFile)"
+    if [ -z "$leanin_core_config" ]; then
+      leanin_core_config="lakefile.lean"
+    fi
+    if [[ "$leanin_core_dir" == .lake/packages/leanin/* ]]; then
+      leanin_core_rel="${leanin_core_dir#.lake/packages/leanin/}"
+    fi
+    if [ -n "$leanin_core_rel" ]; then
+      leanin_core_required="$leanin_core_rel/lakefile.lean"
+    else
+      leanin_core_required="leanin-core/lakefile.lean"
+    fi
+    leanin_core_entry=",
+  {\"type\": \"path\",
+   \"scope\": \"\",
+   \"name\": \"«leanin-core»\",
+   \"manifestFile\": \"lake-manifest.json\",
+   \"inherited\": true,
+   \"dir\": \"$leanin_core_dir\",
+   \"copy\": false,
+   \"configFile\": \"$leanin_core_config\"}"
+  fi
 
   native_write_if_changed "$leanin_native_dir/lakefile.lean" <<'EOF'
 import Lake
@@ -798,7 +837,7 @@ EOF
    "manifestFile": "lake-manifest.json",
    "inputRev": "$leanin_irev",
    "inherited": true,
-   "configFile": "lakefile.lean"}],
+   "configFile": "lakefile.lean"}$leanin_core_entry],
  "name": "cscale_native_leanin",
  "lakeDir": ".lake",
  "fixedToolchain": true}
@@ -806,7 +845,7 @@ EOF
 
   if [ "$no_build" -eq 0 ]; then
     ensure_materialized_dep leanin "packages/transport-leanin/.lake/packages/leanin" \
-      "$leanin_native_dir/.lake/packages/leanin" "$leanin_rev"
+      "$leanin_native_dir/.lake/packages/leanin" "$leanin_rev" "$leanin_core_required"
     ensure_materialized_dep sc_tls "packages/transport-leanin/.lake/packages/sc_tls" \
       "$leanin_native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
   fi
@@ -847,7 +886,8 @@ EOF
     if [ "$stored_provenance" != "$current_provenance" ]; then
       fail "native driver provenance does not match current template/toolchain/adapter/dependency inputs; rerun without --no-build"
     fi
-    verify_materialized_dep leanin "$leanin_native_dir/.lake/packages/leanin" "$leanin_rev"
+    verify_materialized_dep leanin "$leanin_native_dir/.lake/packages/leanin" "$leanin_rev" \
+      "$leanin_core_required"
     verify_materialized_dep sc_tls "$leanin_native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
     [ -x "$leanin_native_bin" ] ||
       fail "native driver binary missing at $leanin_native_bin (build without --no-build or remove $leanin_native_dir for a clean rebuild)"

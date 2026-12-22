@@ -5176,7 +5176,10 @@ Host and toolchain metadata read from the raw run metadata and `metadata.txt` fi
   removes only that directory (and the parent when it created it and it is empty). Before
   reusing the cached dependency
   copies it validates the materialized and cached `leanin`/`sc_tls` git HEADs against the
-  adapter manifest revisions and refreshes any stale cached dependency. After each native build
+  adapter manifest revisions and refreshes any stale cached dependency. The generated
+  LeanIn scratch `lake-manifest.json` carries LeanIn's inherited `«leanin-core»` entry when
+  the pinned adapter manifest declares it, and the copied `leanin` checkout is checked for
+  the manifest-derived `leanin-core` package file. After each native build
   the script stores a deterministic provenance fingerprint (driver `Main.lean`/template,
   `lean-toolchain`, adapter `TransportLeanin`/`TransportStd` `.lean` files plus package
   `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at
@@ -6317,28 +6320,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6308`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6311`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6309`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6312`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6310`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6313`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6311`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6314`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6312`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6315`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6313`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6316`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6314`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6317`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6464,54 +6467,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6384-6464`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6387-6467`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6384`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6387`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6403`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6406`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6422`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6425`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6427`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6430`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6437`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6440`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6438`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6441`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6388`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6391`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6393`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6396`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6396`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6399`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6433`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6436`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6434`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6437`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6453`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6456`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6459`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6462`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6462`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6465`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6463`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6466`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -6694,9 +6697,13 @@ Backends and construction:
   `lakefile.lean` (`fixedToolchain := true`, path dependency `../../../../../packages/transport-leanin`,
   `lean_exe cscale_leanin_driver`, `moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]`) and
   `lake-manifest.json` (transport-leanin, http, sc_tls/leanin pins read from
-  `packages/transport-leanin/lake-manifest.json`), copies `lean-toolchain`, and materializes
+  `packages/transport-leanin/lake-manifest.json`, plus LeanIn's inherited `«leanin-core»`
+  entry when the pinned adapter manifest declares it: type `path`, inherited `true`, copy
+  `false`, `manifestFile` `lake-manifest.json`, empty scope, and `configFile`/`dir` derived
+  from the pinned adapter entry), copies `lean-toolchain`, and materializes
   `.lake/packages/leanin` and `.lake/packages/sc_tls` from the package `.lake/packages`
-  directories verified against the manifest revisions. It writes a 64-hex provenance
+  directories verified against the manifest revisions (including the manifest-derived
+  `leanin-core` package file in the copied `leanin` checkout when declared). It writes a 64-hex provenance
   fingerprint at `.lake/cscale-provenance` and builds `.lake/build/bin/cscale_leanin_driver`.
   A matching provenance and executable binary reuse the cache without `lake build`. With
   `--no-build`, direct native rows require matching provenance, an executable binary, and
