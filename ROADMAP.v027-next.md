@@ -111,6 +111,7 @@ counts.
   client numbers remain with `V`/`B3`.
 - **C1 documentation amendment.** C1 adds `AGENTS.md`, `README.md`, `packages/transport-leanin/README.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the expanded 36-row ClientFacadeContract (CF26-CF29) and `/proc/self` CPU/RSS observations; historical `docs/PERFORMANCE.md` rows remain preserved and final C1 measurements stay with V.
 - **B3 shared-surface amendment.** B3 adds `bench/scripts/run-client-fastpath-ab.sh` to its owned paths so the A/B wrapper's canonical `cperf` and timing `cinv-timing` parsers accept the new standardized tail fields added by A1/A2, with `client-fastpath-shape.sh` covering real row schemas instead of only synthetic stubs; existing canonical/timing modes and controls are preserved. Option B (reverting A1/A2 row schema) is rejected.
+- **LeanIn v0.30.0 release (L306).** Tag `v0.30.0` on merge `6d07ef3f43296b257f7798846d05a051069c976c` (PR #306 merged, release `7f0d949`) includes v0.29.3 #300 plus #303 owner-lane readiness/select (`PinnedConn.readEvent`/`state`, `writeShutdown`), #304 public Pinned owner-lane client streaming exchange (`Pinned.liftIO`/`Pending.awaitTask`, PinnedClient stream/session/body sources), #305 per-carrier client actor/session ownership + chosen-worker stream jobs, and #298 bounded native `LeanIn.Runtime.StreamJob` queue. No timing/weak-memory claims; mailbox targeted-wake/StreamMailbox residual deferred; #302 general client gap remains next; FUSE #308 is separate 0.31.0 work. `L306` is the pin/audit/adoption item after `L300`; `P2`/`P3`/`C3`/`V` depend on it so proxy/client primitives use the v0.30.0 owner-lane readiness, client streaming exchange, per-carrier ownership, and StreamJob surface.
 - **P1 documentation amendment.** P1 adds `README.md`, `AGENTS.md`, `packages/http-server-leanin/README.md`, `docs/PERFORMANCE.md`, and the H2 shape contracts (`bench/contracts/agents-inventory.sh`, `performance-doc-shape.sh`, `route-matrix-shape.sh`) for minimal current-contract reconciliation of the new H2 inline compiled-reader behavior, width-16 shared response-source pool, trailer API (`H2Response`, `H2TrailerStreamingHandler`, `*Trailers` routes, `responseTrailers`, `encodeResponseTrailers`) and bounded response-writer contract (`maxResponsePendingBytes` 65536, `responsePendingBytes`/`responseCredit`); historical rows/annotations stay preserved and final P1 measurements remain with V.
 - **WebSocket client items (#230-#232).** The WebSocket client spike found `websocket-leanin` concurrent writers fatal (4x50 -> ok=1/errors=199/peer EOF) and close-while-read `.busy`/missing `closeTimeout`, plus duplicated `websocket-leanin`/`websocket-std` client implementations. `W1` fixes the current-interface defects (#230/#231) after `L300`; `W2` extracts a canonical neutral `Http.WebSocket.Session` + carrier seam with both adapters behind it (#232 core); `W3` adds the additive long-lived/multiplexed primitives and nats-lean-shape fixture/bench (#232 additive). `WebSocketLeanin` public API stays stable for nats-lean; no NATS protocol/policy or server route is in scope. `W1 -> W2 -> W3` serialize shared WebSocket paths; `V` depends on all three.
 - **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
@@ -1079,7 +1080,8 @@ counts.
         "H2C",
         "C1",
         "C2",
-        "P3"
+        "P3",
+        "L306"
       ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Client.lean",
@@ -1184,7 +1186,8 @@ counts.
       "title": "Server owner-lane streaming response sink primitive (#227)",
       "outcome": "Adds a general owner-lane streaming response sink/plan alongside the existing eager finite BodySource path, with committed/flushed head, backpressured ready/write pieces, end/trailers, and waitClosed/cancel observation; no blocking-pool thread pinned per idle/gated stream; H1/H2 routes use landed v0.29 owner-lane/stream-job primitives and propagate downstream cancel/reset/close to stop source/upstream work (H1 peer-close observation where available; remaining #302 public owner-lane readiness/peer-close asks reported separately); H1 chunked response trailers and request-trailer exposure (or explicit refusal) plus route contracts for >4 concurrent idle/gated streams, bounded memory/backpressure, eager vs gated behavior, cancellation, and no pool-thread pinning; preserves existing framing/status/header policy and routes; no proxy route/product added; closes #227.",
       "dependsOn": [
-        "P1"
+        "P1",
+        "L306"
       ],
       "ownedPaths": [
         "Http/Server.lean",
@@ -1226,7 +1229,8 @@ counts.
         "C2",
         "P1",
         "P2",
-        "B3"
+        "B3",
+        "L306"
       ],
       "ownedPaths": [
         "Http/Value.lean",
@@ -1363,6 +1367,53 @@ counts.
       "commit": "websocket: add long-lived multiplexed client primitives and fixture"
     },
     {
+      "id": "L306",
+      "title": "Pin and adopt LeanIn v0.30.0 owner-lane readiness, client streaming, per-carrier ownership, and StreamJob (#303/#304/#305/#298; PR #306)",
+      "outcome": "LeanIn v0.30.0 is published (tag `v0.30.0` on merge `6d07ef3f43296b257f7798846d05a051069c976c`, PR #306 merged, release `7f0d949`): v0.29.3 #300 plus #303 owner-lane readiness/select (`PinnedConn.readEvent`/`state`, `writeShutdown`), #304 public Pinned owner-lane client streaming exchange (`Pinned.liftIO`/`Pending.awaitTask`, PinnedClient stream/session/body sources), #305 per-carrier client actor/session ownership and chosen-worker stream jobs, and #298 bounded native `LeanIn.Runtime.StreamJob` queue. Pins v0.30.0 across all LeanIn surfaces with rev/tag read-back and unchanged sc_tls; audits the new public APIs and StreamJob/readEvent/writeShutdown/client-streaming/per-carrier seams, records limits (no timing/weak-memory claims; mailbox targeted-wake/StreamMailbox residual deferred; #302 general client gap next; FUSE #308 separate 0.31.0); updates current-pin docs/comments/shapes preserving historical rows; runs focused readiness/StreamJob/client-streaming contracts, standard full gate, and #217/idle-peer EOF checks; no HTTP route feature adoption beyond auditable seams.",
+      "dependsOn": [
+        "L300"
+      ],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md",
+        "bench/lakefile.lean",
+        "bench/contracts/h1-verification-shape.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After L300 pin; overlaps pin manifests/current-pin docs with L300/P1/B3/W1/V; preserve historical rows and reconcile at replay; P2/P3/C3 depend on L306 for v0.30.0 APIs; no HTTP route feature adoption beyond audit.",
+      "evidence": [
+        "LeanIn v0.30.0 tag pinned with materialized rev/tag read-back across all manifests; sc_tls unchanged; #303/#304/#305/#298 APIs and limits audited and recorded; current-pin docs/comments/shapes reconciled preserving history",
+        "focused readiness/StreamJob/client-streaming/per-carrier contracts, standard full gate, #217 stress and idle-peer EOF checks, and pin/shape/treefmt checks green on final bytes"
+      ],
+      "commit": "deps: pin LeanIn v0.30.0 and audit owner-lane readiness, client streaming, per-carrier ownership, and StreamJob"
+    },
+    {
       "id": "V",
       "title": "v0.27.0 final verification and matched-thread reference performance record",
       "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved.",
@@ -1380,6 +1431,7 @@ counts.
         "L295",
         "L297",
         "L300",
+        "L306",
         "H1P",
         "H1Q",
         "H2R",
