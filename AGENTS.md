@@ -2346,17 +2346,21 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
-- `websocket-leanin` standalone contracts. The fourteen contract files under
+- `websocket-leanin` standalone contracts. The eighteen contract files under
   `packages/websocket-leanin/check/` — `CloseAdmissionContract`, `CloseTimeoutContract`,
   `CloseWhileReadContract`, `ConcurrentWritersContract`, `SocketCloseCodeContract`,
   `SocketConnectContract`, `SocketDeferredPongContract`, `SocketEmptyMessageContract`,
   `SocketEofNoCloseContract`, `SocketMixedUseContract`, `SocketParkedCloseContract`,
-  `SocketStreamRecvContract`, `SocketWriteAfterPeerCloseContract`, and
-  `StreamErrorMappingContract` — run from the package directory through `lake env lean ... --run`
-  because no `lake_exe` target exists for them, after `lake build WebSocketLeanin`.
-  `SocketConnectContract` takes the compiled loopback peer path as its argument, and
-  `ConcurrentWritersContract` takes the compiled `check/fixtures/concurrent-peer.c` path as its
-  argument.
+  `SocketStreamRecvContract`, `SocketWriteAfterPeerCloseContract`, `StreamErrorMappingContract`,
+  `SendQueueViewContract`, `ClientReceiveConfigContract`, `SendMailboxContract`, and
+  `PumpContract` — run because no `lake_exe` target exists for them. `SendQueueViewContract` is
+  pure, takes no argument, and runs from the repository root after `lake build Http` with
+  `lake env lean --run packages/websocket-leanin/check/SendQueueViewContract.lean`. The other
+  seventeen run from the package directory through `lake env lean ... --run` after
+  `lake build WebSocketLeanin`; `SocketConnectContract` takes the compiled loopback peer path as
+  its argument, `ConcurrentWritersContract` takes the compiled
+  `check/fixtures/concurrent-peer.c` path as its argument, and `ClientReceiveConfigContract`,
+  `SendMailboxContract`, and `PumpContract` take no argument.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '
@@ -2776,6 +2780,20 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
+  ```
+
+- WebSocket client shape: asserts the WebSocket client shape contract runs
+  `bench/scripts/run-websocket-client-bench.sh` from the repository root inside the dev shell,
+  and that the runner compiles `packages/websocket-leanin/check/fixtures/nats-shape-peer.c` into a
+  temporary directory, copies `bench/scripts/websocket-client-fixture.lean` into a per-run
+  directory under the package build tree, builds `WebSocketLeanin`, and runs the driver over
+  loopback `127.0.0.1` with `--out` writing a byte-identical `websocket-client.log`; after the
+  parser's positive and twelve negative self-controls, the six declared `wsclient-bench scenario=...` rows (nats-shape with 16 subscriptions, 128 messages, 4 writers, and 128 frames;
+  coalesced-batch-slice with 48 batch messages; keepalive-pump; peer-close-full with peer close
+  code 1008; stop-before-close; and close-timeout) appear once in order before the `wsclient-bench summary scenarios=6 ok=6 fail=0` row, asserting output shape only and never measured values:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh
   ```
 
 - Client facade benchmark: asserts `bench/contracts/client-facade-bench.sh` runs from the

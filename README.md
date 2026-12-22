@@ -27,7 +27,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 
 | Package | Runtime | Role |
 | --- | --- | --- |
-| root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs and session core, signing accessors and request signer hook |
+| root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, session core, send queue and slice views, signing accessors and request signer hook |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serveH1CarrierGroupPinnedStreaming`/`serveH1CarrierGroupPinnedStreamingUpgrade`, carrier-group queued-placement/buffered/h1 `serveH1CarrierGroupQueuedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `serveH1CarrierGroupPinnedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveH1CarrierGroupPinnedDispatch`/`serveH1CarrierGroupPinnedDispatchWithReport` with route-owned teardown and report, caller-owned `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`), caller-owned `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop over `Runtime.servePinned`, generic `PinnedStreamingHandler Context` with lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) and optional response source that takes the exact attested eager fixed fast path or streams on a width-4 blocking pool, required `onBodyFailure`, optional `onAccepted?`, typed `PinnedServeFailure`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2CarrierGroupPinnedStreaming`, the carrier-group pinned/streaming `serveH2CarrierGroupPinnedStreamingInline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`); `H2Options` and `H2InlineOptions` carry the additive `inlineResponsePrefetch : Bool := false` option (default `false` streams every non-attested inline response source; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact length at most 4096 with no `Trailer` header and is the caller's pre-read attestation; ignored under `.mailbox` for non-attested sources; `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map it; public route signatures are unchanged otherwise); an eligible strict attested eager response (declared length equal to its `BodySource.eagerBytes?` size at most 4096, no `Trailer` header, non-head-only) is delivered from its attested bytes regardless of the option as an owner-lane action batch on inline routes or one response batch event on `.mailbox`, and a bodyless `.mailbox` request takes one direct worker task with a constant `.end` body reader and no per-stream mailbox channel, work item, pending queue or close drain; the H1 routes consume a response body source's exact attested `BodySource.eagerBytes?` bytes when they match its declared `length`, sending the head and body in one coalesced `PinnedConn.sendAll` batch on the pinned owner lane without opening a reader or using the blocking pool on the pinned streaming/upgrade/dispatch routes and taking the exact-match shortcut on buffered routes while generic, mismatched, unknown-length and gated sources keep head-first sending and blocking-pool streaming and HEAD/no-body responses send the head alone without opening the source; bodyless requests use a lazy request-body cursor whose next observation is `.end` without cursor allocation or owner-lane bookkeeping; dispatch inline/mailbox bookkeeping leaves and mailbox drain-loop bookkeeping are fused with admission, cancellation, teardown, report and FIFO semantics preserved; the package contract `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, fallback controls and bodyful/error behavior; every H2 serving route has a trailer-aware sibling entry point (`...Trailers`) over `H2Response`/`H2TrailerStreamingHandler`, H2 response streaming is credit-bounded by `Http.H2.Server.maxResponsePendingBytes` (65536) with `State.responsePendingBytes`/`State.responseCredit`, uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing and a compiled connection reader child/event channel under both dispatch selections with off-owner inline streaming pumps and a width-16 H2 response-source blocking pool (`serveH2SharedPoolWidth`), and `Event.responseTrailers`/`encodeResponseTrailers` frame trailing headers with `END_STREAM` |
@@ -40,8 +40,8 @@ compatibility policy, benchmark vocabulary, and LeanIn upstream mapping live in 
 
 The pure core — request and response values, the exchange engine, the wire codecs, the policy
 decisions, the pure client core `Http.Client`, `Http.Time`, and the WebSocket handshake, frame
-codecs and session core — imports no runtime, invokes no `IO` action, reads no clock, and opens no
-socket.
+codecs, send queue, slice views and session core — imports no runtime, invokes no `IO` action,
+reads no clock, and opens no socket.
 `Http.Engine` states the boundary directly: deadline and cancellation reach it as explicit input
 values, and it emits the actions a transport must perform rather than performing them itself.
 
@@ -64,7 +64,9 @@ operations the caller supplies or overrides.
 | `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution (with public `resolveLocation?`), an ordered trace, retry and redirect application, a bounded whole-response route, and the unified stream policy: `Session.openStreamWith`, `openDuplex` and `openSubscription` over `Transport.openStreamPolicy?`/`RawStream` for `StreamKind.awaitOnly`, `.duplex` and `.subscription`; `StreamOptions` (redirect following, body bound, `OwnerGuard`); `PolicyStream` and `SubscriptionHandle`; typed `StreamRefusal` and `StreamPolicyFailure` (including `.deliveryFailed`); `Config.ownerLane?`; and pure `OwnerToken`/`OwnerGuard`/`OwnerLane` observation re-read at open and at every handle operation. The session also accepts an optional `Config.profile`, `Config.signer` (`Http.Client.RequestSigner`) and `Config.now` timestamp source: signing runs per attempt and redirect hop from the unsigned hop base after redirect resolution and cross-origin credential stripping, bound to the signer's destination unless `.any`, with streaming bodies exposing a precomputed or streaming-fold digest and unbufferable whole-body refusals; signer failures are typed `Failure.signer`/`SourceSendFailure.signer` before the attempt writes any request byte (with the `.wholeBytes` refusal before any source open) and stream routes map them through `StreamFailure.adapterFailure`/`StreamPolicyFailure.stream (.adapterFailure _)` with the `SignerFailure.describe` detail; replay after a failure additionally requires signer permission (`RequestSigner.allowRetry`, default `false`; a profile-only signer permits no replay). |
 | `Http.Session.Pool` | A connection pool keyed by `(OwnerToken, Origin)` in its default `OwnershipMode.perOwner` mode or by origin alone with explicit `.shared`; per-key idle bounds, coalesced lazy multiplexed opens with one connection per key, owner-bound handles refusing `wrongWorker`/`unboundContext`, shared FIFO stream admission bounded by `maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS` across await, duplex and subscription streams, `ConnectionState` and adapter-hooked `ConnectionEnd` (`graceful`/`goAway`/`transportLost`) retirement with graceful close and `muxIdleTtlMs` idle retention, a stream route via `openStream`/`openStreamRaw`, `connectionState?`, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
-| `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. |
+| `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. `Frame.encodeBatch` validates and encodes caller-supplied `(maskKey × Frame)` pairs into one concatenated `ByteArray`; it does not generate fresh keys, and `encode`, `encodeServer`, and `decode` are unchanged. |
+| `Http.WebSocket.SendQueue` | The pure outbound queue: `SendQueueConfig` (`maxQueuedMessages`, `maxQueuedBytes`, `maxBatchMessages`, `maxBatchBytes`, `coalesce`), `OutboundKind` (`.text` and `.binary` only), `QueueKind` (`.text`, `.binary`, `.ping`, `.pong`, `.close`, `.closeEcho`), `OutboundMessage`, `QueueEntry`, `QueueState`, `EnqueueOutcome` (`.accepted seq`, `.full`, `.closed`), `tryEnqueue`, `enqueueControl`, `commitClose`, `commitCloseAndEnqueue`, `takeBatch`, `markWritten`, and `fragmentOutbound`. It has no I/O, carrier, or runtime types. |
+| `Http.WebSocket.ByteView` | The pure borrowing views: `ByteView` (immutable backing `ByteArray` plus offset and length; slices share bytes), `RetainedBuffer` (retained offset with `view`, `append`, `takeView?`, and `takeByteArray?`), `MessageView` (text, borrowed binary view, or close), `ByteView.binaryView?`, and `Message.payloadView?`. It has no I/O, carrier, or runtime types. |
 | `Http.WebSocket.Session` | The pure WebSocket client session shared by the carrier adapters: the state machine and carrier seam over pending input, header validation, frame and reassembly steps, ping and deferred-pong ordering, read and write admission, close admission and commit, peer-close observation and echo-once bookkeeping, ended and closed flags, the neutral `Failure` mapping, and socket-view read splitting. `CarrierOp` and the outcome types name carrier read, write, release, and turn operations as pure data; `Policy.ordered` and `Policy.exclusive` select the documented carrier differences. It has no I/O, carrier, or runtime types, and leaves the `Http` import closure free of `LeanIn`, `TransportLeanin`, and `Std.Async`. |
 | `Http.Protocol` | The pure protocol preference and decision: `Preference` (`.negotiate`, `.http1`, `.http2`, `.http3`), `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, and `decide`. It selects HTTP/2 over TLS with an ALPN offer and HTTP/1.1 fallback, h2c upgrade or prior knowledge on cleartext where the adapter carries it, HTTP/1.1 fallback, and reserves `.http3` as a typed refusal; it opens no socket and reads no clock. |
 
@@ -247,6 +249,11 @@ ended and closed flags, the neutral `Failure` mapping, and the socket-view read 
 carrier keeps its own I/O, timing, synchronization, and error and handle representation behind the
 session seam; `Policy.ordered` and `Policy.exclusive` select their documented differences.
 
+The root `http` package also provides the additive pure outbound queue `Http.WebSocket.SendQueue`,
+the borrowing `Http.WebSocket.ByteView` views and retained buffer, and the batch client-frame
+encoder `Frame.encodeBatch`; `packages/websocket-leanin` re-exports the queue config and message
+aliases and wires them into the additive surface below.
+
 - `packages/websocket-std` exposes `WebSocketStd.connect`, `sendText`, `sendBinary`, `receive?` and
   `close`. `connect` reports the failed phase — `.setup`, `.tlsHandshake` or `.httpUpgrade` — and
   `Config.readDeadline` bounds each post-takeover read while `Config.closeTimeout` (5 seconds by
@@ -262,6 +269,55 @@ session seam; `Policy.ordered` and `Policy.exclusive` select their documented di
   relative deadline; the additive `Config.closeTimeout : Option Std.Time.Millisecond.Offset`
   (default `none`) bounds the total close wait measured once on the carrier's captured clock. The
   client holds no timer or clock of its own.
+
+`packages/websocket-leanin` also exposes the additive long-lived and multiplexed surface. Four
+defaulted `Config` fields extend it without changing existing fields or defaults: `writeQueue : SendQueueConfig := {}` (used by mailboxes, `sendBatch`, and mailbox flushes; existing
+`sendText`/`sendBinary` are unaffected), `outboundFragmentBytes : Nat := 0` (zero keeps one frame;
+a positive bound fragments application sends at that payload bound), `maxOutboundMessageBytes : Option Nat := none` (an oversized message is a nonterminal `.messageLimit` refusal before encoding
+or writing), and `socketWriteChunkBytes : Nat := 1048576` (a carrier write chunk bound splitting
+`Socket.write` into complete binary messages, not a WebSocket frame maximum; zero falls back to
+`Socket.writeFrameBytes`). `openMailbox` opens multiple mailboxes per client keyed by id with
+per-mailbox sequence and `writtenSeq`; `SendMailbox` `{client, id}` provides off-lane-safe
+`tryEnqueue` returning `.accepted seq`, `.full`, or `.closed`, a parking `offer`, `pending`,
+`queuedBytes`, `nextSeq`, and `flush`. `flushMailbox : Client → SendMailbox → EA FlushResult`
+drains one bounded batch on the serialized write path and returns `FlushResult {framesWritten, bytesWritten, writtenSeq, closed}`: an ended or closed flush writes nothing and returns zero counts
+with the current `writtenSeq` and `closed = true`, leaving entries untouched, while a locally
+fenced open mailbox still drains admitted entries; an oversized public flush refusal is a
+nonterminal `.messageLimit` that restores the queue, and an oversized entry during the close-time
+mailbox drain is a terminal `.messageLimit` failure after carrier release. `sendBatch` sends an
+ordered `Array OutboundMessage` as one coalesced carrier write and refuses a committed close with
+the closed transport error; `sendPing` writes a control ping of at most 125 octets (a larger
+payload is a nonterminal `.protocol` refusal) and takes priority over unflushed mailbox frames.
+`receiveBatch?` and `receiveBatchWith?` drain up to a cap of complete messages under one read
+admission; the first call blocks, buffered complete frames drain without an extra carrier read, a
+cap leaves the remainder buffered, and `#[]` is returned only for an ended or closed client or a
+zero cap; a first-wake stop or deadline is the same typed outcome with no byte consumed, and a
+stop or deadline between buffered messages returns the collected prefix. `receiveView?` and
+`receiveViewWith?` wrap `receive?` and `receiveWith?` through `MessageView.ofMessage`: a binary
+payload borrows the message array without copying, while text and close messages are preserved.
+`Socket` gains a defaulted `retained : Option (IO.Ref Http.WebSocket.RetainedBuffer) := none`
+field initialized by `Socket.over`, with `readView?`/`readWithView?` returning borrowed `ByteView`
+slices over retained-offset state; `read?`/`readWith?` keep their `ByteArray` results and mirror
+updates, and after a view read the retained ref is authoritative while the public `unread` field
+may be stale (a socket literal omitting `retained` falls back to `unread`). `startPump {cap} (client) (executor : LeanIn.Runtime.Executor cap) (worker) (config : PumpConfig := {}) : EA Pump`
+starts one background pump on the client's owner worker, with `PumpConfig` fields `capacity := 64`, `pingInterval : Option Std.Time.Millisecond.Offset := none`, `pingPayload := "keepalive".toUTF8`, and `maxBatch := 16` (there is no pong-deadline field). `PumpTerminal` is
+`.peerClose info`, `.eof`, `.stopped`, or `.failed error`; `Pump` exposes `maxBatch`,
+`terminal? : BaseIO (Option PumpTerminal)`, `next?`, `nextBatch?` (omitted cap uses `maxBatch`, an
+explicit zero returns `#[]`), `stop`, and `close`, and `pumpActive?` reports active ownership. A
+non-owner lane, executor, or worker refuses `startPump` with `.busy` and nothing spawned; zero
+capacity or a payload over 125 octets refuses with `.protocol`. While active the pump owns read
+admission, so direct receives, `Socket` reads, and `Client.close` return `.busy`; its bounded
+delivery mailbox pauses reads when full while still handling ping, peer close, and stop, a receive
+deadline sends one keepalive ping, and `Pump.close` stops the pump before the ordinary client
+close.
+
+`bench/contracts/websocket-client-shape.sh` is the shape contract for the long-lived consumer
+fixture: it runs `bench/scripts/run-websocket-client-bench.sh`, which compiles
+`packages/websocket-leanin/check/fixtures/nats-shape-peer.c` and runs
+`bench/scripts/websocket-client-fixture.lean` over loopback `127.0.0.1` in six fixed scenarios
+(16-subscription, 128-message, 4-writer mailbox backpressure and coalescing; coalesced batch and
+slice views; keepalive pump; peer close while the mailbox is full; stop-before-close; and bounded
+close timeout), asserting output shape only and never measured values.
 
 ## Server
 
@@ -1248,5 +1304,7 @@ see `LICENSE` and `NOTICE`.
 - [websocket-leanin](packages/websocket-leanin/README.md) — the RFC 6455 client over the
   `transport-leanin` carrier, serialized write admission for concurrent sends, close admission
   `.busy` and documented stop-then-close, deferred-pong flush before the local close frame,
-  additive `Config.closeTimeout`, its byte-stream view and read composition, and the failure
-  channels
+  additive `Config.closeTimeout`/outbound config fields, mailboxes, batch sends and pings, batch
+  receive and message views, retained-offset `Socket` views, the background pump and keepalive,
+  the long-lived client shape contract, its byte-stream view and read composition, and the
+  failure channels
