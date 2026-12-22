@@ -1102,9 +1102,10 @@ definition, the recorded 26-arm table, and the diagnostic-only unmatched-thread 
 asserted.
 
 The matched-client reference matrix is the `--matrix matched` profile of the client scaling
-harness over the 24 matched arms (`lean-client-n1/n2/n4/n8`, Node single and cluster-c2/c4/c8,
-hyper single and multi-t1/t2/t4/t8) plus the two `loadgen-anchor-h1`/`loadgen-anchor-h2` ceiling
-rows: all connections equal workers, concurrency 8, `m=1` for HTTP/1.1 and `m=8` for HTTP/2,
+harness over the 24-arm matched set: 22 matched-reference arms (`lean-client-n1/n2/n4/n8`, Node
+single and cluster-c2/c4/c8, hyper single and multi-t1/t2/t4/t8) plus the two
+`loadgen-anchor-h1`/`loadgen-anchor-h2` ceiling rows. All connections equal workers, concurrency
+8, `m=1` for HTTP/1.1 and `m=8` for HTTP/2,
 `max_connections=default`, workload `bodyless`, one shared `anchor-hyper` server construction,
 warmup 0.3 s, measure 1.0 s, rounds 1, and no pinning. Match classes distinguish
 `matched-reference`, `diagnostic-only` (unmatched construction rows, never reference evidence),

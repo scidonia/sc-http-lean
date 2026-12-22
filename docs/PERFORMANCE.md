@@ -77,8 +77,10 @@ standalone and origin-pool comparisons, `TransportStd.Client`, Node cluster and 
 runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded backpressure, is
 recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is
 `bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet. A
-recorded workstation development-loop matched-client reference matrix at git head
-`2e237c19616f0ec0ce7f6679edb3f77584a47df7` and metadata timestamp `2026-12-22T11:01:30Z`,
+recorded workstation development-loop matched-client reference matrix measured at the
+working-tree production state landed as commit
+`9a8967575164034bc15c97887319cff37f3a58e0` (run metadata `git_head` recorded the preceding
+commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-22T11:01:30Z`),
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
 matched-client reference matrix (2026-12-22)**.
@@ -6360,28 +6362,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6351`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6353`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6352`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6354`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6353`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6355`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6354`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6356`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6355`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6357`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6356`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6358`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6357`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6359`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6507,54 +6509,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6427-6507`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6429-6509`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6427`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6429`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6446`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6448`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6465`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6467`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6470`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6472`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6480`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6482`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6481`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6483`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6431`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6433`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6436`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6438`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6439`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6441`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6476`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6478`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6477`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6479`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6496`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6498`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6502`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6504`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6505`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6507`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6506`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6508`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -6816,7 +6818,8 @@ Backends and construction:
   `server_construction` built from the peer's `serve-server` line
   (`anchor-hyper;runtime=<single|multi>;workers=<N>;declared_workers=<N|auto>;workload=<mode>;max_streams=<n>`),
   and `server_cpu_construction=peer-proc-tree-invocation`. `match_class=matched-reference`
-  identifies rows on the 24 matched arms at `connections=workers`, `concurrency=8`, `m=1` for
+  identifies rows on the 22 matched-reference arms at `connections=workers`, `concurrency=8`,
+  `m=1` for
   H1 or `m=8` for H2, `max_connections=default`, `workload=bodyless`, with server
   `anchor-hyper`; `match_class=ceiling-reference` identifies the loadgen ceiling rows;
   `match_class=diagnostic-only` rows carry `matched_against=none` and a reason
@@ -7754,8 +7757,10 @@ four client connections; `n/a` means the anchor emits no accepted-loop connectio
 ## Recorded workstation development-loop matched-client reference matrix (2026-12-22)
 
 This section records the 28-row matched-client reference matrix measured on the workstation
-development-loop host on 2026-12-22 at git head
-`2e237c19616f0ec0ce7f6679edb3f77584a47df7` (driver metadata timestamp `2026-12-22T11:01:30Z`).
+development-loop host on 2026-12-22 at the working-tree production state landed as commit
+`9a8967575164034bc15c97887319cff37f3a58e0` (run metadata `git_head` recorded the preceding
+commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; driver metadata timestamp
+`2026-12-22T11:01:30Z`).
 These are workstation development-loop rows, not canonical reference-instance figures; all
 figures are recorded as printed and never asserted in bench drivers or contracts.
 
@@ -7780,14 +7785,17 @@ outside the tracked repository:
 nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 1 --warmup-seconds 0.3 --measure-seconds 1.0 --out <external measurements directory>
 ```
 
-- **Matched-client definition.** The 24 matched arms are LeanIn `lean-client-n1`,
-  `lean-client-n2`, `lean-client-n4`, `lean-client-n8`; Node single-process `node-h1`, `node-h2`
-  and Node cluster `node-h1-cluster-c2`, `node-h1-cluster-c4`, `node-h1-cluster-c8`,
-  `node-h2-cluster-c2`, `node-h2-cluster-c4`, `node-h2-cluster-c8`; hyper single-runtime
-  `hyper-h1-single`, `hyper-h2-single` and hyper multi-runtime `hyper-h1-multi-t1`,
-  `hyper-h1-multi-t2`, `hyper-h1-multi-t4`, `hyper-h1-multi-t8`, `hyper-h2-multi-t1`,
-  `hyper-h2-multi-t2`, `hyper-h2-multi-t4`, `hyper-h2-multi-t8`. Both protocols run for each
-  arm, giving 26 matched-reference rows plus the two loadgen ceiling rows. Every matched row
+- **Matched-client definition.** The `--matrix matched` arm set has 24 arms: 22 matched-reference
+  arms plus the two loadgen ceiling arms `loadgen-anchor-h1`, `loadgen-anchor-h2`. The 22
+  matched-reference arms are LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`,
+  `lean-client-n8`; Node single-process `node-h1`, `node-h2` and Node cluster
+  `node-h1-cluster-c2`, `node-h1-cluster-c4`, `node-h1-cluster-c8`, `node-h2-cluster-c2`,
+  `node-h2-cluster-c4`, `node-h2-cluster-c8`; hyper single-runtime `hyper-h1-single`,
+  `hyper-h2-single` and hyper multi-runtime `hyper-h1-multi-t1`, `hyper-h1-multi-t2`,
+  `hyper-h1-multi-t4`, `hyper-h1-multi-t8`, `hyper-h2-multi-t1`, `hyper-h2-multi-t2`,
+  `hyper-h2-multi-t4`, `hyper-h2-multi-t8`. LeanIn arms run both HTTP/1.1 and HTTP/2, while
+  Node and hyper arms run their inherent protocol, giving 26 matched-reference rows across both
+  protocols plus the two loadgen ceiling rows (28 rows total). Every matched row
   has `connections=workers`, `concurrency=8`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2,
   `max_connections=default`, workload `bodyless`, warmup `0.3` s, measure `1.0` s, rounds `1`,
   and no CPU pinning (`pinning=none`, `server_cpus=none`, `client_cpus=none`). Every row

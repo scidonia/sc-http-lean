@@ -5743,7 +5743,7 @@ else
   require_s4_fact s4-facts-delegated loadgen '**Loadgen ceiling rows:** `loadgen-anchor-h1` and `loadgen-anchor-h2` start the same `anchor-hyper` server peer and run `h2load` against it (`--h1 -c 1 -m 1` for H1, `-p h2c -m 8 -c 1` for H2); they are load-generator/anchor-server ceiling references (`client_role=loadgen-anchor-server-ceiling`, `match_class=ceiling-reference`, `diagnostic_reason=loadgen-ceiling`, `matched_against=server=anchor-hyper;workload=bodyless;protocol=<p>;connections=1;m=<m>`) and are distinct from the server-side h2load rows of `run-serving-matrix.sh`.'
   require_s4_fact s4-facts-delegated loadgen-row 'Their rows carry `client=h2load`, `runtime=h2load`, `declared_construction=h2load-anchor-server-ceiling-h1|h2`, `source_harness=h2load`, `cpu_construction=loadgen-window-proc-tree`, `client_process_model=h2load-process`, one connection, `pending_limit=concurrency`, fixed concurrency/m `1/1` H1 and `8/8` H2, and a 21-key raw `cperf-client` `.row`.'
   require_s4_fact s4-facts-delegated roles '**Construction, roles, and match classification:** every row carries `client_process_model` (`single-process-carrier-threads`, `single-process-client-facade`, `single-process-event-loop`, `multi-process-event-loops`, `single-process-current-thread-runtime`, `single-process-multi-thread-tokio-runtime`, or `h2load-process`), `client_role` (`client-vs-anchor` or `loadgen-anchor-server-ceiling`), `server_construction` built from the peer'"'"'s `serve-server` line (`anchor-hyper;runtime=<single|multi>;workers=<N>;declared_workers=<N|auto>;workload=<mode>;max_streams=<n>`), and `server_cpu_construction=peer-proc-tree-invocation`.'
-  require_s4_fact s4-facts-delegated classification '`match_class=matched-reference` identifies rows on the 24 matched arms at `connections=workers`, `concurrency=8`, `m=1` for H1 or `m=8` for H2, `max_connections=default`, `workload=bodyless`, with server `anchor-hyper`; `match_class=ceiling-reference` identifies the loadgen ceiling rows; `match_class=diagnostic-only` rows carry `matched_against=none` and a reason (`connections-not-workers`, `concurrency-not-matched`, `m-not-matched`, `max-connections-not-default`, `arm-not-matched`, `non-distributed-client`, `cluster-c1-duplicate-single`, `single-runtime-connections-sweep`, `workload-not-bodyless`, or `handshake-cold`/`handshake-reuse`) and are never matched-reference evidence.'
+  require_s4_fact s4-facts-delegated classification '`match_class=matched-reference` identifies rows on the 22 matched-reference arms at `connections=workers`, `concurrency=8`, `m=1` for H1 or `m=8` for H2, `max_connections=default`, `workload=bodyless`, with server `anchor-hyper`; `match_class=ceiling-reference` identifies the loadgen ceiling rows; `match_class=diagnostic-only` rows carry `matched_against=none` and a reason (`connections-not-workers`, `concurrency-not-matched`, `m-not-matched`, `max-connections-not-default`, `arm-not-matched`, `non-distributed-client`, `cluster-c1-duplicate-single`, `single-runtime-connections-sweep`, `workload-not-bodyless`, or `handshake-cold`/`handshake-reuse`) and are never matched-reference evidence.'
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, loadgen, roles, classification, and observation facts present\n'
@@ -11002,7 +11002,8 @@ b17_section_flat_needles() {
   cat <<'B17_FACTS'
 label@@@28-row matched-client reference matrix
 date@@@on 2026-12-22
-git-head@@@2e237c19616f0ec0ce7f6679edb3f77584a47df7
+git-head@@@9a8967575164034bc15c97887319cff37f3a58e0
+run-metadata-git-head@@@run metadata `git_head` recorded the preceding commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`
 timestamp@@@2026-12-22T11:01:30Z
 workstation@@@workstation development-loop rows, not canonical reference-instance figures
 host@@@host `guanyin`, Linux `6.18.68` (x86_64), `32` CPUs (`0-31`)
@@ -11020,10 +11021,10 @@ rustc@@@rustc `1.98.1 (48a229cea 2026-09-01)`
 hyper@@@hyper `1.13.1`, and Tokio `1.54.2`
 external-raw@@@raw outputs directed to an external measurements directory outside the tracked repository
 command@@@nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 1 --warmup-seconds 0.3 --measure-seconds 1.0 --out <external measurements directory>
-matched-arms@@@The 24 matched arms are LeanIn `lean-client-n1`
+matched-arms@@@The `--matrix matched` arm set has 24 arms: 22 matched-reference arms plus the two loadgen ceiling arms `loadgen-anchor-h1`, `loadgen-anchor-h2`.
 node-arms@@@Node single-process `node-h1`, `node-h2` and Node cluster `node-h1-cluster-c2`, `node-h1-cluster-c4`, `node-h1-cluster-c8`, `node-h2-cluster-c2`, `node-h2-cluster-c4`, `node-h2-cluster-c8`
 hyper-arms@@@hyper single-runtime `hyper-h1-single`, `hyper-h2-single` and hyper multi-runtime `hyper-h1-multi-t1`, `hyper-h1-multi-t2`, `hyper-h1-multi-t4`, `hyper-h1-multi-t8`, `hyper-h2-multi-t1`, `hyper-h2-multi-t2`, `hyper-h2-multi-t4`, `hyper-h2-multi-t8`
-rows-count@@@giving 26 matched-reference rows plus the two loadgen ceiling rows
+rows-count@@@giving 26 matched-reference rows across both protocols plus the two loadgen ceiling rows (28 rows total)
 construction@@@`connections=workers`, `concurrency=8`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2, `max_connections=default`, workload `bodyless`, warmup `0.3` s, measure `1.0` s, rounds `1`
 no-pinning@@@no CPU pinning (`pinning=none`, `server_cpus=none`, `client_cpus=none`)
 server-construction@@@`anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=0`
