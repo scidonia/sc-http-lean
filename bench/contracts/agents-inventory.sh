@@ -1492,9 +1492,9 @@ require_prefetch_fact() {
 }
 require_prefetch_fact option-h2 '`H2Options.inlineResponsePrefetch : Bool := false`'
 require_prefetch_fact option-h2inline '`H2InlineOptions.inlineResponsePrefetch : Bool := false`'
-require_prefetch_fact default-streaming 'With the default `false`, every non-attested inline response body source streams through the unchanged streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.'
+require_prefetch_fact default-streaming 'With the default `false`, every non-attested inline response body source streams through the generic streaming machine: `HEADERS` is written on the owner lane before the source is opened or pulled, an off-owner response pump pulls the source to its terminal `.end` and feeds every non-empty piece as non-final DATA plus one empty final DATA with `END_STREAM` through the connection event channel under the response pending credit bound, including known-small sources gated at `openReader` or first pull, and the owner observes a peer reset during a live response.'
 require_prefetch_fact opt-in-attestation '`true` is the caller'"'"'s attestation that response body sources on the route are safe to pre-read'
-require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox` for non-attested response sources, whose streaming response machine is unchanged.'
+require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox` for non-attested response sources, whose generic streaming response machine uses the same credit-bounded uniform framing.'
 require_prefetch_fact mapping '`serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery'
 require_prefetch_fact signatures 'the public route signatures are unchanged except for the two additive option fields'
 require_prefetch_fact bench-arms '`h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`'
@@ -1608,14 +1608,44 @@ require_inline_route_fact() {
     group_fail=1
   fi
 }
-require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2CarrierGroupPinnedStreaming\` with \`.inline\` dispatch, \`serveH2CarrierGroupPinnedStreamingInline\`, and \`serveH2SinglePinnedStreaming\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake, and the connection machine reads directly with \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its compiled reader child and event channel."
+require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2CarrierGroupPinnedStreaming\` with \`.inline\` dispatch, \`serveH2CarrierGroupPinnedStreamingInline\`, and \`serveH2SinglePinnedStreaming\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake. Under both \`.inline\` and \`.mailbox\` dispatch, a compiled reader child spawned on the connection's owner lane awaits \`PinnedConn.recvWith?\` under the route's clock and read controls and forwards octets through the connection's event channel; inline handlers still run one at a time on the owner lane until return, while a non-fast inline streaming response's body pump runs off-owner and reports response events and credit requests through that channel so the owner observes a peer reset during a live response."
 require_inline_route_fact lazy-cursor 'The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
 require_inline_route_fact lazy-copies 'inline consumption advances by a head index without array copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed'
-require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request samples report `spawns=0` and `channel=0`; a `.mailbox` bodyless request sample records `spawns=1` and `channel=1` when its response is an eligible attested eager source, `spawns=4` and `channel=3` for a non-attested streaming response, `spawns=0` and `channel=0` when reset retires it before its worker starts, `spawns=1` and `channel=0` for a reset after handler start or an active-stream `failAll` row, `spawns=1` and `channel=1` for a bodyless handler failure, and a bodyful mailbox control records `spawns>=1` with its channel crossings (recorded `spawns=4`).'
-require_inline_route_fact retained-limitations "The non-attested response path still runs response body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), while an eligible strict attested eager response is delivered from its attested bytes without a reader open or blocking-pool hop, and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
-require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, non-attested blocking-pool response sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'"'"'s unchanged.'
+require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: an attested eager or head-only inline request sample reports `spawns=0` and `channel=0`, while a non-attested inline streaming response spawns an off-owner response pump and crosses the event channel for its response events and credit requests; a `.mailbox` bodyless request sample records `spawns=1` and `channel=1` when its response is an eligible attested eager source, `spawns=4` and `channel=5` for a non-attested streaming response, `spawns=0` and `channel=0` when reset retires it before its worker starts, `spawns=1` and `channel=0` for a reset after handler start or an active-stream `failAll` row, `spawns=1` and `channel=1` for a bodyless handler failure, and a bodyful mailbox control records `spawns>=1` and `channel>=1`.'
+require_inline_route_fact retained-limitations "The non-attested response path still runs response body sources on the route's H2 blocking pool at width \`serveH2SharedPoolWidth\` (16) (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), while an eligible strict attested eager response is delivered from its attested bytes without a reader open or blocking-pool hop, and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
+require_inline_route_fact direct-read-reader 'The connection machine, compiled reader child and event channel, writer, body cursors, failure policy, non-attested blocking-pool response sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'"'"'s unchanged,'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS inline-overhead-route: direct-read inline path, lazy cursor/copy, stage-counter, and retained-limitation facts present\n'
+fi
+
+# --- Current HTTP/2 response reader, framing, credit, pool, and trailer contract facts ---
+group_fail=0
+require_h2_contract_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h2-contract: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2_contract_fact reader-child-both 'Under both `.inline` and `.mailbox`, a compiled reader child spawned on that lane awaits `PinnedConn.recvWith?` under the route'"'"'s clock and read controls and forwards octets into the connection'"'"'s event channel'
+require_h2_contract_fact inline-off-owner-pump 'After a handler returns a non-fast streaming response, its response body pump runs off-owner as a task on the shared executor fed through the connection'"'"'s event channel'
+require_h2_contract_fact uniform-framing 'Every non-head-only trailer-free response on both dispatch selections uses uniform framing: each non-empty source piece is emitted immediately as non-final DATA (zero-sized pieces skipped, no one-piece lookahead) and completion emits one empty final DATA with `END_STREAM`'
+require_h2_contract_fact response-credit-bound 'Every route response pump is credit-bounded by `Http.H2.Server.maxResponsePendingBytes` (`65536`)'
+require_h2_contract_fact trailers-core 'The core adds `Event.responseTrailers` and `encodeResponseTrailers`, framing trailing headers as a trailing HEADERS/CONTINUATION block carrying `END_STREAM` after every buffered body DATA octet drains under flow control'
+require_h2_contract_fact head-only-trailer-refusal 'a head-only response with nonempty trailers is a pre-byte stream-local failure'
+require_h2_contract_fact h2-pool-width 'the route'"'"'s H2 blocking pool at width `serveH2SharedPoolWidth` (16)'
+for fact in \
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'State.responsePendingBytes' \
+  'State.responseCredit'; do
+  require_h2_contract_fact "name-$fact" "$fact"
+done
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h2-contract: current HTTP/2 reader, framing, credit, pool, trailer, and public API facts present\n'
 fi
 
 # --- H1 verification advisory canonical facts ---

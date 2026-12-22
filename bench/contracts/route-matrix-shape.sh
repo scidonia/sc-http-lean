@@ -288,7 +288,7 @@ cell_scalar() {
   local s="$1"
   if [ "${#s}" -ge 2 ] && [ "${s:0:1}" = '`' ] && [ "${s: -1}" = '`' ]; then
     local inner="${s:1:${#s}-2}"
-    if [[ "$inner" != *'`'* ]]; then
+    if [[ $inner != *'`'* ]]; then
       s="$inner"
     fi
   fi
@@ -360,7 +360,7 @@ table_cell_ident_ok() {
 table_cell_text_ok() {
   local tsv="$1" key_col="$2" key_val="$3" val_col="$4" text="$5" cell
   cell="$(table_row_cell "$tsv" "$key_col" "$key_val" "$val_col")" || return 1
-  [[ "$cell" == *"$text"* ]]
+  [[ $cell == *"$text"* ]]
 }
 
 table_axes_ok() {
@@ -375,12 +375,12 @@ table_axes_ok() {
     seg="${segs[$i]}"
     seg="${seg#"${seg%%[![:space:]]*}"}"
     seg="${seg%"${seg##*[![:space:]]}"}"
-    while [[ "$seg" == *'  '* ]]; do seg="${seg//  / }"; done
+    while [[ $seg == *'  '* ]]; do seg="${seg//  / }"; done
     if [ "$i" -lt 3 ]; then
       [ "$(cell_scalar "$seg")" = "${exp[$i]}" ] || return 1
     else
       e="${exp[$i]}"
-      [[ "$seg" == "$e" || "$seg" == "$e "* || "$seg" == "$e+"* ]] || return 1
+      [[ $seg == "$e" || $seg == "$e "* || $seg == "$e+"* ]] || return 1
     fi
   done
   return 0
@@ -942,6 +942,8 @@ require_file_fact "$package_readme" matrix-routes dispatch-report-variant '`Disp
 require_file_fact "$package_readme" matrix-routes h2-default-dispatch '`H2Options.dispatch`'
 require_file_fact "$package_readme" matrix-routes h2-default-mailbox 'default `.mailbox`'
 require_file_fact "$package_readme" matrix-routes h2-inline-options '`H2InlineOptions`'
+require_file_fact "$package_readme" matrix-routes h2-trailer-siblings 'they add no canonical route-table'
+require_file_fact "$package_readme" matrix-routes h2-trailer-arms 'benchmark arms, or changes to the 20/26/17 arm counts'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-routes: canonical route matrix rows and aliases present\n'
 fi
@@ -1016,6 +1018,21 @@ for unchanged_type in \
   '`ClientPool`'; do
   require_file_fact "$package_readme" matrix-dispatch "unchanged-$unchanged_type" "$unchanged_type"
 done
+for new_h2_fact in \
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'Http.H2.Server.Event.responseTrailers' \
+  'Http.H2.Server.encodeResponseTrailers' \
+  'Http.H2.Server.maxResponsePendingBytes' \
+  'Http.H2.Server.State.responsePendingBytes' \
+  'Http.H2.Server.State.responseCredit' \
+  'serveH2SharedPoolWidth'; do
+  require_file_fact "$package_readme" matrix-dispatch "new-h2-$new_h2_fact" "$new_h2_fact"
+done
+require_file_fact "$package_readme" matrix-dispatch h2-uniform-framing 'uniform non-final DATA plus one empty final DATA `END_STREAM` framing'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-dispatch: dispatch-adjacent and handler/contract type facts present\n'
 fi
@@ -1435,13 +1452,13 @@ fi
 if [ -f "$mode_table" ]; then
   mode_row_cell="$(table_row_cell "$mode_table" 1 'h1-serve' 3)" || mode_row_cell=''
   for needle in 'serveH1CarrierGroupPinnedStreaming' '--workers n' 'default 1' 'n workers = n carriers = n acceptors'; do
-    if ! [[ "$mode_row_cell" == *"$needle"* ]]; then
+    if ! [[ $mode_row_cell == *"$needle"* ]]; then
       printf 'FAIL matrix-matched: h1-serve mode row missing worker behavior %s (cell: %s)\n' "$needle" "$mode_row_cell" >&2
       fail=$((fail + 1))
       group_fail=1
     fi
   done
-  if [[ "$mode_row_cell" == *'p = 1'* || "$mode_row_cell" == *'bench fixes'* ]]; then
+  if [[ $mode_row_cell == *'p = 1'* || $mode_row_cell == *'bench fixes'* ]]; then
     printf 'FAIL matrix-matched: h1-serve mode row still carries stale p = 1 / bench fixes wording\n' >&2
     fail=$((fail + 1))
     group_fail=1
@@ -1589,6 +1606,20 @@ for route in \
   'serveH2SinglePinnedStreaming'; do
   require_file_fact "$root_readme" docs-new-names "root-route-$route" "$route"
 done
+for fact in \
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'maxResponsePendingBytes' \
+  'responsePendingBytes' \
+  'responseCredit' \
+  'encodeResponseTrailers' \
+  'serveH2SharedPoolWidth' \
+  'compiled reader child'; do
+  require_file_fact "$root_readme" docs-new-names "root-h2-$fact" "$fact"
+done
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS docs-new-names: root README route names and glossary pointer present\n'
 fi
@@ -1631,8 +1662,23 @@ for handler in \
   'BufferedHandler' \
   'PinnedStreamingHandler' \
   'H2StreamingHandler' \
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
   'ReadControls'; do
   require_agents_behavior_fact "agents-behavior-handler-$handler" "$handler"
+done
+for fact in \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'maxResponsePendingBytes' \
+  'responsePendingBytes' \
+  'responseCredit' \
+  'encodeResponseTrailers' \
+  'serveH2SharedPoolWidth' \
+  'compiled reader child' \
+  'uniform framing'; do
+  require_agents_behavior_fact "agents-behavior-h2-$fact" "$fact"
 done
 for route in \
   'serveH1CarrierGroupPinnedBuffered' \
@@ -1669,6 +1715,16 @@ done
 require_file_fact "$performance" docs-performance historical-old-row '| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |'
 require_file_fact "$performance" docs-performance historical-old-meta 'oldshape-meta arms=h1-shared,h1-compat,node-h1'
 require_file_fact "$performance" docs-performance historical-old-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+for fact in \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'maxResponsePendingBytes' \
+  'encodeResponseTrailers' \
+  'serveH2SharedPoolWidth' \
+  'compiled connection reader child'; do
+  require_file_fact "$performance" docs-performance "performance-h2-$fact" "$fact"
+done
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS docs-performance: PERFORMANCE route matrix pointer, annotation, and historical anchors present\n'
 fi

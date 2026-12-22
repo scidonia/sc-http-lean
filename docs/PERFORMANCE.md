@@ -1331,12 +1331,14 @@ below and superseded by the measured route stages and the socket-write resolutio
 Historical scope: the crossing counts kept above were recorded at `2026-12-17T12:35:28Z` before
 the bodyless mailbox and attested eager response fast paths. On the current code a `.mailbox`
 bodyless request sample records `spawns=1` and `channel=1` when its response is an eligible
-attested eager source, `spawns=4` and `channel=3` for a non-attested streaming response,
+attested eager source, `spawns=4` and `channel=5` for a non-attested streaming response,
 `spawns=0` and `channel=0` when reset retires it before its worker starts, `spawns=1` and
 `channel=0` for a reset after handler start or an active-stream `failAll` row, `spawns=1` and
 `channel=1` for a bodyless handler failure, and a bodyful mailbox control records `spawns>=1`
-with its channel crossings (recorded `spawns=4`); inline request samples report `spawns=0` and
-`channel=0`. The recorded rows and annotations above are preserved as history.
+and `channel>=1`; an attested eager or head-only inline request sample reports `spawns=0` and
+`channel=0`, while a non-attested inline streaming response spawns an off-owner response pump
+and crosses the event channel for response events and credit requests. The recorded rows and
+annotations above are preserved as history.
 
 #### Socket-write resolution
 
@@ -3768,9 +3770,23 @@ body scheduled on worker 0's pinned lane. The `bench-serving --mode h1-single-pi
 
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` is the carrier-group/pinned/streaming/h2 route: `n` workers =
 `n` carriers = `n` acceptors, each accepted `PinnedConn` body on its accepting owner lane, fixed
-inline dispatch, and an `H2StreamingHandler` that consumes the live `H2BodyReader` cursor.
+inline dispatch, and an `H2StreamingHandler` that consumes the live `H2BodyReader` cursor. Both
+dispatch selections spawn one compiled connection reader child on the owner lane feeding the
+connection event channel; inline handlers run one at a time on the owner lane until return, while
+a non-fast inline streaming response's body pump runs off-owner so the owner observes a peer reset
+during a live response. Non-attested response body sources run on the route's H2 blocking pool at
+width `serveH2SharedPoolWidth` (16); every streaming pump is credit-bounded by
+`Http.H2.Server.maxResponsePendingBytes` (65536) through `State.responseCredit` and a per-stream
+capacity-1 credit channel; and every non-head-only trailer-free response uses uniform non-final
+DATA plus one empty final DATA `END_STREAM` framing. The trailer-aware sibling
+`serveH2CarrierGroupPinnedStreamingInlineTrailers` takes an `H2TrailerStreamingHandler` over
+`H2Response`, whose nonempty trailers flow through `Http.H2.Server.Event.responseTrailers` and
+`encodeResponseTrailers` as a trailing HEADERS block with `END_STREAM` after the body drains; a
+head-only response with nonempty trailers is a pre-byte stream-local refusal.
 `HttpServerLeanin.serveH2SinglePinnedStreaming` is the single/pinned/streaming/h2 caller-owned route on one
-`CarrierLoop` with 1 acceptor on the caller loop and worker 0; it is not a scaling arm.
+`CarrierLoop` with 1 acceptor on the caller loop and worker 0; it uses the same reader child,
+event channel, off-owner inline pump, width-16 response-source pool, credit bound, uniform framing
+and trailer-aware sibling `serveH2SinglePinnedStreamingTrailers`, and it is not a scaling arm.
 `serveH1CarrierGroupPinnedBuffered` is the driver's carrier-group/pinned/buffered/h1 arm,
 `serveH1SingleQueuedBuffered` is the driver's single/queued/buffered/h1 arm, and
 `serveH1SinglePinnedStreaming` is the driver's single/pinned/streaming/h1 arm; the single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) remain out of scope of this driver and are not scaling arms.
@@ -4717,7 +4733,10 @@ sections above are preserved as history and unchanged.
   stop-registered awaited operation each; the direct-read inline connection loop, where `.inline`
   reads directly through `PinnedConn.recvWith?` under the route's clock and read controls with no
   reader child and no event-channel crossing while `.mailbox` keeps its reader child and event
-  channel; and the lazy inline request-body cursor and copy reductions. A bodyless
+  channel (historical at LeanIn v0.26.1; on the current code both dispatch selections spawn one
+  compiled reader child on the owner lane feeding the connection event channel, and a non-fast
+  inline streaming response's pump runs off-owner so the owner observes a peer reset during a live
+  response); and the lazy inline request-body cursor and copy reductions. A bodyless
   `initialEndStream` cursor holds no progress ref and reports `.end` directly; a request with a
   body owns one cursor-owned progress ref whose state is created on first pull; the consumption
   queue advances by a head index without array copies, and buffer append/drop avoid copies when
@@ -4729,11 +4748,14 @@ sections above are preserved as history and unchanged.
   blocking-pool spawn bumps; the per-connection reader-child spawn is not included for either
   dispatch, so the mailbox control's `spawns` moves 5 -> 4 relative to the base revision (which
   pre-seeded one reader-child count into every request sample) while the mailbox reader child is
-  still spawned per connection. Every inline request sample reports `spawns=0` and `channel=0` (no
-  per-stream worker, no reader child on the inline path, and no event-channel crossing for
-  connection reads or inline delivery); a `.mailbox` request sample reports `spawns>=1` (the
-  per-stream mailbox worker spawn and response-source blocking-pool spawn bumps) and `channel>=1`
-  (its event-channel crossings; 6 in the recorded rows). The instrument records only and changes
+  still spawned per connection. Historical at LeanIn v0.26.1: Every inline request sample reports
+  `spawns=0` and `channel=0` (no per-stream worker, no reader child on the inline path, and no
+  event-channel crossing for connection reads or inline delivery); on the current code an
+  attested eager or head-only inline request sample reports `spawns=0` and `channel=0`, while a
+  non-attested inline streaming response spawns an off-owner response pump and crosses the event
+  channel for its response events and credit requests; a `.mailbox` request sample reports
+  `spawns>=1` (the per-stream mailbox worker spawn and response-source blocking-pool spawn bumps)
+  and `channel>=1` (its event-channel crossings; 6 in the recorded rows). The instrument records only and changes
   no response bytes or behavior.
 - The retained response path still sends every response body source through the route's
   blocking-pool hop (one blocking-pool action for an eligible opted-in `inlineResponsePrefetch := true` response; per-pull streaming otherwise, with the default `false` unchanged). The awaited
@@ -4753,16 +4775,22 @@ sections above are preserved as history and unchanged.
   exit 0, 384 jobs) at harness commit `2c0363c`.
 
 Historical scope: the stage crossing counts and retained response-path statements above describe
-the measured code state `56ed238`. On the current code, inline request samples still report
-`spawns=0` and `channel=0`; a `.mailbox` bodyless request sample records `spawns=1` and
-`channel=1` for an eligible attested eager response, `spawns=4` and `channel=3` for a non-attested
-streaming response, `spawns=0` and `channel=0` when reset retires it before its worker starts,
-`spawns=1` and `channel=0` for a reset after handler start or an active-stream `failAll` row,
-`spawns=1` and `channel=1` for a bodyless handler failure, and a bodyful mailbox control records
-`spawns>=1` with its channel crossings (recorded `spawns=4`). An eligible strict attested eager
-response is delivered from its attested bytes without a reader open or blocking-pool hop on both
-dispatch selections, while non-attested response body sources keep the blocking-pool streaming
-path. The recorded rows and annotations above are preserved as history.
+the measured code state `56ed238`. On the current code, an attested eager or head-only inline
+request sample reports `spawns=0` and `channel=0`, while a non-attested inline streaming response
+spawns an off-owner response pump and crosses the event channel for response events and credit
+requests; a `.mailbox` bodyless request sample records `spawns=1` and `channel=1` for an eligible
+attested eager response, `spawns=4` and `channel=5` for a non-attested streaming response,
+`spawns=0` and `channel=0` when reset retires it before its worker starts, `spawns=1` and
+`channel=0` for a reset after handler start or an active-stream `failAll` row, `spawns=1` and
+`channel=1` for a bodyless handler failure, and a bodyful mailbox control records `spawns>=1`
+and `channel>=1`. An eligible strict attested eager response is delivered from its attested
+bytes without a reader open or blocking-pool hop on both dispatch selections, and non-attested
+response body sources run on the route's H2 blocking pool at width `serveH2SharedPoolWidth` (16)
+with credit-bounded pulls bounded by `Http.H2.Server.maxResponsePendingBytes` (65536) through
+`State.responseCredit`; every non-head-only trailer-free response uses uniform non-final DATA
+plus one empty final DATA `END_STREAM` framing, and response trailers flow through
+`Http.H2.Server.Event.responseTrailers`/`encodeResponseTrailers` with a head-only nonempty-trailer
+pre-byte stream-local refusal. The recorded rows and annotations above are preserved as history.
 
 ### Host and construction
 
@@ -5085,12 +5113,16 @@ every run; `h2-shared-2` has 2 loops (3+1 or 2+2) every run; `h2-shared-4` has 2
   -22.00%/-22.15%; route `pinnedAwaitOp` calls 1800 -> 800, stop-hook registrations/commits
   2400 -> 1200, and `removeStopHook` calls 8600 -> 2800. HttpClient/HPACK Http Ir is nearly
   unchanged (-1.07%/-1.14%), so its share rises to 21.5%.
-- Stage counters show inline spawns 1 -> 0 and channel stays 0 (the inline direct-read path has no
-  reader child or event-channel crossing); mailbox control spawns 5 -> 4 and channel 6 unchanged
-  (`spawns>=1` and `channel>=1`). Request samples start the spawn counter at 0 and count
-  route-level per-request worker/pool spawns; the per-connection reader child is not counted for
-  either dispatch (mailbox still spawns it), so the mailbox 5 -> 4 shift reflects the accounting
-  change rather than a removed reader child. Stream-open->handler-start p50
+- Stage counters show inline spawns 1 -> 0 and channel stays 0 (historical at LeanIn v0.26.1: the
+  measured inline direct-read path then had no reader child or event-channel crossing; on the
+  current code attested eager and head-only inline request samples report `spawns=0` and
+  `channel=0`, while a non-attested inline streaming response spawns an off-owner response pump
+  and crosses the event channel for response events and credit requests); mailbox control spawns
+  5 -> 4 and channel 6 unchanged (`spawns>=1` and `channel>=1`; the current code records
+  `spawns=4` and `channel=5` for a mailbox bodyless non-attested streaming response). Request
+  samples start the spawn counter at 0 and count route-level per-request worker/pool spawns; the
+  per-connection reader child is not counted for either dispatch (mailbox still spawns it), so the
+  mailbox 5 -> 4 shift reflects the accounting change rather than a removed reader child. Stream-open->handler-start p50
   halved for both inline arms; the response stage (response-encode->write-complete, ~48-51us p50)
   remains ~73-78% of route span, dominated by the retained blocking-pool response prefetch hop and
   coalesced write completion.
@@ -6320,28 +6352,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6311`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6343`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6312`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6344`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6313`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6345`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6314`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6346`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6315`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6347`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6316`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6348`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6317`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6349`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6467,54 +6499,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6387-6467`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6419-6499`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6387`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6419`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6406`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6438`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6425`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6457`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6430`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6462`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6440`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6472`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6441`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6473`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6391`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6423`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6396`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6428`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6399`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6431`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6436`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6468`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6437`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6469`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6456`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6488`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6462`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6494`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6465`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6497`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6466`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6498`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
