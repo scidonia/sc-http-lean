@@ -632,7 +632,7 @@ def bodylessK1Child : IO Bool := do
     | "" => pure false
     | path => do
         let ok ← checkStageCounts
-          "H2K1 bodyless-sibling-bodyful-credit-withheld: stage crossing counts for request=1" path 1 4 3
+          "H2K1 bodyless-sibling-bodyful-credit-withheld: stage crossing counts for request=1" path 1 4 5
         removeStageDump path
         pure ok
   pure (armOk && stageOk)

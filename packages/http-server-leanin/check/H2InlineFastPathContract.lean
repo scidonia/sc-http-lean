@@ -99,7 +99,12 @@
       source opens zero times, stream 1 writes HEADERS only until `WINDOW_UPDATE` releases the
       exact body bytes as one coalesced final DATA frame, the bodyless sibling completes, and
       normal-window (uniform non-final-plus-empty-final) and one-open generic zero-window
-      controls carry the same headers and body payload.
+      controls carry the same headers and body payload. The default generic streaming-pump
+      zero-window control may legally complete as either one coalesced final DATA frame or a
+      non-final body DATA frame followed by an empty final DATA frame, while the opt-in prefetch
+      generic and attested zero-window arms keep the deterministic single-final coalesced shape;
+      attested and generic frames are compared by semantic parity (HEADERS, concatenated DATA
+      payload bytes, END_STREAM on the final DATA frame, and parsed status/fields/body).
     H2FP12 `attested-inline-headonly-bodyless` — HEAD, 204, 205, 304, and bodyless responses
       write HEADERS with END_STREAM and open the source zero times, while a paired GET opens
       the attested source zero times and its generic control once.
@@ -121,7 +126,12 @@
       mailbox source opens zero times and HEADERS precedes DATA until WINDOW_UPDATE releases the
       exact body as one coalesced final DATA frame, with bodyless sibling, normal-window
       (uniform non-final-plus-empty-final), and one-open generic zero-window controls carrying
-      the same headers and body payload.
+      the same headers and body payload. The generic mailbox streaming-pump zero-window control
+      may legally complete as either one coalesced final DATA frame or a non-final body DATA frame
+      followed by an empty final DATA frame, while the attested zero-window arm keeps the
+      deterministic single-final coalesced shape; attested and generic frames are compared by
+      semantic parity (HEADERS, concatenated DATA payload bytes, END_STREAM on the final DATA
+      frame, and parsed status/fields/body).
     H2FP18 `attested-mailbox-headonly-bodyless` — HEAD, 204, 205, 304, and bodyless responses
       write HEADERS with END_STREAM and open the source zero times, while a paired GET opens the
       attested source zero times with generic and inline attested parity.
@@ -408,6 +418,104 @@ def responseHeaderFramesFor (frames : Array Frame) (streamId : UInt32) : Array F
 def responseDataBytes (frames : Array Frame) (streamId : UInt32) : ByteArray :=
   ((responseFramesFor frames streamId).filter fun frame => frame.frameType == .data).foldl
     (fun acc frame => acc ++ frame.payload) ByteArray.empty
+
+def responseFrameHasEndStream (frame : Frame) : Bool :=
+  Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream
+
+/-- A response body ends with exactly one DATA frame carrying END_STREAM, and that frame is the
+last response frame for the stream; no earlier response frame carries END_STREAM. -/
+def checkEndStreamOnlyOnFinalData (label : String) (frames : Array Frame)
+    (streamId : UInt32) : IO Bool := do
+  let responseFrames := responseFramesFor frames streamId
+  let mut ok := true
+  ok := (← checkTrue s!"{label}: the stream has at least one DATA frame"
+    (responseFrames.any fun frame => frame.frameType == .data)) && ok
+  match responseFrames.toList.getLast? with
+  | none => do
+      reportFailure s!"{label}: the final response frame is DATA carrying END_STREAM"
+        "no response frame was observed for the stream"
+      ok := false
+  | some lastFrame =>
+      ok := (← checkTrue s!"{label}: the final response frame is DATA carrying END_STREAM"
+        (lastFrame.frameType == Http.H2.Codec.FrameType.data
+          && responseFrameHasEndStream lastFrame)) && ok
+  let endStreamFrames := responseFrames.filter responseFrameHasEndStream
+  ok := (← checkEq s!"{label}: exactly one response frame carries END_STREAM"
+    1 endStreamFrames.size) && ok
+  pure ok
+
+/-- A zero-window generic streaming-pump response may legally finish as either one coalesced
+final DATA frame carrying the whole body and END_STREAM, or the whole non-empty body as a
+non-final DATA frame followed by one empty final DATA frame carrying END_STREAM. The legal shape
+must carry the fixture headers, status, and body bytes, exactly one END_STREAM on the final DATA
+frame, and non-empty payload on every non-final DATA frame. -/
+def checkZeroWindowDualShape (label : String) (frames : Array Frame) (streamId : UInt32)
+    (head : Frame) (body : ByteArray) : IO Bool := do
+  let responseFrames := responseFramesFor frames streamId
+  let coalesced : Array Frame := #[head, dataFrame streamId body true]
+  let uniform : Array Frame :=
+    #[head, dataFrame streamId body false, dataFrame streamId ByteArray.empty true]
+  let mut ok := true
+  if responseFrames == coalesced || responseFrames == uniform then
+    reportPass
+      s!"{label}: response frames equal a legal zero-window shape (coalesced final DATA or non-final body DATA then empty final DATA)"
+  else do
+    reportFailure
+      s!"{label}: response frames equal a legal zero-window shape (coalesced final DATA or non-final body DATA then empty final DATA)"
+      s!"got {describeFrames responseFrames}"
+    ok := false
+  ok := (← checkEndStreamOnlyOnFinalData label frames streamId) && ok
+  let nonFinalData := responseFrames.filter fun frame =>
+    frame.frameType == .data && !responseFrameHasEndStream frame
+  ok := (← checkTrue s!"{label}: every non-final DATA frame carries non-empty payload"
+    (nonFinalData.all fun frame => frame.payload.size > 0)) && ok
+  ok := (← checkEqBytes s!"{label}: concatenated DATA payload bytes equal the constructed body"
+    body (responseDataBytes frames streamId)) && ok
+  pure ok
+
+/-- Before WINDOW_UPDATE releases credits, attested and generic zero-window arms must agree on
+their HEADERS frames, carry no DATA payload bytes, and write no END_STREAM frame. -/
+def checkZeroWindowBeforeParity (label : String) (attestedFrames genericFrames : Array Frame)
+    (streamId : UInt32) : IO Bool := do
+  let mut ok := true
+  ok := (← checkFramesEq
+    s!"{label}: before WINDOW_UPDATE attested and generic HEADERS frames are equal"
+    (responseHeaderFramesFor attestedFrames streamId)
+    (responseHeaderFramesFor genericFrames streamId)) && ok
+  ok := (← checkEqBytes
+    s!"{label}: before WINDOW_UPDATE attested and generic DATA payload bytes are equal"
+    (responseDataBytes attestedFrames streamId)
+    (responseDataBytes genericFrames streamId)) && ok
+  let attestedEnds :=
+    (responseFramesFor attestedFrames streamId).filter responseFrameHasEndStream
+  let genericEnds :=
+    (responseFramesFor genericFrames streamId).filter responseFrameHasEndStream
+  ok := (← checkTrue
+    s!"{label}: before WINDOW_UPDATE neither attested nor generic carries an END_STREAM frame"
+    (attestedEnds.isEmpty && genericEnds.isEmpty)) && ok
+  pure ok
+
+/-- Semantic parity between two response encodings of the same body: same HEADERS frames, same
+concatenated DATA payload bytes, END_STREAM only on the final DATA frame in both, and the same
+parsed status, regular fields, and body bytes. -/
+def checkResponseSemanticParity (label : String) (leftFrames rightFrames : Array Frame)
+    (streamId : UInt32) (leftResponse rightResponse : WireResponse) : IO Bool := do
+  let mut ok := true
+  ok := (← checkFramesEq s!"{label}: response HEADERS frames are equal"
+    (responseHeaderFramesFor leftFrames streamId)
+    (responseHeaderFramesFor rightFrames streamId)) && ok
+  ok := (← checkEqBytes s!"{label}: concatenated DATA payload bytes are equal"
+    (responseDataBytes leftFrames streamId)
+    (responseDataBytes rightFrames streamId)) && ok
+  ok := (← checkEndStreamOnlyOnFinalData s!"{label} left" leftFrames streamId) && ok
+  ok := (← checkEndStreamOnlyOnFinalData s!"{label} right" rightFrames streamId) && ok
+  ok := (← checkEq s!"{label}: parsed statuses are equal"
+    leftResponse.status rightResponse.status) && ok
+  ok := (← checkEq s!"{label}: parsed regular fields are equal"
+    leftResponse.fields rightResponse.fields) && ok
+  ok := (← checkEqBytes s!"{label}: parsed bodies are equal"
+    leftResponse.body rightResponse.body) && ok
+  pure ok
 
 def goAwayFramesOf (frames : Array Frame) : Array Frame :=
   frames.filter fun frame => frame.frameType == .goAway
@@ -3427,9 +3535,14 @@ def runAttestedInlineFlowControl : IO Bool := do
           genericOk := (← checkEqBytes
             s!"{armLabel} generic zero-window after WINDOW_UPDATE: parsed body equals the constructed fixture body"
             body200 observed.response.body) && genericOk
-          genericOk := (← checkFramesEq
-            s!"{armLabel} generic zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-            zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && genericOk
+          if options.inlineResponsePrefetch then
+            genericOk := (← checkFramesEq
+              s!"{armLabel} generic zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
+              zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && genericOk
+          else
+            genericOk := (← checkZeroWindowDualShape
+              s!"{armLabel} generic zero-window after WINDOW_UPDATE"
+              observed.frames 1 head body200) && genericOk
           genericOk := (← checkEq
             s!"{armLabel} generic zero-window: the source is opened exactly once"
             1 (countEntries observed.sourceLog "open")) && genericOk
@@ -3439,14 +3552,13 @@ def runAttestedInlineFlowControl : IO Bool := do
           match zeroRun.clientResult with
           | .error _ => pure ()
           | .ok zeroObserved => do
-              genericOk := (← checkFramesEq
-                s!"{armLabel} attested and generic zero-window: stream 1 frames are equal"
-                (streamFramesFor zeroObserved.frames 1)
-                (streamFramesFor observed.frames 1)) && genericOk
-              genericOk := (← checkFramesEq
-                s!"{armLabel} attested and generic zero-window: before WINDOW_UPDATE stream 1 frames are equal"
-                (streamFramesFor zeroObserved.beforeFrames 1)
-                (streamFramesFor observed.beforeFrames 1)) && genericOk
+              genericOk := (← checkResponseSemanticParity
+                s!"{armLabel} attested and generic zero-window"
+                zeroObserved.frames observed.frames 1
+                zeroObserved.response observed.response) && genericOk
+              genericOk := (← checkZeroWindowBeforeParity
+                s!"{armLabel} attested and generic zero-window"
+                zeroObserved.beforeFrames observed.beforeFrames 1) && genericOk
       ok := zeroOk && normalOk && genericOk && ok
     pure ok
   catch error =>
@@ -4602,9 +4714,9 @@ def runAttestedMailboxFlowControl : IO Bool := do
               ok := (← checkEqBytes
                 s!"{armLabel} generic zero-window after WINDOW_UPDATE: parsed body equals the constructed fixture body"
                 body200 observed.response.body) && ok
-              ok := (← checkFramesEq
-                s!"{armLabel} generic zero-window after WINDOW_UPDATE: stream 1 response frames equal the expected sequence"
-                zeroWindowExpectedFrames (streamFramesFor observed.frames 1)) && ok
+              ok := (← checkZeroWindowDualShape
+                s!"{armLabel} generic zero-window after WINDOW_UPDATE"
+                observed.frames 1 head body200) && ok
               ok := (← checkEq
                 s!"{armLabel} generic zero-window: the source is opened exactly once"
                 1 (countEntries observed.sourceLog "open")) && ok
@@ -4614,23 +4726,13 @@ def runAttestedMailboxFlowControl : IO Bool := do
               match zeroObs? with
               | none => pure ()
               | some zeroObserved => do
-                  ok := (← checkFramesEq
-                    s!"{armLabel} attested and generic zero-window: stream 1 frames are equal"
-                    (streamFramesFor zeroObserved.frames 1)
-                    (streamFramesFor observed.frames 1)) && ok
-                  ok := (← checkFramesEq
-                    s!"{armLabel} attested and generic zero-window: before WINDOW_UPDATE stream 1 frames are equal"
-                    (streamFramesFor zeroObserved.beforeFrames 1)
-                    (streamFramesFor observed.beforeFrames 1)) && ok
-                  ok := (← checkEq
-                    s!"{armLabel} attested and generic zero-window: parsed statuses are equal"
-                    zeroObserved.response.status observed.response.status) && ok
-                  ok := (← checkEq
-                    s!"{armLabel} attested and generic zero-window: parsed regular fields are equal"
-                    zeroObserved.response.fields observed.response.fields) && ok
-                  ok := (← checkEqBytes
-                    s!"{armLabel} attested and generic zero-window: parsed bodies are equal"
-                    zeroObserved.response.body observed.response.body) && ok
+                  ok := (← checkResponseSemanticParity
+                    s!"{armLabel} attested and generic zero-window"
+                    zeroObserved.frames observed.frames 1
+                    zeroObserved.response observed.response) && ok
+                  ok := (← checkZeroWindowBeforeParity
+                    s!"{armLabel} attested and generic zero-window"
+                    zeroObserved.beforeFrames observed.beforeFrames 1) && ok
     pure ok
   catch error =>
     reportFailure s!"{label}: the row completed without a setup or client failure"

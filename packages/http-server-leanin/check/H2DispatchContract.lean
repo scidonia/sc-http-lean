@@ -22,11 +22,18 @@
   3. One `POST` request carries a multi-piece body across several DATA frames under `.inline`.
   4. Under `.inline`, one handler raises before any response byte and a subsequent request on the
      same connection expects the fixed body.
+  5. One inline connection carries eight concurrent long-lived streaming responses whose sources
+     emit their first piece immediately and then wait on per-stream gates.
+  6. Under `.inline`, a stream whose response HEADERS and first non-final DATA have been written
+     and whose source is gated receives a peer RST_STREAM while the gate holds, with a sibling
+     stream on the same connection completing.
 
   Then:
   1. Each response has status 200, exactly one explicit `Content-Length` equal to the constructed
      body's octet length, and body bytes equal to the constructed fixed 200-byte body; the inline
-     and mailbox response bodies are byte-identical.
+     and mailbox response bodies are byte-identical. Every non-head-only fixed response uses the
+     uniform response frame sequence: HEADERS, one non-final DATA frame carrying the body octets,
+     then one empty final DATA frame carrying END_STREAM.
   2. Under `.inline`, stream 2's handler starts strictly after stream 1's handler returns
      (owner-lane serialization: the second handler does not start while the first is gated); under
      `.mailbox`, both handlers start while both gates hold. The serialization observable is the
@@ -36,17 +43,28 @@
   4. The failed stream's only wire frame is `RST_STREAM(INTERNAL_ERROR)` with no HEADERS or DATA
      for it, the callback observes exactly one stream-scoped failure with the handler's raised
      detail, and the subsequent request on the same connection completes with the fixed body.
+  5. Every one of the eight streams receives its response HEADERS and first non-final DATA while
+     all stream source gates are held, and each completes after its own gate is released while
+     the remaining gates stay held; all bodies, statuses, and headers match per-stream constructed
+     responses.
+  6. The sibling stream completes while the reset stream's source gate is still held, no further
+     response frames are written for the reset stream after reset and gate release, the source
+     pump stops without pulling past the in-flight reset-discarded pull, the sibling completes
+     with full status/headers/body, the connection stays usable, and a non-reset control
+     completes with the uniform frame sequence.
 
   Why: the public dispatch selection must preserve the route's response, body, serialization, and
   failure semantics across both selections, with `.inline` running the handler on the connection's
-  owner lane rather than through a per-stream mailbox. Mailbox bodyless `END_STREAM` heads use the
+  owner lane rather than through a per-stream mailbox while a streaming response body pump runs
+  off the owner lane so independent streams progress concurrently and a peer reset is observed
+  during a live gated response. Mailbox bodyless `END_STREAM` heads use the
   direct worker and constant `.end` reader with no per-stream mailbox channel, work item, pending
   queue, or drain, while bodyful streams keep the mailbox path; the bodyless mailbox rows drive that cursor,
   concurrency, early response, and exact crossing counts through the public loopback route and its
   documented stage diagnostic.
 
   Run from the repository root:
-    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-dispatch-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-dispatch-contract'
+    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-dispatch-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h2-dispatch-contract'
 -/
 import Http.H2
 import Http.Server
@@ -780,7 +798,8 @@ def bodylessExpectedHeadFrame (streamId : UInt32) (status : Nat) (headers : Arra
 
 def bodylessFixedResponseFrames (streamId : UInt32) : IO (Array Frame) := do
   let headers ← bodylessFixedHeaders
-  pure #[bodylessExpectedHeadFrame streamId 200 headers false, dataFrame streamId fixedBody true]
+  pure #[bodylessExpectedHeadFrame streamId 200 headers false,
+    dataFrame streamId fixedBody false, dataFrame streamId ByteArray.empty true]
 
 def bodylessPullBodyReads (reader : H2BodyReader) :
     LeanIn.Task.EAsync IO.Error (ByteArray × Array BodylessBodyRead) := do
@@ -865,7 +884,7 @@ def runBodylessD5Arm : IO Bool := do
         ((bodylessReadsFor observed.reads 1).getD #[])) && ok
       let expectedFrames ← bodylessFixedResponseFrames 1
       ok := (← checkFramesEq
-        "H2D5 bodyless-mailbox-cursor: stream 1 response frames equal the fixed head and final DATA sequence"
+        "H2D5 bodyless-mailbox-cursor: stream 1 response frames equal the fixed head, non-final body DATA, and empty final DATA sequence"
         expectedFrames (streamFramesFor observed.frames 1)) && ok
       if observed.responses.size == 2 then do
         ok := (← checkFixedResponse "H2D5 bodyless-mailbox-cursor stream 1"
@@ -888,7 +907,7 @@ def bodylessD5Child : IO Bool := do
     | "" => pure false
     | path => do
         let ok ← checkStageCounts
-          "H2D5 bodyless-mailbox-cursor: stage crossing counts for request=1" path 1 4 3
+          "H2D5 bodyless-mailbox-cursor: stage crossing counts for request=1" path 1 4 5
         removeStageDump path
         pure ok
   pure (armOk && stageOk)
@@ -946,7 +965,7 @@ def bodylessD6Child : IO Bool := do
     | "" => pure false
     | path => do
         let ok ← checkStageCounts
-          "H2D6 bodyless-mailbox-concurrency: stage crossing counts for request=1" path 1 4 3
+          "H2D6 bodyless-mailbox-concurrency: stage crossing counts for request=1" path 1 4 5
         removeStageDump path
         pure ok
   pure (armOk && stageOk)
@@ -1079,7 +1098,7 @@ def runBodylessD7Arm : IO Bool := do
         observed.responseEarly) && ok
       let expectedFrames ← bodylessFixedResponseFrames 1
       ok := (← checkFramesEq
-        "H2D7 bodyless-mailbox-early-response: stream 1 response frames equal the fixed head and final DATA sequence"
+        "H2D7 bodyless-mailbox-early-response: stream 1 response frames equal the fixed head, non-final body DATA, and empty final DATA sequence"
         expectedFrames (streamFramesFor observed.frames 1)) && ok
       match bodylessD7Find observed.registerAfter bodylessD7BodyRequest.streamId with
       | none => do
@@ -1112,7 +1131,7 @@ def bodylessD7Child : IO Bool := do
     | "" => pure false
     | path => do
         let ok ← checkStageCounts
-          "H2D7 bodyless-mailbox-early-response: stage crossing counts for request=1" path 1 4 3
+          "H2D7 bodyless-mailbox-early-response: stage crossing counts for request=1" path 1 4 5
         removeStageDump path
         pure ok
   pure (armOk && stageOk)
@@ -1170,11 +1189,11 @@ def runBodylessD8ArmA (dumpPath : String) : IO BodylessD8ArmResult := do
       let expected ← bodylessFixedResponseFrames 1
       let frames := streamFramesFor observed.frames 1
       ok := (← checkFramesEq
-        "H2D8 Arm A: response frames equal the fixed head and final DATA sequence"
+        "H2D8 Arm A: response frames equal the fixed head, non-final body DATA, and empty final DATA sequence"
         expected frames) && ok
       ok := (← checkFixedResponse "H2D8 Arm A" observed.response) && ok
       let stageOk ← checkStageCounts
-        "H2D8 Arm A: stage crossing counts for request=1" dumpPath 1 4 3
+        "H2D8 Arm A: stage crossing counts for request=1" dumpPath 1 4 5
       removeStageDump dumpPath
       pure { ok := ok && stageOk, frames := frames, response := observed.response }
 
@@ -1303,6 +1322,637 @@ def runStageChild (rowId : String) : IO Bool := do
         "the H2_STAGE_CHILD_ROW value names no bodyless row"
       pure false
 
+/-! ## H2D9 — inline concurrent long-lived streaming streams -/
+
+/-- A check-owned blocking gate for a scripted response source: the source's `next` is an `IO`
+action running on the route's blocking pool, so it waits on a mutex/condition; `Gate` signals
+when the source entered the wait so the client can observe the gated pull position. -/
+structure SourceIOGate where
+  state : Std.Mutex Bool
+  cv : Std.Condvar
+  entered : Gate
+
+def SourceIOGate.new : IO SourceIOGate := do
+  pure { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new,
+         entered := ← Gate.new }
+
+def SourceIOGate.release (gate : SourceIOGate) : IO Unit := do
+  gate.state.atomically do
+    set true
+    gate.cv.notifyAll
+
+def SourceIOGate.isReleased (gate : SourceIOGate) : IO Bool :=
+  gate.state.atomically do get
+
+def SourceIOGate.wait (gate : SourceIOGate) : IO Unit := do
+  Gate.release gate.entered
+  gate.state.atomicallyOnce gate.cv (pred := do pure (← get)) (k := pure ())
+
+inductive ScriptedResponseStep where
+  | piece (bytes : ByteArray)
+  | waitGate (gate : SourceIOGate)
+  | pieceAndRelease (bytes : ByteArray) (after : Gate)
+  | end
+
+def scriptedResponseReader (steps : List ScriptedResponseStep)
+    (log : IO.Ref (Array String)) : IO Http.BodyReader := do
+  let remaining ← IO.mkRef steps
+  let rec pull (current : List ScriptedResponseStep) :
+      IO (Http.BodyRead × List ScriptedResponseStep) := do
+    match current with
+    | [] => do
+        log.modify fun entries => entries.push "end"
+        pure (.end, [])
+    | step :: rest =>
+        match step with
+        | .piece bytes => do
+            log.modify fun entries => entries.push s!"piece:{bytes.size}"
+            pure (.piece bytes, rest)
+        | .pieceAndRelease bytes after => do
+            log.modify fun entries => entries.push s!"piece:{bytes.size}"
+            Gate.release after
+            pure (.piece bytes, rest)
+        | .waitGate gate => do
+            log.modify fun entries => entries.push "gate"
+            gate.wait
+            pull rest
+        | .end => do
+            log.modify fun entries => entries.push "end"
+            pure (.end, rest)
+  pure { next := do
+    let current ← remaining.get
+    let (result, rest) ← pull current
+    remaining.set rest
+    pure result }
+
+def scriptedResponseSource (length : Option Nat) (script : List ScriptedResponseStep)
+    (log : IO.Ref (Array String)) : Http.BodySource :=
+  { length := length,
+    openReader := do
+      log.modify fun entries => entries.push "open"
+      scriptedResponseReader script log }
+
+def responseWithSource (status : Nat) (contentLength : Nat) (source : Http.BodySource) :
+    IO Http.Server.Response := do
+  match Http.Header.of? "Content-Length" (toString contentLength) with
+  | .ok header =>
+      pure { status := { code := status }, headers := #[header], body := some source }
+  | .error error =>
+      throw (IO.userError s!"the check's Content-Length header is invalid: {reprStr error}")
+
+def dynamicBytes (size seed : Nat) : ByteArray :=
+  Id.run do
+    let mut out := ByteArray.empty
+    let mut i := 0
+    while i < size do
+      out := out.push ((seed + i) % 251 + 1).toUInt8
+      i := i + 1
+    return out
+
+def allSourceGatesHeld (gates : Array SourceIOGate) : IO Bool := do
+  let mut held := true
+  for gate in gates do
+    if ← SourceIOGate.isReleased gate then held := false
+  pure held
+
+def updateResponseBuilds (builds : Array (UInt32 × ResponseBuild)) (frame : Frame) :
+    Except String (Array (UInt32 × ResponseBuild)) := do
+  let mut found := false
+  let mut out : Array (UInt32 × ResponseBuild) := #[]
+  for entry in builds do
+    if entry.1 == frame.streamId then
+      found := true
+      let next ← feedFrameToResponse entry.2 frame
+      out := out.push (entry.1, next)
+    else
+      out := out.push entry
+  if !found then
+    throw s!"the server sent a frame for stream {frame.streamId}, which the row did not open"
+  return out
+
+structure ConcurrentStreamSpec where
+  streamId : UInt32
+  first : ByteArray
+  second : ByteArray
+  gate : SourceIOGate
+  response : Http.Server.Response
+
+def buildConcurrentStreams : IO (Array ConcurrentStreamSpec) := do
+  let streamIds : Array UInt32 := #[1, 3, 5, 7, 9, 11, 13, 15]
+  let mut specs : Array ConcurrentStreamSpec := #[]
+  let mut index := 0
+  for streamId in streamIds do
+    let first := dynamicBytes (16 + index) (11 + index * 7)
+    let second := dynamicBytes (8 + index) (23 + index * 5)
+    let total := first.size + second.size
+    let gate ← SourceIOGate.new
+    let log ← IO.mkRef (#[] : Array String)
+    let source := scriptedResponseSource (some total)
+      [.piece first, .waitGate gate, .piece second, .end] log
+    let response ← responseWithSource 200 total source
+    specs := specs.push
+      { streamId := streamId, first := first, second := second, gate := gate,
+        response := response }
+    index := index + 1
+  pure specs
+
+def concurrentStreamHandler (specs : Array ConcurrentStreamSpec)
+    (register : Std.Mutex SerializationRegisterState) :
+    HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    match specs.findSome? fun spec =>
+        if spec.streamId == request.streamId then some spec else none with
+    | none => throw (IO.userError s!"unexpected stream {request.streamId}")
+    | some spec => do
+        eio (recordHandlerEvent register (.started request.streamId))
+        eio (recordHandlerEvent register (.completed request.streamId))
+        pure spec.response
+
+structure ConcurrentStreamObservation where
+  streamId : UInt32
+  headObserved : Bool := false
+  firstDataObserved : Bool := false
+  firstDataPayload : Option ByteArray := none
+  firstDataEndStream : Option Bool := none
+  gatesHeldAtFirstData : Bool := false
+  completedOnOwnRelease : Bool := false
+
+structure ConcurrentObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  observations : Array ConcurrentStreamObservation
+  responses : Array WireResponse
+  frames : Array Frame
+  registerEvents : Array HandlerEvent
+
+partial def readConcurrentFirstData (peer : PeerClient)
+    (specs : Array ConcurrentStreamSpec) (gates : Array SourceIOGate)
+    (obsRef : IO.Ref (Array ConcurrentStreamObservation))
+    (buildsRef : IO.Ref (Array (UInt32 × ResponseBuild))) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let obs ← eio obsRef.get
+  if obs.all (fun item => item.firstDataObserved) then
+    pure ()
+  else do
+    let frame ← peer.nextFrame
+    let builds ← eio buildsRef.get
+    match updateResponseBuilds builds frame with
+    | .error message => throw (.userError message)
+    | .ok next => eio (buildsRef.set next)
+    match specs.findSome? fun spec =>
+        if spec.streamId == frame.streamId then some spec else none with
+    | none => readConcurrentFirstData peer specs gates obsRef buildsRef
+    | some _spec =>
+        let current ← eio obsRef.get
+        match current.findSome? fun item =>
+            if item.streamId == frame.streamId then some item else none with
+        | none => readConcurrentFirstData peer specs gates obsRef buildsRef
+        | some item =>
+            if frame.frameType == .headers && !item.headObserved then do
+              eio (obsRef.modify fun entries => entries.map fun entry =>
+                if entry.streamId == item.streamId then { entry with headObserved := true }
+                else entry)
+              readConcurrentFirstData peer specs gates obsRef buildsRef
+            else if frame.frameType == .data && !item.firstDataObserved then do
+              let held ← eio (allSourceGatesHeld gates)
+              let endStream :=
+                Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.endStream
+              let updated : ConcurrentStreamObservation :=
+                { streamId := item.streamId
+                  headObserved := item.headObserved
+                  firstDataObserved := true
+                  firstDataPayload := some frame.payload
+                  firstDataEndStream := some endStream
+                  gatesHeldAtFirstData := held
+                  completedOnOwnRelease := item.completedOnOwnRelease }
+              eio (obsRef.modify fun entries => entries.map fun entry =>
+                if entry.streamId == item.streamId then updated else entry)
+              readConcurrentFirstData peer specs gates obsRef buildsRef
+            else
+              readConcurrentFirstData peer specs gates obsRef buildsRef
+
+partial def readStreamToCompletion (peer : PeerClient) (streamId : UInt32)
+    (buildsRef : IO.Ref (Array (UInt32 × ResponseBuild))) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let builds ← eio buildsRef.get
+  match builds.findSome? fun entry =>
+      if entry.1 == streamId then some entry.2 else none with
+  | none => throw (.userError s!"missing response build for stream {streamId}")
+  | some build =>
+      if build.complete then
+        pure ()
+      else do
+        let frame ← peer.nextFrame
+        let builds ← eio buildsRef.get
+        match updateResponseBuilds builds frame with
+        | .error message => throw (.userError message)
+        | .ok next => eio (buildsRef.set next)
+        readStreamToCompletion peer streamId buildsRef
+
+def responsesFromBuilds (builds : Array (UInt32 × ResponseBuild)) : Array WireResponse :=
+  builds.map fun entry =>
+    { status := entry.2.status, fields := entry.2.fields, body := entry.2.body,
+      trailers := entry.2.trailers }
+
+def concurrentClient (specs : Array ConcurrentStreamSpec)
+    (register : Std.Mutex SerializationRegisterState) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ConcurrentObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  let gates := specs.map fun spec => spec.gate
+  let initialObservations : Array ConcurrentStreamObservation :=
+    specs.map fun spec => { streamId := spec.streamId }
+  let obsRef ← eio (IO.mkRef initialObservations)
+  let buildsRef ← eio (IO.mkRef
+    (specs.map fun spec => (spec.streamId, ({} : ResponseBuild))))
+  for spec in specs do
+    let request : RequestSpec :=
+      { streamId := spec.streamId, method := "GET", scheme := "http",
+        authority := "h2.dispatch", path := s!"/stream/{spec.streamId}" }
+    peer.sendFrames #[request.frame true]
+  readConcurrentFirstData peer specs gates obsRef buildsRef
+  let mut index := 0
+  while index < specs.size do
+    match specs[index]? with
+    | none => pure ()
+    | some spec => do
+        eio (SourceIOGate.release spec.gate)
+        readStreamToCompletion peer spec.streamId buildsRef
+        let mut laterGatesHeld := true
+        for laterIndex in [index + 1:specs.size] do
+          match specs[laterIndex]? with
+          | some laterSpec =>
+              if ← eio (SourceIOGate.isReleased laterSpec.gate) then
+                laterGatesHeld := false
+          | none => pure ()
+        eio (obsRef.modify fun entries => entries.map fun entry =>
+          if entry.streamId == spec.streamId then
+            { entry with completedOnOwnRelease := laterGatesHeld }
+          else entry)
+    index := index + 1
+  let observations ← eio obsRef.get
+  let builds ← eio buildsRef.get
+  let frames ← eio peer.log.get
+  let registerEvents ← eio (snapshotHandlerEvents register)
+  try PeerClient.close peer catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         observations := observations, responses := responsesFromBuilds builds,
+         frames := frames, registerEvents := registerEvents }
+
+def runInlineConcurrentStreaming : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .inline }
+  let specs ← buildConcurrentStreams
+  let register ← Std.Mutex.new ({} : SerializationRegisterState)
+  let _watchdog ← IO.asTask do
+    IO.sleep 10000
+    for spec in specs do
+      SourceIOGate.release spec.gate
+  match ← withH2Route 1 (concurrentStreamHandler specs register) options
+      (concurrentClient specs register) with
+  | .error error => do
+      reportFailure "H2D9 inline-concurrent-streaming: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        "H2D9 inline-concurrent-streaming: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        "H2D9 inline-concurrent-streaming: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      let streamIds := specs.map fun spec => spec.streamId
+      let startedIds := observed.registerEvents.filterMap fun event =>
+        match event with
+        | .started streamId => some streamId
+        | .completed _ => none
+      let completedIds := observed.registerEvents.filterMap fun event =>
+        match event with
+        | .started _ => none
+        | .completed streamId => some streamId
+      ok := (← checkEq
+        "H2D9 inline-concurrent-streaming: every stream's handler started"
+        (streamIds.qsort (· < ·)) (startedIds.qsort (· < ·))) && ok
+      ok := (← checkEq
+        "H2D9 inline-concurrent-streaming: every stream's handler completed"
+        (streamIds.qsort (· < ·)) (completedIds.qsort (· < ·))) && ok
+      for index in [:specs.size] do
+        match specs[index]?, observed.responses[index]? with
+        | some spec, some response => do
+            let label := s!"H2D9 inline-concurrent-streaming stream {spec.streamId}"
+            match observed.observations.findSome? fun item =>
+                if item.streamId == spec.streamId then some item else none with
+            | none => do
+                reportFailure s!"{label}: the stream observation is present"
+                  "no observation recorded for the stream"
+                ok := false
+            | some item => do
+                ok := (← checkTrue s!"{label}: response HEADERS observed" item.headObserved) && ok
+                ok := (← checkTrue s!"{label}: first DATA observed" item.firstDataObserved) && ok
+                ok := (← checkTrue s!"{label}: first DATA payload is recorded"
+                  item.firstDataPayload.isSome) && ok
+                ok := (← checkEqBytes s!"{label}: first DATA carries the stream's first piece"
+                  spec.first (item.firstDataPayload.getD ByteArray.empty)) && ok
+                ok := (← checkEq s!"{label}: first DATA is non-final (END_STREAM unset)"
+                  (some false) item.firstDataEndStream) && ok
+                ok := (← checkTrue
+                  s!"{label}: first DATA arrives while all stream source gates are still held"
+                  item.gatesHeldAtFirstData) && ok
+                ok := (← checkTrue
+                  s!"{label}: stream completes after its own gate release while later gates are held"
+                  item.completedOnOwnRelease) && ok
+                let total := spec.first.size + spec.second.size
+                ok := (← checkStatus s!"{label}: status 200" 200 response) && ok
+                ok := (← checkEq s!"{label}: Content-Length names the stream's constructed body length"
+                  #[("content-length", toString total)] (contentLengthFields response)) && ok
+                ok := (← checkEqBytes s!"{label}: response body equals the stream's constructed pieces"
+                  (spec.first ++ spec.second) response.body) && ok
+        | _, _ => do
+            reportFailure
+              s!"H2D9 inline-concurrent-streaming: stream spec and response {index} are present"
+              "the concurrent stream list and response list have fewer entries than expected"
+            ok := false
+      pure ok
+
+/-! ## H2D10 — inline reset during a live gated response -/
+
+def resetStream1Request : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/live" }
+
+def resetSiblingRequest : RequestSpec :=
+  { streamId := 3, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/sibling" }
+
+def resetFollowupRequest : RequestSpec :=
+  { streamId := 5, method := "GET", scheme := "http", authority := "h2.dispatch",
+    path := "/after-reset" }
+
+structure ResetDuringObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  stream1FirstData : Option Frame
+  gateHeldAtFirstData : Bool
+  stream1FramesAtReset : Array Frame
+  siblingResponse : WireResponse
+  siblingGateHeldAtCompletion : Bool
+  followupResponse : WireResponse
+  stream1FramesFinal : Array Frame
+  sourceLog : Array String
+
+partial def readUntilStreamComplete (peer : PeerClient) (streamId : UInt32)
+    (buildRef : IO.Ref ResponseBuild) : LeanIn.Task.EAsync IO.Error Unit := do
+  let build ← eio buildRef.get
+  if build.complete then
+    pure ()
+  else do
+    let frame ← peer.nextFrame
+    if frame.streamId == streamId then
+      match feedFrameToResponse build frame with
+      | .error message => throw (.userError message)
+      | .ok next => eio (buildRef.set next)
+    readUntilStreamComplete peer streamId buildRef
+
+def resetDuringResponseClient (gate1 : SourceIOGate) (doneSignal : Gate)
+    (log : IO.Ref (Array String)) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ResetDuringObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[resetStream1Request.frame true]
+  let mut headSeen := false
+  let mut firstData : Option Frame := none
+  while firstData.isNone do
+    let frame ← peer.nextFrame
+    if frame.streamId == resetStream1Request.streamId then
+      if frame.frameType == .headers then
+        headSeen := true
+      else if frame.frameType == .data && headSeen then
+        firstData := some frame
+  let gateHeldAtFirstData := !(← eio (SourceIOGate.isReleased gate1))
+  let _ ← Gate.wait gate1.entered
+  peer.sendFrames #[rstStreamFrame resetStream1Request.streamId 8,
+    resetSiblingRequest.frame true]
+  let siblingBuildRef ← eio (IO.mkRef ({} : ResponseBuild))
+  readUntilStreamComplete peer resetSiblingRequest.streamId siblingBuildRef
+  let siblingBuild ← eio siblingBuildRef.get
+  let siblingResponse : WireResponse :=
+    { status := siblingBuild.status, fields := siblingBuild.fields, body := siblingBuild.body,
+      trailers := siblingBuild.trailers }
+  let siblingGateHeldAtCompletion := !(← eio (SourceIOGate.isReleased gate1))
+  let framesSoFar ← eio peer.log.get
+  let stream1FramesAtReset := streamFramesFor framesSoFar resetStream1Request.streamId
+  eio (SourceIOGate.release gate1)
+  let _ ← Gate.wait doneSignal
+  peer.sendFrames #[resetFollowupRequest.frame true]
+  let followupBuildRef ← eio (IO.mkRef ({} : ResponseBuild))
+  readUntilStreamComplete peer resetFollowupRequest.streamId followupBuildRef
+  let followupBuild ← eio followupBuildRef.get
+  let followupResponse : WireResponse :=
+    { status := followupBuild.status, fields := followupBuild.fields, body := followupBuild.body,
+      trailers := followupBuild.trailers }
+  let allFrames ← eio peer.log.get
+  let stream1FramesFinal := streamFramesFor allFrames resetStream1Request.streamId
+  let sourceLog ← eio log.get
+  try PeerClient.close peer catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         stream1FirstData := firstData, gateHeldAtFirstData := gateHeldAtFirstData,
+         stream1FramesAtReset := stream1FramesAtReset, siblingResponse := siblingResponse,
+         siblingGateHeldAtCompletion := siblingGateHeldAtCompletion,
+         followupResponse := followupResponse, stream1FramesFinal := stream1FramesFinal,
+         sourceLog := sourceLog }
+
+def resetResponseHandler (stream1Response siblingResponse followupResponse :
+    Http.Server.Response) : HttpServerLeanin.H2StreamingHandler Unit :=
+  fun _ request => do
+    if request.streamId == resetStream1Request.streamId then
+      pure stream1Response
+    else if request.streamId == resetSiblingRequest.streamId then
+      pure siblingResponse
+    else if request.streamId == resetFollowupRequest.streamId then
+      pure followupResponse
+    else
+      throw (IO.userError s!"unexpected stream {request.streamId}")
+
+def runInlineResetDuringLiveResponse : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .inline }
+  let p1 := dynamicBytes 24 31
+  let q1 := dynamicBytes 12 47
+  let q2 := dynamicBytes 10 59
+  let total1 := p1.size + q1.size + q2.size
+  let gate1 ← SourceIOGate.new
+  let doneSignal ← Gate.new
+  let log ← IO.mkRef (#[] : Array String)
+  let source1 := scriptedResponseSource (some total1)
+    [.piece p1, .waitGate gate1, .pieceAndRelease q1 doneSignal, .piece q2, .end] log
+  let stream1Response ← responseWithSource 200 total1 source1
+  let siblingFirst := dynamicBytes 32 71
+  let siblingSecond := dynamicBytes 16 83
+  let siblingTotal := siblingFirst.size + siblingSecond.size
+  let siblingLog ← IO.mkRef (#[] : Array String)
+  let siblingSource := scriptedResponseSource (some siblingTotal)
+    [.piece siblingFirst, .piece siblingSecond, .end] siblingLog
+  let siblingResponse ← responseWithSource 200 siblingTotal siblingSource
+  let followupResponse ← fixedResponse
+  let _watchdog ← IO.asTask do
+    IO.sleep 10000
+    SourceIOGate.release gate1
+  match ← withH2Route 1
+      (resetResponseHandler stream1Response siblingResponse followupResponse) options
+      (resetDuringResponseClient gate1 doneSignal log) with
+  | .error error => do
+      reportFailure "H2D10 inline-reset-during-live-response: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        "H2D10 inline-reset-during-live-response: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        "H2D10 inline-reset-during-live-response: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      match observed.stream1FirstData with
+      | none => do
+          reportFailure
+            "H2D10 inline-reset-during-live-response: stream 1 writes HEADERS and a first DATA frame"
+            "no first DATA frame for stream 1 was observed"
+          ok := false
+      | some firstData =>
+          ok := (← checkFramesEq
+            "H2D10 inline-reset-during-live-response: stream 1's first DATA carries the first piece and is non-final"
+            #[dataFrame 1 p1 false] #[firstData]) && ok
+      ok := (← checkTrue
+        "H2D10 inline-reset-during-live-response: stream 1's first DATA arrives while its source gate is still held"
+        observed.gateHeldAtFirstData) && ok
+      let headers1 ← match Http.Header.of? "Content-Length" (toString total1) with
+        | .ok header => pure #[header]
+        | .error error => throw (IO.userError s!"invalid header: {reprStr error}")
+      let expectedAtReset : Array Frame :=
+        #[bodylessExpectedHeadFrame 1 200 headers1 false, dataFrame 1 p1 false]
+      ok := (← checkFramesEq
+        "H2D10 inline-reset-during-live-response: at reset observation stream 1 has only HEADERS and its first non-final DATA"
+        expectedAtReset observed.stream1FramesAtReset) && ok
+      ok := (← checkTrue
+        "H2D10 inline-reset-during-live-response: the sibling stream completes while stream 1's source gate is still held"
+        observed.siblingGateHeldAtCompletion) && ok
+      ok := (← checkStatus "H2D10 inline-reset-during-live-response: sibling status 200"
+        200 observed.siblingResponse) && ok
+      ok := (← checkEq
+        "H2D10 inline-reset-during-live-response: sibling Content-Length names its constructed body"
+        #[("content-length", toString siblingTotal)]
+        (contentLengthFields observed.siblingResponse)) && ok
+      ok := (← checkEqBytes
+        "H2D10 inline-reset-during-live-response: sibling body equals its constructed pieces"
+        (siblingFirst ++ siblingSecond) observed.siblingResponse.body) && ok
+      ok := (← checkFramesEq
+        "H2D10 inline-reset-during-live-response: no further response frames are written for stream 1 after reset and gate release"
+        observed.stream1FramesAtReset observed.stream1FramesFinal) && ok
+      let expectedLog : Array String :=
+        #["open", s!"piece:{p1.size}", "gate", s!"piece:{q1.size}"]
+      ok := (← checkEq
+        "H2D10 inline-reset-during-live-response: the source opened, pulled piece 1, gated, and stopped after the in-flight reset-discarded pull"
+        expectedLog observed.sourceLog) && ok
+      ok := (← checkFixedResponse
+        "H2D10 inline-reset-during-live-response: follow-up stream 5 completes on the same connection"
+        observed.followupResponse) && ok
+      pure ok
+
+structure ResetControlObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  gateHeldAtFirstData : Bool
+  response : WireResponse
+  frames : Array Frame
+
+def resetControlClient (gate : SourceIOGate) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ResetControlObservations := do
+  let peer ← PeerClient.connect port
+  peer.sendHandshake Http.H2.clientSettings
+  let firstFrame ← peer.nextFrame
+  let secondFrame ← peer.nextFrame
+  peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
+  peer.sendFrames #[resetStream1Request.frame true]
+  let buildRef ← eio (IO.mkRef ({} : ResponseBuild))
+  let mut headSeen := false
+  let mut firstDataSeen := false
+  while !firstDataSeen do
+    let frame ← peer.nextFrame
+    if frame.streamId == resetStream1Request.streamId then do
+      let build ← eio buildRef.get
+      match feedFrameToResponse build frame with
+      | .error message => throw (.userError message)
+      | .ok next => eio (buildRef.set next)
+      if frame.frameType == .headers then
+        headSeen := true
+      else if frame.frameType == .data && headSeen then
+        firstDataSeen := true
+  let gateHeldAtFirstData := !(← eio (SourceIOGate.isReleased gate))
+  eio (SourceIOGate.release gate)
+  readUntilStreamComplete peer resetStream1Request.streamId buildRef
+  let build ← eio buildRef.get
+  let response : WireResponse :=
+    { status := build.status, fields := build.fields, body := build.body,
+      trailers := build.trailers }
+  let frames ← eio peer.log.get
+  try PeerClient.close peer catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame,
+         gateHeldAtFirstData := gateHeldAtFirstData, response := response,
+         frames := frames }
+
+def runInlineResetControl : IO Bool := do
+  let options : HttpServerLeanin.H2Options := { dispatch := .inline }
+  let p1 := dynamicBytes 20 37
+  let q1 := dynamicBytes 14 53
+  let total := p1.size + q1.size
+  let gate ← SourceIOGate.new
+  let log ← IO.mkRef (#[] : Array String)
+  let source := scriptedResponseSource (some total)
+    [.piece p1, .waitGate gate, .piece q1, .end] log
+  let response ← responseWithSource 200 total source
+  let _watchdog ← IO.asTask do
+    IO.sleep 10000
+    SourceIOGate.release gate
+  let handler : HttpServerLeanin.H2StreamingHandler Unit :=
+    fun _ _ => pure response
+  match ← withH2Route 1 handler options (resetControlClient gate) with
+  | .error error => do
+      reportFailure "H2D10 reset-control: the route serves the loopback peer"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkServerSettingsFrame
+        "H2D10 reset-control: the server's SETTINGS frame carries exactly the advertised settings"
+        options observed.firstFrame) && ok
+      ok := (← checkSettingsAckFrame
+        "H2D10 reset-control: the server acknowledges the client's SETTINGS"
+        observed.secondFrame) && ok
+      ok := (← checkTrue
+        "H2D10 reset-control: first DATA arrives while the source gate is still held"
+        observed.gateHeldAtFirstData) && ok
+      ok := (← checkStatus "H2D10 reset-control: status 200" 200 observed.response) && ok
+      ok := (← checkEq
+        "H2D10 reset-control: Content-Length names the constructed body"
+        #[("content-length", toString total)] (contentLengthFields observed.response)) && ok
+      ok := (← checkEqBytes "H2D10 reset-control: body equals the constructed pieces"
+        (p1 ++ q1) observed.response.body) && ok
+      let headers ← match Http.Header.of? "Content-Length" (toString total) with
+        | .ok header => pure #[header]
+        | .error error => throw (IO.userError s!"invalid header: {reprStr error}")
+      let expected : Array Frame :=
+        #[bodylessExpectedHeadFrame 1 200 headers false,
+          dataFrame 1 p1 false, dataFrame 1 q1 false, dataFrame 1 ByteArray.empty true]
+      ok := (← checkFramesEq
+        "H2D10 reset-control: response frames equal HEADERS, non-final pieces, and empty final DATA"
+        expected (streamFramesFor observed.frames 1)) && ok
+      pure ok
+
 /-! ## Contract run -/
 
 def run : IO Bool := do
@@ -1315,9 +1965,12 @@ def run : IO Bool := do
   let bodylessConcurrency ← runBodylessD6
   let bodylessEarly ← runBodylessD7
   let bodylessCrossings ← runBodylessD8
+  let inlineConcurrent ← runInlineConcurrentStreaming
+  let inlineReset ← runInlineResetDuringLiveResponse
+  let inlineResetControl ← runInlineResetControl
   pure (sameFixedBody && serializationMailbox && serializationInline && bufferedBody
     && inlineFailure && bodylessCursor && bodylessConcurrency && bodylessEarly
-    && bodylessCrossings)
+    && bodylessCrossings && inlineConcurrent && inlineReset && inlineResetControl)
 
 end H2DispatchContract
 

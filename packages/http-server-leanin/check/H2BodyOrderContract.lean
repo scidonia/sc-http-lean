@@ -527,9 +527,10 @@ def runBodylessB1Arm : IO Bool := do
         bodylessBody observed.responseBodyless.body) && ok
       let expectedBodylessFrames : Array Frame :=
         #[bodylessExpectedHeadFrame bodylessRequest.streamId 200 #[] false,
-          dataFrame bodylessRequest.streamId bodylessBody true]
+          dataFrame bodylessRequest.streamId bodylessBody false,
+          dataFrame bodylessRequest.streamId ByteArray.empty true]
       ok := (← bodylessCheckFramesEq
-        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyless response frames equal the head and final DATA sequence"
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyless response frames equal the head, non-final body DATA, and empty final DATA sequence"
         expectedBodylessFrames
         (bodylessResponseFramesFor observed.frames bodylessRequest.streamId)) && ok
       ok := (← checkStatus
@@ -540,9 +541,10 @@ def runBodylessB1Arm : IO Bool := do
         bodylessMixedBody observed.responseMixed.body) && ok
       let expectedMixedFrames : Array Frame :=
         #[bodylessExpectedHeadFrame bodylessMixedRequest.streamId 200 #[] false,
-          dataFrame bodylessMixedRequest.streamId bodylessMixedBody true]
+          dataFrame bodylessMixedRequest.streamId bodylessMixedBody false,
+          dataFrame bodylessMixedRequest.streamId ByteArray.empty true]
       ok := (← bodylessCheckFramesEq
-        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyful response frames equal the head and final DATA sequence"
+        "H2B1 mixed-bodyless-bodyful-order-trailers: bodyful response frames equal the head, non-final body DATA, and empty final DATA sequence"
         expectedMixedFrames
         (bodylessResponseFramesFor observed.frames bodylessMixedRequest.streamId)) && ok
       pure ok
@@ -557,7 +559,7 @@ def bodylessB1Child : IO Bool := do
     | "" => pure false
     | path => do
         let ok ← checkStageCounts
-          "H2B1 mixed-bodyless-bodyful-order-trailers: stage crossing counts for request=1" path 1 4 3
+          "H2B1 mixed-bodyless-bodyful-order-trailers: stage crossing counts for request=1" path 1 4 5
         removeStageDump path
         pure ok
   pure (armOk && stageOk)
