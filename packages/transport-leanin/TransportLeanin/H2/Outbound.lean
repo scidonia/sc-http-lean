@@ -2403,6 +2403,8 @@ def sessionTransport (session : Session) : Http.Session.Transport Error where
             | some queue => pure (.ok (rawStreamOfSubscription handle queue))
             | none => throw (IO.userError
                 "TransportLeanin.H2.Outbound: openSubscription built no delivery queue")
+    | .streaming =>
+        pure (.error (.refusal (.unsupportedKind .streaming)))
 
 /-! ## Connect -/
 

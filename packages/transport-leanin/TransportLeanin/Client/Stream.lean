@@ -186,6 +186,8 @@ private def rawNext? (binding : OwnerBinding) (backend : RawHandleBackend) :
           | .ok none => pure (.ok none)
           | .ok (some bytes) => pure (.ok (some (.message bytes)))
           | .error err => pure (.error (.stream (.transport err)))
+      | .streaming =>
+          pure (.error (.refusal (.unsupportedKind .streaming)))
 
 private def rawAwait (binding : OwnerBinding) (backend : RawHandleBackend) :
     LeanIn.Task.Async
@@ -459,6 +461,10 @@ private def policyNext? (binding : OwnerBinding) (pb : PolicyHandleBackend) :
               | .piece (.data data) => data.size
               | .piece (.trailers _) => 0
               | .message payload => payload.size
+              | .head _ => 0
+              | .data data => data.size
+              | .trailers _ => 0
+              | .end => 0
             let limit := pb.options.maxBodyBytes.getD pb.baseLimit
             let updated ← LeanIn.Task.Async.ofIO
               (α := Except Http.Session.StreamRefusal Http.Session.StreamEvent)

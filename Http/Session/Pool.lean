@@ -2868,8 +2868,9 @@ private def openCarrierDuplexRaw (pool : Pool Connection Error) (key : Key)
 owner keying, coalesced lazy connection open, idle/GOAWAY/transport-loss lifecycle, and an
 owner-bound handle that re-observes the owner lane at every operation. `.awaitOnly` serves the
 existing multiplex admission queue; `.duplex`/`.subscription` use the multiplexer's policy stream
-capability when present, else `.duplex` uses the carrier's `exchangeStream`; unsupported kinds are
-refused typed before any acquire. -/
+capability when present, else `.duplex` uses the carrier's `exchangeStream`; `.streaming` is
+refused typed with `.unsupportedKind` before any acquire until the carrier-stream incremental
+path serves it; unsupported kinds are refused typed before any acquire. -/
 def openStreamRaw (pool : Pool Connection Error) (request : Request)
     (kind : StreamKind := .awaitOnly) :
     IO (Except (StreamPolicyFailure Error) (RawStream Error)) := do
@@ -2911,6 +2912,8 @@ def openStreamRaw (pool : Pool Connection Error) (request : Request)
                     | some _ => pool.openMuxPolicyRaw multiplex key request .subscription
                     | none => pure (.error (.refusal (.unsupportedKind .subscription)))
                 | none => pure (.error (.refusal (.unsupportedKind .subscription)))
+            | .streaming =>
+                pure (.error (.refusal (.unsupportedKind .streaming)))
           match ← opened with
           | .error failure => pure (.error failure)
           | .ok raw => pure (.ok (pool.guardRawStream guard raw))

@@ -221,12 +221,20 @@ def describeEvent? : Option Http.Session.StreamEvent → String
   | some (.piece (.data bytes)) => s!"piece.data {repr bytes.toList}"
   | some (.piece (.trailers headers)) => s!"piece.trailers ({headers.size} fields)"
   | some (.message payload) => s!"message {repr payload.toList}"
+  | some (.head response) => s!"head status={response.status.code}"
+  | some (.data bytes) => s!"data {repr bytes.toList}"
+  | some (.trailers fields) => s!"trailers ({fields.size} fields)"
+  | some .end => "end"
 
 def streamEventEq (a b : Http.Session.StreamEvent) : Bool :=
   match a, b with
   | .piece (.data x), .piece (.data y) => bytesEq x y
   | .piece (.trailers x), .piece (.trailers y) => x.toList == y.toList
   | .message x, .message y => bytesEq x y
+  | .head x, .head y => x == y
+  | .data x, .data y => bytesEq x y
+  | .trailers x, .trailers y => x.toList == y.toList
+  | .end, .end => true
   | _, _ => false
 
 def checkNextOkNone (failures : IO.Ref (Array String)) (label : String)
@@ -1705,6 +1713,7 @@ def makeMultiplex (poolEvents : PoolEvents)
             | .awaitOnly => "awaitOnly"
             | .duplex => "duplex"
             | .subscription => "subscription"
+            | .streaming => "streaming"
           poolEvents.log s!"openPolicyStream:{connection}:{kindName}:{request.url.path}"
           openPolicy connection request kind)
       | none => none }
@@ -3835,6 +3844,22 @@ def loopbackDuplexUnifiedPolicyRow (executor : LoopbackExecutor)
                           | .ok (some (.message payload)) => do
                               fail failures
                                 s!"duplex unified policy: next? delivered unexpected message {repr payload.toList}"
+                              go := false
+                          | .ok (some (.head response)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected head status {response.status.code}"
+                              go := false
+                          | .ok (some (.data payload)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected data {repr payload.toList}"
+                              go := false
+                          | .ok (some (.trailers fields)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected trailers ({fields.size} fields)"
+                              go := false
+                          | .ok (some .end) => do
+                              fail failures
+                                "duplex unified policy: next? delivered unexpected end"
                               go := false
                           | .error failure => do
                               fail failures

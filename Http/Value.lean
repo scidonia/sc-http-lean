@@ -743,6 +743,9 @@ structure Response where
   status : Status
   headers : Array Header := #[]
   body : ByteArray := .empty
+  /-- Trailing header fields the peer sent after the body, in wire order. Empty when the
+  response carried no trailers. -/
+  trailers : Array Header := #[]
 
 /-- The head of a response whose body is delivered incrementally. The body bytes and trailing
 fields follow as separate `StreamPiece` values, so the head is available before the body. -/
