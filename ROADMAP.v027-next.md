@@ -95,6 +95,14 @@ counts.
   option-4 scope ruling is deferred to a follow-up after this release. Strict lock-free
   acceptance applies to H1 streaming/pinned-buffered/dispatch-inline and H2 inline/dispatch-inline
   only.
+- **Client-gap fixes and matched-client matrix (revision 9).** The client-gap spike confirmed
+  two client bugs: the H2 stream-handle table grows monotonically and copies quadratically
+  (#222, `C1`) and H1 response heads are parsed three times with List/Char rescans (#223,
+  `C2`); the client-scaling driver also has O(n^2) latency-sample storage/profile-concurrency
+  and window-definition artifacts (#224, `B3`) alongside the matched-client matrix (#221).
+  `C3` covers the remaining client owner-lane/runtime overhead and LeanIn client-I/O asks.
+  `L300` waits for LeanIn v0.29.3 #300 (no-controls owner-lane receive/settlement) and
+  `H1P`/`H2A`/`V` depend on it; `C3` depends on `C1`/`C2`; `B3` depends on `B2`.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -728,6 +736,7 @@ counts.
         "L29",
         "L295",
         "L297",
+        "L300",
         "E1"
       ],
       "ownedPaths": [
@@ -832,6 +841,7 @@ counts.
         "L29",
         "L295",
         "L297",
+        "L300",
         "H2R",
         "H2C"
       ],
@@ -892,6 +902,160 @@ counts.
       "commit": "bench: include leanin-core in native client harness manifests"
     },
     {
+      "id": "L300",
+      "title": "Wait for and pin LeanIn v0.29.3 no-controls owner-lane receive/settlement patch",
+      "outcome": "Prerequisite: LeanIn v0.29.3 publishes patch-class #300 adding the no-controls owner-lane eager receive/settlement fast path (removing per-request OwnerStop/Leaf.watchCancel/Task.Cancel.new/ProcessWaits.register/pinnedTaken with typed stop/deadline/cancel/close fallback; no public API/semantic change unless escalated). Pins v0.29.3 across all LeanIn surfaces with rev read-back and unchanged sc_tls; audits direct recvWithPinned and compiled route.awaitOp paths and records retained #298 residuals; updates current-pin docs/comments/shapes preserving historical rows; runs focused lock/stop/cancel contracts, standard full gate, and #217/idle-peer EOF checks. If the accepted shape requires a public API/semantic change, stops and updates the roadmap to target the next release.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md",
+        "bench/lakefile.lean",
+        "bench/contracts/h1-verification-shape.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Patch pin after L297; overlaps pin manifests and current-pin docs with L297/H1P/H2A/V; preserve historical rows/annotations and reconcile at replay.",
+      "evidence": [
+        "LeanIn v0.29.3 tag pinned with materialized rev read-back across all manifests; sc_tls unchanged; #300 no-controls receive/settlement path audited and retained #298 residuals recorded",
+        "focused lock/stop/cancel/receive contracts, standard full gate, #217/idle-peer EOF, and current-pin docs/shape contracts green on final bytes"
+      ],
+      "commit": "deps: pin LeanIn v0.29.3 and verify no-controls owner-lane fast path"
+    },
+    {
+      "id": "C1",
+      "title": "H2 client bounded stream-handle lifecycle and long-run regression (#222)",
+      "outcome": "H2 client uses a bounded active-stream table and generation-safe handle-id allocator with entries cleared/reclaimed on normal completion, error, cancel, GOAWAY/connection loss, close, and handle release across runBufferedRequest, openRequest, streaming/upload/duplex/subscription paths; no monotonic streams-array growth/copy; long-run steady-state Ir/req and RSS stay flat; handle-reuse/cancel/GOAWAY/close contracts and a long-run regression are green; closes #222.",
+      "dependsOn": [
+        "H2C"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Client.lean",
+        "packages/transport-leanin/TransportLeanin/Client/",
+        "packages/transport-leanin/check/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Edits H2 client state and check contracts; C3 follows on shared client paths by dependency order; preserve stream/cancel/close/GOAWAY semantics and existing contracts.",
+      "evidence": [
+        "long-run steady-state H2 client throughput/Ir/RSS regression shows bounded handle table and no quadratic array copy across buffered and openStream paths",
+        "handle-reuse/cancel/GOAWAY/close/stream-handle-release contracts and existing client suites green; reference/client paired evidence recorded"
+      ],
+      "commit": "transport-leanin: bound H2 client stream handle table"
+    },
+    {
+      "id": "C2",
+      "title": "H1 client single-pass byte-oriented response-head parsing (#223)",
+      "outcome": "H1 client response-head processing parses the head once (or uses a conservative equivalent with full error parity), replaces repeated findHeadEnd/splitCrlf/hasBareLf/isCrlfAt rescans and ByteArray.toList/String.ofList conversions with a single-pass byte-oriented parser using byte validators/String.ofByteArray, preserves 1xx/101/malformed/incomplete/split-read error precedence, and records Ir/req/allocation/throughput evidence; closes #223.",
+      "dependsOn": [
+        "H1C",
+        "C1"
+      ],
+      "ownedPaths": [
+        "Http/Engine.lean",
+        "Http/Wire/Body.lean",
+        "Http/H1.lean",
+        "Http/Value.lean",
+        "tests/engine/",
+        "tests/client/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "Reuses H1C byte/ASCII helpers; touches Http client response parsing and engine/client tests; C3 follows on client runtime by dependency order.",
+      "evidence": [
+        "one authoritative response-head parse per response or contract-equivalent gate; existing engine/client/H1 response-head error parity and split-read/1xx/101/malformed contracts green",
+        "Ir/req, allocation, and paired throughput rows recorded; no protocol/error precedence regression"
+      ],
+      "commit": "http: parse H1 client response heads once with byte-oriented scans"
+    },
+    {
+      "id": "C3",
+      "title": "Client owner-lane/runtime overhead reduction and client I/O fast paths",
+      "outcome": "H1Pool/H2Connection/Facade/Backend/Runtime client paths remove avoidable per-request fresh Stop/Join/Cancel/runPinnedOn wrappers, cache origin/backend/checkUsable work, and adopt available LeanIn v0.29 owner-lane/no-controls/direct receive-send primitives where applicable; long-run/paired client Ir/throughput rows are recorded; remaining LeanIn asks (general zero-allocation Pinned.liftIO, direct owner-lane client I/O, OwnerToken/mark_mt) are documented and reported; client contracts and full gate stay green.",
+      "dependsOn": [
+        "H2C",
+        "C1",
+        "C2"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Client.lean",
+        "packages/transport-leanin/TransportLeanin/Client/",
+        "packages/transport-leanin/check/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "C1 -> C3 serialize shared client state/runtime paths; C2 precedes for H1 response cost; C3 may adopt v0.29.2/v0.29.3 receive/send primitives and records remaining LeanIn asks.",
+      "evidence": [
+        "per-request Stop/Join/Cancel/Pinned/owner-check counts and Ir reduced with client contracts/paired measurements recorded; no correctness/backpressure/cancel regression",
+        "remaining runtime overhead classified with exact LeanIn API asks reported to LeanIn; client full gate green"
+      ],
+      "commit": "transport-leanin: reduce client per-request owner-lane runtime overhead"
+    },
+    {
+      "id": "B3",
+      "title": "Matched-client apples-to-apples matrix and client-scaling driver measurement fixes (#221/#224)",
+      "outcome": "Fixes the Lean client-scaling driver's O(n^2) latency-sample storage with an O(1) bounded sampler/histogram, honors --concurrency in profile mode, standardizes measure-window and total CPU/wall definitions across Lean/Node/hyper, and records worker/thread/connection/server construction on every client row; adds matched-worker client rows for Lean/Node/hyper against the same anchor server plus the load-generator ceiling, keeps client-vs-anchor separate from server-side h2load rows, labels unmatched rows diagnostic-only, updates docs/contracts preserving historical rows; closes #224 and #221.",
+      "dependsOn": [
+        "B1",
+        "B2"
+      ],
+      "ownedPaths": [
+        "bench/scripts/run-client-scaling.sh",
+        "bench/scripts/client-scaling-leanin-driver.lean",
+        "bench/scripts/run-client-perf.sh",
+        "bench/scripts/client-perf-leanin-driver.lean",
+        "bench/scripts/run-client-investigation.sh",
+        "bench/scripts/client-investigation-leanin-driver.lean",
+        "bench/contracts/client-scaling-shape.sh",
+        "bench/contracts/client-perf-shape.sh",
+        "bench/contracts/client-investigation-shape.sh",
+        "bench/contracts/client-fastpath-shape.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/agents-inventory.sh",
+        "bench/anchor-node/",
+        "bench/anchor-hyper/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After B2 (client harness manifests); overlaps B2/B1 scripts, anchors, and docs; V owns final verification/performance record; historical rows preserved.",
+      "evidence": [
+        "driver latency sampler O(1) bounded and profile concurrency matches timing; client CPU/wall windows standardized and constructed from matched workers/connections with ceiling/disclosure recorded",
+        "matched-client reference rows (Lean/Node/hyper at matched workers/threads/connections + load-generator ceiling) recorded and enforced by shape contracts; docs accurate/historical preserved"
+      ],
+      "commit": "bench: fix client-scaling driver measurement and record matched-client matrix"
+    },
+    {
       "id": "V",
       "title": "v0.27.0 final verification and matched-thread reference performance record",
       "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved.",
@@ -900,10 +1064,15 @@ counts.
         "H2C",
         "B1",
         "B2",
+        "B3",
+        "C1",
+        "C2",
+        "C3",
         "E1",
         "L29",
         "L295",
         "L297",
+        "L300",
         "H1P",
         "H1Q",
         "H2R",
