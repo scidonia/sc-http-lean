@@ -1519,7 +1519,7 @@ for fact in \
   'Conn.serveBody' \
   'LeanIn/Http' \
   'v0.10.1' \
-  'v0.29.3' \
+  'v0.30.0' \
   '`serveGroupCarriersPinned`' \
   'no LeanIn upstream rename issue is warranted' \
   'LeanIn.Http' \

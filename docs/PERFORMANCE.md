@@ -46,7 +46,7 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.29.3` at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`. The earlier `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+The current LeanIn pin is `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`. The earlier `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 and `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` are preserved as history,
 and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
 response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
@@ -85,7 +85,7 @@ covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceili
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
 matched-client reference matrix (2026-12-22)**.
 
-A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history.
+A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
 ## Construction
 
@@ -8450,6 +8450,319 @@ They make no release or canonical claim, and no reference-instance rows are reco
 Historical v0.29.2 and earlier sections and rows remain preserved as history and are not re-measured
 by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
 changes.
+
+## Recorded LeanIn v0.30.0 pin adoption and runtime verification
+
+This section records the LeanIn `v0.30.0` pin adoption and runtime verification on the verified code
+composition of base `b6582d78412046f3323ec1e9902525bad01c3983` plus commits
+`0483407952ff14d257ad8eb2698b45bc551bfb2e` (pin declarations and manifests) and
+`7feae52927c7df803b70eff1dff4f780010fdddd` (comment-only current-pin source updates). Measured
+production and bench code state is `7feae52927c7df803b70eff1dff4f780010fdddd` (production and bench
+code final); documentation is recorded on top of that code state, and later documentation-only
+changes do not change the measured code or binaries. All figures are recorded as printed and never
+asserted in bench drivers.
+
+### Measured code state, pins, and host construction
+
+LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c` (tag `v0.30.0`, merge PR #306
+`6d07ef3f43296b257f7798846d05a051069c976c`, release commit `6b58e8c`, release-record commit
+`7f0d949`); `sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged. Six
+lakefiles declare LeanIn directly at `v0.30.0`:
+`packages/transport-leanin/lakefile.lean`, `packages/http-server-leanin/lakefile.lean`,
+`packages/http-server-leanin/check/contracts/lakefile.lean`, `packages/websocket-leanin/lakefile.lean`,
+`bench/lakefile.lean` and `tests/suite/lakefile.lean`. The six LeanIn-bearing manifests
+(`packages/transport-leanin`, `packages/http-server-leanin`,
+`packages/http-server-leanin/check/contracts`, `packages/websocket-leanin`, `bench` and `tests/suite`)
+each read back LeanIn rev `6d07ef3f43296b257f7798846d05a051069c976c` and inputRev `v0.30.0` with
+`inherited: false`; each records the inherited `«leanin-core»` entry at the package-relative path
+`.lake/packages/leanin/leanin-core` (`inherited: true`) and no `«leanin-core-proofs»` entry. Every
+`sc_tls` entry stays at `v0.8.0` and commit `766d720d0cc55416b634772b192f807265c2e6c2`. The
+materialized LeanIn checkout in all six packages reads back HEAD
+`6d07ef3f43296b257f7798846d05a051069c976c` and exact tag `v0.30.0`, clean.
+
+Upstream `v0.29.3..v0.30.0` is 38 commits, `68 files changed, 16174 insertions(+), 469 deletions(-)`;
+the changed sources are `LeanIn/Runtime/Net.lean`, `LeanIn/Net/Tcp.lean`,
+`LeanIn/Runtime/StreamJob.lean`, `c/stream_job.c`, `LeanIn.lean` and `lakefile.lean`, and
+`LeanIn/Async.lean`, `LeanIn/Runtime/VM.lean` and `LeanIn/Net/Transport.lean` are unchanged.
+`lakefile.lean` adds `stream_job` to `productionNativeLibs` (line 22) and the `extern_lib stream_job`
+archive (lines 109-117), and `v0.30.0` declares no `sc_tls` requirement in any lakefile. Release and
+behavior references are `docs/releases/0.30.0.md` lines 1-25 and `docs/releases/0.29.3.md` lines
+1-16 (carried #300 patch limits).
+
+Verified upstream name corrections: the public #304 bridge name is `Pinned.awaitTask`
+(`LeanIn/Runtime/Net.lean` line 1878); no `Pending.awaitTask` exists. There is no
+`PinnedConn.writeShutdown` operation: the public surface is the `PinnedConnState.writeShutdown`
+field (`LeanIn/Runtime/Net.lean` lines 1271-1284), set by a successful `PinnedConn.shutdown`
+(`LeanIn/Runtime/Net.lean` lines 3670-3675, flag write at line 3674), and failed or refused shutdown
+leaves it unchanged.
+
+Upstream `v0.30.0` audit #303 (owner-lane non-blocking readiness and select):
+`PinnedConnEvent` (`LeanIn/Runtime/Net.lean` lines 1251-1264) carries `.readable (bytes : ByteArray)`, `.peerClose` and `.peerReset` (`BEq`/`Inhabited`); `PinnedConnState` (lines
+1271-1284) carries `closed`, `writeShutdown`, `peerClosed` and `peerReset` (`BEq`/`Repr`/
+`Inhabited`); `writeShutdownFlag` is at line 1222; constructor flag initialization is lines
+1369-1410; `PinnedConn.readEvent` (lines 3034-3068) is a machine-op
+(`Task.EAsync LeanIn.Net.Error PinnedConnEvent`) checking owner-lane identity first with a refusal
+naming `PinnedConn.readEvent`, short-circuiting sticky `peerReset` then `peerClosed` without
+submitting a new read, and otherwise delegating one read to `recvAsync`: `.ok (some bytes)` maps
+losslessly to `.readable bytes`, clean `.ok none` marks `peerClosed` and returns `.peerClose`, and
+`.error (.io msg)` matching libuv `ECONNRESET`/connection-reset wording marks `peerReset` and
+returns `.peerReset`, with other `.io`/`.closed`/`.cancelled` errors preserved. `PinnedConn.state`
+(lines 3072-3085) is a pinned operation (no Awaitable) returning point-in-time monotonic per-flag
+values, owner-checked, reporting only what was observed. `PinnedConn.shutdown` (lines 3670-3675)
+records `writeShutdown` on success, and `PinnedConn.close` is at line 3679. References:
+`docs/pinned-conn.md` lines 152-170, `docs/decisions.md` lines 902-910 (D41), and
+`tests/proxy-owner-readiness-contract.md`/`tests/proxy-owner-readiness-contract.sh` (POR1-POR9,
+base observation `new surface` at `edc92e5d20eb927b45a1247c6b07ac4ce715be4e`). Limits: `LeanIn.Net.Error`
+has no typed errno constructor so reset classification is message-text matching; sticky peer flags
+are set only by `readEvent`; `state` is a point-in-time per-flag read, not an atomic bundle; at most
+one read per call with no hidden retry or accumulation; no lossless-cancelable receive promise and
+an accepted native read cannot be recalled; no new compiler form, classifier, Awaitable,
+awaitability class or native readiness seam. Composition with `selectOwner`, `Submitted`,
+`Mpsc.awaitOwner` and `Task.Join` and stop/cancel/close settlement are preserved.
+
+Upstream `v0.30.0` audit #304 (public Pinned owner-lane client streaming exchange):
+`Pinned.liftIO` is at `LeanIn/Runtime/Net.lean` lines 1847-1857, `Pinned.awaitTask` at lines
+1878-1950, and the distinct connection-bound companion `PinnedConn.liftIO` at lines 2078-2110. In
+`LeanIn/Net/Tcp.lean`, `PinnedBodySource` is lines 3380-3386, `ClientSession` lines 3408-3436
+(public token at 3436), `StreamHandle` lines 3445-3461, `ClientSession.openStream` line 3483,
+`ClientSession.close` line 3511, `StreamHandle.requestBody` line 3636, `StreamHandle.cancel` line
+3663, `StreamHandle.responseBody` line 3787, `StreamHandle.pumpRequest` line 3816,
+`StreamHandle.finishRequest` line 3879, `StreamHandle.close` line 3933 and
+`PinnedClient.openSession` line 3993 (lines 3987-4005); owner refusals stay on the existing `.io`
+channel through `pinnedClientOwnerRefusalMessage` (line 2659). `Pinned.liftIO` runs one synchronous
+owner-lane action after owner-identity, route-live and connection-closed checks, forwarding
+`IO.Error` onto the pinned channel; `Pinned.awaitTask` runs an arbitrary runtime task on the
+caller's owner lane with derived context, closed settlement and an outer cancellation watch.
+`PinnedClient.openSession`/`ClientSession.openStream`/`StreamHandle` operations are `Pinned`
+computations returning `Pinned (Except LeanIn.Net.Error _)`; a session admits one active stream at
+a time; every operation owner-checks the `PinnedClient` owner lane first and returns typed
+`.closed`/`.busy`/`.cancelled` states or refusals; request `PinnedBodySource.next`/`close` and
+response wrappers share owner checks and busy guards; `pumpRequest` pulls and sends one chunk per
+call with no background task or prefetch. References: `docs/pinned-conn.md` lines 240-250,
+`docs/decisions.md` lines 890-900 (D40), and
+`tests/pinned-client-streaming-contract.md`/`.sh` (PCS1-PCS8, base observation `new surface` at
+`edc92e5d20eb927b45a1247c6b07ac4ce715be4e`). Limits: same-host loopback scripted fixtures, one active
+stream per session, no real H2/H3 framing, no external network or live-clock assertion; the
+`Pinned.liftIO` action cannot be cancelled or preempted while it runs and a blocking action stalls
+its owner carrier; state transitions use per-object mutexes; `Pinned.liftIO`/`Pinned.awaitTask` are
+pinned, not machine-awaitable; no load or lossless-cancelable claim.
+
+Upstream `v0.30.0` audit #305 (per-carrier client actor/session ownership and chosen-worker stream
+jobs): public diagnostic messages `workerBindingStoppedMessage`,
+`workerBindingForeignLaneMessage`, `ownerSessionClosedMessage` and `streamJobOwnerClosedMessage` are
+`LeanIn/Runtime/Net.lean` lines 8936-8952. `WorkerBinding` (lines 9009-9115) binds an exact
+in-range worker with `forWorker` (line 9024; no modulo normalization or worker-0 fallback, refusing
+`.invalidWorker`/`.stoppedLane` before allocation), captures the calling step's registered owner lane
+with `current` (line 9038; including a carrier-group/`PinnedConn` handler accepting carrier,
+refusing absent/foreign/out-of-range/unregistered `.foreignWorker`), exposes pure `worker` (line
+9062), checks exact executor token/worker/registered owner lane in `ownsCurrent`/`requireCurrent`
+(lines 9068/9078), and roots work on the exact worker home lane in `run` (line 9096). `OwnerSession`
+(lines 9149-9360) binds state and actor to one `WorkerBinding`: `new` line 9248, FIFO `step` line
+9269, owner-only `stepOnOwner` line 9303 (refusing wrong lane `.foreignWorker` without running or
+mutating state), `worker` line 9343, `close` line 9349 and `isClosed?` line 9355. `StreamJobOwner`
+(lines 9393-9612) composes one existing `StreamMailbox` with an owner drain loop bound to the exact
+worker: `start` line 9532, `submit` line 9572, `trySubmit` line 9579, `awaitDone` line 9586,
+`close` line 9594, `cancel` line 9602 and `worker` line 9606; `start` attaches a strict owner wake
+to the worker home admission and stores no shared fallback. References: `docs/decisions.md` lines
+912-922 (D42), `docs/async-guide.md` lines 299-313, `docs/design/04-pinning.md` line 7,
+`docs/design/06-io-and-timers.md` lines 148-156,
+`docs/design/13-runtime-contract.md` line 817,
+`tests/stream-job-ownership-contract.md`/`.sh` (SJ1-SJ6) and
+`tests/chosen-worker-placement-contract.md`/`.sh` (CW1-CW7). Limits: the existing
+`WorkerPlacementRefusal` constructors `.invalidWorker`, `.foreignWorker` and `.stoppedLane` are
+reused with no new constructor or refusal row; diagnostic messages never print executor token,
+session state or private field; no proxy route, HTTP/SSE layer, new classifier, Awaitable, timer or
+loop primitive, or new timer/wake fallback is added; drain is sequential on the chosen worker with
+no parallelism, fairness, progress, throughput or timing guarantee; SJ6 is a pure-text
+documentation/awaitability/pin consistency check with no runtime guarantee.
+
+Upstream `v0.30.0` audit #298 (bounded native `LeanIn.Runtime.StreamJob` queue):
+`LeanIn/Runtime/StreamJob.lean` lines 1-782 define `PushOutcome` (line 54), `OwnerReady` (line 63),
+opaque `Native` (line 72), extern FFI blocks (lines 74-140), private waiter/owner/producer state
+(lines 145-166), opaque public `StreamJob` (line 168) and the public API: `new` line 655,
+`attachOwner` line 669, `tryPush` line 692, `push` line 707, `awaitOwner` line 721, `takeBatch`
+line 730, `settle` line 740, `close` line 753, `cancel` line 766 and `destroy` line 777.
+`c/stream_job.c` lines 1-14 give the native coordinator design, lines 41-61 the `stream_job_t`
+fields, lines 119-434 the `np_stream_job_*` exports and lines 199-283 the reserved FIFO batch take;
+`lakefile.lean` lines 22 and 109-117 carry the `stream_job` archive. Facts: `StreamJob` is a
+fixed-topology bounded single-producer/single-owner queue over the native coordinator and HCORE
+`SlotTable`; capacity is a fixed positive count of accepted-but-unsettled items (an item taken
+in-flight still occupies a permit until `settle`); `tryPush` returns `.pushed`/`.full`/`.closed`,
+marks a borrowed payload MT and retains it once on acceptance and leaves it untouched on refusal;
+`push` owns its payload, parks a single producer when full, refuses a second parked producer
+`.busy`, wakes after `settle`, or returns `.closed` after `close`/`cancel`; `takeBatch max` moves
+FIFO into `LaneHandoff.BatchOutcome` without releasing permits; `settle` clamps to in-flight,
+releases those permits and wakes the single parked producer once when permits are released;
+`attachOwner` stores only strict `ownerPush`, refusing missing or duplicate attachment and never
+falling back; `awaitOwner` returns `.work`/`.sealed`/`.closed` inline or parks at most one waiter
+(`.busy` for a second), with the armed bit consumed to push exactly one wake through the strict
+route and a refused owner push counted, not rerouted; `close` gracefully seals admission, wakes
+parked producer/owner once, drains queued items and is idempotent; `cancel`/`destroy` claim once
+idempotently, drop residual queued payloads exactly once outside the coordinator lock, preserve
+in-flight owner items, wake parked waiters once with `.closed`, and no-op on repeated calls.
+References: `docs/async-guide.md` lines 264-295, `docs/design/06-io-and-timers.md` lines 148-156,
+`docs/design/13-runtime-contract.md` line 657 and `tests/stream-job-queue-contract.md`/`.sh`
+(SJ1-SJ6, `BASE`, `PARSER`, `MEASURE`; base observation `new surface` at `edc92e5`). Limits:
+fixed topology and strict route; no per-job ticket, multi-producer/multi-consumer, ownerless or
+thread-pool shape; `StreamMailbox`, `Task.Sync.Channel`, `Runtime.BlockingPool` and
+`LaneHandoff.Mpsc` remain unchanged explicit fallbacks; no formal refinement, C, weak-memory,
+linearizability, progress, fairness or throughput proof, and the C coordinator is unverified; the
+MEASURE records are paired observations, not thresholds, ratios or timing claims.
+
+Limits, non-claims and residuals for this pin: no wall-time, throughput, ratio, latency or timing
+threshold claim; no C/weak-memory/linearizability/zero-copy/async-borrowed-write proof claim, and
+accepted concurrent native operations remain non-recallable; callgrind, lock and registration
+counts where cited are deterministic symbol-count evidence only under recorded host limits, never
+thresholds. The mailbox targeted-wake/`StreamMailbox` residual remains deferred on #298: the
+bounded native `StreamJob` queue adds its own single-producer/single-owner strict-route targeted
+single-waiter queue, while the existing `StreamMailbox` per-job ticket/waiter-list path is
+unchanged as the explicit fallback and its targeted-wake improvement is not adopted in v0.30.0.
+General client runtime overhead #302 remains next-minor work after remeasurement; generic pollable
+fd/IoSource #308 and FUSE-specific primitives remain separate future/0.31.0 work (FUSE
+adapter-side); #311 BlockingPool cooperative cancellation remains a later general candidate;
+#309/#310/#312/#313 are closed with no separate LeanIn work requested. Carried from v0.29.3 #300:
+the eager no-controls receive/settlement fast path and its documented fallback and retained costs
+remain as recorded in the v0.29.3 section and upstream `docs/releases/0.29.3.md`; v0.30.0 adds no
+new claim superseding those limits.
+
+Downstream adoption audit (read-only; no production behavior change and no HTTP route adoption):
+the new public v0.30.0 APIs have zero production call sites in tracked `packages/`, `Http/`,
+`tests/suite/` and `bench/`: `PinnedConn.readEvent` (0), `PinnedConn.state` (0),
+`PinnedConn.writeShutdown` (0, not an API), `Pinned.liftIO` (0), `Pinned.awaitTask` (0),
+`PinnedClient.openSession`/`ClientSession`/`PinnedBodySource` (0), and
+`StreamJob`/`StreamJobOwner`/`WorkerBinding`/`OwnerSession` (0). Existing `PinnedClient` uses stay
+at `packages/transport-leanin/TransportLeanin/Exchange.lean` lines 353-388 and 681 and
+`packages/transport-leanin/TransportLeanin/H2/Carrier.lean` lines 287-314, 388 and 472, unchanged;
+downstream `StreamHandle` matches in `packages/transport-leanin/TransportLeanin/Client/` and
+`check/` are downstream-owned `TransportLeanin` types, not upstream `LeanIn.Net.Tcp.StreamHandle`.
+Existing `PinnedConn.shutdown` call sites are
+`packages/http-server-leanin/check/H1FastPathAdoptionContract.lean` line 839 and
+`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` line 344; at v0.30.0 a
+successful shutdown additionally records the sticky `writeShutdown` flag on `PinnedConnState`, the
+return type and owner-lane teardown behavior are unchanged, and no call site reads the new flag or
+needs source change. Existing `PinnedConn.recvWith?`/`recvAsync` carried sites unchanged by v0.30.0
+are `packages/http-server-leanin/HttpServerLeanin/H2.lean` line 912 (`readerLoopMachine`),
+`packages/http-server-leanin/HttpServerLeanin/Server.lean` lines 179 (`recvWithMachine`), 2920
+(`readHeadBufferedPinned`) and 2979 (`bufferBodyPinned`),
+`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` line 375,
+`packages/transport-leanin/TransportLeanin/H2/Outbound.lean` line 557, and contract sites in
+`packages/http-server-leanin/check/H2PinnedRawOpContract.lean` lines 648, 682, 1044, 1092 and 1129.
+Carrier and WebSocket reads through `LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?`
+(`Exchange.lean` lines 361-388, `H2/Carrier.lean` lines 287-314 and
+`packages/websocket-leanin/WebSocketLeanin/Socket.lean` line 26) remain outside the five
+`PinnedConn` receive surfaces and unchanged; `PinnedConn.recvWithPinned` has zero downstream call
+sites. No `HttpServerLeanin`, `TransportLeanin` or `WebSocketLeanin` production behavior or source
+is adopted, and no HTTP route feature is adopted.
+
+Host `guanyin`, Linux `6.18.68` x86_64, `nproc=32`, a shared host. The verification ran directly on
+the shared host without a separate scope. Printed tool versions: Lean 4.35.0 commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0`, h2load `nghttp2/1.70.0`. The upstream
+clean LeanIn `v0.30.0` checkout's in-tree `leanin-core` path dependency required an empty untracked
+`.lake/packages` directory for its selector prerequisite; no tracked upstream file was modified.
+
+### Exact commands and observed results
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+```
+
+The `stress.sh` and `test_idle_eof2.sh` commands are the preserved #217 probe scripts kept outside
+the tracked repository, adapted only with the built binary path. Upstream LeanIn `v0.30.0` selector
+commands ran in a clean external checkout: `lake build controls`, then
+`bash tests/proxy-owner-readiness-contract.sh` for POR1-POR9,
+`bash tests/pinned-client-streaming-contract.sh` for PCS1-PCS8,
+`bash tests/stream-job-queue-contract.sh` for SJ1-SJ6,
+`bash tests/stream-job-ownership-contract.sh` for SJ1-SJ6, and
+`bash tests/chosen-worker-placement-contract.sh` for CW1-CW7. Downstream focused contracts ran from
+`packages/http-server-leanin`, `packages/http-server-leanin/check/contracts`,
+`packages/transport-leanin`, `packages/websocket-leanin` and `tests/suite` using the commands in
+`AGENTS.md`; the suite trace loop ran `http-tracepair-contract`, `http-racetrace-contract`,
+`http-sendtrace-contract`, `http-pooltrace-contract`, `http-wstrace-contract`,
+`http-h1trace-contract`, `http-h2trace-contract`, `http-spawnshelltrace-contract`,
+`http-pumptrace-contract` and `http-servershell-trace-contract` in order and stopped at the
+`http-pumptrace-contract` failure. The same two `http-pumptrace-contract` rows were reproduced on
+a clean base `b6582d78412046f3323ec1e9902525bad01c3983` tree materialized with LeanIn `v0.29.3`
+(commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`),
+`HEAD=e83aa820b12af55dc103430cdbb37ba3b8d097ae` and `TAG=v0.29.3`.
+
+- Pin materialization: `lake update leanin` ran in all six Lake workspaces; each materialized
+  `.lake/packages/leanin` reads back `HEAD=6d07ef3f43296b257f7798846d05a051069c976c` and
+  `TAG=v0.30.0` clean, with `sc_tls` unchanged at `v0.8.0` /
+  `766d720d0cc55416b634772b192f807265c2e6c2`.
+- Bench build: built `bench-serving` and `bench-h1-compat` (417 jobs), exit 0.
+- Preserved #217 stress (`bash stress.sh <binary> 2 10 1 1`, two workers, ten iterations, warmup 1 s,
+  measure 1 s): all 10/10 iterations recorded `h2load_rc=0` and `server_rc=0` with 0 failed, 0
+  errored and 0 timeout requests and request counts 94021, 88306, 55500, 46891, 60066, 61562,
+  54123, 47603, 51651 and 43821 (603544 succeeded requests total), followed by `DONE`; no SIGSEGV,
+  no exit 139, no server hang, and server exit 0 on stdin EOF.
+- Idle-peer EOF probe (`bash test_idle_eof2.sh`, 4 iterations, workers=2, adapted only with the
+  built binary path in an external working directory, stdin writer closed): `EXITED rc=0` in every
+  iteration, with no hang or core.
+- Standard full gate: root build 51 jobs; eight `tests/*/Check.lean` checks all assertions passed
+  with 2039 PASS lines; `tests/suite` build 449 jobs; 199 suite PASS rows; exit 0 with total
+  PASS=2238 FAIL=0 GAP=0.
+- Root Http import closure: exit 0 with 6 PASS; 49 discovered modules resolved; 746-module
+  transitive closure contains no LeanIn or Std.Async module; 2128 `Http.H2`-family declarations
+  reference no forbidden effects.
+- Downstream focused contracts: `http-server-leanin` contracts (1403 PASS total: h1-fastpath-adoption,
+  h1-route-fastpath and h2-pinned-raw-op) exited 0; nested mailbox-lanehandoff, server-pinned-recv
+  and h2-pinned-recv contracts (12 PASS total) exited 0; transport `OutboundPinnedRecvContract`,
+  `OutboundMailboxContract`, `H2OutboundLaneHandoffContract`,
+  `transport-leanin-h2-outbound-lane-release-contract`, `OwnerAffinityContract`,
+  `ConnectWakeKeyContract`, `ConnectPlacementContract` and
+  `transport-leanin-h2-outbound-session-contract` (78 PASS total) exited 0; `websocket-leanin`
+  check printed `all cases passed` (315 PASS total).
+- Suite trace contracts: `http-tracepair-contract`, `http-racetrace-contract`,
+  `http-sendtrace-contract`, `http-pooltrace-contract`, `http-wstrace-contract`,
+  `http-h1trace-contract`, `http-h2trace-contract` and `http-spawnshelltrace-contract` passed (32
+  PASS rows total across the loop); `http-pumptrace-contract` failed two rows,
+  `h2-pump-lookahead-gated-pull-pairs` (`the second DATA frame was "efgh" last=false`) and
+  `h2-pump-reset-during-pull-pairs` (`the reset stream observed 1 stream-1 DATA frames`), and the
+  loop stopped before `http-servershell-trace-contract`. Both rows fail identically on the clean
+  base `b6582d7` tree with LeanIn `v0.29.3`, so this is a pre-existing base failure and not caused
+  by the pin move; it remains an unverified residual on this branch.
+- Upstream LeanIn `v0.30.0`: `lake build controls` built 167 jobs; `POR1` through `POR9` each
+  exited 0 with every selector section reached; `PCS1` through `PCS8` each exited 0 and printed an
+  `ok` record line including `PCS8|ok|closeStream=ok|postCloseRequest=error:closed|postCloseResponse=error:closed|openStream2=ok|dirtyClose=ok|openAfterDirty=error:closed|peerEof=1`;
+  queue `SJ1` through `SJ6` each exited 0 with `fields and controls hold` records including SJ5
+  fallback controls (`mailboxSubmit=submitted|mailboxFull=full|mailboxTakeOrder=a|mailboxPostCancel=closed|channelSend=sent|channelRecv=a|channelClosedSend=closed|channelClosedRecv=closed|poolRan=yes|mpscOfferA=accepted|mpscOfferB=full|mpscTakeOrder=a`)
+  and SJ6 borrowed/refused ownership stress; ownership `SJ1` through `SJ5` each exited 0 with
+  `fields and controls hold` records, and ownership `SJ6` exited 0 with a `sjo6` static consistency
+  record whose fields include `status=ok`, `newRows=16`, `awaitabilityRows=670`, `refusalRows=82`,
+  `classHeadings=10`, `machineDirectRows=21`, `pinsAgree=yes`, `selectorRefusal=yes` and
+  `error=none` (alongside the awaitability and refusal SHA fields); chosen-worker CW1 through CW6
+  each recorded `ok` with worker/lane/targeted-wake
+  and refusal facts. CW7 failed on the pristine `v0.30.0` tag: `README.md` line 367 carries the new
+  `0.30.0` release bullet containing `chosen-worker`, which the CW7 forbidden-token regex matches,
+  while the exact-line exclusion at `tests/chosen-worker-placement-contract.sh` lines 350-378
+  excludes only the historical `0.29.0` release bullet line; no upstream tracked file was modified,
+  and the failure is an upstream documentation/check mismatch on the pristine tag. Queue `MEASURE`
+  was not run; no timing, ratio or threshold claim is made.
+- Shape and formatting: the four shape scripts (`performance-doc-shape.sh`, `route-matrix-shape.sh`,
+  `agents-inventory.sh`, `h1-verification-shape.sh`) exited 0 with 628 PASS and 0 FAIL
+  (`performance-doc-shape.sh` 391 PASS, `route-matrix-shape.sh` 33 PASS, `agents-inventory.sh` 157
+  PASS, `h1-verification-shape.sh` 47 PASS), including the recorded v0.30.0 section checks, stale
+  `v0.29.3` current-pin controls and preserved historical rows. `treefmt --ci` on the changed paths
+  traversed 26 files, emitted 11 files for processing, formatted 11 files (0 changed) and exited 0
+  with no new formatting finding; whole-tree
+  pre-existing findings remain unrelated and untouched.
+
+### Limits, reference-instance status, and cadence
+
+These are workstation development-loop results on a shared host; values are recorded, never
+asserted. They make no release or canonical claim, and no reference-instance rows are recorded or
+claimed. Historical v0.29.3 and earlier sections and rows remain preserved as history and are not
+re-measured by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or
+bench-serving changes.
 
 ## Historical benchmark naming
 
