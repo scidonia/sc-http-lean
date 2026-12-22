@@ -95,7 +95,7 @@ counts.
   option-4 scope ruling is deferred to a follow-up after this release. Strict lock-free
   acceptance applies to H1 streaming/pinned-buffered/dispatch-inline and H2 inline/dispatch-inline
   only.
-- **Client-gap fixes and matched-client matrix (revision 9).** The client-gap spike confirmed
+- **Client-gap fixes and matched-client matrix.** The client-gap spike confirmed
   two client bugs: the H2 stream-handle table grows monotonically and copies quadratically
   (#222, `C1`) and H1 response heads are parsed three times with List/Char rescans (#223,
   `C2`); the client-scaling driver also has O(n^2) latency-sample storage/profile-concurrency
@@ -103,6 +103,11 @@ counts.
   `C3` covers the remaining client owner-lane/runtime overhead and LeanIn client-I/O asks.
   `L300` waits for LeanIn v0.29.3 #300 (no-controls owner-lane receive/settlement) and
   `H1P`/`H2A`/`V` depend on it; `C3` depends on `C1`/`C2`; `B3` depends on `B2`.
+- **B2 documentation amendment (revision 9).** B2 adds `docs/PERFORMANCE.md` for minimal
+  reader-facing updates of the native LeanIn scratch-cache manifest description (conditional
+  inherited `«leanin-core»` entry and derived leanin-core package-file check), updating the
+  pinned `performance-doc-shape.sh` fact in lockstep and preserving historical rows; final
+  client numbers remain with `V`/`B3`.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -474,6 +479,42 @@ counts.
           "kind": "criterion",
           "from": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor.",
           "to": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved."
+        }
+      ]
+    },
+    {
+      "revision": 9,
+      "source": "#steering",
+      "reason": "Grant B2 minimal docs/PERFORMANCE.md update for LeanIn inherited leanin-core scratch-manifest behavior, with pinned shape fact updated in lockstep",
+      "changes": [
+        {
+          "item": "B2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/scripts/run-client-scaling.sh",
+            "bench/scripts/run-client-investigation.sh",
+            "bench/scripts/run-client-perf.sh",
+            "bench/contracts/client-scaling-shape.sh",
+            "bench/contracts/client-investigation-shape.sh",
+            "bench/contracts/client-perf-shape.sh",
+            "bench/contracts/client-fastpath-shape.sh",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/performance-doc-shape.sh"
+          ],
+          "to": [
+            "bench/scripts/run-client-scaling.sh",
+            "bench/scripts/run-client-investigation.sh",
+            "bench/scripts/run-client-perf.sh",
+            "bench/contracts/client-scaling-shape.sh",
+            "bench/contracts/client-investigation-shape.sh",
+            "bench/contracts/client-perf-shape.sh",
+            "bench/contracts/client-fastpath-shape.sh",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/performance-doc-shape.sh",
+            "docs/PERFORMANCE.md"
+          ],
+          "basis": "boundary"
         }
       ]
     }
@@ -889,7 +930,8 @@ counts.
         "bench/contracts/client-perf-shape.sh",
         "bench/contracts/client-fastpath-shape.sh",
         "bench/contracts/agents-inventory.sh",
-        "bench/contracts/performance-doc-shape.sh"
+        "bench/contracts/performance-doc-shape.sh",
+        "docs/PERFORMANCE.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
