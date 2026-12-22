@@ -69,14 +69,14 @@ counts.
 - **L29 shared-surface amendment (revision 7).** L29 adds `bench/contracts/h1-verification-shape.sh`
   to its ownership for the current-pin assertion update matching the v0.29.0 replacement of
   `bench/scripts/H1-VERIFICATION.md`; historical rows remain preserved.
-- **L295 patch wait reached (revision 8).** LeanIn v0.29.1 published (tag `v0.29.1` on merge
+- **L295 patch wait reached.** LeanIn v0.29.1 published (tag `v0.29.1` on merge
   `1141cf43eb44188f6f35176e4cd71dced090b129`, PR #296 merged, release commit `8487eea`) as a
   patch-class release carrying #295 owner-lane eager pinned send fast path on existing
   `PinnedConn` send APIs with no public API/signature/typed-outcome/awaitability change. Add
   wait item `L295` to pin/adopt v0.29.1 and verify the #295 lock-free send path; `H1P`, `H2A`,
   and `V` depend on it. H1P/H2A remain partial until both the pin and their strict lock-free
   acceptance are complete.
-- **L297 patch wait reached (revision 9).** LeanIn v0.29.2 published (tag `v0.29.2` on merge
+- **L297 patch wait reached.** LeanIn v0.29.2 published (tag `v0.29.2` on merge
   `f9f2456d9c563628c08cf2b2bd275c703e232d55`, PR #299 merged, release commit `af4672c`) as a
   patch-class release carrying #297 owner-lane eager pinned receive fast path on existing
   `PinnedConn` receive APIs; no public API/signature/awaitability/semantic change. Add wait item
@@ -84,6 +84,14 @@ counts.
   `H1P`, `H2A`, and `V` depend on it. Strict lock-free acceptance remains partial until #298 or
   an explicit scope ruling resolves the retained stop/watchCancel/ProcessWaits/pinnedTaken and
   mailbox locks.
+- **Mailbox speedups deferred (revision 8).** `H1P` and `H2A` exclude mailbox route adoption and
+  mailbox speedups from scope, claims, and strict lock-free acceptance: the mailbox arms
+  (`h1-carrier-group-pinned-dispatch-mailbox` and `h2-carrier-group-pinned-streaming` mailbox)
+  remain at the already-merged E1/H2R behavior with bounded targeted handoff and documented
+  #298 residuals. The native stream-job/mailbox fast path (#298 option 2+1) or an explicit
+  option-4 scope ruling is deferred to a follow-up after this release. Strict lock-free
+  acceptance applies to H1 streaming/pinned-buffered/dispatch-inline and H2 inline/dispatch-inline
+  only.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
