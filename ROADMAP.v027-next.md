@@ -111,6 +111,7 @@ counts.
   client numbers remain with `V`/`B3`.
 - **C1 documentation amendment.** C1 adds `AGENTS.md`, `README.md`, `packages/transport-leanin/README.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the expanded 36-row ClientFacadeContract (CF26-CF29) and `/proc/self` CPU/RSS observations; historical `docs/PERFORMANCE.md` rows remain preserved and final C1 measurements stay with V.
 - **B3 shared-surface amendment.** B3 adds `bench/scripts/run-client-fastpath-ab.sh` to its owned paths so the A/B wrapper's canonical `cperf` and timing `cinv-timing` parsers accept the new standardized tail fields added by A1/A2, with `client-fastpath-shape.sh` covering real row schemas instead of only synthetic stubs; existing canonical/timing modes and controls are preserved. Option B (reverting A1/A2 row schema) is rejected.
+- **WebSocket client items (#230-#232).** The WebSocket client spike found `websocket-leanin` concurrent writers fatal (4x50 -> ok=1/errors=199/peer EOF) and close-while-read `.busy`/missing `closeTimeout`, plus duplicated `websocket-leanin`/`websocket-std` client implementations. `W1` fixes the current-interface defects (#230/#231) after `L300`; `W2` extracts a canonical neutral `Http.WebSocket.Session` + carrier seam with both adapters behind it (#232 core); `W3` adds the additive long-lived/multiplexed primitives and nats-lean-shape fixture/bench (#232 additive). `WebSocketLeanin` public API stays stable for nats-lean; no NATS protocol/policy or server route is in scope. `W1 -> W2 -> W3` serialize shared WebSocket paths; `V` depends on all three.
 - **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
   long-lived streaming pass-through (H1/H2 width-4 blocking-pool starvation of a 5th gated SSE
   stream, H2 one-piece lookahead, H2 inline serialization/prefetch delay, missing H2 response
@@ -1272,6 +1273,88 @@ counts.
       "commit": "tests/bench: add streaming proxy primitive contract and consumer fixture"
     },
     {
+      "id": "W1",
+      "title": "WebSocket client write admission and close-while-read fixes (#230/#231)",
+      "outcome": "Fixes current WebSocketLeanin defects while preserving its public API: concurrent sendText/sendBinary writers no longer fail fatally (single-writer bounded/ordered admission or typed non-fatal busy without failed-state/peer close); close while a read is active has deterministic close-while-read/closeTimeout behavior or a documented stop-then-close contract preserving stop/deadline no-byte-consumption, deferred pong, close echo once and peerCloseInfo; concurrent-writer and close/read contract coverage green.",
+      "dependsOn": [
+        "L300"
+      ],
+      "ownedPaths": [
+        "packages/websocket-leanin/WebSocketLeanin.lean",
+        "packages/websocket-leanin/WebSocketLeanin/",
+        "packages/websocket-leanin/check/",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After L300 pin (L300 owns Socket.lean/package README pin paths); before W2/W3; preserve WebSocketLeanin public interface for nats-lean; no server route or NATS policy.",
+      "evidence": [
+        "4 concurrent writers x50 sends and parked-read close/closeTimeout contracts green with typed outcomes; existing websocket-leanin contracts and standard gate green on final bytes"
+      ],
+      "commit": "websocket-leanin: fix concurrent write admission and close-while-read"
+    },
+    {
+      "id": "W2",
+      "title": "Canonical neutral WebSocket session core and client consolidation (#232)",
+      "outcome": "Extracts the pure Http.WebSocket.Session state machine and carrier seam (no LeanIn dependency in Http) and backs both websocket-leanin and websocket-std with one canonical client implementation behind their existing public APIs; removes duplicated client/control/close/socket-view logic; preserves codec/handshake/frame/message/stream/close/ping/deferred-pong/no-byte stop/deadline contracts and wss config; parity/contracts and standard gate green.",
+      "dependsOn": [
+        "W1"
+      ],
+      "ownedPaths": [
+        "Http/WebSocket/",
+        "packages/websocket-leanin/WebSocketLeanin.lean",
+        "packages/websocket-leanin/WebSocketLeanin/",
+        "packages/websocket-leanin/check/",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/README.md",
+        "packages/websocket-std/WebSocketStd.lean",
+        "packages/websocket-std/WebSocketStd/",
+        "packages/websocket-std/check/",
+        "packages/websocket-std/lakefile.lean",
+        "packages/websocket-std/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After W1; before W3; overlaps WebSocket package/core paths by dependency order; Http stays free of LeanIn/TransportLeanin dependencies; preserve public APIs and existing contracts; no NATS policy.",
+      "evidence": [
+        "one canonical session implementation drives both client adapters; existing codec/handshake/socket-close/pong/stream contracts and websocket-std cases green; no duplicated client logic; standard gate green on final bytes"
+      ],
+      "commit": "http: extract canonical WebSocket session core and consolidate clients"
+    },
+    {
+      "id": "W3",
+      "title": "Long-lived multiplexed WebSocket primitives and nats-lean-shape fixture (#232)",
+      "outcome": "Adds additive long-lived/multiplexed WebSocket client primitives on the canonical core: bounded single-writer send queue/batching/coalescing with control-frame priority and close fence, optional background pump/keepalive, zero-copy/slice + batch receive and retained-offset Socket view, fragmentation/bounds/config knobs, owner-lane/optional mailbox contract; existing ByteArray/WebSocketLeanin API retained; nats-lean-shape consumer fixture/bench (one owner loop, many subscriptions/messages, concurrent writers, delayed/coalesced/ping/close) and shape contract green; additive API proposals reviewed with nats-lean; no NATS protocol/reconnect/heartbeat policy.",
+      "dependsOn": [
+        "W2"
+      ],
+      "ownedPaths": [
+        "Http/WebSocket/",
+        "packages/websocket-leanin/WebSocketLeanin.lean",
+        "packages/websocket-leanin/WebSocketLeanin/",
+        "packages/websocket-leanin/check/",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-std/WebSocketStd/",
+        "packages/websocket-std/check/",
+        "packages/websocket-std/lakefile.lean",
+        "tests/websocket/",
+        "bench/scripts/run-websocket-client-bench.sh",
+        "bench/scripts/websocket-client-fixture.lean",
+        "bench/contracts/websocket-client-shape.sh"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After W2; overlaps shared WebSocket package/core paths by dependency order; additive only, preserve current APIs and nats-lean compatibility; no server route or NATS policy.",
+      "evidence": [
+        "nats-lean-shape fixture/bench green: concurrent writers queued/ordered/coalesced, long-lived multiplexed messages/streams, ping/close/timeout, slice/batch receive, bounded memory/backpressure; existing contracts, shape contract and standard gate green on final bytes"
+      ],
+      "commit": "websocket: add long-lived multiplexed client primitives and fixture"
+    },
+    {
       "id": "V",
       "title": "v0.27.0 final verification and matched-thread reference performance record",
       "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved.",
@@ -1296,7 +1379,10 @@ counts.
         "P1",
         "P2",
         "P3",
-        "P4"
+        "P4",
+        "W1",
+        "W2",
+        "W3"
       ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
