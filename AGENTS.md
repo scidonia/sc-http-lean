@@ -2732,14 +2732,31 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `hyper-h2-single`, `hyper-h2-multi`) over the 8 workloads (`bodyless`, `small`, `upload`,
   `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`) with one fresh
   `anchor-hyper` loopback `127.0.0.1` peer per job (FIFO-held stdin, `PORT`, workload modes, H2
-  `--max-streams 8`). It validates the leading 40-key `cperf-meta` block, per-job 28-key `cperf`
-  rows (30-key for LeanIn H2 backpressure with `backpressure_prefix_bytes=98304` and
-  `backpressure_cancel=true`), 29-key `cperf-headroom` rows after each `hyper-h1-multi`/
-  `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi`, raw 21-key/23-key `cperf-client`
-  rows in per-job `.row` files under `--out`, `metadata.txt`, alternating round order, topology,
-  process-tree client/server CPU, load before and after, pinning via `--server-cpus`/`--client-cpus`,
-  `--arms`/`--workloads` subsets, `--help`, a bounded short-window dry-run, and prompt cleanup,
-  with same-run parser controls and measured values never asserted. The LeanIn H2 backpressure
+  `--max-streams 8`). It validates the leading 40-key `cperf-meta` block, per-job 40-key `cperf`
+  rows (28 legacy core keys plus 12 standardized tail keys after `peer_port`; 42-key for LeanIn
+  H2 backpressure with `backpressure_prefix_bytes=98304` and `backpressure_cancel=true` last
+  after `cpu_construction`), 41-key `cperf-headroom` rows after each `hyper-h1-multi`/
+  `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi` last, raw `cperf-client` rows in
+  per-job `.row` files under `--out` (legacy 21-key/22-token rows for `std-standalone`, Node, and
+  hyper; 30-key/31-token LeanIn rows appending `window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops` after `p99_ns`; and
+  32-key/33-token LeanIn H2 backpressure rows with the suffix last), `metadata.txt`, alternating
+  round order, topology, standardized timing fields (`wall_s` measured-window wall,
+  `client_cpu_s` equal to `window_cpu_s` measured-window process CPU, `pre_window_cpu_s` process
+  start through warmup, `total_cpu_s` at measure end, `total_wall_s` driver entry to row),
+  `cpu_construction` (`client-window-self`, `client-window-child-sum`,
+  `loadgen-window-proc-tree`, or `std-invocation-proc-tree`), `server_cpu_s` peer process-tree
+  with `server_cpu_construction=peer-proc-tree-invocation`, opt-in `ANCHOR_METRICS_DIR` sidecar
+  (`window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s measure_wall_s`) with the default
+  21-key anchor stdout row unchanged, `client_process_model`, `client_role=client-vs-anchor`,
+  `server_construction` from the peer `serve-server` line, `match_class=diagnostic-only`,
+  `matched_against=none`, `diagnostic_reason=focused-client-harness`, bounded 514-bucket
+  `bounded-log-histogram` sampling (`sampler_buckets=514`, `task_count`, `lane_loops`), separate
+  warmup and measure phases with strict `completed>0` retained (the earlier `completed=0`
+  observation under issue #225 came from warmup in-flight work consuming the measure window and
+  is fixed by the separate phases), load before and after, pinning via
+  `--server-cpus`/`--client-cpus`, `--arms`/`--workloads` subsets, `--help`, a bounded
+  short-window dry-run, and prompt cleanup, with same-run parser controls and measured values
+  never asserted. The LeanIn H2 backpressure
   limit is the production 1024-frame per-stream response cap
   (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). It documents the LeanIn H2
   backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance
@@ -2786,11 +2803,28 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `lake-manifest.json`, `lean-toolchain`, materialized `leanin`/`sc_tls`,
   `.lake/cscale-provenance`, `.lake/build/bin/cscale_leanin_driver`, cache reuse, and
   `--no-build` provenance/binary/dependency refusals), the Node cluster wrapper
-  `bench/scripts/node-cluster-client.mjs`, hyper single/multi runtime parity, fixed-order
-  `cscale-meta` (53 keys), `cscale` (46 keys), and `cscale-child` (24 keys) rows, declared
-  versus observed connection distribution, delegated `std-standalone` timing and C1
-  backpressure rows, option/validation and cache provenance/binary/dependency refusals, issue
-  #211 duplex refusal/stable-arm rules, raw campaign rows under untracked
+  `bench/scripts/node-cluster-client.mjs`, hyper single/multi runtime parity, 35 declared arms
+  including `loadgen-anchor-h1`/`loadgen-anchor-h2`, `--matrix default|matched` (the matched
+  profile selects 24 matched reference/ceiling arms at bodyless and concurrency 8, producing 26
+  matched-reference rows plus 2 ceiling-reference rows across both protocols), fixed-order
+  `cscale-meta` (56 keys with `cpu_quota_source`, `matrix_profile`, and `matched_construction`
+  before `caveat`), `cscale` (57 keys with the 11 standardized tail keys after `source_row` and
+  the optional LeanIn H2 delegated backpressure suffix last after `diagnostic_reason`), and
+  `cscale-child` (24 keys) rows plus the 46-key wrapper `cscale` prefix grammar, declared
+  versus observed connection distribution, standardized timing and CPU constructions (`wall_s`,
+  `client_cpu_s` equal to `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`,
+  `client-window-self`, `client-window-child-sum`, `loadgen-window-proc-tree`, or
+  `std-invocation-proc-tree`, and `server_cpu_s` peer process-tree with
+  `server_cpu_construction=peer-proc-tree-invocation`), role and match classification
+  (`client_role=client-vs-anchor|loadgen-anchor-server-ceiling`,
+  `match_class=matched-reference|diagnostic-only|ceiling-reference`, `server_construction`,
+  `matched_against`, `diagnostic_reason`), opt-in `ANCHOR_METRICS_DIR` sidecars with the default
+  21-key anchor stdout row unchanged, `cpu_quota=unavailable` accepted with
+  `cpu_quota_source=none`, bounded 514-bucket histogram sampling, separate warmup and measure
+  phases with strict `completed>0` (issue #225), loadgen ceiling rows distinct from the
+  serving-matrix server-side h2load rows, delegated `std-standalone` timing and C1 backpressure
+  rows, option/validation and cache provenance/binary/dependency refusals, issue #211 duplex
+  refusal/stable-arm rules, raw campaign rows under untracked
   `bench/results/client-scaling/`, and bounded dry-run/cleanup shape, asserting shape and
   construction only and never measured values. Construction, commands, recorded workstation
   rows, limits, and the pending reference-instance selection are in `docs/PERFORMANCE.md`
@@ -2811,15 +2845,18 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   materializes the pinned LeanIn/sc_tls dependencies, builds the base and optimized trees
   sequentially, invokes `bench/scripts/run-client-perf.sh` and
   `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized
-  order per round, emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair`
+  order per round, accepts both legacy 28/30-key `cperf` rows and standardized 40/42-key rows
+  (pairing mixed legacy-base/standardized-optimized runs) and both legacy 44-key and
+  standardized 50-key `cinv-timing` rows with the six-key sampler tail before `server_cpu_s`,
+  emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair`
   rows with row-local `unit`/`construction` and `ratio_opt_over_base` fields, refuses invalid
   selections and `#211` `lean-client-n4`/`n8` H2 duplex, and writes raw logs/rows/metadata
-  under `--out` while removing its temporary base tree; the wrapper shape contract reports ten
-  phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total) with
-  help/validation/host-gate/repository-base-dependency-provenance refusals, synthetic
-  canonical/timing/profile parser controls, paired-row and metadata checks, cleanup, and
-  same-run affirmative controls, while asserting output shape only and never asserting
-  measured values. The recorded paired rows, host/toolchain/pinning/load metadata, raw paths,
+  under `--out` while removing its temporary base tree; the wrapper shape contract reports
+  fourteen phase `PASS` lines plus the summary `PASS` line (15 `PASS` lines total) with
+  help/validation/host-gate/repository-base-dependency-provenance refusals, legacy,
+  standardized, mixed-schema and real new-schema row coverage, canonical/timing/profile parser
+  controls, paired-row and metadata checks, cleanup, and same-run affirmative controls, while
+  asserting output shape only and never asserting measured values. The recorded paired rows, host/toolchain/pinning/load metadata, raw paths,
   preserved contracts, behavior correction, and limits are in `docs/PERFORMANCE.md` under
   **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**. This is an
   advisory, non-gating benchmark entry consistent with the benchmark surface statement above:
@@ -2893,7 +2930,12 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   command facts, implemented fast paths and fallbacks, 32-row ClientFacadeContract and
   CV/CSP/std/shape contract preservation, HTTP/1.1 behavior correction, native and canonical
   paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and
-  cadence facts, and the final v0.26.0 workstation development-loop verification section before
+  cadence facts, the recorded workstation development-loop matched-client reference matrix
+  section after the matched-worker section before the v0.29.0 pin adoption section with its
+  date, git head, metadata timestamp, host/toolchain, matched-client construction, loadgen
+  ceiling role separation, standardized metric definitions, 514-bucket histogram and profile
+  concurrency parity, #225 status, exact command, 28-row recorded table, and limits/cadence
+  facts, and the final v0.26.0 workstation development-loop verification section before
   Historical benchmark naming with its measured code state, host/cgroup/scope and tool facts,
   exact commands and raw paths, incomplete shared-scaling rows under issue #217 (two 9-row
   round-1 tables, no complete 17-arm median or stability claim), 27-row H1 old-shape and 4-row

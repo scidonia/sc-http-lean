@@ -118,7 +118,13 @@
 # 27-row old-shape table, four cg-meta blocks, the 4-row callgrind summary with
 # values and deltas, limits/cadence/reference-instance-pending wording,
 # preserved existing H1 headings and old facts, section-scoped guards, and
-# clean/dirty self-controls.
+# clean/dirty self-controls. It also carries the Recorded workstation
+# development-loop matched-client reference matrix (2026-12-22) section after
+# the matched-worker section and before the v0.29.0 pin adoption section with
+# its heading order, host/toolchain/load, matched-client definition, loadgen
+# ceiling and role separation, standardized metric definitions, sidecar,
+# 514-bucket histogram/profile parity, #225 status, exact command, 28-row
+# shape/classification table, limits/cadence facts, and section-scoped guards.
 # Run from the repository root.
 set -u
 
@@ -3466,13 +3472,14 @@ require_focused_client_fact fc-root-devshell '`bench/scripts/run-client-perf.sh`
 require_focused_client_fact fc-single-builds 'It builds `TransportLeanin`, `TransportStd`, and the `anchor-hyper` release binary once'
 require_focused_client_fact fc-templates-cleanup 'copies the two owned templates `bench/scripts/client-perf-leanin-driver.lean` and `bench/scripts/client-perf-std-driver.lean` into the package build directories `packages/transport-leanin/.lake/build/client-perf/` and `packages/transport-std/.lake/build/client-perf/`, and removes the generated drivers and temporary files on exit.'
 require_focused_client_fact fc-fresh-peer 'starts one fresh `anchor-hyper` server peer on loopback `127.0.0.1` with FIFO-held stdin, waits for its `PORT` line, selects the peer workload mode, and passes `--max-streams 8` for HTTP/2 rows.'
-require_focused_client_fact fc-raw-row 'writes its raw 21-key `cperf-client` row (23-key for LeanIn HTTP/2 backpressure, with the two suffix keys after `p99_ns`) to a per-job `.row` file under `--out`'
+require_focused_client_fact fc-raw-row 'writes its raw `cperf-client` row to a per-job `.row` file under `--out`, and waits for stdin EOF so the orchestrator can sample process CPU before it exits. The raw row is the legacy 21-key (22-token) row for `std-standalone`, Node, and hyper; the LeanIn perf driver writes 30 keys (31 tokens) by appending `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, `max_ns`, `sampler_kind=bounded-log-histogram`, `sampler_buckets=514`, `task_count`, and `lane_loops` after `p99_ns`, and a LeanIn HTTP/2 backpressure row writes 32 keys (33 tokens) with `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `lane_loops`.'
 require_focused_client_fact fc-stdin-eof 'waits for stdin EOF so the orchestrator can sample process CPU before it exits.'
 require_focused_client_fact fc-meta-leading 'Stdout carries the leading 40-key `cperf-meta` block in fixed key order'
-require_focused_client_fact fc-cperf-order 'one 28-key `cperf` row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds'
-require_focused_client_fact fc-headroom-adjacency 'immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 29-key `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi` appended.'
+require_focused_client_fact fc-cperf-order 'one 40-key `cperf` row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds'
+require_focused_client_fact fc-headroom-adjacency 'immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 41-key `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi` appended last.'
 require_focused_client_fact fc-cperf-keys '`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`'
-require_focused_client_fact fc-backpressure-suffix 'LeanIn HTTP/2 backpressure rows carry 30 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port`.'
+require_focused_client_fact fc-cperf-tail 'followed by the 12 standardized tail keys in this exact order (`total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model client_role server_construction server_cpu_construction match_class matched_against diagnostic_reason cpu_construction`)'
+require_focused_client_fact fc-backpressure-suffix 'LeanIn HTTP/2 backpressure rows carry 42 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `cpu_construction`.'
 require_focused_client_fact fc-metadata-file 'Raw metadata, `lscpu`, CPU online and affinity output, load average, `uname`, and toolchain versions are written to `<out>/metadata.txt`; the first 40 lines match the `cperf-meta` block.'
 require_focused_client_fact fc-defaults 'Defaults are `--rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf`, all 13 arms and all 8 workloads, with `pinning=none` unless `--server-cpus` or `--client-cpus` is supplied.'
 require_focused_client_fact fc-options 'Options also include `--arms` and `--workloads` comma-separated subsets and `-h`/`--help`.'
@@ -3513,9 +3520,15 @@ require_focused_client_fact fc-duplex-contract-scope 'The bounded contract `benc
 require_focused_client_fact fc-duplex-harness-matrix 'The full harness and matrix in `bench/scripts/run-client-perf.sh` still support all 13 arms and all 8 workloads, including `lean-client-n4` and `lean-client-n8` H2 duplex when selected via `run-client-perf.sh`; the exemption narrows only the bounded shape contract coverage, not the harness. No retry-as-pass or masking is used.'
 require_focused_client_fact fc-common-peer 'The common fast peer is `anchor-hyper` in server role for both protocols and every workload.'
 require_focused_client_fact fc-node-server-unchanged 'the Node server `bench/anchor-node/server.mjs` is unchanged.'
-require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with no separate headroom process.'
-require_focused_client_fact fc-cpu-deltas 'client and server CPU seconds from process-tree `utime+stime` deltas in `/proc/<pid>/stat` divided by `getconf CLK_TCK`'
-require_focused_client_fact fc-load 'host load before and after from the first field of `/proc/loadavg`.'
+require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 40 keys plus `source_arm=hyper-<proto>-multi` last, derived from that client row with no separate headroom process.'
+require_focused_client_fact fc-cpu-deltas 'Every row carries the standardized timing fields inline: `wall_s` is the measured-window wall seconds; `client_cpu_s` equals `window_cpu_s` on every row and is the measured-window process CPU seconds; `pre_window_cpu_s` is process CPU from process start through warmup; `total_cpu_s` is process CPU at measure end; and `total_wall_s` is driver-entry-to-row wall seconds.'
+require_focused_client_fact fc-cpu-construction '`cpu_construction` is `client-window-self` for LeanIn, Node, and hyper rows and `std-invocation-proc-tree` for `std-standalone`'
+require_focused_client_fact fc-server-cpu-construction '`server_cpu_s` is the peer process-tree from before client start through the row, with `server_cpu_construction=peer-proc-tree-invocation`'
+require_focused_client_fact fc-anchor-sidecar 'Node and hyper anchors write `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s` to a single three-decimal-line metrics file in the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client` stdout row is unchanged, and `measure_wall_s` must equal the raw row'"'"'s `wall_s` with no sidecar written when the environment variable is unset.'
+require_focused_client_fact fc-roles 'The harness composes `client_process_model` from client and runtime (`single-process-carrier-threads` for LeanIn, `single-process-client-facade` for `std-standalone`, `single-process-event-loop` for Node, `single-process-current-thread-runtime` for hyper single, `single-process-multi-thread-tokio-runtime` for hyper multi), `client_role=client-vs-anchor`, `server_construction` from the peer'"'"'s `serve-server` line (`anchor-hyper;runtime=...;workers=...;declared_workers=...;workload=...;max_streams=...`), `match_class=diagnostic-only`, `matched_against=none`, and `diagnostic_reason=focused-client-harness`.'
+require_focused_client_fact fc-histogram 'The LeanIn perf driver uses a fixed 514-bucket bounded log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`; bucket 0 holds zero, 16 linear sub-buckets per octave over `[1, 2^32)`, and a fixed overflow bucket) and reports `max_ns`, `task_count`, and per-lane `lane_loops`, and it separates warmup and measured phases so an in-flight warmup operation cannot consume the measured window.'
+require_focused_client_fact fc-225 '`completed=0` is rejected and strict `completed>0` is retained; the earlier `completed=0` observation under issue #225 came from warmup in-flight work consuming the measured window and is fixed by the separate warmup and measure phases.'
+require_focused_client_fact fc-load 'Host load before and after comes from the first field of `/proc/loadavg`.'
 require_focused_client_fact fc-pinning 'Optional `--server-cpus` and `--client-cpus` prefix the peer and client commands with `taskset -c <list>` and record `server_cpus`, `client_cpus`, and `pinning` (`none` or `server=...; client=...`).'
 require_focused_client_fact fc-meta-keys 'The 40 `cperf-meta` keys include host, kernel, architecture, `nproc`, `nproc --all`, CPU model and governor, `lscpu` topology fields, CPU online mask, `cpus_allowed_list`, `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, Node/cargo/rustc/Lean versions, the hyper and tokio lockfile versions, git HEAD, LeanIn pin, pinning, load, window and round settings, selected arms and workloads, output directory, headroom construction, and the same-host loopback caveat'
 require_focused_client_fact fc-topology-sampled 'Hardware topology is sampled at run time, not assumed.'
@@ -3526,7 +3539,8 @@ require_focused_client_fact fc-command-anchor-workloads 'nix develop "path:$PWD"
 require_focused_client_fact fc-command-client-facade 'nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh'
 require_focused_client_fact fc-command-reference '--rounds 3 --warmup-seconds 2 --measure-seconds 5'
 require_focused_client_fact fc-command-reference-out '--out bench/results/client-perf-reference'
-require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block, the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files, `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without asserting measured values.'
+require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block, the 40/42-key `cperf` rows with the 12-key standardized tail and H2 backpressure suffix last, the 41-key `cperf-headroom` rows with `source_arm` last, raw 30/32-key LeanIn and 21-key legacy std/node/hyper `.row` files, the opt-in `ANCHOR_METRICS_DIR` five-key sidecars with `measure_wall_s==wall_s`, alternating round order, `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without asserting measured values.'
+require_focused_client_fact fc-fastpath-schema 'The paired fast-path wrapper `bench/scripts/run-client-fastpath-ab.sh` accepts both the legacy 28/30-key `cperf` rows and the standardized 40/42-key rows and both the legacy 44-key and standardized 50-key `cinv-timing` rows, pairing mixed legacy-base/standardized-optimized runs.'
 require_focused_client_fact fc-anchor-contract-description '`anchor-workloads.sh` checks the `anchor-hyper` server workload modes and Node/hyper client anchors on loopback.'
 require_focused_client_fact fc-historical-preserved 'The historical `client-facade-bench.sh` smoke script and its `cfbench` rows are preserved unchanged and are not replaced by this harness.'
 require_focused_client_fact fc-pending-no-rows 'The focused harness is ready for the canonical pre-optimization reference baseline, and no reference-instance rows are recorded yet.'
@@ -5658,15 +5672,18 @@ if [ -z "$s4_section" ]; then
   group_fail=1
 else
   require_s4_fact s4-facts-harness orchestrator '`bench/scripts/run-client-scaling.sh` is the campaign orchestrator. It validates declared arms, protocols, workloads, sweeps, and options before any build or process start, starts one fresh `anchor-hyper` loopback peer per row, observes client/server CPU and connection counts, and emits fixed-order row families.'
-  require_s4_fact s4-facts-harness arms33 'Its default declaration has `33` arms: LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`, `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`, `hyper-h2-multi-t1/t2/t4/t8`.'
+  require_s4_fact s4-facts-harness arms35 'Its default declaration has `35` arms: LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`, `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`, `hyper-h2-multi-t1/t2/t4/t8`; loadgen `loadgen-anchor-h1`, `loadgen-anchor-h2`.'
   require_s4_fact s4-facts-harness workloads 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, and `backpressure`.'
-  require_s4_fact s4-facts-harness options 'Options are `--arm`/`--arms`, `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`, `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`, `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`, `--measure-seconds`, `--rounds`, `--server-cpus`, `--client-cpus`, `--out`, `--no-build`, `--native`/`--execution native|interpreted`, `--observe-interval-ms`, and `-h`/`--help`.'
-  require_s4_fact s4-facts-harness cscale-meta-keys '- `cscale-meta` has `53` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction caveat`.'
-  require_s4_fact s4-facts-harness cscale-keys '- `cscale` has `46` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row`; LeanIn HTTP/2 delegated backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `source_row`.'
+  require_s4_fact s4-facts-harness options 'Options are `--matrix default|matched`, `--arm`/`--arms`, `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`, `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`, `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`, `--measure-seconds`, `--rounds`, `--server-cpus`, `--client-cpus`, `--out`, `--no-build`, `--native`/`--execution native|interpreted`, `--observe-interval-ms`, and `-h`/`--help`.'
+  require_s4_fact s4-facts-harness matrix-profile 'The `--matrix default|matched` option selects the matrix profile (default `default`); `matched` restricts to the 24 matched reference/ceiling arms (`lean-client-n1/n2/n4/n8`, `node-h1`, `node-h2`, `node-h1-cluster-c2/c4/c8`, `node-h2-cluster-c2/c4/c8`, `hyper-h1-single`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-multi-t1/t2/t4/t8`, `loadgen-anchor-h1`, `loadgen-anchor-h2`) and defaults to `bodyless` and concurrency `8`.'
+  require_s4_fact s4-facts-harness cscale-meta-keys '- `cscale-meta` has `56` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction cpu_quota_source matrix_profile matched_construction caveat`.'
+  require_s4_fact s4-facts-harness cscale-meta-semantics '`cpu_quota_source` is `none` when `cpu_quota=unavailable`; `matrix_profile` is `default|matched`; `matched_construction` is `none` for `default` and `concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling` for `matched`.'
+  require_s4_fact s4-facts-harness cscale-keys '- `cscale` has `57` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model client_role server_construction server_cpu_construction match_class matched_against diagnostic_reason`; LeanIn HTTP/2 delegated backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `diagnostic_reason`.'
   require_s4_fact s4-facts-harness cscale-child-keys '- `cscale-child` has `24` keys in fixed order: `round arm slot pid status connections max_connections m concurrency handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns observed_connections_samples observed_connections_min observed_connections_median observed_connections_max start_offset_ms`.'
+  require_s4_fact s4-facts-harness wrapper-prefix 'Node cluster wrapper rows keep the `46`-key `cscale` prefix (the 11 standardized tail keys omitted) and have their own parser; the harness rejects a wrapper row in its 57-key grammar and the wrapper rejects a harness row in its 46-key grammar.'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s4-facts-harness: harness orchestrator, 33 arms, workloads, options, and 53/46/24-key row families present\n'
+  printf 'PASS s4-facts-harness: harness orchestrator, 35 arms, workloads, options, matrix profile, and 56/57/46/24-key row families present\n'
 fi
 
 group_fail=0
@@ -5682,7 +5699,9 @@ else
   require_s4_fact s4-facts-driver handshake 'Handshake `cold` constructs a fresh `Standalone` per operation; `reuse` retains the arm'"'"'s configured client/pool across requests.'
   require_s4_fact s4-facts-driver workload-validation 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex` (H2), `subscription` (H2), and `handshake` (cold/reuse); responses are validated for status `200`, exact body bytes/chunks, and `Content-Length` when present; `upload` and `duplex` wrap a `BodySource` so `openReader`/`next` call counts and durations are recorded.'
   require_s4_fact s4-facts-driver duplex-211 'Duplex on `lean-client-n4`/`n8` is refused under the known HTTP/2 duplex receive-cancellation race (issue #211); stable arms are `lean-standalone`, `lean-client-n1`, `lean-client-n2`, and `lean-originpool`.'
-  require_s4_fact s4-facts-driver cpu-driver 'CPU is `driver-window` (`window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s` from `/proc/self/stat` utime+stime ticks, excluding Lean elaboration); optional `--metered` prints a diagnostic `cinv-meter` row.'
+  require_s4_fact s4-facts-driver cpu-driver 'The driver reports standardized timing fields: `window_cpu_s` is measured-window process CPU self ticks, `pre_window_cpu_s` is process CPU from process start through warmup, `total_cpu_s` is CPU at measure end, and `total_wall_s` is driver-entry-to-row wall, with `cpu_construction=client-window-self`.'
+  require_s4_fact s4-facts-driver histogram 'It uses a fixed 514-bucket bounded log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`; bucket 0 zero, 16 linear sub-buckets per octave over `[1, 2^32)`, fixed overflow bucket) and exposes normalized `cinv-timing` fields `total_wall_s`, `max_ns`, `sampler_kind`, `sampler_buckets`, `task_count`, and `lane_loops` appended after `source_next_ns` and before `server_cpu_s`, with lane loop counts summing to `task_count`.'
+  require_s4_fact s4-facts-driver profile-parity 'Pinned `profile` mode distributes the request quota across `plan.concurrency` loops per worker lane the same way timing mode does (profile concurrency parity) and records the same `task_count`/`lane_loops` fields.'
   require_s4_fact s4-facts-driver raw-files 'Direct raw files are `.row/.client.out/.client.err/.peer.out/.peer.err/.connections.samples` (`.row` is the normalized `cinv-timing` line and `.client.out` carries one `cinv-client` row), with no `.source.*`, `.children.row`, `.pidfile`, or `source/` directory.'
 fi
 if [ "$group_fail" -eq 0 ]; then
@@ -5721,9 +5740,13 @@ else
   require_s4_fact s4-facts-delegated cluster-raw 'Children start independently without a barrier; `start_offset_ms` records each child'"'"'s spawn offset. Raw files are `.row/.children.row/.source.out/.source.err/.peer.out/.peer.err/.pidfile`, with no `.connections.samples`.'
   require_s4_fact s4-facts-delegated hyper-rows '**Hyper rows** invoke `bench/anchor-hyper --role client` directly (`source_harness=anchor-hyper-client`). Single-runtime arms run `runtime=single` (`workers=1`) including explicit connection pools (`hyper-{h1,h2}-single-c2/c4/c8`); multi-runtime arms run `runtime=multi --tokio-workers N` for `N` in `{1,2,4,8}` with connections matched to thread count by default and `--connections` overriding the declaration.'
   require_s4_fact s4-facts-delegated anchor-observation 'Anchor rows observe established loopback TCP connections to the peer port from `/proc/net/tcp` and `/proc/net/tcp6` state `01` sampled every `50` ms during the client run with upper median.'
+  require_s4_fact s4-facts-delegated loadgen '**Loadgen ceiling rows:** `loadgen-anchor-h1` and `loadgen-anchor-h2` start the same `anchor-hyper` server peer and run `h2load` against it (`--h1 -c 1 -m 1` for H1, `-p h2c -m 8 -c 1` for H2); they are load-generator/anchor-server ceiling references (`client_role=loadgen-anchor-server-ceiling`, `match_class=ceiling-reference`, `diagnostic_reason=loadgen-ceiling`, `matched_against=server=anchor-hyper;workload=bodyless;protocol=<p>;connections=1;m=<m>`) and are distinct from the server-side h2load rows of `run-serving-matrix.sh`.'
+  require_s4_fact s4-facts-delegated loadgen-row 'Their rows carry `client=h2load`, `runtime=h2load`, `declared_construction=h2load-anchor-server-ceiling-h1|h2`, `source_harness=h2load`, `cpu_construction=loadgen-window-proc-tree`, `client_process_model=h2load-process`, one connection, `pending_limit=concurrency`, fixed concurrency/m `1/1` H1 and `8/8` H2, and a 21-key raw `cperf-client` `.row`.'
+  require_s4_fact s4-facts-delegated roles '**Construction, roles, and match classification:** every row carries `client_process_model` (`single-process-carrier-threads`, `single-process-client-facade`, `single-process-event-loop`, `multi-process-event-loops`, `single-process-current-thread-runtime`, `single-process-multi-thread-tokio-runtime`, or `h2load-process`), `client_role` (`client-vs-anchor` or `loadgen-anchor-server-ceiling`), `server_construction` built from the peer'"'"'s `serve-server` line (`anchor-hyper;runtime=<single|multi>;workers=<N>;declared_workers=<N|auto>;workload=<mode>;max_streams=<n>`), and `server_cpu_construction=peer-proc-tree-invocation`.'
+  require_s4_fact s4-facts-delegated classification '`match_class=matched-reference` identifies rows on the 24 matched arms at `connections=workers`, `concurrency=8`, `m=1` for H1 or `m=8` for H2, `max_connections=default`, `workload=bodyless`, with server `anchor-hyper`; `match_class=ceiling-reference` identifies the loadgen ceiling rows; `match_class=diagnostic-only` rows carry `matched_against=none` and a reason (`connections-not-workers`, `concurrency-not-matched`, `m-not-matched`, `max-connections-not-default`, `arm-not-matched`, `non-distributed-client`, `cluster-c1-duplicate-single`, `single-runtime-connections-sweep`, `workload-not-bodyless`, or `handshake-cold`/`handshake-reuse`) and are never matched-reference evidence.'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, and observation facts present\n'
+  printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, loadgen, roles, classification, and observation facts present\n'
 fi
 
 group_fail=0
@@ -5736,10 +5759,14 @@ else
   require_s4_fact s4-facts-connections cluster-inodes 'Node cluster rows sample per-child `/proc/<pid>/fd` socket inodes in `node-cluster-client.mjs`.'
   require_s4_fact s4-facts-connections leanin-shared 'LeanIn worker threads share one process, so per-worker connection distribution is declared by per-worker construction and externally observed only at process/server total. No data-path relay is used.'
   require_s4_fact s4-facts-connections cold-ephemeral 'Cold-handshake rows create ephemeral per-operation connections, so observed max and median can exceed the persistent declared connection count; min/median samples are diluted by the wider peer-active window, while max matches declared connections on steady rows.'
-  require_s4_fact s4-facts-connections cpu-construction '`client_cpu_s` is `driver-window` in-window self CPU for direct LeanIn and delegated std timing rows and process-tree client CPU (`cpu_construction=proc-tree`) for anchor and backpressure rows; `server_cpu_s` is the peer process-tree CPU.'
+  require_s4_fact s4-facts-connections cpu-construction '`client_cpu_s` equals `window_cpu_s` on every row and is the measured-window process CPU; `pre_window_cpu_s` is process CPU from process start through warmup, `total_cpu_s` is at measure end, and `total_wall_s` is driver entry to row.'
+  require_s4_fact s4-facts-connections cpu-construction-values '`cpu_construction` is `client-window-self` (direct LeanIn, delegated std timing and perf non-backpressure, and single-process anchor/backpressure client window CPU), `client-window-child-sum` (Node cluster child window sum, with aggregate `total_wall_s` the maximum child total wall), `loadgen-window-proc-tree` (h2load measured-invocation proc-tree CPU), or `std-invocation-proc-tree` (delegated std backpressure external proc-tree CPU).'
+  require_s4_fact s4-facts-connections server-cpu '`server_cpu_s` is the peer process-tree from before client start through the row (`server_cpu_construction=peer-proc-tree-invocation`); Node and hyper anchors emit `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s` through the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client` stdout row is unchanged.'
+  require_s4_fact s4-facts-connections quota '`cpu_quota=unavailable` is accepted as an explicit token with `cpu_quota_source=none` when no readable cgroup quota source exists, and `usable_cpu_disclosure` carries the same token.'
+  require_s4_fact s4-facts-connections completed-225 '`completed=0` is rejected (strict `completed>0` retained); the earlier `completed=0` observation under issue #225 was caused by warmup in-flight work consuming the measured window and is fixed by separate warmup and measure phases.'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s4-facts-connections: declared-versus-observed connections, sampling, relay, cold-handshake, and CPU construction facts present\n'
+  printf 'PASS s4-facts-connections: declared-versus-observed connections, sampling, relay, cold-handshake, standardized metrics, quota, and #225 facts present\n'
 fi
 
 s4_expected_campaign_commands="$(
@@ -10595,6 +10622,7 @@ fi
 b16_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
 b16_prev_heading='## Recorded LeanIn v0.28.1 pin adoption and runtime verification'
 b16_next_heading='## Recorded LeanIn v0.29.0 pin adoption and runtime verification'
+b16_matched_client_heading='## Recorded workstation development-loop matched-client reference matrix (2026-12-22)'
 b16_hist_heading='## Historical benchmark naming'
 b16_table_header='| Arm | workers/runtime | req/s median (min–max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |'
 b16_table_sep='| --- | --- | ---: | ---: | ---: | ---: | --- |'
@@ -10664,12 +10692,19 @@ b16_check_heading() {
   fi
   next_heading="$(awk -v n="$new_line" 'NR > n && /^## / {print; exit}' "$path")"
   next_heading_line="$(awk -v n="$new_line" 'NR > n && /^## / {print NR; exit}' "$path")"
-  if [ "$next_heading" != "$b16_next_heading" ]; then
-    printf 'FAIL headings-b16: matched-worker section is not immediately before the v0.29.0 pin adoption section (next heading: %s)\n' "${next_heading:-none}" >&2
+  if [ "$next_heading" != "$b16_matched_client_heading" ]; then
+    printf 'FAIL headings-b16: matched-worker section is not immediately before the matched-client section (next heading: %s)\n' "${next_heading:-none}" >&2
     bad=1
   fi
   if [ -z "$next_heading_line" ] || [ "$next_heading_line" -ge "$hist_line" ]; then
-    printf 'FAIL headings-b16: v0.29.0 pin adoption section is not before Historical benchmark naming\n' >&2
+    printf 'FAIL headings-b16: matched-client section is not before Historical benchmark naming\n' >&2
+    bad=1
+  fi
+  local matched_client_line next_after_client
+  matched_client_line="$(grep -nxF -- "$b16_matched_client_heading" "$path" | cut -d: -f1 | head -n 1)"
+  next_after_client="$(awk -v n="$matched_client_line" 'NR > n && /^## / {print; exit}' "$path")"
+  if [ -z "$matched_client_line" ] || [ "$next_after_client" != "$b16_next_heading" ]; then
+    printf 'FAIL headings-b16: matched-client section is not immediately before the v0.29.0 pin adoption section (next heading: %s)\n' "${next_after_client:-none}" >&2
     bad=1
   fi
   if [ -z "$(b16_section "$path")" ]; then
@@ -10947,5 +10982,345 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-b16: matched-worker section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
 fi
 rm -rf -- "$b16_tmp"
+
+# --- Recorded workstation development-loop matched-client reference matrix (2026-12-22) ---
+b17_heading='## Recorded workstation development-loop matched-client reference matrix (2026-12-22)'
+b17_prev_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+b17_next_heading='## Recorded LeanIn v0.29.0 pin adoption and runtime verification'
+b17_hist_heading='## Historical benchmark naming'
+b17_repro_heading='## Reproducing'
+b17_table_header='| Arm | Protocol | Workers | Connections | Concurrency | m | req_s | p50_ns | p99_ns | client_cpu_s | wall_s | total_wall_s | role/match |'
+b17_table_sep='| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'
+
+b17_section() {
+  awk -v h="$b17_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+b17_flat_section() {
+  b17_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+b17_section_flat_needles() {
+  cat <<'B17_FACTS'
+label@@@28-row matched-client reference matrix
+date@@@on 2026-12-22
+git-head@@@2e237c19616f0ec0ce7f6679edb3f77584a47df7
+timestamp@@@2026-12-22T11:01:30Z
+workstation@@@workstation development-loop rows, not canonical reference-instance figures
+host@@@host `guanyin`, Linux `6.18.68` (x86_64), `32` CPUs (`0-31`)
+cpu@@@AMD Ryzen 9 7950X3D 16-Core Processor
+ram@@@RAM `127907` MB total and `99752` MB available
+threads-env@@@thread environment variables `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` unset
+quota@@@`cpu_quota=unavailable` with `cpu_quota_source=none`
+disclosure@@@`nproc=32;nproc_all=32;affinity_count=32;cpu_quota=unavailable;usable_cpus=32`
+load@@@`6.27` before and `9.12` after the run
+lean@@@Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+leanin@@@LeanIn `v0.29.2`, `sc_tls` `v0.8.0`
+node@@@Node `v24.21.0`
+cargo@@@cargo `1.98.0 (797e8a9bc 2026-08-05)`
+rustc@@@rustc `1.98.1 (48a229cea 2026-09-01)`
+hyper@@@hyper `1.13.1`, and Tokio `1.54.2`
+external-raw@@@raw outputs directed to an external measurements directory outside the tracked repository
+command@@@nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 1 --warmup-seconds 0.3 --measure-seconds 1.0 --out <external measurements directory>
+matched-arms@@@The 24 matched arms are LeanIn `lean-client-n1`
+node-arms@@@Node single-process `node-h1`, `node-h2` and Node cluster `node-h1-cluster-c2`, `node-h1-cluster-c4`, `node-h1-cluster-c8`, `node-h2-cluster-c2`, `node-h2-cluster-c4`, `node-h2-cluster-c8`
+hyper-arms@@@hyper single-runtime `hyper-h1-single`, `hyper-h2-single` and hyper multi-runtime `hyper-h1-multi-t1`, `hyper-h1-multi-t2`, `hyper-h1-multi-t4`, `hyper-h1-multi-t8`, `hyper-h2-multi-t1`, `hyper-h2-multi-t2`, `hyper-h2-multi-t4`, `hyper-h2-multi-t8`
+rows-count@@@giving 26 matched-reference rows plus the two loadgen ceiling rows
+construction@@@`connections=workers`, `concurrency=8`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2, `max_connections=default`, workload `bodyless`, warmup `0.3` s, measure `1.0` s, rounds `1`
+no-pinning@@@no CPU pinning (`pinning=none`, `server_cpus=none`, `client_cpus=none`)
+server-construction@@@`anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=0`
+server-construction-h2@@@`anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=8`
+failed-busy@@@All 28 rows completed with `failed=0` and `busy=0`.
+loadgen-not-serving@@@load-generator/anchor-server ceiling references, not the server-side h2load rows of `bench/scripts/run-serving-matrix.sh`
+role-separation@@@the `client-vs-anchor` rows here measure each client arm against the shared `anchor-hyper` server
+loadgen-role@@@`loadgen-anchor-server-ceiling` rows are the loadgen ceiling references
+diagnostic@@@Unmatched worker, thread, connection, concurrency, `m`, `max_connections`, workload, handshake, or non-distributed-client rows are classified `diagnostic-only` with `matched_against=none` and a reason, and are never matched-reference evidence.
+metric-wall@@@`wall_s` is the measured-window wall seconds; `client_cpu_s` equals `window_cpu_s` and is the measured-window process CPU seconds
+metric-pre@@@`pre_window_cpu_s` is process CPU from process start through warmup; `total_cpu_s` is process CPU at measure end; and `total_wall_s` is driver-entry-to-row wall seconds
+cpu-construction@@@`cpu_construction` is `client-window-self` (direct LeanIn and single-process anchor client window CPU), `client-window-child-sum` (Node cluster child window sum), `loadgen-window-proc-tree` (h2load measured-invocation proc-tree CPU), or `std-invocation-proc-tree` (delegated `std-standalone` backpressure external proc-tree CPU)
+server-cpu@@@`server_cpu_s` is the peer process-tree from before client start through the row, with `server_cpu_construction=peer-proc-tree-invocation`
+sidecar@@@`window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s` through the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client` stdout row is unchanged
+histogram@@@bounded 514-bucket log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`) and expose `max_ns`, `task_count`, and `lane_loops`
+profile-parity@@@pinned profile mode distributes the request quota across the offered concurrency loops per worker lane the same way timing mode does (profile concurrency parity), with lane loop counts summing to `task_count`
+quota-accepted@@@`cpu_quota=unavailable` is accepted as an explicit token with `cpu_quota_source=none`
+strict-completed@@@strict `completed>0` is retained
+issue-225@@@the earlier `completed=0` observation under issue #225 came from warmup in-flight work consuming the measured window and is fixed by separating the warmup and measure phases
+table-p50@@@`p50_ns` and `p99_ns` are printed integer nanoseconds from the bounded 514-bucket log histogram and are quoted as printed without conversion
+limits-workstation@@@workstation development-loop rows on a shared 32-CPU host with desktop and host background load
+limits-not-canonical@@@not canonical reference-instance figures
+limits-no-claim@@@no release or canonical claim is made from them
+limits-never@@@No contract asserts these measured values
+limits-cadence@@@Re-measure this section when the host, topology, CPU quota, toolchain, LeanIn pin, or scaling driver/script/workload construction changes
+limits-replaced@@@a later leased-reference-instance run replaces this matrix as the canonical record only when canonical rows are recorded
+B17_FACTS
+}
+
+b17_check_heading() {
+  local path="$1" bad=0 count client_line prev_line next_heading next_line hist_line repro_line
+  count="$(grep -cxF -- "$b17_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-b17: matched-client section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  client_line="$(grep -nxF -- "$b17_heading" "$path" | cut -d: -f1 | head -n 1)"
+  prev_line="$(grep -nxF -- "$b17_prev_heading" "$path" | cut -d: -f1 | head -n 1)"
+  hist_line="$(grep -nxF -- "$b17_hist_heading" "$path" | cut -d: -f1 | head -n 1)"
+  repro_line="$(grep -nxF -- "$b17_repro_heading" "$path" | cut -d: -f1 | head -n 1)"
+  if [ -z "$client_line" ] || [ -z "$prev_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-b17: required headings missing for line order (matched-worker, matched-client, Historical benchmark naming, Reproducing)\n' >&2
+    return 1
+  fi
+  if [ "$client_line" -le "$prev_line" ] || [ "$client_line" -ge "$hist_line" ] || [ "$hist_line" -ge "$repro_line" ]; then
+    printf 'FAIL headings-b17: matched-client heading order invalid (matched-worker %s, matched-client %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$client_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  next_heading="$(awk -v n="$client_line" 'NR > n && /^## / {print; exit}' "$path")"
+  next_line="$(awk -v n="$client_line" 'NR > n && /^## / {print NR; exit}' "$path")"
+  if [ "$next_heading" != "$b17_next_heading" ]; then
+    printf 'FAIL headings-b17: matched-client section is not immediately before the v0.29.0 pin adoption section (next heading: %s)\n' "${next_heading:-none}" >&2
+    bad=1
+  fi
+  if [ -z "$next_line" ] || [ "$next_line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-b17: v0.29.0 pin adoption section is not before Historical benchmark naming\n' >&2
+    bad=1
+  fi
+  if [ -z "$(b17_section "$path")" ]; then
+    printf 'FAIL headings-b17: matched-client section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+b17_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(b17_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-b17: matched-client section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-b17: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(b17_section_flat_needles)"
+  return "$bad"
+}
+
+b17_check_table() {
+  local path="$1" rows_tsv row_count line_no expected_line bad=0
+  local -a expected=()
+  expected[0]='lean-client-n1|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[1]='lean-client-n1|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[2]='lean-client-n2|h1|2|2|8|1|client-vs-anchor/matched-reference'
+  expected[3]='lean-client-n2|h2|2|2|8|8|client-vs-anchor/matched-reference'
+  expected[4]='lean-client-n4|h1|4|4|8|1|client-vs-anchor/matched-reference'
+  expected[5]='lean-client-n4|h2|4|4|8|8|client-vs-anchor/matched-reference'
+  expected[6]='lean-client-n8|h1|8|8|8|1|client-vs-anchor/matched-reference'
+  expected[7]='lean-client-n8|h2|8|8|8|8|client-vs-anchor/matched-reference'
+  expected[8]='node-h1|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[9]='node-h2|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[10]='node-h1-cluster-c2|h1|2|2|8|1|client-vs-anchor/matched-reference'
+  expected[11]='node-h1-cluster-c4|h1|4|4|8|1|client-vs-anchor/matched-reference'
+  expected[12]='node-h1-cluster-c8|h1|8|8|8|1|client-vs-anchor/matched-reference'
+  expected[13]='node-h2-cluster-c2|h2|2|2|8|8|client-vs-anchor/matched-reference'
+  expected[14]='node-h2-cluster-c4|h2|4|4|8|8|client-vs-anchor/matched-reference'
+  expected[15]='node-h2-cluster-c8|h2|8|8|8|8|client-vs-anchor/matched-reference'
+  expected[16]='hyper-h1-single|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[17]='hyper-h1-multi-t1|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[18]='hyper-h1-multi-t2|h1|2|2|8|1|client-vs-anchor/matched-reference'
+  expected[19]='hyper-h1-multi-t4|h1|4|4|8|1|client-vs-anchor/matched-reference'
+  expected[20]='hyper-h1-multi-t8|h1|8|8|8|1|client-vs-anchor/matched-reference'
+  expected[21]='hyper-h2-single|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[22]='hyper-h2-multi-t1|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[23]='hyper-h2-multi-t2|h2|2|2|8|8|client-vs-anchor/matched-reference'
+  expected[24]='hyper-h2-multi-t4|h2|4|4|8|8|client-vs-anchor/matched-reference'
+  expected[25]='hyper-h2-multi-t8|h2|8|8|8|8|client-vs-anchor/matched-reference'
+  expected[26]='loadgen-anchor-h1|h1|1|1|1|1|loadgen-anchor-server-ceiling/ceiling-reference'
+  expected[27]='loadgen-anchor-h2|h2|1|1|8|8|loadgen-anchor-server-ceiling/ceiling-reference'
+  rows_tsv="$b17_tmp/matched-client-rows.tsv"
+  awk -v h="$b17_heading" -v hdr="$b17_table_header" -v sep="$b17_table_sep" '
+    $0 == h {insec=1; next}
+    insec && /^## / {exit}
+    insec && $0 == hdr {state=1; next}
+    state == 1 && $0 == sep {state=2; next}
+    state == 2 && /^\|/ {print; next}
+    state == 2 {exit}
+  ' "$path" >"$b17_tmp/matched-client-rows.raw"
+  awk -F'|' '
+    {
+      out = ""
+      for (i = 2; i < NF; i++) {
+        cell = $i
+        gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        out = (i == 2) ? cell : out "\t" cell
+      }
+      print out
+    }
+  ' "$b17_tmp/matched-client-rows.raw" >"$rows_tsv"
+  row_count="$(wc -l <"$rows_tsv" | tr -d ' ')"
+  if [ "$row_count" -ne 28 ]; then
+    printf 'FAIL table-b17: matched-client table has %s rows, expected exactly 28\n' "$row_count" >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b17_table_header" "$path"; then
+    printf 'FAIL table-b17: matched-client table header missing or altered\n' >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b17_table_sep" "$path"; then
+    printf 'FAIL table-b17: matched-client table separator missing or altered\n' >&2
+    bad=1
+  fi
+  for ((line_no = 0; line_no < 28; line_no++)); do
+    expected_line="${expected[$line_no]}"
+    local row c1 c2 c3 c4 c5 c6 c13
+    row="$(sed -n "$((line_no + 1))p" "$rows_tsv")"
+    if [ -z "$row" ]; then
+      printf 'FAIL table-b17: missing row %s\n' "$((line_no + 1))" >&2
+      bad=1
+      continue
+    fi
+    local -a cells=()
+    IFS=$'\t' read -r -a cells <<<"$row"
+    if [ "${#cells[@]}" -ne 13 ]; then
+      printf 'FAIL table-b17: row %s has %s cells, expected 13\n' "$((line_no + 1))" "${#cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    c1="${cells[0]#\`}"
+    c1="${c1%\`}"
+    c2="${cells[1]}"
+    c3="${cells[2]}"
+    c4="${cells[3]}"
+    c5="${cells[4]}"
+    c6="${cells[5]}"
+    c13="${cells[12]}"
+    if [ "$c1|$c2|$c3|$c4|$c5|$c6|$c13" != "$expected_line" ]; then
+      printf 'FAIL table-b17: row %s construction/classification is %s/%s/%s/%s/%s/%s/%s, expected %s\n' \
+        "$((line_no + 1))" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$c13" "$expected_line" >&2
+      bad=1
+    fi
+    if ! [[ ${cells[6]} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+      printf 'FAIL table-b17: row %s req/s shape invalid: %s\n' "$((line_no + 1))" "${cells[6]}" >&2
+      bad=1
+    fi
+    if ! [[ ${cells[7]} =~ ^[0-9]+$ && ${cells[8]} =~ ^[0-9]+$ ]]; then
+      printf 'FAIL table-b17: row %s latency shape invalid: %s/%s\n' "$((line_no + 1))" "${cells[7]}" "${cells[8]}" >&2
+      bad=1
+    fi
+    if ! [[ ${cells[9]} =~ ^[0-9]+\.[0-9]{3}$ && ${cells[10]} =~ ^[0-9]+\.[0-9]{3}$ && ${cells[11]} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+      printf 'FAIL table-b17: row %s CPU/wall shape invalid: %s/%s/%s\n' "$((line_no + 1))" "${cells[9]}" "${cells[10]}" "${cells[11]}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+b17_guard_process_vocab() {
+  b17_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+b17_guard_local_path() {
+  b17_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+b17_guard_escape() {
+  b17_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+b17_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(b17_section "$path")" ]; then
+    printf 'FAIL guards-b17: matched-client section missing or empty\n' >&2
+    return 1
+  fi
+  if b17_guard_process_vocab "$path"; then
+    printf 'FAIL guards-b17: process or plan vocabulary in matched-client section\n' >&2
+    bad=1
+  fi
+  if b17_guard_local_path "$path"; then
+    printf 'FAIL guards-b17: machine-local, scratch, or /tmp path in matched-client section\n' >&2
+    bad=1
+  fi
+  if b17_guard_escape "$path"; then
+    printf 'FAIL guards-b17: escape artifact in matched-client section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+b17_tmp="$(mktemp -d)"
+b17_control_fail=0
+b17_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-b17: %s detector result unexpected\n' "$name" >&2
+    b17_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-b17: %s\n' "$name"
+}
+b17_clean="$b17_tmp/clean.md"
+cp -- "$doc" "$b17_clean"
+if grep -qF -- "$b17_heading" "$b17_clean"; then
+  b17_control_check clean-heading b17_check_heading "$b17_clean" "$b17_clean" clean-pass
+  b17_control_check clean-facts b17_check_facts "$b17_clean" "$b17_clean" clean-pass
+  b17_control_check clean-table b17_check_table "$b17_clean" "$b17_clean" clean-pass
+  b17_control_check clean-guards b17_check_guards "$b17_clean" "$b17_clean" clean-pass
+  awk -v h="$b17_heading" '$0 == h {next} {print}' "$b17_clean" >"$b17_tmp/dirty-missing-heading.md"
+  b17_control_check missing-heading b17_check_heading "$b17_tmp/dirty-missing-heading.md" "$b17_clean" dirty-fail
+  nv_remove_literal '--matrix matched --workloads bodyless' "$b17_clean" "$b17_tmp/dirty-fact.md"
+  b17_control_check missing-fact b17_check_facts "$b17_tmp/dirty-fact.md" "$b17_clean" dirty-fail
+  nv_remove_literal '| `hyper-h2-multi-t8` | h2 | 8 | 8 | 8 | 8 |' "$b17_clean" "$b17_tmp/dirty-table.md"
+  b17_control_check missing-table-row b17_check_table "$b17_tmp/dirty-table.md" "$b17_clean" dirty-fail
+  awk -v h="$b17_heading" '$0 == h {print; print "synthetic planner note"; next} {print}' "$b17_clean" >"$b17_tmp/dirty-vocab.md"
+  b17_control_check section-vocab b17_check_guards "$b17_tmp/dirty-vocab.md" "$b17_clean" dirty-fail
+  awk -v h="$b17_heading" '$0 == h {print; print "synthetic /home/maren/example"; next} {print}' "$b17_clean" >"$b17_tmp/dirty-path.md"
+  b17_control_check section-local-path b17_check_guards "$b17_tmp/dirty-path.md" "$b17_clean" dirty-fail
+  awk -v h="$b17_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$b17_clean" >"$b17_tmp/dirty-escape.md"
+  b17_control_check section-escape b17_check_guards "$b17_tmp/dirty-escape.md" "$b17_clean" dirty-fail
+fi
+if [ "$b17_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-b17: matched-client doc detector controls failed\n' >&2
+  fail=1
+fi
+
+group_fail=0
+b17_check_heading "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-b17: matched-client section heading appears once immediately after matched-worker and before v0.29.0 pin adoption\n'
+fi
+group_fail=0
+b17_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-b17: matched-client construction, metrics, roles, loadgen ceiling, #225 status, table notes, limits, and cadence facts present\n'
+fi
+group_fail=0
+b17_check_table "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS table-b17: 28 matched-client table rows in declared order with construction, classification, and numeric shapes\n'
+fi
+group_fail=0
+b17_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-b17: matched-client section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+rm -rf -- "$b17_tmp"
 
 exit "$fail"

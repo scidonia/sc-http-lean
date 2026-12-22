@@ -995,12 +995,30 @@ measurement driver used for the pre-optimization baseline and the paired fast-pa
 `n=1,2,4,8`, `Standalone`, and `OriginPool`; `TransportStd.Client` standalone; single-process Node
 `node:http`/`node:http2`; hyper with explicit Tokio `single` and `multi` runtimes) over 8 workloads
 (`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`),
-one fresh `anchor-hyper` loopback peer per job, per-side client and server CPU,
-topology/pinning/load metadata, and derived `cperf-headroom` rows, with measured values never
-asserted. The historical client facade smoke benchmark `bench/contracts/client-facade-bench.sh`
+one fresh `anchor-hyper` loopback peer per job, a leading 40-key `cperf-meta` block, per-job
+40-key `cperf` rows (28 legacy core keys plus the 12 standardized tail keys after `peer_port`,
+with the optional LeanIn H2 backpressure suffix last for 42 keys), 41-key `cperf-headroom` rows
+with `source_arm` last, raw 30/32-key LeanIn and 21-key legacy `std-standalone`/Node/hyper
+`cperf-client` rows, standardized timing fields (`wall_s` measured-window wall, `client_cpu_s`
+equal to `window_cpu_s` measured-window process CPU, `pre_window_cpu_s` process start through
+warmup, `total_cpu_s` at measure end, `total_wall_s` driver entry to row), `cpu_construction`
+values (`client-window-self` or `std-invocation-proc-tree`), `server_cpu_s` peer process-tree
+with `server_cpu_construction=peer-proc-tree-invocation`, opt-in `ANCHOR_METRICS_DIR` sidecars
+with the default 21-key anchor stdout row unchanged, `client_process_model`,
+`client_role=client-vs-anchor`, `server_construction` from the peer `serve-server` line,
+`match_class=diagnostic-only`, `matched_against=none`, `diagnostic_reason=focused-client-harness`,
+bounded 514-bucket histogram sampling (`sampler_kind=bounded-log-histogram`,
+`sampler_buckets=514`, `task_count`, `lane_loops`), separate warmup and measure phases with
+strict `completed>0` retained (the earlier `completed=0` observation under issue #225 is fixed by
+the separate phases), topology/pinning/load metadata, with measured values never asserted. The
+historical client facade smoke benchmark `bench/contracts/client-facade-bench.sh`
 and its `cfbench` rows are preserved. The focused shape contract is
 `bench/contracts/client-perf-shape.sh` and the anchor workload contract is
-`bench/contracts/anchor-workloads.sh`. The full default matrix run is available as
+`bench/contracts/anchor-workloads.sh`; the paired fast-path wrapper
+`bench/scripts/run-client-fastpath-ab.sh` accepts both legacy 28/30-key `cperf` rows and
+standardized 40/42-key rows (including mixed legacy-base/standardized-optimized runs) and both
+legacy 44-key and standardized 50-key `cinv-timing` rows, and
+`bench/contracts/client-fastpath-shape.sh` covers real new-schema rows. The full default matrix run is available as
 `nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf-reference`
 and is not required and has not been run or recorded here; no reference-instance rows are
 recorded yet. The bounded canonical reference-instance baseline selection (all 13 arms for
@@ -1041,10 +1059,27 @@ per-request performance investigation (LeanIn v0.26.1)**.
 
 The client scaling and cluster-anchor harness `bench/scripts/run-client-scaling.sh` drives
 `TransportLeanin.Client` per-worker scaling (`n=1,2,4,8`), `Standalone`, `OriginPool`,
-`TransportStd.Client` standalone, Node single-process and multi-process cluster anchors, and
-hyper single/multi runtime-thread parity over the same `anchor-hyper` loopback peer; its LeanIn
-timing backend is the driver `bench/scripts/client-scaling-leanin-driver.lean`, its Node cluster
-wrapper is `bench/scripts/node-cluster-client.mjs`, and its shape contract is
+`TransportStd.Client` standalone, Node single-process and multi-process cluster anchors, hyper
+single/multi runtime-thread parity, and `loadgen-anchor-h1`/`loadgen-anchor-h2` ceiling rows over
+the same `anchor-hyper` loopback peer; its 35 declared arms include `--matrix default|matched`
+(matched selects 24 matched reference/ceiling arms at bodyless and concurrency 8, giving 26
+matched-reference rows plus 2 ceiling-reference rows across both protocols), fixed-order 56-key
+`cscale-meta` (with `cpu_quota_source`, `matrix_profile`, and `matched_construction` before
+`caveat`), 57-key `cscale` rows (11 standardized tail keys after `source_row`, optional LeanIn H2
+delegated backpressure suffix last after `diagnostic_reason`), 24-key `cscale-child` rows, and the
+46-key wrapper prefix grammar; its LeanIn timing backend is the driver
+`bench/scripts/client-scaling-leanin-driver.lean` with profile concurrency parity, its Node cluster
+wrapper is `bench/scripts/node-cluster-client.mjs`, and its rows carry standardized timing and CPU
+constructions (`wall_s`, `client_cpu_s` equal to `window_cpu_s`, `pre_window_cpu_s`,
+`total_cpu_s`, `total_wall_s`, `client-window-self|client-window-child-sum|loadgen-window-proc-tree|std-invocation-proc-tree`,
+`server_cpu_s` peer process-tree with `server_cpu_construction=peer-proc-tree-invocation`), role
+and match classification (`client_role=client-vs-anchor|loadgen-anchor-server-ceiling`,
+`match_class=matched-reference|diagnostic-only|ceiling-reference`, `server_construction`,
+`matched_against`, `diagnostic_reason`), opt-in `ANCHOR_METRICS_DIR` sidecars with the default
+21-key anchor stdout row unchanged, `cpu_quota=unavailable` accepted with `cpu_quota_source=none`,
+bounded 514-bucket histogram sampling, separate warmup and measure phases with strict
+`completed>0` (issue #225), and loadgen ceiling rows distinct from serving-matrix server-side
+h2load rows; its shape contract is
 `bench/contracts/client-scaling-shape.sh` with measured values never asserted. Construction,
 workloads, commands, recorded workstation rows, limits, and the pending reference-instance
 selection are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn
@@ -1066,16 +1101,34 @@ definition, the recorded 26-arm table, and the diagnostic-only unmatched-thread 
 (2026-12-21)**; raw outputs stay outside the tracked repository and measured values are never
 asserted.
 
+The matched-client reference matrix is the `--matrix matched` profile of the client scaling
+harness over the 24 matched arms (`lean-client-n1/n2/n4/n8`, Node single and cluster-c2/c4/c8,
+hyper single and multi-t1/t2/t4/t8) plus the two `loadgen-anchor-h1`/`loadgen-anchor-h2` ceiling
+rows: all connections equal workers, concurrency 8, `m=1` for HTTP/1.1 and `m=8` for HTTP/2,
+`max_connections=default`, workload `bodyless`, one shared `anchor-hyper` server construction,
+warmup 0.3 s, measure 1.0 s, rounds 1, and no pinning. Match classes distinguish
+`matched-reference`, `diagnostic-only` (unmatched construction rows, never reference evidence),
+and `ceiling-reference`; the loadgen ceiling rows are not the server-side h2load rows of
+`bench/scripts/run-serving-matrix.sh`. The recorded 28-row table, host/toolchain/load metadata,
+standardized metric definitions, 514-bucket histogram and profile parity, issue #225 status, and
+limits/cadence are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop
+matched-client reference matrix (2026-12-22)**; raw outputs stay outside the tracked repository and
+measured values are never asserted.
+
 The paired client fast-path harness `bench/scripts/run-client-fastpath-ab.sh` provides
 `canonical`, `timing`, and `profile` modes: it extracts the nominated base revision with
 `git archive`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the base
 and optimized trees sequentially, runs `bench/scripts/run-client-perf.sh` and
 `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order
-per round, and prints fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows
+per round, accepts both legacy 28/30-key `cperf` rows and standardized 40/42-key rows (pairing
+mixed legacy-base/standardized-optimized runs) and both legacy 44-key and standardized 50-key
+`cinv-timing` rows with the six-key sampler tail before `server_cpu_s`, and prints fixed-order
+34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows
 with row-local `unit`/`construction` and `ratio_opt_over_base` fields; raw paired outputs stay
 untracked under `bench/results/client-fastpath-ab/`. Its shape contract
-`bench/contracts/client-fastpath-shape.sh` asserts CLI, refusal, provenance, pairing, parser
-control, `#211` duplex-exemption, and cleanup behavior without asserting measured values.
+`bench/contracts/client-fastpath-shape.sh` asserts CLI, refusal, provenance, pairing, legacy,
+standardized, mixed-schema and real new-schema row coverage, parser control, `#211`
+duplex-exemption, and cleanup behavior without asserting measured values.
 Construction, host, paired rows, preserved contracts, limits, and cadence are in
 `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn
 v0.26.1)**. The final v0.26.0 workstation development-loop paired client fast-path rows are

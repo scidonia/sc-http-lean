@@ -76,7 +76,12 @@ A recorded workstation development-loop client scaling and cluster-anchor campai
 standalone and origin-pool comparisons, `TransportStd.Client`, Node cluster and hyper
 runtime-thread anchors, handshake cold/reuse, workloads, duplex, and bounded backpressure, is
 recorded under **Client scaling and cluster anchors (LeanIn v0.26.1)**; its shape contract is
-`bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet.
+`bench/contracts/client-scaling-shape.sh`, and no reference-instance rows are recorded yet. A
+recorded workstation development-loop matched-client reference matrix at git head
+`2e237c19616f0ec0ce7f6679edb3f77584a47df7` and metadata timestamp `2026-12-22T11:01:30Z`,
+covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
+standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
+matched-client reference matrix (2026-12-22)**.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -4473,16 +4478,19 @@ temporary files on exit. For each scheduled job it starts one fresh `anchor-hype
 loopback `127.0.0.1` with FIFO-held stdin, waits for its `PORT` line, selects the peer workload
 mode, and passes `--max-streams 8` for HTTP/2 rows. The client invocation performs a same-process
 discard warmup followed by a fixed-duration measured window, validates every response, writes its
-raw 21-key `cperf-client` row (23-key for LeanIn HTTP/2 backpressure, with the two suffix keys
-after `p99_ns`) to a per-job `.row` file under `--out`, and waits for stdin EOF so the orchestrator
-can sample process CPU before it exits.
+raw `cperf-client` row to a per-job `.row` file under `--out`, and waits for stdin EOF so the
+orchestrator can sample process CPU before it exits. The raw row is the legacy 21-key
+(22-token) row for `std-standalone`, Node, and hyper; the LeanIn perf driver writes 30 keys
+(31 tokens) by appending `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`,
+`max_ns`, `sampler_kind=bounded-log-histogram`, `sampler_buckets=514`, `task_count`, and
+`lane_loops` after `p99_ns`, and a LeanIn HTTP/2 backpressure row writes 32 keys (33 tokens)
+with `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `lane_loops`.
 
-Stdout carries the leading 40-key `cperf-meta` block in fixed key order, then one 28-key `cperf`
+Stdout carries the leading 40-key `cperf-meta` block in fixed key order, then one 40-key `cperf`
 row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds,
-and immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 29-key
+and immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 41-key
 `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi`
-appended. A `cperf` row carries the 28 core keys in fixed order (`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`), and LeanIn HTTP/2 backpressure rows carry 30
-keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port`.
+appended last. A `cperf` row carries the 28 legacy core keys in fixed order (`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`) followed by the 12 standardized tail keys in this exact order (`total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model client_role server_construction server_cpu_construction match_class matched_against diagnostic_reason cpu_construction`), and LeanIn HTTP/2 backpressure rows carry 42 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `cpu_construction`.
 Raw metadata,
 `lscpu`, CPU online and affinity output, load average, `uname`, and toolchain versions are written
 to `<out>/metadata.txt`; the first 40 lines match the `cperf-meta` block. Defaults are `--rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf`, all 13 arms and all 8
@@ -4600,10 +4608,37 @@ The common fast peer is `anchor-hyper` in server role for both protocols and eve
 and hyper server anchors remain the existing serving-matrix anchors, and the Node server
 `bench/anchor-node/server.mjs` is unchanged. Headroom is checked for both protocols: each
 `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with
-the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with
-no separate headroom process. Every row records client and server CPU seconds from process-tree
-`utime+stime` deltas in `/proc/<pid>/stat` divided by `getconf CLK_TCK`, and host load before and
-after from the first field of `/proc/loadavg`. Optional `--server-cpus` and `--client-cpus`
+the same 40 keys plus `source_arm=hyper-<proto>-multi` last, derived from that client row with
+no separate headroom process. Every row carries the standardized timing fields inline:
+`wall_s` is the measured-window wall seconds; `client_cpu_s` equals `window_cpu_s` on every row
+and is the measured-window process CPU seconds; `pre_window_cpu_s` is process CPU from process
+start through warmup; `total_cpu_s` is process CPU at measure end; and `total_wall_s` is
+driver-entry-to-row wall seconds. `cpu_construction` is `client-window-self` for LeanIn, Node,
+and hyper rows and `std-invocation-proc-tree` for `std-standalone` (external process-tree
+invocation CPU as `window_cpu_s`/`total_cpu_s` with `pre_window_cpu_s=0.000` and external
+spawn-to-row wall as `total_wall_s`). `server_cpu_s` is the peer process-tree from before client
+start through the row, with `server_cpu_construction=peer-proc-tree-invocation`. LeanIn rows
+report the driver's per-phase CPU from `/proc/self/stat` utime+stime ticks; Node and hyper
+anchors write `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and
+`measure_wall_s` to a single three-decimal-line metrics file in the opt-in `ANCHOR_METRICS_DIR`
+sidecar while their default 21-key `cperf-client` stdout row is unchanged, and `measure_wall_s`
+must equal the raw row's `wall_s` with no sidecar written when the environment variable is
+unset. The harness composes `client_process_model` from client and runtime
+(`single-process-carrier-threads` for LeanIn, `single-process-client-facade` for
+`std-standalone`, `single-process-event-loop` for Node, `single-process-current-thread-runtime`
+for hyper single, `single-process-multi-thread-tokio-runtime` for hyper multi),
+`client_role=client-vs-anchor`, `server_construction` from the peer's `serve-server` line
+(`anchor-hyper;runtime=...;workers=...;declared_workers=...;workload=...;max_streams=...`),
+`match_class=diagnostic-only`, `matched_against=none`, and
+`diagnostic_reason=focused-client-harness`. The LeanIn perf driver uses a fixed 514-bucket
+bounded log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`; bucket 0
+holds zero, 16 linear sub-buckets per octave over `[1, 2^32)`, and a fixed overflow bucket) and
+reports `max_ns`, `task_count`, and per-lane `lane_loops`, and it separates warmup and measured
+phases so an in-flight warmup operation cannot consume the measured window. `completed=0` is
+rejected and strict `completed>0` is retained; the earlier `completed=0` observation under
+issue #225 came from warmup in-flight work consuming the measured window and is fixed by the
+separate warmup and measure phases. Host load before and after comes from the first field of
+`/proc/loadavg`. Optional `--server-cpus` and `--client-cpus`
 prefix the peer and client commands with `taskset -c <list>` and record `server_cpus`,
 `client_cpus`, and `pinning` (`none` or `server=...; client=...`). The 40 `cperf-meta` keys
 include host, kernel, architecture, `nproc`, `nproc --all`, CPU model and governor, `lscpu`
@@ -4634,9 +4669,14 @@ nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 ```
 
 `client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block,
-the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files,
-`metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without
-asserting measured values. Its bounded duplex selections exercise the stable Lean arms
+the 40/42-key `cperf` rows with the 12-key standardized tail and H2 backpressure suffix last,
+the 41-key `cperf-headroom` rows with `source_arm` last, raw 30/32-key LeanIn and 21-key legacy
+std/node/hyper `.row` files, the opt-in `ANCHOR_METRICS_DIR` five-key sidecars with
+`measure_wall_s==wall_s`, alternating round order, `metadata.txt`, CPU/load/pinning fields,
+cleanup, parser controls, and a bounded dry-run, without asserting measured values. The paired
+fast-path wrapper `bench/scripts/run-client-fastpath-ab.sh` accepts both the legacy 28/30-key
+`cperf` rows and the standardized 40/42-key rows and both the legacy 44-key and standardized
+50-key `cinv-timing` rows, pairing mixed legacy-base/standardized-optimized runs. Its bounded duplex selections exercise the stable Lean arms
 `lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool` and exempt exactly
 `lean-client-n4` and `lean-client-n8` H2 duplex under the documented finding, while the full
 harness keeps all 13 arms and 8 workloads and those rows selectable. `anchor-workloads.sh` checks
@@ -6320,28 +6360,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6311`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6351`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6312`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6352`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6313`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6353`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6314`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6354`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6315`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6355`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6316`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6356`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6317`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6357`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6467,54 +6507,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6387-6467`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6427-6507`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6387`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6427`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6406`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6446`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6425`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6465`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6430`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6470`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6440`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6480`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6441`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6481`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6391`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6431`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6396`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6436`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6399`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6439`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6436`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6476`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6437`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6477`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6456`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6496`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6462`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6502`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6465`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6505`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6466`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6506`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -6641,13 +6681,19 @@ printed and never asserted by a contract. Raw campaign outputs stay untracked un
 `bench/scripts/run-client-scaling.sh` is the campaign orchestrator. It validates declared arms,
 protocols, workloads, sweeps, and options before any build or process start, starts one fresh
 `anchor-hyper` loopback peer per row, observes client/server CPU and connection counts, and
-emits fixed-order row families. Its default declaration has `33` arms: LeanIn
+emits fixed-order row families. Its default declaration has `35` arms: LeanIn
 `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`,
 `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`,
 `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`,
 `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`,
-`hyper-h2-multi-t1/t2/t4/t8`. Workloads are `bodyless`, `small`, `upload`, `streaming`,
-`duplex`, `subscription`, `handshake`, and `backpressure`. Options are `--arm`/`--arms`,
+`hyper-h2-multi-t1/t2/t4/t8`; loadgen `loadgen-anchor-h1`, `loadgen-anchor-h2`. The
+`--matrix default|matched` option selects the matrix profile (default `default`); `matched`
+restricts to the 24 matched reference/ceiling arms (`lean-client-n1/n2/n4/n8`, `node-h1`,
+`node-h2`, `node-h1-cluster-c2/c4/c8`, `node-h2-cluster-c2/c4/c8`, `hyper-h1-single`,
+`hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-multi-t1/t2/t4/t8`,
+`loadgen-anchor-h1`, `loadgen-anchor-h2`) and defaults to `bodyless` and concurrency `8`.
+Workloads are `bodyless`, `small`, `upload`, `streaming`,
+`duplex`, `subscription`, `handshake`, and `backpressure`. Options are `--matrix default|matched`, `--arm`/`--arms`,
 `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`,
 `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`,
 `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`,
@@ -6656,11 +6702,12 @@ emits fixed-order row families. Its default declaration has `33` arms: LeanIn
 
 Row families and their exact key counts:
 
-- `cscale-meta` has `53` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction caveat`.
-- `cscale` has `46` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row`; LeanIn HTTP/2 delegated
-  backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` after
-  `source_row`.
+- `cscale-meta` has `56` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction cpu_quota_source matrix_profile matched_construction caveat`. `cpu_quota_source` is `none` when `cpu_quota=unavailable`; `matrix_profile` is `default|matched`; `matched_construction` is `none` for `default` and `concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling` for `matched`.
+- `cscale` has `57` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model client_role server_construction server_cpu_construction match_class matched_against diagnostic_reason`; LeanIn HTTP/2 delegated
+  backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after
+  `diagnostic_reason`.
 - `cscale-child` has `24` keys in fixed order: `round arm slot pid status connections max_connections m concurrency handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns observed_connections_samples observed_connections_min observed_connections_median observed_connections_max start_offset_ms`.
+- Node cluster wrapper rows keep the `46`-key `cscale` prefix (the 11 standardized tail keys omitted) and have their own parser; the harness rejects a wrapper row in its 57-key grammar and the wrapper rejects a harness row in its 46-key grammar.
 
 Backends and construction:
 
@@ -6682,11 +6729,19 @@ Backends and construction:
   requests. Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex` (H2),
   `subscription` (H2), and `handshake` (cold/reuse); responses are validated for status `200`,
   exact body bytes/chunks, and `Content-Length` when present; `upload` and `duplex` wrap a
-  `BodySource` so `openReader`/`next` call counts and durations are recorded. Duplex on
-  `lean-client-n4`/`n8` is refused under the known HTTP/2 duplex receive-cancellation race
+  `BodySource` so `openReader`/`next` call counts and durations are recorded. Duplex on `lean-client-n4`/`n8` is refused under the known HTTP/2 duplex receive-cancellation race
   (issue #211); stable arms are `lean-standalone`, `lean-client-n1`, `lean-client-n2`, and
-  `lean-originpool`. CPU is `driver-window` (`window_cpu_s`, `pre_window_cpu_s`,
-  `total_cpu_s` from `/proc/self/stat` utime+stime ticks, excluding Lean elaboration); optional
+  `lean-originpool`. The driver reports standardized timing fields: `window_cpu_s` is
+  measured-window process CPU self ticks, `pre_window_cpu_s` is process CPU from process start
+  through warmup, `total_cpu_s` is CPU at measure end, and `total_wall_s` is driver-entry-to-row
+  wall, with `cpu_construction=client-window-self`. It uses a fixed 514-bucket bounded log
+  histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`; bucket 0 zero, 16
+  linear sub-buckets per octave over `[1, 2^32)`, fixed overflow bucket) and exposes normalized
+  `cinv-timing` fields `total_wall_s`, `max_ns`, `sampler_kind`, `sampler_buckets`,
+  `task_count`, and `lane_loops` appended after `source_next_ns` and before `server_cpu_s`,
+  with lane loop counts summing to `task_count`. Pinned `profile` mode distributes the request
+  quota across `plan.concurrency` loops per worker lane the same way timing mode does (profile
+  concurrency parity) and records the same `task_count`/`lane_loops` fields. Optional
   `--metered` prints a diagnostic `cinv-meter` row. Direct raw files are
   `.row/.client.out/.client.err/.peer.out/.peer.err/.connections.samples` (`.row` is the
   normalized `cinv-timing` line and `.client.out` carries one `cinv-client` row), with no
@@ -6742,9 +6797,34 @@ Backends and construction:
   declaration. Anchor rows observe established loopback TCP connections to the peer port from
   `/proc/net/tcp` and `/proc/net/tcp6` state `01` sampled every `50` ms during the client run
   with upper median.
-- **Declared versus observed connections:** every row carries the declared construction
-  (`workers`, `declared_workers`, `processes`, `clients`, `connections`, `max_connections`,
-  `m`, `concurrency`, `declared_construction`) and externally observed established loopback
+- **Loadgen ceiling rows:** `loadgen-anchor-h1` and `loadgen-anchor-h2` start the same
+  `anchor-hyper` server peer and run `h2load` against it (`--h1 -c 1 -m 1` for H1, `-p h2c -m 8 -c 1` for H2); they are load-generator/anchor-server ceiling references
+  (`client_role=loadgen-anchor-server-ceiling`, `match_class=ceiling-reference`,
+  `diagnostic_reason=loadgen-ceiling`,
+  `matched_against=server=anchor-hyper;workload=bodyless;protocol=<p>;connections=1;m=<m>`)
+  and are distinct from the server-side h2load rows of `run-serving-matrix.sh`. Their rows
+  carry `client=h2load`, `runtime=h2load`,
+  `declared_construction=h2load-anchor-server-ceiling-h1|h2`, `source_harness=h2load`,
+  `cpu_construction=loadgen-window-proc-tree`, `client_process_model=h2load-process`, one
+  connection, `pending_limit=concurrency`, fixed concurrency/m `1/1` H1 and `8/8` H2, and a
+  21-key raw `cperf-client` `.row`.
+- **Construction, roles, and match classification:** every row carries `client_process_model`
+  (`single-process-carrier-threads`, `single-process-client-facade`,
+  `single-process-event-loop`, `multi-process-event-loops`,
+  `single-process-current-thread-runtime`, `single-process-multi-thread-tokio-runtime`, or
+  `h2load-process`), `client_role` (`client-vs-anchor` or `loadgen-anchor-server-ceiling`),
+  `server_construction` built from the peer's `serve-server` line
+  (`anchor-hyper;runtime=<single|multi>;workers=<N>;declared_workers=<N|auto>;workload=<mode>;max_streams=<n>`),
+  and `server_cpu_construction=peer-proc-tree-invocation`. `match_class=matched-reference`
+  identifies rows on the 24 matched arms at `connections=workers`, `concurrency=8`, `m=1` for
+  H1 or `m=8` for H2, `max_connections=default`, `workload=bodyless`, with server
+  `anchor-hyper`; `match_class=ceiling-reference` identifies the loadgen ceiling rows;
+  `match_class=diagnostic-only` rows carry `matched_against=none` and a reason
+  (`connections-not-workers`, `concurrency-not-matched`, `m-not-matched`,
+  `max-connections-not-default`, `arm-not-matched`, `non-distributed-client`,
+  `cluster-c1-duplicate-single`, `single-runtime-connections-sweep`, `workload-not-bodyless`,
+  or `handshake-cold`/`handshake-reuse`) and are never matched-reference evidence.
+- **Declared versus observed connections:** every row carries the declared construction (`workers`, `declared_workers`, `processes`, `clients`, `connections`, `max_connections`, `m`, `concurrency`, `declared_construction`) and externally observed established loopback
   connections to `peer_port` sampled over the `peer-active`, `client-run`, or `child-run`
   window as `observed_connections_samples`, `observed_connections_min`,
   `observed_connections_median`, and `observed_connections_max`. Node cluster rows sample
@@ -6754,9 +6834,24 @@ Backends and construction:
   used. Cold-handshake rows create ephemeral per-operation connections, so observed max and
   median can exceed the persistent declared connection count; min/median samples are diluted
   by the wider peer-active window, while max matches declared connections on steady rows.
-  `client_cpu_s` is `driver-window` in-window self CPU for direct LeanIn and delegated std
-  timing rows and process-tree client CPU (`cpu_construction=proc-tree`) for anchor and
-  backpressure rows; `server_cpu_s` is the peer process-tree CPU.
+  `client_cpu_s` equals `window_cpu_s` on every row and is the measured-window process CPU;
+  `pre_window_cpu_s` is process CPU from process start through warmup, `total_cpu_s` is at
+  measure end, and `total_wall_s` is driver entry to row. `cpu_construction` is
+  `client-window-self` (direct LeanIn, delegated std timing and perf non-backpressure, and
+  single-process anchor/backpressure client window CPU), `client-window-child-sum` (Node
+  cluster child window sum, with aggregate `total_wall_s` the maximum child total wall),
+  `loadgen-window-proc-tree` (h2load measured-invocation proc-tree CPU), or
+  `std-invocation-proc-tree` (delegated std backpressure external proc-tree CPU).
+  `server_cpu_s` is the peer process-tree from before client start through the row
+  (`server_cpu_construction=peer-proc-tree-invocation`); Node and hyper anchors emit
+  `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s`
+  through the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client`
+  stdout row is unchanged. `cpu_quota=unavailable` is accepted as an explicit token with
+  `cpu_quota_source=none` when no readable cgroup quota source exists, and
+  `usable_cpu_disclosure` carries the same token. `completed=0` is rejected (strict
+  `completed>0` retained); the earlier `completed=0` observation under issue #225 was caused
+  by warmup in-flight work consuming the measured window and is fixed by separate warmup and
+  measure phases.
 
 ### Commands
 
@@ -7655,6 +7750,134 @@ four client connections; `n/a` means the anchor emits no accepted-loop connectio
   section when the serving routes, anchor servers, LeanIn pin, serving-matrix driver construction,
   or host changes; a later leased-reference-instance run replaces it as the canonical record only
   when canonical rows are recorded.
+
+## Recorded workstation development-loop matched-client reference matrix (2026-12-22)
+
+This section records the 28-row matched-client reference matrix measured on the workstation
+development-loop host on 2026-12-22 at git head
+`2e237c19616f0ec0ce7f6679edb3f77584a47df7` (driver metadata timestamp `2026-12-22T11:01:30Z`).
+These are workstation development-loop rows, not canonical reference-instance figures; all
+figures are recorded as printed and never asserted in bench drivers or contracts.
+
+Host and toolchain: host `guanyin`, Linux `6.18.68` (x86_64), `32` CPUs (`0-31`) with CPU
+`AMD Ryzen 9 7950X3D 16-Core Processor` and governor `performance`, RAM `127907` MB total and
+`99752` MB available, thread environment variables `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`,
+`RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` unset, `cpu_quota=unavailable` with
+`cpu_quota_source=none`, and `usable_cpu_disclosure` recording
+`nproc=32;nproc_all=32;affinity_count=32;cpu_quota=unavailable;usable_cpus=32`. Host load
+average (`/proc/loadavg`, first field) was `6.27` before and `9.12` after the run. Toolchain:
+Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, LeanIn `v0.29.2`, `sc_tls`
+`v0.8.0`, Node `v24.21.0`, cargo `1.98.0 (797e8a9bc 2026-08-05)`, rustc
+`1.98.1 (48a229cea 2026-09-01)`, hyper `1.13.1`, and Tokio `1.54.2`.
+
+### Construction and matched-client definition
+
+The rows were produced by the matched matrix profile of the scaling driver from the repository
+root through the dev shell, with raw outputs directed to an external measurements directory
+outside the tracked repository:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 1 --warmup-seconds 0.3 --measure-seconds 1.0 --out <external measurements directory>
+```
+
+- **Matched-client definition.** The 24 matched arms are LeanIn `lean-client-n1`,
+  `lean-client-n2`, `lean-client-n4`, `lean-client-n8`; Node single-process `node-h1`, `node-h2`
+  and Node cluster `node-h1-cluster-c2`, `node-h1-cluster-c4`, `node-h1-cluster-c8`,
+  `node-h2-cluster-c2`, `node-h2-cluster-c4`, `node-h2-cluster-c8`; hyper single-runtime
+  `hyper-h1-single`, `hyper-h2-single` and hyper multi-runtime `hyper-h1-multi-t1`,
+  `hyper-h1-multi-t2`, `hyper-h1-multi-t4`, `hyper-h1-multi-t8`, `hyper-h2-multi-t1`,
+  `hyper-h2-multi-t2`, `hyper-h2-multi-t4`, `hyper-h2-multi-t8`. Both protocols run for each
+  arm, giving 26 matched-reference rows plus the two loadgen ceiling rows. Every matched row
+  has `connections=workers`, `concurrency=8`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2,
+  `max_connections=default`, workload `bodyless`, warmup `0.3` s, measure `1.0` s, rounds `1`,
+  and no CPU pinning (`pinning=none`, `server_cpus=none`, `client_cpus=none`). Every row
+  uses the same `anchor-hyper` server construction, recorded in `server_construction` as
+  `anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=0`
+  on HTTP/1.1 rows and
+  `anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=8`
+  on HTTP/2 rows. All 28 rows completed with `failed=0` and `busy=0`.
+- **Loadgen ceiling rows are not serving-matrix server rows.** `loadgen-anchor-h1` and
+  `loadgen-anchor-h2` run `h2load` against the same `anchor-hyper` server construction and are
+  load-generator/anchor-server ceiling references, not the server-side h2load rows of
+  `bench/scripts/run-serving-matrix.sh`.
+- **Role separation.** The server-to-server `h2load` rows in **Recorded workstation
+  development-loop matched-worker serving matrix (2026-12-21)** send requests into Lean, Node,
+  and hyper servers; the `client-vs-anchor` rows here measure each client arm against the shared
+  `anchor-hyper` server; and the `loadgen-anchor-server-ceiling` rows are the loadgen ceiling
+  references. Unmatched worker, thread, connection, concurrency, `m`, `max_connections`,
+  workload, handshake, or non-distributed-client rows are classified `diagnostic-only` with
+  `matched_against=none` and a reason, and are never matched-reference evidence.
+- **Metric definitions.** `wall_s` is the measured-window wall seconds; `client_cpu_s` equals
+  `window_cpu_s` and is the measured-window process CPU seconds; `pre_window_cpu_s` is process
+  CPU from process start through warmup; `total_cpu_s` is process CPU at measure end; and
+  `total_wall_s` is driver-entry-to-row wall seconds. `cpu_construction` is
+  `client-window-self` (direct LeanIn and single-process anchor client window CPU),
+  `client-window-child-sum` (Node cluster child window sum), `loadgen-window-proc-tree`
+  (h2load measured-invocation proc-tree CPU), or `std-invocation-proc-tree` (delegated
+  `std-standalone` backpressure external proc-tree CPU). `server_cpu_s` is the peer process-tree
+  from before client start through the row, with
+  `server_cpu_construction=peer-proc-tree-invocation`. Node and hyper anchors expose
+  `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s`
+  through the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client`
+  stdout row is unchanged. The LeanIn perf and scaling drivers use a bounded 514-bucket log
+  histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`) and expose `max_ns`,
+  `task_count`, and `lane_loops`; pinned profile mode distributes the request quota across the
+  offered concurrency loops per worker lane the same way timing mode does (profile concurrency
+  parity), with lane loop counts summing to `task_count`. `cpu_quota=unavailable` is accepted
+  as an explicit token with `cpu_quota_source=none`, and strict `completed>0` is retained: the
+  earlier `completed=0` observation under issue #225 came from warmup in-flight work consuming
+  the measured window and is fixed by separating the warmup and measure phases.
+
+### Recorded matched-client rows
+
+Table columns: `Arm` and `Protocol` are the printed arm and protocol; `Workers`, `Connections`,
+`Concurrency`, and `m` are the printed construction fields; `req_s` is printed to three
+decimals; `p50_ns` and `p99_ns` are printed integer nanoseconds from the bounded 514-bucket log
+histogram and are quoted as printed without conversion; `client_cpu_s` is the measured-window
+CPU seconds printed to three decimals; `wall_s` is the measured-window wall seconds;
+`total_wall_s` is driver-entry-to-row wall seconds; and `role/match` is `client_role`/`match_class`.
+
+| Arm | Protocol | Workers | Connections | Concurrency | m | req_s | p50_ns | p99_ns | client_cpu_s | wall_s | total_wall_s | role/match |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `lean-client-n1` | h1 | 1 | 1 | 8 | 1 | 10376.000 | 753664 | 1114112 | 0.930 | 1.001 | 1.304 | client-vs-anchor/matched-reference |
+| `lean-client-n1` | h2 | 1 | 1 | 8 | 8 | 5487.000 | 1441792 | 3014656 | 0.940 | 1.001 | 1.352 | client-vs-anchor/matched-reference |
+| `lean-client-n2` | h1 | 2 | 2 | 8 | 1 | 17531.000 | 425984 | 753664 | 1.880 | 1.001 | 1.307 | client-vs-anchor/matched-reference |
+| `lean-client-n2` | h2 | 2 | 2 | 8 | 8 | 11002.000 | 688128 | 1376256 | 1.930 | 1.001 | 1.331 | client-vs-anchor/matched-reference |
+| `lean-client-n4` | h1 | 4 | 4 | 8 | 1 | 23740.000 | 327680 | 655360 | 3.600 | 1.001 | 1.309 | client-vs-anchor/matched-reference |
+| `lean-client-n4` | h2 | 4 | 4 | 8 | 8 | 19493.000 | 376832 | 1015808 | 3.720 | 1.002 | 1.335 | client-vs-anchor/matched-reference |
+| `lean-client-n8` | h1 | 8 | 8 | 8 | 1 | 45129.000 | 172032 | 327680 | 6.560 | 1.000 | 1.316 | client-vs-anchor/matched-reference |
+| `lean-client-n8` | h2 | 8 | 8 | 8 | 8 | 29079.000 | 245760 | 622592 | 6.620 | 1.001 | 1.344 | client-vs-anchor/matched-reference |
+| `node-h1` | h1 | 1 | 1 | 8 | 1 | 21421.000 | 350929 | 841924 | 0.868 | 1.000 | 1.301 | client-vs-anchor/matched-reference |
+| `node-h2` | h2 | 1 | 1 | 8 | 8 | 58954.000 | 107495 | 389862 | 1.422 | 1.000 | 1.303 | client-vs-anchor/matched-reference |
+| `node-h1-cluster-c2` | h1 | 2 | 2 | 8 | 1 | 40576.000 | 174963 | 437710 | 1.725 | 1.000 | 1.301 | client-vs-anchor/matched-reference |
+| `node-h1-cluster-c4` | h1 | 4 | 4 | 8 | 1 | 75530.000 | 93877 | 248531 | 3.464 | 1.000 | 1.301 | client-vs-anchor/matched-reference |
+| `node-h1-cluster-c8` | h1 | 8 | 8 | 8 | 1 | 94342.000 | 75756 | 228232 | 6.488 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `node-h2-cluster-c2` | h2 | 2 | 2 | 8 | 8 | 78937.000 | 83361 | 243369 | 2.563 | 1.000 | 1.303 | client-vs-anchor/matched-reference |
+| `node-h2-cluster-c4` | h2 | 4 | 4 | 8 | 8 | 99684.000 | 67939 | 221263 | 4.517 | 1.001 | 1.303 | client-vs-anchor/matched-reference |
+| `node-h2-cluster-c8` | h2 | 8 | 8 | 8 | 8 | 97883.000 | 72595 | 198634 | 6.810 | 1.001 | 1.303 | client-vs-anchor/matched-reference |
+| `hyper-h1-single` | h1 | 1 | 1 | 8 | 1 | 55065.000 | 134386 | 257090 | 0.420 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h1-multi-t1` | h1 | 1 | 1 | 8 | 1 | 55610.000 | 133975 | 227073 | 0.440 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h1-multi-t2` | h1 | 2 | 2 | 8 | 1 | 125160.000 | 63521 | 140888 | 0.700 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h1-multi-t4` | h1 | 4 | 4 | 8 | 1 | 145596.000 | 44525 | 166778 | 1.400 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h1-multi-t8` | h1 | 8 | 8 | 8 | 1 | 242142.000 | 29446 | 80303 | 2.340 | 1.001 | 1.302 | client-vs-anchor/matched-reference |
+| `hyper-h2-single` | h2 | 1 | 1 | 8 | 8 | 141353.000 | 54094 | 107405 | 0.790 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h2-multi-t1` | h2 | 1 | 1 | 8 | 8 | 131174.000 | 57780 | 132292 | 0.770 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h2-multi-t2` | h2 | 2 | 2 | 8 | 8 | 165175.000 | 44405 | 111572 | 1.560 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h2-multi-t4` | h2 | 4 | 4 | 8 | 8 | 184995.000 | 37121 | 114207 | 2.710 | 1.001 | 1.301 | client-vs-anchor/matched-reference |
+| `hyper-h2-multi-t8` | h2 | 8 | 8 | 8 | 8 | 200496.000 | 35237 | 101192 | 3.470 | 1.001 | 1.302 | client-vs-anchor/matched-reference |
+| `loadgen-anchor-h1` | h1 | 1 | 1 | 1 | 1 | 52851.000 | 17000 | 33000 | 0.450 | 1.040 | 1.350 | loadgen-anchor-server-ceiling/ceiling-reference |
+| `loadgen-anchor-h2` | h2 | 1 | 1 | 8 | 8 | 156770.000 | 43000 | 105000 | 0.600 | 1.040 | 1.350 | loadgen-anchor-server-ceiling/ceiling-reference |
+
+### Limits and cadence
+
+These are workstation development-loop rows on a shared 32-CPU host with desktop and host
+background load, not canonical reference-instance figures, and no release or canonical claim is
+made from them. No contract asserts these measured values; the scaling and doc shape contracts
+assert output shape, metadata, and classification facts only. Re-measure this section when the
+host, topology, CPU quota, toolchain, LeanIn pin, or scaling driver/script/workload construction
+changes; a later leased-reference-instance run replaces this matrix as the canonical record
+only when canonical rows are recorded, and the prepared reference-instance selection remains
+pending.
 
 ## Recorded LeanIn v0.29.0 pin adoption and runtime verification
 
