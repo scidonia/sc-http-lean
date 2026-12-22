@@ -114,6 +114,7 @@ counts.
 - **W1 documentation amendment.** W1 adds `AGENTS.md`, `README.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the 14 `websocket-leanin` standalone contract files (10 existing plus `ConcurrentWritersContract`, `CloseAdmissionContract`, `CloseWhileReadContract`, `CloseTimeoutContract`; `ConcurrentWritersContract` takes the compiled `check/fixtures/concurrent-peer.c` path), root README client behavior (serialized write admission, close admission `.busy`/stop-then-close, deferred-pong flush, additive `Config.closeTimeout` over the captured carrier clock), and owned `Error.lean` doc comments/`Error.toString` busy wording for close/send refusals. Historical `docs/PERFORMANCE.md` rows stay preserved and final W1 measurements remain with V.
 - **LeanIn v0.30.0 release (L306).** Tag `v0.30.0` on merge `6d07ef3f43296b257f7798846d05a051069c976c` (PR #306 merged, release `7f0d949`) includes v0.29.3 #300 plus #303 owner-lane readiness/select (`PinnedConn.readEvent`/`state`, `PinnedConnState.writeShutdown`), #304 public Pinned owner-lane client streaming exchange (`Pinned.liftIO`/`Pinned.awaitTask`, PinnedClient stream/session/body sources), #305 per-carrier client actor/session ownership + chosen-worker stream jobs, and #298 bounded native `LeanIn.Runtime.StreamJob` queue. No timing/weak-memory claims; mailbox targeted-wake/StreamMailbox residual deferred; #302 general client gap remains next; FUSE #308 is separate 0.31.0 work. `L306` is the pin/audit/adoption item after `L300`; `P2`/`P3`/`C3`/`V` depend on it so proxy/client primitives use the v0.30.0 owner-lane readiness, client streaming exchange, per-carrier ownership, and StreamJob surface.
 - **P1 documentation amendment.** P1 adds `README.md`, `AGENTS.md`, `packages/http-server-leanin/README.md`, `docs/PERFORMANCE.md`, and the H2 shape contracts (`bench/contracts/agents-inventory.sh`, `performance-doc-shape.sh`, `route-matrix-shape.sh`) for minimal current-contract reconciliation of the new H2 inline compiled-reader behavior, width-16 shared response-source pool, trailer API (`H2Response`, `H2TrailerStreamingHandler`, `*Trailers` routes, `responseTrailers`, `encodeResponseTrailers`) and bounded response-writer contract (`maxResponsePendingBytes` 65536, `responsePendingBytes`/`responseCredit`); historical rows/annotations stay preserved and final P1 measurements remain with V.
+- **Non-gating LeanIn #315 follow-up (L315).** P2 reproduced `Pinned.finally` teardown under owner-executor stop losing cleanup and replacing `pinnedClosedMessage` with `pinnedFinallyRefusedMessage`; LeanIn filed #315/ItemP315 on the held 0.31.0 collector. P2 proceeds on the verified inline `PinnedConn.awaitLeaf` teardown workaround and v0.27.0 does **not** wait for LeanIn 0.31.0. `L315` is tracked as a post-V follow-up (depends `P2` and `V`, not a dependency of `V`) to pin the LeanIn release containing #315, adopt the upstream fix, remove the workaround, re-run stop-drain/closed-cause contracts, and update current-pin docs/shapes; if 0.31.0 with a patch-shaped #315 fix ships before V, conductor may amend V to include L315 opportunistically.
 - **WebSocket client items (#230-#232).** The WebSocket client spike found `websocket-leanin` concurrent writers fatal (4x50 -> ok=1/errors=199/peer EOF) and close-while-read `.busy`/missing `closeTimeout`, plus duplicated `websocket-leanin`/`websocket-std` client implementations. `W1` fixes the current-interface defects (#230/#231) after `L300`; `W2` extracts a canonical neutral `Http.WebSocket.Session` + carrier seam with both adapters behind it (#232 core); `W3` adds the additive long-lived/multiplexed primitives and nats-lean-shape fixture/bench (#232 additive). `WebSocketLeanin` public API stays stable for nats-lean; no NATS protocol/policy or server route is in scope. `W1 -> W2 -> W3` serialize shared WebSocket paths; `V` depends on all three.
 - **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
   long-lived streaming pass-through (H1/H2 width-4 blocking-pool starvation of a 5th gated SSE
@@ -1472,6 +1473,48 @@ counts.
         "mailbox route adoption/speedups recorded as deferred (#298 option 2+1 / scope ruling) with existing merged mailbox rows preserved"
       ],
       "commit": "docs: record v0.27.0 final verification and reference rows"
+    },
+    {
+      "id": "L315",
+      "title": "Follow-up: pin LeanIn release containing #315 and remove P2 Pinned.finally teardown workaround",
+      "outcome": "After v0.27.0/V, when LeanIn publishes a release containing the #315 fix for Pinned.finally teardown under owner-executor stop, pins that release across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopts the upstream fix in P2's streaming teardown and removes the inline PinnedConn.awaitLeaf workaround; re-runs stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; updates current-pin docs/comments/shapes preserving historical rows. Non-gating follow-up: V does not depend on L315; if 0.31.0 ships before V with a patch-shaped #315 fix, conductor may pull L315 into V scope by amendment.",
+      "dependsOn": [
+        "P2",
+        "V"
+      ],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/check/ProxyStreamingSinkContract.lean",
+        "AGENTS.md",
+        "README.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "docs/PERFORMANCE.md",
+        "packages/http-server-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "overlap": "advisory",
+      "overlapNote": "After P2 and V; not a V dependency. Do not dispatch until the LeanIn release carrying #315 is published (or conductor amends V to include it); preserve historical docs/shapes and remove only the P2 workaround once upstream #315 fix is verified.",
+      "evidence": [
+        "LeanIn release carrying #315 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix",
+        "standard full gate, #217/idle-EOF, pin/shape/doc/treefmt checks green on final bytes"
+      ],
+      "commit": "deps: pin LeanIn release with #315 and remove P2 Pinned.finally workaround"
     }
   ]
 }
