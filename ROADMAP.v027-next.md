@@ -395,6 +395,76 @@ counts.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#steering",
+      "reason": "Defer mailbox speedups: exclude mailbox arms from H1P/H2A route adoption and strict lock-free acceptance; preserve merged E1/H2R mailbox behavior and defer #298 mailbox/stream-job fast path",
+      "changes": [
+        {
+          "item": "H1P",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "owner-lane fixed/eager streaming fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; gated/off-owner fallback contracts green",
+            "H1 streaming/pinned-buffered/dispatch inline/mailbox contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green"
+          ],
+          "to": [
+            "owner-lane fixed/eager streaming fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; gated/off-owner fallback contracts green",
+            "H1 streaming/pinned-buffered/dispatch-inline contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green",
+            "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged mailbox behavior preserved and not claimed lock-free"
+          ]
+        },
+        {
+          "item": "H1P",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "H1 pinned buffered/streaming and dispatch inline/mailbox routes use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch/mailbox bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
+          "to": "H1 pinned buffered/streaming and dispatch-inline routes (mailbox route adoption and speedups deferred; mailbox behavior remains at merged E1/H2R levels) use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch-inline bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded."
+        },
+        {
+          "item": "H2A",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "H2 inline/mailbox bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
+            "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green"
+          ],
+          "to": [
+            "H2 inline/dispatch-inline bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
+            "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
+            "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged H2R mailbox behavior preserved and not claimed lock-free"
+          ]
+        },
+        {
+          "item": "H2A",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "H2 inline/mailbox routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, native-ring stream job/mailbox, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving mailbox semantics, flow control, backpressure, reset/GOAWAY and failure contracts; the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; per-stream Task/Channel/spawn/await allocations are removed; lock/wake/Ir/throughput and p-scaling evidence recorded.",
+          "to": "H2 inline and dispatch-inline routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving inline/dispatch-inline semantics, flow control, backpressure, reset/GOAWAY and failure contracts (mailbox route adoption and speedups deferred; existing merged mailbox behavior preserved); the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; inline per-stream await/spawn overhead is reduced; mailbox stream-job/mailbox adoption is deferred; lock/wake/Ir/throughput and p-scaling evidence recorded."
+        },
+        {
+          "item": "V",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "final standard full gate, relevant contracts/pin checks/import closure/doc-shape/inventory/treefmt green on exact final bytes with commands/host/construction recorded",
+            "matched-thread reference rows (worker/thread counts, max latency, queued distribution, lock/wake counts) recorded and are the only accepted Node/hyper comparison; unmatched-thread rows labelled diagnostic-only; docs accurate/historical preserved; issue closures/dispositions recorded"
+          ],
+          "to": [
+            "final standard full gate, relevant contracts/pin checks/import closure/doc-shape/inventory/treefmt green on exact final bytes with commands/host/construction recorded",
+            "matched-thread reference rows (worker/thread counts, max latency, queued distribution, lock/wake counts) recorded and are the only accepted Node/hyper comparison; unmatched-thread rows labelled diagnostic-only; docs accurate/historical preserved; issue closures/dispositions recorded",
+            "mailbox route adoption/speedups recorded as deferred (#298 option 2+1 / scope ruling) with existing merged mailbox rows preserved"
+          ]
+        },
+        {
+          "item": "V",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor.",
+          "to": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved."
+        }
+      ]
     }
   ],
   "collector": "dag/v027-next",
@@ -650,7 +720,7 @@ counts.
     {
       "id": "H1P",
       "title": "Adopt LeanIn v0.29 owner-lane primitives in H1 pinned/streaming/dispatch routes (lock-free fast path)",
-      "outcome": "H1 pinned buffered/streaming and dispatch inline/mailbox routes use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch/mailbox bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
+      "outcome": "H1 pinned buffered/streaming and dispatch-inline routes (mailbox route adoption and speedups deferred; mailbox behavior remains at merged E1/H2R levels) use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch-inline bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
       "dependsOn": [
         "L29",
         "L295",
@@ -679,7 +749,8 @@ counts.
       "overlapNote": "Depends L29/E1; edits Server.lean and H1/dispatch contracts after E1 and before H1Q; contract files are H1-only, no H2/Http.H2 import.",
       "evidence": [
         "owner-lane fixed/eager streaming fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; gated/off-owner fallback contracts green",
-        "H1 streaming/pinned-buffered/dispatch inline/mailbox contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green"
+        "H1 streaming/pinned-buffered/dispatch-inline contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green",
+        "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged mailbox behavior preserved and not claimed lock-free"
       ],
       "commit": "http-server-leanin: adopt LeanIn owner-lane primitives in H1 pinned routes"
     },
@@ -753,7 +824,7 @@ counts.
     {
       "id": "H2A",
       "title": "Adopt LeanIn v0.29 owner-lane/async primitives in H2 inline and mailbox routes",
-      "outcome": "H2 inline/mailbox routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, native-ring stream job/mailbox, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving mailbox semantics, flow control, backpressure, reset/GOAWAY and failure contracts; the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; per-stream Task/Channel/spawn/await allocations are removed; lock/wake/Ir/throughput and p-scaling evidence recorded.",
+      "outcome": "H2 inline and dispatch-inline routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving inline/dispatch-inline semantics, flow control, backpressure, reset/GOAWAY and failure contracts (mailbox route adoption and speedups deferred; existing merged mailbox behavior preserved); the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; inline per-stream await/spawn overhead is reduced; mailbox stream-job/mailbox adoption is deferred; lock/wake/Ir/throughput and p-scaling evidence recorded.",
       "dependsOn": [
         "L29",
         "L295",
@@ -783,15 +854,16 @@ counts.
       "overlap": "advisory",
       "overlapNote": "Depends L29/H2R/H2C; edits H2.lean and H2 route contracts after H2R; overlaps H2R on these paths by dependency order.",
       "evidence": [
-        "H2 inline/mailbox bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
-        "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green"
+        "H2 inline/dispatch-inline bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
+        "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
+        "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged H2R mailbox behavior preserved and not claimed lock-free"
       ],
       "commit": "http-server-leanin: adopt LeanIn async/owner-lane primitives in H2 routes"
     },
     {
       "id": "V",
       "title": "v0.27.0 final verification and matched-thread reference performance record",
-      "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor.",
+      "outcome": "After all items land, runs the standard full gate (root build/checks/conformance suite), relevant package/route/H1/H2/LeanIn/pin contracts, import closure, docs/shape/inventory contracts, and treefmt on final bytes; runs the reference gcloud instance (c4-highcpu-8 spot in europe-west9-a or documented equivalent) with matched-thread serving rows, queued/lane distribution, lock/wake counts, and focused H1/H2/client rows; records exact code state, LeanIn pin, host/construction/commands, medians, max latency, and limitations; updates docs/PERFORMANCE.md, H1-VERIFICATION, AGENTS/README/package READMEs preserving historical rows/annotations; closes performance trackers when acceptance holds and records remaining open issues; leaves tag/PR-ready release decision to the conductor. Mailbox route adoption and speedups are recorded as deferred to the #298 follow-up; existing merged mailbox behavior is preserved.",
       "dependsOn": [
         "H1C",
         "H2C",
@@ -824,7 +896,8 @@ counts.
       "overlapNote": "Final verification after all items; owns final PERFORMANCE/AGENTS/README and doc-shape contracts, advisory with earlier B1/L29 doc edits; historical rows preserved.",
       "evidence": [
         "final standard full gate, relevant contracts/pin checks/import closure/doc-shape/inventory/treefmt green on exact final bytes with commands/host/construction recorded",
-        "matched-thread reference rows (worker/thread counts, max latency, queued distribution, lock/wake counts) recorded and are the only accepted Node/hyper comparison; unmatched-thread rows labelled diagnostic-only; docs accurate/historical preserved; issue closures/dispositions recorded"
+        "matched-thread reference rows (worker/thread counts, max latency, queued distribution, lock/wake counts) recorded and are the only accepted Node/hyper comparison; unmatched-thread rows labelled diagnostic-only; docs accurate/historical preserved; issue closures/dispositions recorded",
+        "mailbox route adoption/speedups recorded as deferred (#298 option 2+1 / scope ruling) with existing merged mailbox rows preserved"
       ],
       "commit": "docs: record v0.27.0 final verification and reference rows"
     }
