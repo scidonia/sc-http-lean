@@ -670,7 +670,9 @@ The package's checks stay here; the repository conformance suite does not collec
 The client facade behavior contract is `transport-leanin-client-facade-contract`. It runs from
 the package directory with its check-owned in-process loopback HTTP/1.1 and HTTP/2 peer on
 `127.0.0.1` ephemeral ports and a harness clock for drain deadlines; no external process, fixture
-file, public network, wall-clock sleep, elapsed-time assertion or model is used. It prints one
+file, public network, wall-clock sleep, elapsed-time assertion or model is used. CF26-CF29 read
+only the Linux process `/proc/self/stat` fields 14+15 and `/proc/self/status` `VmRSS` as
+fixed-count segment observations; no elapsed time or throughput is asserted. It prints one
 `PASS <id>` or `FAIL <id>: detail` line per row and exits nonzero on any failure:
 
 ```bash
@@ -680,7 +682,7 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-client-facade-contract'
 ```
 
-Its 32 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
+Its 36 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
 resolution; `CF2` HTTP/2 single connection and stream-limit queue; `CF3` HTTP/1.1 default queue,
 typed `busy` and cancelled waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1
 backpressure, body bound and stream laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2
@@ -704,10 +706,14 @@ non-reusable close, lazy growth, queueing, cancellation and opening-reservation 
 `CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback and body-source controls;
 `CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and
 queued-waiter FIFO controls; `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation,
-interleaving and fallback controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame
-failure, loss, reset, GOAWAY and stream-queueing controls; `CF21` and `CF23` pin the corrected
-HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool
-boundary.
+interleaving and fallback controls; `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame
+failure, loss, reset, GOAWAY and stream-queueing controls; `CF26-h2-handle-reuse` bounded
+handle-table reuse and stale-token isolation; `CF27-h2-cancel-goaway-close` cancel/deadline,
+GOAWAY/connection-loss and close lifecycle controls; `CF28-h2-handle-release` open-failure,
+policy retry/redirect supersession and upload/duplex/subscription release controls; and
+`CF29-h2-long-run` fixed-count segmented steady-state CPU/RSS regression over buffered and
+`openStream` paths; `CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity
+accounting and close ordering at the existing public pool boundary.
 
 The independent verification suite `check/ClientVerificationContract.lean` is ordinary
 non-`module` Lean with no `lake_exe` target; it runs from the package directory through the Lake

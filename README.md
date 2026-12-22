@@ -217,7 +217,7 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   pairs canonical origin with connection security, protocol and transport configuration while
   excluding the function-valued resolver. Existing `Pool`/`H2` surfaces and the root `Http`
   import closure are unchanged. The loopback contract `transport-leanin-client-facade-contract`
-  and the package README document the facade's API, preconditions and 32-row check; the
+  and the package README document the facade's API, preconditions and 36-row check; the
   independent no-`lake_exe` verification suite
   `packages/transport-leanin/check/ClientVerificationContract.lean` (CV1-CV12, with `GAP CV11`
   recording documented limitations, and its focused command in `AGENTS.md`) covers the facade

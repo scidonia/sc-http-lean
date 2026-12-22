@@ -1776,7 +1776,7 @@ ai_check_perf_doc_bullet() {
     fi
   done <<'EOF'
 section-pointer@@@the client fast-path implementation and paired measurements section before Reproducing with its host/toolchain/revision/raw-path/ command facts
-fastpaths-contracts@@@implemented fast paths and fallbacks, 32-row ClientFacadeContract and CV/CSP/std/shape contract preservation
+fastpaths-contracts@@@implemented fast paths and fallbacks, 36-row ClientFacadeContract and CV/CSP/std/shape contract preservation
 tables-limits@@@HTTP/1.1 behavior correction, native and canonical paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and cadence facts
 EOF
   return "$bad"
@@ -1788,8 +1788,8 @@ ai_check_facade_rows() {
     bad=1
   fi
   flat="$(ai_flat_doc "$path")"
-  if [[ $flat != *'Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution'* ]]; then
-    printf 'FAIL facade-rows: updated 32-row count and CF1 description missing\n' >&2
+  if [[ $flat != *'Its 36 rows are `CF1` multi-worker `Client` partition and owner resolution'* ]]; then
+    printf 'FAIL facade-rows: updated 36-row count and CF1 description missing\n' >&2
     bad=1
   fi
   while IFS= read -r line; do
@@ -1829,6 +1829,10 @@ cf22-desc@@@`CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback
 cf23-desc@@@`CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and queued-waiter FIFO controls
 cf24-desc@@@`CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation, interleaving and fallback controls
 cf25-desc@@@`CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset, GOAWAY and stream-queueing controls
+cf26-desc@@@`CF26-h2-handle-reuse` bounded handle-table reuse and stale-token isolation
+cf27-desc@@@`CF27-h2-cancel-goaway-close` cancel/deadline, GOAWAY/connection-loss and close lifecycle controls
+cf28-desc@@@`CF28-h2-handle-release` open-failure, policy retry/redirect supersession and upload/duplex/subscription release controls
+cf29-desc@@@`CF29-h2-long-run` fixed-count segmented steady-state CPU/RSS regression over buffered and `openStream` paths
 correction@@@`CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool boundary, with `CF22` as the preserved control
 unchanged@@@The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged
 EOF
@@ -1840,7 +1844,11 @@ EOF
     CF22-fastpath-h1-stream-fallback \
     CF23-fastpath-h1-close-ordering \
     CF24-fastpath-h2-stream-pull \
-    CF25-fastpath-h2-stream-failures; do
+    CF25-fastpath-h2-stream-failures \
+    CF26-h2-handle-reuse \
+    CF27-h2-cancel-goaway-close \
+    CF28-h2-handle-release \
+    CF29-h2-long-run; do
     count="$(grep -oF -- "$name" "$path" | wc -l || true)"
     if [ "${count:-0}" -ne 1 ]; then
       printf 'FAIL facade-rows: %s appears %s times in AGENTS.md, expected exactly 1\n' "$name" "${count:-0}" >&2
@@ -1906,7 +1914,7 @@ ai_check_facade_rows "$doc" || {
   ai_real_ok=0
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS facade-rows: ClientFacadeContract 32-row count, preserved CF1-CF17 facts, CF18-CF25 names/descriptions and CF21/CF23 correction are recorded once\n'
+  printf 'PASS facade-rows: ClientFacadeContract 36-row count, preserved CF1-CF17 facts, CF18-CF29 names/descriptions and CF21/CF23 correction are recorded once\n'
 fi
 group_fail=0
 ai_check_fastpath_guards "$doc" || {
@@ -1942,7 +1950,7 @@ if [ "$ai_real_ok" -eq 1 ]; then
   ai_control_check clean-perf-doc-bullet ai_check_perf_doc_bullet "$ai_control_clean" "$ai_control_clean" clean-pass
   ai_control_check clean-fastpath-guards ai_check_fastpath_guards "$ai_control_clean" "$ai_control_clean" clean-pass
 fi
-sed 's/Its 32 rows are/Its 24 rows are/' "$doc" >"$ai_control_tmp/dirty-stale-24.md"
+sed 's/Its 36 rows are/Its 24 rows are/' "$doc" >"$ai_control_tmp/dirty-stale-24.md"
 ai_control_check stale-24-rows ai_check_facade_rows "$ai_control_tmp/dirty-stale-24.md" "$ai_control_clean" dirty-fail
 cp -- "$doc" "$ai_control_tmp/dirty-duplicate-cf18.md"
 printf '\nCF18-fastpath-h2-buffered duplicate row\n' >>"$ai_control_tmp/dirty-duplicate-cf18.md"
