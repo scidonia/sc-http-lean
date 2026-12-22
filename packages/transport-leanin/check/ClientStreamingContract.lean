@@ -2869,6 +2869,822 @@ def runCS4 : IO Bool := do
   let pooledH1 ← cs4PooledH1Failures e controls (LeanIn.Runtime.sharedPush e)
   finishRow "CS4" (generic ++ pooledH1)
 
+/-! ## CS5 helpers — delayed-token SSE responses -/
+
+def cs5H1SseHeaders (tag : String) : List (String × String) :=
+  [("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+   ("transfer-encoding", "chunked"), ("x-sse-id", tag), ("connection", "keep-alive")]
+
+def cs5H2SseHeaders (tag : String) : List (String × String) :=
+  [("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+   ("x-sse-id", tag)]
+
+def cs5TokenOne : String := "data: alpha\n\n"
+def cs5TokenTwo : String := "data: beta\n\n"
+def cs5TokenAfter : String := "data: gamma\n\n"
+
+def cs5ConsumeH1 (label : String) (handle : TransportLeanin.Client.StreamHandle)
+    (headers : List (String × String)) (token : String)
+    (trailers : List (String × String)) : LeanIn.Task.Async (List String) := do
+  let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+  pure ((expectH1HeadEvent s!"{label} head" headOut 200 headers)
+    ++ (expectDataEvent s!"{label} data" dataOut token.toUTF8)
+    ++ (expectTrailersEvent s!"{label} trailers" trailersOut trailers)
+    ++ (expectEndEvent s!"{label} end" endOut)
+    ++ (expectNextNone s!"{label} after end" noneOut)
+    ++ (expectStreamOkResponse s!"{label} await" 200 headers token.toUTF8 trailers awaitOut))
+
+def cs5ConsumeH2 (label : String) (handle : TransportLeanin.Client.StreamHandle)
+    (headers : List (String × String)) (token : String)
+    (trailers : List (String × String)) : LeanIn.Task.Async (List String) := do
+  let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+  pure ((expectHeadEvent s!"{label} head" headOut 200 headers)
+    ++ (expectDataEvent s!"{label} data" dataOut token.toUTF8)
+    ++ (expectTrailersEvent s!"{label} trailers" trailersOut trailers)
+    ++ (expectEndEvent s!"{label} end" endOut)
+    ++ (expectNextNone s!"{label} after end" noneOut)
+    ++ (expectStreamOkResponse s!"{label} await" 200 headers token.toUTF8 trailers awaitOut))
+
+/-! ## Row CS5 — delayed-token SSE across H1, H2 and pooled facades -/
+
+def cs5H1CompleteFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let gateOne ← Gate.new
+  let gateTwo ← Gate.new
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx req => do
+      match req.path with
+      | "/sse" => do
+          ctx.recordEvent "send-head:/sse"
+          ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "sse"))
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateOne)
+          ctx.recordEvent "send-token1:/sse"
+          ctx.sendBytes (chunkedPiece cs5TokenOne)
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateTwo)
+          ctx.recordEvent "send-token2:/sse"
+          ctx.sendBytes (chunkedPiece cs5TokenTwo)
+          ctx.recordEvent "send-trailers:/sse"
+          ctx.sendBytes (chunkedTerminator [("x-sse-end", "done")])
+      | "/second" => do
+          ctx.recordEvent "send-head:/second"
+          ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "second"))
+          ctx.sendBytes (chunkedPiece cs5TokenAfter)
+          ctx.sendBytes (chunkedTerminator [("x-sse-end", "second")])
+      | _ => pure ()
+  withH1PeerFailures clientPush onRequest "CS5 H1 complete" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"CS5 H1 complete Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/sse") .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS5 H1 complete openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let eventsAtHead ← LeanIn.Task.Async.ofIO (peer.eventsSnapshot)
+              let _ ← noteFailures failRef
+                (expectH1HeadEvent "CS5 H1 head" headOut 200 (cs5H1SseHeaders "sse")
+                 ++ (if eventsAtHead.toList == ["send-head:/sse"] then []
+                     else [s!"CS5 H1 head: expected only the response head before tokens, got {reprStr eventsAtHead.toList}"]))
+              LeanIn.Task.Async.ofIO (peer.release gateOne)
+              let dataOneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let eventsAfterOne ← LeanIn.Task.Async.ofIO (peer.eventsSnapshot)
+              let _ ← noteFailures failRef
+                (expectDataEvent "CS5 H1 token one" dataOneOut cs5TokenOne.toUTF8
+                 ++ (if eventsAfterOne.toList == ["send-head:/sse", "send-token1:/sse"] then []
+                     else [s!"CS5 H1 gate: expected one released token before the second gate, got {reprStr eventsAfterOne.toList}"]))
+              LeanIn.Task.Async.ofIO (peer.release gateTwo)
+              let dataTwoOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectDataEvent "CS5 H1 token two" dataTwoOut cs5TokenTwo.toUTF8)
+                 ++ (expectTrailersEvent "CS5 H1 trailers" trailersOut
+                      [("x-sse-end", "done")])
+                 ++ (expectEndEvent "CS5 H1 end" endOut)
+                 ++ (expectNextNone "CS5 H1 after end" noneOut)
+                 ++ (expectStreamOkResponse "CS5 H1 await" 200 (cs5H1SseHeaders "sse")
+                      (cs5TokenOne ++ cs5TokenTwo).toUTF8
+                      [("x-sse-end", "done")] awaitOut))
+          let openSecond ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/second") .streaming
+          match openSecond with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS5 H1 second openStream failed: {describeStreamFailure failure}"]
+          | .ok secondHandle => do
+              let secondFailures ← cs5ConsumeH1 "CS5 H1 second" secondHandle
+                (cs5H1SseHeaders "second") cs5TokenAfter [("x-sse-end", "second")]
+              let _ ← noteFailures failRef secondFailures
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!"CS5 H1 Standalone.close returned some error {reprStr err}"]
+             | .error err => [s!"CS5 H1 Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let requests ← peer.requestsSnapshot
+    let mut failures := driverFailures
+    if accepts != 1 then
+      failures := failures ++
+        [s!"CS5 H1 complete expected one reused accepted connection, got {accepts}"]
+    if requests.toList.map (fun request => request.path) != ["/sse", "/second"] then
+      failures := failures ++
+        [s!"CS5 H1 complete unexpected request paths {reprStr (requests.toList.map (fun request => request.path))}"]
+    if !(requests.all (fun request => request.connId == 0)) then
+      failures := failures ++
+        [s!"CS5 H1 complete expected both requests on connection 0, got {reprStr (requests.toList.map (fun request => request.connId))}"]
+    pure failures
+
+def cs5H2CompleteFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let gateOne ← Gate.new
+  let gateTwo ← Gate.new
+  let behavior : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/sse" => do
+          let id := frame.streamId
+          let _ ← ctx.sendHeaders id
+            #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+              ("x-sse-id", "sse")] false "200"
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateOne)
+          let _ ← ctx.sendData id cs5TokenOne.toUTF8 false
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateTwo)
+          let _ ← ctx.sendData id cs5TokenTwo.toUTF8 false
+          let _ ← ctx.sendTrailers id #[("x-sse-end", "done")]
+          pure true
+      | "HEADERS", some "/second" => do
+          let id := frame.streamId
+          let _ ← ctx.sendHeaders id
+            #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+              ("x-sse-id", "second")] false "200"
+          let _ ← ctx.sendData id cs5TokenAfter.toUTF8 false
+          let _ ← ctx.sendTrailers id #[("x-sse-end", "second")]
+          pure true
+      | _, _ => pure true }
+  withH2PeerFailures clientPush behavior "CS5 H2 complete" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .negotiate)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"CS5 H2 complete Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/sse") .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS5 H2 complete openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let idOut ← TransportLeanin.Client.StreamHandle.streamId? handle
+              let id? :=
+                match idOut with
+                | .ok id? => id?
+                | .error _ => none
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let framesHead ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+              let _ ← noteFailures failRef
+                (match id? with
+                 | some id =>
+                     let serverFrames := serverFramesFor framesHead id
+                     (if serverFrames.map (fun frame => frame.kind) == ["HEADERS"] then []
+                       else [s!"CS5 H2 head: expected only the response HEADERS on the wire before DATA, got {reprStr (serverFrames.map (fun frame => frame.kind))}"])
+                     ++ (if serverFrames.any (fun frame => frame.kind == "DATA") then
+                          ["CS5 H2 head: peer DATA was sent before the head was delivered"]
+                        else [])
+                 | none => ["CS5 H2 head: streamId? returned no stream identifier"])
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CS5 H2 head" headOut 200 (cs5H2SseHeaders "sse"))
+              LeanIn.Task.Async.ofIO (peer.release gateOne)
+              let dataOneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let framesMid ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+              let _ ← noteFailures failRef
+                ((expectDataEvent "CS5 H2 token one" dataOneOut cs5TokenOne.toUTF8)
+                 ++ (match id? with
+                     | some id =>
+                         let dataFrames := (serverFramesFor framesMid id).filter
+                           (fun frame => frame.kind == "DATA")
+                         if dataFrames.length == 1 then []
+                         else [s!"CS5 H2 gate: expected exactly one DATA frame before releasing the second gate, got {dataFrames.length}"]
+                     | none => []))
+              LeanIn.Task.Async.ofIO (peer.release gateTwo)
+              let dataTwoOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectDataEvent "CS5 H2 token two" dataTwoOut cs5TokenTwo.toUTF8)
+                 ++ (expectTrailersEvent "CS5 H2 trailers" trailersOut
+                      [("x-sse-end", "done")])
+                 ++ (expectEndEvent "CS5 H2 end" endOut)
+                 ++ (expectNextNone "CS5 H2 after end" noneOut)
+                 ++ (expectStreamOkResponse "CS5 H2 await" 200 (cs5H2SseHeaders "sse")
+                      (cs5TokenOne ++ cs5TokenTwo).toUTF8
+                      [("x-sse-end", "done")] awaitOut))
+          let openSecond ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/second") .streaming
+          match openSecond with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS5 H2 second openStream failed: {describeStreamFailure failure}"]
+          | .ok secondHandle => do
+              let secondFailures ← cs5ConsumeH2 "CS5 H2 second" secondHandle
+                (cs5H2SseHeaders "second") cs5TokenAfter [("x-sse-end", "second")]
+              let _ ← noteFailures failRef secondFailures
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!"CS5 H2 Standalone.close returned some error {reprStr err}"]
+             | .error err => [s!"CS5 H2 Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let frames ← peer.framesSnapshot
+    let requestHeaders := frames.toList.filter fun frame =>
+      frame.direction == "client" && frame.kind == "HEADERS"
+        && (frame.path? == some "/sse" || frame.path? == some "/second")
+    let mut failures := driverFailures
+    if accepts != 1 then
+      failures := failures ++
+        [s!"CS5 H2 complete expected one reused accepted connection, got {accepts}"]
+    if requestHeaders.length != 2 then
+      failures := failures ++
+        [s!"CS5 H2 complete expected two request HEADERS frames, got {requestHeaders.length}"]
+    if !(requestHeaders.all (fun frame => frame.connId == 0)) then
+      failures := failures ++
+        [s!"CS5 H2 complete expected both streams on connection 0, got {reprStr (requestHeaders.map (fun frame => (frame.path?.getD "", frame.connId)))}"]
+    if requestHeaders.map (fun frame => frame.streamId) != [1, 3] then
+      failures := failures ++
+        [s!"CS5 H2 complete expected stream ids [1, 3], got {reprStr (requestHeaders.map (fun frame => frame.streamId))}"]
+    pure failures
+
+def cs5H1SignalFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) (isCancel : Bool) : IO (List String) := do
+  let label := if isCancel then "CS5 H1 cancel" else "CS5 H1 deadline"
+  let firstPath := if isCancel then "/cancel" else "/deadline"
+  let afterPath := if isCancel then "/after-cancel" else "/after-deadline"
+  let tag := if isCancel then "cancel" else "deadline"
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx req => do
+      match req.path with
+      | path =>
+          if path == firstPath then do
+            ctx.recordEvent s!"send-head:{path}"
+            ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders tag))
+            ctx.recordEvent s!"send-token1:{path}"
+            ctx.sendBytes (chunkedPiece cs5TokenOne)
+          else if path == afterPath then do
+            ctx.recordEvent s!"send-head:{path}"
+            ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "after"))
+            ctx.sendBytes (chunkedPiece cs5TokenAfter)
+            ctx.sendBytes (chunkedTerminator [("x-sse-end", "after")])
+          else pure ()
+  withH1PeerFailures clientPush onRequest label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port firstPath) .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"{label} openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                ((expectH1HeadEvent s!"{label} head" headOut 200 (cs5H1SseHeaders tag))
+                 ++ (expectDataEvent s!"{label} token one" dataOut cs5TokenOne.toUTF8))
+              let signalOut ←
+                if isCancel then TransportLeanin.Client.StreamHandle.cancel handle
+                else TransportLeanin.Client.StreamHandle.deadline handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} signal" signalOut)
+              let nextOne ← TransportLeanin.Client.StreamHandle.next? handle
+              let nextTwo ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitAfter ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectStreamFailure s!"{label} next? terminal one"
+                    (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                    (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                    nextOne)
+                 ++ (expectStreamFailure s!"{label} next? terminal two"
+                      (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                      (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                      nextTwo)
+                 ++ (expectStreamFailure s!"{label} await"
+                      (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                      (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                      awaitAfter))
+              let _ ← peer.awaitCloses 1
+              let events ← LeanIn.Task.Async.ofIO (peer.eventsSnapshot)
+              let _ ← noteFailures failRef
+                (if events.toList == [s!"send-head:{firstPath}", s!"send-token1:{firstPath}"] then []
+                 else [s!"{label} peer sent unexpected events {reprStr events.toList}"])
+          let openAfter ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port afterPath) .streaming
+          match openAfter with
+          | .error failure =>
+              noteFailures failRef
+                [s!"{label} after openStream failed: {describeStreamFailure failure}"]
+          | .ok afterHandle => do
+              let afterFailures ← cs5ConsumeH1 s!"{label} after" afterHandle
+                (cs5H1SseHeaders "after") cs5TokenAfter [("x-sse-end", "after")]
+              let _ ← noteFailures failRef afterFailures
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err => [s!"{label} Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let requests ← peer.requestsSnapshot
+    let closes ← peer.closesSnapshot
+    let mut failures := driverFailures
+    if accepts != 2 then
+      failures := failures ++
+        [s!"{label} expected a fresh accepted connection after abandonment, got {accepts} accepted"]
+    if requests.toList.map (fun request => request.path) != [firstPath, afterPath] then
+      failures := failures ++
+        [s!"{label} expected requests [{firstPath}, {afterPath}], got {reprStr (requests.toList.map (fun request => request.path))}"]
+    if requests.toList.map (fun request => request.connId) != [0, 1] then
+      failures := failures ++
+        [s!"{label} expected the next request on a fresh connection, got {reprStr (requests.toList.map (fun request => request.connId))}"]
+    if closes.isEmpty then
+      failures := failures ++ [s!"{label} peer observed no close of the abandoned connection"]
+    pure failures
+
+def cs5H2SignalFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) (isCancel : Bool) : IO (List String) := do
+  let label := if isCancel then "CS5 H2 cancel" else "CS5 H2 deadline"
+  let firstPath := if isCancel then "/cancel" else "/deadline"
+  let afterPath := if isCancel then "/after-cancel" else "/after-deadline"
+  let tag := if isCancel then "cancel" else "deadline"
+  let idRef ← IO.mkRef (none : Option UInt32)
+  let rstSignal ← Signal.new
+  let behavior : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some path =>
+          if path == firstPath then do
+            let id := frame.streamId
+            ioAsync (idRef.set (some id))
+            let _ ← ctx.sendHeaders id
+              #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+                ("x-sse-id", tag)] false "200"
+            let _ ← ctx.sendData id cs5TokenOne.toUTF8 false
+            pure true
+          else if path == afterPath then do
+            let id := frame.streamId
+            let _ ← ctx.sendHeaders id
+              #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+                ("x-sse-id", "after")] false "200"
+            let _ ← ctx.sendData id cs5TokenAfter.toUTF8 false
+            let _ ← ctx.sendTrailers id #[("x-sse-end", "after")]
+            pure true
+          else pure true
+      | "RST_STREAM", _ => do
+          let id? ← ioAsync idRef.get
+          match id? with
+          | some id =>
+              if frame.streamId == id then
+                ioAsync (Signal.resolve rstSignal clientPush)
+              else pure ()
+          | none => pure ()
+          pure true
+      | _, _ => pure true }
+  withH2PeerFailures clientPush behavior label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .negotiate)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port firstPath) .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"{label} openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                ((expectHeadEvent s!"{label} head" headOut 200 (cs5H2SseHeaders tag))
+                 ++ (expectDataEvent s!"{label} token one" dataOut cs5TokenOne.toUTF8))
+              let signalOut ←
+                if isCancel then TransportLeanin.Client.StreamHandle.cancel handle
+                else TransportLeanin.Client.StreamHandle.deadline handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} signal" signalOut)
+              let _ ← Signal.await rstSignal
+              let nextOne ← TransportLeanin.Client.StreamHandle.next? handle
+              let nextTwo ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitAfter ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectStreamFailure s!"{label} next? terminal one"
+                    (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                    (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                    nextOne)
+                 ++ (expectStreamFailure s!"{label} next? terminal two"
+                      (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                      (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                      nextTwo)
+                 ++ (expectStreamFailure s!"{label} await"
+                      (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                      (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                      awaitAfter))
+          let openAfter ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port afterPath) .streaming
+          match openAfter with
+          | .error failure =>
+              noteFailures failRef
+                [s!"{label} after openStream failed: {describeStreamFailure failure}"]
+          | .ok afterHandle => do
+              let afterFailures ← cs5ConsumeH2 s!"{label} after" afterHandle
+                (cs5H2SseHeaders "after") cs5TokenAfter [("x-sse-end", "after")]
+              let _ ← noteFailures failRef afterFailures
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err => [s!"{label} Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let frames ← peer.framesSnapshot
+    let mut failures := driverFailures
+    match ← idRef.get with
+    | none => failures := failures ++ [s!"{label} peer recorded no stream identifier"]
+    | some id =>
+        let rstIndex? := clientFrameIndex? frames fun frame =>
+          frame.direction == "client" && frame.kind == "RST_STREAM"
+            && frame.streamId == id
+        match rstIndex? with
+        | none => failures := failures ++ [s!"{label}: peer observed no client RST_STREAM for the signalled stream"]
+        | some index =>
+            match frames[index]? with
+            | none => failures := failures ++ [s!"{label}: peer frame index was out of range"]
+            | some rstFrame =>
+                if rstFrame.errorCode? != some 8 then
+                  failures := failures ++
+                    [s!"{label}: expected RST_STREAM error code 8, got {reprStr rstFrame.errorCode?}"]
+                let late := (framesAfterIndex frames index).filter fun frame =>
+                  frame.direction == "server" && frame.streamId == id
+                    && (frame.kind == "DATA" || frame.kind == "HEADERS")
+                if !late.isEmpty then
+                  failures := failures ++
+                    [s!"{label}: peer observed late server frames after RST_STREAM: {reprStr (late.map (fun frame => frame.kind))}"]
+    let requestHeaders := frames.toList.filter fun frame =>
+      frame.direction == "client" && frame.kind == "HEADERS"
+        && (frame.path? == some firstPath || frame.path? == some afterPath)
+    if accepts != 1 then
+      failures := failures ++
+        [s!"{label} expected the same accepted H2 connection, got {accepts} accepted"]
+    if requestHeaders.length != 2 then
+      failures := failures ++
+        [s!"{label} expected two request HEADERS frames, got {requestHeaders.length}"]
+    if !(requestHeaders.all (fun frame => frame.connId == 0)) then
+      failures := failures ++
+        [s!"{label} expected both streams on connection 0, got {reprStr (requestHeaders.map (fun frame => (frame.path?.getD "", frame.connId)))}"]
+    if requestHeaders.map (fun frame => frame.streamId) != [1, 3] then
+      failures := failures ++
+        [s!"{label} expected stream ids [1, 3], got {reprStr (requestHeaders.map (fun frame => frame.streamId))}"]
+    pure failures
+
+def cs5PooledH1Failures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx req => do
+      match req.path with
+      | "/pool-a" => do
+          ctx.recordEvent "send-head:/pool-a"
+          ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "a"))
+          ctx.sendBytes (chunkedPiece "data: a\n\n")
+          ctx.sendBytes (chunkedTerminator [("x-sse-end", "a")])
+      | "/pool-b" => do
+          ctx.recordEvent "send-head:/pool-b"
+          ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "b"))
+          ctx.sendBytes (chunkedPiece "data: b\n\n")
+          ctx.sendBytes (chunkedTerminator [("x-sse-end", "b")])
+      | "/pool-cancel" => do
+          ctx.recordEvent "send-head:/pool-cancel"
+          ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "cancel"))
+          ctx.recordEvent "send-token1:/pool-cancel"
+          ctx.sendBytes (chunkedPiece "data: c1\n\n")
+      | "/pool-after" => do
+          ctx.recordEvent "send-head:/pool-after"
+          ctx.sendBytes (h1ResponseHead "200 OK" (cs5H1SseHeaders "after"))
+          ctx.sendBytes (chunkedPiece "data: after\n\n")
+          ctx.sendBytes (chunkedTerminator [("x-sse-end", "after")])
+      | _ => pure ()
+  withH1PeerFailures clientPush onRequest "CS5 pooled H1" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let pool ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.new e controls)
+      let cfg := makeClientConfig (.http1) 4096 64 (pool := some pool)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfg controls) with
+      | .error err =>
+          noteFailures failRef [s!"CS5 pooled H1 Client.new failed: {reprStr err}"]
+      | .ok client => do
+          let consume (path tag token : String) : LeanIn.Task.Async Unit := do
+            let openOut ← TransportLeanin.Client.Client.openStream client
+              (getRequest port path) .streaming
+            match openOut with
+            | .error failure =>
+                noteFailures failRef
+                  [s!"CS5 pooled H1 {path} openStream failed: {describeStreamFailure failure}"]
+            | .ok handle => do
+                let failures ← cs5ConsumeH1 s!"CS5 pooled H1 {path}" handle
+                  (cs5H1SseHeaders tag) token [("x-sse-end", tag)]
+                let _ ← noteFailures failRef failures
+          consume "/pool-a" "a" "data: a\n\n"
+          consume "/pool-b" "b" "data: b\n\n"
+          let acceptsAfterTwo ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let _ ← noteFailures failRef
+            (if acceptsAfterTwo == 1 then []
+             else [s!"CS5 pooled H1 expected one reused accepted connection for two requests, got {acceptsAfterTwo}"])
+          let cancelOpen ← TransportLeanin.Client.Client.openStream client
+            (getRequest port "/pool-cancel") .streaming
+          match cancelOpen with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS5 pooled H1 /pool-cancel openStream failed: {describeStreamFailure failure}"]
+          | .ok cancelHandle => do
+              let cancelHead ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let cancelData ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let _ ← noteFailures failRef
+                ((expectH1HeadEvent "CS5 pooled H1 cancel head" cancelHead 200
+                    (cs5H1SseHeaders "cancel"))
+                 ++ (expectDataEvent "CS5 pooled H1 cancel token one" cancelData
+                      "data: c1\n\n".toUTF8))
+              let cancelCall ← TransportLeanin.Client.StreamHandle.cancel cancelHandle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CS5 pooled H1 cancel" cancelCall)
+              let nextOne ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let nextTwo ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let awaitAfter ← TransportLeanin.Client.StreamHandle.await cancelHandle
+              let _ ← noteFailures failRef
+                ((expectStreamFailure "CS5 pooled H1 cancel next? one"
+                    isCancelledStreamFailure ".stream .cancelled" nextOne)
+                 ++ (expectStreamFailure "CS5 pooled H1 cancel next? two"
+                      isCancelledStreamFailure ".stream .cancelled" nextTwo)
+                 ++ (expectStreamFailure "CS5 pooled H1 cancel await"
+                      isCancelledStreamFailure ".stream .cancelled" awaitAfter))
+              let _ ← peer.awaitCloses 1
+          consume "/pool-after" "after" "data: after\n\n"
+          let acceptsAfterNew ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let _ ← noteFailures failRef
+            (if acceptsAfterNew == 2 then []
+             else [s!"CS5 pooled H1 expected a fresh accepted connection after cancel, got {acceptsAfterNew}"])
+          let requests ← LeanIn.Task.Async.ofIO (peer.requestsSnapshot)
+          let _ ← noteFailures failRef
+            (if requests.toList.map (fun request => request.path) ==
+                ["/pool-a", "/pool-b", "/pool-cancel", "/pool-after"] then []
+             else [s!"CS5 pooled H1 unexpected request paths {reprStr (requests.toList.map (fun request => request.path))}"])
+          let _ ← noteFailures failRef
+            (if requests.toList.map (fun request => request.connId) == [0, 0, 0, 1] then []
+             else [s!"CS5 pooled H1 expected connection ids [0, 0, 0, 1], got {reprStr (requests.toList.map (fun request => request.connId))}"])
+          let closeOut ← runUnpinnedIO clientPush
+            (TransportLeanin.Client.Client.close client)
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | none => []
+             | some err => [s!"CS5 pooled H1 Client.close returned error {reprStr err}"])
+          let _ ← peer.awaitCloses 2
+          let closes ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+          let _ ← noteFailures failRef
+            (if closes.contains 0 && closes.contains 1 then []
+             else [s!"CS5 pooled H1 expected both connections closed, got {reprStr closes.toList}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    failRef.atomically do pure (← get)
+
+def cs5PooledH2Failures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let cancelIdRef ← IO.mkRef (none : Option UInt32)
+  let rstSignal ← Signal.new
+  let behavior : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/pool-a" => do
+          let id := frame.streamId
+          let _ ← ctx.sendHeaders id
+            #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+              ("x-sse-id", "a")] false "200"
+          let _ ← ctx.sendData id "data: a\n\n".toUTF8 false
+          let _ ← ctx.sendTrailers id #[("x-sse-end", "a")]
+          pure true
+      | "HEADERS", some "/pool-b" => do
+          let id := frame.streamId
+          let _ ← ctx.sendHeaders id
+            #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+              ("x-sse-id", "b")] false "200"
+          let _ ← ctx.sendData id "data: b\n\n".toUTF8 false
+          let _ ← ctx.sendTrailers id #[("x-sse-end", "b")]
+          pure true
+      | "HEADERS", some "/pool-cancel" => do
+          let id := frame.streamId
+          ioAsync (cancelIdRef.set (some id))
+          let _ ← ctx.sendHeaders id
+            #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+              ("x-sse-id", "cancel")] false "200"
+          let _ ← ctx.sendData id "data: c1\n\n".toUTF8 false
+          pure true
+      | "HEADERS", some "/pool-after" => do
+          let id := frame.streamId
+          let _ ← ctx.sendHeaders id
+            #[("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+              ("x-sse-id", "after")] false "200"
+          let _ ← ctx.sendData id "data: after\n\n".toUTF8 false
+          let _ ← ctx.sendTrailers id #[("x-sse-end", "after")]
+          pure true
+      | "RST_STREAM", _ => do
+          let id? ← ioAsync cancelIdRef.get
+          match id? with
+          | some id =>
+              if frame.streamId == id then
+                ioAsync (Signal.resolve rstSignal clientPush)
+              else pure ()
+          | none => pure ()
+          pure true
+      | _, _ => pure true }
+  withH2PeerFailures clientPush behavior "CS5 pooled H2" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let pool ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.new e controls)
+      let cfg := makeClientConfig (.negotiate) 4096 64 (pool := some pool)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfg controls) with
+      | .error err =>
+          noteFailures failRef [s!"CS5 pooled H2 Client.new failed: {reprStr err}"]
+      | .ok client => do
+          let consume (path tag token : String) : LeanIn.Task.Async Unit := do
+            let openOut ← TransportLeanin.Client.Client.openStream client
+              (getRequest port path) .streaming
+            match openOut with
+            | .error failure =>
+                noteFailures failRef
+                  [s!"CS5 pooled H2 {path} openStream failed: {describeStreamFailure failure}"]
+            | .ok handle => do
+                let failures ← cs5ConsumeH2 s!"CS5 pooled H2 {path}" handle
+                  (cs5H2SseHeaders tag) token [("x-sse-end", tag)]
+                let _ ← noteFailures failRef failures
+          consume "/pool-a" "a" "data: a\n\n"
+          consume "/pool-b" "b" "data: b\n\n"
+          let acceptsAfterTwo ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let _ ← noteFailures failRef
+            (if acceptsAfterTwo == 1 then []
+             else [s!"CS5 pooled H2 expected one accepted connection for two streams, got {acceptsAfterTwo}"])
+          let cancelOpen ← TransportLeanin.Client.Client.openStream client
+            (getRequest port "/pool-cancel") .streaming
+          match cancelOpen with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS5 pooled H2 /pool-cancel openStream failed: {describeStreamFailure failure}"]
+          | .ok cancelHandle => do
+              let cancelHead ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let cancelData ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let _ ← noteFailures failRef
+                ((expectHeadEvent "CS5 pooled H2 cancel head" cancelHead 200
+                    (cs5H2SseHeaders "cancel"))
+                 ++ (expectDataEvent "CS5 pooled H2 cancel token one" cancelData
+                      "data: c1\n\n".toUTF8))
+              let cancelCall ← TransportLeanin.Client.StreamHandle.cancel cancelHandle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CS5 pooled H2 cancel" cancelCall)
+              let _ ← Signal.await rstSignal
+              let nextOne ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let nextTwo ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let awaitAfter ← TransportLeanin.Client.StreamHandle.await cancelHandle
+              let _ ← noteFailures failRef
+                ((expectStreamFailure "CS5 pooled H2 cancel next? one"
+                    isCancelledStreamFailure ".stream .cancelled" nextOne)
+                 ++ (expectStreamFailure "CS5 pooled H2 cancel next? two"
+                      isCancelledStreamFailure ".stream .cancelled" nextTwo)
+                 ++ (expectStreamFailure "CS5 pooled H2 cancel await"
+                      isCancelledStreamFailure ".stream .cancelled" awaitAfter))
+          consume "/pool-after" "after" "data: after\n\n"
+          let acceptsAfter ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let _ ← noteFailures failRef
+            (if acceptsAfter == 1 then []
+             else [s!"CS5 pooled H2 expected the pooled connection retained for the next stream, got {acceptsAfter} accepted"])
+          let frames ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+          let requestHeaders := frames.toList.filter fun frame =>
+            frame.direction == "client" && frame.kind == "HEADERS"
+              && (frame.path? == some "/pool-a" || frame.path? == some "/pool-b"
+                  || frame.path? == some "/pool-cancel" || frame.path? == some "/pool-after")
+          let _ ← noteFailures failRef
+            (if requestHeaders.map (fun frame => frame.path?.getD "") ==
+                ["/pool-a", "/pool-b", "/pool-cancel", "/pool-after"] then []
+             else [s!"CS5 pooled H2 unexpected request paths {reprStr (requestHeaders.map (fun frame => frame.path?.getD ""))}"])
+          let _ ← noteFailures failRef
+            (if requestHeaders.map (fun frame => frame.streamId) == [1, 3, 5, 7] then []
+             else [s!"CS5 pooled H2 expected stream ids [1, 3, 5, 7], got {reprStr (requestHeaders.map (fun frame => frame.streamId))}"])
+          let _ ← noteFailures failRef
+            (if requestHeaders.all (fun frame => frame.connId == 0) then []
+             else [s!"CS5 pooled H2 expected all streams on connection 0, got {reprStr (requestHeaders.map (fun frame => (frame.path?.getD "", frame.connId)))}"])
+          match ← cancelIdRef.get with
+          | none => noteFailures failRef ["CS5 pooled H2 peer recorded no cancelled stream identifier"]
+          | some id =>
+              let rstIndex? := clientFrameIndex? frames fun frame =>
+                frame.direction == "client" && frame.kind == "RST_STREAM"
+                  && frame.streamId == id
+              match rstIndex? with
+              | none => noteFailures failRef ["CS5 pooled H2 peer observed no client RST_STREAM for the cancelled stream"]
+              | some index =>
+                  match frames[index]? with
+                  | none => noteFailures failRef ["CS5 pooled H2 peer frame index was out of range"]
+                  | some rstFrame =>
+                      let _ ← noteFailures failRef
+                        (if rstFrame.errorCode? != some 8 then
+                           [s!"CS5 pooled H2 expected RST_STREAM error code 8, got {reprStr rstFrame.errorCode?}"]
+                         else [])
+                      let late := (framesAfterIndex frames index).filter fun frame =>
+                        frame.direction == "server" && frame.streamId == id
+                          && (frame.kind == "DATA" || frame.kind == "HEADERS")
+                      let _ ← noteFailures failRef
+                        (if late.isEmpty then []
+                         else [s!"CS5 pooled H2 peer observed late server frames after RST_STREAM for stream {id.toNat}: {reprStr (late.map (fun frame => frame.kind))}"])
+          let closeOut ← runUnpinnedIO clientPush
+            (TransportLeanin.Client.Client.close client)
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | none => []
+             | some err => [s!"CS5 pooled H2 Client.close returned error {reprStr err}"])
+          let _ ← peer.awaitCloses 1
+          let closes ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+          let _ ← noteFailures failRef
+            (if closes.contains 0 then []
+             else [s!"CS5 pooled H2 expected pooled connection 0 closed on Client.close, got {reprStr closes.toList}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    failRef.atomically do pure (← get)
+
+def runCS5 : IO Bool := do
+  let e1 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls1 ← freshControlsIO e1
+  let h1Complete ← cs5H1CompleteFailures e1 controls1 (LeanIn.Runtime.sharedPush e1)
+  let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls2 ← freshControlsIO e2
+  let h2Complete ← cs5H2CompleteFailures e2 controls2 (LeanIn.Runtime.sharedPush e2)
+  let e3 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls3 ← freshControlsIO e3
+  let h1Cancel ← cs5H1SignalFailures e3 controls3 (LeanIn.Runtime.sharedPush e3) true
+  let e4 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls4 ← freshControlsIO e4
+  let h1Deadline ← cs5H1SignalFailures e4 controls4 (LeanIn.Runtime.sharedPush e4) false
+  let e5 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls5 ← freshControlsIO e5
+  let h2Cancel ← cs5H2SignalFailures e5 controls5 (LeanIn.Runtime.sharedPush e5) true
+  let e6 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls6 ← freshControlsIO e6
+  let h2Deadline ← cs5H2SignalFailures e6 controls6 (LeanIn.Runtime.sharedPush e6) false
+  let e7 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls7 ← freshControlsIO e7
+  let pooledH1 ← cs5PooledH1Failures e7 controls7 (LeanIn.Runtime.sharedPush e7)
+  let e8 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls8 ← freshControlsIO e8
+  let pooledH2 ← cs5PooledH2Failures e8 controls8 (LeanIn.Runtime.sharedPush e8)
+  finishRow "CS5"
+    (h1Complete ++ h2Complete ++ h1Cancel ++ h1Deadline ++ h2Cancel ++ h2Deadline
+      ++ pooledH1 ++ pooledH2)
+
 end ClientStreamingContract
 
 def main : IO UInt32 := do
@@ -2876,7 +3692,8 @@ def main : IO UInt32 := do
   let cs2 ← ClientStreamingContract.runCS2
   let cs3 ← ClientStreamingContract.runCS3
   let cs4 ← ClientStreamingContract.runCS4
-  if cs1 && cs2 && cs3 && cs4 then
+  let cs5 ← ClientStreamingContract.runCS5
+  if cs1 && cs2 && cs3 && cs4 && cs5 then
     pure 0
   else
     pure 1
