@@ -9940,10 +9940,10 @@ import-closure-result@@@Root Http import closure: exit 0 with 6 PASS
 import-closure-modules@@@49 discovered modules resolved
 import-closure-746@@@746-module transitive closure contains no LeanIn or Std.Async module
 import-closure-h2@@@2113 `Http.H2`-family declarations reference no forbidden effects
-contracts-http-server@@@`http-server-leanin` contracts (1408 PASS total: h1-fastpath-adoption, h1-route-fastpath and h2-pinned-raw-op)
+contracts-http-server@@@`http-server-leanin` contracts (1408 PASS total on the recorded run: h1-fastpath-adoption, h1-route-fastpath and h2-pinned-raw-op; the `recv?`/`recvAsync` owner-lane rows print one PASS per received piece, so a rerun printed 1406 with every assertion passed)
 contracts-nested@@@nested mailbox-lanehandoff, server-pinned-recv and h2-pinned-recv contracts (12 PASS total)
 contracts-transport@@@OutboundPinnedRecv, OutboundMailbox, H2OutboundLaneHandoff, H2OutboundLaneRelease, OwnerAffinity, ConnectWakeKey, ConnectPlacement and H2OutboundSession contracts (78 PASS total)
-contracts-suite@@@spawnshelltrace, pumptrace, servershelltrace, h1trace and h2trace trace contracts (39 PASS total)
+contracts-suite@@@ten `tests/suite` trace contracts (tracepair, racetrace, sendtrace, pooltrace, wstrace, h1trace, h2trace, spawnshelltrace, pumptrace and servershelltrace; 39 PASS total)
 contracts-websocket@@@socket, receive, connect and close contracts (130 PASS total)
 upstream-build@@@`lake build controls` built 163 jobs
 upstream-selectors@@@`bash tests/pinned-owner-lane-contract.sh OWN8`, `OWN9`, `OWN10`, `OWN11` and `OWN12` each exited 0 and printed one validated record line, including the OWN12 eager-receive callgrind relations
