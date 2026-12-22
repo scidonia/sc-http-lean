@@ -111,6 +111,7 @@ counts.
   client numbers remain with `V`/`B3`.
 - **C1 documentation amendment.** C1 adds `AGENTS.md`, `README.md`, `packages/transport-leanin/README.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the expanded 36-row ClientFacadeContract (CF26-CF29) and `/proc/self` CPU/RSS observations; historical `docs/PERFORMANCE.md` rows remain preserved and final C1 measurements stay with V.
 - **B3 shared-surface amendment.** B3 adds `bench/scripts/run-client-fastpath-ab.sh` to its owned paths so the A/B wrapper's canonical `cperf` and timing `cinv-timing` parsers accept the new standardized tail fields added by A1/A2, with `client-fastpath-shape.sh` covering real row schemas instead of only synthetic stubs; existing canonical/timing modes and controls are preserved. Option B (reverting A1/A2 row schema) is rejected.
+- **P1 documentation amendment.** P1 adds `README.md`, `AGENTS.md`, `packages/http-server-leanin/README.md`, `docs/PERFORMANCE.md`, and the H2 shape contracts (`bench/contracts/agents-inventory.sh`, `performance-doc-shape.sh`, `route-matrix-shape.sh`) for minimal current-contract reconciliation of the new H2 inline compiled-reader behavior, width-16 shared response-source pool, trailer API (`H2Response`, `H2TrailerStreamingHandler`, `*Trailers` routes, `responseTrailers`, `encodeResponseTrailers`) and bounded response-writer contract (`maxResponsePendingBytes` 65536, `responsePendingBytes`/`responseCredit`); historical rows/annotations stay preserved and final P1 measurements remain with V.
 - **WebSocket client items (#230-#232).** The WebSocket client spike found `websocket-leanin` concurrent writers fatal (4x50 -> ok=1/errors=199/peer EOF) and close-while-read `.busy`/missing `closeTimeout`, plus duplicated `websocket-leanin`/`websocket-std` client implementations. `W1` fixes the current-interface defects (#230/#231) after `L300`; `W2` extracts a canonical neutral `Http.WebSocket.Session` + carrier seam with both adapters behind it (#232 core); `W3` adds the additive long-lived/multiplexed primitives and nats-lean-shape fixture/bench (#232 additive). `WebSocketLeanin` public API stays stable for nats-lean; no NATS protocol/policy or server route is in scope. `W1 -> W2 -> W3` serialize shared WebSocket paths; `V` depends on all three.
 - **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
   long-lived streaming pass-through (H1/H2 width-4 blocking-pool starvation of a 5th gated SSE
@@ -1159,7 +1160,14 @@ counts.
         "packages/http-server-leanin/check/H2ServerCoreContract.lean",
         "packages/http-server-leanin/check/H2SharedServeContract.lean",
         "packages/http-server-leanin/check/contracts/H2PinnedRecvContract.lean",
-        "tests/h2"
+        "tests/h2",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md",
+        "docs/PERFORMANCE.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
