@@ -930,8 +930,24 @@ def runP1 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := 
                 ok := (← liftIO (checkEqNat
                   "P1 different-worker refusal releases nothing" 0 closes)) && ok
                 pure ok)
-            let retryOk ← runProgram lp eSide "P1 retry after different worker"
-              (p1RetryProgram client eSide entered observed)
+            let retryOk ← runProgram lp eSide "P1 retry after different worker" (do
+              let placed ← liftIO (LeanIn.Runtime.Spawn.spawnOn eSide 0
+                (captureEA (p1RetryProgram client eSide entered observed)))
+              match placed with
+              | .error _ => do
+                  liftIO (reportFailure
+                    "P1 retry after different worker"
+                    "spawnOn worker 0 was refused")
+                  pure false
+              | .ok task => do
+                  let result ← LeanIn.Task.MonadAwait.await task
+                  match result with
+                  | .ok ok => pure ok
+                  | .error error => do
+                      liftIO (reportFailure
+                        "P1 retry after different worker"
+                        (reprStr error))
+                      pure false)
             try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
             try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
             pure (refusalOk && retryOk)
