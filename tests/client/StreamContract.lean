@@ -462,6 +462,351 @@ def ss2StepControl : IO Bool := do
   pure (okSubmitNoObs && okSubmitSame && okBodyNoObs && okBodySame
     && okCancelNoObs && okCancelSame && okCancelPublished)
 
+/-! ## SS3: unified `.streaming` policy over in-memory raw fixtures -/
+
+structure SS3Counters where
+  nextCalls : IO.Ref Nat
+  awaitCalls : IO.Ref Nat
+  cancelCalls : IO.Ref Nat
+  deadlineCalls : IO.Ref Nat
+  completeCalls : IO.Ref Nat
+
+def SS3Counters.new : IO SS3Counters := do
+  let nextCalls ← IO.mkRef (0 : Nat)
+  let awaitCalls ← IO.mkRef (0 : Nat)
+  let cancelCalls ← IO.mkRef (0 : Nat)
+  let deadlineCalls ← IO.mkRef (0 : Nat)
+  let completeCalls ← IO.mkRef (0 : Nat)
+  pure { nextCalls, awaitCalls, cancelCalls, deadlineCalls, completeCalls }
+
+def ss3Raw (rc : SS3Counters)
+    (events : Array Http.Session.StreamEvent)
+    (awaitResult : Except (Http.Session.StreamPolicyFailure String) Http.Response)
+    (streamId : Option UInt32 := some 1)
+    (cancelResult : Except (Http.Session.StreamPolicyFailure String) Unit := .ok ())
+    (deadlineResult : Except (Http.Session.StreamPolicyFailure String) Unit := .ok ())
+    (hasNext : Bool := true)
+    (completeResult? :
+      Option (Except (Http.Session.StreamPolicyFailure String) Unit) := some (.ok ())) :
+    IO (Http.Session.RawStream String) := do
+  let index ← IO.mkRef (0 : Nat)
+  let nextAction : Option (IO (Except (Http.Session.StreamPolicyFailure String)
+      (Option Http.Session.StreamEvent))) :=
+    if hasNext then
+      some (do
+        rc.nextCalls.modify (· + 1)
+        let current ← index.get
+        index.set (current + 1)
+        match events[current]? with
+        | some event => pure (.ok (some event))
+        | none => pure (.ok none))
+    else none
+  pure
+    { streamId? := pure (.ok streamId)
+      await := do
+        rc.awaitCalls.modify (· + 1)
+        pure awaitResult
+      next? := nextAction
+      complete? :=
+        match completeResult? with
+        | some result => some (do
+            rc.completeCalls.modify (· + 1)
+            pure result)
+        | none => none
+      cancel := do
+        rc.cancelCalls.modify (· + 1)
+        pure cancelResult
+      deadline := do
+        rc.deadlineCalls.modify (· + 1)
+        pure deadlineResult }
+
+def ss3Transport
+    (openPolicy : Http.Request → Http.Session.StreamKind →
+      IO (Except (Http.Session.StreamPolicyFailure String)
+        (Http.Session.RawStream String))) :
+    Http.Session.Transport String :=
+  { send := fun _ => pure (.error "whole-response send is not part of a stream fixture")
+    openStreamPolicy? := some openPolicy }
+
+def ss3Config
+    (classify : String → Http.Session.RetryClass := fun _ => .permanent)
+    (maxAttempts : Nat := 3)
+    (sleeps : Option (IO.Ref (Array Nat)) := none) :
+    Http.Session.Config String :=
+  { classify := classify
+    policy :=
+      { maxAttempts := maxAttempts
+        initialDelayMs := 25
+        maxDelayMs := 1_000
+        multiplier := 2
+        jitterCapMs := 0 }
+    sleep := fun ms =>
+      match sleeps with
+      | some ref => ref.modify (·.push ms)
+      | none => pure () }
+
+def ss3EventEq (a b : Http.Session.StreamEvent) : Bool :=
+  match a, b with
+  | .head x, .head y => x == y
+  | .data x, .data y => bytesEq x y
+  | .trailers x, .trailers y => headersEq x y
+  | .end, .end => true
+  | .message x, .message y => bytesEq x y
+  | .piece (.data x), .piece (.data y) => bytesEq x y
+  | .piece (.trailers x), .piece (.trailers y) => headersEq x y
+  | _, _ => false
+
+def ss3CheckNext (label : String) (expected : Option Http.Session.StreamEvent)
+    (actual : Except (Http.Session.StreamPolicyFailure String)
+      (Option Http.Session.StreamEvent)) : IO Bool :=
+  match expected, actual with
+  | none, .ok none => pass label
+  | some expectedEvent, .ok (some actualEvent) =>
+      checkTrue label (ss3EventEq expectedEvent actualEvent)
+  | none, .ok (some actualEvent) =>
+      fail label s!"expected .ok none, got some {eventTag actualEvent}"
+  | some expectedEvent, .ok none =>
+      fail label s!"expected some {eventTag expectedEvent}, got .ok none"
+  | _, .error failure =>
+      fail label s!"expected a stream event, got error {reprStr failure}"
+
+def ss3CheckFailure {α : Type} (label : String)
+    (expected : Http.Session.StreamPolicyFailure String)
+    (actual : Except (Http.Session.StreamPolicyFailure String) α) : IO Bool :=
+  match actual with
+  | .error failure =>
+      if failure == expected then pass label
+      else fail label s!"expected error {reprStr expected}, got {reprStr failure}"
+  | .ok _ => fail label s!"expected error {reprStr expected}, got ok"
+
+def ss3StreamingPolicy : IO Bool := do
+  let req : Http.Request :=
+    { method := .get, url := { scheme := "http", host := "origin.example", path := "/stream" } }
+  let head : Http.StreamResponse :=
+    { status := { code := 200 }
+      headers := #[Http.Header.ofValid "content-type" "text/event-stream" (by decide)] }
+  let trailerFields : Array Http.Header :=
+    #[Http.Header.ofValid "x-tail" "done" (by decide)]
+  let response : Http.Response :=
+    { status := { code := 200 }
+      headers := head.headers
+      body := "tok1tok2".toUTF8
+      trailers := trailerFields }
+
+  -- Ordered head/data/trailers/end pass-through, terminal response, and streaming complete.
+  let rcOrdered ← SS3Counters.new
+  let rawOrdered ← ss3Raw rcOrdered
+    #[.head head, .data "tok1".toUTF8, .data "tok2".toUTF8, .trailers trailerFields, .end]
+    (.ok response)
+  let orderedSession : Http.Session.Session String :=
+    { config := ss3Config
+      transport := ss3Transport fun _ _ => pure (.ok rawOrdered) }
+  let orderedOk ←
+    match ← Http.Session.Session.openStreamWith orderedSession req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail "SS3 ordered open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let mut eventsOk := true
+        for expected in
+            ([.head head, .data "tok1".toUTF8, .data "tok2".toUTF8,
+              .trailers trailerFields, .end] : List Http.Session.StreamEvent) do
+          let ok ← ss3CheckNext "SS3 ordered event" (some expected) (← stream.next?)
+          eventsOk := eventsOk && ok
+        let noneOk ← ss3CheckNext "SS3 ordered next? ends" none (← stream.next?)
+        let awaitOk ←
+          match ← stream.await with
+          | .error failure => fail "SS3 ordered await" s!"got error {reprStr failure}"
+          | .ok got =>
+              if got.status.code == 200 && bytesEq got.body "tok1tok2".toUTF8
+                  && headersEq got.trailers trailerFields then
+                pass "SS3 ordered await response"
+              else
+                fail "SS3 ordered await response"
+                  s!"status {got.status.code}, body {got.body.size} octets, trailers {describeHeaders got.trailers}"
+        let completeOk ←
+          match ← stream.complete with
+          | .error failure => fail "SS3 ordered complete" s!"got error {reprStr failure}"
+          | .ok () => pass "SS3 ordered complete ok"
+        let callsOk ← checkTrue "SS3 ordered raw call counts"
+          ((← rcOrdered.nextCalls.get) == 6 && (← rcOrdered.awaitCalls.get) == 1
+            && (← rcOrdered.completeCalls.get) == 0)
+        pure (eventsOk && noneOk && awaitOk && completeOk && callsOk)
+
+  -- Running body bound counts `.data` octets: head passes, over-limit data refuses and cancels.
+  let rcBound ← SS3Counters.new
+  let rawBound ← ss3Raw rcBound
+    #[.head head, .data "12345".toUTF8]
+    (.ok response)
+  let boundSession : Http.Session.Session String :=
+    { config := ss3Config
+      transport := ss3Transport fun _ _ => pure (.ok rawBound) }
+  let boundOk ←
+    match ← Http.Session.Session.openStreamWith boundSession req
+        (kind := .streaming) (options := { maxBodyBytes := some 4 }) with
+    | .error failure => fail "SS3 bound open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let headOk ← ss3CheckNext "SS3 bound head accepted" (some (.head head))
+          (← stream.next?)
+        let overOk ← ss3CheckFailure "SS3 bound data refusal"
+          (.refusal (.bodyTooLarge 4)) (← stream.next?)
+        let repeatOk ← ss3CheckFailure "SS3 bound repeat refusal"
+          (.refusal (.bodyTooLarge 4)) (← stream.next?)
+        let awaitOk ← ss3CheckFailure "SS3 bound await refusal"
+          (.refusal (.bodyTooLarge 4)) (← stream.await)
+        let callsOk ← checkTrue "SS3 bound cancels once and stops raw pulls"
+          ((← rcBound.cancelCalls.get) == 1 && (← rcBound.nextCalls.get) == 2
+            && (← rcBound.awaitCalls.get) == 0)
+        pure (headOk && overOk && repeatOk && awaitOk && callsOk)
+
+  -- Exactly-at-limit data is delivered; the next byte is refused.
+  let rcLimit ← SS3Counters.new
+  let rawLimit ← ss3Raw rcLimit
+    #[.data "1234".toUTF8, .data "5".toUTF8]
+    (.ok response)
+  let limitSession : Http.Session.Session String :=
+    { config := ss3Config
+      transport := ss3Transport fun _ _ => pure (.ok rawLimit) }
+  let limitOk ←
+    match ← Http.Session.Session.openStreamWith limitSession req
+        (kind := .streaming) (options := { maxBodyBytes := some 4 }) with
+    | .error failure => fail "SS3 at-limit open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let atOk ← ss3CheckNext "SS3 at-limit data accepted" (some (.data "1234".toUTF8))
+          (← stream.next?)
+        let overOk ← ss3CheckFailure "SS3 at-limit next byte refused"
+          (.refusal (.bodyTooLarge 4)) (← stream.next?)
+        pure (atOk && overOk)
+
+  -- Typed cancel and deadline pass through and prevent a pending replay before sleeping.
+  let rcCancel ← SS3Counters.new
+  let sleepsCancel ← IO.mkRef (#[] : Array Nat)
+  let cancelOpenCount ← IO.mkRef (0 : Nat)
+  let rawCancel ← ss3Raw rcCancel #[]
+    (.error (.stream (.transport "transient")))
+    (cancelResult := .error (.stream (.cancelled)))
+  let cancelSession : Http.Session.Session String :=
+    { config := ss3Config (fun _ => .retryable) 3 (some sleepsCancel)
+      transport := ss3Transport fun _ _ => do
+        cancelOpenCount.modify (· + 1)
+        pure (.ok rawCancel) }
+  let cancelOk ←
+    match ← Http.Session.Session.openStreamWith cancelSession req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail "SS3 cancel open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let directOk ← ss3CheckFailure "SS3 cancel typed pass-through"
+          (.stream (.cancelled)) (← stream.cancel)
+        let awaitOk ← ss3CheckFailure "SS3 cancel await reports signal"
+          (.stream (.cancelled)) (← stream.await)
+        let callsOk ← checkTrue "SS3 cancel blocks replay before sleep"
+          ((← cancelOpenCount.get) == 1 && (← sleepsCancel.get).isEmpty)
+        pure (directOk && awaitOk && callsOk)
+
+  let rcDeadline ← SS3Counters.new
+  let sleepsDeadline ← IO.mkRef (#[] : Array Nat)
+  let deadlineOpenCount ← IO.mkRef (0 : Nat)
+  let rawDeadline ← ss3Raw rcDeadline #[]
+    (.error (.stream (.transport "transient")))
+    (deadlineResult := .error (.stream (.deadline)))
+  let deadlineSession : Http.Session.Session String :=
+    { config := ss3Config (fun _ => .retryable) 3 (some sleepsDeadline)
+      transport := ss3Transport fun _ _ => do
+        deadlineOpenCount.modify (· + 1)
+        pure (.ok rawDeadline) }
+  let deadlineOk ←
+    match ← Http.Session.Session.openStreamWith deadlineSession req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail "SS3 deadline open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let directOk ← ss3CheckFailure "SS3 deadline typed pass-through"
+          (.stream (.deadline)) (← stream.deadline)
+        let awaitOk ← ss3CheckFailure "SS3 deadline await reports signal"
+          (.stream (.deadline)) (← stream.await)
+        let callsOk ← checkTrue "SS3 deadline blocks replay before sleep"
+          ((← deadlineOpenCount.get) == 1 && (← sleepsDeadline.get).isEmpty)
+        pure (directOk && awaitOk && callsOk)
+
+  -- Missing raw next? refuses `.unsupportedKind .streaming` and cancels once.
+  let rcMissing ← SS3Counters.new
+  let rawMissing ← ss3Raw rcMissing #[] (.ok response) (hasNext := false)
+  let missingSession : Http.Session.Session String :=
+    { config := ss3Config
+      transport := ss3Transport fun _ _ => pure (.ok rawMissing) }
+  let missingOk ←
+    match ← Http.Session.Session.openStreamWith missingSession req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail "SS3 missing next open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let refuseOk ← ss3CheckFailure "SS3 missing raw next refusal"
+          (.refusal (.unsupportedKind .streaming)) (← stream.next?)
+        let cancelOk ← checkTrue "SS3 missing raw next cancels once"
+          ((← rcMissing.cancelCalls.get) == 1)
+        pure (refuseOk && cancelOk)
+
+  -- Delivering the head blocks redirect follow; without delivery the redirect follows.
+  let redirectHead : Http.StreamResponse :=
+    { status := { code := 302 }
+      headers := #[Http.Header.ofValid "Location" "http://other.example/b" (by decide)] }
+  let redirectResponse : Http.Response :=
+    { status := { code := 302 }
+      headers := redirectHead.headers }
+  let followedResponse : Http.Response :=
+    { status := { code := 200 }
+      body := "followed".toUTF8 }
+  let redirectOk ← do
+    let openCount ← IO.mkRef (0 : Nat)
+    let rawFirst ← ss3Raw (← SS3Counters.new) #[.head redirectHead] (.ok redirectResponse)
+    let rawSecond ← ss3Raw (← SS3Counters.new) #[] (.ok followedResponse)
+    let transport := ss3Transport fun _ _ => do
+      let n ← openCount.modifyGet fun n => (n, n + 1)
+      if n == 0 then pure (.ok rawFirst) else pure (.ok rawSecond)
+    let session : Http.Session.Session String :=
+      { config := ss3Config
+        transport := transport
+        redirectLimits := { maxRedirects := 2 } }
+    match ← Http.Session.Session.openStreamWith session req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail "SS3 redirect blocked open" s!"open refused: {reprStr failure}"
+    | .ok stream => do
+        let headOk ← ss3CheckNext "SS3 redirect head delivered" (some (.head redirectHead))
+          (← stream.next?)
+        let awaitOk ←
+          match ← stream.await with
+          | .ok got =>
+              if got.status.code == 302 then pass "SS3 redirect blocked after head"
+              else fail "SS3 redirect blocked after head" s!"got status {got.status.code}"
+          | .error failure => fail "SS3 redirect blocked await" s!"got error {reprStr failure}"
+        let noFollowOk ← checkTrue "SS3 redirect blocked keeps one open"
+          ((← openCount.get) == 1)
+        pure (headOk && awaitOk && noFollowOk)
+  let redirectControlOk ← do
+    let openCount ← IO.mkRef (0 : Nat)
+    let rawFirst ← ss3Raw (← SS3Counters.new) #[] (.ok redirectResponse)
+    let rawSecond ← ss3Raw (← SS3Counters.new) #[] (.ok followedResponse)
+    let transport := ss3Transport fun _ _ => do
+      let n ← openCount.modifyGet fun n => (n, n + 1)
+      if n == 0 then pure (.ok rawFirst) else pure (.ok rawSecond)
+    let session : Http.Session.Session String :=
+      { config := ss3Config
+        transport := transport
+        redirectLimits := { maxRedirects := 2 } }
+    match ← Http.Session.Session.openStreamWith session req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail "SS3 redirect control open" s!"open refused: {reprStr failure}"
+    | .ok stream =>
+        match ← stream.await with
+        | .ok got =>
+            if got.status.code == 200 && bytesEq got.body "followed".toUTF8
+                && (← openCount.get) == 2 then
+              pass "SS3 redirect control follows without delivery"
+            else
+              fail "SS3 redirect control follows without delivery"
+                s!"status {got.status.code}, body {got.body.size} octets"
+        | .error failure => fail "SS3 redirect control await" s!"got error {reprStr failure}"
+
+  pure (orderedOk && boundOk && limitOk && cancelOk && deadlineOk
+    && missingOk && redirectOk && redirectControlOk)
+
 end StreamContract
 
 /-! ## Entry point -/
@@ -472,7 +817,8 @@ def main : IO Unit := do
   let ok1 ← ss1Vocabulary
   let ok2 ← ss2EarlyHead
   let ok3 ← ss2StepControl
-  if ok1 && ok2 && ok3 then
+  let ok4 ← ss3StreamingPolicy
+  if ok1 && ok2 && ok3 && ok4 then
     IO.println "StreamContract: all assertions passed"
   else
     throw (IO.userError "StreamContract: at least one assertion failed")

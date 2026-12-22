@@ -47,6 +47,7 @@ import Http.H2
 import Http.Protocol
 import Http.Session
 import Http.Session.Transport
+import Http.Session.Pool
 import Http.Value
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -1426,12 +1427,1456 @@ def runCS2 : IO Bool := do
   let pooled ← cs2PooledFailures e2 controls2 (LeanIn.Runtime.sharedPush e2)
   finishRow "CS2" (nonPooled ++ pooled)
 
+/-! ## Check-owned in-process loopback HTTP/1.1 peer -/
+
+structure H1Request where
+  connId : Nat
+  method : String
+  path : String
+  head : ByteArray
+  body : ByteArray
+
+structure H1ConnCtx where
+  connId : Nat
+  conn : LeanIn.Runtime.Conn
+  hooks : LeanIn.Runtime.Hooks
+  events : Std.Mutex (Array String)
+  failure : Std.Mutex (Option String)
+
+def H1ConnCtx.recordEvent (ctx : H1ConnCtx) (event : String) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  ioAsync (ctx.events.atomically do set ((← get).push event))
+
+def H1ConnCtx.recordFailure (ctx : H1ConnCtx) (detail : String) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  ioAsync (ctx.failure.atomically do
+    let current ← get
+    if current.isNone then set (some detail))
+
+def H1ConnCtx.sendBytes (ctx : H1ConnCtx) (bytes : ByteArray) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let _ ← LeanIn.Runtime.Conn.send ctx.conn ctx.hooks bytes
+  pure ()
+
+structure H1PeerShared where
+  onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit
+  clientPush : LeanIn.Task.Item → BaseIO Unit
+  accepts : Std.Mutex Nat
+  requests : Std.Mutex (Array H1Request)
+  events : Std.Mutex (Array String)
+  closeState : Std.Mutex CloseState
+  failure : Std.Mutex (Option String)
+  ready : Ready
+  pushRef : Std.Mutex (Option (LeanIn.Task.Item → BaseIO Unit))
+
+def H1PeerShared.recordFailure (shared : H1PeerShared) (detail : String) : IO Unit := do
+  shared.failure.atomically do
+    let current ← get
+    if current.isNone then set (some detail)
+
+def H1PeerShared.recordRequest (shared : H1PeerShared) (request : H1Request) : IO Unit := do
+  shared.requests.atomically do
+    set ((← get).push request)
+
+def H1PeerShared.nextConnId (shared : H1PeerShared) : IO Nat :=
+  shared.accepts.atomically do
+    let id ← get
+    set (id + 1)
+    pure id
+
+def H1PeerShared.recordClose (shared : H1PeerShared) (connId : Nat) : IO Unit := do
+  let ready ← shared.closeState.atomically do
+    let state ← get
+    if state.closed.contains connId then
+      pure ([] : List (Nat × LeanIn.Task.Join Unit))
+    else
+      let closed := state.closed.push connId
+      let pairs := state.waiters.toList.partition
+        (fun (target, _) => closed.size >= target)
+      set { state with closed := closed, waiters := pairs.2.toArray }
+      pure pairs.1
+  for (_, cell) in ready do
+    LeanIn.Task.Join.resolveFirst cell shared.clientPush ()
+
+def H1PeerShared.push (shared : H1PeerShared) :
+    IO (LeanIn.Task.Item → BaseIO Unit) := do
+  shared.pushRef.atomically do
+    match ← get with
+    | some push => pure push
+    | none => pure (fun _ => pure ())
+
+structure H1ParsedHead where
+  method : String
+  path : String
+  contentLength : Nat
+  chunked : Bool
+
+def h1FindHeadEnd (buf : ByteArray) : Option Nat :=
+  let rec go (i : Nat) (fuel : Nat) : Option Nat :=
+    match fuel with
+    | 0 => none
+    | fuel + 1 =>
+        if i + 4 > buf.size then none
+        else if buf.get! i == 13 && buf.get! (i + 1) == 10 &&
+            buf.get! (i + 2) == 13 && buf.get! (i + 3) == 10 then
+          some (i + 4)
+        else go (i + 1) fuel
+  go 0 buf.size
+
+def h1FindSub? (hay needle : ByteArray) : Option Nat :=
+  let rec go (i : Nat) (fuel : Nat) : Option Nat :=
+    match fuel with
+    | 0 => none
+    | fuel + 1 =>
+        if i + needle.size > hay.size then none
+        else if (List.range needle.size).all
+            (fun j => hay.get! (i + j) == needle.get! j) then
+          some i
+        else go (i + 1) fuel
+  if needle.isEmpty then some 0 else go 0 (hay.size + 1)
+
+def parseH1Head (head : ByteArray) : Option H1ParsedHead :=
+  match String.fromUTF8? head with
+  | none => none
+  | some text =>
+      let lines := text.splitOn "\r\n"
+      match lines with
+      | [] => none
+      | first :: rest =>
+          match first.splitOn " " with
+          | method :: path :: _ =>
+              let contentLength := rest.foldl (fun acc line =>
+                let lower := line.toLower
+                if lower.startsWith "content-length:" then
+                  let value := (line.drop 15).toString.trimAscii.toString
+                  value.toNat?.getD acc
+                else acc) (0 : Nat)
+              let chunked := rest.any fun line =>
+                let lower := line.toLower
+                lower.startsWith "transfer-encoding:" &&
+                  (lower.splitOn "chunked").length > 1
+              some ({ method := method, path := path, contentLength := contentLength, chunked := chunked } : H1ParsedHead)
+          | _ => none
+
+partial def h1ReadHead (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (buf : ByteArray) : LeanIn.Task.EAsync IO.Error (Option (ByteArray × ByteArray)) := do
+  match h1FindHeadEnd buf with
+  | some endPos => pure (some (buf.extract 0 endPos, buf.extract endPos buf.size))
+  | none =>
+      let outcome : Option (Option ByteArray) ← try
+          let got? ← LeanIn.Runtime.Conn.recv conn hooks 65536
+          pure (some got?)
+        catch _ => pure (none : Option (Option ByteArray))
+      match outcome with
+      | none => pure none
+      | some none => pure none
+      | some (some chunk) =>
+          if chunk.isEmpty then h1ReadHead conn hooks buf
+          else h1ReadHead conn hooks (buf ++ chunk)
+
+partial def h1ReadExact (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (buf : ByteArray) (needed : Nat) :
+    LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+  if buf.size >= needed then
+    pure (buf.extract 0 needed, buf.extract needed buf.size)
+  else
+    let outcome : Option (Option ByteArray) ← try
+        let got? ← LeanIn.Runtime.Conn.recv conn hooks 65536
+        pure (some got?)
+      catch _ => pure (none : Option (Option ByteArray))
+    match outcome with
+    | none => throw (IO.userError "h1 peer: connection closed before request body completed")
+    | some none => throw (IO.userError "h1 peer: connection closed before request body completed")
+    | some (some chunk) =>
+        if chunk.isEmpty then h1ReadExact conn hooks buf needed
+        else h1ReadExact conn hooks (buf ++ chunk) needed
+
+partial def h1ReadChunkedBody (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (buf : ByteArray) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+  let terminator := "0\r\n\r\n".toUTF8
+  match h1FindSub? buf terminator with
+  | some idx =>
+      let stop := idx + terminator.size
+      pure (buf.extract 0 stop, buf.extract stop buf.size)
+  | none =>
+      let outcome : Option (Option ByteArray) ← try
+          let got? ← LeanIn.Runtime.Conn.recv conn hooks 65536
+          pure (some got?)
+        catch _ => pure (none : Option (Option ByteArray))
+      match outcome with
+      | none =>
+          throw (IO.userError "h1 peer: connection closed before chunked request body ended")
+      | some none =>
+          throw (IO.userError "h1 peer: connection closed before chunked request body ended")
+      | some (some chunk) =>
+          if chunk.isEmpty then h1ReadChunkedBody conn hooks buf
+          else h1ReadChunkedBody conn hooks (buf ++ chunk)
+
+def h1ReadRequestBody (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (head : H1ParsedHead) (rest : ByteArray) :
+    LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) :=
+  if head.chunked then h1ReadChunkedBody conn hooks rest
+  else h1ReadExact conn hooks rest head.contentLength
+
+partial def h1ServeConnection (shared : H1PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks) (buf : ByteArray) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match ← h1ReadHead conn hooks buf with
+  | none => ioAsync (shared.recordClose connId)
+  | some (headBytes, rest) =>
+      match parseH1Head headBytes with
+      | none =>
+          ioAsync (shared.recordFailure
+            s!"h1 peer connection {connId}: could not parse request head")
+          ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+          ioAsync (shared.recordClose connId)
+      | some parsed =>
+          let (body, extra) ← h1ReadRequestBody conn hooks parsed rest
+          let request : H1Request :=
+            { connId := connId, method := parsed.method, path := parsed.path,
+              head := headBytes, body := body }
+          ioAsync (shared.recordRequest request)
+          let ctx : H1ConnCtx :=
+            { connId := connId, conn := conn, hooks := hooks,
+              events := shared.events, failure := shared.failure }
+          let keepGoing ←
+            try
+              shared.onRequest ctx request
+              pure true
+            catch error => do
+              ioAsync (shared.recordFailure
+                s!"h1 peer connection {connId}: handler failed: {error}")
+              pure false
+          if keepGoing then
+            h1ServeConnection shared connId conn hooks extra
+          else do
+            ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+            ioAsync (shared.recordClose connId)
+
+partial def h1ConnectionMain (shared : H1PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  try
+    h1ServeConnection shared connId conn hooks ByteArray.empty
+  catch error => do
+    ioAsync (shared.recordFailure s!"h1 peer connection {connId} failed: {error}")
+    ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+    ioAsync (shared.recordClose connId)
+
+partial def h1AcceptLoop (shared : H1PeerShared) (listener : LeanIn.Runtime.Listener)
+    (hooks : LeanIn.Runtime.Hooks) : LeanIn.Task.EAsync IO.Error Unit := do
+  let accepted : Option LeanIn.Runtime.Conn ←
+    try
+      let conn ← LeanIn.Runtime.Listener.accept listener hooks
+      pure (some conn)
+    catch _ => pure none
+  match accepted with
+  | none => pure ()
+  | some conn => do
+      let connId ← ioAsync (shared.nextConnId)
+      let _ ← LeanIn.Task.MonadAsync.spawn (h1ConnectionMain shared connId conn hooks)
+      h1AcceptLoop shared listener hooks
+
+def h1PeerProgram (shared : H1PeerShared) (stopCell : LeanIn.Task.Join Unit) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let listener ← ioAsync (LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0))
+  let address ← ioAsync (LeanIn.Runtime.Listener.sockName listener)
+  let port :=
+    match address with
+    | .v4 bound => bound.port.toNat
+    | .v6 bound => bound.port.toNat
+  ioAsync (shared.ready.publish (.ok port))
+  let hooks ← ioAsync LeanIn.Runtime.Hooks.new
+  let acceptHandle ← LeanIn.Task.MonadAsync.spawn (h1AcceptLoop shared listener hooks)
+  let _ ← LeanIn.Task.EAsync.ofAsync (awaitJoinCell stopCell)
+  ioAsync (try LeanIn.Runtime.Listener.close listener catch _ => pure ())
+  let _ ← try
+    LeanIn.Task.MonadAwait.await acceptHandle
+  catch _ => pure ()
+  pure ()
+
+def h1PeerThreadMain (ready : Ready) (shared : H1PeerShared)
+    (stopCell : LeanIn.Task.Join Unit) : IO Unit := do
+  try
+    LeanIn.Runtime.withCarrierLoop fun lp => do
+      let peerExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      shared.pushRef.atomically do
+        set (some (LeanIn.Runtime.sharedPush peerExecutor))
+      let outcome ← LeanIn.Runtime.runOn lp peerExecutor (h1PeerProgram shared stopCell)
+      match outcome with
+      | .ok () => pure ()
+      | .error error =>
+          shared.recordFailure s!"h1 peer program failed: {error}"
+  catch error => do
+    ready.publish (.error (toString error))
+    shared.recordFailure s!"h1 peer thread failed: {error}"
+
+structure H1Peer where
+  port : Nat
+  shared : H1PeerShared
+  stopCell : LeanIn.Task.Join Unit
+  thread : _root_.Task (Except IO.Error Unit)
+  stopped : Std.Mutex Bool
+
+def startH1Peer (clientPush : LeanIn.Task.Item → BaseIO Unit)
+    (onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit) :
+    IO H1Peer := do
+  let ready ← Ready.new
+  let accepts ← Std.Mutex.new (0 : Nat)
+  let requests ← Std.Mutex.new (#[] : Array H1Request)
+  let events ← Std.Mutex.new (#[] : Array String)
+  let closeState ← Std.Mutex.new ({} : CloseState)
+  let failure ← Std.Mutex.new (none : Option String)
+  let pushRef ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit))
+  let shared : H1PeerShared := {
+    onRequest := onRequest
+    clientPush := clientPush
+    accepts := accepts
+    requests := requests
+    events := events
+    closeState := closeState
+    failure := failure
+    ready := ready
+    pushRef := pushRef }
+  let stopCell ← LeanIn.Task.Join.new (α := Unit)
+  let thread ← IO.asTask (h1PeerThreadMain ready shared stopCell)
+    _root_.Task.Priority.dedicated
+  match ← Ready.wait ready with
+  | .ok port => do
+      let stopped ← Std.Mutex.new (false : Bool)
+      pure { port := port, shared := shared, stopCell := stopCell,
+             thread := thread, stopped := stopped }
+  | .error detail =>
+      let _ ← IO.wait thread
+      throw (IO.userError s!"the check-owned HTTP/1.1 peer failed to start: {detail}")
+
+def H1Peer.acceptsCount (peer : H1Peer) : IO Nat :=
+  peer.shared.accepts.atomically do pure (← get)
+
+def H1Peer.requestsSnapshot (peer : H1Peer) : IO (Array H1Request) :=
+  peer.shared.requests.atomically do pure (← get)
+
+def H1Peer.eventsSnapshot (peer : H1Peer) : IO (Array String) :=
+  peer.shared.events.atomically do pure (← get)
+
+def H1Peer.closesSnapshot (peer : H1Peer) : IO (Array Nat) :=
+  peer.shared.closeState.atomically do pure (← get).closed
+
+def H1Peer.failureText? (peer : H1Peer) : IO (Option String) :=
+  peer.shared.failure.atomically do pure (← get)
+
+def H1Peer.release (peer : H1Peer) (gate : Gate) : IO Unit := do
+  let push ← peer.shared.push
+  Gate.resolve gate push
+
+def H1Peer.wantCloses (peer : H1Peer) (count : Nat) :
+    IO (Option (LeanIn.Task.Join Unit)) := do
+  let cell ← LeanIn.Task.Join.new (α := Unit)
+  let needed ← peer.shared.closeState.atomically do
+    let state ← get
+    if state.closed.size >= count then pure false
+    else do
+      set { state with waiters := state.waiters.push (count, cell) }
+      pure true
+  if needed then pure (some cell) else pure none
+
+def H1Peer.awaitCloses (peer : H1Peer) (count : Nat) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Async.ofIO (peer.wantCloses count) with
+  | none => pure ()
+  | some cell => awaitJoinCell cell
+
+def H1Peer.stop (peer : H1Peer) : IO (Except IO.Error Unit) := do
+  let first ← peer.stopped.atomically do
+    let already ← get
+    if already then pure false
+    else do
+      set true
+      pure true
+  if first then
+    let push ← peer.shared.push
+    LeanIn.Task.Join.resolveFirst peer.stopCell push ()
+  IO.wait peer.thread
+
+def withH1PeerFailures (clientPush : LeanIn.Task.Item → BaseIO Unit)
+    (onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit)
+    (label : String)
+    (body : H1Peer → IO (List String)) : IO (List String) := do
+  let started : Except String H1Peer ←
+    try pure (.ok (← startH1Peer clientPush onRequest))
+    catch error => pure (.error (toString error))
+  match started with
+  | .error detail => pure [s!"{label}: starting the check-owned HTTP/1.1 peer failed: {detail}"]
+  | .ok peer => do
+      let failures ←
+        try body peer
+        catch error => pure [s!"{label}: the scenario threw: {error}"]
+      let stopOutcome ←
+        try peer.stop
+        catch error => pure (.error (.userError (toString error)))
+      let peerFailure? ← peer.failureText?
+      pure (failures
+        ++ (match stopOutcome with
+            | .error error => [s!"{label}: the HTTP/1.1 peer failed during teardown: {error}"]
+            | .ok () => [])
+        ++ (match peerFailure? with
+            | some detail => [s!"{label}: the HTTP/1.1 peer recorded a failure: {detail}"]
+            | none => []))
+
+/-! ## CS3 helpers and rows -/
+
+def expectH1HeadEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent))
+    (expectedStatus : Nat) (expectedHeaders : List (String × String)) : List String :=
+  match outcome with
+  | .ok (some (.head response)) =>
+      (if response.status.code != expectedStatus then
+        [s!"{label}: expected head status {expectedStatus}, got {response.status.code}"]
+       else [])
+      ++ (if response.version.major != 1 then
+          [s!"{label}: expected head version major 1, got {response.version.major}"]
+         else [])
+      ++ (if !headersEqual expectedHeaders response.headers then
+          [s!"{label}: expected head headers {reprStr expectedHeaders}, got {reprStr (headerPairs response.headers)}"]
+         else [])
+  | .ok event => [s!"{label}: expected head event, got {describeStreamEvent? event}"]
+  | .error failure => [s!"{label}: expected head event, got error {describeStreamFailure failure}"]
+
+def hexString (n : Nat) : String :=
+  let rec go (n : Nat) (acc : String) : String :=
+    if n < 16 then
+      let digit := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+      String.ofList (digit :: acc.toList)
+    else
+      let r := n % 16
+      let digit := if r < 10 then Char.ofNat (48 + r) else Char.ofNat (87 + r)
+      go (n / 16) (String.ofList (digit :: acc.toList))
+  if n == 0 then "0" else go n ""
+
+def chunkedPiece (text : String) : ByteArray :=
+  let bytes := text.toUTF8
+  (s!"{hexString bytes.size}\r\n{text}\r\n").toUTF8
+
+def chunkedTerminator (trailers : List (String × String)) : ByteArray :=
+  let headerText := trailers.foldl (fun acc (name, value) =>
+    acc ++ s!"{name}: {value}\r\n") ""
+  (s!"0\r\n{headerText}\r\n").toUTF8
+
+def h1ResponseHead (statusLine : String) (headers : List (String × String)) : ByteArray :=
+  let headerText := headers.foldl (fun acc (name, value) =>
+    acc ++ s!"{name}: {value}\r\n") ""
+  (s!"HTTP/1.1 {statusLine}\r\n{headerText}\r\n").toUTF8
+
+def cs3StreamHeadHeaders : List (String × String) :=
+  [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+   ("x-stream-id", "cs3"), ("connection", "keep-alive")]
+
+def cs3SecondHeadHeaders : List (String × String) :=
+  [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+   ("x-stream-id", "second"), ("connection", "keep-alive")]
+
+def cs3NormalFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let gateFirst ← Gate.new
+  let gateSecond ← Gate.new
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx req => do
+      match req.path with
+      | "/stream" => do
+          ctx.recordEvent "send-head:/stream"
+          ctx.sendBytes (h1ResponseHead "200 OK" cs3StreamHeadHeaders)
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateFirst)
+          ctx.recordEvent "send-chunk:token-one"
+          ctx.sendBytes (chunkedPiece "token-one")
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateSecond)
+          ctx.recordEvent "send-chunk:token-two"
+          ctx.sendBytes (chunkedPiece "token-two")
+          ctx.recordEvent "send-trailers:/stream"
+          ctx.sendBytes (chunkedTerminator
+            [("x-checksum", "cs3-sum"), ("x-tail", "done")])
+      | "/second" => do
+          ctx.sendBytes (h1ResponseHead "200 OK" cs3SecondHeadHeaders)
+          ctx.sendBytes (chunkedPiece "second-body")
+          ctx.sendBytes (chunkedTerminator [("x-checksum", "second-sum")])
+      | _ => pure ()
+  withH1PeerFailures clientPush onRequest "CS3" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"CS3 Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/stream") .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS3 openStream .streaming failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let eventsAtHead ← LeanIn.Task.Async.ofIO (peer.eventsSnapshot)
+              let _ ← noteFailures failRef
+                (expectH1HeadEvent "CS3 head" headOut 200 cs3StreamHeadHeaders
+                 ++ (if eventsAtHead.toList == ["send-head:/stream"] then []
+                     else [s!"CS3 head: expected only the response head sent before any chunk, got {reprStr eventsAtHead.toList}"]))
+              LeanIn.Task.Async.ofIO (peer.release gateFirst)
+              let dataOneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let eventsAfterOne ← LeanIn.Task.Async.ofIO (peer.eventsSnapshot)
+              let _ ← noteFailures failRef
+                (expectDataEvent "CS3 data one" dataOneOut "token-one".toUTF8
+                 ++ (if eventsAfterOne.toList ==
+                      ["send-head:/stream", "send-chunk:token-one"] then []
+                     else [s!"CS3 gate: expected one released chunk before the second gate, got {reprStr eventsAfterOne.toList}"]))
+              LeanIn.Task.Async.ofIO (peer.release gateSecond)
+              let dataTwoOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectDataEvent "CS3 data two" dataTwoOut "token-two".toUTF8)
+                 ++ (expectTrailersEvent "CS3 trailers" trailersOut
+                      [("x-checksum", "cs3-sum"), ("x-tail", "done")])
+                 ++ (expectEndEvent "CS3 end" endOut)
+                 ++ (expectNextNone "CS3 after end" noneOut)
+                 ++ (expectStreamOkResponse "CS3 await" 200 cs3StreamHeadHeaders
+                      "token-onetoken-two".toUTF8
+                      [("x-checksum", "cs3-sum"), ("x-tail", "done")] awaitOut))
+          let openSecond ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/second") .streaming
+          match openSecond with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS3 second openStream failed: {describeStreamFailure failure}"]
+          | .ok secondHandle => do
+              let secondHead ← TransportLeanin.Client.StreamHandle.next? secondHandle
+              let secondAwait ← TransportLeanin.Client.StreamHandle.await secondHandle
+              let _ ← noteFailures failRef
+                ((expectH1HeadEvent "CS3 second head" secondHead 200 cs3SecondHeadHeaders)
+                 ++ (expectStreamOkResponse "CS3 second await" 200 cs3SecondHeadHeaders
+                      "second-body".toUTF8 [("x-checksum", "second-sum")] secondAwait))
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!"CS3 Standalone.close returned some error {reprStr err}"]
+             | .error err => [s!"CS3 Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let requests ← peer.requestsSnapshot
+    let events ← peer.eventsSnapshot
+    let mut failures := driverFailures
+    if accepts != 1 then
+      failures := failures ++ [s!"CS3 expected exactly 1 accepted connection, got {accepts}"]
+    if requests.toList.map (fun request => request.path) != ["/stream", "/second"] then
+      failures := failures ++
+        [s!"CS3 expected request paths [/stream, /second], got {reprStr (requests.toList.map (fun request => request.path))}"]
+    if !(requests.all (fun request => request.connId == 0)) then
+      failures := failures ++
+        [s!"CS3 expected both requests on connection 0, got {reprStr (requests.toList.map (fun request => request.connId))}"]
+    if events.toList != ["send-head:/stream", "send-chunk:token-one",
+        "send-chunk:token-two", "send-trailers:/stream"] then
+      failures := failures ++
+        [s!"CS3 unexpected peer send events {reprStr events.toList}"]
+    pure failures
+
+def cs3SignalFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) (isCancel : Bool) : IO (List String) := do
+  let label := if isCancel then "CS3 cancel" else "CS3 deadline"
+  let firstPath := if isCancel then "/cancel" else "/deadline"
+  let afterPath := if isCancel then "/after-cancel" else "/after-deadline"
+  let streamHeader := if isCancel then "cancel" else "deadline"
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx req => do
+      match req.path with
+      | path =>
+          if path == firstPath then do
+            ctx.recordEvent s!"send-head:{path}"
+            ctx.sendBytes (h1ResponseHead "200 OK"
+              [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+               ("x-stream-id", streamHeader), ("connection", "keep-alive")])
+            ctx.recordEvent s!"send-chunk:{path}"
+            ctx.sendBytes (chunkedPiece (streamHeader ++ "-one"))
+          else if path == afterPath then do
+            ctx.sendBytes (h1ResponseHead "200 OK"
+              [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+               ("x-stream-id", "after"), ("connection", "keep-alive")])
+            ctx.sendBytes (chunkedPiece "after-body")
+            ctx.sendBytes (chunkedTerminator [])
+          else pure ()
+  withH1PeerFailures clientPush onRequest label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port firstPath) .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"{label} openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectH1HeadEvent s!"{label} head" headOut 200
+                  [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                   ("x-stream-id", streamHeader), ("connection", "keep-alive")])
+              let signalOut ←
+                if isCancel then TransportLeanin.Client.StreamHandle.cancel handle
+                else TransportLeanin.Client.StreamHandle.deadline handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} signal" signalOut)
+              let nextAfter ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitAfter ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectStreamFailure s!"{label} next? terminal"
+                    (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                    (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                    nextAfter)
+                 ++ (expectStreamFailure s!"{label} await"
+                      (if isCancel then isCancelledStreamFailure else isDeadlineStreamFailure)
+                      (if isCancel then ".stream .cancelled" else ".stream .deadline")
+                      awaitAfter))
+              let _ ← peer.awaitCloses 1
+          let openAfter ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port afterPath) .streaming
+          match openAfter with
+          | .error failure =>
+              noteFailures failRef
+                [s!"{label} after openStream failed: {describeStreamFailure failure}"]
+          | .ok afterHandle => do
+              let afterHead ← TransportLeanin.Client.StreamHandle.next? afterHandle
+              let afterData ← TransportLeanin.Client.StreamHandle.next? afterHandle
+              let afterEnd ← TransportLeanin.Client.StreamHandle.next? afterHandle
+              let afterAwait ← TransportLeanin.Client.StreamHandle.await afterHandle
+              let _ ← noteFailures failRef
+                ((expectH1HeadEvent s!"{label} after head" afterHead 200
+                    [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                     ("x-stream-id", "after"), ("connection", "keep-alive")])
+                 ++ (expectDataEvent s!"{label} after data" afterData "after-body".toUTF8)
+                 ++ (expectEndEvent s!"{label} after end" afterEnd)
+                 ++ (expectStreamOkResponse s!"{label} after await" 200
+                      [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                       ("x-stream-id", "after"), ("connection", "keep-alive")]
+                      "after-body".toUTF8 [] afterAwait))
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err => [s!"{label} Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let requests ← peer.requestsSnapshot
+    let closes ← peer.closesSnapshot
+    let mut failures := driverFailures
+    if accepts != 2 then
+      failures := failures ++
+        [s!"{label} expected a new accepted connection after abandonment, got {accepts} accepted"]
+    if requests.toList.map (fun request => request.path) != [firstPath, afterPath] then
+      failures := failures ++
+        [s!"{label} expected requests [{firstPath}, {afterPath}], got {reprStr (requests.toList.map (fun request => request.path))}"]
+    if requests.toList.map (fun request => request.connId) != [0, 1] then
+      failures := failures ++
+        [s!"{label} expected the second request on a new connection, got {reprStr (requests.toList.map (fun request => request.connId))}"]
+    if closes.isEmpty then
+      failures := failures ++ [s!"{label} peer observed no close of the abandoned connection"]
+    pure failures
+
+def cs3WriteFirstFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx _req => do
+      ctx.recordEvent "body-complete:/write-first"
+      ctx.recordEvent "send-head:/write-first"
+      ctx.sendBytes (h1ResponseHead "200 OK"
+        [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+         ("x-stream-id", "write-first"), ("connection", "keep-alive")])
+      ctx.sendBytes (chunkedPiece "wf-ok")
+      ctx.sendBytes (chunkedTerminator [])
+  withH1PeerFailures clientPush onRequest "CS3 write-first" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"CS3 write-first Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let pieces : Array ByteArray := #["req".toUTF8, "body".toUTF8]
+          let source : Http.BodySource :=
+            { length := none
+              openReader := do
+                let index ← IO.mkRef (0 : Nat)
+                pure { next := do
+                  let current ← index.get
+                  index.set (current + 1)
+                  match pieces[current]? with
+                  | some bytes => pure (.piece bytes)
+                  | none => pure .end } }
+          let url : Http.Url :=
+            { scheme := "http", host := "127.0.0.1", port := some port, path := "/write-first" }
+          let request : Http.Request :=
+            { method := .post, url := url, bodySource := some source }
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            request .streaming
+          match openOut with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS3 write-first openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectH1HeadEvent "CS3 write-first head" headOut 200
+                    [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                     ("x-stream-id", "write-first"), ("connection", "keep-alive")])
+                 ++ (expectDataEvent "CS3 write-first data" dataOut "wf-ok".toUTF8)
+                 ++ (expectEndEvent "CS3 write-first end" endOut)
+                 ++ (expectNextNone "CS3 write-first after end" noneOut)
+                 ++ (expectStreamOkResponse "CS3 write-first await" 200
+                      [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                       ("x-stream-id", "write-first"), ("connection", "keep-alive")]
+                      "wf-ok".toUTF8 [] awaitOut))
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"CS3 write-first Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"CS3 write-first Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let requests ← peer.requestsSnapshot
+    let events ← peer.eventsSnapshot
+    let expectedBody := "3\r\nreq\r\n4\r\nbody\r\n0\r\n\r\n".toUTF8
+    let mut failures := driverFailures
+    match requests.toList with
+    | [request] =>
+        if request.method != "POST" || request.path != "/write-first" then
+          failures := failures ++
+            [s!"CS3 write-first unexpected request {request.method} {request.path}"]
+        if !bytesEqual expectedBody request.body then
+          failures := failures ++
+            [s!"CS3 write-first expected full chunked request body and terminator {describeBytes expectedBody}, got {describeBytes request.body}"]
+    | other =>
+        failures := failures ++
+          [s!"CS3 write-first expected one request, got {other.length}"]
+    if events.toList != ["body-complete:/write-first", "send-head:/write-first"] then
+      failures := failures ++
+        [s!"CS3 write-first expected body completion before response head, got {reprStr events.toList}"]
+    pure failures
+
+def cs3RefusalFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun _ _ => pure ()
+  withH1PeerFailures clientPush onRequest "CS3 duplex refusal" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"CS3 duplex refusal Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let duplexOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/duplex") .duplex
+          let _ ← noteFailures failRef
+            (match duplexOut with
+             | .error failure =>
+                 if failure == .refusal (.unsupportedKind .duplex) then []
+                 else [s!"CS3 duplex refusal: expected .refusal (.unsupportedKind .duplex), got {describeStreamFailure failure}"]
+             | .ok _ => ["CS3 duplex refusal: expected typed refusal, got a handle"])
+          let subOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/subscription") .subscription
+          let _ ← noteFailures failRef
+            (match subOut with
+             | .error failure =>
+                 if failure == .refusal (.unsupportedKind .subscription) then []
+                 else [s!"CS3 subscription refusal: expected .refusal (.unsupportedKind .subscription), got {describeStreamFailure failure}"]
+             | .ok _ => ["CS3 subscription refusal: expected typed refusal, got a handle"])
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"CS3 refusal Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"CS3 refusal Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    let requests ← peer.requestsSnapshot
+    pure (driverFailures
+      ++ (if accepts == 0 then []
+          else [s!"CS3 refusal expected no accepted connection before pool work, got {accepts}"])
+      ++ (if requests.isEmpty then []
+          else [s!"CS3 refusal expected no peer request, got {requests.size}"]))
+
+def cs3AwaitControlFailures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx _req => do
+      ctx.sendBytes (h1ResponseHead "200 OK"
+        [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+         ("x-stream-id", "await"), ("connection", "keep-alive")])
+      ctx.sendBytes (chunkedPiece "await-body")
+      ctx.sendBytes (chunkedTerminator [("x-ignored", "yes")])
+  withH1PeerFailures clientPush onRequest "CS3 await-only control" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http1)
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"CS3 await-only Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let awaitOpen ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/await") .awaitOnly
+          match awaitOpen with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS3 await-only openStream failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let nextOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                ((expectNextNone "CS3 await-only next? default none" nextOut)
+                 ++ (expectStreamOkResponse "CS3 await-only default empty trailers" 200
+                      [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                       ("x-stream-id", "await"), ("connection", "keep-alive")]
+                      "await-body".toUTF8 [] awaitOut))
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"CS3 await-only Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"CS3 await-only Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let accepts ← peer.acceptsCount
+    pure (driverFailures
+      ++ (if accepts == 1 then []
+          else [s!"CS3 await-only control expected 1 accepted connection, got {accepts}"]))
+
+def runCS3 : IO Bool := do
+  let e1 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls1 ← freshControlsIO e1
+  let normal ← cs3NormalFailures e1 controls1 (LeanIn.Runtime.sharedPush e1)
+  let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls2 ← freshControlsIO e2
+  let cancel ← cs3SignalFailures e2 controls2 (LeanIn.Runtime.sharedPush e2) true
+  let e3 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls3 ← freshControlsIO e3
+  let deadline ← cs3SignalFailures e3 controls3 (LeanIn.Runtime.sharedPush e3) false
+  let e4 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls4 ← freshControlsIO e4
+  let writeFirst ← cs3WriteFirstFailures e4 controls4 (LeanIn.Runtime.sharedPush e4)
+  let e5 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls5 ← freshControlsIO e5
+  let refusal ← cs3RefusalFailures e5 controls5 (LeanIn.Runtime.sharedPush e5)
+  let e6 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls6 ← freshControlsIO e6
+  let awaitControl ← cs3AwaitControlFailures e6 controls6 (LeanIn.Runtime.sharedPush e6)
+  finishRow "CS3" (normal ++ cancel ++ deadline ++ writeFirst ++ refusal ++ awaitControl)
+
+/-! ## CS4 helpers and rows -/
+
+structure CS4Events where
+  acquires : IO.Ref Nat
+  acquiredIds : IO.Ref (Array Nat)
+  closeCalls : IO.Ref (Array Nat)
+  streamCloseCalls : IO.Ref (Array Nat)
+  exchangeCalls : IO.Ref (Array (Nat × String))
+  reusableCalls : IO.Ref Nat
+
+def CS4Events.new : IO CS4Events := do
+  let acquires ← IO.mkRef (0 : Nat)
+  let acquiredIds ← IO.mkRef (#[] : Array Nat)
+  let closeCalls ← IO.mkRef (#[] : Array Nat)
+  let streamCloseCalls ← IO.mkRef (#[] : Array Nat)
+  let exchangeCalls ← IO.mkRef (#[] : Array (Nat × String))
+  let reusableCalls ← IO.mkRef (0 : Nat)
+  pure { acquires, acquiredIds, closeCalls, streamCloseCalls, exchangeCalls, reusableCalls }
+
+def cs4PoolConfig : Http.Session.Pool.Config String :=
+  { maxIdlePerOrigin := 1
+    idleTtlMs := 1_000
+    now := pure 0
+    ownership := .shared }
+
+def cs4SessionConfig : Http.Session.Config String :=
+  { classify := fun _ => .permanent }
+
+def cs4HeadResponse : Http.StreamResponse :=
+  { status := { code := 200 }
+    headers := #[Http.Header.ofValid "content-type" "text/plain" (by decide),
+      Http.Header.ofValid "transfer-encoding" "chunked" (by decide),
+      Http.Header.ofValid "x-stream-id" "cs4" (by decide)] }
+
+def cs4HeadPairs : List (String × String) :=
+  [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+   ("x-stream-id", "cs4")]
+
+def headerArrayEq (a b : Array Http.Header) : Bool :=
+  headerPairs a == headerPairs b
+
+def cs4EventMatches (expected actual : Http.Session.StreamEvent) : Bool :=
+  match expected, actual with
+  | .head x, .head y => x == y
+  | .data x, .data y => bytesEqual x y
+  | .trailers x, .trailers y => headerArrayEq x y
+  | .end, .end => true
+  | .message x, .message y => bytesEqual x y
+  | .piece (.data x), .piece (.data y) => bytesEqual x y
+  | .piece (.trailers x), .piece (.trailers y) => headerArrayEq x y
+  | _, _ => false
+
+def expectCS4Next (label : String) (expected : Http.Session.StreamEvent)
+    (actual : Except (Http.Session.StreamPolicyFailure String)
+      (Option Http.Session.StreamEvent)) : List String :=
+  match actual with
+  | .ok (some event) =>
+      if cs4EventMatches expected event then []
+      else [s!"{label}: expected {describeStreamEvent? (some expected)}, got {describeStreamEvent? (some event)}"]
+  | .ok none =>
+      [s!"{label}: expected {describeStreamEvent? (some expected)}, got .ok none"]
+  | .error failure =>
+      [s!"{label}: expected {describeStreamEvent? (some expected)}, got error {reprStr failure}"]
+
+def expectCS4NextNone (label : String)
+    (actual : Except (Http.Session.StreamPolicyFailure String)
+      (Option Http.Session.StreamEvent)) : List String :=
+  match actual with
+  | .ok none => []
+  | .ok event =>
+      [s!"{label}: expected .ok none, got {describeStreamEvent? event}"]
+  | .error failure =>
+      [s!"{label}: expected .ok none, got error {reprStr failure}"]
+
+def cs4RawNext (raw : Http.Session.RawStream String) :
+    IO (Except (Http.Session.StreamPolicyFailure String)
+      (Option Http.Session.StreamEvent)) := do
+  match raw.next? with
+  | some action => action
+  | none => pure (.error (.refusal (.unsupportedKind .streaming)))
+
+def describeSendRead : Except String (Option Http.StreamPiece) → String
+  | .error err => s!"error {reprStr err}"
+  | .ok none => "none"
+  | .ok (some (.data bytes)) => s!"data {describeBytes bytes}"
+  | .ok (some (.trailers fields)) => s!"trailers {reprStr (headerPairs fields)}"
+
+def expectCS4Response (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure String) Http.Response)
+    (expectedStatus : Nat) (expectedHeaders : List (String × String))
+    (expectedBody : ByteArray) (expectedTrailers : List (String × String)) : List String :=
+  match outcome with
+  | .error failure =>
+      [s!"{label}: expected response status {expectedStatus}, got error {reprStr failure}"]
+  | .ok response =>
+      (if response.status.code != expectedStatus then
+        [s!"{label}: expected status {expectedStatus}, got {response.status.code}"]
+       else [])
+      ++ (if !headersEqual expectedHeaders response.headers then
+          [s!"{label}: expected headers {reprStr expectedHeaders}, got {reprStr (headerPairs response.headers)}"]
+         else [])
+      ++ (if !bytesEqual expectedBody response.body then
+          [s!"{label}: expected body {describeBytes expectedBody}, got {describeBytes response.body}"]
+         else [])
+      ++ (if !headersEqual expectedTrailers response.trailers then
+          [s!"{label}: expected trailers {reprStr expectedTrailers}, got {reprStr (headerPairs response.trailers)}"]
+         else [])
+
+def makeCS4Carrier (events : CS4Events) (nextId : IO.Ref Nat)
+    (piecesFor : Nat → Http.Request → Array Http.StreamPiece)
+    (provideExchangeStream : Bool := true)
+    (multiplex? : Option (Http.Session.Pool.Multiplex Nat String) := none) :
+    Http.Session.Pool.Carrier Nat String :=
+  { acquire := fun _ => do
+      let id ← nextId.modifyGet fun current => (current + 1, current + 1)
+      events.acquires.modify (· + 1)
+      events.acquiredIds.modify (·.push id)
+      pure (.ok id)
+    exchange := fun _ _ => pure (.error "exchange route not scripted")
+    reusable? := fun _ => do
+      events.reusableCalls.modify (· + 1)
+      pure (.ok true)
+    close := fun id => do
+      events.closeCalls.modify (·.push id)
+      pure none
+    exchangeStream :=
+      if provideExchangeStream then
+        some (fun connection request => do
+          events.exchangeCalls.modify (·.push (connection, request.url.path))
+          let pieces := piecesFor connection request
+          let index ← IO.mkRef (0 : Nat)
+          pure (.ok
+            { head := cs4HeadResponse
+              read? := do
+                let current ← index.get
+                index.set (current + 1)
+                match pieces[current]? with
+                | some piece => pure (.ok (some piece))
+                | none => pure (.ok none)
+              close := do
+                events.streamCloseCalls.modify (·.push connection)
+                pure () }))
+      else none
+    multiplex? := multiplex? }
+
+def cs4GenericPoolFailures : IO (List String) := do
+  let mut failures : List String := []
+  let trailerFields : Array Http.Header :=
+    #[Http.Header.ofValid "x-tail" "done" (by decide)]
+  let dupFields : Array Http.Header :=
+    #[Http.Header.ofValid "x-dup" "yes" (by decide)]
+  let piecesFor : Nat → Http.Request → Array Http.StreamPiece := fun _ request =>
+    if request.url.path == "/duplex" then
+      #[.data "du".toUTF8, .data "plex".toUTF8, .trailers dupFields]
+    else if request.url.path == "/send" then
+      #[.data "send-body".toUTF8, .trailers trailerFields]
+    else
+      #[.data "ab".toUTF8, .data ByteArray.empty, .data "cd".toUTF8,
+        .trailers #[], .trailers trailerFields]
+  let reqOf : String → Http.Request := fun path =>
+    { method := .get, url := { scheme := "http", host := "pool.example", path := path } }
+
+  -- Ordered head/data/trailers/end and terminal trailers over Session.openStreamWith .streaming,
+  -- then reuse of the same idle carrier through Pool.openStreamRaw .streaming.
+  let events ← CS4Events.new
+  let nextId ← IO.mkRef (0 : Nat)
+  let pool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier events nextId piecesFor)
+  let session : Http.Session.Session String :=
+    { config := cs4SessionConfig, transport := Http.Session.Pool.toTransport pool }
+  match ← Http.Session.Session.openStreamWith session (reqOf "/stream")
+      (kind := .streaming) (options := {}) with
+  | .error failure =>
+      failures := failures ++
+        [s!"CS4 pool session streaming: open refused: {reprStr failure}"]
+  | .ok stream => do
+      failures := failures ++ expectCS4Next "CS4 pool stream head" (.head cs4HeadResponse)
+        (← stream.next?)
+      failures := failures ++ expectCS4Next "CS4 pool stream data ab"
+        (.data "ab".toUTF8) (← stream.next?)
+      failures := failures ++ expectCS4Next "CS4 pool stream data cd"
+        (.data "cd".toUTF8) (← stream.next?)
+      failures := failures ++ expectCS4Next "CS4 pool stream trailers"
+        (.trailers trailerFields) (← stream.next?)
+      failures := failures ++ expectCS4Next "CS4 pool stream end" .end (← stream.next?)
+      failures := failures ++ expectCS4NextNone "CS4 pool stream after end"
+        (← stream.next?)
+      failures := failures ++ expectCS4Response "CS4 pool stream await" (← stream.await)
+        200 cs4HeadPairs "abcd".toUTF8 [("x-tail", "done")]
+      let completeOut ← stream.complete
+      match completeOut with
+      | .ok () => pure ()
+      | .error failure =>
+          failures := failures ++
+            [s!"CS4 pool stream complete: got error {reprStr failure}"]
+      let acquires ← events.acquires.get
+      let closes ← events.closeCalls.get
+      failures := failures ++
+        (if acquires == 1 then []
+         else [s!"CS4 pool stream expected one acquire, got {acquires}"])
+      failures := failures ++
+        (if closes.isEmpty then []
+         else [s!"CS4 pool stream expected carrier retained, closed {reprStr closes.toList}"])
+  match ← Http.Session.Pool.openStreamRaw pool (reqOf "/second") .streaming with
+  | .error failure =>
+      failures := failures ++
+        [s!"CS4 pool raw streaming: open refused: {reprStr failure}"]
+  | .ok raw => do
+      failures := failures ++ expectCS4Next "CS4 pool raw head" (.head cs4HeadResponse)
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 pool raw data ab"
+        (.data "ab".toUTF8) (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 pool raw data cd"
+        (.data "cd".toUTF8) (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 pool raw trailers"
+        (.trailers trailerFields) (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 pool raw end" .end
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4NextNone "CS4 pool raw after end"
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Response "CS4 pool raw await" (← raw.await)
+        200 cs4HeadPairs "abcd".toUTF8 [("x-tail", "done")]
+      let acquires ← events.acquires.get
+      let exchangeCalls ← events.exchangeCalls.get
+      let closes ← events.closeCalls.get
+      failures := failures ++
+        (if acquires == 1 then []
+         else [s!"CS4 pool raw reuse expected one acquire, got {acquires}"])
+      failures := failures ++
+        (if exchangeCalls.toList == [(1, "/stream"), (1, "/second")] then []
+         else [s!"CS4 pool reuse expected both exchanges on carrier 1, got {reprStr exchangeCalls.toList}"])
+      failures := failures ++
+        (if closes.isEmpty then []
+         else [s!"CS4 pool reuse expected no closes, got {reprStr closes.toList}"])
+
+  -- Cancel close-on-abandon closes the carrier once, emits no synthetic end, and the next
+  -- request opens a new carrier.
+  let cancelEvents ← CS4Events.new
+  let cancelNext ← IO.mkRef (0 : Nat)
+  let cancelPool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier cancelEvents cancelNext
+      (fun _ _ => #[.data "one".toUTF8, .data "two".toUTF8]))
+  match ← Http.Session.Pool.openStreamRaw cancelPool (reqOf "/cancel") .streaming with
+  | .error failure =>
+      failures := failures ++
+        [s!"CS4 cancel: open refused: {reprStr failure}"]
+  | .ok raw => do
+      failures := failures ++ expectCS4Next "CS4 cancel head" (.head cs4HeadResponse)
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 cancel data one"
+        (.data "one".toUTF8) (← cs4RawNext raw)
+      match ← raw.cancel with
+      | .ok () => pure ()
+      | .error failure =>
+          failures := failures ++
+            [s!"CS4 cancel: cancel returned error {reprStr failure}"]
+      let cancelCloses ← cancelEvents.closeCalls.get
+      failures := failures ++
+        (if cancelCloses.toList == [1] then []
+         else [s!"CS4 cancel expected carrier 1 closed once, got {reprStr cancelCloses.toList}"])
+      failures := failures ++ expectCS4NextNone "CS4 cancel later next? none"
+        (← cs4RawNext raw)
+      match ← Http.Session.Pool.openStreamRaw cancelPool (reqOf "/after-cancel") .streaming with
+      | .error failure =>
+          failures := failures ++
+            [s!"CS4 cancel: second open refused: {reprStr failure}"]
+      | .ok raw2 => do
+          failures := failures ++ expectCS4Response "CS4 cancel second await" (← raw2.await)
+            200 cs4HeadPairs "onetwo".toUTF8 []
+      let acquiredIds ← cancelEvents.acquiredIds.get
+      let cancelClosesAfter ← cancelEvents.closeCalls.get
+      failures := failures ++
+        (if acquiredIds.toList == [1, 2] then []
+         else [s!"CS4 cancel expected carriers [1, 2], got {reprStr acquiredIds.toList}"])
+      failures := failures ++
+        (if cancelClosesAfter.toList == [1] then []
+         else [s!"CS4 cancel expected only carrier 1 closed, got {reprStr cancelClosesAfter.toList}"])
+
+  -- Deadline close-on-abandon behaves the same way.
+  let deadlineEvents ← CS4Events.new
+  let deadlineNext ← IO.mkRef (0 : Nat)
+  let deadlinePool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier deadlineEvents deadlineNext
+      (fun _ _ => #[.data "one".toUTF8, .data "two".toUTF8]))
+  match ← Http.Session.Pool.openStreamRaw deadlinePool (reqOf "/deadline") .streaming with
+  | .error failure =>
+      failures := failures ++
+        [s!"CS4 deadline: open refused: {reprStr failure}"]
+  | .ok raw => do
+      failures := failures ++ expectCS4Next "CS4 deadline head" (.head cs4HeadResponse)
+        (← cs4RawNext raw)
+      match ← raw.deadline with
+      | .ok () => pure ()
+      | .error failure =>
+          failures := failures ++
+            [s!"CS4 deadline: deadline returned error {reprStr failure}"]
+      let deadlineCloses ← deadlineEvents.closeCalls.get
+      failures := failures ++
+        (if deadlineCloses.toList == [1] then []
+         else [s!"CS4 deadline expected carrier 1 closed once, got {reprStr deadlineCloses.toList}"])
+      failures := failures ++ expectCS4NextNone "CS4 deadline later next? none"
+        (← cs4RawNext raw)
+      match ← Http.Session.Pool.openStreamRaw deadlinePool (reqOf "/after-deadline") .streaming with
+      | .error failure =>
+          failures := failures ++
+            [s!"CS4 deadline: second open refused: {reprStr failure}"]
+      | .ok raw2 => do
+          failures := failures ++ expectCS4Response "CS4 deadline second await" (← raw2.await)
+            200 cs4HeadPairs "onetwo".toUTF8 []
+      let acquiredIds ← deadlineEvents.acquiredIds.get
+      failures := failures ++
+        (if acquiredIds.toList == [1, 2] then []
+         else [s!"CS4 deadline expected carriers [1, 2], got {reprStr acquiredIds.toList}"])
+
+  -- A carrier with no exchangeStream refuses streaming typed unsupportedKind before acquire.
+  let unsupportedEvents ← CS4Events.new
+  let unsupportedNext ← IO.mkRef (0 : Nat)
+  let unsupportedPool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier unsupportedEvents unsupportedNext (fun _ _ => #[])
+      (provideExchangeStream := false))
+  match ← Http.Session.Pool.openStreamRaw unsupportedPool (reqOf "/unsupported") .streaming with
+  | .error failure =>
+      if failure != .refusal (.unsupportedKind .streaming) then
+        failures := failures ++
+          [s!"CS4 unsupported: expected .refusal (.unsupportedKind .streaming), got {reprStr failure}"]
+  | .ok _ =>
+      failures := failures ++ ["CS4 unsupported: expected typed refusal, got a handle"]
+  let unsupportedAcquires ← unsupportedEvents.acquires.get
+  failures := failures ++
+    (if unsupportedAcquires == 0 then []
+     else [s!"CS4 unsupported expected no acquire before refusal, got {unsupportedAcquires}"])
+
+  -- Existing sendStream control keeps its StreamPiece shape.
+  let sendEvents ← CS4Events.new
+  let sendNext ← IO.mkRef (0 : Nat)
+  let sendPool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier sendEvents sendNext piecesFor)
+  match ← Http.Session.Pool.sendStream sendPool (reqOf "/send") with
+  | .error err =>
+      failures := failures ++ [s!"CS4 sendStream control failed: {reprStr err}"]
+  | .ok stream => do
+      failures := failures ++
+        (if stream.head.status.code == 200 && headersEqual cs4HeadPairs stream.head.headers then []
+         else [s!"CS4 sendStream control unexpected head status {stream.head.status.code} headers {reprStr (headerPairs stream.head.headers)}"])
+      match ← stream.read? with
+      | .ok (some (.data bytes)) =>
+          if !bytesEqual "send-body".toUTF8 bytes then
+            failures := failures ++
+              [s!"CS4 sendStream control first piece got {describeBytes bytes}"]
+      | .ok (some (.trailers fields)) =>
+          failures := failures ++
+            [s!"CS4 sendStream control expected data piece, got trailers {reprStr (headerPairs fields)}"]
+      | other =>
+          failures := failures ++
+            [s!"CS4 sendStream control expected data piece, got {describeSendRead other}"]
+      match ← stream.read? with
+      | .ok (some (.trailers fields)) =>
+          if !headerArrayEq trailerFields fields then
+            failures := failures ++
+              [s!"CS4 sendStream control trailers got {reprStr (headerPairs fields)}"]
+      | other =>
+          failures := failures ++
+            [s!"CS4 sendStream control expected trailers piece, got {describeSendRead other}"]
+      match ← stream.read? with
+      | .ok none => pure ()
+      | other =>
+          failures := failures ++
+            [s!"CS4 sendStream control expected none, got {describeSendRead other}"]
+      stream.close
+      let sendCloses ← sendEvents.closeCalls.get
+      failures := failures ++
+        (if sendCloses.isEmpty then []
+         else [s!"CS4 sendStream control completed carrier closed {reprStr sendCloses.toList}"])
+
+  -- Existing duplex carrier control keeps .piece events and empty terminal trailers (D2a).
+  let duplexEvents ← CS4Events.new
+  let duplexNext ← IO.mkRef (0 : Nat)
+  let duplexPool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier duplexEvents duplexNext piecesFor)
+  match ← Http.Session.Pool.openStreamRaw duplexPool (reqOf "/duplex") .duplex with
+  | .error failure =>
+      failures := failures ++ [s!"CS4 duplex control open refused: {reprStr failure}"]
+  | .ok raw => do
+      failures := failures ++ expectCS4Next "CS4 duplex control piece one"
+        (.piece (.data "du".toUTF8))
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 duplex control piece two"
+        (.piece (.data "plex".toUTF8))
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Next "CS4 duplex control trailers piece"
+        (.piece (.trailers dupFields))
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4NextNone "CS4 duplex control next? ends"
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Response "CS4 duplex control await" (← raw.await)
+        200 cs4HeadPairs "duplex".toUTF8 []
+
+  -- Existing await-only and subscription multiplex controls keep their shapes.
+  let muxEvents ← CS4Events.new
+  let muxNext ← IO.mkRef (0 : Nat)
+  let mux : Http.Session.Pool.Multiplex Nat String :=
+    { maxConcurrentStreams? := fun _ => pure (some 4)
+      openStream := fun _ _ => pure (.ok
+        { streamId? := pure (some 7)
+          await := pure (.ok
+            { status := { code := 200 }, body := "await-body".toUTF8 })
+          cancel := pure ()
+          deadline := pure ()
+          unprocessed? := fun _ => false })
+      openPolicyStream? := some fun _ _ kind =>
+        match kind with
+        | .subscription => pure (.ok
+            { streamId? := pure (.ok (some 8))
+              await := pure (.ok
+                { status := { code := 200 }, body := "sub-body".toUTF8 })
+              next? := some (pure (.ok (some (.message "sub-msg".toUTF8))))
+              cancel := pure (.ok ())
+              deadline := pure (.ok ())
+              unprocessed? := fun _ => false })
+        | _ => pure (.error (.refusal (.unsupportedKind kind))) }
+  let muxPool ← Http.Session.Pool.new cs4PoolConfig
+    (makeCS4Carrier muxEvents muxNext (fun _ _ => #[])
+      (provideExchangeStream := false) (multiplex? := some mux))
+  match ← Http.Session.Pool.openStreamRaw muxPool (reqOf "/await-control") .awaitOnly with
+  | .error failure =>
+      failures := failures ++
+        [s!"CS4 await-only control open refused: {reprStr failure}"]
+  | .ok raw => do
+      match ← raw.streamId? with
+      | .ok (some 7) => pure ()
+      | .ok other =>
+          failures := failures ++
+            [s!"CS4 await-only control expected stream id 7, got {reprStr other}"]
+      | .error failure =>
+          failures := failures ++
+            [s!"CS4 await-only control stream id error {reprStr failure}"]
+      failures := failures ++ expectCS4Response "CS4 await-only control await" (← raw.await)
+        200 [] "await-body".toUTF8 []
+  match ← Http.Session.Pool.openStreamRaw muxPool (reqOf "/sub-control") .subscription with
+  | .error failure =>
+      failures := failures ++
+        [s!"CS4 subscription control open refused: {reprStr failure}"]
+  | .ok raw => do
+      failures := failures ++ expectCS4Next "CS4 subscription control message"
+        (.message "sub-msg".toUTF8)
+        (← cs4RawNext raw)
+      failures := failures ++ expectCS4Response "CS4 subscription control await" (← raw.await)
+        200 [] "sub-body".toUTF8 []
+
+  pure failures
+
+def cs4PooledH1Failures (e : CheckExecutor) (controls : IO TransportLeanin.Controls)
+    (clientPush : LeanIn.Task.Item → BaseIO Unit) : IO (List String) := do
+  let onRequest : H1ConnCtx → H1Request → LeanIn.Task.EAsync IO.Error Unit :=
+    fun ctx req => do
+      match req.path with
+      | "/pool-cancel" => do
+          ctx.recordEvent "send-head:/pool-cancel"
+          ctx.sendBytes (h1ResponseHead "200 OK"
+            [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+             ("x-stream-id", "pool-cancel"), ("connection", "keep-alive")])
+          ctx.sendBytes (chunkedPiece "cancel-one")
+      | path =>
+          let tag :=
+            if path == "/pool-a" then "a"
+            else if path == "/pool-b" then "b"
+            else "after"
+          ctx.recordEvent s!"send-head:{path}"
+          ctx.sendBytes (h1ResponseHead "200 OK"
+            [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+             ("x-stream-id", tag), ("connection", "keep-alive")])
+          ctx.sendBytes (chunkedPiece ("p-" ++ tag))
+          ctx.sendBytes (chunkedTerminator [("x-checksum", tag ++ "-sum")])
+  withH1PeerFailures clientPush onRequest "CS4 pooled H1" fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async Unit := do
+      let pool ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.new e controls)
+      let cfg := makeClientConfig (.http1) 4096 64 (pool := some pool)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfg controls) with
+      | .error err =>
+          noteFailures failRef [s!"CS4 pooled H1 Client.new failed: {reprStr err}"]
+      | .ok client => do
+          let consume (path tag : String) : LeanIn.Task.Async Unit := do
+            let openOut ← TransportLeanin.Client.Client.openStream client
+              (getRequest port path) .streaming
+            match openOut with
+            | .error failure =>
+                noteFailures failRef
+                  [s!"CS4 pooled H1 {path} openStream failed: {describeStreamFailure failure}"]
+            | .ok handle => do
+                let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+                let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+                let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+                let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+                let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+                let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+                let headHeaders :=
+                  [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                   ("x-stream-id", tag), ("connection", "keep-alive")]
+                let _ ← noteFailures failRef
+                  ((expectH1HeadEvent s!"CS4 pooled H1 {path} head" headOut 200 headHeaders)
+                   ++ (expectDataEvent s!"CS4 pooled H1 {path} data" dataOut
+                        ("p-" ++ tag).toUTF8)
+                   ++ (expectTrailersEvent s!"CS4 pooled H1 {path} trailers" trailersOut
+                        [("x-checksum", tag ++ "-sum")])
+                   ++ (expectEndEvent s!"CS4 pooled H1 {path} end" endOut)
+                   ++ (expectNextNone s!"CS4 pooled H1 {path} after end" noneOut)
+                   ++ (expectStreamOkResponse s!"CS4 pooled H1 {path} await" 200
+                        headHeaders ("p-" ++ tag).toUTF8
+                        [("x-checksum", tag ++ "-sum")] awaitOut))
+          consume "/pool-a" "a"
+          consume "/pool-b" "b"
+          let acceptsAfterTwo ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let _ ← noteFailures failRef
+            (if acceptsAfterTwo == 1 then []
+             else [s!"CS4 pooled H1 expected one reused accepted connection for two requests, got {acceptsAfterTwo}"])
+          let cancelOpen ← TransportLeanin.Client.Client.openStream client
+            (getRequest port "/pool-cancel") .streaming
+          match cancelOpen with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CS4 pooled H1 /pool-cancel openStream failed: {describeStreamFailure failure}"]
+          | .ok cancelHandle => do
+              let cancelHead ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let _ ← noteFailures failRef
+                (expectH1HeadEvent "CS4 pooled H1 cancel head" cancelHead 200
+                  [("content-type", "text/plain"), ("transfer-encoding", "chunked"),
+                   ("x-stream-id", "pool-cancel"), ("connection", "keep-alive")])
+              let cancelCall ← TransportLeanin.Client.StreamHandle.cancel cancelHandle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CS4 pooled H1 cancel" cancelCall)
+              let nextAfter ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let awaitAfter ← TransportLeanin.Client.StreamHandle.await cancelHandle
+              let _ ← noteFailures failRef
+                ((expectStreamFailure "CS4 pooled H1 cancel next?"
+                    isCancelledStreamFailure ".stream .cancelled" nextAfter)
+                 ++ (expectStreamFailure "CS4 pooled H1 cancel await"
+                      isCancelledStreamFailure ".stream .cancelled" awaitAfter))
+              let _ ← peer.awaitCloses 1
+          consume "/pool-after" "after"
+          let acceptsAfterNew ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let _ ← noteFailures failRef
+            (if acceptsAfterNew == 2 then []
+             else [s!"CS4 pooled H1 expected a new accepted connection after cancel, got {acceptsAfterNew}"])
+          let requests ← LeanIn.Task.Async.ofIO (peer.requestsSnapshot)
+          let _ ← noteFailures failRef
+            (if requests.toList.map (fun request => request.path) ==
+                ["/pool-a", "/pool-b", "/pool-cancel", "/pool-after"] then []
+             else [s!"CS4 pooled H1 unexpected request paths {reprStr (requests.toList.map (fun request => request.path))}"])
+          let _ ← noteFailures failRef
+            (if requests.toList.map (fun request => request.connId) == [0, 0, 0, 1] then []
+             else [s!"CS4 pooled H1 expected connection ids [0, 0, 0, 1], got {reprStr (requests.toList.map (fun request => request.connId))}"])
+          let closeOut ← runUnpinnedIO clientPush
+            (TransportLeanin.Client.Client.close client)
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | none => []
+             | some err => [s!"CS4 pooled H1 Client.close returned error {reprStr err}"])
+          let _ ← peer.awaitCloses 2
+          let closes ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+          let _ ← noteFailures failRef
+            (if closes.contains 0 && closes.contains 1 then []
+             else [s!"CS4 pooled H1 expected both connections closed, got {reprStr closes.toList}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    failRef.atomically do pure (← get)
+
+def runCS4 : IO Bool := do
+  let generic ← cs4GenericPoolFailures
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let controls ← freshControlsIO e
+  let pooledH1 ← cs4PooledH1Failures e controls (LeanIn.Runtime.sharedPush e)
+  finishRow "CS4" (generic ++ pooledH1)
+
 end ClientStreamingContract
 
 def main : IO UInt32 := do
   let cs1 ← ClientStreamingContract.runCS1
   let cs2 ← ClientStreamingContract.runCS2
-  if cs1 && cs2 then
+  let cs3 ← ClientStreamingContract.runCS3
+  let cs4 ← ClientStreamingContract.runCS4
+  if cs1 && cs2 && cs3 && cs4 then
     pure 0
   else
     pure 1
