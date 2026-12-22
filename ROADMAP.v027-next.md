@@ -96,9 +96,10 @@ counts.
   acceptance applies to H1 streaming/pinned-buffered/dispatch-inline and H2 inline/dispatch-inline
   only.
 - **Client-gap fixes and matched-client matrix.** The client-gap spike confirmed
-  two client bugs: the H2 stream-handle table grows monotonically and copies quadratically
-  (#222, `C1`) and H1 response heads are parsed three times with List/Char rescans (#223,
-  `C2`); the client-scaling driver also has O(n^2) latency-sample storage/profile-concurrency
+  two client bugs: the H2 stream-handle table grew monotonically and copied quadratically
+  (#222, `C1`, fixed by C1) and H1 response heads were parsed three times with List/Char
+  rescans (#223, `C2`, fixed by C2's single-pass byte-oriented parser); the client-scaling
+  driver also has O(n^2) latency-sample storage/profile-concurrency
   and window-definition artifacts (#224, `B3`) alongside the matched-client matrix (#221).
   `C3` covers the remaining client owner-lane/runtime overhead and LeanIn client-I/O asks.
   `L300` waits for LeanIn v0.29.3 #300 (no-controls owner-lane receive/settlement) and
