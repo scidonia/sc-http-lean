@@ -8,8 +8,9 @@
   Boundary: the public routes' loopback listeners on `127.0.0.1` (ephemeral port, announced
   address), the raw h2c wire frames decoded with the public `Http.H2.Codec` entry points, the
   handler-visible source boundary (`openReader` calls and `next` pull observations), the
-  handler/failure callback registers, and the returned route outcome. No internal adapter, core,
-  or runtime state is reached.
+  handler/failure callback registers, the documented `H2_STAGE_INSTRUMENT` dump line and its
+  route-level fields, and the returned route outcome. No internal adapter, core, or runtime state
+  is reached.
 
   Given: each exchange starts its own `serveH2CarrierGroupPinnedStreamingInline`, `serveH2CarrierGroupPinnedStreaming` (`.inline` or default `.mailbox`),
   or `serveH2SinglePinnedStreaming` route on a fresh executor/connection with one request on stream 1 (or the
@@ -146,6 +147,37 @@
       non-final DATA in order, zero-sized source pieces produce no DATA frame, and exactly one
       empty final DATA frame carries END_STREAM; a paired HEAD control writes HEADERS with
       END_STREAM and opens the source zero times.
+    H2FP21 `inline-owner-lane-fastpath` — on `serveH2CarrierGroupPinnedStreamingInline` with an
+      `H2_STAGE_INSTRUMENT` dump, a synchronous handler returning an attested fixed response
+      observes route `.ok ()`, parsed status/ordered fields/body and response frames equal to the
+      attested expectations, zero source opens, and a `h2-stage request=1` record with `spawns=0`,
+      `channel=0`, `outcome-awaits=0`, `locks=0`, `waits=0`, `wake-alls=0`, `owner-stops=0`,
+      `targeted-wakes=0`, `ring=0`, `sync-handlers=1`, and `deferred-handlers=0`; a paired
+      suspending handler whose first step awaits a check-owned `Task.Join` resolved from the
+      loopback client observes the same route outcome and wire/status/body/frame parity with zero
+      source opens, and a `h2-stage request=1` record with `spawns=0`, `channel=0`,
+      `outcome-awaits=1`, `locks=0`, `waits=0`, `wake-alls=0`, `owner-stops=1`,
+      `targeted-wakes=1`, `ring=1`, `sync-handlers=0`, and `deferred-handlers=1`; every asserted
+      stage field is looked up by name and an absent field fails the row.
+    H2FP22 `inline-owner-lane-gated-fallback` — on `serveH2CarrierGroupPinnedStreamingInline` with
+      an `H2_STAGE_INSTRUMENT` dump, a paired synchronous attested handler observes route `.ok ()`,
+      parsed status 200/ordered fields/body and response frames equal to the attested expectation,
+      zero source opens, and a `h2-stage request=1` record with `spawns=0`, `channel=0`,
+      `outcome-awaits=0`, `locks=0`, `waits=0`, `wake-alls=0`, `owner-stops=0`,
+      `targeted-wakes=0`, `ring=0`, `sync-handlers=1`, and `deferred-handlers=0`; a gated
+      non-attested prefetch source under `inlineResponsePrefetch := true` (source entry observed
+      while the gate is held, then the gate released) serves the same wire/status/body/frames with
+      source log `["open","piece:200"]` and a `h2-stage request=1` record with `spawns=0`,
+      `channel=0`, `locks=0`, `waits=0`, `wake-alls=0`, `owner-stops=1`, `outcome-awaits=1`,
+      `ring=1`, `targeted-wakes=1`, `sync-handlers=1`, and `deferred-handlers=0`; a default-option
+      generic gated source (HEADERS observed while the gate is held, then the gate released)
+      serves the same wire/status/body/frames with source log `["open","piece:200","end"]` and a
+      `h2-stage request=1` record with `spawns=0`, `channel=0`, `locks=0`, `waits=0`,
+      `wake-alls=0`, `owner-stops=0`, `sync-handlers=1`, `deferred-handlers=0`, and
+      `outcome-awaits = ring = targeted-wakes = 3`; a paired default-option peer reset while the
+      generic source's first pull is gated suppresses further response frames and leaves the
+      source log `["open","gate","piece:200"]` with no terminal pull; every asserted stage field
+      is looked up by name and an absent field fails the row.
 
   Why: every non-head-only response body uses uniform framing (each non-empty piece as non-final
   DATA written immediately with no one-piece lookahead, zero-sized pieces skipped, then one empty
@@ -161,7 +193,13 @@
   and stops pulling at the declared octet count, while every other shape and every opted-in
   route keeps streaming fallback. The check pins that observable source boundary together with
   wire, flow control, failure, reset/stop, default-streaming, attested zero-open, mailbox batch,
-  bodyful-request, reset/failure, and fallback parity at the public route boundary.
+  bodyful-request, reset/failure, and fallback parity at the public route boundary, and pins the
+  inline route's stage diagnostic: the synchronous owner-lane fast path reports zero spawns,
+  channels, outcome awaits, route-level locks, waits, wake-alls, owner stops, targeted wakes, and
+  handoff-ring entries with one synchronous handler, a deferred handler resolved off the owner lane
+  reports the bounded targeted handoff counters with the same wire response, and gated non-attested
+  sources report the blocking-pool fallback counters with the same wire response while peer reset
+  suppresses later response frames and pulls.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-inline-fastpath-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract'
@@ -5893,6 +5931,696 @@ def runImmediateDataNoLookahead : IO Bool := do
       (describeErrorText error)
     pure false
 
+/-! ## H2FP21 — inline-owner-lane-fastpath -/
+
+def stageChildRowVariable : String := "H2_STAGE_CHILD_ROW"
+def stageChildDumpVariable : String := "H2_STAGE_CHILD_DUMP"
+
+def removeStageDump (path : String) : IO Unit := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    try IO.FS.removeFile file catch _ => pure ()
+
+def readStageDumpContent (path : String) : IO (Option String) := do
+  let file : System.FilePath := path
+  if ← file.pathExists then
+    some <$> IO.FS.readFile file
+  else
+    pure none
+
+def stageRecordTokens (content : String) (requestId : Nat) : Option (List String) :=
+  let target := s!"request={requestId}"
+  (content.splitOn "\n").findSome? fun line =>
+    let tokens := (line.splitOn " ").filter fun token => !token.isEmpty
+    if tokens.head? == some "h2-stage" && tokens.contains target then some tokens else none
+
+def stageTokenField (tokens : List String) (name : String) : Option Nat :=
+  let fieldPrefix := name ++ "="
+  tokens.findSome? fun token =>
+    if token.startsWith fieldPrefix then
+      (token.drop fieldPrefix.length).toString.toNat?
+    else
+      none
+
+/-- Assert one stage field by explicit token lookup; an absent token is a named failure and is
+never treated as zero. -/
+def checkStageField (label : String) (tokens : List String) (requestId : Nat)
+    (name : String) (expected : Nat) : IO Bool := do
+  match stageTokenField tokens name with
+  | none => do
+      reportFailure label
+        s!"field `{name}=` is absent from the h2-stage request={requestId} record"
+      pure false
+  | some observed =>
+      if observed == expected then do
+        reportPass s!"{label}: {name}={observed}"
+        pure true
+      else do
+        reportFailure label s!"field {name}: expected {expected}, observed {observed}"
+        pure false
+
+/-- Fire a delivered waiter item inline on the thread that resolves the check-owned join cell. -/
+def fireItemPush : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    match ← EIO.toBaseIO item.fire with
+    | .ok () => pure ()
+    | .error _ => pure ()
+
+def stageDumpPath (contract rowId : String) : IO String := do
+  let pid ← IO.Process.getPID
+  pure s!"/tmp/h2-stage-child-{contract}-{rowId}-{pid}.dump"
+
+def checkInlineFastpathStageRecord (label : String) (dumpPath : String) (requestId : Nat)
+    (checkFields : List String → IO Bool) : IO Bool := do
+  match ← readStageDumpContent dumpPath with
+  | none => do
+      reportFailure label s!"observed no h2-stage dump file at {dumpPath}"
+      pure false
+  | some content =>
+      match stageRecordTokens content requestId with
+      | none => do
+          reportFailure label
+            s!"observed no h2-stage request={requestId} record in {dumpPath}"
+          pure false
+      | some tokens => checkFields tokens
+
+def inlineFastpathRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+    path := "/owner-lane-fastpath" }
+
+structure InlineFastpathArmResult where
+  ok : Bool
+  observed? : Option Exchange
+
+def checkInlineFastpathExchange (label : String) (pairs : Array (String × String))
+    (body : ByteArray) (expectedFrames : Array Frame) (observed : Exchange) : IO Bool := do
+  let mut ok := true
+  ok := (← checkStatus s!"{label}: status 200" 200 observed.response) && ok
+  ok := (← checkEq s!"{label}: regular fields match the attested headers in order"
+    (expectedFields pairs) observed.response.fields) && ok
+  ok := (← checkEqBytes s!"{label}: parsed body equals the attested bytes"
+    body observed.response.body) && ok
+  ok := (← checkFramesEq s!"{label}: response frames equal the attested expectation"
+    expectedFrames (responseFramesFor observed.frames 1)) && ok
+  ok := (← checkEq s!"{label}: the attested source is opened zero times"
+    0 (countEntries observed.sourceLog "open")) && ok
+  ok := (← checkEq s!"{label}: the attested source log is empty"
+    (#[] : Array String) observed.sourceLog) && ok
+  pure ok
+
+def checkInlineFastpathArmAStageFields (label : String) (tokens : List String)
+    (requestId : Nat) : IO Bool := do
+  let mut ok := true
+  ok := (← checkStageField label tokens requestId "spawns" 0) && ok
+  ok := (← checkStageField label tokens requestId "channel" 0) && ok
+  ok := (← checkStageField label tokens requestId "outcome-awaits" 0) && ok
+  ok := (← checkStageField label tokens requestId "locks" 0) && ok
+  ok := (← checkStageField label tokens requestId "waits" 0) && ok
+  ok := (← checkStageField label tokens requestId "wake-alls" 0) && ok
+  ok := (← checkStageField label tokens requestId "owner-stops" 0) && ok
+  ok := (← checkStageField label tokens requestId "targeted-wakes" 0) && ok
+  ok := (← checkStageField label tokens requestId "ring" 0) && ok
+  ok := (← checkStageField label tokens requestId "sync-handlers" 1) && ok
+  ok := (← checkStageField label tokens requestId "deferred-handlers" 0) && ok
+  pure ok
+
+def runInlineOwnerLaneFastpathArmA (dumpPath : String) :
+    IO InlineFastpathArmResult := do
+  let label := "H2FP21 inline-owner-lane-fastpath arm A synchronous attested"
+  removeStageDump dumpPath
+  let body200 := bytesOfSize 200 11
+  let pairs : Array (String × String) := #[("Content-Length", "200")]
+  let log ← IO.mkRef (#[] : Array String)
+  let response ← responseWithHeaders 200 pairs (some (attestedLoggingSource body200 log))
+  let expectedHead ← expectedHeadForPairs 1 200 pairs false
+  let expectedFrames : Array Frame :=
+    #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+  let options : H2InlineOptions := {}
+  let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+    (fun port => exchangeClient inlineFastpathRequest log port)
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the inline route and client complete"
+        (describeErrorText error)
+      pure { ok := false, observed? := none }
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+        run.routeOutcome?) && ok
+      ok := (← checkAnnouncedLoopback
+        s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        run.announced?) && ok
+      ok := (← checkInlineHandshake label options
+        observed.firstFrame observed.secondFrame) && ok
+      ok := (← checkInlineFastpathExchange label pairs body200 expectedFrames observed) && ok
+      ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens =>
+        checkInlineFastpathArmAStageFields label tokens 1) && ok
+      pure { ok := ok, observed? := some observed }
+
+def runInlineOwnerLaneFastpathArmB (dumpPath : String) :
+    IO InlineFastpathArmResult := do
+  let label := "H2FP21 inline-owner-lane-fastpath arm B deferred handler"
+  removeStageDump dumpPath
+  let body200 := bytesOfSize 200 11
+  let pairs : Array (String × String) := #[("Content-Length", "200")]
+  let log ← IO.mkRef (#[] : Array String)
+  let response ← responseWithHeaders 200 pairs (some (attestedLoggingSource body200 log))
+  let expectedHead ← expectedHeadForPairs 1 200 pairs false
+  let expectedFrames : Array Frame :=
+    #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+  let options : H2InlineOptions := {}
+  let replyCell ←
+    (LeanIn.Task.Join.new :
+      IO (LeanIn.Task.Join (Except IO.Error Http.Server.Response)))
+  let replyToken ← LeanIn.Task.Cancel.new
+  let replyTask : LeanIn.Task.Task (Except IO.Error Http.Server.Response) :=
+    { cell := replyCell, token := replyToken }
+  let entered ← Signal.new UInt32
+  let handler : H2StreamingHandler Unit := fun _ request => do
+    Signal.send entered request.streamId
+    let answer ←
+      (LeanIn.Task.MonadAwait.await replyTask :
+        LeanIn.Task.EAsync IO.Error Http.Server.Response)
+    pure answer
+  let client : Nat → LeanIn.Task.EAsync IO.Error Exchange := fun port => do
+    let peer ← PeerClient.connect port
+    let (firstFrame, secondFrame) ← performHandshake peer Http.H2.clientSettings
+    peer.sendFrames #[inlineFastpathRequest.frame true]
+    let _ ← Signal.await entered
+    eio (LeanIn.Task.Join.resolveFirst replyCell fireItemPush (.ok response))
+    let observedResponse ← readResponse peer inlineFastpathRequest.streamId
+    let frames ← eio peer.log.get
+    let sourceLog ← eio log.get
+    try PeerClient.close peer catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           response := observedResponse, frames := frames, sourceLog := sourceLog }
+  let run ← withInlineRoute 1 handler (fun _ => pure ()) options client
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the inline route and client complete"
+        (describeErrorText error)
+      pure { ok := false, observed? := none }
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+        run.routeOutcome?) && ok
+      ok := (← checkAnnouncedLoopback
+        s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        run.announced?) && ok
+      ok := (← checkInlineHandshake label options
+        observed.firstFrame observed.secondFrame) && ok
+      ok := (← checkInlineFastpathExchange label pairs body200 expectedFrames observed) && ok
+      ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens => do
+        let mut stageOk := true
+        stageOk := (← checkStageField label tokens 1 "spawns" 0) && stageOk
+        stageOk := (← checkStageField label tokens 1 "channel" 0) && stageOk
+        stageOk := (← checkStageField label tokens 1 "outcome-awaits" 1) && stageOk
+        stageOk := (← checkStageField label tokens 1 "locks" 0) && stageOk
+        stageOk := (← checkStageField label tokens 1 "waits" 0) && stageOk
+        stageOk := (← checkStageField label tokens 1 "wake-alls" 0) && stageOk
+        stageOk := (← checkStageField label tokens 1 "owner-stops" 1) && stageOk
+        stageOk := (← checkStageField label tokens 1 "targeted-wakes" 1) && stageOk
+        stageOk := (← checkStageField label tokens 1 "ring" 1) && stageOk
+        stageOk := (← checkStageField label tokens 1 "sync-handlers" 0) && stageOk
+        stageOk := (← checkStageField label tokens 1 "deferred-handlers" 1) && stageOk
+        pure stageOk) && ok
+      pure { ok := ok, observed? := some observed }
+
+def runInlineOwnerLaneFastpathChild : IO Bool := do
+  let label := "H2FP21 inline-owner-lane-fastpath"
+  match ← IO.getEnv stageChildDumpVariable with
+  | none => do
+      reportFailure s!"{label}: the diagnostic child has a stage dump path"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure false
+  | some dumpPath => do
+      let armAResult ← runInlineOwnerLaneFastpathArmA dumpPath
+      let armBResult ← runInlineOwnerLaneFastpathArmB dumpPath
+      let parityOk ← match armAResult.observed?, armBResult.observed? with
+        | some armA, some armB => do
+            let mut ok := true
+            ok := (← checkFramesEq
+              s!"{label}: arm A and arm B response frames are identical"
+              (responseFramesFor armA.frames 1)
+              (responseFramesFor armB.frames 1)) && ok
+            ok := (← checkEq s!"{label}: arm A and arm B parsed fields are identical"
+              armA.response.fields armB.response.fields) && ok
+            ok := (← checkEqBytes s!"{label}: arm A and arm B parsed bodies are identical"
+              armA.response.body armB.response.body) && ok
+            pure ok
+        | _, _ => do
+            reportFailure s!"{label}: both arms observed a response for wire parity"
+              "at least one arm produced no observable exchange"
+            pure false
+      pure (armAResult.ok && armBResult.ok && parityOk)
+
+def runInlineOwnerLaneFastpathStageChildRow : IO Bool := do
+  let label := "H2FP21 inline-owner-lane-fastpath"
+  let dumpPath ← stageDumpPath "inline-fastpath" "H2FP21"
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some "H2FP21"),
+            ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def runInlineOwnerLaneFastpath : IO Bool :=
+  runInlineOwnerLaneFastpathStageChildRow
+
+/-! ## H2FP22 — inline-owner-lane-gated-fallback -/
+
+/-- A non-attested check-owned response body source that logs `open`, signals the check-owned
+source-entry signal, blocks on the check-owned gate until released, and then yields one piece and
+a terminal end. -/
+def gatedNonAttestedPieceSource (length : Option Nat) (bytes : ByteArray)
+    (gate : SourceGate) (entry : SourceEntry) (log : IO.Ref (Array String)) :
+    Http.BodySource :=
+  { length := length
+    openReader := do
+      log.modify fun entries => entries.push "open"
+      entry.signal
+      gate.wait
+      let seen ← IO.mkRef false
+      pure { next := do
+        if ← seen.get then do
+          log.modify fun entries => entries.push "end"
+          pure .end
+        else do
+          seen.set true
+          log.modify fun entries => entries.push s!"piece:{bytes.size}"
+          pure (.piece bytes) } }
+
+/-- A default-option generic response body source whose first pull logs `gate`, signals entry,
+blocks on the check-owned gate, then returns one piece and signals `released`; a later terminal
+pull would log `end`. -/
+def gatedResetSuppressionSource (bytes : ByteArray) (gate : SourceGate)
+    (entry released : SourceEntry) (log : IO.Ref (Array String)) : Http.BodySource :=
+  { length := none
+    openReader := do
+      log.modify fun entries => entries.push "open"
+      let stage ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let current ← stage.get
+        if current == 0 then do
+          stage.set 1
+          log.modify fun entries => entries.push "gate"
+          entry.signal
+          gate.wait
+          log.modify fun entries => entries.push s!"piece:{bytes.size}"
+          released.signal
+          pure (.piece bytes)
+        else if current == 1 then do
+          stage.set 2
+          log.modify fun entries => entries.push "end"
+          pure .end
+        else pure .end } }
+
+def checkInlineGatedFallbackPrefetchStageFields (label : String) (tokens : List String)
+    (requestId : Nat) : IO Bool := do
+  let mut ok := true
+  ok := (← checkStageField label tokens requestId "spawns" 0) && ok
+  ok := (← checkStageField label tokens requestId "channel" 0) && ok
+  ok := (← checkStageField label tokens requestId "locks" 0) && ok
+  ok := (← checkStageField label tokens requestId "waits" 0) && ok
+  ok := (← checkStageField label tokens requestId "wake-alls" 0) && ok
+  ok := (← checkStageField label tokens requestId "owner-stops" 1) && ok
+  ok := (← checkStageField label tokens requestId "outcome-awaits" 1) && ok
+  ok := (← checkStageField label tokens requestId "ring" 1) && ok
+  ok := (← checkStageField label tokens requestId "targeted-wakes" 1) && ok
+  ok := (← checkStageField label tokens requestId "sync-handlers" 1) && ok
+  ok := (← checkStageField label tokens requestId "deferred-handlers" 0) && ok
+  pure ok
+
+def checkInlineGatedFallbackGenericStageFields (label : String) (tokens : List String)
+    (requestId n : Nat) : IO Bool := do
+  let mut ok := true
+  ok := (← checkStageField label tokens requestId "spawns" 0) && ok
+  ok := (← checkStageField label tokens requestId "channel" 0) && ok
+  ok := (← checkStageField label tokens requestId "locks" 0) && ok
+  ok := (← checkStageField label tokens requestId "waits" 0) && ok
+  ok := (← checkStageField label tokens requestId "wake-alls" 0) && ok
+  ok := (← checkStageField label tokens requestId "owner-stops" 0) && ok
+  ok := (← checkStageField label tokens requestId "sync-handlers" 1) && ok
+  ok := (← checkStageField label tokens requestId "deferred-handlers" 0) && ok
+  ok := (← checkStageField label tokens requestId "outcome-awaits" n) && ok
+  ok := (← checkStageField label tokens requestId "ring" n) && ok
+  ok := (← checkStageField label tokens requestId "targeted-wakes" n) && ok
+  pure ok
+
+def inlineGatedFallbackRequest : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+    path := "/owner-lane-gated-fallback" }
+
+def runInlineOwnerLaneGatedFallbackArmA (dumpPath : String) :
+    IO InlineFastpathArmResult := do
+  let label := "H2FP22 inline-owner-lane-gated-fallback arm A synchronous attested"
+  removeStageDump dumpPath
+  let body200 := bytesOfSize 200 11
+  let pairs : Array (String × String) := #[("Content-Length", "200")]
+  let log ← IO.mkRef (#[] : Array String)
+  let response ← responseWithHeaders 200 pairs (some (attestedLoggingSource body200 log))
+  let expectedHead ← expectedHeadForPairs 1 200 pairs false
+  let expectedFrames : Array Frame :=
+    #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+  let options : H2InlineOptions := {}
+  let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+    (fun port => exchangeClient inlineGatedFallbackRequest log port)
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the inline route and client complete"
+        (describeErrorText error)
+      pure { ok := false, observed? := none }
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+        run.routeOutcome?) && ok
+      ok := (← checkAnnouncedLoopback
+        s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        run.announced?) && ok
+      ok := (← checkInlineHandshake label options
+        observed.firstFrame observed.secondFrame) && ok
+      ok := (← checkInlineFastpathExchange label pairs body200 expectedFrames observed) && ok
+      ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens =>
+        checkInlineFastpathArmAStageFields label tokens 1) && ok
+      pure { ok := ok, observed? := some observed }
+
+def runInlineOwnerLaneGatedFallbackPrefetch (dumpPath : String) :
+    IO InlineFastpathArmResult := do
+  let label := "H2FP22 inline-owner-lane-gated-fallback arm B prefetch opt-in"
+  try
+    removeStageDump dumpPath
+    let gate ← SourceGate.new
+    let _watchdog ← startWatchdog gate
+    let entry ← SourceEntry.new
+    let body200 := bytesOfSize 200 11
+    let pairs : Array (String × String) := #[("Content-Length", "200")]
+    let expectedHead ← expectedHeadForPairs 1 200 pairs false
+    let expectedFrames : Array Frame :=
+      #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+    let log ← IO.mkRef (#[] : Array String)
+    let response ← responseWithHeaders 200 pairs
+      (some (gatedNonAttestedPieceSource (some body200.size) body200 gate entry log))
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
+    let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+      (fun port => entryGatedClient inlineGatedFallbackRequest gate entry log port)
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the inline route and client complete"
+          (describeErrorText error)
+        pure { ok := false, observed? := none }
+    | .ok observed => do
+        let mut ok := true
+        ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+          run.routeOutcome?) && ok
+        ok := (← checkAnnouncedLoopback
+          s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+          run.announced?) && ok
+        ok := (← checkInlineHandshake label options
+          observed.firstFrame observed.secondFrame) && ok
+        ok := (← checkTrue
+          s!"{label}: the source gate was still held when the source entered it"
+          observed.gateHeld) && ok
+        ok := (← checkStatus s!"{label}: status 200" 200 observed.response) && ok
+        ok := (← checkEq s!"{label}: regular fields match the attested headers in order"
+          (expectedFields pairs) observed.response.fields) && ok
+        ok := (← checkEqBytes s!"{label}: parsed body equals the constructed body"
+          body200 observed.response.body) && ok
+        ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
+          expectedFrames (responseFramesFor observed.frames 1)) && ok
+        ok := (← checkSourceLog label #["open", "piece:200"]
+          observed.sourceLog) && ok
+        ok := (← checkEq s!"{label}: the prefetch source is opened exactly once"
+          1 (countEntries observed.sourceLog "open")) && ok
+        ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens =>
+          checkInlineGatedFallbackPrefetchStageFields label tokens 1) && ok
+        let exchange : Exchange :=
+          { firstFrame := observed.firstFrame, secondFrame := observed.secondFrame,
+            response := observed.response, frames := observed.frames,
+            sourceLog := observed.sourceLog }
+        pure { ok := ok, observed? := some exchange }
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure { ok := false, observed? := none }
+
+def runInlineOwnerLaneGatedFallbackGeneric (dumpPath : String) :
+    IO InlineFastpathArmResult := do
+  let label := "H2FP22 inline-owner-lane-gated-fallback arm C generic"
+  try
+    removeStageDump dumpPath
+    let gate ← SourceGate.new
+    let _watchdog ← startWatchdog gate
+    let entry ← SourceEntry.new
+    let body200 := bytesOfSize 200 11
+    let pairs : Array (String × String) := #[("Content-Length", "200")]
+    let expectedHead ← expectedHeadForPairs 1 200 pairs false
+    let expectedFrames : Array Frame :=
+      #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+    let log ← IO.mkRef (#[] : Array String)
+    let response ← responseWithHeaders 200 pairs
+      (some (gatedNonAttestedPieceSource none body200 gate entry log))
+    let options : H2InlineOptions := {}
+    let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+      (fun port => gatedHeadClient inlineGatedFallbackRequest gate log port)
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the inline route and client complete"
+          (describeErrorText error)
+        pure { ok := false, observed? := none }
+    | .ok observed => do
+        let mut ok := true
+        ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+          run.routeOutcome?) && ok
+        ok := (← checkAnnouncedLoopback
+          s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+          run.announced?) && ok
+        ok := (← checkInlineHandshake label options
+          observed.firstFrame observed.secondFrame) && ok
+        ok := (← checkFramesEq
+          s!"{label}: HEADERS is the first response frame observed while the source gate is held"
+          #[expectedHead] #[observed.headFrame]) && ok
+        ok := (← checkTrue
+          s!"{label}: the source gate was still held when HEADERS was observed"
+          observed.gateHeld) && ok
+        ok := (← checkStatus s!"{label}: status 200" 200 observed.response) && ok
+        ok := (← checkEq s!"{label}: regular fields match the attested headers in order"
+          (expectedFields pairs) observed.response.fields) && ok
+        ok := (← checkEqBytes s!"{label}: parsed body equals the constructed body"
+          body200 observed.response.body) && ok
+        ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
+          expectedFrames (responseFramesFor observed.frames 1)) && ok
+        ok := (← checkSourceLog label #["open", "piece:200", "end"]
+          observed.sourceLog) && ok
+        ok := (← checkEq s!"{label}: the generic gated source is opened exactly once"
+          1 (countEntries observed.sourceLog "open")) && ok
+        ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens =>
+          checkInlineGatedFallbackGenericStageFields label tokens 1 3) && ok
+        let exchange : Exchange :=
+          { firstFrame := observed.firstFrame, secondFrame := observed.secondFrame,
+            response := observed.response, frames := observed.frames,
+            sourceLog := observed.sourceLog }
+        pure { ok := ok, observed? := some exchange }
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure { ok := false, observed? := none }
+
+structure ResetSuppressionExchange where
+  firstFrame : Frame
+  secondFrame : Frame
+  headFrame : Frame
+  gateHeldAtHead : Bool
+  siblingResponse : WireResponse
+  followupResponse : WireResponse
+  frames : Array Frame
+  sourceLog : Array String
+
+def inlineGatedResetSuppressionClient (gate : SourceGate) (entry released : SourceEntry)
+    (log : IO.Ref (Array String)) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error ResetSuppressionExchange := do
+  let peer ← PeerClient.connect port
+  let (firstFrame, secondFrame) ← performHandshake peer Http.H2.clientSettings
+  let resetRequest : RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+      path := "/owner-lane-gated-reset" }
+  let siblingRequest : RequestSpec :=
+    { streamId := 3, method := "GET", scheme := "http", authority := "h2.inline",
+      path := "/owner-lane-gated-reset-sibling" }
+  let followupRequest : RequestSpec :=
+    { streamId := 5, method := "GET", scheme := "http", authority := "h2.inline",
+      path := "/owner-lane-gated-reset-followup" }
+  peer.sendFrames #[resetRequest.frame true]
+  let headFrame ← peer.nextFrame
+  let releasedFlag ← eio (gate.isReleased)
+  let gateHeld := !releasedFlag
+  eio (entry.wait)
+  peer.sendFrames #[rstStreamFrame 1 8, siblingRequest.frame true]
+  let siblingResponse ← readResponseToCompletion peer 3 ({ } : ResponseBuild)
+  eio (SourceGate.release gate)
+  eio (released.wait)
+  peer.sendFrames #[followupRequest.frame true]
+  let followupResponse ← readResponseToCompletion peer 5 ({ } : ResponseBuild)
+  let frames ← eio peer.log.get
+  let sourceLog ← eio log.get
+  try PeerClient.close peer catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame, headFrame := headFrame,
+         gateHeldAtHead := gateHeld, siblingResponse := siblingResponse,
+         followupResponse := followupResponse, frames := frames, sourceLog := sourceLog }
+
+def runInlineOwnerLaneGatedFallbackResetSuppression : IO Bool := do
+  let label := "H2FP22 inline-owner-lane-gated-fallback arm C reset-suppression"
+  try
+    let gate ← SourceGate.new
+    let _watchdog ← startWatchdog gate
+    let entry ← SourceEntry.new
+    let released ← SourceEntry.new
+    let body200 := bytesOfSize 200 11
+    let pairs : Array (String × String) := #[("Content-Length", "200")]
+    let expectedHead ← expectedHeadForPairs 1 200 pairs false
+    let log ← IO.mkRef (#[] : Array String)
+    let siblingLog ← IO.mkRef (#[] : Array String)
+    let siblingBody := bytesOfSize 32 7
+    let siblingPairs : Array (String × String) := #[("Content-Length", "32")]
+    let siblingResponse ← responseWithHeaders 200 siblingPairs
+      (some (scriptedSource (some siblingBody.size) [.piece siblingBody] none siblingLog))
+    let followupLog ← IO.mkRef (#[] : Array String)
+    let followupBody := bytesOfSize 16 9
+    let followupPairs : Array (String × String) := #[("Content-Length", "16")]
+    let followupResponse ← responseWithHeaders 200 followupPairs
+      (some (scriptedSource (some followupBody.size) [.piece followupBody] none followupLog))
+    let resetResponse ← responseWithHeaders 200 pairs
+      (some (gatedResetSuppressionSource body200 gate entry released log))
+    let handler : H2StreamingHandler Unit := fun _ request => do
+      if request.streamId == 1 then pure resetResponse
+      else if request.streamId == 3 then pure siblingResponse
+      else if request.streamId == 5 then pure followupResponse
+      else throw (IO.userError s!"unexpected stream {request.streamId}")
+    let options : H2InlineOptions := {}
+    let run ← withInlineRoute 1 handler (fun _ => pure ()) options
+      (fun port => inlineGatedResetSuppressionClient gate entry released log port)
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the inline route and client complete"
+          (describeErrorText error)
+        pure false
+    | .ok observed => do
+        let mut ok := true
+        ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+          run.routeOutcome?) && ok
+        ok := (← checkAnnouncedLoopback
+          s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+          run.announced?) && ok
+        ok := (← checkInlineHandshake label options
+          observed.firstFrame observed.secondFrame) && ok
+        ok := (← checkFramesEq
+          s!"{label}: stream 1 first response frame is HEADERS while the pull gate is held"
+          #[expectedHead] #[observed.headFrame]) && ok
+        ok := (← checkTrue
+          s!"{label}: the first-pull gate was still held when HEADERS was observed"
+          observed.gateHeldAtHead) && ok
+        ok := (← checkStatus s!"{label}: sibling status 200"
+          200 observed.siblingResponse) && ok
+        ok := (← checkEqBytes s!"{label}: sibling body equals its constructed pieces"
+          siblingBody observed.siblingResponse.body) && ok
+        let siblingHead ← expectedHeadForPairs 3 200 siblingPairs false
+        ok := (← checkFramesEq
+          s!"{label}: no further stream 1 response frames are written after reset and gate release"
+          #[expectedHead] (responseFramesFor observed.frames 1)) && ok
+        ok := (← checkFramesEq
+          s!"{label}: the sibling stream response frames equal the expected sequence"
+          #[siblingHead, dataFrame 3 siblingBody false, dataFrame 3 ByteArray.empty true]
+          (responseFramesFor observed.frames 3)) && ok
+        ok := (← checkSourceLog label #["open", "gate", "piece:200"]
+          observed.sourceLog) && ok
+        ok := (← checkStatus s!"{label}: follow-up status 200"
+          200 observed.followupResponse) && ok
+        ok := (← checkEqBytes s!"{label}: follow-up body equals its constructed piece"
+          followupBody observed.followupResponse.body) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
+def runInlineOwnerLaneGatedFallbackChild : IO Bool := do
+  let label := "H2FP22 inline-owner-lane-gated-fallback"
+  match ← IO.getEnv stageChildDumpVariable with
+  | none => do
+      reportFailure s!"{label}: the diagnostic child has a stage dump path"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure false
+  | some dumpPath => do
+      let armAResult ← runInlineOwnerLaneGatedFallbackArmA dumpPath
+      let prefetchResult ← runInlineOwnerLaneGatedFallbackPrefetch dumpPath
+      let genericResult ← runInlineOwnerLaneGatedFallbackGeneric dumpPath
+      let resetOk ← runInlineOwnerLaneGatedFallbackResetSuppression
+      let parityOk ← match armAResult.observed?, prefetchResult.observed?,
+          genericResult.observed? with
+        | some armA, some prefetch, some generic => do
+            let mut ok := true
+            ok := (← checkFramesEq
+              s!"{label}: attested and prefetch response frames are identical"
+              (responseFramesFor armA.frames 1)
+              (responseFramesFor prefetch.frames 1)) && ok
+            ok := (← checkFramesEq
+              s!"{label}: attested and generic response frames are identical"
+              (responseFramesFor armA.frames 1)
+              (responseFramesFor generic.frames 1)) && ok
+            ok := (← checkEq
+              s!"{label}: attested and prefetch parsed fields are identical"
+              armA.response.fields prefetch.response.fields) && ok
+            ok := (← checkEq
+              s!"{label}: attested and generic parsed fields are identical"
+              armA.response.fields generic.response.fields) && ok
+            ok := (← checkEqBytes
+              s!"{label}: attested and prefetch parsed bodies are identical"
+              armA.response.body prefetch.response.body) && ok
+            ok := (← checkEqBytes
+              s!"{label}: attested and generic parsed bodies are identical"
+              armA.response.body generic.response.body) && ok
+            ok := (← checkEq
+              s!"{label}: prefetch and generic parsed statuses are identical"
+              prefetch.response.status generic.response.status) && ok
+            pure ok
+        | _, _, _ => do
+            reportFailure s!"{label}: all three arms observed a response for wire parity"
+              "at least one arm produced no observable exchange"
+            pure false
+      pure (armAResult.ok && prefetchResult.ok && genericResult.ok && resetOk && parityOk)
+
+def runInlineOwnerLaneGatedFallbackStageChildRow : IO Bool := do
+  let label := "H2FP22 inline-owner-lane-gated-fallback"
+  let dumpPath ← stageDumpPath "inline-fastpath" "H2FP22"
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some "H2FP22"),
+            ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def runInlineOwnerLaneGatedFallback : IO Bool :=
+  runInlineOwnerLaneGatedFallbackStageChildRow
+
 /-! ## Contract run -/
 
 def run : IO Bool := do
@@ -5916,20 +6644,32 @@ def run : IO Bool := do
   let attestedMailboxHeadOnlyBodyless ← runAttestedMailboxHeadOnlyBodyless
   let attestedMailboxResetFailures ← runAttestedMailboxResetFailures
   let immediateDataNoLookahead ← runImmediateDataNoLookahead
+  let inlineOwnerLaneFastpath ← runInlineOwnerLaneFastpath
+  let inlineOwnerLaneGatedFallback ← runInlineOwnerLaneGatedFallback
   pure (fastWireParity && inlineEntryPoints && fallbackControls && flowControl
     && typedFailures && resetStop && boundedBuffering && attestedWireParity
     && attestedEntryPoints && attestedFallbackGates && attestedFlowControl
     && attestedHeadOnlyBodyless && attestedGatedSource && attestedMailboxWireParity
     && attestedMailboxFallbackGates && attestedMailboxBodyfulRequest
     && attestedMailboxFlowControl && attestedMailboxHeadOnlyBodyless
-    && attestedMailboxResetFailures && immediateDataNoLookahead)
+    && attestedMailboxResetFailures && immediateDataNoLookahead
+    && inlineOwnerLaneFastpath && inlineOwnerLaneGatedFallback)
 
 end H2InlineFastPathContract
 
 open H2InlineFastPathContract
 
 def main : IO UInt32 := do
-  let passed ← run
+  let passed ← match ← IO.getEnv stageChildRowVariable with
+    | some rowId =>
+        match rowId with
+        | "H2FP21" => runInlineOwnerLaneFastpathChild
+        | "H2FP22" => runInlineOwnerLaneGatedFallbackChild
+        | other => do
+            reportFailure s!"inline fast-path diagnostic child: known row {other}"
+              "the H2_STAGE_CHILD_ROW value names no inline fast-path row"
+            pure false
+    | none => run
   if passed then
     IO.println "H2 inline fast-path contract: all assertions passed"
   else
