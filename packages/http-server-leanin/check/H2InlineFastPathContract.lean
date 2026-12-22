@@ -178,6 +178,22 @@
       generic source's first pull is gated suppresses further response frames and leaves the
       source log `["open","gate","piece:200"]` with no terminal pull; every asserted stage field
       is looked up by name and an absent field fails the row.
+    H2FP23 `inline-v030-eager-fastpath-fallback` — on `serveH2CarrierGroupPinnedStreamingInline`
+      with an `H2_STAGE_INSTRUMENT` dump, a paired synchronous attested handler observes route
+      `.ok ()`, announced loopback, handshake parity, parsed status 200/ordered fields/body and
+      response frames equal to the attested expectation, zero source opens, and a
+      `h2-stage request=1` record with `spawns=0`, `channel=0`, `outcome-awaits=0`, `locks=0`,
+      `waits=0`, `wake-alls=0`, `owner-stops=0`, `targeted-wakes=0`, `ring=0`,
+      `sync-handlers=1`, and `deferred-handlers=0`; a suspending handler whose first step awaits
+      a check-owned `Task.Join` resolved from the loopback client after an entered signal observes
+      the same route outcome and wire/status/body/frame parity with zero source opens, and a
+      `h2-stage request=1` record with `spawns=0`, `channel=0`, `outcome-awaits=1`, `locks=0`,
+      `waits=0`, `wake-alls=0`, `owner-stops=1`, `targeted-wakes=1`, `ring=1`,
+      `sync-handlers=0`, and `deferred-handlers=1`; a controlled-read route with a pre-fired
+      `readControls.stop?` observes route `.ok ()`, the handler never invoked, no HEADERS or DATA
+      frame (only GOAWAY or no frame), no unread partial frame bytes, and a failure register
+      recording exactly the typed read-stopped connection failure; every asserted stage field is
+      looked up by name and an absent field fails the row.
 
   Why: every non-head-only response body uses uniform framing (each non-empty piece as non-final
   DATA written immediately with no one-piece lookahead, zero-sized pieces skipped, then one empty
@@ -6621,6 +6637,218 @@ def runInlineOwnerLaneGatedFallbackStageChildRow : IO Bool := do
 def runInlineOwnerLaneGatedFallback : IO Bool :=
   runInlineOwnerLaneGatedFallbackStageChildRow
 
+/-! ## H2FP23 — inline-v030-eager-fastpath-fallback -/
+
+def inlineV030Request : RequestSpec :=
+  { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+    path := "/inline-v030-eager-fastpath" }
+
+def checkInlineV030ArmBStageFields (label : String) (tokens : List String)
+    (requestId : Nat) : IO Bool := do
+  let mut ok := true
+  ok := (← checkStageField label tokens requestId "spawns" 0) && ok
+  ok := (← checkStageField label tokens requestId "channel" 0) && ok
+  ok := (← checkStageField label tokens requestId "outcome-awaits" 1) && ok
+  ok := (← checkStageField label tokens requestId "locks" 0) && ok
+  ok := (← checkStageField label tokens requestId "waits" 0) && ok
+  ok := (← checkStageField label tokens requestId "wake-alls" 0) && ok
+  ok := (← checkStageField label tokens requestId "owner-stops" 1) && ok
+  ok := (← checkStageField label tokens requestId "targeted-wakes" 1) && ok
+  ok := (← checkStageField label tokens requestId "ring" 1) && ok
+  ok := (← checkStageField label tokens requestId "sync-handlers" 0) && ok
+  ok := (← checkStageField label tokens requestId "deferred-handlers" 1) && ok
+  pure ok
+
+def runInlineV030ArmA (dumpPath : String) : IO InlineFastpathArmResult := do
+  let label := "H2FP23 inline-v030-eager-fastpath-fallback arm A synchronous attested"
+  removeStageDump dumpPath
+  let body200 := bytesOfSize 200 11
+  let pairs : Array (String × String) := #[("Content-Length", "200")]
+  let log ← IO.mkRef (#[] : Array String)
+  let response ← responseWithHeaders 200 pairs (some (attestedLoggingSource body200 log))
+  let expectedHead ← expectedHeadForPairs 1 200 pairs false
+  let expectedFrames : Array Frame :=
+    #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+  let options : H2InlineOptions := {}
+  let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ()) options
+    (fun port => exchangeClient inlineV030Request log port)
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the inline route and client complete"
+        (describeErrorText error)
+      pure { ok := false, observed? := none }
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+        run.routeOutcome?) && ok
+      ok := (← checkAnnouncedLoopback
+        s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        run.announced?) && ok
+      ok := (← checkInlineHandshake label options
+        observed.firstFrame observed.secondFrame) && ok
+      ok := (← checkInlineFastpathExchange label pairs body200 expectedFrames observed) && ok
+      ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens =>
+        checkInlineFastpathArmAStageFields label tokens 1) && ok
+      pure { ok := ok, observed? := some observed }
+
+def runInlineV030ArmB (dumpPath : String) : IO InlineFastpathArmResult := do
+  let label := "H2FP23 inline-v030-eager-fastpath-fallback arm B deferred handler"
+  removeStageDump dumpPath
+  let body200 := bytesOfSize 200 11
+  let pairs : Array (String × String) := #[("Content-Length", "200")]
+  let log ← IO.mkRef (#[] : Array String)
+  let response ← responseWithHeaders 200 pairs (some (attestedLoggingSource body200 log))
+  let expectedHead ← expectedHeadForPairs 1 200 pairs false
+  let expectedFrames : Array Frame :=
+    #[expectedHead, dataFrame 1 body200 false, dataFrame 1 ByteArray.empty true]
+  let options : H2InlineOptions := {}
+  let replyCell ←
+    (LeanIn.Task.Join.new :
+      IO (LeanIn.Task.Join (Except IO.Error Http.Server.Response)))
+  let replyToken ← LeanIn.Task.Cancel.new
+  let replyTask : LeanIn.Task.Task (Except IO.Error Http.Server.Response) :=
+    { cell := replyCell, token := replyToken }
+  let entered ← Signal.new UInt32
+  let handler : H2StreamingHandler Unit := fun _ request => do
+    Signal.send entered request.streamId
+    let answer ←
+      (LeanIn.Task.MonadAwait.await replyTask :
+        LeanIn.Task.EAsync IO.Error Http.Server.Response)
+    pure answer
+  let client : Nat → LeanIn.Task.EAsync IO.Error Exchange := fun port => do
+    let peer ← PeerClient.connect port
+    let (firstFrame, secondFrame) ← performHandshake peer Http.H2.clientSettings
+    peer.sendFrames #[inlineV030Request.frame true]
+    let _ ← Signal.await entered
+    eio (LeanIn.Task.Join.resolveFirst replyCell fireItemPush (.ok response))
+    let observedResponse ← readResponse peer inlineV030Request.streamId
+    let frames ← eio peer.log.get
+    let sourceLog ← eio log.get
+    try PeerClient.close peer catch _error => pure ()
+    pure { firstFrame := firstFrame, secondFrame := secondFrame,
+           response := observedResponse, frames := frames, sourceLog := sourceLog }
+  let run ← withInlineRoute 1 handler (fun _ => pure ()) options client
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the inline route and client complete"
+        (describeErrorText error)
+      pure { ok := false, observed? := none }
+  | .ok observed => do
+      let mut ok := true
+      ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+        run.routeOutcome?) && ok
+      ok := (← checkAnnouncedLoopback
+        s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        run.announced?) && ok
+      ok := (← checkInlineHandshake label options
+        observed.firstFrame observed.secondFrame) && ok
+      ok := (← checkInlineFastpathExchange label pairs body200 expectedFrames observed) && ok
+      ok := (← checkInlineFastpathStageRecord label dumpPath 1 fun tokens =>
+        checkInlineV030ArmBStageFields label tokens 1) && ok
+      pure { ok := ok, observed? := some observed }
+
+def runInlineV030ArmC : IO Bool := do
+  let label := "H2FP23 inline-v030-eager-fastpath-fallback arm C controlled-read stop"
+  try
+    let failures ← Std.Mutex.new (#[] : Array FailureObservation)
+    let invocations ← IO.mkRef (0 : Nat)
+    let body200 := bytesOfSize 200 11
+    let pairs : Array (String × String) := #[("Content-Length", "200")]
+    let log ← IO.mkRef (#[] : Array String)
+    let response ← responseWithHeaders 200 pairs (some (attestedLoggingSource body200 log))
+    let handler : H2StreamingHandler Unit := fun _ _ => do
+      eio (invocations.modify fun count => count + 1)
+      pure response
+    let stop ← newStop
+    fireStop stop
+    let options : H2InlineOptions := { readControls := { stop? := some stop } }
+    let run ← withInlineRoute 1 handler (recordFailure failures) options
+      (fun port => stopClient failures port)
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the inline route and client complete"
+          (describeErrorText error)
+        pure false
+    | .ok (frames, leftover, failuresSnapshot) => do
+        let mut ok := true
+        ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+          run.routeOutcome?) && ok
+        ok := (← checkAnnouncedLoopback
+          s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+          run.announced?) && ok
+        ok := (← checkEq
+          s!"{label}: the handler was never invoked" 0 (← invocations.get)) && ok
+        ok := (← checkTrue
+          s!"{label}: the wire carries only a GOAWAY frame or no frame"
+          (frames.all fun frame => frame.frameType == .goAway)) && ok
+        ok := (← checkTrue
+          s!"{label}: the wire carries no HEADERS or DATA frame"
+          (frames.all fun frame =>
+            frame.frameType != .headers && frame.frameType != .data)) && ok
+        ok := (← checkEqBytes
+          s!"{label}: no unread partial frame bytes remain"
+          ByteArray.empty leftover) && ok
+        ok := (← checkEq
+          s!"{label}: the failure register records exactly the typed read-stopped connection failure"
+          #[FailureObservation.connection stopDetail] failuresSnapshot) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
+def runInlineV030Child : IO Bool := do
+  let label := "H2FP23 inline-v030-eager-fastpath-fallback"
+  match ← IO.getEnv stageChildDumpVariable with
+  | none => do
+      reportFailure s!"{label}: the diagnostic child has a stage dump path"
+        "H2_STAGE_CHILD_DUMP is absent"
+      pure false
+  | some dumpPath => do
+      let armAResult ← runInlineV030ArmA dumpPath
+      let armBResult ← runInlineV030ArmB dumpPath
+      let armCOk ← runInlineV030ArmC
+      let parityOk ← match armAResult.observed?, armBResult.observed? with
+        | some armA, some armB => do
+            let mut ok := true
+            ok := (← checkFramesEq
+              s!"{label}: arm A and arm B response frames are identical"
+              (responseFramesFor armA.frames 1)
+              (responseFramesFor armB.frames 1)) && ok
+            ok := (← checkEq s!"{label}: arm A and arm B parsed fields are identical"
+              armA.response.fields armB.response.fields) && ok
+            ok := (← checkEqBytes s!"{label}: arm A and arm B parsed bodies are identical"
+              armA.response.body armB.response.body) && ok
+            pure ok
+        | _, _ => do
+            reportFailure s!"{label}: both arms observed a response for wire parity"
+              "at least one arm produced no observable exchange"
+            pure false
+      pure (armAResult.ok && armBResult.ok && armCOk && parityOk)
+
+def runInlineV030EagerFastpathFallbackStageChildRow : IO Bool := do
+  let label := "H2FP23 inline-v030-eager-fastpath-fallback"
+  let dumpPath ← stageDumpPath "inline-fastpath" "H2FP23"
+  removeStageDump dumpPath
+  let child ← IO.Process.spawn {
+    cmd := "/proc/self/exe",
+    env := #[("H2_STAGE_CHILD_ROW", some "H2FP23"),
+            ("H2_STAGE_CHILD_DUMP", some dumpPath),
+            ("H2_STAGE_INSTRUMENT", some (dumpPath ++ "|1"))],
+    stdout := .inherit, stderr := .inherit, inheritEnv := true }
+  let code ← child.wait
+  removeStageDump dumpPath
+  if code == 0 then do
+    reportPass s!"{label}: the diagnostic child passed every assertion"
+    pure true
+  else do
+    reportFailure s!"{label}: the diagnostic child exited nonzero"
+      s!"exit status {code}"
+    pure false
+
+def runInlineV030EagerFastpathFallback : IO Bool :=
+  runInlineV030EagerFastpathFallbackStageChildRow
+
 /-! ## Contract run -/
 
 def run : IO Bool := do
@@ -6646,6 +6874,7 @@ def run : IO Bool := do
   let immediateDataNoLookahead ← runImmediateDataNoLookahead
   let inlineOwnerLaneFastpath ← runInlineOwnerLaneFastpath
   let inlineOwnerLaneGatedFallback ← runInlineOwnerLaneGatedFallback
+  let inlineV030EagerFastpathFallback ← runInlineV030EagerFastpathFallback
   pure (fastWireParity && inlineEntryPoints && fallbackControls && flowControl
     && typedFailures && resetStop && boundedBuffering && attestedWireParity
     && attestedEntryPoints && attestedFallbackGates && attestedFlowControl
@@ -6653,7 +6882,8 @@ def run : IO Bool := do
     && attestedMailboxFallbackGates && attestedMailboxBodyfulRequest
     && attestedMailboxFlowControl && attestedMailboxHeadOnlyBodyless
     && attestedMailboxResetFailures && immediateDataNoLookahead
-    && inlineOwnerLaneFastpath && inlineOwnerLaneGatedFallback)
+    && inlineOwnerLaneFastpath && inlineOwnerLaneGatedFallback
+    && inlineV030EagerFastpathFallback)
 
 end H2InlineFastPathContract
 
@@ -6665,6 +6895,7 @@ def main : IO UInt32 := do
         match rowId with
         | "H2FP21" => runInlineOwnerLaneFastpathChild
         | "H2FP22" => runInlineOwnerLaneGatedFallbackChild
+        | "H2FP23" => runInlineV030Child
         | other => do
             reportFailure s!"inline fast-path diagnostic child: known row {other}"
               "the H2_STAGE_CHILD_ROW value names no inline fast-path row"
