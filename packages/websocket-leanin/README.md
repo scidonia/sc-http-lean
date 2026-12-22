@@ -64,8 +64,9 @@ Every carrier write — `sendText`, `sendBinary`, pongs, close frames, and peer-
 through one ordered serialized write admission, so concurrent `sendText`/`sendBinary` callers all
 wait their turn and complete without interleaving bytes, failing the client, or closing the peer.
 Each send still writes one masked frame. A terminal transport write failure still marks the client
-failed and releases its carrier. Once a close has committed, a later application send returns the
-local `.busy` refusal before encoding, carrier I/O, or any failed state.
+failed and releases its carrier. While this side's close is in flight, a later application send
+returns the local `.busy` refusal before encoding, carrier I/O, or any failed state; once the
+close has ended, a send reports the existing closed transport error.
 
 ## Close admission and closeTimeout
 
@@ -102,7 +103,9 @@ Four standalone contracts under `check/` pin this admission and close behavior:
 `ConcurrentWritersContract`, `CloseAdmissionContract`, `CloseWhileReadContract`, and
 `CloseTimeoutContract`. From the repository root, each runs in the focused form:
 
-    nix develop "path:$PWD" -c bash -c 'cd packages/websocket-leanin && lake build WebSocketLeanin && timeout --kill-after=1s 10s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/CloseTimeoutContract.lean'
+```
+nix develop "path:$PWD" -c bash -c 'cd packages/websocket-leanin && lake build WebSocketLeanin && timeout --kill-after=1s 10s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/CloseTimeoutContract.lean'
+```
 
 `ConcurrentWritersContract` also takes the path of a compiled `check/fixtures/concurrent-peer.c`
 as its final argument; the contract file's header carries the compile line.
@@ -112,10 +115,12 @@ as its final argument; the contract file's header carries the compile line.
 A failed connect, send, receive, or close reports `WebSocketLeanin.Error`: `.transport` wraps the
 `TransportLeanin.Error` cause (deadline, cancellation, receive failure, TLS refusal), `.protocol`
 is an RFC 6455 or handshake violation, `.messageLimit` and `.fragmentLimit` are the configured
-bounds, `.busy` is the local concurrent-receive refusal, and `.cleanupFailed` keeps the operation's
-failure and the carrier release failure. The same `.busy` refusal is also the local admission
-refusal for a close while a receive or application write is active or already committed and for an
-application send after a close committed. The byte-stream view reports `WebSocketLeanin.StreamError`,
+bounds, `.busy` is the local admission refusal (a second concurrent receive, or a close or send
+fenced by close admission), and `.cleanupFailed` keeps the operation's failure and the carrier
+release failure. `close` returns `.busy` while a receive or application write is active or after
+this side's close has committed, and an application send returns `.busy` while this side's close is
+in flight; once the close has ended, a send reports the existing closed transport error. The
+byte-stream view reports `WebSocketLeanin.StreamError`,
 the ordinary carrier's `LeanIn.Net.Error` constructor set with the WebSocket variants added;
 `Error.toStreamError` performs that mapping and `StreamError.toNetError` folds it back onto the
 plain channel.
