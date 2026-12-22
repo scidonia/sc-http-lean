@@ -5,7 +5,9 @@
   cause at `.transport`, so a caller can still distinguish a deadline, a cancellation, a
   receive failure, and a TLS refusal. A peer or handshake violation is `.protocol`, a message
   past the configured byte bound is `.messageLimit`, a fragmented message past the configured
-  fragment count is `.fragmentLimit`, and a second concurrent receive is `.busy`.
+  fragment count is `.fragmentLimit`, and a local admission refusal — a second concurrent
+  receive, a close while a receive or application write is active or already committed, or an
+  application send after a close committed — is `.busy`.
 
   An operation that fails while releasing its carrier keeps both causes: `cleanupFailed` holds
   the failure that ended the operation and the transport's typed release failure. The class
@@ -99,8 +101,13 @@ inductive Error where
   | messageLimit (bound : Nat)
   /-- A fragmented message passed the configured fragment count; `bound` is that count. -/
   | fragmentLimit (bound : Nat)
-  /-- A receive is already in progress. This is a local admission refusal: the running receive
-  keeps the carrier, and the refused call does not touch it. -/
+  /-- A local admission refusal: a receive, application send, or close that cannot be admitted
+  now. A second concurrent receive, a close while a receive or application write is active or
+  already committed, and an application send after a close committed report this refusal without
+  encoding, carrier I/O, or a failed state, leaving the carrier untouched. A second receive or a
+  close refused while another operation is active is retryable after that operation ends; an
+  application send refused after a close committed is local `.busy` and cannot proceed on this
+  client. -/
   | busy
   /-- The operation failed and releasing the carrier after it also failed. `operation` is the
   failure that ended the operation; `cleanup` is the release failure kept typed, so neither
@@ -139,7 +146,7 @@ def Error.toStreamError : Error → StreamError
       else .transport cause
   | .cleanupFailed operation _ => Error.toStreamError operation
 
-/-- Whether the failure is the local concurrent-receive refusal. -/
+/-- Whether the failure is the local admission refusal (receive, send, or close). -/
 def Error.isBusy : Error → Bool
   | .busy => true
   | _ => false

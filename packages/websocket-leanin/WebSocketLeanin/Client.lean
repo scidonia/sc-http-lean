@@ -103,6 +103,8 @@ structure Client where
   private state : Std.Mutex State
   /-- The message byte and fragment-count bounds. -/
   private bounds : Http.WebSocket.Message.Bounds
+  /-- The total close-handshake wait budget, or `none` for an unbounded wait. -/
+  private closeTimeout : Option Std.Time.Millisecond.Offset
 
 /-! ## Small lifts and state transitions -/
 
@@ -661,6 +663,22 @@ end
 
 /-! ## Closing -/
 
+/-- A fresh stop token nobody sets, for the budgeted close wait's carrier reads. -/
+private def neverSetStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  pure ⟨cell, token⟩
+
+/-- Write a recorded deferred pong once through the serialized write admission, clearing the
+recorded payload only after the frame is written. -/
+private def flushDeferredPong (client : Client) : EA Unit := do
+  let state ← liftIO (readState client)
+  match state.deferredPong with
+  | none => pure ()
+  | some payload => do
+      sendControlFrame client { fin := true, opcode := .pong, payload := payload }
+      liftIO (clearDeferredPong client)
+
 mutual
 
 /-- Wait for the peer's answering close frame after this side has written its own. A data frame
@@ -671,12 +689,29 @@ protocol failure, and a missing close (end of carrier, transport failure, or exp
 typed after the carrier is released. A frame's header is validated, and a data frame's announced
 length and fragment count are measured against the accumulated message, before the payload is
 decoded, so an over-counted or oversized frame is refused from its header rather than after a
-copy, and a fragmented message's accounting resets once a completed message validates. -/
-private partial def awaitClose (client : Client) : EA Unit := do
+copy, and a fragmented message's accounting resets once a completed message validates.
+With a `closeTimeout` budget, the budget is checked at every entry before buffered or prefetched
+input is handled, so a spent or sub-millisecond remainder ends the client with the typed deadline
+even when the peer's close is already buffered, and ping or pong recursion rechecks the same
+total budget. -/
+private partial def awaitClose (client : Client) (budget : Option Budget) : EA Unit := do
   let state ← liftIO (readState client)
   if state.ended then
     pure ()
   else do
+    match budget with
+    | none => pure ()
+    | some budget => do
+        let left? ←
+          try
+            remaining? client budget
+          catch error =>
+            liftIO (markFailed client)
+            let cleanup ← releaseCarrier client
+            throw (withCleanup error cleanup)
+        match left? with
+        | some _ => pure ()
+        | none => failWith client (.transport (.protocolFailed .deadlineExpired))
     match state.pending.announcement? with
     | .error error => failProtocol client (describeFrameError error)
     | .ok (some header) => do
@@ -690,7 +725,7 @@ private partial def awaitClose (client : Client) : EA Unit := do
         else pure ()
     | .ok none => pure ()
     match state.pending.readyFrame? with
-    | none => readMoreClose client
+    | none => readMoreClose client budget
     | some bytes =>
         match Http.WebSocket.decode bytes with
         | .error error => failProtocol client (describeFrameError error)
@@ -708,22 +743,33 @@ private partial def awaitClose (client : Client) : EA Unit := do
                     | none => pure ()
             | .ping => do
                 sendControlFrame client { fin := true, opcode := .pong, payload := frame.payload }
-                awaitClose client
-            | .pong => awaitClose client
+                awaitClose client budget
+            | .pong => awaitClose client budget
             | .text | .binary | .continuation =>
                 match Http.WebSocket.Message.advance client.bounds state.reassembly frame with
                 | .error refusal => failRefusal client refusal
                 | .ok reassembly => do
                     liftIO (setReassembly client reassembly)
-                    awaitClose client
-        | .ok .incomplete => readMoreClose client
+                    awaitClose client budget
+        | .ok .incomplete => readMoreClose client budget
 
 /-- One carrier read while waiting for the peer's close. End of carrier before the close frame is
-a typed protocol failure, because the handshake the caller asked for did not complete. -/
-private partial def readMoreClose (client : Client) : EA Unit := do
+a typed protocol failure, because the handshake the caller asked for did not complete. With a
+`closeTimeout` budget, each read is bounded by the remaining whole milliseconds of the one budget
+measured at close entry, under a fresh never-set stop token; a spent or sub-millisecond remainder
+and a carrier deadline both end the client through the terminal failure treatment. With no
+budget, the captured `Takeover.read?` path is unchanged. -/
+private partial def readMoreClose (client : Client) (budget : Option Budget) : EA Unit := do
   let observed ←
     try
-      liftTransport (TransportLeanin.Takeover.read? client.takeover)
+      match budget with
+      | none => liftTransport (TransportLeanin.Takeover.read? client.takeover)
+      | some budget => do
+          match ← remaining? client budget with
+          | some left => do
+              let stop ← liftIO neverSetStop
+              liftTransport (TransportLeanin.Takeover.readWith? client.takeover stop (some left))
+          | none => throw (.transport (.protocolFailed .deadlineExpired))
     catch error =>
       liftIO (markFailed client)
       let cleanup ← releaseCarrier client
@@ -731,7 +777,7 @@ private partial def readMoreClose (client : Client) : EA Unit := do
   match observed with
   | some bytes => do
       liftIO (appendPending client bytes)
-      awaitClose client
+      awaitClose client budget
   | none => failProtocol client "the carrier ended without the peer's close frame"
 
 end
@@ -805,7 +851,7 @@ private def fromTakeover (takeover : TransportLeanin.Takeover) (config : Config)
   let bounds : Http.WebSocket.Message.Bounds :=
     { maxMessageBytes := config.maxMessageBytes,
       maxMessageFragments := config.maxMessageFragments }
-  pure ⟨takeover, state, bounds⟩
+  pure ⟨takeover, state, bounds, config.closeTimeout⟩
 
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
@@ -946,16 +992,22 @@ def peerCloseInfo? (client : Client) : BaseIO (Option Http.WebSocket.CloseInfo) 
 /-- Close the client: send a close frame, await the peer's answering close frame under the
 caller's controls, and release the carrier. Close admission is atomic: an active receive, a
 pending application write, or a close already committed is refused locally as `.busy` with no
-mutation, write, or release, and the caller may retry after the active operation finishes. The
-close frame and any peer-close echo are written through the client's serialized write admission.
-The wait is the ordinary cancelable carrier read, so a set stop and an expired relative bound are
-typed and release the carrier. A peer that ends the carrier without a close frame is a typed
-protocol failure. Idempotent once the carrier is released, and a no-op after the peer's close
-frame has already released it; a peer-initiated close is echoed exactly once by `receive?`, never
-again here. A failed carrier release is reported as a typed transport failure and leaves the close
-retryable: the client stays non-resumable, and a later `close` retries only the release. A reason
-without a code, a code outside the client-sendable wire set, and a reason over the control-frame
-size are protocol refusals. -/
+mutation, write, or release, and the caller may retry after the active operation finishes. A
+recorded deferred pong is written once before the close frame, and the close frame and any
+peer-close echo are written through the client's serialized write admission. With
+`Config.closeTimeout := some span`, the total wait is bounded by one budget measured on the
+carrier's captured clock at this close's entry: each peer-close read uses the remaining whole
+milliseconds under a fresh never-set stop token, a ping answered during the wait draws on the same
+budget, and a spent or sub-millisecond remainder is the typed transport deadline that ends the
+client and releases the carrier; the close-frame write itself is not cancelable. With
+`closeTimeout := none`, the wait is the ordinary cancelable captured-controls carrier read and a
+set stop or expired relative bound is typed and releases the carrier. A peer that ends the
+carrier without a close frame is a typed protocol failure. Idempotent once the carrier is
+released, and a no-op after the peer's close frame has already released it; a peer-initiated close
+is echoed exactly once by `receive?`, never again here. A failed carrier release is reported as a
+typed transport failure and leaves the close retryable: the client stays non-resumable, and a
+later `close` retries only the release. A reason without a code, a code outside the client-sendable
+wire set, and a reason over the control-frame size are protocol refusals. -/
 def close (client : Client) (code : Option Nat := some 1000) (reason : String := "") :
     EA Unit := do
   match ← liftIO (admitClose client) with
@@ -968,13 +1020,22 @@ def close (client : Client) (code : Option Nat := some 1000) (reason : String :=
   | .busy => throw .busy
   | .admitted =>
       try
+        let budget ←
+          match client.closeTimeout with
+          | none => pure none
+          | some span => do
+              try
+                let origin ← liftTransport (TransportLeanin.Takeover.readOrigin? client.takeover)
+                pure (some ({ origin := origin, span := span } : Budget))
+              catch error => failWith client error
         let frame ←
           match Http.WebSocket.closeFrame code reason with
           | .ok frame => pure frame
           | .error error =>
               failWith client (.protocol (describeFrameError error))
+        flushDeferredPong client
         sendControlFrame client frame
-        awaitClose client
+        awaitClose client budget
         liftIO (releaseRead client)
       catch error =>
         liftIO (releaseRead client)
