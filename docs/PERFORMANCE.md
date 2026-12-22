@@ -3768,8 +3768,8 @@ becomes `.error (.failed poolError)`, `.error (.failed cause)` becomes `.error (
 the pool context appended, and a `.error (.refused refusal)` becomes an outer `IO.userError`
 naming both the refusal and the shutdown failure), while with a successful shutdown the runtime's
 result returns unchanged. `h1-single-pinned-streaming-1` drives this route and is its single fixed arm. Its
-behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (282 PASS assertions
-across rows R1–R7, no measured values asserted). `h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly.
+behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (346 PASS assertions
+across rows R1–R8, no measured values asserted). `h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly. The streaming-response-sink sibling routes `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and `HttpServerLeanin.serveH2SinglePinnedStreamingSink` are pinned by `http-server-leanin-proxy-streaming-sink-contract` (1316 assertions across PS1–PS10, no measured values asserted).
 
 `HttpServerLeanin.serveH1SinglePinnedBuffered` is the single/pinned/buffered/h1 route: one caller-owned loop with
 1 acceptor and 1 worker, the acceptor being worker 0 on that loop, and the compiled connection

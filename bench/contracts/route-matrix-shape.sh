@@ -944,6 +944,19 @@ require_file_fact "$package_readme" matrix-routes h2-default-mailbox 'default `.
 require_file_fact "$package_readme" matrix-routes h2-inline-options '`H2InlineOptions`'
 require_file_fact "$package_readme" matrix-routes h2-trailer-siblings 'they add no canonical route-table'
 require_file_fact "$package_readme" matrix-routes h2-trailer-arms 'benchmark arms, or changes to the 20/26/17 arm counts'
+require_file_fact "$package_readme" matrix-routes sink-sibling-count 'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points'
+require_file_fact "$package_readme" matrix-routes sink-sibling-intro 'The five streaming-response-sink sibling entry points'
+for sink_route in \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH1SinglePinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'HttpServerLeanin.serveH2SinglePinnedStreamingSink'; do
+  require_file_fact "$package_readme" matrix-routes "sink-route-$sink_route" "$sink_route"
+done
+require_file_fact "$package_readme" matrix-routes sink-no-arm 'reuse the five corresponding route-matrix cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts'
+require_file_fact "$package_readme" matrix-routes sink-semantics 'commit/flush the streaming head before the producer'
+require_file_fact "$package_readme" matrix-routes sink-no-pool 'capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-routes: canonical route matrix rows and aliases present\n'
 fi
@@ -1033,6 +1046,26 @@ for new_h2_fact in \
   require_file_fact "$package_readme" matrix-dispatch "new-h2-$new_h2_fact" "$new_h2_fact"
 done
 require_file_fact "$package_readme" matrix-dispatch h2-uniform-framing 'uniform non-final DATA plus one empty final DATA `END_STREAM` framing'
+for new_sink_fact in \
+  'Http.Server.StreamingResponseHead' \
+  'Http.Server.ResponseSinkStatus' \
+  'ResponseSink' \
+  'PinnedResponsePlan' \
+  'ResponsePlan' \
+  'PinnedResponsePlanHandler' \
+  'PinnedStreamingRequest' \
+  'PinnedStreamingBodyReader' \
+  'PinnedBodyRead' \
+  'H2ResponseSink' \
+  'H2ResponsePlan' \
+  'H2ResponsePlanResult' \
+  'H2ResponsePlanHandler'; do
+  require_file_fact "$package_readme" matrix-dispatch "new-sink-$new_sink_fact" "$new_sink_fact"
+done
+require_file_fact "$package_readme" matrix-dispatch sink-opaque 'opaque H1 sink token with `ready`/`write`/`end`/`waitClosed`/`status` operations; no public constructor, field, or eliminator'
+require_file_fact "$package_readme" matrix-dispatch sink-h2-opaque 'opaque H2 sink token with EAsync `ready`/`write`/`end`/`waitClosed`/`status` operations; no public constructor, field, or eliminator'
+require_file_fact "$package_readme" matrix-dispatch sink-no-pool 'capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream'
+require_file_fact "$package_readme" matrix-dispatch sink-finite-parity 'keep `.finite` eager/attested fast paths and existing routes unchanged'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-dispatch: dispatch-adjacent and handler/contract type facts present\n'
 fi
@@ -1603,8 +1636,19 @@ for route in \
   'serveH1SingleQueuedBuffered' \
   'serveH2CarrierGroupPinnedStreaming' \
   'serveH2CarrierGroupPinnedStreamingInline' \
-  'serveH2SinglePinnedStreaming'; do
+  'serveH2SinglePinnedStreaming' \
+  'serveH1CarrierGroupPinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'serveH2SinglePinnedStreamingSink'; do
   require_file_fact "$root_readme" docs-new-names "root-route-$route" "$route"
+done
+for fact in \
+  'http-server-leanin-proxy-streaming-sink-contract' \
+  '1316 assertions across PS1–PS10' \
+  'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points'; do
+  require_file_fact "$root_readme" docs-new-names "root-sink-$fact" "$fact"
 done
 for fact in \
   'H2Response' \
@@ -1655,7 +1699,12 @@ for route in \
   'serveH1SingleQueuedBuffered' \
   'serveH2CarrierGroupPinnedStreaming' \
   'serveH2CarrierGroupPinnedStreamingInline' \
-  'serveH2SinglePinnedStreaming'; do
+  'serveH2SinglePinnedStreaming' \
+  'serveH1CarrierGroupPinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'serveH2SinglePinnedStreamingSink'; do
   require_agents_behavior_fact "agents-behavior-route-$route" "$route"
 done
 for handler in \
@@ -1664,7 +1713,20 @@ for handler in \
   'H2StreamingHandler' \
   'H2Response' \
   'H2TrailerStreamingHandler' \
-  'ReadControls'; do
+  'ReadControls' \
+  'StreamingResponseHead' \
+  'ResponseSinkStatus' \
+  'ResponseSink' \
+  'PinnedResponsePlan' \
+  'ResponsePlan' \
+  'PinnedResponsePlanHandler' \
+  'PinnedStreamingRequest' \
+  'PinnedBodyRead' \
+  'PinnedStreamingBodyReader' \
+  'H2ResponseSink' \
+  'H2ResponsePlan' \
+  'H2ResponsePlanResult' \
+  'H2ResponsePlanHandler'; do
   require_agents_behavior_fact "agents-behavior-handler-$handler" "$handler"
 done
 for fact in \
@@ -1677,7 +1739,11 @@ for fact in \
   'encodeResponseTrailers' \
   'serveH2SharedPoolWidth' \
   'compiled reader child' \
-  'uniform framing'; do
+  'uniform framing' \
+  'http-server-leanin-proxy-streaming-sink-contract' \
+  '1316 PASS assertions across rows PS1–PS10' \
+  'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points' \
+  'no blocking-pool worker pinned per idle or gated stream'; do
   require_agents_behavior_fact "agents-behavior-h2-$fact" "$fact"
 done
 for route in \
@@ -1711,6 +1777,15 @@ for mode in \
   'h2-carrier-group-pinned-streaming-inline' \
   'h2-carrier-group-pinned-streaming-dispatch-inline'; do
   require_file_fact "$performance" docs-performance "performance-mode-$mode" "$mode"
+done
+for sink_route in \
+  'serveH1CarrierGroupPinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'serveH2SinglePinnedStreamingSink' \
+  'http-server-leanin-proxy-streaming-sink-contract'; do
+  require_file_fact "$performance" docs-performance "performance-sink-$sink_route" "$sink_route"
 done
 require_file_fact "$performance" docs-performance historical-old-row '| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |'
 require_file_fact "$performance" docs-performance historical-old-meta 'oldshape-meta arms=h1-shared,h1-compat,node-h1'

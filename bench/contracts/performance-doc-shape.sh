@@ -3261,7 +3261,8 @@ require_harness_fact harness-single-pinned-containment 'A connection-scoped fail
 require_harness_fact harness-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained like any other connection-scoped failure and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
 require_harness_fact harness-single-pinned-pool 'After `Runtime.servePinned` returns or throws the route attempts its blocking pool'"'"'s `shutdownAndWait` once; a shutdown failure is never swallowed'
 require_harness_fact harness-single-pinned-drives '`h1-single-pinned-streaming-1` drives this route and is its single fixed arm.'
-require_harness_fact harness-single-pinned-contract 'Its behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (282 PASS assertions across rows R1–R7, no measured values asserted).'
+require_harness_fact harness-single-pinned-contract 'Its behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (346 PASS assertions across rows R1–R8, no measured values asserted).'
+require_harness_fact harness-streaming-sink-siblings 'The streaming-response-sink sibling routes `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and `HttpServerLeanin.serveH2SinglePinnedStreamingSink` are pinned by `http-server-leanin-proxy-streaming-sink-contract` (1316 assertions across PS1–PS10, no measured values asserted).'
 require_harness_fact harness-single-pinned-names '`h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly'
 require_harness_fact harness-default-rounds '--rounds 5'
 require_harness_fact harness-default-warmup '--warmup-seconds 2'
@@ -11304,6 +11305,11 @@ for canonical_route in \
   'HttpServerLeanin.serveH2SinglePinnedStreaming' \
   'HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming' \
   'HttpServerLeanin.Compat.serveH1SinglePinnedBuffered' \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH1SinglePinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'HttpServerLeanin.serveH2SinglePinnedStreamingSink' \
   'HttpServerLeanin.serveGroupCarriersPinned'; do
   require_doc_fact "canonical-route-$canonical_route" "$canonical_route"
 done

@@ -1935,8 +1935,10 @@ private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
 
   A streaming response plan commits and flushes its head on the connection's owner lane, then runs
   its producer as a child of that owner lane. The producer submits each sink operation to a
-  capacity-1 `StreamJob`; the owner-lane driver services the job, `PinnedConn.readEvent` readiness
-  and producer completion in one `selectOwner` loop. The capacity-1 queue is the per-stream
+  capacity-1 `StreamJob`; the owner-lane driver services the job, a cancelable read child using
+  `PinnedConn.recvWithPinned` with a per-read stop `Task.Task Unit` and `PinnedRecvControls.stop`, a
+  cancelable job-wait child resolved into `Task.Join` cells, and producer completion in one
+  `selectOwner` loop, canceling and draining the children before return. The capacity-1 queue is the per-stream
   backpressure: at most one piece is in flight, and an idle or gated producer holds no blocking
   pool thread. Downstream peer close or reset closes the sink, cancels the producer and ends the
   connection without a terminal chunk; normal completion ends the declared framing and keeps the
@@ -2988,7 +2990,10 @@ trailer section before `end`, and returns a `ResponsePlan`. A `.finite` plan is 
 `serveH1CarrierGroupPinnedStreaming` writes its response, while a `.streaming` plan commits and
 flushes its head on the connection's owner lane, then runs its producer against an opaque
 `ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and `status` operations are serviced by
-the connection's owner-lane driver through a capacity-1 `StreamJob` and `PinnedConn.readEvent`.
+the connection's owner-lane driver through a capacity-1 `StreamJob`, a cancelable `PinnedConn.recvWithPinned`
+read child with a per-read stop `Task.Task Unit` and `PinnedRecvControls.stop`, and a cancelable job-wait
+child resolved into `Task.Join` cells raced with producer completion in `selectOwner` and canceled/drained
+before return.
 The streaming path never uses the route's blocking pool: a gated stream holds no pool worker.
 Response trailers are validated before any response byte and written after the chunked terminal
 chunk; peer close or reset closes the sink, cancels the producer and ends the connection without a
@@ -3978,7 +3983,7 @@ listener close-once and failure containment. The handler receives a `PinnedStrea
 whose body cursor also exposes chunked request trailers before `end`, and returns a
 `ResponsePlan`. A `.finite` plan is written by the existing response writer; a `.streaming` plan
 commits and flushes its head before its producer runs against the opaque `ResponseSink`, driven
-by the owner-lane `StreamJob`/`readEvent`/`selectOwner` loop without submitting any streaming work
+by the owner-lane `StreamJob` driver with its cancelable `PinnedConn.recvWithPinned` read child (per-read stop `Task.Task Unit` and `PinnedRecvControls.stop`), cancelable job-wait child resolved into `Task.Join` cells, and `selectOwner` loop, canceled/drained before return, without submitting any streaming work
 to the route's width-4 blocking pool. The blocking pool remains for finite `BodySource`
 compatibility and is shut down after the route returns or throws exactly as in
 `serveH1SinglePinnedStreaming`. -/
