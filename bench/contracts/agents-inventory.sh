@@ -7,8 +7,9 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twenty-three benchmark contract commands (including the h1
-# decomposition shape command, the WebSocket shape command, the focused
+# Outcome: each of the twenty-four benchmark contract commands (including the h1
+# decomposition shape command, the WebSocket shape command, the WebSocket client
+# shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
 # HTTP/2 callgrind shape command, the anchor workload contract, the focused
 # client performance harness shape command, the inline HTTP/2 connection
@@ -438,6 +439,7 @@ for cmd in \
   bench/contracts/paired-h2-serve-4-shape.sh \
   bench/contracts/h1-decomp-shape.sh \
   bench/contracts/websocket-shape.sh \
+  bench/contracts/websocket-client-shape.sh \
   bench/contracts/shared-scaling-shape.sh \
   bench/contracts/paired-h2-serving-shape.sh \
   bench/contracts/h2-callgrind-shape.sh \
@@ -472,6 +474,18 @@ fi
 ws_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh' || true)"
 if [ "${ws_block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: websocket-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${ws_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+ws_client_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh' || true)"
+if [ "${ws_client_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: websocket-client-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${ws_client_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+ws_client_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh' "$doc" || true)"
+if [ "${ws_client_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: websocket-client-shape contract command appears %d times in the document, expected exactly 1\n' "${ws_client_doc_command_count:-0}" >&2
   fail=1
 fi
 # shellcheck disable=SC2016
@@ -557,7 +571,7 @@ if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twenty-three bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-four bench contract commands listed exactly once\n'
 fi
 
 route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
@@ -631,6 +645,13 @@ require_block_fact ws-concurrent-lines 'order across rounds with their `peer` bi
 require_block_fact ws-concurrent-bindings 'their `size`, `connections`, `in_flight`, `messages`, and `peer` bindings), while asserting output shape only and never'
 require_block_fact ws-options '`--connections`, `--in-flight`, and `--workers` (each defaulting to `4`), both pinned and ordinary connection tasks'
 require_block_fact ws-lane-bound 'bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `h1-carrier-group-pinned-streaming-upgrade`'
+require_block_fact ws-client-bullet '- WebSocket client shape: asserts the WebSocket client shape contract runs'
+require_block_fact ws-client-runner '`bench/scripts/run-websocket-client-bench.sh`'
+require_block_fact ws-client-fixture '`bench/scripts/websocket-client-fixture.lean`'
+require_block_fact ws-client-peer '`packages/websocket-leanin/check/fixtures/nats-shape-peer.c`'
+require_block_fact ws-client-loopback 'loopback `127.0.0.1` with `--out` writing a byte-identical `websocket-client.log`'
+require_block_fact ws-client-rows 'the six declared `wsclient-bench scenario=...` rows'
+require_block_fact ws-client-summary '`wsclient-bench summary scenarios=6 ok=6 fail=0` row, asserting output shape only and never measured values'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
 fi
@@ -644,6 +665,17 @@ require_fact() {
 require_fact advisory-statement 'advisory (non-gating)'
 require_fact measurement-tools 'measurement tools'
 require_fact doc-pointer 'docs/PERFORMANCE.md'
+require_fact websocket-contract-heading 'The eighteen contract files under'
+for contract_name in \
+  CloseAdmissionContract CloseTimeoutContract CloseWhileReadContract \
+  ConcurrentWritersContract SocketCloseCodeContract SocketConnectContract \
+  SocketDeferredPongContract SocketEmptyMessageContract SocketEofNoCloseContract \
+  SocketMixedUseContract SocketParkedCloseContract SocketStreamRecvContract \
+  SocketWriteAfterPeerCloseContract StreamErrorMappingContract \
+  SendQueueViewContract ClientReceiveConfigContract SendMailboxContract PumpContract; do
+  require_fact "websocket-contract-$contract_name" "$contract_name"
+done
+require_fact websocket-contract-pure-run 'lake env lean --run packages/websocket-leanin/check/SendQueueViewContract.lean'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS advisory: statement and pointer present\n'
 fi

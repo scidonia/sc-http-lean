@@ -24,9 +24,86 @@ uses the `Policy.ordered` preset: ordered serialized write admission, a close bu
 relative to close entry on the carrier's captured clock, the deferred-pong slot, per-call receive
 controls, and recorded peer-close info. The adapter retains all carrier I/O, timing, mutex
 guarding, join-cell waiter resolution, error construction, and the public API and byte-stream
-view; public behavior is unchanged. The session module's `CarrierOp` and outcome types name the
-carrier read, write, release, and turn operations as pure data; the adapter calls the session
-transitions directly rather than executing an operation interpreter.
+view; existing public behavior is unchanged. The session module's `CarrierOp` and outcome types
+name the carrier read, write, release, and turn operations as pure data; the adapter calls the
+session transitions directly rather than executing an operation interpreter.
+
+## Pure modules
+
+The root `http` package carries three additive pure WebSocket modules, with no `IO`, carrier, or
+runtime types:
+
+- `Http.WebSocket.SendQueue` owns the bounded application mailbox, control priority, close fencing,
+  batch selection, write accounting, and outbound fragmentation: `SendQueueConfig`
+  (`maxQueuedMessages := 256`, `maxQueuedBytes := 1048576`, `maxBatchMessages := 32`,
+  `maxBatchBytes := 1048576`, `coalesce := true`), `OutboundKind` (`.text` and `.binary` only),
+  `QueueKind` (`.text`, `.binary`, `.ping`, `.pong`, `.close`, `.closeEcho`), `OutboundMessage`,
+  `QueueEntry`, `QueueState`, `EnqueueOutcome` (`.accepted seq`, `.full`, `.closed`),
+  `tryEnqueue`, `enqueueControl`, `commitClose`, `commitCloseAndEnqueue`, `takeBatch`,
+  `markWritten`, and `fragmentOutbound`.
+- `Http.WebSocket.ByteView` owns the borrowing views: `ByteView` (immutable backing `ByteArray`
+  plus offset and length; slicing shares bytes), `RetainedBuffer` (retained offset with `view`,
+  `append`, `takeView?`, and `takeByteArray?`), `MessageView` (text, borrowed binary view, or
+  close), `ByteView.binaryView?`, and `Message.payloadView?`.
+- `Http.WebSocket.Frame.encodeBatch` takes caller-supplied `(maskKey × Frame)` pairs, validates
+  and encodes each with the same rules as `encode`, and concatenates the frames into one
+  `ByteArray`. It does not generate fresh mask keys itself; existing `encode`, `encodeServer`, and
+  `decode` are unchanged.
+
+## Additive configuration
+
+Four defaulted `Config` fields extend the client without changing existing fields or defaults:
+
+- `writeQueue : SendQueueConfig := {}` — the outbound queue policy for mailboxes, `sendBatch`, and
+  mailbox flushes; existing `sendText`/`sendBinary` sends are unaffected.
+- `outboundFragmentBytes : Nat := 0` — zero keeps one frame per application message; a positive
+  bound splits a larger `sendText`/`sendBinary` message into continuation frames of at most that
+  payload size.
+- `maxOutboundMessageBytes : Option Nat := none` — `none` leaves outbound payloads unbounded;
+  `some bound` refuses a larger application message with the nonterminal `.messageLimit` before
+  encoding or writing, leaving the client usable.
+- `socketWriteChunkBytes : Nat := 1048576` — the carrier write chunk bound `Socket.write` splits
+  a buffer into complete binary data messages at; it is not a WebSocket frame maximum, and zero
+  falls back to `Socket.writeFrameBytes`.
+
+`WebSocketLeanin` re-exports `SendQueueConfig`, `OutboundKind`, `OutboundMessage`, and
+`EnqueueOutcome` from `Http.WebSocket.SendQueue`.
+
+## Outbound mailboxes, batch sends, and pings
+
+`openMailbox` opens a mailbox on a client, using `client.writeQueue` by default; multiple mailboxes
+coexist per client with per-mailbox sequence numbers and `writtenSeq` and no cross-mailbox order.
+A `SendMailbox` handle is `{client, id}` with `tryEnqueue` (non-blocking and off-lane-safe,
+returning `.accepted seq`, `.full`, or `.closed`), a parking `offer` that waits for space or
+`.closed`, `pending`, `queuedBytes`, `nextSeq`, and `flush`. `FlushResult` carries
+`{framesWritten, bytesWritten, writtenSeq, closed}`.
+
+`flushMailbox : Client → SendMailbox → EA FlushResult` drains one bounded batch on the client's
+serialized write path, ahead of any coalesced batch send. An ended or closed flush writes nothing
+and returns zero counts with the mailbox's current `writtenSeq` and `closed = true`, leaving
+admitted entries untouched; a locally fenced open mailbox still drains its admitted entries. An
+oversized application message refused by a public flush is a nonterminal `.messageLimit` that
+restores the queue; an oversized queued entry during the close-time mailbox drain is a terminal
+`.messageLimit` failure after the carrier release.
+
+`sendBatch` sends an ordered `Array OutboundMessage` as one coalesced carrier write and preserves
+call order; a committed close refuses it with the existing closed transport error, and an
+oversized message is a nonterminal `.messageLimit` before encoding or writing. `sendPing` writes a
+control ping of at most 125 octets; a larger payload is a nonterminal `.protocol` refusal before
+writing, and the ping takes priority over unflushed mailbox frames.
+
+## Batch receive and views
+
+`receiveBatch?` and `receiveBatchWith?` drain up to a cap of complete messages under one read
+admission: the first receive blocks, buffered complete frames drain without an extra carrier read,
+a cap leaves the remaining messages buffered for the next call, and `#[]` is returned only for an
+ended or closed client or a zero cap. On a caller-controlled receive (`receiveBatchWith?`), a
+first-wake stop or deadline is the same typed outcome consuming no byte, and a stop or deadline
+between buffered messages returns the collected prefix and leaves the remainder buffered.
+
+`receiveView?` and `receiveViewWith?` wrap `receive?` and `receiveWith?` through
+`MessageView.ofMessage`: a binary payload is a `ByteView` borrowing the message's backing array
+without copying, while text and close messages are preserved.
 
 ## Byte-stream view
 
@@ -34,14 +111,24 @@ transitions directly rather than executing an operation interpreter.
 builds a view over an existing `Client`, and `Socket.connect` opens a connection and returns a
 view directly. `read?` and `readWith?` return the stream's octets in order with message boundaries
 invisible; `write` splits a buffer into complete binary data messages of at most
-`Socket.writeFrameBytes` octets, and `flush` performs no native work on an open stream. A peer
-close is the ordinary end of stream (`none`), with `peerCloseInfo?` naming the peer's close frame;
-`close` sends the default `1000` close frame and releases the carrier. `stream` supplies the
-`LeanIn.Net.ConnectedStream` record that `BufReader` and `BufferedWriter` wrap.
+`Config.socketWriteChunkBytes` octets (default `1048576`, zero falling back to
+`Socket.writeFrameBytes`; this is a carrier write chunk bound, not a WebSocket frame maximum), and
+`flush` performs no native work on an open stream. A peer close is the ordinary end of stream
+(`none`), with `peerCloseInfo?` naming the peer's close frame; `close` sends the default `1000`
+close frame and releases the carrier. `stream` supplies the `LeanIn.Net.ConnectedStream` record
+that `BufReader` and `BufferedWriter` wrap.
 
 The view and the message-level API drain one cursor on the same `Client`, so a message receive
 followed by a view read (or the reverse) delivers consecutive, non-duplicated octets; the view
 retains only the suffix one read took past its request.
+
+`Socket` has a defaulted public `retained : Option (IO.Ref Http.WebSocket.RetainedBuffer) := none`
+field; `Socket.over` initializes it alongside `unread`. `readView?` and `readWithView?` return a
+borrowed `ByteView` over the retained-offset state with the same stop, deadline, no-byte, and
+no-loss semantics as `read?`/`readWith?`; dropping a view loses no unread bytes. `read?` and
+`readWith?` keep their `ByteArray` results and update the `unread` mirror on byte-array reads. After
+a view read, the retained ref is authoritative and the public `unread` field may be stale; a socket
+literal that omits `retained` falls back to `unread`.
 
 `Socket.stream` advertises the `ConnectedStream.recv?` field over `readWith?`, forwarding each
 receive's stop token and relative deadline through `ReceiveControls`. Outer `none` is the caller's
@@ -87,6 +174,12 @@ failed and releases its carrier. While this side's close is in flight, a later a
 returns the local `.busy` refusal before encoding, carrier I/O, or any failed state; once the
 close has ended, a send reports the existing closed transport error.
 
+Additive outbound paths share the same serialized write admission: `sendBatch` writes one
+coalesced batch, mailbox flushes write bounded batches, and `sendPing` writes through the control
+path with priority over unflushed mailbox frames. `Config.writeQueue` configures mailboxes and
+batch sends, not existing `sendText`/`sendBinary`; `Config.outboundFragmentBytes` and
+`Config.maxOutboundMessageBytes` apply to application sends.
+
 ## Close admission and closeTimeout
 
 `Client.close` admission is atomic and deterministic. While a receive or an application write is
@@ -114,20 +207,49 @@ the same total budget rather than resetting it. A spent or sub-millisecond remai
 transport deadline `.transport (.protocolFailed .deadlineExpired)`, which ends the client and
 releases the carrier once. The close-frame write itself is not cancelable. `closeTimeout` is an
 additive defaulted field, so existing `Config` record literals and downstream consumers remain
-source-compatible.
+source-compatible. A committed close fences every mailbox; an open locally fenced mailbox still
+drains its admitted entries on flush.
+
+## Background pump and keepalive
+
+`startPump {cap} (client : Client) (executor : LeanIn.Runtime.Executor cap) (worker : Nat) (config : PumpConfig := {}) : EA Pump` starts one background pump on the client's recorded owner
+lane and executor, naming the owner worker. A non-owner lane, a different executor instance, or a
+different worker is refused with `.busy` and nothing is spawned, leaving the client unchanged;
+zero `capacity` or a `pingPayload` over 125 octets is refused with `.protocol` before spawn.
+`PumpConfig` has fields `capacity := 64`, `pingInterval : Option Std.Time.Millisecond.Offset := none`, `pingPayload := "keepalive".toUTF8`, and `maxBatch := 16`; there is no pong-deadline field.
+`PumpTerminal` is `.peerClose info`, `.eof`, `.stopped`, or `.failed error`.
+
+`Pump` exposes `maxBatch`, `terminal? : BaseIO (Option PumpTerminal)`, `next?`, `nextBatch?` (an
+omitted cap uses `maxBatch`, and an explicit zero returns `#[]`), `stop`, and `close`;
+`pumpActive?` reports active ownership. The pump owns read admission while active, so direct
+receives, `Socket` reads, and `Client.close` return `.busy`. Its bounded delivery mailbox pauses
+reads when full while still answering pings and observing peer close and `Pump.stop`; a receive
+deadline sends one keepalive ping with `pingPayload`; `Pump.close` stops the pump before the
+ordinary client close, and `Pump.stop` alone writes no close frame and releases nothing.
 
 ## Behavior contracts
 
-Four standalone contracts under `check/` pin this admission and close behavior:
-`ConcurrentWritersContract`, `CloseAdmissionContract`, `CloseWhileReadContract`, and
-`CloseTimeoutContract`. From the repository root, each runs in the focused form:
+Eighteen standalone contracts under `check/` pin the package's behavior:
+`CloseAdmissionContract`, `CloseTimeoutContract`, `CloseWhileReadContract`,
+`ConcurrentWritersContract`, `SocketCloseCodeContract`, `SocketConnectContract`,
+`SocketDeferredPongContract`, `SocketEmptyMessageContract`, `SocketEofNoCloseContract`,
+`SocketMixedUseContract`, `SocketParkedCloseContract`, `SocketStreamRecvContract`,
+`SocketWriteAfterPeerCloseContract`, `StreamErrorMappingContract`, `SendQueueViewContract`,
+`ClientReceiveConfigContract`, `SendMailboxContract`, and `PumpContract`.
+
+`SendQueueViewContract` is pure and takes no argument; from the repository root it runs after
+`lake build Http` with `lake env lean --run packages/websocket-leanin/check/SendQueueViewContract.lean`.
+The other seventeen run from the package directory after `lake build WebSocketLeanin` in the
+focused form:
 
 ```
 nix develop "path:$PWD" -c bash -c 'cd packages/websocket-leanin && lake build WebSocketLeanin && timeout --kill-after=1s 10s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/CloseTimeoutContract.lean'
 ```
 
-`ConcurrentWritersContract` also takes the path of a compiled `check/fixtures/concurrent-peer.c`
-as its final argument; the contract file's header carries the compile line.
+`ConcurrentWritersContract` takes the path of a compiled `check/fixtures/concurrent-peer.c` as its
+final argument, and `SocketConnectContract` takes the compiled loopback peer path;
+`ClientReceiveConfigContract`, `SendMailboxContract`, and `PumpContract` take no argument. The
+contract files' headers carry the compile and run details.
 
 The pure session core is pinned by two contracts under `packages/websocket-std/check/`:
 `SessionCoreContract.lean` exercises the neutral transitions under both policies, and
@@ -159,3 +281,8 @@ failure that ends the client releases the carrier once; on `receiveWith?` a stop
 receive budget instead release the receive admission and leave the client and carrier usable for a
 later receive. A view write after this side's close handshake or an observed peer close refuses
 with `.closed`.
+
+Additive outbound `.messageLimit` refusals before encoding or writing are nonterminal;
+`sendPing` payloads over 125 octets and `startPump` invalid capacity/payload are nonterminal
+`.protocol` refusals; while a pump is active, direct receives, `Socket` reads, and `Client.close`
+return `.busy`.

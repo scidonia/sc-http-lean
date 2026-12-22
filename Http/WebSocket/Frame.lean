@@ -48,6 +48,11 @@
   typed error.
 -/
 
+/-- A readable rendering of a byte array's octets, so pure values that carry payload bytes can
+derive `Repr`. -/
+instance : Repr ByteArray where
+  reprPrec bytes _ := reprStr bytes.toList
+
 namespace Http.WebSocket
 
 /-! ## Opcodes -/
@@ -299,21 +304,35 @@ private def pushLengthField (out : ByteArray) (length : Nat) (secondMask : UInt8
   else
     pushBigEndian (out.push (secondMask ||| UInt8.ofNat 127)) length 8
 
+/-- Append one masked client frame to `out`. The mask key must be exactly four octets; the mask
+bit is always set, the key is written in full, and every payload octet is XORed with the key octet
+at the same payload-relative position modulo four. The length form is the minimal one for the
+payload. -/
+private def pushMasked (out : ByteArray) (maskKey : ByteArray) (frame : Frame) : ByteArray :=
+  Id.run do
+    let length := frame.payload.size
+    let mut out := out
+    out := out.push (firstOctet frame)
+    out := pushLengthField out length 0x80
+    out := out.push (maskKey.get! 0)
+    out := out.push (maskKey.get! 1)
+    out := out.push (maskKey.get! 2)
+    out := out.push (maskKey.get! 3)
+    for i in [0:length] do
+      out := out.push (frame.payload.get! i ^^^ maskKey.get! (i % 4))
+    return out
+
+/-- The wire length of one masked client frame with a payload of `length` octets. -/
+private def maskedLength (length : Nat) : Nat :=
+  if length ≤ 125 then 6 + length
+  else if length ≤ 65535 then 8 + length
+  else 14 + length
+
 /-- Write a masked client frame. The mask key must be exactly four octets; the mask bit is always
 set, the key is written in full, and every payload octet is XORed with the key octet at the same
 position modulo four. The length form is the minimal one for the payload. -/
-private def encodeMasked (maskKey : ByteArray) (frame : Frame) : ByteArray := Id.run do
-  let length := frame.payload.size
-  let mut out := ByteArray.emptyWithCapacity (2 + 8 + 4 + length)
-  out := out.push (firstOctet frame)
-  out := pushLengthField out length 0x80
-  out := out.push (maskKey.get! 0)
-  out := out.push (maskKey.get! 1)
-  out := out.push (maskKey.get! 2)
-  out := out.push (maskKey.get! 3)
-  for i in [0:length] do
-    out := out.push (frame.payload.get! i ^^^ maskKey.get! (i % 4))
-  return out
+private def encodeMasked (maskKey : ByteArray) (frame : Frame) : ByteArray :=
+  pushMasked (ByteArray.emptyWithCapacity (maskedLength frame.payload.size)) maskKey frame
 
 /-- Write an unmasked server frame. The mask bit is always clear, no key is written, and the
 payload follows the header unchanged. The length form is the minimal one for the payload. -/
@@ -393,6 +412,27 @@ server-sent one, so 1010 is refused. -/
 def encodeServer (frame : Frame) : Except FrameError ByteArray := do
   checkEncodable false frame
   pure (encodePlain frame)
+
+/-- Encode a batch of client frames into one owned buffer, in order.
+
+Each pair is a mask key and a frame, and every pair is validated exactly as `encode` validates
+it: the key must be four octets, control frames must be unfragmented and at most 125 payload
+octets, and close payloads are held to the close rules. The result is byte-identical to the
+concatenation of encoding each pair in turn with `encode`, and the first failing pair's error is
+reported with no partial output. An empty batch encodes to an empty buffer. -/
+def encodeBatch (pairs : Array (ByteArray × Frame)) : Except FrameError ByteArray :=
+  Id.run do
+    let mut capacity := 0
+    for pair in pairs do
+      if pair.1.size != 4 then
+        return .error (.invalidMaskKey pair.1.size)
+      match checkEncodable true pair.2 with
+      | .error error => return .error error
+      | .ok _ => capacity := capacity + maskedLength pair.2.payload.size
+    let mut out := ByteArray.emptyWithCapacity capacity
+    for pair in pairs do
+      out := pushMasked out pair.1 pair.2
+    return .ok out
 
 /-! ## Decoding a server frame -/
 
