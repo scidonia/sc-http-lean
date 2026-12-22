@@ -58,17 +58,18 @@
   one blocking-pool action (opening the source and pulling its pieces up to the declared length or
   early end) and its response head and pieces are stepped through the pure core as one action
   batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as one write batch where
-  flow control allows; a source that overruns its declared length frames the head and the pieces
-  before the oversized piece in that batch and then continues the streaming pump from the held
-  oversized piece. Head-only and bodyless responses send the head with `END_STREAM` and never open
+  flow control allows; a source that overruns its declared length frames the head, the collected
+  pieces and the oversized piece as non-final chunks in that batch and then continues the
+  streaming pump on the open reader. Head-only and bodyless responses send the head with `END_STREAM` and never open
   the source; larger, unknown-length and trailer-bearing responses keep the streaming delivery
   machine, and a moved attestation whose declared length disagrees with its eager bytes takes this
   non-attested inline path with its declared length (streaming by default, or the prefetch path
   when eligible and opted in). On a mailbox route, a response body source that meets the same
   strict attested eligibility on a non-head-only final response is delivered as one response
-  batch event from the stream's worker to the owner lane: the owner steps the response head and
-  its one final body chunk event (an empty final chunk for empty attested bytes) through the pure
-  core as one action batch, with no reader open and no blocking-pool hop, so the contiguous
+  batch event from the stream's worker to the owner lane: the owner steps the response head, its
+  non-final body chunk event and one empty final body chunk event (just the empty final chunk for
+  empty attested bytes) through the pure core as one action batch, with no reader open and no
+  blocking-pool hop, so the contiguous
   HEADERS/CONTINUATION and DATA frames go out as one write batch where flow control allows, and
   flow-control withholding, reset suppression, trailers exclusion and failure mapping are those
   of the pure core. Non-attested mailbox responses keep the generic streaming machine, writing
@@ -234,8 +235,9 @@ route, and as one response batch event stepped on the owner lane on a mailbox ro
 `inlineResponsePrefetch := true` on an inline route, a body source that does not take the
 attested path with an exact declared length at most this bound and no `Trailer` header field is
 drained in one blocking-pool action and its head and body steps are performed as one write
-batch; an overrun frames the head and prefetched pieces there and continues the streaming pump
-from the held oversized piece. Head-only and bodyless responses send the head with `END_STREAM`
+batch; an overrun frames the head, the collected pieces and the oversized piece as non-final
+chunks there and continues the streaming pump on the open reader. Head-only and bodyless
+responses send the head with `END_STREAM`
 and never open the source; larger, unknown-length and trailer-bearing responses keep the
 streaming delivery machine, as does every inline response body source while
 `inlineResponsePrefetch` is its default `false`. Non-attested mailbox responses keep the
@@ -1217,19 +1219,20 @@ private def sendResponseEvent (_streamId : UInt32) (events : LeanIn.Task.Sync.Ch
     let delivered ← LeanIn.Task.Sync.Channel.send events event
     pure (delivered == .sent)
 
-/-- Pull a response body source on the route's blocking pool and send its pieces to the owner
-lane with one-piece lookahead so the final chunk carries the last flag. The held piece is `none`
-before the first pull. A reset stops the pull before another piece is requested.
+/-- Pull a response body source on the route's blocking pool and send each non-empty piece to
+the owner lane immediately as a non-final response chunk, then one empty final chunk at the
+source's end. Zero-sized pieces are not written as non-final frames, matching the prefetch and
+attested framing; a reset stops the pull before another piece is requested.
 Mapping note: the body pull is the compiled `pumpBodyMachine`; its blocking-pool pull and event
 sends are awaited through `LeanIn.Async.awaitOp` on the route's shared push, preserving the
-one-piece lookahead, the reset checks before and after each pull, and the source-error and
-pool-error failure events. -/
+immediate non-final DATA, the empty final END_STREAM chunk, the reset checks before and after
+each pull, and the source-error and pool-error failure events. -/
 private async def pumpBodyMachine (u : Unit)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (streamId : UInt32) (events : LeanIn.Task.Sync.Channel ServerEvent)
     (reset : IO.Ref Bool) (pool : LeanIn.Runtime.BlockingPool)
     (hooks : LeanIn.Runtime.Hooks) (reader : Http.BodyReader)
-    (held : Option ByteArray) (stage? : Option StageConnection) (ticket : Nat) : Unit := do
+    (stage? : Option StageConnection) (ticket : Nat) : Unit := do
   let _unused := u
   let wasReset : Bool :=
     await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
@@ -1261,33 +1264,21 @@ private async def pumpBodyMachine (u : Unit)
                     (.responseFailed streamId detail true) stage? ticket))
               return ()
           | .ok .end =>
-              match held with
-              | some piece =>
-                  let _sent : Bool :=
-                    await (LeanIn.Async.awaitOp push
-                      (sendResponseEvent streamId events reset
-                        (.responseChunk streamId piece true) stage? ticket))
-                  return ()
-              | none =>
-                  let _sent : Bool :=
-                    await (LeanIn.Async.awaitOp push
-                      (sendResponseEvent streamId events reset
-                        (.responseChunk streamId ByteArray.empty true) stage? ticket))
-                  return ()
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseChunk streamId ByteArray.empty true) stage? ticket))
+              return ()
           | .ok (.piece piece) =>
-              match held with
-              | none =>
-                  let held := some piece
-                  recurse
-              | some previous =>
+              match piece.isEmpty with
+              | Bool.true => recurse
+              | Bool.false =>
                   let sent : Bool :=
                     await (LeanIn.Async.awaitOp push
                       (sendResponseEvent streamId events reset
-                        (.responseChunk streamId previous false) stage? ticket))
+                        (.responseChunk streamId piece false) stage? ticket))
                   match sent with
-                  | Bool.true =>
-                      let held := some piece
-                      recurse
+                  | Bool.true => recurse
                   | Bool.false => return ()
 
 /-- Send a handler's response to the owner lane: an eligible attested eager response sends one
@@ -1397,7 +1388,7 @@ private async def deliverResponseMachine (u : Unit)
                                   | .ok reader =>
                                       let _pumped : Unit :=
                                         await (pumpBodyMachine.run () push streamId events reset
-                                          pool hooks reader none stage? ticket)
+                                          pool hooks reader stage? ticket)
                                       return ()
                           | Bool.false => return ()
 
@@ -2083,70 +2074,66 @@ private inductive InlineResponseOutcome where
 /-- What one blocking-pool drain of an eligible inline response body source produced: the
 collected non-empty pieces up to the declared length or an early end, an overrun with the open
 reader and the oversized piece for streaming fallback, or a failure detail with the non-empty
-pieces already collected. Zero-sized pieces are never stored; `lastEmpty` records only whether the
-last observed piece before a complete or failed outcome was zero-sized, so the accumulated
-metadata stays bounded by the declared octet count plus that one flag and the final framing still
-matches the streaming pump's one-piece lookahead. -/
+pieces already collected. Zero-sized pieces are never stored, keeping the accumulated metadata
+bounded by the declared octet count. -/
 private inductive InlinePrefetch where
-  | complete (pieces : Array ByteArray) (lastEmpty : Bool)
+  | complete (pieces : Array ByteArray)
   | overrun (pieces : Array ByteArray) (reader : Http.BodyReader) (held : ByteArray)
-  | failed (detail : String) (pieces : Array ByteArray) (lastEmpty : Bool)
+  | failed (detail : String) (pieces : Array ByteArray)
 
 /-- Pull pieces from an open response body reader until exactly `remaining` more octets have been
 collected, without a terminal pull once the declared length is reached. A piece that exceeds the
 declared length is returned unbuffered with the open reader; an end before the length is success
-with the non-empty pieces collected and `lastEmpty` recording whether the last observed piece was
-zero-sized; a source exception or `.error` returns its detail with the non-empty pieces collected
-before the failure and the same `lastEmpty` record. Zero-sized pieces are dropped from the
-collected list (they produce no wire action unless they are the final piece), so a source yielding
-many empty pieces cannot grow the accumulator. -/
+with the non-empty pieces collected; a source exception or `.error` returns its detail with the
+non-empty pieces collected before the failure. Zero-sized pieces are dropped from the collected
+list (they produce no wire action), so a source yielding many empty pieces cannot grow the
+accumulator. -/
 private partial def drainInlineResponseExact (reader : Http.BodyReader) (remaining : Nat)
-    (collected : Array ByteArray) (lastEmpty : Bool) : IO InlinePrefetch := do
+    (collected : Array ByteArray) : IO InlinePrefetch := do
   let pulled : Except IO.Error Http.BodyRead ←
     try pure (.ok (← reader.next)) catch error => pure (.error error)
   match pulled with
-  | .error error => pure (.failed (toString error) collected lastEmpty)
-  | .ok (.error detail) => pure (.failed detail collected lastEmpty)
-  | .ok .end => pure (.complete collected lastEmpty)
+  | .error error => pure (.failed (toString error) collected)
+  | .ok (.error detail) => pure (.failed detail collected)
+  | .ok .end => pure (.complete collected)
   | .ok (.piece piece) =>
       if piece.size == 0 then
-        drainInlineResponseExact reader remaining collected true
+        drainInlineResponseExact reader remaining collected
       else if piece.size <= remaining then
         let collected := collected.push piece
         let remaining := remaining - piece.size
-        if remaining == 0 then pure (.complete collected false)
-        else drainInlineResponseExact reader remaining collected false
+        if remaining == 0 then pure (.complete collected)
+        else drainInlineResponseExact reader remaining collected
       else pure (.overrun collected reader piece)
 
 /-- Drain an open response body reader declared zero octets long to its end, never storing its
 zero-sized pieces, and returning the first non-empty piece unbuffered as an overrun. A source that
-ends after only zero-sized pieces completes with an empty collected list, which frames as one
-empty final chunk. -/
-private partial def drainInlineResponseZero (reader : Http.BodyReader)
-    (lastEmpty : Bool) : IO InlinePrefetch := do
+ends after only zero-sized pieces completes with an empty collected list. -/
+private partial def drainInlineResponseZero (reader : Http.BodyReader) :
+    IO InlinePrefetch := do
   let pulled : Except IO.Error Http.BodyRead ←
     try pure (.ok (← reader.next)) catch error => pure (.error error)
   match pulled with
-  | .error error => pure (.failed (toString error) #[] lastEmpty)
-  | .ok (.error detail) => pure (.failed detail #[] lastEmpty)
-  | .ok .end => pure (.complete #[] lastEmpty)
+  | .error error => pure (.failed (toString error) #[])
+  | .ok (.error detail) => pure (.failed detail #[])
+  | .ok .end => pure (.complete #[])
   | .ok (.piece piece) =>
-      if piece.size == 0 then drainInlineResponseZero reader true
+      if piece.size == 0 then drainInlineResponseZero reader
       else pure (.overrun #[] reader piece)
 
 /-- Open one eligible inline response body source and pull it in the single blocking-pool action:
 a positive declared length stops at exactly that octet count without a terminal pull, a zero
 length drains to its end, and an overrun returns the open reader and the oversized piece for the
-streaming lookahead pump. -/
+streaming pump. -/
 private def prefetchInlineResponseSource (source : Http.BodySource) (length : Nat) :
     IO InlinePrefetch := do
   let opened : Except IO.Error Http.BodyReader ←
     try pure (.ok (← source.openReader)) catch error => pure (.error error)
   match opened with
-  | .error error => pure (.failed (toString error) #[] false)
+  | .error error => pure (.failed (toString error) #[])
   | .ok reader =>
-      if length == 0 then drainInlineResponseZero reader false
-      else drainInlineResponseExact reader length #[] false
+      if length == 0 then drainInlineResponseZero reader
+      else drainInlineResponseExact reader length #[]
 
 /-- The declared body length an inline response body source not taking the attested path is
 eligible to prefetch, or `none` when the response keeps the streaming delivery machine: an
@@ -2214,55 +2201,21 @@ private async def performInlineEventBatchMachine (pc : LeanIn.Runtime.PinnedConn
       | some error => return (nextState, some error)
       | .none => return (nextState, none)
 
-/-- The response-chunk events for a complete inline fast-path body: each collected piece in
-order with the last piece flagged final, or one empty final chunk when no piece was collected. -/
-private def inlineFinalChunkEventsFrom (streamId : UInt32)
-    (pieces : List ByteArray) : List Http.H2.Server.Event :=
-  match pieces with
-  | [] => []
-  | piece :: rest =>
-      (.responseChunk streamId piece rest.isEmpty)
-        :: inlineFinalChunkEventsFrom streamId rest
-
 /-- The response-chunk events for a complete inline fast-path body: every collected non-empty
-piece in order, with the last piece flagged final unless `lastEmpty` records that the source's last
-observed piece before its end was zero-sized, in which case all collected pieces are non-final and
-one empty final chunk follows. An empty collected list likewise frames as one empty final chunk,
-matching the streaming pump's one-piece lookahead. -/
-private def inlineCompleteChunkEvents (streamId : UInt32) (pieces : Array ByteArray)
-    (lastEmpty : Bool) : List Http.H2.Server.Event :=
-  match pieces.toList with
-  | [] => [.responseChunk streamId ByteArray.empty true]
-  | list =>
-      if lastEmpty then
-        list.map (fun piece => .responseChunk streamId piece false)
-          ++ [.responseChunk streamId ByteArray.empty true]
-      else
-        inlineFinalChunkEventsFrom streamId list
+piece in order as a non-final chunk, followed by one empty final chunk. An empty collected list
+frames as just that one empty final chunk. -/
+private def inlineCompleteChunkEvents (streamId : UInt32) (pieces : Array ByteArray) :
+    List Http.H2.Server.Event :=
+  (pieces.toList.filter (fun piece => !piece.isEmpty)).map
+      (fun piece => .responseChunk streamId piece false)
+    ++ [.responseChunk streamId ByteArray.empty true]
 
-/-- The response-chunk events for collected inline pieces that are all non-final, used when an
-overrun fallback has already sent the pieces before its held piece. -/
+/-- The response-chunk events for collected inline pieces that are all non-final, used for a
+prefetch failure or an overrun fallback after the head has started. -/
 private def inlineNonFinalChunkEvents (streamId : UInt32) (pieces : Array ByteArray) :
     List Http.H2.Server.Event :=
-  pieces.toList.map fun piece => .responseChunk streamId piece false
-
-/-- The response-chunk events for a prefetch failure: every collected piece except the held last
-piece, flagged non-final the way the streaming pump withholds its last piece. -/
-private def inlineHeldExcludedChunkEvents (streamId : UInt32) (pieces : Array ByteArray) :
-    List Http.H2.Server.Event :=
-  if pieces.isEmpty then []
-  else inlineNonFinalChunkEvents streamId (pieces.extract 0 (pieces.size - 1))
-
-/-- The response-chunk events for a prefetch failure: when the last observed piece was zero-sized,
-every collected non-empty piece precedes that withheld empty piece and is emitted non-final;
-otherwise the last collected piece is the withheld held piece and is excluded. The withheld piece
-is never emitted before the failure, matching the streaming pump's lookahead. -/
-private def inlineFailureChunkEvents (streamId : UInt32) (pieces : Array ByteArray)
-    (lastEmpty : Bool) : List Http.H2.Server.Event :=
-  if lastEmpty then
-    inlineNonFinalChunkEvents streamId pieces
-  else
-    inlineHeldExcludedChunkEvents streamId pieces
+  (pieces.toList.filter (fun piece => !piece.isEmpty)).map
+    fun piece => .responseChunk streamId piece false
 
 /-- Step one inline response or consumption event through the pure server core and perform its
 actions on the owner lane. -/
@@ -2282,14 +2235,13 @@ private async def stepInlineServerEventMachine (pc : LeanIn.Runtime.PinnedConn)
       | some error => return (nextState, some error)
       | .none => return (nextState, none)
 
-/-- Pull one inline response body source on the route's blocking pool and step its pieces through
-the pure core on the owner lane, with one-piece lookahead so the final chunk carries the last
-flag. The owner lane runs the handler and response without yielding to another connection-level
-step, so no peer reset can be processed before the response concludes. -/
+/-- Pull one inline response body source on the route's blocking pool and step each non-empty
+piece through the pure core on the owner lane immediately as a non-final chunk, then one empty
+final chunk at the source's end. The owner lane runs the handler and response without yielding to
+another connection-level step, so no peer reset can be processed before the response concludes. -/
 private async def pumpInlineBodyMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (streamId : UInt32)
-    (reader : Http.BodyReader) (state : Http.H2.Server.State)
-    (held : Option ByteArray) : InlineProgress := do
+    (reader : Http.BodyReader) (state : Http.H2.Server.State) : InlineProgress := do
   let _unused := pc
   let pulled : Except IO.Error Http.BodyRead :=
     await (LeanIn.Async.awaitOp connection.push
@@ -2300,42 +2252,37 @@ private async def pumpInlineBodyMachine (pc : LeanIn.Runtime.PinnedConn)
   | .ok (.error detail) =>
       return (.failed state (.invalidEvent detail))
   | .ok .end =>
-      let final := match held with
-        | some piece => piece
-        | .none => ByteArray.empty
       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
         await (stepInlineServerEventMachine.run pc connection state
-          (.responseChunk streamId final true))
+          (.responseChunk streamId ByteArray.empty true))
       let nextState : Http.H2.Server.State := stepped.1
       let error? : Option Http.H2.Server.ServerError := stepped.2
       match error? with
       | some error => return (.failed nextState error)
       | .none => return (.done nextState)
   | .ok (.piece piece) =>
-      match held with
-      | .none =>
-          let held := some piece
-          recurse
-      | some previous =>
+      match piece.isEmpty with
+      | Bool.true => recurse
+      | Bool.false =>
           let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
             await (stepInlineServerEventMachine.run pc connection state
-              (.responseChunk streamId previous false))
+              (.responseChunk streamId piece false))
           let nextState : Http.H2.Server.State := stepped.1
           let error? : Option Http.H2.Server.ServerError := stepped.2
           match error? with
           | some error => return (.failed nextState error)
           | .none =>
               let state := nextState
-              let held := some piece
               recurse
 
 /-- Deliver an eligible inline response on the owner lane through the bounded buffered fast path:
 one blocking-pool action opens the source and pulls it to the declared length (or early end),
 then the owner steps the response head and every collected piece through the pure core and
 performs their accumulated actions once so coalesced frame writes share one write batch. An
-overrun source first sends the head and the pieces before the oversized piece, then continues the
-streaming pump with the open reader and the oversized piece held; a prefetch failure first sends
-the head and the earlier non-held pieces, then reports the connection-level failure. -/
+overrun source first sends the head, every collected piece and the oversized piece as non-final
+chunks, then continues the streaming pump with the open reader; a prefetch failure first sends
+the head and every collected piece as non-final chunks, then reports the connection-level
+failure. -/
 private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32)
@@ -2359,11 +2306,11 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
       match error? with
       | some stepError => return (.failed nextState stepError)
       | .none => return (.failed nextState (.invalidEvent failureDetail))
-  | .ok (.complete pieces lastEmpty) =>
+  | .ok (.complete pieces) =>
       let collected : Array ByteArray := pieces
       let events : List Http.H2.Server.Event :=
         .responseHead streamId response.status response.headers false
-          :: inlineCompleteChunkEvents streamId collected lastEmpty
+          :: inlineCompleteChunkEvents streamId collected
       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
         await (performInlineEventBatchMachine.run pc connection state events)
       let nextState : Http.H2.Server.State := stepped.1
@@ -2371,12 +2318,12 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
       match error? with
       | some error => return (.failed nextState error)
       | .none => return (.done nextState)
-  | .ok (.failed detail pieces lastEmpty) =>
+  | .ok (.failed detail pieces) =>
       let failureDetail : String := detail
       let collected : Array ByteArray := pieces
       let events : List Http.H2.Server.Event :=
         .responseHead streamId response.status response.headers false
-          :: inlineFailureChunkEvents streamId collected lastEmpty
+          :: inlineNonFinalChunkEvents streamId collected
       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
         await (performInlineEventBatchMachine.run pc connection state events)
       let nextState : Http.H2.Server.State := stepped.1
@@ -2390,7 +2337,8 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
       let openReader : Http.BodyReader := reader
       let events : List Http.H2.Server.Event :=
         .responseHead streamId response.status response.headers false
-          :: inlineNonFinalChunkEvents streamId collected
+          :: (inlineNonFinalChunkEvents streamId collected
+            ++ inlineNonFinalChunkEvents streamId #[heldPiece])
       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
         await (performInlineEventBatchMachine.run pc connection state events)
       let nextState : Http.H2.Server.State := stepped.1
@@ -2399,8 +2347,7 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
       | some error => return (.failed nextState error)
       | .none =>
           let pumped : InlineProgress :=
-            await (pumpInlineBodyMachine.run pc connection streamId openReader nextState
-              (some heldPiece))
+            await (pumpInlineBodyMachine.run pc connection streamId openReader nextState)
           return pumped
 
 /-- Deliver one inline handler's response on the owner lane with the route's response policy: the
@@ -2408,13 +2355,14 @@ same status validation, HEAD/no-body/205 handling, bodyless head, response head 
 pumped on the blocking pool, and the same response head and chunk events stepped through the pure
 core as the mailbox path's delivery. A response body source that strictly attests its exact eager
 bytes within `h2InlineResponseBufferLimit` on a response carrying no `Trailer` header field takes
-the owner-lane attested path regardless of `inlineResponsePrefetch`: the response head and one
-final body chunk event are stepped through the pure core as one action batch, without opening a
-reader or hopping to the blocking pool. Otherwise only when the route's `inlineResponsePrefetch`
+the owner-lane attested path regardless of `inlineResponsePrefetch`: the response head, its
+non-final body chunk event and one empty final body chunk event are stepped through the pure core
+as one action batch, without opening a reader or hopping to the blocking pool. Otherwise only
+when the route's `inlineResponsePrefetch`
 option is `true` does a body source that does not take the attested path, with an exact declared
 length at most `h2InlineResponseBufferLimit` and no `Trailer` header field, take the bounded
-buffered fast path (one blocking-pool drain and one action batch, with an overrun continuing the
-streaming pump from the held oversized piece); every other body source — including every body
+buffered fast path (one blocking-pool drain and one action batch, with an overrun emitting the
+oversized piece as non-final and continuing the streaming pump on the open reader); every other body source — including every body
 source not taking the attested path under the default `false` — keeps the streaming pump. A
 pre-byte policy failure stays stream-local; a body-source failure after the head has started is
 connection-level. -/
@@ -2469,7 +2417,7 @@ private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
                       stageRecord connection.stage? ticket stageIndexResponseEncode
                       let events : List Http.H2.Server.Event :=
                         .responseHead streamId response.status response.headers false
-                          :: inlineCompleteChunkEvents streamId #[bytes] false
+                          :: inlineCompleteChunkEvents streamId #[bytes]
                       let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
                         await (performInlineEventBatchMachine.run pc connection state events)
                       let nextState : Http.H2.Server.State := stepped.1
@@ -2516,7 +2464,7 @@ private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
                               | .ok reader =>
                                   let pumped : InlineProgress :=
                                     await (pumpInlineBodyMachine.run pc connection streamId reader
-                                      nextState none)
+                                      nextState)
                                   match pumped with
                                   | .done finalState =>
                                       stageRecord connection.stage? ticket stageIndexWriteComplete
@@ -3004,7 +2952,7 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
           let body : ByteArray := batchBody
           let batchEvents : List Http.H2.Server.Event :=
             .responseHead streamId status headers false
-              :: inlineCompleteChunkEvents streamId #[body] false
+              :: inlineCompleteChunkEvents streamId #[body]
           let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
             await (performInlineEventBatchMachine.run pc connection state batchEvents)
           let nextState : Http.H2.Server.State := stepped.1
@@ -3303,16 +3251,18 @@ machine, writing HEADERS before opening or pulling the source and pulling to its
 With `inlineResponsePrefetch := true` under `.inline` or the inline routes, such a body source
 with an exact declared length at most `h2InlineResponseBufferLimit` and no `Trailer` header field
 is drained in one blocking-pool action and its head and body are framed in one write batch where
-flow control allows; an overrun frames the head and prefetched pieces in that batch and then
-continues the streaming pump from the held oversized piece. Head-only and bodyless responses send
+flow control allows; an overrun frames the head, the collected pieces and the oversized piece as
+non-final chunks in that batch and then continues the streaming pump on the open reader.
+Head-only and bodyless responses send
 the head with `END_STREAM` and never open the source; larger, unknown-length and trailer-bearing
 inline responses keep the streaming machine, and a moved attestation whose declared length
 disagrees with its eager bytes follows the non-attested inline path with its declared length. On
 `.mailbox` dispatch, a response body source meeting the same strict attested
 eligibility on a non-head-only final response is sent from the stream's worker to the owner lane
 as one response batch event carrying the status, headers and attested bytes, and the owner steps
-its head and one final body chunk (an empty final chunk for empty bytes) through the pure core as
-one action batch, with no reader open and no blocking-pool hop, so HEADERS/CONTINUATION and DATA
+its head, its non-final body chunk and one empty final body chunk (just the empty final chunk for
+empty bytes) through the pure core as one action batch, with no reader open and no blocking-pool
+hop, so HEADERS/CONTINUATION and DATA
 frames coalesce where flow control allows; non-attested mailbox responses keep the streaming
 machine and ignore `inlineResponsePrefetch`. The route
 is h2c only, with no admission bound; `handlerContext` is the caller's own value, `count?`,
