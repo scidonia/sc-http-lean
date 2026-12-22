@@ -1695,9 +1695,11 @@ Run every command through the flake from the repository root.
   check-owned in-process loopback HTTP/1.1 and HTTP/2 peers bound to `127.0.0.1` ephemeral ports,
   recording socket accepts and closes, request heads, headers, paths and bodies, HTTP/2 frames
   and serve scripts, with a harness clock for drain deadlines; no external process, fixture file,
-  public network, wall-clock sleep, elapsed-time assertion or private adapter state is used. Each
+  public network, wall-clock sleep, elapsed-time assertion or private adapter state is used.
+  CF26-CF29 read only the Linux process `/proc/self/stat` fields 14+15 and `/proc/self/status`
+  `VmRSS` as fixed-count segment observations; no elapsed time or throughput is asserted. Each
   row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure.
-  Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution; `CF2` HTTP/2 single
+  Its 36 rows are `CF1` multi-worker `Client` partition and owner resolution; `CF2` HTTP/2 single
   connection and stream-limit queue; `CF3` HTTP/1.1 default queue, typed `busy` and cancelled
   waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1 backpressure, body bound and stream
   laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2 flow-control backpressure and
@@ -1720,11 +1722,15 @@ Run every command through the flake from the repository root.
   buffered/stream fallback and body-source controls; `CF23-fastpath-h1-close-ordering` HTTP/1.1
   close-during-connect, close-command priority and queued-waiter FIFO controls;
   `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation, interleaving and fallback
-  controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset,
-  GOAWAY and stream-queueing controls. `CF21` and `CF23` pin the corrected HTTP/1.1
-  opening-reservation capacity accounting and close ordering at the existing public pool
-  boundary, with `CF22` as the preserved control. The existing `Pool` and `H2` surfaces and the
-  root `Http` import closure are unchanged.
+  controls; `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset,
+  GOAWAY and stream-queueing controls; `CF26-h2-handle-reuse` bounded handle-table reuse and
+  stale-token isolation; `CF27-h2-cancel-goaway-close` cancel/deadline, GOAWAY/connection-loss
+  and close lifecycle controls; `CF28-h2-handle-release` open-failure, policy retry/redirect
+  supersession and upload/duplex/subscription release controls; and `CF29-h2-long-run`
+  fixed-count segmented steady-state CPU/RSS regression over buffered and `openStream` paths.
+  `CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity accounting and close
+  ordering at the existing public pool boundary, with `CF22` as the preserved control. The
+  existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '
@@ -2890,7 +2896,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   scaling construction and tables, ratio unit/construction cells, paired options, limits,
   cadence, and focused structural-contract facts, and the client fast-path implementation and
   paired measurements section before Reproducing with its host/toolchain/revision/raw-path/
-  command facts, implemented fast paths and fallbacks, 32-row ClientFacadeContract and
+  command facts, implemented fast paths and fallbacks, 36-row ClientFacadeContract and
   CV/CSP/std/shape contract preservation, HTTP/1.1 behavior correction, native and canonical
   paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and
   cadence facts, and the final v0.26.0 workstation development-loop verification section before

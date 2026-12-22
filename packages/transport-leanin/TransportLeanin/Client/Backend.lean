@@ -160,8 +160,8 @@ def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
   | .h2 conn _ =>
       match ← H2Connection.openStream conn request kind limit with
       | .error err => pure (.error (.stream (.transport err)))
-      | .ok handleId =>
-          pure (.ok (.h2 conn handleId kind limit))
+      | .ok handle =>
+          pure (.ok (.h2 conn handle kind limit))
   | .h1 pool _ =>
       match kind with
       | .awaitOnly =>
