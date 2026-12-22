@@ -1319,6 +1319,346 @@ def checkBounds : IO Bool := do
     #[.fail (.wire (.headTooLarge 64))] (.failed (.wire (.headTooLarge 64)))
   pure (a && b && c && d && e && f && g && h && i && j && k)
 
+/-! ## Response-head parser parity and precedence -/
+
+/-- Compare two `Except WireError α` results, reporting an error/value shape mismatch rather than
+failing a `BEq` comparison silently. -/
+def checkExceptWire {α : Type} [BEq α] [Repr α] (label : String)
+    (expected actual : Except WireError α) : IO Bool :=
+  match expected, actual with
+  | .error e, .error a => checkEq (label ++ ": error constructor and payload") e a
+  | .ok v, .ok a => checkEq (label ++ ": parsed value") v a
+  | .error e, .ok _ => do
+      reportFailure label s!"expected error {repr e}, got a parsed value"
+      pure false
+  | .ok v, .error e => do
+      reportFailure label s!"expected {repr v}, got error {repr e}"
+      pure false
+
+def checkParseResponseHead (label : String) (limits : Limits) (input : ByteArray)
+    (expectedHead : ResponseHead) (expectedRest : ByteArray) : IO Bool :=
+  match parseResponseHead limits input with
+  | .ok (head, rest) => do
+      let a ← checkEq (label ++ ": parsed head") expectedHead head
+      let b ← checkEqBytes (label ++ ": exact remainder") expectedRest rest
+      pure (a && b)
+  | .error e => do
+      reportFailure label s!"expected a parsed head, got error {repr e}"
+      pure false
+
+def checkParseResponseHeadError (label : String) (limits : Limits) (input : ByteArray)
+    (expected : WireError) : IO Bool :=
+  match parseResponseHead limits input with
+  | .error e => checkEq (label ++ ": error constructor and payload") expected e
+  | .ok _ => do
+      reportFailure label s!"expected error {repr expected}, got a parsed head"
+      pure false
+
+def checkParseHeadBlock (label : String) (limits : Limits) (block : ByteArray)
+    (expectedHead : ResponseHead) : IO Bool :=
+  match parseHeadBlock limits block with
+  | .ok head => checkEq (label ++ ": parsed head") expectedHead head
+  | .error e => do
+      reportFailure label s!"expected a parsed head, got error {repr e}"
+      pure false
+
+def checkParseHeadBlockError (label : String) (limits : Limits) (block : ByteArray)
+    (expected : WireError) : IO Bool :=
+  match parseHeadBlock limits block with
+  | .error e => checkEq (label ++ ": error constructor and payload") expected e
+  | .ok _ => do
+      reportFailure label s!"expected error {repr expected}, got a parsed head"
+      pure false
+
+def checkScanComplete (label : String) (limits : Limits) (bytes : ByteArray)
+    (expectedHead : ResponseHead) (expectedRest : ByteArray) : IO Bool :=
+  match scanHead limits bytes with
+  | .ok (.complete head rest) => do
+      let a ← checkEq (label ++ ": parsed head") expectedHead head
+      let b ← checkEqBytes (label ++ ": exact remainder") expectedRest rest
+      pure (a && b)
+  | .ok (.incomplete retained) => do
+      reportFailure label
+        s!"expected a complete head, got an incomplete head retaining {describeBytes retained}"
+      pure false
+  | .error e => do
+      reportFailure label s!"expected a complete head, got error {repr e}"
+      pure false
+
+def checkScanIncomplete (label : String) (limits : Limits) (bytes : ByteArray)
+    (expectedRetained : ByteArray) : IO Bool :=
+  match scanHead limits bytes with
+  | .ok (.incomplete retained) =>
+      checkEqBytes (label ++ ": exact retained bytes") expectedRetained retained
+  | .ok (.complete _ _) => do
+      reportFailure label "expected an incomplete head, got a complete head"
+      pure false
+  | .error e => do
+      reportFailure label s!"expected an incomplete head, got error {repr e}"
+      pure false
+
+def checkScanError (label : String) (limits : Limits) (bytes : ByteArray)
+    (expected : WireError) : IO Bool :=
+  match scanHead limits bytes with
+  | .error e => checkEq (label ++ ": error constructor and payload") expected e
+  | .ok _ => do
+      reportFailure label s!"expected error {repr expected}, got a head progress result"
+      pure false
+
+/-- Parser-focused parity and precedence checks over public `Http.Wire` entry points. -/
+def checkParserParity : IO Bool := do
+  let mut ok := true
+  let ctrl := String.singleton (Char.ofNat 1)
+
+  -- Interim heads and 101 at the parser boundary: `scanHead`/`parseResponseHead` parse one head
+  -- and do not skip interim heads or apply framing policy; `parseHeadBlock` parses 101 too.
+  let some interimHead ← expectResponse "interim 103 head" 103 #[("Link", "</style.css>")]
+    | pure false
+  let interimBytes := utf8 "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n"
+  let finalBytes := utf8 "HTTP/1.1 200 OK\r\n\r\n"
+  ok := (← checkParseResponseHead "parseResponseHead returns the 103 interim head with exact remainder"
+    defaultLimits (interimBytes ++ finalBytes) interimHead finalBytes) && ok
+  ok := (← checkScanComplete "scanHead returns the 103 head complete with exact remainder"
+    defaultLimits (interimBytes ++ finalBytes) interimHead finalBytes) && ok
+  let some continueHead ← expectResponse "interim 100 head" 100 #[]
+    | pure false
+  ok := (← checkParseResponseHead "parseResponseHead returns the 100 interim head"
+    defaultLimits (utf8 "HTTP/1.1 100 Continue\r\n\r\n") continueHead ByteArray.empty) && ok
+  let some switchHead ← expectResponse "switch 101 head" 101
+      #[("Upgrade", "websocket"), ("Connection", "Upgrade")]
+    | pure false
+  let switchBytes := utf8 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+  ok := (← checkScanComplete "scanHead parses 101 as a complete head (framing refusal is elsewhere)"
+    defaultLimits switchBytes switchHead ByteArray.empty) && ok
+  ok := (← checkParseResponseHead "parseResponseHead returns the 101 head and exact prefetched remainder"
+    defaultLimits (switchBytes ++ switchPrefix) switchHead switchPrefix) && ok
+  ok := (← checkParseHeadBlock "parseHeadBlock parses a 101 head"
+    defaultLimits switchBytes switchHead) && ok
+
+  -- Error precedence: size cap, then bare LF, then field-count cap, then status, then fields.
+  let oneFieldLimits : Limits := { defaultLimits with maxHeaderFields := 1 }
+  let zeroFieldLimits : Limits := { defaultLimits with maxHeaderFields := 0 }
+  ok := (← checkParseResponseHeadError "tooManyHeaderFields precedes malformed status"
+    oneFieldLimits (utf8 "BAD\r\nA: b\r\nC: d\r\n\r\n") (.tooManyHeaderFields 1)) && ok
+  ok := (← checkParseHeadBlockError "tooManyHeaderFields precedes field syntax errors"
+    oneFieldLimits (utf8 "HTTP/1.1 200 OK\r\nBad\r\nB: 2\r\n\r\n") (.tooManyHeaderFields 1)) && ok
+  ok := (← checkParseHeadBlockError "malformed status still wins after field count is allowed"
+    oneFieldLimits (utf8 "BAD\r\nA: b\r\n\r\n")
+      (.malformedStatusLine s!"the status line has no version separator: {reprStr "BAD"}")) && ok
+  let tinyLimits : Limits := { defaultLimits with maxHeadBytes := 10 }
+  let tinyBareLfComplete := utf8 "HTTP/1.1 200 OK\nX: y\r\n\r\n"
+  ok := (← checkScanError "headTooLarge precedes bareLf in a complete head"
+    tinyLimits tinyBareLfComplete (.headTooLarge 10)) && ok
+  ok := (← checkParseResponseHeadError "parseResponseHead headTooLarge precedes bareLf"
+    tinyLimits tinyBareLfComplete (.headTooLarge 10)) && ok
+  let fiveLimits : Limits := { defaultLimits with maxHeadBytes := 5 }
+  ok := (← checkScanError "headTooLarge precedes bareLf in an incomplete head"
+    fiveLimits (utf8 "HTTP/1.1 200 OK\n") (.headTooLarge 5)) && ok
+  ok := (← checkScanError "bareLf precedes malformed status in a complete head"
+    defaultLimits (utf8 "BAD\nX: y\r\n\r\n") .bareLf) && ok
+  ok := (← checkParseResponseHeadError "parseResponseHead bareLf precedes malformed status"
+    defaultLimits (utf8 "BAD\nX: y\r\n\r\n") .bareLf) && ok
+
+  -- Status-line parse order and payloads.
+  ok := (← checkExceptWire "parseStatusLine no version separator"
+    (.error (.malformedStatusLine s!"the status line has no version separator: {reprStr "X"}"))
+    (parseStatusLine "X")) && ok
+  ok := (← checkExceptWire "parseStatusLine missing separator after status code"
+    (.error (.malformedStatusLine "the status line has no separator after the status code"))
+    (parseStatusLine "HTTP/1.1 200")) && ok
+  ok := (← checkExceptWire "parseStatusLine short status code beats missing separator"
+    (.error (.invalidStatusCode "20")) (parseStatusLine "HTTP/1.1 20")) && ok
+  ok := (← checkExceptWire "parseStatusLine short status code before separator"
+    (.error (.invalidStatusCode "20")) (parseStatusLine "HTTP/1.1 20 ")) && ok
+  ok := (← checkExceptWire "parseStatusLine four-digit status code"
+    (.error (.invalidStatusCode "1000")) (parseStatusLine "HTTP/1.1 1000 OK")) && ok
+  ok := (← checkExceptWire "parseStatusLine non-decimal status code"
+    (.error (.invalidStatusCode "2a0")) (parseStatusLine "HTTP/1.1 2a0 OK")) && ok
+  ok := (← checkExceptWire "parseStatusLine status range before missing separator"
+    (.error (.statusOutOfRange 99)) (parseStatusLine "HTTP/1.1 099")) && ok
+  ok := (← checkExceptWire "parseStatusLine status 999 is in range before missing separator"
+    (.error (.malformedStatusLine "the status line has no separator after the status code"))
+    (parseStatusLine "HTTP/1.1 999")) && ok
+  ok := (← checkExceptWire "parseStatusLine status zero is out of range"
+    (.error (.statusOutOfRange 0)) (parseStatusLine "HTTP/1.1 000 OK")) && ok
+  ok := (← checkExceptWire "parseStatusLine invalid version token"
+    (.error (.invalidVersion "HTTP/x")) (parseStatusLine "HTTP/x 200 OK")) && ok
+  let reasonLine := "HTTP/1.1 200 OK" ++ ctrl
+  ok := (← checkExceptWire "parseStatusLine reason phrase control byte"
+    (.error (.malformedStatusLine
+      s!"the reason phrase carries a control character: {reprStr reasonLine}"))
+    (parseStatusLine reasonLine)) && ok
+  ok := (← checkExceptWire "parseStatusLine HTTP/1.1 version and status"
+    (.ok (Version.http11, { code := 200 })) (parseStatusLine "HTTP/1.1 200 OK")) && ok
+  ok := (← checkExceptWire "parseStatusLine HTTP/1.0 version"
+    (.ok ({ major := 1, minor := some 0 }, { code := 404 }))
+    (parseStatusLine "HTTP/1.0 404 Not Found")) && ok
+  ok := (← checkExceptWire "parseStatusLine textual HTTP/2 version"
+    (.ok ({ major := 2, minor := none }, { code := 204 }))
+    (parseStatusLine "HTTP/2 204 No Content")) && ok
+  ok := (← checkParseHeadBlockError "status-line version bytes not UTF-8"
+    defaultLimits (utf8 "HTTP/" ++ ByteArray.mk #[0xFF] ++ utf8 " 200 OK\r\n\r\n")
+    (.malformedStatusLine "the status-line version token is not UTF-8")) && ok
+
+  -- Structural head errors.
+  ok := (← checkParseHeadBlockError "parseHeadBlock shorter than CRLFCRLF"
+    defaultLimits (utf8 "\r\n")
+    (.malformedHead "a response head is shorter than its terminating CRLFCRLF")) && ok
+  ok := (← checkParseHeadBlockError "parseHeadBlock missing terminating CRLFCRLF"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\n")
+    (.malformedHead "a response head does not end with CRLFCRLF")) && ok
+
+  -- Field-line parse order and payloads.
+  ok := (← checkExceptWire "parseHeaderLine empty line"
+    (.error (.malformedFieldLine "an empty line inside the response head"))
+    (parseHeaderLine "")) && ok
+  ok := (← checkExceptWire "parseHeaderLine obs-fold before missing colon"
+    (.error .obsFold) (parseHeaderLine " folded")) && ok
+  ok := (← checkExceptWire "parseHeaderLine missing colon"
+    (.error (.malformedFieldLine s!"a field line has no colon: {reprStr "NoColon"}"))
+    (parseHeaderLine "NoColon")) && ok
+  ok := (← checkExceptWire "parseHeaderLine empty name"
+    (.error (.malformedFieldLine s!"a field line has an empty name: {reprStr ": value"}"))
+    (parseHeaderLine ": value")) && ok
+  ok := (← checkExceptWire "parseHeaderLine non-token name before value control"
+    (.error (.malformedFieldLine s!"a field name is not a token: {reprStr "Bad Name"}"))
+    (parseHeaderLine ("Bad Name: " ++ ctrl))) && ok
+  let controlLine := "X: a" ++ ctrl ++ "b"
+  ok := (← checkExceptWire "parseHeaderLine control in value"
+    (.error (.malformedFieldLine
+      s!"a field value carries a control character: {reprStr controlLine}"))
+    (parseHeaderLine controlLine)) && ok
+  ok := (← checkParseHeadBlockError "first malformed field line wins over later folded line"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nBad\r\n Fold\r\n\r\n")
+    (.malformedFieldLine s!"a field line has no colon: {reprStr "Bad"}")) && ok
+  ok := (← checkParseHeadBlockError "later obs-fold field line is refused"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX: y\r\n folded\r\n\r\n") .obsFold) && ok
+  ok := (← checkParseHeadBlockError "malformed status wins over malformed field line"
+    defaultLimits (utf8 "BAD\r\nX: " ++ ByteArray.mk #[0x01] ++ utf8 "\r\n\r\n")
+    (.malformedStatusLine s!"the status line has no version separator: {reprStr "BAD"}")) && ok
+  ok := (← checkParseHeadBlockError "non-UTF-8 field name diagnostic uses decimal octets"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX" ++ ByteArray.mk #[0xFF] ++ utf8 ": v\r\n\r\n")
+    (.malformedFieldLine s!"a field name is not a token: {reprStr "88 255"}")) && ok
+
+  -- Bare LF, CR-only input, incomplete heads, and exact retained/remainder bytes.
+  ok := (← checkScanError "scanHead bareLf in an incomplete input"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\n") .bareLf) && ok
+  ok := (← checkScanError "scanHead bareLf in a complete head"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\nX: y\r\n\r\n") .bareLf) && ok
+  let crOnly := utf8 "HTTP/1.1 200 OK\rX: y\r\r"
+  ok := (← checkScanIncomplete "CR-only bytes without LF remain an incomplete head"
+    defaultLimits crOnly crOnly) && ok
+  ok := (← checkParseResponseHeadError "parseResponseHead CR-only bytes are headIncomplete"
+    defaultLimits crOnly .headIncomplete) && ok
+  let incompleteHead := utf8 "HTTP/1.1 200 OK\r\nX: y"
+  ok := (← checkScanIncomplete "incomplete head retains exact bytes"
+    defaultLimits incompleteHead incompleteHead) && ok
+  ok := (← checkParseResponseHeadError "parseResponseHead reports an incomplete head"
+    defaultLimits incompleteHead .headIncomplete) && ok
+  ok := (← checkParseHeadBlockError "bare CR inside a field line is a control octet"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX: y\rZ: w\r\n\r\n")
+    (.malformedFieldLine
+      s!"a field value carries a control character: {reprStr ("X: y\rZ: w")}")) && ok
+  let headPrefix := utf8 "HTTP/1.1 200 OK\r\nContent-"
+  match Decoder.step defaultLimits DecoderState.initial headPrefix with
+  | .needMore next =>
+      ok := (← checkEqBytes "decoder step on an incomplete head retains exact prefix bytes"
+        headPrefix next.retainedHead) && ok
+  | _ => do
+      reportFailure "decoder incomplete-head retention"
+        "expected .needMore for a prefix with no terminating CRLFCRLF"
+      ok := false
+
+  -- Header limits at their exact boundaries.
+  let fieldlessHead := utf8 "HTTP/1.1 200 OK\r\n\r\n"
+  let some fieldlessParsed ← expectResponse "fieldless head" 200 #[]
+    | pure false
+  ok := (← checkParseResponseHead "maxHeadBytes equal to head size accepts the complete head"
+    { defaultLimits with maxHeadBytes := fieldlessHead.size }
+    fieldlessHead fieldlessParsed ByteArray.empty) && ok
+  ok := (← checkParseResponseHeadError "maxHeadBytes one below head size refuses the head"
+    { defaultLimits with maxHeadBytes := fieldlessHead.size - 1 }
+    fieldlessHead (.headTooLarge (fieldlessHead.size - 1))) && ok
+  let suffix := utf8 "tail"
+  ok := (← checkParseResponseHead "maxHeadBytes bounds the head, not the bytes after it"
+    { defaultLimits with maxHeadBytes := fieldlessHead.size }
+    (fieldlessHead ++ suffix) fieldlessParsed suffix) && ok
+  let incompleteWithin := utf8 "HTTP/1.1 200 OK\r\nX: a"
+  ok := (← checkScanIncomplete "maxHeadBytes equal to an incomplete input retains it"
+    { defaultLimits with maxHeadBytes := incompleteWithin.size }
+    incompleteWithin incompleteWithin) && ok
+  ok := (← checkScanError "maxHeadBytes one below an incomplete input refuses it"
+    { defaultLimits with maxHeadBytes := incompleteWithin.size - 1 }
+    incompleteWithin (.headTooLarge (incompleteWithin.size - 1))) && ok
+  let oneFieldHead := utf8 "HTTP/1.1 200 OK\r\nX: y\r\n\r\n"
+  let some oneFieldParsed ← expectResponse "one-field head" 200 #[("X", "y")]
+    | pure false
+  ok := (← checkParseResponseHead "maxHeaderFields zero accepts a fieldless head"
+    zeroFieldLimits fieldlessHead fieldlessParsed ByteArray.empty) && ok
+  ok := (← checkParseResponseHeadError "maxHeaderFields zero refuses one field"
+    zeroFieldLimits oneFieldHead (.tooManyHeaderFields 0)) && ok
+  ok := (← checkParseResponseHead "maxHeaderFields one accepts one field"
+    oneFieldLimits oneFieldHead oneFieldParsed ByteArray.empty) && ok
+  ok := (← checkParseResponseHeadError "maxHeaderFields one refuses two fields"
+    oneFieldLimits (utf8 "HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n")
+    (.tooManyHeaderFields 1)) && ok
+
+  -- Obs-text carrier, ASCII values, trimming, and obs-fold refusal through head parsing.
+  let raw80 := String.singleton (Char.ofNat 0x80)
+  let some raw80Head ← expectResponse "raw 0x80 header" 200 #[("X-Raw", raw80)]
+    | pure false
+  let raw80Input := utf8 "HTTP/1.1 200 OK\r\nX-Raw: " ++ ByteArray.mk #[0x80] ++ utf8 "\r\n\r\n"
+  ok := (← checkParseResponseHead "raw obs-text octet 0x80 stays U+0080 in the header value"
+    defaultLimits raw80Input raw80Head ByteArray.empty) && ok
+  let utf8Carrier := String.ofList [Char.ofNat 0xC3, Char.ofNat 0xA9]
+  let some utf8Head ← expectResponse "raw UTF-8 bytes header" 200 #[("X-Utf8", utf8Carrier)]
+    | pure false
+  let utf8Input := utf8 "HTTP/1.1 200 OK\r\nX-Utf8: " ++ ByteArray.mk #[0xC3, 0xA9] ++ utf8 "\r\n\r\n"
+  ok := (← checkParseResponseHead "obs-text bytes stay one carrier character per octet"
+    defaultLimits utf8Input utf8Head ByteArray.empty) && ok
+  let some trimmedHead ← expectResponse "trimmed header" 200 #[("X-Trim", "value")]
+    | pure false
+  ok := (← checkParseResponseHead "field value trims SP and HTAB at both edges"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX-Trim: \t  value \t \r\n\r\n")
+    trimmedHead ByteArray.empty) && ok
+  let some emptyValueHead ← expectResponse "whitespace-only value header" 200 #[("X-Ws", "")]
+    | pure false
+  ok := (← checkParseResponseHead "whitespace-only field value trims to empty"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX-Ws: \t \r\n\r\n")
+    emptyValueHead ByteArray.empty) && ok
+  let edgeLine := "X-Bad: \t" ++ ctrl ++ " "
+  ok := (← checkParseResponseHeadError "control octet at a value edge is not trimmed away"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\n" ++ utf8 edgeLine ++ utf8 "\r\n\r\n")
+    (.malformedFieldLine
+      s!"a field value carries a control character: {reprStr edgeLine}")) && ok
+
+  -- parseResponseHead remainder/parity and parseStatusLine/parseHeaderLine parity.
+  let some simpleHead ← expectResponse "simple parity head" 200 #[("X-Test", "value")]
+    | pure false
+  let bodySuffix := ByteArray.mk #[0x00, 0x80, 0xFF]
+  ok := (← checkParseResponseHead "parseResponseHead returns exact non-UTF-8 remainder"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX-Test: value\r\n\r\n" ++ bodySuffix)
+    simpleHead bodySuffix) && ok
+  ok := (← checkParseHeadBlock "parseHeadBlock equals parseResponseHead's head"
+    defaultLimits (utf8 "HTTP/1.1 200 OK\r\nX-Test: value\r\n\r\n") simpleHead) && ok
+  let statusBlock := utf8 "HTTP/1.1 200 OK\r\nX-Test: value\r\n\r\n"
+  match parseHeadBlock defaultLimits statusBlock, parseStatusLine "HTTP/1.1 200 OK",
+      parseHeaderLine "X-Test: value" with
+  | .ok head, statusResult, headerResult =>
+      ok := (← checkExceptWire "parseStatusLine matches parseHeadBlock's status line"
+        (.ok (head.version, head.status)) statusResult) && ok
+      match head.headers.toList with
+      | header :: _ =>
+          ok := (← checkExceptWire "parseHeaderLine matches parseHeadBlock's field line"
+            (.ok header) headerResult) && ok
+      | [] => do
+          reportFailure "parseHeaderLine parity" "parseHeadBlock returned no headers"
+          ok := false
+  | .error e, _, _ => do
+      reportFailure "parser parity fixture" s!"parseHeadBlock refused the fixture: {repr e}"
+      ok := false
+  pure ok
+
 end EngineCheck
 
 open EngineCheck
@@ -1541,6 +1881,7 @@ def main : IO Unit := do
   allOk := (← checkPostCompletionAbsorption) && allOk
   allOk := (← checkBounds) && allOk
   allOk := (← checkRequestHeadAccessors) && allOk
+  allOk := (← checkParserParity) && allOk
   if allOk then
     IO.println "engine check: all assertions passed"
   else
