@@ -1480,7 +1480,7 @@ counts.
     {
       "id": "L315",
       "title": "Follow-up: pin LeanIn release containing #315 and remove P2 Pinned.finally teardown workaround",
-      "outcome": "After v0.27.0/V, when LeanIn publishes a release containing the #315 fix for Pinned.finally teardown under owner-executor stop, pins that release across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopts the upstream fix in P2's streaming teardown and removes the inline PinnedConn.awaitLeaf workaround; re-runs stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; updates current-pin docs/comments/shapes preserving historical rows. Non-gating follow-up: V does not depend on L315; if 0.31.0 ships before V with a patch-shaped #315 fix, conductor may pull L315 into V scope by amendment.",
+      "outcome": "After v0.27.0/V, pin LeanIn v0.31.0 (tag v0.31.0 on merge 3eac1a15a77ece901ddb66cbfc07e9f195114cba, release b155f95; carries #315 Pinned.finally owner-stop teardown fix plus #308 generic pollable fd/IoSource) across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopt the upstream #315 fix in P2's streaming teardown and remove the inline PinnedConn.awaitLeaf workaround; re-run stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; update current-pin docs/comments/shapes preserving historical rows. Non-gating follow-up: V does not depend on L315; if v0.31.0 adoption stays cheap after P2, conductor may pull L315 into V scope by amendment.",
       "dependsOn": [
         "P2",
         "V"
@@ -1512,9 +1512,9 @@ counts.
       "profile": "Standard",
       "workflow": "build-first",
       "overlap": "advisory",
-      "overlapNote": "After P2 and V; not a V dependency. Do not dispatch until the LeanIn release carrying #315 is published (or conductor amends V to include it); preserve historical docs/shapes and remove only the P2 workaround once upstream #315 fix is verified.",
+      "overlapNote": "After P2 and V; not a V dependency. v0.31.0 is published (tag 3eac1a15, release b155f95); conductor may amend V to pull L315 in before V if adoption stays cheap, otherwise dispatch after V; preserve historical docs/shapes and remove only the P2 workaround once upstream #315 is verified.",
       "evidence": [
-        "LeanIn release carrying #315 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix",
+        "LeanIn v0.31.0 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix (#315, SC7 red-base/green-fix)",
         "standard full gate, #217/idle-EOF, pin/shape/doc/treefmt checks green on final bytes"
       ],
       "commit": "deps: pin LeanIn release with #315 and remove P2 Pinned.finally workaround"
