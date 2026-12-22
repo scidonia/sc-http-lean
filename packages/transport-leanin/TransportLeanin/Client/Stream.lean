@@ -10,7 +10,9 @@
   A handle either wraps a raw HTTP/1.1 lease or HTTP/2 stream, or a policy driver that applies
   the shared profile/signer per attempt and hop, retry policy (idempotence and signer
   `allowRetry`), redirect policy, `followRedirects` and body bound over replacement raw
-  handles. All driver state stays on the owner lane.
+  handles. All driver state stays on the owner lane. An HTTP/2 `.streaming` handle maps
+  `next?` onto `H2Connection.nextEvent`, delivering the response head, DATA pieces, optional
+  trailers and end in order, and `await` returns the terminal `Response` with its trailers.
 -/
 import Http.Session
 import Http.Session.Transport
@@ -187,7 +189,19 @@ private def rawNext? (binding : OwnerBinding) (backend : RawHandleBackend) :
           | .ok (some bytes) => pure (.ok (some (.message bytes)))
           | .error err => pure (.error (.stream (.transport err)))
       | .streaming =>
-          pure (.error (.refusal (.unsupportedKind .streaming)))
+          match ← H2Connection.nextEvent conn handle with
+          | .ok none => pure (.ok none)
+          | .ok (some event) => pure (.ok (some event))
+          | .error err =>
+              match err with
+              | .transport te =>
+                  if te.isCancelled then
+                    pure (.error (.stream .cancelled))
+                  else if te.isDeadlineExpired then
+                    pure (.error (.stream .deadline))
+                  else
+                    pure (.error (.stream (.transport err)))
+              | _ => pure (.error (.stream (.transport err)))
 
 private def rawAwait (binding : OwnerBinding) (backend : RawHandleBackend) :
     LeanIn.Task.Async
@@ -600,8 +614,9 @@ def next? (handle : StreamHandle) :
       | .policy pb => Internal.policyNext? impl.binding pb
 
 /-- Wait for the stream's terminal response, draining its body under the handle's body bound
-(and applying retry/redirect/signer policy for a policy-backed handle). Owner-checked before
-touching the stream. -/
+(and applying retry/redirect/signer policy for a policy-backed handle). The returned `Response`
+carries the trailers assembled from trailing fields, if any. Owner-checked before touching the
+stream. -/
 def await (handle : StreamHandle) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) Response) := do

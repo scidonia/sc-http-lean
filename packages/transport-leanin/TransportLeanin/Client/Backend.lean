@@ -149,9 +149,10 @@ def Backend.runBuffered (binding : OwnerBinding) (backend : Backend)
               let _ ← H1Pool.release pool lease reusable
               pure (.ok response)
 
-/-- Open one raw stream of `kind` over the backend. HTTP/2 serves await-only, duplex and
-subscription streams and refuses `.streaming` typed until its incremental path is wired; HTTP/1.1
-serves await-only and refuses the other kinds typed before any pool work. -/
+/-- Open one raw stream of `kind` over the backend. HTTP/2 serves await-only, duplex,
+subscription and streaming streams; streaming emits the final response head before body DATA,
+then DATA pieces, optional trailers and end through `StreamHandle.next?`. HTTP/1.1 serves
+await-only and refuses the other kinds typed before any pool work. -/
 def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
     (controls : IO TransportLeanin.Controls) (request : Request)
     (kind : Http.Session.StreamKind) (limit : Nat) :
@@ -159,13 +160,10 @@ def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
       (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
   match backend with
   | .h2 conn _ =>
-      match kind with
-      | .streaming => pure (.error (.refusal (.unsupportedKind .streaming)))
-      | _ =>
-        match ← H2Connection.openStream conn request kind limit with
-        | .error err => pure (.error (.stream (.transport err)))
-        | .ok handle =>
-            pure (.ok (.h2 conn handle kind limit))
+      match ← H2Connection.openStream conn request kind limit with
+      | .error err => pure (.error (.stream (.transport err)))
+      | .ok handle =>
+          pure (.ok (.h2 conn handle kind limit))
   | .h1 pool _ =>
       match kind with
       | .awaitOnly =>
