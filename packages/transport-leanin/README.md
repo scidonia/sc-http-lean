@@ -353,12 +353,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.29.3"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.30.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.29.3` release (`e83aa820b12af55dc103430cdbb37ba3b8d097ae`), which contains
+check executable needs. LeanIn is the `v0.30.0` release (`6d07ef3f43296b257f7798846d05a051069c976c`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -433,6 +433,37 @@ and outbound reader machines) gain the eager path without source change when rou
 the default empty controls; deadline- or stop-controlled routes use the typed fallback. Carried
 v0.29.2 fixes are unchanged; no production source adaptation is needed and no HTTP feature is
 adopted.
+
+The `v0.30.0` release from `v0.29.3` carries #303, #304, #305 and #298, with carried v0.29.3
+#300 unchanged. #303 adds owner-lane non-blocking readiness and select: `PinnedConn.readEvent`
+(`Task.EAsync LeanIn.Net.Error PinnedConnEvent` with `.readable bytes`/`.peerClose`/
+`.peerReset`), sticky `PinnedConn.state`/`PinnedConnState` (`closed`, `writeShutdown`,
+`peerClosed`, `peerReset`), and successful `PinnedConn.shutdown` recording the sticky
+`PinnedConnState.writeShutdown` field. #304 adds public Pinned owner-lane client streaming:
+`Pinned.liftIO`, `Pinned.awaitTask` (the verified public name; no `Pending.awaitTask`
+exists), `PinnedClient.openSession`, and `PinnedBodySource`/`ClientSession`/`StreamHandle`
+with one active stream per session, one-chunk pump and backpressure. #305 adds per-carrier
+client actor/session ownership and chosen-worker stream jobs through `WorkerBinding`,
+`OwnerSession` and `StreamJobOwner`. #298 adds the bounded native `LeanIn.Runtime.StreamJob`
+queue over `c/stream_job.c` (fixed positive capacity of accepted-but-unsettled items,
+borrowed/owned push, FIFO batches, settle-released backpressure, strict owner-route
+single-waiter wakes, idempotent close/cancel/destroy). Limits and residuals: no
+wall-time/throughput/ratio/latency threshold or timing claim, and no C/weak-memory/
+linearizability/zero-copy/async-borrowed-write proof claim; accepted concurrent native
+operations are non-recallable; the `StreamMailbox` per-job ticket/waiter-list path remains
+the unchanged explicit fallback and its targeted-wake residual is deferred on #298; #302
+remains next-minor work after remeasurement; generic pollable fd/IoSource #308 and FUSE
+primitives remain separate future/0.31.0 work (FUSE adapter-side); #311 BlockingPool
+cooperative cancellation remains a later general candidate; #309/#310/#312/#313 closed with
+no separate LeanIn work requested; the carried #300 eager no-controls receive/settlement
+fast path and its documented fallback and retained costs are unchanged. Existing
+`PinnedConn.shutdown` call sites in `Client/H2Connection.lean` record the sticky
+`writeShutdown` flag on success without source change, and no new API has a downstream
+production call site. No production source adaptation is needed and no HTTP route or
+feature is adopted; the standard full gate, focused contracts, upstream v0.30.0
+readiness/streaming/queue/ownership contracts, and #217 probes are recorded in
+`docs/PERFORMANCE.md` under **Recorded LeanIn v0.30.0 pin adoption and runtime
+verification**.
 
 ## API
 
@@ -603,7 +634,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.29.3` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.30.0` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
