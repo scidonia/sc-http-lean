@@ -532,6 +532,20 @@ counts.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "record LeanIn v0.29.3 release and landed #300 contents",
+      "changes": [
+        {
+          "item": "L300",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Prerequisite: LeanIn v0.29.3 publishes patch-class #300 adding the no-controls owner-lane eager receive/settlement fast path (removing per-request OwnerStop/Leaf.watchCancel/Task.Cancel.new/ProcessWaits.register/pinnedTaken with typed stop/deadline/cancel/close fallback; no public API/semantic change unless escalated). Pins v0.29.3 across all LeanIn surfaces with rev read-back and unchanged sc_tls; audits direct recvWithPinned and compiled route.awaitOp paths and records retained #298 residuals; updates current-pin docs/comments/shapes preserving historical rows; runs focused lock/stop/cancel contracts, standard full gate, and #217/idle-peer EOF checks. If the accepted shape requires a public API/semantic change, stops and updates the roadmap to target the next release.",
+          "to": "LeanIn v0.29.3 is published (tag `v0.29.3` on merge `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, release commit `8af4528`, PR #301) carrying patch-class #300: no-controls owner-lane eager receive/settlement fast path on direct PinnedConn recv/recvWith?/recvAsync and the narrow internal compiled pinned-body route.awaitOp receive shape; removes per-request OwnerStop/Leaf.watchCancel/Task.Cancel.new/ProcessWaits.register/pinnedTaken on the eager path with typed stop/deadline/cancel/close fallback and no public API/signature/awaitability/typed-outcome/stop-semantics change; carries upstream callgrind P300 slopes zero on eager modes. Pins v0.29.3 across all LeanIn surfaces with rev read-back and unchanged sc_tls; audits direct recvWithPinned and compiled route.awaitOp paths and records retained #298 residuals; updates current-pin docs/comments/shapes preserving historical rows; runs focused lock/stop/cancel contracts, standard full gate, and #217/idle-peer EOF checks."
+        }
+      ]
     }
   ],
   "collector": "dag/v027-next",
@@ -961,7 +975,7 @@ counts.
     {
       "id": "L300",
       "title": "Wait for and pin LeanIn v0.29.3 no-controls owner-lane receive/settlement patch",
-      "outcome": "Prerequisite: LeanIn v0.29.3 publishes patch-class #300 adding the no-controls owner-lane eager receive/settlement fast path (removing per-request OwnerStop/Leaf.watchCancel/Task.Cancel.new/ProcessWaits.register/pinnedTaken with typed stop/deadline/cancel/close fallback; no public API/semantic change unless escalated). Pins v0.29.3 across all LeanIn surfaces with rev read-back and unchanged sc_tls; audits direct recvWithPinned and compiled route.awaitOp paths and records retained #298 residuals; updates current-pin docs/comments/shapes preserving historical rows; runs focused lock/stop/cancel contracts, standard full gate, and #217/idle-peer EOF checks. If the accepted shape requires a public API/semantic change, stops and updates the roadmap to target the next release.",
+      "outcome": "LeanIn v0.29.3 is published (tag `v0.29.3` on merge `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, release commit `8af4528`, PR #301) carrying patch-class #300: no-controls owner-lane eager receive/settlement fast path on direct PinnedConn recv/recvWith?/recvAsync and the narrow internal compiled pinned-body route.awaitOp receive shape; removes per-request OwnerStop/Leaf.watchCancel/Task.Cancel.new/ProcessWaits.register/pinnedTaken on the eager path with typed stop/deadline/cancel/close fallback and no public API/signature/awaitability/typed-outcome/stop-semantics change; carries upstream callgrind P300 slopes zero on eager modes. Pins v0.29.3 across all LeanIn surfaces with rev read-back and unchanged sc_tls; audits direct recvWithPinned and compiled route.awaitOp paths and records retained #298 residuals; updates current-pin docs/comments/shapes preserving historical rows; runs focused lock/stop/cancel contracts, standard full gate, and #217/idle-peer EOF checks.",
       "dependsOn": [],
       "ownedPaths": [
         "bench/lake-manifest.json",
