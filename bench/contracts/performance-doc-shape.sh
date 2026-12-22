@@ -9863,25 +9863,25 @@ receive-helpers@@@`controlledRecv` (lines 2435-2448) dispatches a no-controls ow
 fast-controlled@@@`fastControlledRecv` (lines 2084-2161)
 general-controlled@@@`generalControlledRecv` (line 2207)
 upstream-io-externs@@@`npCtxOwnerRead`/`npCtxOwnerReadTake` (`np_ctx_owner_read`/`np_ctx_owner_read_take`) are at lines 738-742
-upstream-ticket@@@`npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4092-4118
-upstream-owner-done@@@`ownerReadDone` and event 29 dispatch at lines 4612-4620 and 5497
-upstream-route-open@@@`ownerReadRouteOpen` at lines 9314-9320
+upstream-ticket@@@the ticket contract and source `npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4096-4118
+upstream-owner-done@@@`ownerReadDone` and event 29 dispatch at lines 4612-4635 and 5497
+upstream-route-open@@@`ownerReadRouteOpen` at lines 9314-9318
 upstream-recvraw@@@`Io.recvRaw` owner-read admission at lines 9387-9397
 upstream-withdrawable@@@`Io.recvWithdrawable` owner-read admission with exact-ticket withdrawal at lines 9401-9430
 netuv-event@@@`EV_OWNER_READ` (lines 182-184)
-netuv-guard@@@`read_guard` (lines 314-321)
-netuv-entry@@@`owner_read_entry_t` with its tiny atomic spin lock (lines 555-573)
-netuv-ticket@@@lock-free ticket source `np_ticket_next` is at lines 1034-1052
-netuv-mirror@@@owner-read array and live mirror are at lines 1113-1119
-netuv-sublock@@@`sub_lock` is at line 1161 with its park/wake/application uses at lines 1191-1194 and 1248-1255
-netuv-owner-read@@@`np_ctx_owner_read` is at lines 7012-7085 and `np_ctx_owner_read_take` at lines 7087-7112
+netuv-guard@@@`read_guard` (lines 312-316)
+netuv-entry@@@`owner_read_entry_t` with its tiny atomic spin lock (lines 555-571)
+netuv-ticket@@@lock-free ticket source `np_ticket_next` is at lines 1043-1055
+netuv-mirror@@@owner-read array and live mirror are at lines 1118-1119
+netuv-sublock@@@`sub_lock` is at line 1161 with its park/wake/application uses at lines 1191-1195 and 1248-1257
+netuv-owner-read@@@`np_ctx_owner_read` is at lines 7012-7081 and `np_ctx_owner_read_take` at lines 7087-7112
 release-doc@@@`docs/releases/0.29.2.md`
 pinned-doc@@@`docs/pinned-conn.md` lines 216-222
-p297-doc@@@`docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6782
+p297-doc@@@`docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6778
 own12-md@@@OWN12 lines 1696-1869
 own8-md@@@OWN8 lines 1871-1950
 own11-md@@@OWN11 lines 1952-2056
-own9-10-md@@@retained OWN9/OWN10 lines 1449-1683
+own9-10-md@@@retained OWN9/OWN10 lines 1449-1694
 contracts-files@@@`tests/pinned-owner-lane-contract.sh`, `tests/pinned-owner-lane/OWN12-caller.lean` and `tests/pinned-owner-lane/OWN9-measure.lean`
 eager-removed@@@per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal
 ticket-lock-removed@@@the per-read Lean ticket lock (zero `lean_io_basemutex_lock`/`unlock` increments on the fast mode) and per-loop table/poll mutex work are removed

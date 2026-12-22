@@ -7888,21 +7888,21 @@ to `generalControlledRecv` (line 2207), whose `deadline = none` arm still calls
 `Io.recvWithdrawable`; `recvOnDeliverRoute` and `recv?` call `Io.recvRaw`, while default
 `recvWith?`, `recvWithPinned` and `recvAsync` call `Io.recvWithdrawable`. In
 `LeanIn/Runtime/Io.lean` the owner-read externs `npCtxOwnerRead`/`npCtxOwnerReadTake`
-(`np_ctx_owner_read`/`np_ctx_owner_read_take`) are at lines 738-742, the ticket source
-`npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4092-4118, `ownerReadDone` and event 29
-dispatch at lines 4612-4620 and 5497, `ownerReadRouteOpen` at lines 9314-9320, `Io.recvRaw`
-owner-read admission at lines 9387-9397 and `Io.recvWithdrawable` owner-read admission with
-exact-ticket withdrawal at lines 9401-9430. In `c/netuv.c` the owner-read event is `EV_OWNER_READ`
-(lines 182-184), the atomic read-order guard is `read_guard` (lines 314-321), the owner-read slot
-entry is `owner_read_entry_t` with its tiny atomic spin lock (lines 555-573), the process-wide
-lock-free ticket source `np_ticket_next` is at lines 1034-1052, the owner-read array and live
-mirror are at lines 1113-1119, `sub_lock` is at line 1161 with its park/wake/application uses at
-lines 1191-1194 and 1248-1255, `np_ctx_owner_read` is at lines 7012-7085 and
+(`np_ctx_owner_read`/`np_ctx_owner_read_take`) are at lines 738-742, the ticket contract and
+source `npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4096-4118, `ownerReadDone` and
+event 29 dispatch at lines 4612-4635 and 5497, `ownerReadRouteOpen` at lines 9314-9318,
+`Io.recvRaw` owner-read admission at lines 9387-9397 and `Io.recvWithdrawable` owner-read
+admission with exact-ticket withdrawal at lines 9401-9430. In `c/netuv.c` the owner-read event is
+`EV_OWNER_READ` (lines 182-184), the atomic read-order guard is `read_guard` (lines 312-316), the
+owner-read slot entry is `owner_read_entry_t` with its tiny atomic spin lock (lines 555-571), the
+process-wide lock-free ticket source `np_ticket_next` is at lines 1043-1055, the owner-read array
+and live mirror are at lines 1118-1119, `sub_lock` is at line 1161 with its park/wake/application
+uses at lines 1191-1195 and 1248-1257, `np_ctx_owner_read` is at lines 7012-7081 and
 `np_ctx_owner_read_take` at lines 7087-7112. Release and behavior references are
 `docs/releases/0.29.2.md`, `docs/pinned-conn.md` lines 216-222 (owner-lane direct raw receive fast
-path, remaining costs and limits), and `docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6782;
+path, remaining costs and limits), and `docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6778;
 contract and evidence references are `tests/pinned-owner-lane-contract.md` (OWN12 lines 1696-1869,
-OWN8 lines 1871-1950, OWN11 lines 1952-2056, retained OWN9/OWN10 lines 1449-1683),
+OWN8 lines 1871-1950, OWN11 lines 1952-2056, retained OWN9/OWN10 lines 1449-1694),
 `tests/pinned-owner-lane-contract.sh`, `tests/pinned-owner-lane/OWN12-caller.lean` and
 `tests/pinned-owner-lane/OWN9-measure.lean`.
 
