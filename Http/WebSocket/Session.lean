@@ -205,6 +205,10 @@ def peerClosed? (state : State) : Bool := state.peerClosed
 /-- The peer's parsed close frame, when one was observed and recorded. -/
 def peerCloseInfo? (state : State) : Option CloseInfo := state.peerCloseInfo
 
+/-- Whether buffered input is a partial frame or a fragmented message still in progress. -/
+def insideMessage (state : State) : Bool :=
+  state.reassembly.fragmented.isSome || state.pending.bytes > 0
+
 /-- Append one carrier read's bytes to the pending input. -/
 def appendPending (state : State) (bytes : ByteArray) : State :=
   if bytes.isEmpty then state

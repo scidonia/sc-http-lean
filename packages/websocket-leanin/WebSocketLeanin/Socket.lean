@@ -46,6 +46,7 @@
   and measuring the budget on the carrier's captured clock, so `BufReader.read?` and
   `BufReader.recvUntil?` observe stop, deadline, and typed outcomes through the view.
 -/
+import Http.WebSocket.Session
 import LeanIn.Net.Transport
 import WebSocketLeanin.Client
 import WebSocketLeanin.Config
@@ -138,22 +139,6 @@ private def refuseWrittenClose (sock : Socket) : LeanIn.Task.EAsync StreamError 
     if peerClosed then
       throw .closed
 
-/-- The requested read size: a zero `size` asks for at most 65,536 octets, following the
-`normalizeReadSize` precedent's zero case; a nonzero `size` is taken as written — this view
-deliberately does not adopt `normalizeReadSize`'s above-65,536 cap, because the view slices
-messages itself and retains what one read took past its request. -/
-private def readSize (size : UInt64) : Nat :=
-  if size == 0 then 65536 else size.toNat
-
-/-- Split `bytes` at `count`, returning the leading `count` octets and the retained suffix. A
-request that covers the whole buffer returns it without copying. -/
-private def splitBytes (bytes : ByteArray) (count : Nat) : ByteArray × ByteArray :=
-  let n := min count bytes.size
-  if n == bytes.size then
-    (bytes, ByteArray.empty)
-  else
-    (bytes.extract 0 n, bytes.extract n bytes.size)
-
 /-- Append one received message's octets to any retained bytes, take the leading `request` octets
 of the result, and retain the rest. The message's octets stay in order whether they arrived as one
 message or a fragment sequence. -/
@@ -161,7 +146,7 @@ private def takeMessage (sock : Socket) (bytes : ByteArray) (request : Nat) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) := do
   let buffered ← liftBase sock.unread.get
   let combined := if buffered.isEmpty then bytes else buffered ++ bytes
-  let (taken, rest) := splitBytes combined request
+  let (taken, rest) := Http.WebSocket.Session.SocketView.splitBytes combined request
   liftBase (sock.unread.set rest)
   return some taken
 
@@ -171,10 +156,10 @@ or performs one carrier read. -/
 private partial def readImpl (sock : Socket) (controls : Option ReceiveControls) (size : UInt64) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) := do
   refuseLocalClose sock
-  let request := readSize size
+  let request := Http.WebSocket.Session.SocketView.readSize size
   let buffered ← liftBase sock.unread.get
   if !buffered.isEmpty then
-    let (taken, rest) := splitBytes buffered request
+    let (taken, rest) := Http.WebSocket.Session.SocketView.splitBytes buffered request
     liftBase (sock.unread.set rest)
     return some taken
   let received ←
