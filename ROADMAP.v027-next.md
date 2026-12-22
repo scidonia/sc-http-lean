@@ -128,9 +128,11 @@ counts.
   `P2` adds the owner-lane server streaming response sink after `P1` (using landed v0.29
   lane/await/stream-job primitives; #302/#298 owner-lane client bridge and native stream-job
   remaining asks stay separate); `P3` adds client head/trailer events and H1 incremental facade
-  response after `C1`/`C2`, before `C3`; `P4` adds the generic bridge contract/consumer fixture
-  and matched benchmark rows after `B3`/`P2`/`P3`. `V` depends on all four. The consumer fixture
-  under tests/bench is an application example, not a library route.
+  response after `C1`/`C2`, before `C3`; `P4` adds only a test/bench consumer fixture and
+  matched benchmark rows after `B3`/`P2`/`P3`, composing the public primitives directly in
+  application-shaped fixture code (no library bridge helper/contract, no serveProxy route, no
+  routing/hop-by-hop/SSE policy). `V` depends on all four. The fixture under tests/bench is a
+  test-only application example, not a library API or route.
 - **Item ordering on shared files.** `E1 -> H1P -> H1Q` serialize `HttpServerLeanin/Server.lean`
   (and `HttpServerLeanin/Dispatch.lean` where used); `H2R -> H2A` serialize
   `HttpServerLeanin/H2.lean`; route-fast-path docs/contracts are reconciled by `E1` under
@@ -1270,8 +1272,8 @@ counts.
     },
     {
       "id": "P4",
-      "title": "Streaming proxy primitives contract and consumer fixture (#229)",
-      "outcome": "Adds a generic streaming bridge contract/helper (not a library serveProxy route or proxy policy/config) and a consumer fixture under tests/bench that composes the server streaming sink, client streaming exchange, and bridge to pass through delayed-token SSE responses with little/no buffering; loopback upstream faults/configurable gaps; contracts cover TTFB/inter-token/no lookahead, >4 concurrent long-lived streams, bounded memory/backpressure both ways, downstream cancel/upstream cancel, upstream reset/timeout/GOAWAY terminal mapping, headers/status/trailers, request streaming/H1 limits/H2 duplex, connection reuse/drain; matched benchmark rows record per-token p50/p99, TTFB, streams/sec, concurrent streams, RSS, source pulls, client/server CPU across H1/H2 downstream/upstream cells with production Node/hyper comparisons separate; shape contract added; no proxy product route/policy shipped; closes #229.",
+      "title": "Streaming proxy primitives consumer fixture and benchmark rows (test-only) (#229)",
+      "outcome": "Adds only a test/bench consumer fixture and benchmark rows under fixtures/proxy, tests/proxy, and bench/proxy that compose the public server streaming sink (P2) and client streaming exchange/events (P3) directly in application-shaped fixture code to pass through delayed-token SSE responses with little/no buffering; sc-http-lean adds no library bridge helper/contract, serveProxy route, routing/upstream-selection/hop-by-hop/SSE policy, or proxy config. Fixture assertions cover TTFB/inter-token/no lookahead, >4 concurrent long-lived streams, bounded memory/backpressure both ways, downstream cancel/upstream cancel, upstream reset/timeout/GOAWAY terminal mapping, headers/status/trailers, request streaming/H1 limits/H2 duplex, connection reuse/drain; matched benchmark rows record per-token p50/p99, TTFB, streams/sec, concurrent streams, RSS, source pulls, client/server CPU across H1/H2 downstream/upstream cells with production Node/hyper comparisons separate; shape contract added; no proxy product route/policy shipped; closes #229.",
       "dependsOn": [
         "B3",
         "P2",
@@ -1290,12 +1292,12 @@ counts.
       "profile": "Standard",
       "workflow": "build-first",
       "overlap": "advisory",
-      "overlapNote": "After B3/P2/P3; new fixture/bench paths; consumer fixture is an application example, not a library proxy route; V records final reference rows and docs.",
+      "overlapNote": "After B3/P2/P3; new fixture/bench paths only; fixture is a test-only application example consuming public primitives, not a library bridge API/contract, proxy route, or policy; V records final reference rows and docs.",
       "evidence": [
         "consumer fixture passes delayed-token SSE/no-lookahead/TTFB, >4 concurrent streams, bounded backpressure/memory, bidirectional cancel, upstream reset/timeout/GOAWAY, headers/status/trailers, request streaming/limits, reuse/drain assertions on all four protocol cells",
         "matched fixture benchmark rows and shape contract green; full gate green on final bytes; no proxy route/policy/config added to the library"
       ],
-      "commit": "tests/bench: add streaming proxy primitive contract and consumer fixture"
+      "commit": "tests/bench: add streaming proxy primitives consumer fixture and benchmark rows"
     },
     {
       "id": "W1",
