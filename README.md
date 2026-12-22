@@ -241,9 +241,16 @@ perform a close handshake.
   `Config.readDeadline` bounds each post-takeover read while `Config.closeTimeout` (5 seconds by
   default) bounds the close handshake. The upgraded connection is never pooled.
 - `packages/websocket-leanin` exposes `WebSocketLeanin.connect`, which takes the carrier's
-  `Controls`, plus `sendText`, `sendBinary`, `receive?`, `receiveWith?` and `close`. `receiveWith?`
-  applies a per-receive stop token and relative deadline; the client holds no timer or clock of its
-  own.
+  `Controls`, plus `sendText`, `sendBinary`, `receive?`, `receiveWith?` and `close`. Concurrent
+  `sendText`/`sendBinary` calls are serialized through one ordered write admission (all admitted
+  sends complete, and control and close frames share the same serialization); `close` admission
+  returns `.busy` without mutation while a receive or application write is active or close is
+  already committed, with a documented stop-then-close contract (set `ReceiveControls.stop`, await
+  the typed cancellation with no byte consumed, retry `close`) and a recorded deferred pong
+  flushed before the local close frame. `receiveWith?` applies a per-receive stop token and
+  relative deadline; the additive `Config.closeTimeout : Option Std.Time.Millisecond.Offset`
+  (default `none`) bounds the total close wait measured once on the carrier's captured clock. The
+  client holds no timer or clock of its own.
 
 ## Server
 
@@ -1228,4 +1235,7 @@ see `LICENSE` and `NOTICE`.
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)
 - [websocket-leanin](packages/websocket-leanin/README.md) — the RFC 6455 client over the
-  `transport-leanin` carrier, its byte-stream view and read composition, and the failure channels
+  `transport-leanin` carrier, serialized write admission for concurrent sends, close admission
+  `.busy` and documented stop-then-close, deferred-pong flush before the local close frame,
+  additive `Config.closeTimeout`, its byte-stream view and read composition, and the failure
+  channels

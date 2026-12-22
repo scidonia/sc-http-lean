@@ -2346,14 +2346,17 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
-- `websocket-leanin` standalone contracts. The ten contract files under
-  `packages/websocket-leanin/check/` — `SocketCloseCodeContract`, `SocketConnectContract`,
-  `SocketDeferredPongContract`, `SocketEmptyMessageContract`, `SocketEofNoCloseContract`,
-  `SocketMixedUseContract`, `SocketParkedCloseContract`, `SocketStreamRecvContract`,
-  `SocketWriteAfterPeerCloseContract`, and `StreamErrorMappingContract` — run from the package
-  directory through `lake env lean ... --run` because no `lake_exe` target exists for them, after
-  `lake build WebSocketLeanin`. `SocketConnectContract` takes the compiled loopback peer path as
-  its argument.
+- `websocket-leanin` standalone contracts. The fourteen contract files under
+  `packages/websocket-leanin/check/` — `CloseAdmissionContract`, `CloseTimeoutContract`,
+  `CloseWhileReadContract`, `ConcurrentWritersContract`, `SocketCloseCodeContract`,
+  `SocketConnectContract`, `SocketDeferredPongContract`, `SocketEmptyMessageContract`,
+  `SocketEofNoCloseContract`, `SocketMixedUseContract`, `SocketParkedCloseContract`,
+  `SocketStreamRecvContract`, `SocketWriteAfterPeerCloseContract`, and
+  `StreamErrorMappingContract` — run from the package directory through `lake env lean ... --run`
+  because no `lake_exe` target exists for them, after `lake build WebSocketLeanin`.
+  `SocketConnectContract` takes the compiled loopback peer path as its argument, and
+  `ConcurrentWritersContract` takes the compiled `check/fixtures/concurrent-peer.c` path as its
+  argument.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '

@@ -58,13 +58,69 @@ timer"; `docs/interface.md` §4; `LeanIn/Runtime/VM.lean` `SelectArm`/`select`),
 first-wins `RawCell` wrapper idiom (`docs/interface.md` §5). The view relies on the runtime's
 cancelable receive rather than composing that idiom itself.
 
+## Write admission
+
+Every carrier write — `sendText`, `sendBinary`, pongs, close frames, and peer-close echoes — passes
+through one ordered serialized write admission, so concurrent `sendText`/`sendBinary` callers all
+wait their turn and complete without interleaving bytes, failing the client, or closing the peer.
+Each send still writes one masked frame. A terminal transport write failure still marks the client
+failed and releases its carrier. While this side's close is in flight, a later application send
+returns the local `.busy` refusal before encoding, carrier I/O, or any failed state; once the
+close has ended, a send reports the existing closed transport error.
+
+## Close admission and closeTimeout
+
+`Client.close` admission is atomic and deterministic. While a receive or an application write is
+active, or after this side's close has already committed, `close` returns `.busy` without mutating
+state, writing, or releasing the carrier; the caller may retry after the active operation ends,
+and a second `close` after the handshake is a no-op once the carrier is released. With a parked
+receive, stop-then-close is the documented contract and needs no polling: set
+`ReceiveControls.stop` on the `receiveWith?` call, await its typed cancellation
+`.transport (.protocolFailed .cancelled)` with no byte consumed, then retry `close`; the pending
+bytes remain available to a later receive.
+
+A recorded deferred pong is written once through the serialized write admission before this side's
+local close frame, preserving the ping payload. The close handshake writes the close frame once,
+awaits the peer's answering close frame, records `peerCloseInfo?`, and releases the carrier once;
+a peer-initiated close is echoed exactly once on the receive path, never again by `close`. Close
+is idempotent once released; a failed carrier release leaves the release-retry path available to
+a later `close`.
+
+`Config.closeTimeout : Option Std.Time.Millisecond.Offset` defaults to `none`, preserving the
+unbounded close wait. When set to `some span`, the client measures one total budget at close entry
+on the carrier's captured clock (`TransportLeanin.Takeover.readOrigin?`): it covers awaiting the
+peer's answering close frame and the pong and read processing done while waiting, and each
+peer-close read uses the remaining whole milliseconds. A ping answered during the wait draws on
+the same total budget rather than resetting it. A spent or sub-millisecond remainder is the typed
+transport deadline `.transport (.protocolFailed .deadlineExpired)`, which ends the client and
+releases the carrier once. The close-frame write itself is not cancelable. `closeTimeout` is an
+additive defaulted field, so existing `Config` record literals and downstream consumers remain
+source-compatible.
+
+## Behavior contracts
+
+Four standalone contracts under `check/` pin this admission and close behavior:
+`ConcurrentWritersContract`, `CloseAdmissionContract`, `CloseWhileReadContract`, and
+`CloseTimeoutContract`. From the repository root, each runs in the focused form:
+
+```
+nix develop "path:$PWD" -c bash -c 'cd packages/websocket-leanin && lake build WebSocketLeanin && timeout --kill-after=1s 10s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/CloseTimeoutContract.lean'
+```
+
+`ConcurrentWritersContract` also takes the path of a compiled `check/fixtures/concurrent-peer.c`
+as its final argument; the contract file's header carries the compile line.
+
 ## Failures
 
 A failed connect, send, receive, or close reports `WebSocketLeanin.Error`: `.transport` wraps the
 `TransportLeanin.Error` cause (deadline, cancellation, receive failure, TLS refusal), `.protocol`
 is an RFC 6455 or handshake violation, `.messageLimit` and `.fragmentLimit` are the configured
-bounds, `.busy` is the local concurrent-receive refusal, and `.cleanupFailed` keeps the operation's
-failure and the carrier release failure. The byte-stream view reports `WebSocketLeanin.StreamError`,
+bounds, `.busy` is the local admission refusal (a second concurrent receive, or a close or send
+fenced by close admission), and `.cleanupFailed` keeps the operation's failure and the carrier
+release failure. `close` returns `.busy` while a receive or application write is active or after
+this side's close has committed, and an application send returns `.busy` while this side's close is
+in flight; once the close has ended, a send reports the existing closed transport error. The
+byte-stream view reports `WebSocketLeanin.StreamError`,
 the ordinary carrier's `LeanIn.Net.Error` constructor set with the WebSocket variants added;
 `Error.toStreamError` performs that mapping and `StreamError.toNetError` folds it back onto the
 plain channel.

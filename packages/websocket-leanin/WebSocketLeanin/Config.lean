@@ -28,5 +28,11 @@ structure Config where
   maxMessageFragments : Nat := 65536
   /-- The subprotocol to offer, when the caller wants one. The peer must echo it exactly. -/
   subprotocol : Option String := none
+  /-- The total close-handshake wait budget, measured once when `Client.close` starts on the
+  carrier's captured clock. It covers awaiting the peer's answering close frame and the pong and
+  read processing done while waiting: an expired budget is the typed transport deadline and
+  releases the carrier. `none` preserves the unbounded wait. The close-frame write itself is not
+  cancelable. -/
+  closeTimeout : Option Std.Time.Millisecond.Offset := none
 
 end WebSocketLeanin
