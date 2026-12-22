@@ -733,6 +733,8 @@ row_keys=(client mode execution protocol workload arm runtime workers declared_w
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns
   source_open_calls source_next_calls source_open_ns source_next_ns)
 
+leanin_tail_keys=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+
 meter_keys=(client mode protocol workload arm workers ready parked carriers fired busy_ns busy_s poll_count)
 
 validate_cinv_row() {
@@ -751,15 +753,19 @@ validate_cinv_row() {
     printf 'row invalid: leading, trailing or repeated whitespace\n' >&2
     return 1
   fi
-  local expected_tokens=$((1 + ${#row_keys[@]}))
+  local -a keys=("${row_keys[@]}")
+  if [ "$exp_client" = "leanin" ]; then
+    keys+=("${leanin_tail_keys[@]}")
+  fi
+  local expected_tokens=$((1 + ${#keys[@]}))
   if [ "${#tokens[@]}" -ne "$expected_tokens" ]; then
     printf 'row invalid: expected %s tokens, got %s\n' "$expected_tokens" "${#tokens[@]}" >&2
     return 1
   fi
   declare -A vals=()
   local idx key token
-  for ((idx = 0; idx < ${#row_keys[@]}; idx++)); do
-    key="${row_keys[$idx]}"
+  for ((idx = 0; idx < ${#keys[@]}; idx++)); do
+    key="${keys[$idx]}"
     token="${tokens[$((idx + 1))]}"
     if [[ $token != "$key="* ]]; then
       printf 'row invalid: position %s expected %s=<value>, got %s\n' "$((idx + 2))" "$key" "$token" >&2
@@ -830,6 +836,32 @@ validate_cinv_row() {
       return 1
     fi
   done
+  if [ "$exp_client" = "leanin" ]; then
+    if ! [[ ${vals[total_wall_s]} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+      printf 'row invalid: total_wall_s is not a three-decimal number: %s\n' \
+        "${vals[total_wall_s]}" >&2
+      return 1
+    fi
+    if ! [[ ${vals[max_ns]} =~ ^[0-9]+$ ]]; then
+      printf 'row invalid: max_ns is not an unsigned integer: %s\n' "${vals[max_ns]}" >&2
+      return 1
+    fi
+    for field in sampler_buckets task_count; do
+      if ! [[ ${vals[$field]} =~ ^[1-9][0-9]*$ ]]; then
+        printf 'row invalid: %s is not a positive integer: %s\n' "$field" "${vals[$field]}" >&2
+        return 1
+      fi
+    done
+    if [ "${vals[sampler_kind]}" != "bounded-log-histogram" ]; then
+      printf 'row invalid: sampler_kind=%s expected bounded-log-histogram\n' \
+        "${vals[sampler_kind]}" >&2
+      return 1
+    fi
+    if ! [[ ${vals[lane_loops]} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+      printf 'row invalid: lane_loops is malformed: %s\n' "${vals[lane_loops]}" >&2
+      return 1
+    fi
+  fi
   if [ "${vals[completed]}" -le 0 ]; then
     printf 'row invalid: completed must be > 0: %s\n' "${vals[completed]}" >&2
     return 1

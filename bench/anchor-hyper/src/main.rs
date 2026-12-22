@@ -40,13 +40,17 @@
 //     pending_limit=<n> handshake=<cold|reuse|none>
 //     warmup_s=<f.3> measure_s=<f.3> wall_s=<f.3>
 //     completed=<n> failed=<n> busy=0 req_s=<f.3> p50_ns=<n> p99_ns=<n>
+// `wall_s` is the measured-window wall seconds (warmup end through the end of
+// the measured loops). When `ANCHOR_METRICS_DIR` is set non-empty, the client
+// writes `<dir>/<pid>.metrics` with window_cpu_s, pre_window_cpu_s,
+// total_cpu_s, total_wall_s and measure_wall_s before printing the row.
 // The row is printed after the measured window; the process then waits for
 // stdin EOF before exiting (nonzero when any operation failed) so the
 // orchestrator can sample process CPU before releasing stdin.
 use std::convert::Infallible;
 use std::io::Write;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -1008,7 +1012,29 @@ fn percentile(sorted: &[u64], percentile: usize) -> u64 {
     sorted[index]
 }
 
+fn read_self_cpu_ticks() -> u64 {
+    // /proc/self/stat utime and stime are fields 14 and 15 (1-based); after the
+    // comm field's closing ") " the remaining whitespace-split fields start at
+    // state (field 3), so utime is index 11 and stime is index 12.
+    let text = match std::fs::read_to_string("/proc/self/stat") {
+        Ok(text) => text,
+        Err(_) => return 0,
+    };
+    let after = match text.rfind(") ") {
+        Some(index) => &text[index + 2..],
+        None => return 0,
+    };
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    if fields.len() < 13 {
+        return 0;
+    }
+    let utime = fields[11].parse::<u64>().unwrap_or(0);
+    let stime = fields[12].parse::<u64>().unwrap_or(0);
+    utime.saturating_add(stime)
+}
+
 async fn client_main(cfg: ClientConfig) -> i32 {
+    let process_start = Instant::now();
     let cfg = Arc::new(cfg);
     let data = Arc::new(WorkloadData::new());
     let pool = if cfg.handshake == HandshakeMode::Cold {
@@ -1030,6 +1056,15 @@ async fn client_main(cfg: ClientConfig) -> i32 {
     let t0 = Instant::now();
     let warmup_end = t0 + cfg.warmup;
     let measure_end = warmup_end + cfg.measure;
+    let pre_ticks = Arc::new(AtomicU64::new(0));
+    let pre_ticks_warmup = pre_ticks.clone();
+    let warmup_duration = cfg.warmup;
+    let warmup_handle = std::thread::spawn(move || {
+        if !warmup_duration.is_zero() {
+            std::thread::sleep(warmup_duration);
+        }
+        pre_ticks_warmup.store(read_self_cpu_ticks(), Ordering::SeqCst);
+    });
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency {
         handles.push(tokio::spawn(run_worker(
@@ -1063,7 +1098,16 @@ async fn client_main(cfg: ClientConfig) -> i32 {
             }
         }
     }
-    let wall = t0.elapsed();
+    let _ = warmup_handle.join();
+    let end_ticks = read_self_cpu_ticks();
+    let wall = (t0 + cfg.warmup).elapsed();
+    let total_wall = process_start.elapsed();
+    let pre_ticks_val = pre_ticks.load(Ordering::SeqCst);
+    let window_ticks = end_ticks.saturating_sub(pre_ticks_val);
+    let cpu_scale = 100.0f64;
+    let window_cpu_s = window_ticks as f64 / cpu_scale;
+    let pre_window_cpu_s = pre_ticks_val as f64 / cpu_scale;
+    let total_cpu_s = end_ticks as f64 / cpu_scale;
     let measure_s = cfg.measure.as_secs_f64();
     let warmup_s = cfg.warmup.as_secs_f64();
     let req_s = if measure_s > 0.0 {
@@ -1079,6 +1123,28 @@ async fn client_main(cfg: ClientConfig) -> i32 {
         None => "default".to_string(),
     };
     let endpoint = format!("{}:{}", cfg.host, cfg.port);
+    if let Ok(metrics_dir) = std::env::var("ANCHOR_METRICS_DIR") {
+        if !metrics_dir.is_empty() {
+            if let Err(error) = std::fs::create_dir_all(&metrics_dir) {
+                eprintln!("anchor-hyper client metrics directory failed ({endpoint}): {error}");
+                return 1;
+            }
+            let metrics_path = std::path::Path::new(&metrics_dir)
+                .join(format!("{}.metrics", std::process::id()));
+            let metrics_text = format!(
+                "window_cpu_s={:.3}\npre_window_cpu_s={:.3}\ntotal_cpu_s={:.3}\ntotal_wall_s={:.3}\nmeasure_wall_s={:.3}\n",
+                window_cpu_s,
+                pre_window_cpu_s,
+                total_cpu_s,
+                total_wall.as_secs_f64(),
+                wall.as_secs_f64()
+            );
+            if let Err(error) = std::fs::write(&metrics_path, metrics_text) {
+                eprintln!("anchor-hyper client metrics write failed ({endpoint}): {error}");
+                return 1;
+            }
+        }
+    }
     let row = format!(
         "cperf-client client=hyper protocol={} workload={} runtime={} workers={} declared_workers={} connections={} max_connections={} m={} concurrency={} pending_limit={} handshake={} warmup_s={:.3} measure_s={:.3} wall_s={:.3} completed={} failed={} busy=0 req_s={:.3} p50_ns={} p99_ns={}",
         cfg.proto.as_str(),

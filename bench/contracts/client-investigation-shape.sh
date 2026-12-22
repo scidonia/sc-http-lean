@@ -31,10 +31,17 @@
 # tokens, and refuses malformed/missing-events/missing-fn/non-positive/
 # totals-mismatch/missing-file profiles with exit 1, empty stdout and a FAIL
 # diagnostic; bounded interpreted and native timing dry-runs emit fixed-order
-# cinv-meta with execution echo and cinv-timing rows with schema/relations,
-# raw files, pinning echo, upload source-counter bindings, optional metered
-# cinv-meter before cinv-timing for LeanIn arms and rejection for
-# std-standalone; bounded interpreted/native gated profile flows emit
+# cinv-meta with execution echo and cinv-timing rows with schema/relations
+# (LeanIn cinv-client and cinv-timing rows append total_wall_s, max_ns,
+# sampler_kind=bounded-log-histogram, sampler_buckets=514, task_count, and
+# lane_loops after source_next_ns, before server_cpu_s in timing rows, while
+# std-standalone rows keep the legacy key set), raw files, pinning echo,
+# upload source-counter bindings, optional metered cinv-meter before
+# cinv-timing for LeanIn arms and rejection for std-standalone, and matching
+# c1/c8 LeanIn sampler/loop construction fields across timing and profile rows;
+# synthetic LeanIn and legacy std raw/timing fixtures accept valid rows and
+# reject malformed, missing, reordered, misplaced, or relation-breaking
+# appended fields; bounded interpreted/native gated profile flows emit
 # READY/GO/DONE, ordered cinv-event rows, callgrind_control on/off wrapper
 # ordering, raw profile/driver artifacts, cinv-meta before cinv-cg and
 # summarizer invariants; compare passthrough preserves the focused harness
@@ -432,6 +439,15 @@ TIMING_KEYS=(round arm client mode execution protocol workload runtime workers d
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns
   source_open_calls source_next_calls source_open_ns source_next_ns server_cpu_s load_before
   load_after peer_port pinning)
+LEANIN_TAIL_KEYS=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+LEANIN_RAW_KEYS=("${RAW_KEYS[@]}" "${LEANIN_TAIL_KEYS[@]}")
+LEANIN_TIMING_KEYS=(round arm client mode execution protocol workload runtime workers declared_workers
+  connections max_connections m concurrency pending_limit handshake warmup_s measure_s requests
+  wall_s completed failed busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
+  h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns
+  source_open_calls source_next_calls source_open_ns source_next_ns
+  total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops
+  server_cpu_s load_before load_after peer_port pinning)
 METER_KEYS=(client mode protocol workload arm workers ready parked carriers fired busy_ns busy_s
   poll_count)
 BUCKET_ORDER_STR="awaited-send-recv pinned-entry-stop-item io-ref-latch refcount-mark alloc body-source-reader machine-cell-join stream-dispatch h1-pool-queue driver-schedule-wait http-protocol runtime-other system other"
@@ -693,6 +709,106 @@ arm_connections() {
   esac
 }
 
+is_leanin_arm() {
+  case "$1" in
+  lean-client-n1 | lean-client-n2 | lean-client-n4 | lean-client-n8 | lean-standalone | lean-originpool)
+    return 0
+    ;;
+  esac
+  return 1
+}
+
+token_value_from_line() {
+  local line="$1" key="$2" tok
+  local -a toks=()
+  read -r -a toks <<<"$line"
+  for tok in "${toks[@]}"; do
+    case "$tok" in
+    "$key="*)
+      printf '%s' "${tok#"$key="}"
+      return 0
+      ;;
+    esac
+  done
+  return 1
+}
+
+row_is_leanin() {
+  local line="$1" arm client
+  client="$(token_value_from_line "$line" client || true)"
+  if [ "$client" = leanin ]; then return 0; fi
+  arm="$(token_value_from_line "$line" arm || true)"
+  is_leanin_arm "$arm"
+}
+
+expected_construction_for() {
+  # $1 arm, $2 workers, $3 concurrency; prints "task_count lane_loops"
+  local arm="$1" workers="$2" conc="$3" w base rem count loops total=0
+  if [ "$arm" = lean-standalone ] || [ "$arm" = lean-originpool ]; then
+    printf '%s 0:%s' "$conc" "$conc"
+    return 0
+  fi
+  base=$((conc / workers))
+  rem=$((conc % workers))
+  for ((w = 0; w < workers; w++)); do
+    count=$base
+    if [ "$w" -lt "$rem" ]; then count=$((count + 1)); fi
+    loops="${loops:+$loops,}$w:$count"
+    total=$((total + count))
+  done
+  printf '%s %s' "$total" "$loops"
+}
+
+validate_leanin_tail_fields() {
+  local label="$1" total_wall_s="$2" max_ns="$3" sampler_kind="$4"
+  local sampler_buckets="$5" task_count="$6" lane_loops="$7" p99_ns="$8"
+  local ok=1 pair loops sum=0
+  local -a pairs=()
+  if ! is_num3 "$total_wall_s"; then
+    log_fail "$label: total_wall_s is not three-decimal: $total_wall_s"
+    ok=0
+  fi
+  if ! is_uint "$max_ns"; then
+    log_fail "$label: max_ns is not an unsigned integer: $max_ns"
+    ok=0
+  fi
+  if [ "$sampler_kind" != bounded-log-histogram ]; then
+    log_fail "$label: sampler_kind=$sampler_kind expected bounded-log-histogram"
+    ok=0
+  fi
+  if ! is_uint_pos "$sampler_buckets"; then
+    log_fail "$label: sampler_buckets is not a positive integer: $sampler_buckets"
+    ok=0
+  elif [ "$sampler_buckets" != 514 ]; then
+    log_fail "$label: sampler_buckets=$sampler_buckets expected 514"
+    ok=0
+  fi
+  if ! is_uint_pos "$task_count"; then
+    log_fail "$label: task_count is not a positive integer: $task_count"
+    ok=0
+  fi
+  if ! [[ $lane_loops =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+    log_fail "$label: lane_loops is malformed: $lane_loops"
+    ok=0
+  else
+    IFS=',' read -r -a pairs <<<"$lane_loops"
+    for pair in "${pairs[@]}"; do
+      loops="${pair#*:}"
+      sum=$((sum + 10#$loops))
+    done
+    if is_uint_pos "$task_count" && [ "$sum" -ne "$((10#$task_count))" ]; then
+      log_fail "$label: lane_loops loop sum $sum != task_count $task_count"
+      ok=0
+    fi
+  fi
+  if is_uint "$max_ns" && is_uint "$p99_ns" &&
+    [ "$((10#$max_ns))" -lt "$((10#$p99_ns))" ]; then
+    log_fail "$label: max_ns < p99_ns: $max_ns < $p99_ns"
+    ok=0
+  fi
+  return $((1 - ok))
+}
+
 meta_val() {
   local file="$1" key="$2" line
   line="$(grep -m1 "^cinv-meta $key=" "$file" 2>/dev/null || true)"
@@ -895,6 +1011,13 @@ validate_raw_relations() {
       ok=0
     fi
   done
+  local is_leanin_row=0
+  if [ "${RKV[client]-}" = leanin ] || is_leanin_arm "${RKV[arm]-}"; then
+    is_leanin_row=1
+    validate_leanin_tail_fields "$label raw" "${RKV[total_wall_s]-}" \
+      "${RKV[max_ns]-}" "${RKV[sampler_kind]-}" "${RKV[sampler_buckets]-}" \
+      "${RKV[task_count]-}" "${RKV[lane_loops]-}" "${RKV[p99_ns]-}" || ok=0
+  fi
   if [ "$ok" -eq 1 ]; then
     local arm="${RKV[arm]}" proto="${RKV[protocol]}" maxconn="${RKV[max_connections]}"
     local workers exp_workers exp_conn exp_pending meta_warm meta_meas warm3 meas3
@@ -976,6 +1099,14 @@ validate_raw_relations() {
       log_fail "$label raw: client/runtime=${RKV[client]}/${RKV[runtime]} expected $exp_client/$exp_runtime"
       ok=0
     fi
+    if [ "$is_leanin_row" -eq 1 ] && [ "$exp_client" = leanin ]; then
+      local exp_tc exp_ll
+      read -r exp_tc exp_ll < <(expected_construction_for "$arm" "${RKV[workers]}" "${RKV[concurrency]}")
+      if [ "${RKV[task_count]}" != "$exp_tc" ] || [ "${RKV[lane_loops]}" != "$exp_ll" ]; then
+        log_fail "$label raw: construction task_count/lane_loops=${RKV[task_count]}/${RKV[lane_loops]} expected $exp_tc/$exp_ll"
+        ok=0
+      fi
+    fi
     for key in mode protocol workload arm execution max_connections m concurrency handshake; do
       mv="$(meta_val "$meta" "$key")"
       if [ "${RKV[$key]}" != "$mv" ]; then
@@ -1029,8 +1160,19 @@ validate_meter_row() {
 
 validate_timing_row() {
   local label="$1" line="$2" meta="$3" expected_round="$4" ok=1 key mv
-  parse_keyed_line TKV "$label timing" "$line" cinv-timing $((1 + ${#TIMING_KEYS[@]})) \
-    "${TIMING_KEYS[@]}" || return 1
+  local -a keys=("${TIMING_KEYS[@]}")
+  local is_leanin_row=0
+  if row_is_leanin "$line"; then
+    is_leanin_row=1
+    keys=("${LEANIN_TIMING_KEYS[@]}")
+  fi
+  parse_keyed_line TKV "$label timing" "$line" cinv-timing $((1 + ${#keys[@]})) \
+    "${keys[@]}" || return 1
+  if [ "$is_leanin_row" -eq 1 ]; then
+    validate_leanin_tail_fields "$label timing" "${TKV[total_wall_s]-}" \
+      "${TKV[max_ns]-}" "${TKV[sampler_kind]-}" "${TKV[sampler_buckets]-}" \
+      "${TKV[task_count]-}" "${TKV[lane_loops]-}" "${TKV[p99_ns]-}" || ok=0
+  fi
   if [ "${TKV[round]}" != "$expected_round" ]; then
     log_fail "$label timing: round=${TKV[round]} expected $expected_round"
     ok=0
@@ -1153,15 +1295,27 @@ validate_timing_row() {
         fi
       done
     fi
+    if [ "$is_leanin_row" -eq 1 ] && [ "$exp_client" = leanin ]; then
+      local exp_tc exp_ll
+      read -r exp_tc exp_ll < <(expected_construction_for "${TKV[arm]}" "${TKV[workers]}" "${TKV[concurrency]}")
+      if [ "${TKV[task_count]}" != "$exp_tc" ] || [ "${TKV[lane_loops]}" != "$exp_ll" ]; then
+        log_fail "$label timing: construction task_count/lane_loops=${TKV[task_count]}/${TKV[lane_loops]} expected $exp_tc/$exp_ll"
+        ok=0
+      fi
+    fi
   fi
   return $((1 - ok))
 }
 
 validate_raw_against_timing() {
   local label="$1" line="$2" meta="$3" key ok=1
-  parse_keyed_line RKV "$label raw" "$line" cinv-client $((1 + ${#RAW_KEYS[@]})) \
-    "${RAW_KEYS[@]}" || return 1
-  for key in "${RAW_KEYS[@]}"; do
+  local -a keys=("${RAW_KEYS[@]}")
+  if row_is_leanin "$line"; then
+    keys=("${LEANIN_RAW_KEYS[@]}")
+  fi
+  parse_keyed_line RKV "$label raw" "$line" cinv-client $((1 + ${#keys[@]})) \
+    "${keys[@]}" || return 1
+  for key in "${keys[@]}"; do
     if [ "${RKV[$key]}" != "${TKV[$key]-<missing>}" ]; then
       log_fail "$label raw: $key=${RKV[$key]} does not match timing row ${TKV[$key]-<missing>}"
       ok=0
@@ -1169,6 +1323,256 @@ validate_raw_against_timing() {
   done
   validate_raw_relations "$label" "$meta" || ok=0
   return $((1 - ok))
+}
+
+capture_row_construction() {
+  local row_file="$1" line tc ll
+  line="$(grep '^cinv-client ' "$row_file" | head -n 1)"
+  tc="$(token_value_from_line "$line" task_count || true)"
+  ll="$(token_value_from_line "$line" lane_loops || true)"
+  printf '%s %s\n' "$tc" "$ll"
+}
+
+drop_inv_key_token() {
+  local key="$1"
+  awk -v k="$key=" '{ out=""; for (i=1; i<=NF; i++) { if (index($i,k) != 1) out = (out == "" ? $i : out " " $i) } print out }'
+}
+
+extract_inv_key_token() {
+  local line="$1" key="$2"
+  awk -v k="$key=" '{ for (i=1; i<=NF; i++) if (index($i,k) == 1) { print $i; exit } }' <<<"$line"
+}
+
+syn_inv_value() {
+  local client="$1" key="$2"
+  case "$key" in
+  client) if [ "$client" = std ]; then printf 'std'; else printf 'leanin'; fi ;;
+  mode) printf 'timing' ;;
+  execution) printf 'interpreted' ;;
+  protocol) printf 'h1' ;;
+  workload) printf 'bodyless' ;;
+  arm) if [ "$client" = std ]; then printf 'std-standalone'; else printf 'lean-standalone'; fi ;;
+  runtime) if [ "$client" = std ]; then printf 'std'; else printf 'leanin'; fi ;;
+  workers) printf '1' ;;
+  declared_workers) printf '1' ;;
+  connections) printf '1' ;;
+  max_connections) if [ "$client" = std ]; then printf '1'; else printf 'default'; fi ;;
+  m) printf '1' ;;
+  concurrency) printf '1' ;;
+  pending_limit) printf '64' ;;
+  handshake) printf 'none' ;;
+  warmup_s) printf '0.100' ;;
+  measure_s) printf '0.300' ;;
+  requests) printf '100' ;;
+  wall_s) printf '0.400' ;;
+  completed) printf '100' ;;
+  failed) printf '0' ;;
+  busy) printf '0' ;;
+  req_s) printf '100.000' ;;
+  p50_ns) printf '1000' ;;
+  p99_ns) printf '2000' ;;
+  window_cpu_s) printf '0.010' ;;
+  pre_window_cpu_s) printf '0.000' ;;
+  total_cpu_s) printf '0.010' ;;
+  h2_open_p50_ns | h2_open_total_ns | h2_pull_p50_ns | h2_pull_total_ns | \
+    run_p50_ns | run_total_ns | source_open_calls | source_next_calls | \
+    source_open_ns | source_next_ns) printf '0' ;;
+  total_wall_s) printf '0.500' ;;
+  max_ns) printf '3000' ;;
+  sampler_kind) printf 'bounded-log-histogram' ;;
+  sampler_buckets) printf '514' ;;
+  task_count) printf '1' ;;
+  lane_loops) printf '0:1' ;;
+  server_cpu_s) printf '0.050' ;;
+  load_before) printf '0.10' ;;
+  load_after) printf '0.20' ;;
+  peer_port) printf '12345' ;;
+  pinning) printf 'none' ;;
+  round) printf '1' ;;
+  esac
+}
+
+emit_syn_inv_row() {
+  local client="$1" kind="$2" line key
+  local -a keys=()
+  if [ "$kind" = raw ]; then
+    if [ "$client" = std ]; then keys=("${RAW_KEYS[@]}"); else keys=("${LEANIN_RAW_KEYS[@]}"); fi
+    line="cinv-client"
+  else
+    if [ "$client" = std ]; then keys=("${TIMING_KEYS[@]}"); else keys=("${LEANIN_TIMING_KEYS[@]}"); fi
+    line="cinv-timing"
+  fi
+  for key in "${keys[@]}"; do
+    line+=" $key=$(syn_inv_value "$client" "$key")"
+  done
+  printf '%s\n' "$line"
+}
+
+syn_row_validate_pair() {
+  local meta="$1" timing="$2" raw="$3"
+  validate_timing_row "synthetic" "$timing" "$meta" 1 || return 1
+  validate_raw_against_timing "synthetic" "$raw" "$meta" || return 1
+}
+
+syn_row_validate_timing() {
+  local meta="$1" timing="$2"
+  validate_timing_row "synthetic" "$timing" "$meta" 1
+}
+
+syn_row_validate_raw() {
+  local meta="$1" timing="$2" raw="$3"
+  validate_timing_row "synthetic" "$timing" "$meta" 1 || return 1
+  validate_raw_against_timing "synthetic" "$raw" "$meta" || return 1
+}
+
+run_syn_row_control() {
+  local expect="$1" label="$2" frag="$3"
+  shift 3
+  local out rc=0
+  out="$("$@" 2>&1)" || rc=$?
+  if [ "$expect" = accept ]; then
+    if [ "$rc" -eq 0 ]; then
+      printf 'PASS synthetic row %s: valid fixture accepted\n' "$label"
+    else
+      log_fail "synthetic row $label: valid fixture rejected: $out"
+    fi
+  else
+    if [ "$rc" -eq 0 ]; then
+      log_fail "synthetic row $label: invalid fixture accepted"
+      return 0
+    fi
+    if [ -n "$frag" ] && [[ $out != *"$frag"* ]]; then
+      log_fail "synthetic row $label: rejected with unexpected diagnostic: $out"
+    fi
+    printf 'PASS synthetic row %s: invalid fixture rejected\n' "$label"
+  fi
+}
+
+run_synthetic_row_controls() {
+  local dir="$tmp_dir/synthetic-rows"
+  mkdir -p "$dir" || {
+    log_fail "synthetic row controls: could not create directory"
+    return 1
+  }
+  local meta_leanin="$dir/meta.leanin" meta_std="$dir/meta.std"
+  cat >"$meta_leanin" <<'EOF'
+cinv-meta mode=timing
+cinv-meta protocol=h1
+cinv-meta workload=bodyless
+cinv-meta arm=lean-standalone
+cinv-meta execution=interpreted
+cinv-meta max_connections=default
+cinv-meta m=1
+cinv-meta concurrency=1
+cinv-meta handshake=none
+cinv-meta pinning=none
+cinv-meta warmup_seconds=0.1
+cinv-meta measure_seconds=0.3
+EOF
+  cat >"$meta_std" <<'EOF'
+cinv-meta mode=timing
+cinv-meta protocol=h1
+cinv-meta workload=bodyless
+cinv-meta arm=std-standalone
+cinv-meta execution=interpreted
+cinv-meta max_connections=1
+cinv-meta m=1
+cinv-meta concurrency=1
+cinv-meta handshake=none
+cinv-meta pinning=none
+cinv-meta warmup_seconds=0.1
+cinv-meta measure_seconds=0.3
+EOF
+  local leanin_raw leanin_timing std_raw std_timing
+  leanin_raw="$(emit_syn_inv_row leanin raw)"
+  leanin_timing="$(emit_syn_inv_row leanin timing)"
+  std_raw="$(emit_syn_inv_row std raw)"
+  std_timing="$(emit_syn_inv_row std timing)"
+
+  run_syn_row_control accept leanin-pair "" syn_row_validate_pair "$meta_leanin" "$leanin_timing" "$leanin_raw"
+  run_syn_row_control accept std-pair "" syn_row_validate_pair "$meta_std" "$std_timing" "$std_raw"
+
+  local tail_tokens="" tk
+  for tk in "${LEANIN_TAIL_KEYS[@]}"; do
+    tail_tokens+=" $(extract_inv_key_token "$leanin_timing" "$tk")"
+  done
+  local timing_without_tail
+  timing_without_tail="$(printf '%s\n' "$leanin_timing" | drop_inv_key_token total_wall_s)"
+  for tk in max_ns sampler_kind sampler_buckets task_count lane_loops; do
+    timing_without_tail="$(printf '%s\n' "$timing_without_tail" | drop_inv_key_token "$tk")"
+  done
+
+  run_syn_row_control reject leanin-raw-missing-tail "expected 45 tokens" \
+    syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+    "${leanin_raw/ total_wall_s=0.500 max_ns=3000 sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=1 lane_loops=0:1/}"
+  run_syn_row_control reject leanin-timing-missing-tail "expected 51 tokens" \
+    syn_row_validate_timing "$meta_leanin" "$timing_without_tail"
+  local missing_key
+  for missing_key in "${LEANIN_TAIL_KEYS[@]}"; do
+    run_syn_row_control reject "leanin-timing-missing-$missing_key" "expected 51 tokens" \
+      syn_row_validate_timing "$meta_leanin" \
+      "$(printf '%s\n' "$leanin_timing" | drop_inv_key_token "$missing_key")"
+    run_syn_row_control reject "leanin-raw-missing-$missing_key" "expected 45 tokens" \
+      syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+      "$(printf '%s\n' "$leanin_raw" | drop_inv_key_token "$missing_key")"
+  done
+  run_syn_row_control reject leanin-timing-wrong-sampler-kind "sampler_kind" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/sampler_kind=bounded-log-histogram/sampler_kind=array}"
+  run_syn_row_control reject leanin-timing-buckets-513 "expected 514" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/sampler_buckets=514/sampler_buckets=513}"
+  run_syn_row_control reject leanin-timing-buckets-zero "sampler_buckets is not a positive integer" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/sampler_buckets=514/sampler_buckets=0}"
+  run_syn_row_control reject leanin-timing-total-wall-short "total_wall_s" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/total_wall_s=0.500/total_wall_s=0.5}"
+  run_syn_row_control reject leanin-timing-total-wall-text "total_wall_s" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/total_wall_s=0.500/total_wall_s=abc}"
+  run_syn_row_control reject leanin-timing-max-ns-negative "max_ns" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/max_ns=3000/max_ns=-1}"
+  run_syn_row_control reject leanin-timing-max-ns-lt-p99 "max_ns < p99_ns" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/p99_ns=2000/p99_ns=9000}"
+  run_syn_row_control reject leanin-timing-task-count-zero "task_count" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/task_count=1/task_count=0}"
+  run_syn_row_control reject leanin-timing-lane-malformed "lane_loops" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/lane_loops=0:1/lane_loops=0-1}"
+  run_syn_row_control reject leanin-timing-lane-sum "lane_loops loop sum" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/lane_loops=0:1/lane_loops=0:2}"
+  run_syn_row_control reject leanin-timing-tail-order "position" \
+    syn_row_validate_timing "$meta_leanin" \
+    "${leanin_timing/sampler_kind=bounded-log-histogram sampler_buckets=514/sampler_buckets=514 sampler_kind=bounded-log-histogram}"
+  run_syn_row_control reject leanin-timing-tail-after-pinning "total_wall_s" \
+    syn_row_validate_timing "$meta_leanin" "${timing_without_tail}$tail_tokens"
+  run_syn_row_control reject leanin-raw-wrong-sampler-kind "sampler_kind" \
+    syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+    "${leanin_raw/sampler_kind=bounded-log-histogram/sampler_kind=array}"
+  run_syn_row_control reject leanin-raw-task-count-zero "task_count" \
+    syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+    "${leanin_raw/task_count=1/task_count=0}"
+  run_syn_row_control reject leanin-raw-lane-sum "lane_loops loop sum" \
+    syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+    "${leanin_raw/lane_loops=0:1/lane_loops=0:2}"
+  run_syn_row_control reject leanin-raw-max-ns-lt-p99 "max_ns < p99_ns" \
+    syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+    "${leanin_raw/p99_ns=2000/p99_ns=9000}"
+  run_syn_row_control reject leanin-raw-tail-order "position" \
+    syn_row_validate_raw "$meta_leanin" "$leanin_timing" \
+    "${leanin_raw/sampler_kind=bounded-log-histogram sampler_buckets=514/sampler_buckets=514 sampler_kind=bounded-log-histogram}"
+  run_syn_row_control reject leanin-tail-binding "total_wall_s" \
+    syn_row_validate_pair "$meta_leanin" \
+    "${leanin_timing/total_wall_s=0.500/total_wall_s=0.501}" "$leanin_raw"
+  run_syn_row_control reject std-raw-with-tail "expected 39 tokens" \
+    syn_row_validate_raw "$meta_std" "$std_timing" "$std_raw$tail_tokens"
+  run_syn_row_control reject std-timing-with-tail "expected 45 tokens" \
+    syn_row_validate_timing "$meta_std" "$std_timing$tail_tokens"
 }
 
 check_timing_raw_files() {
@@ -1373,10 +1777,11 @@ check_timing_raw_files() {
 verify_timing_run() {
   # $1 label, $2 rc, $3 stdout, $4 stderr, $5 out_dir, $6 expected_exec, $7 arm, $8 proto,
   # $9 workload, ${10} warmup_s option, ${11} measure_s option, ${12} rounds, ${13} metered yes/no,
-  # ${14} kind, ${15} handshake
+  # ${14} kind, ${15} handshake, ${16} concurrency (default 1)
   local label="$1" rc="$2" stdout="$3" stderr="$4" out_dir="$5" expected_exec="$6"
   local arm="$7" proto="$8" workload="$9" warmup_s="${10}" measure_s="${11}"
   local rounds="${12}" metered="${13}" kind="${14}" handshake="${15:-none}"
+  local expected_concurrency="${16:-1}"
   local ok=1 out_abs meta total_lines expected_lines i offset expected_prefix
   if [ "$rc" -ne 0 ]; then
     log_fail "$label: exited $rc, expected 0"
@@ -1448,7 +1853,7 @@ verify_timing_run() {
     require_meta_eq "$label" "$meta" max_connections "$expected_maxconn" || ok=0
     require_meta_eq "$label" "$meta" m "$expected_m" || ok=0
     require_meta_eq "$label" "$meta" clients 1 || ok=0
-    require_meta_eq "$label" "$meta" concurrency 1 || ok=0
+    require_meta_eq "$label" "$meta" concurrency "$expected_concurrency" || ok=0
     require_meta_eq "$label" "$meta" requests 0 || ok=0
     require_meta_eq "$label" "$meta" warmup_requests 0 || ok=0
     require_meta_eq "$label" "$meta" warmup_seconds "$warmup_s" || ok=0
@@ -2039,6 +2444,13 @@ check_cleanup "refusals" "" || true
 phase_clean "$phase2_before" "phase-2: host gate and validation refusals"
 
 # ---------------------------------------------------------------------------
+# Phase 2b: synthetic LeanIn and legacy std row grammar and relation controls.
+# ---------------------------------------------------------------------------
+phase2b_before=$fail
+run_synthetic_row_controls
+phase_clean "$phase2b_before" "phase-2b: synthetic LeanIn and legacy std rows accept valid rows and reject malformed/missing/reordered/misplaced/appended-tail/relation-breaking rows"
+
+# ---------------------------------------------------------------------------
 # Phase 3: callgrind summarizer synthetic fixtures and refusals.
 # ---------------------------------------------------------------------------
 phase3_before=$fail
@@ -2542,7 +2954,28 @@ run_cinv timing-handshake 300 "" "$run_tmp5" timing "${interpreted_build_flags[@
 verify_timing_run "timing-handshake" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" \
   interpreted lean-standalone h1 handshake 0.1 0.2 1 no handshake_h1 reuse || true
 check_cleanup "timing-handshake" "$run_tmp5" || true
-phase_clean "$phase4_before" "phase-4: bounded interpreted/native timing and handshake dry-runs"
+
+# Interpreted LeanIn h1 bodyless timing construction at concurrency 1 and 8.
+for conc in 1 8; do
+  label="timing-construction-c$conc"
+  out_dir="$tmp_dir/out-$label"
+  run_tmp="$(make_run_tmp "$label")"
+  rm -rf "$out_dir"
+  run_cinv "$label" 300 "" "$run_tmp" timing "${interpreted_build_flags[@]}" \
+    --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+    --arm lean-standalone --protocol h1 --workload bodyless --concurrency "$conc" "${PIN_OPTS[@]}"
+  verify_before=$fail
+  verify_timing_run "$label" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" \
+    interpreted lean-standalone h1 bodyless 0.1 0.2 1 no bodyless_h1 none "$conc" || true
+  if [ "$fail" -eq "$verify_before" ] && [ "$LAST_RC" -eq 0 ]; then
+    capture_row_construction "$out_dir/round1-lean-standalone-h1-bodyless-none.row" \
+      >"$tmp_dir/timing-c$conc.construction"
+  else
+    log_fail "$label: construction record unavailable"
+  fi
+  check_cleanup "$label" "$run_tmp" || true
+done
+phase_clean "$phase4_before" "phase-4: bounded interpreted/native timing and handshake dry-runs plus c1/c8 LeanIn construction rows"
 
 # ---------------------------------------------------------------------------
 # Phase 5: bounded gated profile flows with synthetic delegating wrappers.
@@ -2587,9 +3020,10 @@ EOF
 
 validate_profile_flow() {
   # $1 label, $2 rc, $3 stdout, $4 stderr, $5 out_dir, $6 execution, $7 requests,
-  # $8 warmup_requests, $9 vglog, ${10} cclog, ${11} arm
+  # $8 warmup_requests, $9 vglog, ${10} cclog, ${11} arm, ${12} concurrency (default 1)
   local label="$1" rc="$2" stdout="$3" stderr="$4" out_dir="$5" execution="$6"
   local requests="$7" warmup_requests="$8" vglog="$9" cclog="${10}" arm="${11}"
+  local concurrency="${12:-1}"
   local ok=1 out_abs meta total_lines i event_lines meta_lines
   local cg_lines first_cg total_cg
   if [ "$rc" -ne 0 ]; then
@@ -2724,11 +3158,16 @@ validate_profile_flow() {
     log_fail "$label: raw .row does not equal cinv-client row in client capture"
     ok=0
   fi
-  parse_keyed_line RKV "$label raw" "$raw_line" cinv-client $((1 + ${#RAW_KEYS[@]})) \
-    "${RAW_KEYS[@]}" || ok=0
+  local -a raw_keys=("${RAW_KEYS[@]}")
+  if is_leanin_arm "$arm"; then
+    raw_keys=("${LEANIN_RAW_KEYS[@]}")
+  fi
+  parse_keyed_line RKV "$label raw" "$raw_line" cinv-client $((1 + ${#raw_keys[@]})) \
+    "${raw_keys[@]}" || ok=0
   if [ "$ok" -eq 1 ]; then
     validate_raw_relations "$label" "$meta" || ok=0
     require_meta_eq "$label" "$meta" mode profile || ok=0
+    require_meta_eq "$label" "$meta" concurrency "$concurrency" || ok=0
     require_meta_eq "$label" "$meta" execution "$execution" || ok=0
     check_meta_native_provenance "$label" "$meta" "$execution" "$arm" || ok=0
     require_meta_eq "$label" "$meta" arm "$arm" || ok=0
@@ -2898,9 +3337,61 @@ else
     --out "$ip_out" --requests 1 --warmup-requests 0 --arm lean-standalone --protocol h1 \
     --workload bodyless --valgrind "$ip_vgw" --callgrind-control "$ip_ccw"
   validate_profile_flow "profile-interpreted" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
-    "$ip_out" interpreted 1 0 "$ip_vglog" "$ip_cclog" "lean-standalone" || true
+    "$ip_out" interpreted 1 0 "$ip_vglog" "$ip_cclog" "lean-standalone" 1 || true
+  if [ "$LAST_RC" -eq 0 ] && [ -f "$ip_out/callgrind.lean-standalone.row" ]; then
+    capture_row_construction "$ip_out/callgrind.lean-standalone.row" \
+      >"$tmp_dir/profile-c1.construction"
+  fi
   check_cleanup "profile-interpreted" "$ip_tmp" || true
   phase_clean "$ip_before" "profile-interpreted: gated READY/GO/DONE flow and summarizer shape"
+
+  # Interpreted profile flow at concurrency 8 for construction parity with timing.
+  p8_before=$fail
+  read -r p8_vgw p8_ccw p8_vglog p8_cclog <<<"$(create_wrappers interpreted-c8 \
+    "$real_valgrind" "$real_control")"
+  : >"$p8_vglog"
+  : >"$p8_cclog"
+  p8_out="$tmp_dir/out-profile-interpreted-c8"
+  p8_tmp="$(make_run_tmp profile-interpreted-c8)"
+  rm -rf "$p8_out"
+  run_cinv profile-interpreted-c8 300 "" "$p8_tmp" profile "${interpreted_build_flags[@]}" \
+    --out "$p8_out" --requests 1 --warmup-requests 0 --concurrency 8 \
+    --arm lean-standalone --protocol h1 --workload bodyless \
+    --valgrind "$p8_vgw" --callgrind-control "$p8_ccw"
+  validate_profile_flow "profile-interpreted-c8" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+    "$p8_out" interpreted 1 0 "$p8_vglog" "$p8_cclog" "lean-standalone" 8 || true
+  if [ "$LAST_RC" -eq 0 ] && [ -f "$p8_out/callgrind.lean-standalone.row" ]; then
+    capture_row_construction "$p8_out/callgrind.lean-standalone.row" \
+      >"$tmp_dir/profile-c8.construction"
+  fi
+  check_cleanup "profile-interpreted-c8" "$p8_tmp" || true
+  phase_clean "$p8_before" "profile-interpreted-c8: gated READY/GO/DONE flow at concurrency 8"
+
+  parity_before=$fail
+  if [ -f "$tmp_dir/timing-c1.construction" ] && [ -f "$tmp_dir/timing-c8.construction" ] &&
+    [ -f "$tmp_dir/profile-c1.construction" ] && [ -f "$tmp_dir/profile-c8.construction" ]; then
+    timing_c1="$(cat "$tmp_dir/timing-c1.construction")"
+    timing_c8="$(cat "$tmp_dir/timing-c8.construction")"
+    profile_c1="$(cat "$tmp_dir/profile-c1.construction")"
+    profile_c8="$(cat "$tmp_dir/profile-c8.construction")"
+    exp_c1="$(expected_construction_for lean-standalone 1 1)"
+    exp_c8="$(expected_construction_for lean-standalone 1 8)"
+    if [ "$timing_c8" != "$profile_c8" ]; then
+      log_fail "construction parity: timing c8 '$timing_c8' != profile c8 '$profile_c8'"
+    fi
+    if [ "$timing_c1" != "$profile_c1" ]; then
+      log_fail "construction parity: timing c1 '$timing_c1' != profile c1 '$profile_c1'"
+    fi
+    if [ "$timing_c8" != "$exp_c8" ] || [ "$timing_c1" != "$exp_c1" ]; then
+      log_fail "construction parity: c8 '$timing_c8' c1 '$timing_c1' expected c8 '$exp_c8' c1 '$exp_c1'"
+    fi
+    if [ "$timing_c1" = "$timing_c8" ]; then
+      log_fail "construction parity: c1 construction '$timing_c1' does not differ from c8 '$timing_c8'"
+    fi
+    phase_clean "$parity_before" "construction parity: timing and profile c8 rows share task_count/lane_loops ($exp_c8), c1 rows share $exp_c1 and differ"
+  else
+    log_fail "construction parity: missing timing/profile c1 or c8 construction records"
+  fi
 
   # Native profile flow.
   np_before=$fail

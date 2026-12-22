@@ -30,7 +30,8 @@
 #     started with `--max-streams 8` for H2 rows. LeanIn H2 backpressure validates a 96 KiB
 #     response prefix (past the 64 KiB HTTP/2 window, below the production 1024-frame response
 #     cap) and cancels; its raw row and cperf row carry the two suffix keys
-#     `backpressure_prefix_bytes=98304 backpressure_cancel=true` after the core keys.
+#     `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after the
+#     LeanIn raw tail keys and the inline cperf tail keys respectively.
 #   * Lean arms use pending_limit 64 (>= every offered concurrency) so smoke has `busy=0`.
 #     Node and hyper anchors report pending_limit equal to offered concurrency.
 #   * `lean-client-nK` has workers=K (H1 connections = K * effective maxConnections, H2
@@ -42,9 +43,14 @@
 #
 # Scheduling: jobs are built in declared arm order and per-arm workload order; odd rounds
 # run jobs forward and even rounds run the exact reverse. Each raw job writes `$base.row`
-# (the raw 21-key or 23-key `cperf-client` row), `$base.peer.out`, `$base.peer.err` and
-# `$base.err` under `--out`, where `$base` is
+# (the raw `cperf-client` row: 22 tokens for std/node/hyper, 31 for LeanIn, 33 with the
+# H2-backpressure suffix last for LeanIn H2 backpressure), `$base.peer.out`,
+# `$base.peer.err` and `$base.err` under `--out`, where `$base` is
 # `$out/round<r>-<arm>-<proto>-<workload>-mc<maxconn>-m<m>-c<concurrency>-<handshake>`.
+# Node and hyper clients receive `ANCHOR_METRICS_DIR` pointing at a per-job directory
+# under the temporary work directory and write `<pid>.metrics` there before printing the
+# row; the harness reads the single metrics file to obtain window/pre-window/total CPU
+# and total wall seconds and requires `measure_wall_s` to equal the raw row's `wall_s`.
 #
 # Stdout schema: only the following lines are printed on stdout:
 #   1. `cperf-meta <key>=<value>` lines first, in the fixed key order:
@@ -58,23 +64,34 @@
 #        workloads out_dir headroom_construction caveat
 #      The same header lines and the raw lscpu/affinity/loadavg/toolchain output are written
 #      to `<out>/metadata.txt`.
-#   2. per round and job, one `cperf` row with the 28 core keys in this exact order:
+#   2. per round and job, one `cperf` row with the 28 legacy core keys then the 12 inline
+#      standardized tail keys in this exact order:
 #        round arm client runtime protocol workload workers clients connections
 #        max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s
 #        completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before
-#        load_after peer_port
-#      plus `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port` on
-#      LeanIn H2 backpressure rows.
+#        load_after peer_port total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s
+#        client_process_model client_role server_construction server_cpu_construction
+#        match_class matched_against diagnostic_reason cpu_construction
+#      plus `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after
+#      `cpu_construction` on LeanIn H2 backpressure rows.
 #   3. immediately after each `cperf` row for `hyper-h1-multi`/`hyper-h2-multi`, one
-#      `cperf-headroom` row with the same 28 core keys plus `source_arm=hyper-<proto>-multi`
-#      after `peer_port`.
+#      `cperf-headroom` row with the same 40 keys plus `source_arm=hyper-<proto>-multi`
+#      last.
 #   Raw `cperf-client` rows are never printed on stdout.
 #
-# CPU and load: a client invocation is held open after its row until stdin EOF; client CPU is
-# the sum of `utime+stime` ticks over the process tree rooted at the spawned client PID
-# (including wrapper and child processes) divided by `getconf CLK_TCK`, sampled from before
-# the row to the held-open point. Server CPU is the same tree sum for the peer, sampled before
-# client start and after the row. Per-job `load_before`/`load_after` and the run metadata
+# CPU and load: `wall_s` is the measured-window wall seconds on every row, and
+# `client_cpu_s` equals `window_cpu_s` (CPU consumed inside the measured window) on every
+# row; the standardized construction fields are emitted inline on the `cperf` row.
+# LeanIn rows report the driver's `window_cpu_s`/`pre_window_cpu_s`/`total_cpu_s`/
+# `total_wall_s` with `cpu_construction=client-window-self`; node and hyper rows read the
+# same fields from their per-job `ANCHOR_METRICS_DIR` sidecar with
+# `cpu_construction=client-window-self`; std-standalone keeps the legacy 21-key raw row and
+# reports external process-tree invocation CPU as `window_cpu_s`/`total_cpu_s` with
+# `pre_window_cpu_s=0.000`, external spawn-to-row wall as `total_wall_s`, and
+# `cpu_construction=std-invocation-proc-tree`. Server CPU is the peer process-tree CPU
+# sampled before client start and after the row, recorded with
+# `server_cpu_construction=peer-proc-tree-invocation`. `server_construction` is built from
+# the peer's `serve-server` line. Per-job `load_before`/`load_after` and the run metadata
 # `load_before`/`load_after` record the first field of `/proc/loadavg`.
 #
 # Pinning: `--server-cpus`/`--client-cpus` prefix the peer/client commands with
@@ -136,9 +153,10 @@ usage() {
 usage: bash bench/scripts/run-client-perf.sh [OPTIONS]
 
 Focused client-performance harness. Run from the repository root through the dev shell.
-Emits a leading `cperf-meta` block, then one `cperf` row per scheduled job in alternating
-round order, plus a `cperf-headroom` row after each `hyper-h1-multi`/`hyper-h2-multi` row.
-Raw `cperf-client` rows and peer/client logs are written under `--out`.
+Emits a leading `cperf-meta` block, then one 40-key `cperf` row per scheduled job in
+alternating round order, plus a 41-key `cperf-headroom` row after each
+`hyper-h1-multi`/`hyper-h2-multi` row. Raw `cperf-client` rows and peer/client logs
+are written under `--out`.
 
 Arms:
   lean-client-n1 lean-client-n2 lean-client-n4 lean-client-n8
@@ -210,6 +228,13 @@ validate_cpu_list() {
 
 three_decimal() {
   awk -v v="$1" 'BEGIN { printf "%.3f", v + 0 }'
+}
+
+now_uptime_seconds() {
+  local value
+  value="$(awk '{print $1}' /proc/uptime 2>/dev/null)"
+  [[ $value =~ ^[0-9]+([.][0-9]+)?$ ]] || return 1
+  printf '%s' "$value"
 }
 
 loadavg_one() {
@@ -604,9 +629,55 @@ row_fail() {
   printf 'run-client-perf: %s: raw row invalid: %s\n' "$base_path" "$*" >&2
 }
 
+read_anchor_metrics() {
+  local metrics_dir="$1" label="$2"
+  local -a files=()
+  local file
+  if [ -n "$metrics_dir" ] && [ -d "$metrics_dir" ]; then
+    while IFS= read -r file; do files+=("$file"); done < <(
+      find "$metrics_dir" -maxdepth 1 -type f -name '*.metrics' 2>/dev/null | LC_ALL=C sort
+    )
+  fi
+  if [ "${#files[@]}" -ne 1 ]; then
+    row_fail "$label" "expected one anchor metrics file in ${metrics_dir:-<unset>}, got ${#files[@]}"
+    return 1
+  fi
+  declare -A metrics=()
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    if ! [[ $line =~ ^([a-z_]+)=([0-9]+\.[0-9]{3})$ ]]; then
+      row_fail "$label" "malformed anchor metrics line: '$line'"
+      return 1
+    fi
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    if [ -n "${metrics[$key]+x}" ]; then
+      row_fail "$label" "duplicate anchor metrics key: $key"
+      return 1
+    fi
+    metrics[$key]="$value"
+  done <"${files[0]}"
+  for key in window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s measure_wall_s; do
+    if [ -z "${metrics[$key]:-}" ]; then
+      row_fail "$label" "anchor metrics missing $key"
+      return 1
+    fi
+  done
+  if [ "${#metrics[@]}" -ne 5 ]; then
+    row_fail "$label" "anchor metrics contains unexpected keys"
+    return 1
+  fi
+  MC_WINDOW_CPU_S="${metrics[window_cpu_s]}"
+  MC_PRE_WINDOW_CPU_S="${metrics[pre_window_cpu_s]}"
+  MC_TOTAL_CPU_S="${metrics[total_cpu_s]}"
+  MC_TOTAL_WALL_S="${metrics[total_wall_s]}"
+  MC_MEASURE_WALL_S="${metrics[measure_wall_s]}"
+}
+
 validate_and_append_row() {
   local round="$1" spec="$2" base="$3" port="$4"
   local client_cpu_s="$5" server_cpu_s="$6" load_before="$7" load_after="$8"
+  local server_construction="$9" ext_total_wall_s="${10}" metrics_dir="${11}"
   local arm proto workload server_wl workers maxconn m concurrency handshake pending clients
   IFS='|' read -r arm proto workload server_wl workers maxconn m concurrency handshake pending clients <<<"$spec"
   local row_file="$base.row"
@@ -641,9 +712,19 @@ validate_and_append_row() {
       ;;
     esac
   fi
+  local row_client=""
+  if [ "${#tokens[@]}" -ge 2 ] && [[ ${tokens[1]} == client=* ]]; then
+    row_client="${tokens[1]#client=}"
+  fi
+  local -i is_leanin=0
+  if [ "$row_client" = "leanin" ]; then is_leanin=1; fi
   local -a raw_keys=(client protocol workload runtime workers declared_workers
     connections max_connections m concurrency pending_limit handshake warmup_s
     measure_s wall_s completed failed busy req_s p50_ns p99_ns)
+  if [ "$is_leanin" -eq 1 ]; then
+    raw_keys+=(window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s max_ns
+      sampler_kind sampler_buckets task_count lane_loops)
+  fi
   local expected_tokens=$((1 + ${#raw_keys[@]} + 2 * is_h2bp))
   if [ "${#tokens[@]}" -ne "$expected_tokens" ]; then
     row_fail "$base" "expected $expected_tokens tokens, got ${#tokens[@]}"
@@ -662,9 +743,10 @@ validate_and_append_row() {
       return 1
     fi
   done
+  local suffix_idx=$((1 + ${#raw_keys[@]}))
   if [ "$is_h2bp" -eq 1 ]; then
-    if [ "${tokens[22]}" != "backpressure_prefix_bytes=98304" ] ||
-      [ "${tokens[23]}" != "backpressure_cancel=true" ]; then
+    if [ "${tokens[$suffix_idx]}" != "backpressure_prefix_bytes=98304" ] ||
+      [ "${tokens[$((suffix_idx + 1))]}" != "backpressure_cancel=true" ]; then
       row_fail "$base" "LeanIn H2 backpressure suffix keys missing or malformed"
       return 1
     fi
@@ -680,6 +762,19 @@ validate_and_append_row() {
   local r_wall_s="${tokens[15]#*=}" r_completed="${tokens[16]#*=}"
   local r_failed="${tokens[17]#*=}" r_busy="${tokens[18]#*=}"
   local r_req_s="${tokens[19]#*=}" r_p50_ns="${tokens[20]#*=}" r_p99_ns="${tokens[21]#*=}"
+  local r_window_cpu_s="" r_pre_cpu_s="" r_total_cpu_s="" r_total_wall_s=""
+  local r_max_ns="" r_sampler_kind="" r_sampler_buckets="" r_task_count="" r_lane_loops=""
+  if [ "$is_leanin" -eq 1 ]; then
+    r_window_cpu_s="${tokens[22]#*=}"
+    r_pre_cpu_s="${tokens[23]#*=}"
+    r_total_cpu_s="${tokens[24]#*=}"
+    r_total_wall_s="${tokens[25]#*=}"
+    r_max_ns="${tokens[26]#*=}"
+    r_sampler_kind="${tokens[27]#*=}"
+    r_sampler_buckets="${tokens[28]#*=}"
+    r_task_count="${tokens[29]#*=}"
+    r_lane_loops="${tokens[30]#*=}"
+  fi
 
   local field
   for field in r_workers r_declared r_connections r_m r_concurrency r_pending \
@@ -695,6 +790,32 @@ validate_and_append_row() {
       return 1
     fi
   done
+  if [ "$is_leanin" -eq 1 ]; then
+    for field in r_window_cpu_s r_pre_cpu_s r_total_cpu_s r_total_wall_s; do
+      if ! [[ ${!field} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+        row_fail "$base" "$field is not a three-decimal number: '${!field}'"
+        return 1
+      fi
+    done
+    if ! [[ $r_max_ns =~ ^[0-9]+$ ]]; then
+      row_fail "$base" "max_ns is not an unsigned integer: '$r_max_ns'"
+      return 1
+    fi
+    for field in r_sampler_buckets r_task_count; do
+      if ! [[ ${!field} =~ ^[1-9][0-9]*$ ]]; then
+        row_fail "$base" "$field is not a positive integer: '${!field}'"
+        return 1
+      fi
+    done
+    if [ "$r_sampler_kind" != "bounded-log-histogram" ]; then
+      row_fail "$base" "sampler_kind=$r_sampler_kind expected bounded-log-histogram"
+      return 1
+    fi
+    if ! [[ $r_lane_loops =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+      row_fail "$base" "lane_loops is malformed: '$r_lane_loops'"
+      return 1
+    fi
+  fi
   if ! [[ $r_maxconn == default || $r_maxconn =~ ^[1-9][0-9]*$ ]]; then
     row_fail "$base" "max_connections is not default or a positive integer: '$r_maxconn'"
     return 1
@@ -809,8 +930,51 @@ validate_and_append_row() {
     return 1
   fi
 
-  local cperf_line
-  cperf_line="cperf round=$round arm=$arm client=$r_client runtime=$r_runtime protocol=$r_protocol workload=$r_workload workers=$r_workers clients=$clients connections=$r_connections max_connections=$r_maxconn m=$r_m concurrency=$r_concurrency pending_limit=$r_pending handshake=$r_handshake warmup_s=$r_warmup_s measure_s=$r_measure_s wall_s=$r_wall_s completed=$r_completed failed=$r_failed busy=$r_busy req_s=$r_req_s p50_ns=$r_p50_ns p99_ns=$r_p99_ns client_cpu_s=$client_cpu_s server_cpu_s=$server_cpu_s load_before=$load_before load_after=$load_after peer_port=$port"
+  local window_cpu_s="" pre_window_cpu_s="" total_cpu_s="" total_wall_s=""
+  local cpu_construction=""
+  case "$exp_client" in
+  leanin)
+    window_cpu_s="$r_window_cpu_s"
+    pre_window_cpu_s="$r_pre_cpu_s"
+    total_cpu_s="$r_total_cpu_s"
+    total_wall_s="$r_total_wall_s"
+    cpu_construction="client-window-self"
+    ;;
+  std)
+    window_cpu_s="$client_cpu_s"
+    pre_window_cpu_s="0.000"
+    total_cpu_s="$client_cpu_s"
+    total_wall_s="$ext_total_wall_s"
+    cpu_construction="std-invocation-proc-tree"
+    ;;
+  node | hyper)
+    if ! read_anchor_metrics "$metrics_dir" "$base"; then
+      return 1
+    fi
+    if [ "$MC_MEASURE_WALL_S" != "$r_wall_s" ]; then
+      row_fail "$base" "metrics measure_wall_s=$MC_MEASURE_WALL_S != raw wall_s=$r_wall_s"
+      return 1
+    fi
+    window_cpu_s="$MC_WINDOW_CPU_S"
+    pre_window_cpu_s="$MC_PRE_WINDOW_CPU_S"
+    total_cpu_s="$MC_TOTAL_CPU_S"
+    total_wall_s="$MC_TOTAL_WALL_S"
+    cpu_construction="client-window-self"
+    ;;
+  esac
+  local client_process_model
+  case "$exp_client:$exp_runtime" in
+  leanin:*) client_process_model="single-process-carrier-threads" ;;
+  std:*) client_process_model="single-process-client-facade" ;;
+  node:*) client_process_model="single-process-event-loop" ;;
+  hyper:single) client_process_model="single-process-current-thread-runtime" ;;
+  hyper:multi) client_process_model="single-process-multi-thread-tokio-runtime" ;;
+  *) row_fail "$base" "internal: no client_process_model for $exp_client/$exp_runtime"; return 1 ;;
+  esac
+
+  local cperf_base_line
+  cperf_base_line="cperf round=$round arm=$arm client=$r_client runtime=$r_runtime protocol=$r_protocol workload=$r_workload workers=$r_workers clients=$clients connections=$r_connections max_connections=$r_maxconn m=$r_m concurrency=$r_concurrency pending_limit=$r_pending handshake=$r_handshake warmup_s=$r_warmup_s measure_s=$r_measure_s wall_s=$r_wall_s completed=$r_completed failed=$r_failed busy=$r_busy req_s=$r_req_s p50_ns=$r_p50_ns p99_ns=$r_p99_ns client_cpu_s=$window_cpu_s server_cpu_s=$server_cpu_s load_before=$load_before load_after=$load_after peer_port=$port total_wall_s=$total_wall_s window_cpu_s=$window_cpu_s pre_window_cpu_s=$pre_window_cpu_s total_cpu_s=$total_cpu_s client_process_model=$client_process_model client_role=client-vs-anchor server_construction=$server_construction server_cpu_construction=peer-proc-tree-invocation match_class=diagnostic-only matched_against=none diagnostic_reason=focused-client-harness cpu_construction=$cpu_construction"
+  local cperf_line="$cperf_base_line"
   if [ "$is_h2bp" -eq 1 ]; then
     cperf_line+=" backpressure_prefix_bytes=98304 backpressure_cancel=true"
   fi
@@ -820,7 +984,7 @@ validate_and_append_row() {
       return 1
     }
   if [ "$arm" = hyper-h1-multi ] || [ "$arm" = hyper-h2-multi ]; then
-    printf 'cperf-headroom %s source_arm=%s\n' "${cperf_line#cperf }" "$arm" >>"$rows_file" ||
+    printf 'cperf-headroom %s source_arm=%s\n' "${cperf_base_line#cperf }" "$arm" >>"$rows_file" ||
       {
         row_fail "$base" "could not append cperf-headroom row"
         return 1
@@ -868,6 +1032,50 @@ run_job() {
     return 1
   fi
 
+  local server_meta_line="" i
+  for i in $(seq 1 200); do
+    server_meta_line="$(sed -n '/^serve-server /{p;q;}' "$server_out" 2>/dev/null)"
+    if [ -n "$server_meta_line" ]; then break; fi
+    if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
+    sleep 0.05
+  done
+  if [ -z "$server_meta_line" ]; then
+    printf 'run-client-perf: %s: peer serve-server line missing (stderr: %s)\n' \
+      "$base" "$(tail -n 3 "$server_err" 2>/dev/null | tr '\n' ' ')" >&2
+    exec 3>&-
+    server_fd_open=0
+    if kill -0 "$server_pid" 2>/dev/null; then kill "$server_pid" 2>/dev/null; fi
+    wait "$server_pid" 2>/dev/null
+    server_pid=""
+    return 1
+  fi
+  local -a server_meta_tokens=()
+  read -r -a server_meta_tokens <<<"$server_meta_line"
+  local server_construction="" server_runtime="" server_workers="" server_declared=""
+  if [ "${#server_meta_tokens[@]}" -eq 4 ] &&
+    [[ ${server_meta_tokens[0]} == serve-server ]] &&
+    [[ ${server_meta_tokens[1]} == runtime=* ]] &&
+    [[ ${server_meta_tokens[2]} == workers=* ]] &&
+    [[ ${server_meta_tokens[3]} == declared_workers=* ]]; then
+    server_runtime="${server_meta_tokens[1]#runtime=}"
+    server_workers="${server_meta_tokens[2]#workers=}"
+    server_declared="${server_meta_tokens[3]#declared_workers=}"
+  fi
+  if ! [[ $server_runtime == single || $server_runtime == multi ]] ||
+    ! [[ $server_workers =~ ^[1-9][0-9]*$ ]] ||
+    ! [[ $server_declared =~ ^([1-9][0-9]*|auto)$ ]]; then
+    printf 'run-client-perf: %s: malformed peer serve-server line: %s\n' "$base" "$server_meta_line" >&2
+    exec 3>&-
+    server_fd_open=0
+    if kill -0 "$server_pid" 2>/dev/null; then kill "$server_pid" 2>/dev/null; fi
+    wait "$server_pid" 2>/dev/null
+    server_pid=""
+    return 1
+  fi
+  local server_max_streams=0
+  if [ "$proto" = h2 ]; then server_max_streams="$m"; fi
+  server_construction="anchor-hyper;runtime=$server_runtime;workers=$server_workers;declared_workers=$server_declared;workload=$server_wl;max_streams=$server_max_streams"
+
   local load_before load_after
   load_before="$(loadavg_one)" || fail "could not read /proc/loadavg before $base"
   local server_ticks_before server_ticks_after client_ticks_before client_ticks_after
@@ -888,6 +1096,13 @@ run_job() {
 
   local connections
   connections="$(arm_expected_connections "$arm" "$proto" "$maxconn" "$workers")"
+  local metrics_dir=""
+  if [ "$client_kind" = node ] || [ "$client_kind" = hyper ]; then
+    metrics_dir="$(mktemp -d "$work_dir/metrics.XXXXXX")" ||
+      fail "failed to create per-job metrics directory for $base"
+  fi
+  local spawn_uptime row_uptime ext_total_wall_s
+  spawn_uptime="$(now_uptime_seconds)" || fail "could not read /proc/uptime before $base"
   if [ "$client_kind" = lean ]; then
     local pkg dynlib_args=()
     if [ "$arm" = "std-standalone" ]; then
@@ -914,7 +1129,7 @@ run_job() {
       --max-connections "$maxconn" --m "$m" --concurrency "$concurrency"
       --handshake "$handshake"
     )
-    timeout --kill-after=5s 120s "${driver_cmd[@]}" "${client_cmd[@]}" \
+    ANCHOR_METRICS_DIR="$metrics_dir" timeout --kill-after=5s 120s "${driver_cmd[@]}" "${client_cmd[@]}" \
       <"$client_fifo" >"$row_file" 2>"$err_file" &
   else
     local runtime tokio_args=()
@@ -932,7 +1147,7 @@ run_job() {
       --connections "$connections" --max-connections "$maxconn" --m "$m"
       --concurrency "$concurrency" --handshake "$handshake"
     )
-    timeout --kill-after=5s 120s "${driver_cmd[@]}" "${client_cmd[@]}" \
+    ANCHOR_METRICS_DIR="$metrics_dir" timeout --kill-after=5s 120s "${driver_cmd[@]}" "${client_cmd[@]}" \
       <"$client_fifo" >"$row_file" 2>"$err_file" &
   fi
   client_pid=$!
@@ -948,6 +1163,8 @@ run_job() {
     sleep 0.05
     waited=$((waited + 1))
   done
+  row_uptime="$(now_uptime_seconds)" || fail "could not read /proc/uptime after $base"
+  ext_total_wall_s="$(awk -v a="$spawn_uptime" -v b="$row_uptime" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.3f", d }')"
   client_ticks_after="$(proc_tree_ticks "$client_pid")"
   client_ticks_after="${client_ticks_after:-0}"
   server_ticks_after="$(proc_tree_ticks "$server_pid")"
@@ -1004,7 +1221,8 @@ run_job() {
   server_cpu_s="$(awk -v t="$server_ticks_delta" -v c="$clk_tck" 'BEGIN { printf "%.3f", t / c }')"
 
   validate_and_append_row "$round" "$spec" "$base" "$port" "$client_cpu_s" \
-    "$server_cpu_s" "$load_before" "$load_after" || return 1
+    "$server_cpu_s" "$load_before" "$load_after" "$server_construction" \
+    "$ext_total_wall_s" "$metrics_dir" || return 1
   return 0
 }
 

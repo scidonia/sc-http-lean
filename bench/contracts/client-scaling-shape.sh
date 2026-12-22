@@ -17,19 +17,34 @@
 # temporary directory/process cleanup. No client, server, or runtime private
 # state is reached and no data-path relay is inserted.
 # Outcome: --help exits 0 without building or spawning peers/children and
-# advertises the direct LeanIn backend, source_harness label, scratch cache and
-# no-build refusal; harness and wrapper refusals exit nonzero before any build,
-# output directory, peer, child, or row; fixed-order 53-key cscale-meta,
-# 46-key cscale (optional LeanIn H2 delegated backpressure suffix after
-# source_row), and 24-key cscale-child grammar; metadata.txt headings and raw
-# per-backend file sets; construction, vocabulary, declared vs observed,
-# source_row, pinning, sweep, alternating round order, and Node cluster
-# aggregate/child arithmetic relations; bounded loopback dry-runs for Node and
-# hyper anchors, direct interpreted/native LeanIn timing, delegated C2
-# std-standalone timing, handshake cold/reuse, sweeps, delegated C1
-# backpressure, and a standalone Node cluster wrapper accept and
-# failure-propagation control; direct LeanIn raw client row and normalized
-# cinv-timing grammar/bindings; native scratch cache shape, Main.lean identity,
+# advertises the direct LeanIn backend, source_harness label, scratch cache,
+# no-build refusal, 35 arms including loadgen-anchor-h1/h2, --matrix,
+# matched/diagnostic/ceiling classification and the construction/role schema;
+# harness and wrapper refusals exit nonzero before any build, output directory,
+# peer, child, or row; fixed-order 56-key cscale-meta (cpu_quota_source,
+# matrix_profile, matched_construction before caveat), 57-key harness cscale
+# (11-key tail after source_row, optional LeanIn H2 delegated backpressure
+# suffix after diagnostic_reason), 46-key wrapper cscale with its own parser and
+# 24-key cscale-child grammar; 35 declared arms and 24 matched arms; meta
+# cpu_quota=unavailable explicit token with cpu_quota_source=none, disclosure
+# bindings and matrix construction relations; matched-reference,
+# diagnostic-only and ceiling-reference classification with role, process-model,
+# server-construction and CPU-construction relations; loadgen fix/refusal
+# controls including missing h2load before work; metadata.txt headings and raw
+# per-backend file sets (legacy 22-token anchor/loadgen cperf-client rows,
+# 41/43-token delegated backpressure cperf rows); construction, vocabulary,
+# declared vs observed, source_row, pinning, sweep, alternating round order, and
+# Node cluster aggregate/child arithmetic relations; bounded loopback dry-runs
+# for Node and hyper anchors, direct interpreted/native LeanIn timing, delegated
+# C2 std-standalone timing, handshake cold/reuse, sweeps, delegated C1
+# backpressure, a bounded matched/ceiling dry-run, and a standalone Node cluster
+# wrapper accept and failure-propagation control; direct LeanIn raw client row
+# and normalized
+# cinv-timing grammar/bindings with the appended ordered sampler and loop
+# fields total_wall_s, max_ns, sampler_kind=bounded-log-histogram,
+# sampler_buckets=514, task_count, and lane_loops (lane:id pairs whose loop
+# counts sum to task_count) after source_next_ns, before server_cpu_s in the
+# timing row; native scratch cache shape, Main.lean identity,
 # provenance, materialized dependency pins and build reuse; generated LeanIn
 # scratch lake-manifest.json carrying the pinned adapter manifest's inherited
 # `«leanin-core»` entry with type path, inherited true, copy false, manifestFile
@@ -122,7 +137,15 @@ declare -a declared_arms=(lean-client-n1 lean-client-n2 lean-client-n4 lean-clie
   hyper-h1-single hyper-h1-single-c2 hyper-h1-single-c4 hyper-h1-single-c8
   hyper-h1-multi-t1 hyper-h1-multi-t2 hyper-h1-multi-t4 hyper-h1-multi-t8
   hyper-h2-single hyper-h2-single-c2 hyper-h2-single-c4 hyper-h2-single-c8
-  hyper-h2-multi-t1 hyper-h2-multi-t2 hyper-h2-multi-t4 hyper-h2-multi-t8)
+  hyper-h2-multi-t1 hyper-h2-multi-t2 hyper-h2-multi-t4 hyper-h2-multi-t8
+  loadgen-anchor-h1 loadgen-anchor-h2)
+declare -a matched_arms=(lean-client-n1 lean-client-n2 lean-client-n4 lean-client-n8
+  node-h1 node-h2
+  node-h1-cluster-c2 node-h1-cluster-c4 node-h1-cluster-c8
+  node-h2-cluster-c2 node-h2-cluster-c4 node-h2-cluster-c8
+  hyper-h1-single hyper-h1-multi-t1 hyper-h1-multi-t2 hyper-h1-multi-t4 hyper-h1-multi-t8
+  hyper-h2-single hyper-h2-multi-t1 hyper-h2-multi-t2 hyper-h2-multi-t4 hyper-h2-multi-t8
+  loadgen-anchor-h1 loadgen-anchor-h2)
 declare -a declared_workloads=(bodyless small upload streaming duplex subscription handshake backpressure)
 declare -a META_KEYS=(timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor
   lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket
@@ -133,7 +156,7 @@ declare -a META_KEYS=(timestamp host kernel arch nproc nproc_all nproc_usable cp
   leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after
   warmup_seconds measure_seconds rounds arms workloads protocols execution
   observation_interval_ms out_dir connection_observation duplex_211
-  backpressure_construction caveat)
+  backpressure_construction cpu_quota_source matrix_profile matched_construction caveat)
 declare -a CSCALE_KEYS=(round arm client execution protocol workload runtime workers
   declared_workers processes clients connections max_connections m concurrency
   pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s
@@ -142,7 +165,25 @@ declare -a CSCALE_KEYS=(round arm client execution protocol workload runtime wor
   observed_connections_samples observed_connections_min
   observed_connections_median observed_connections_max observation_source
   observation_window duplex_211 backpressure_construction source_harness
+  source_row total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s
+  client_process_model client_role server_construction server_cpu_construction
+  match_class matched_against diagnostic_reason)
+declare -a WRAPPER_CSCALE_KEYS=(round arm client execution protocol workload runtime workers
+  declared_workers processes clients connections max_connections m concurrency
+  pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s
+  p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction
+  load_before load_after peer_port pinning declared_construction
+  observed_connections_samples observed_connections_min
+  observed_connections_median observed_connections_max observation_source
+  observation_window duplex_211 backpressure_construction source_harness
   source_row)
+declare -a CPERF_KEYS=(round arm client runtime protocol workload workers clients
+  connections max_connections m concurrency pending_limit handshake warmup_s
+  measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s
+  server_cpu_s load_before load_after peer_port total_wall_s window_cpu_s
+  pre_window_cpu_s total_cpu_s client_process_model client_role server_construction
+  server_cpu_construction match_class matched_against diagnostic_reason
+  cpu_construction)
 declare -a CHILD_KEYS=(round arm slot pid status connections max_connections m
   concurrency handshake warmup_s measure_s wall_s completed failed busy req_s
   p50_ns p99_ns observed_connections_samples observed_connections_min
@@ -152,13 +193,15 @@ declare -a CINV_CLIENT_KEYS=(client mode execution protocol workload arm runtime
   pending_limit handshake warmup_s measure_s requests wall_s completed failed
   busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns
-  run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns)
+  run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns
+  total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
 declare -a CINV_TIMING_KEYS=(round arm client mode execution protocol workload
   runtime workers declared_workers connections max_connections m concurrency
   pending_limit handshake warmup_s measure_s requests wall_s completed failed
   busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns
   run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns
+  total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops
   server_cpu_s load_before load_after peer_port pinning)
 
 in_array() {
@@ -271,24 +314,30 @@ parse_keyed_line() {
 }
 
 parse_cscale_line() {
-  # $1 line; populates KV, HAS_BP_SUFFIX
+  # $1 line; populates KV, HAS_BP_SUFFIX (harness 57-key row grammar)
   HAS_BP_SUFFIX=0
   local line="$1"
   local -a toks=()
   read -r -a toks <<<"$line"
   local n="${#toks[@]}"
-  if [ "$n" -eq 47 ]; then
-    parse_keyed_line "$line" cscale 47 "${CSCALE_KEYS[@]}"
+  if [ "$n" -eq 58 ]; then
+    parse_keyed_line "$line" cscale 58 "${CSCALE_KEYS[@]}"
     return $?
-  elif [ "$n" -eq 49 ]; then
+  elif [ "$n" -eq 60 ]; then
     local -a ext=("${CSCALE_KEYS[@]}" backpressure_prefix_bytes backpressure_cancel)
-    parse_keyed_line "$line" cscale 49 "${ext[@]}" || return 1
+    parse_keyed_line "$line" cscale 60 "${ext[@]}" || return 1
     HAS_BP_SUFFIX=1
     return 0
   else
-    ERR="expected 47 or 49 tokens for cscale, got $n"
+    ERR="expected 58 or 60 tokens for cscale, got $n"
     return 1
   fi
+}
+
+parse_wrapper_cscale_line() {
+  # $1 line; wrapper aggregate 46-key row, no suffix; populates KV
+  HAS_BP_SUFFIX=0
+  parse_keyed_line "$1" cscale 47 "${WRAPPER_CSCALE_KEYS[@]}"
 }
 
 parse_child_line() {
@@ -605,12 +654,50 @@ validate_cinv_driver_fields() {
     return 1
     ;;
   esac
-  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s; do
+  for key in warmup_s measure_s wall_s req_s window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s; do
     if ! is_num3 "${KV[$key]:-}"; then
       ERR="$label: $key not three decimals: ${KV[$key]:-}"
       return 1
     fi
   done
+  if ! is_uint "${KV[max_ns]:-}"; then
+    ERR="$label: max_ns not unsigned integer: ${KV[max_ns]:-}"
+    return 1
+  fi
+  [ "${KV[sampler_kind]:-}" = bounded-log-histogram ] || {
+    ERR="$label: sampler_kind=${KV[sampler_kind]:-} expected bounded-log-histogram"
+    return 1
+  }
+  if ! is_pos_uint "${KV[sampler_buckets]:-}"; then
+    ERR="$label: sampler_buckets not positive integer: ${KV[sampler_buckets]:-}"
+    return 1
+  fi
+  if [ "${KV[sampler_buckets]}" != 514 ]; then
+    ERR="$label: sampler_buckets=${KV[sampler_buckets]} expected 514"
+    return 1
+  fi
+  if ! is_pos_uint "${KV[task_count]:-}"; then
+    ERR="$label: task_count not positive integer: ${KV[task_count]:-}"
+    return 1
+  fi
+  if ! [[ ${KV[lane_loops]:-} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+    ERR="$label: lane_loops is malformed: ${KV[lane_loops]:-}"
+    return 1
+  fi
+  local -a lane_pairs=()
+  local lane_pair lane_loops_sum=0
+  IFS=',' read -r -a lane_pairs <<<"${KV[lane_loops]}"
+  for lane_pair in "${lane_pairs[@]}"; do
+    lane_loops_sum=$((lane_loops_sum + 10#${lane_pair#*:}))
+  done
+  if [ "$lane_loops_sum" -ne "$((10#${KV[task_count]}))" ]; then
+    ERR="$label: lane_loops loop sum $lane_loops_sum != task_count ${KV[task_count]}"
+    return 1
+  fi
+  if [ "$((10#${KV[max_ns]}))" -lt "$((10#${KV[p99_ns]}))" ]; then
+    ERR="$label: max_ns < p99_ns: ${KV[max_ns]} < ${KV[p99_ns]}"
+    return 1
+  fi
   [ "$((10#${KV[completed]}))" -gt 0 ] || {
     ERR="$label: completed must be > 0"
     return 1
@@ -656,7 +743,7 @@ validate_cinv_against_cscale() {
 
 validate_cinv_client_line() {
   local line="$1"
-  parse_keyed_line "$line" cinv-client 39 "${CINV_CLIENT_KEYS[@]}" || return 1
+  parse_keyed_line "$line" cinv-client 45 "${CINV_CLIENT_KEYS[@]}" || return 1
   validate_cinv_driver_fields "cinv-client" || return 1
   validate_cinv_against_cscale "cinv-client" || return 1
   return 0
@@ -664,7 +751,7 @@ validate_cinv_client_line() {
 
 validate_cinv_timing_line() {
   local line="$1" key
-  parse_keyed_line "$line" cinv-timing 45 "${CINV_TIMING_KEYS[@]}" || return 1
+  parse_keyed_line "$line" cinv-timing 51 "${CINV_TIMING_KEYS[@]}" || return 1
   validate_cinv_driver_fields "cinv-timing" || return 1
   [ "${KV[round]:-}" = 1 ] || {
     ERR="cinv-timing: round=${KV[round]:-} expected 1"
@@ -775,7 +862,7 @@ validate_direct_leanin_raw_pair() {
 }
 
 load_meta_file() {
-  # $1 file of 53 cscale-meta lines; populates MKV
+  # $1 file of 56 cscale-meta lines; populates MKV
   local file="$1" count idx line rest key value
   MKV=()
   ERR=""
@@ -784,11 +871,11 @@ load_meta_file() {
     return 1
   }
   count="$(wc -l <"$file" | tr -d ' ')"
-  if [ "$count" -ne 53 ]; then
-    ERR="expected 53 cscale-meta lines, got $count"
+  if [ "$count" -ne 56 ]; then
+    ERR="expected 56 cscale-meta lines, got $count"
     return 1
   fi
-  for ((idx = 0; idx < 53; idx++)); do
+  for ((idx = 0; idx < 56; idx++)); do
     line="$(sed -n "$((idx + 1))p" "$file")"
     if [[ $line != "cscale-meta "* ]]; then
       ERR="meta line $((idx + 1)) lacks cscale-meta prefix"
@@ -974,17 +1061,85 @@ validate_meta_semantics() {
       return 1
     fi
   done
-  if [[ ! ${MKV[cpu_quota]:-} =~ ^(max(/[0-9]+)?|[0-9]+(/[0-9]+)?)$ ]]; then
+  if [[ ! ${MKV[cpu_quota]:-} =~ ^(unavailable|max(/[1-9][0-9]*)?|[0-9]+(/[1-9][0-9]*)?)$ ]]; then
     ERR="meta cpu_quota malformed: ${MKV[cpu_quota]:-}"
     return 1
   fi
+  local qsrc="${MKV[cpu_quota_source]:-}"
+  if [ "$qsrc" = none ]; then
+    if [ "${MKV[cpu_quota]}" != unavailable ]; then
+      ERR="meta cpu_quota_source=none requires cpu_quota=unavailable"
+      return 1
+    fi
+  elif [[ $qsrc != /* || $qsrc == *[[:space:]]* || $qsrc == none ]]; then
+    ERR="meta cpu_quota_source malformed: ${MKV[cpu_quota_source]:-}"
+    return 1
+  fi
   val="${MKV[usable_cpu_disclosure]:-}"
-  for tok in 'nproc=' 'nproc_all=' 'affinity_count=' 'cpu_quota=' 'usable_cpus='; do
-    if [[ $val != *"$tok"* ]]; then
-      ERR="meta usable_cpu_disclosure missing $tok"
+  local -A DISC=()
+  local -a dtoks=()
+  IFS=';' read -r -a dtoks <<<"$val"
+  for tok in "${dtoks[@]}"; do
+    if [[ $tok != ?*=* ]]; then
+      ERR="meta usable_cpu_disclosure malformed token: $tok"
+      return 1
+    fi
+    local dk="${tok%%=*}" dv="${tok#*=}"
+    case "$dk" in
+    nproc | nproc_all | affinity_count | cpu_quota | usable_cpus) ;;
+    *)
+      ERR="meta usable_cpu_disclosure unknown key: $dk"
+      return 1
+      ;;
+    esac
+    if [ -n "${DISC[$dk]+x}" ]; then
+      ERR="meta usable_cpu_disclosure duplicate key: $dk"
+      return 1
+    fi
+    if [ -z "$dv" ]; then
+      ERR="meta usable_cpu_disclosure empty value for $dk"
+      return 1
+    fi
+    DISC[$dk]="$dv"
+  done
+  for tok in nproc nproc_all affinity_count cpu_quota usable_cpus; do
+    if [ -z "${DISC[$tok]:-}" ]; then
+      ERR="meta usable_cpu_disclosure missing $tok="
       return 1
     fi
   done
+  for tok in nproc nproc_all affinity_count usable_cpus; do
+    if ! is_pos_uint "${DISC[$tok]}"; then
+      ERR="meta usable_cpu_disclosure $tok not a positive integer: ${DISC[$tok]}"
+      return 1
+    fi
+  done
+  if [ "${DISC[nproc]}" != "${MKV[nproc]}" ] || [ "${DISC[nproc_all]}" != "${MKV[nproc_all]}" ]; then
+    ERR="meta usable_cpu_disclosure nproc/nproc_all disagree with meta"
+    return 1
+  fi
+  if [ "$((10#${DISC[usable_cpus]}))" -gt "$((10#${DISC[affinity_count]}))" ] ||
+    [ "$((10#${DISC[usable_cpus]}))" -gt "$((10#${DISC[nproc_all]}))" ]; then
+    ERR="meta usable_cpu_disclosure usable_cpus exceeds affinity/nproc_all"
+    return 1
+  fi
+  if [ "${DISC[cpu_quota]}" != "${MKV[cpu_quota]}" ]; then
+    ERR="meta usable_cpu_disclosure cpu_quota=${DISC[cpu_quota]} disagrees with meta cpu_quota=${MKV[cpu_quota]}"
+    return 1
+  fi
+  case "${MKV[matrix_profile]:-}" in default | matched) ;; *)
+    ERR="meta matrix_profile invalid: ${MKV[matrix_profile]:-}"
+    return 1
+    ;;
+  esac
+  local exp_matched_construction=none
+  if [ "${MKV[matrix_profile]}" = matched ]; then
+    exp_matched_construction="concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling"
+  fi
+  if [ "${MKV[matched_construction]:-}" != "$exp_matched_construction" ]; then
+    ERR="meta matched_construction=${MKV[matched_construction]:-} expected $exp_matched_construction for matrix_profile=${MKV[matrix_profile]}"
+    return 1
+  fi
   val="${MKV[connection_observation]:-}"
   for tok in '/proc/net/tcp' 'loopback' 'declared' 'observed' 'upper median' 'no data-path relay'; do
     if [[ $val != *"$tok"* ]]; then
@@ -1042,6 +1197,9 @@ arm_meta_fields() {
     A_CLIENT=hyper A_RUNTIME=multi A_PROCESSES=1
     A_WORKERS="${arm##*-t}"
     ;;
+  loadgen-anchor-h1 | loadgen-anchor-h2)
+    A_CLIENT=h2load A_RUNTIME=h2load A_WORKERS=1 A_PROCESSES=1
+    ;;
   *) return 1 ;;
   esac
   return 0
@@ -1052,6 +1210,7 @@ expected_declared_construction() {
   local arm="$1" client="$2" proto="$3"
   case "$client" in
   std) printf 'std-standalone-single-h1' ;;
+  h2load) printf 'h2load-anchor-server-ceiling-%s' "$proto" ;;
   leanin)
     case "$arm" in
     lean-client-*) if [ "$proto" = h1 ]; then printf 'leanin-h1-workers-x-effective-max-connections'; else printf 'leanin-h2-one-connection-per-worker'; fi ;;
@@ -1085,10 +1244,14 @@ is_leanin_h2bp_row() {
 }
 
 validate_cscale_semantics() {
-  # $1 allow_none_server_cpu, $2 allow_failure (uses KV/HAS_BP_SUFFIX)
-  local allow_none="$1" allow_fail="$2" key
+  # $1 allow_none_server_cpu, $2 allow_failure, $3 wrapper_mode (0 harness 57-key, 1 wrapper 46-key)
+  local allow_none="$1" allow_fail="$2" wrapper_mode="${3:-0}" key
   ERR=""
-  for key in "${CSCALE_KEYS[@]}"; do
+  local -a active_keys=("${CSCALE_KEYS[@]}")
+  if [ "$wrapper_mode" -eq 1 ]; then
+    active_keys=("${WRAPPER_CSCALE_KEYS[@]}")
+  fi
+  for key in "${active_keys[@]}"; do
     [ -n "${KV[$key]:-}" ] || {
       ERR="missing key $key"
       return 1
@@ -1102,11 +1265,19 @@ validate_cscale_semantics() {
     ERR="unknown arm ${KV[arm]}"
     return 1
   fi
-  case "${KV[client]}" in leanin | std | node | hyper) ;; *)
-    ERR="client invalid: ${KV[client]}"
-    return 1
-    ;;
-  esac
+  if [ "$wrapper_mode" -eq 1 ]; then
+    case "${KV[client]}" in leanin | std | node | hyper) ;; *)
+      ERR="client invalid: ${KV[client]}"
+      return 1
+      ;;
+    esac
+  else
+    case "${KV[client]}" in leanin | std | node | hyper | h2load) ;; *)
+      ERR="client invalid: ${KV[client]}"
+      return 1
+      ;;
+    esac
+  fi
   case "${KV[execution]}" in native | interpreted | anchor) ;; *)
     ERR="execution invalid: ${KV[execution]}"
     return 1
@@ -1121,11 +1292,19 @@ validate_cscale_semantics() {
     ERR="unknown workload ${KV[workload]}"
     return 1
   fi
-  case "${KV[runtime]}" in leanin | std | single | multi | multi-process) ;; *)
-    ERR="runtime invalid: ${KV[runtime]}"
-    return 1
-    ;;
-  esac
+  if [ "$wrapper_mode" -eq 1 ]; then
+    case "${KV[runtime]}" in leanin | std | single | multi | multi-process) ;; *)
+      ERR="runtime invalid: ${KV[runtime]}"
+      return 1
+      ;;
+    esac
+  else
+    case "${KV[runtime]}" in leanin | std | single | multi | multi-process | h2load) ;; *)
+      ERR="runtime invalid: ${KV[runtime]}"
+      return 1
+      ;;
+    esac
+  fi
   for key in workers declared_workers processes clients connections m concurrency pending_limit; do
     if ! is_pos_uint "${KV[$key]}"; then
       ERR="$key not positive integer: ${KV[$key]}"
@@ -1179,12 +1358,22 @@ validate_cscale_semantics() {
     ERR="p50_ns > p99_ns"
     return 1
   fi
-  for key in warmup_s measure_s wall_s req_s client_cpu_s; do
+  local -a dec3_keys=(warmup_s measure_s wall_s req_s client_cpu_s)
+  if [ "$wrapper_mode" -eq 0 ]; then
+    dec3_keys+=(total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s)
+  fi
+  for key in "${dec3_keys[@]}"; do
     if ! is_num3 "${KV[$key]}"; then
       ERR="$key not three decimals: ${KV[$key]}"
       return 1
     fi
   done
+  if [ "$wrapper_mode" -eq 0 ]; then
+    if [ "${KV[client_cpu_s]}" != "${KV[window_cpu_s]}" ]; then
+      ERR="client_cpu_s=${KV[client_cpu_s]} != window_cpu_s=${KV[window_cpu_s]}"
+      return 1
+    fi
+  fi
   if [ "${KV[server_cpu_s]}" = none ]; then
     if [ "$allow_none" -ne 1 ]; then
       ERR="server_cpu_s=none not allowed"
@@ -1203,11 +1392,21 @@ validate_cscale_semantics() {
     ERR="p50_agg/p99_agg mismatch"
     return 1
   fi
-  case "${KV[cpu_construction]}" in driver-window | proc-tree) ;; *)
-    ERR="cpu_construction invalid"
-    return 1
-    ;;
-  esac
+  if [ "$wrapper_mode" -eq 1 ]; then
+    case "${KV[cpu_construction]}" in driver-window | proc-tree) ;; *)
+      ERR="cpu_construction invalid"
+      return 1
+      ;;
+    esac
+  else
+    case "${KV[cpu_construction]}" in
+    client-window-self | client-window-child-sum | loadgen-window-proc-tree | std-invocation-proc-tree) ;;
+    *)
+      ERR="cpu_construction invalid: ${KV[cpu_construction]}"
+      return 1
+      ;;
+    esac
+  fi
   case "${KV[observation_source]}" in proc-net-tcp | node-cluster-client-proc) ;; *)
     ERR="observation_source invalid"
     return 1
@@ -1228,11 +1427,19 @@ validate_cscale_semantics() {
     return 1
     ;;
   esac
-  case "${KV[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *)
-    ERR="source_harness invalid"
-    return 1
-    ;;
-  esac
+  if [ "$wrapper_mode" -eq 1 ]; then
+    case "${KV[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client) ;; *)
+      ERR="source_harness invalid"
+      return 1
+      ;;
+    esac
+  else
+    case "${KV[source_harness]}" in client-scaling-leanin-driver | run-client-investigation | run-client-perf | anchor-node-client | anchor-hyper-client | node-cluster-client | h2load) ;; *)
+      ERR="source_harness invalid"
+      return 1
+      ;;
+    esac
+  fi
   for key in load_before load_after; do
     if ! is_num "${KV[$key]}"; then
       ERR="$key not numeric: ${KV[$key]}"
@@ -1297,23 +1504,27 @@ validate_cscale_semantics() {
     return 1
   fi
   local exp_harness
-  case "${KV[client]}" in
-  node)
-    if [ "${KV[runtime]}" = multi-process ]; then exp_harness=node-cluster-client; else exp_harness=anchor-node-client; fi
-    ;;
-  hyper) exp_harness=anchor-hyper-client ;;
-  leanin)
-    if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness="client-scaling-leanin-driver"; fi
-    ;;
-  std)
-    if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness=run-client-investigation; fi
-    ;;
-  esac
+  if [ "${KV[client]}" = h2load ]; then
+    exp_harness=h2load
+  else
+    case "${KV[client]}" in
+    node)
+      if [ "${KV[runtime]}" = multi-process ]; then exp_harness=node-cluster-client; else exp_harness=anchor-node-client; fi
+      ;;
+    hyper) exp_harness=anchor-hyper-client ;;
+    leanin)
+      if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness="client-scaling-leanin-driver"; fi
+      ;;
+    std)
+      if [ "${KV[workload]}" = backpressure ]; then exp_harness=run-client-perf; else exp_harness=run-client-investigation; fi
+      ;;
+    esac
+  fi
   if [ "${KV[source_harness]}" != "$exp_harness" ]; then
     ERR="source_harness=${KV[source_harness]} expected $exp_harness"
     return 1
   fi
-  if [ "${KV[client]}" = node ] || [ "${KV[client]}" = hyper ]; then
+  if [ "${KV[client]}" = node ] || [ "${KV[client]}" = hyper ] || [ "${KV[client]}" = h2load ]; then
     if [ "${KV[execution]}" != anchor ]; then
       ERR="anchor row execution must be anchor"
       return 1
@@ -1335,6 +1546,7 @@ validate_cscale_semantics() {
   local exp_connections="" unit_conn=""
   case "${KV[client]}" in
   std) exp_connections=1 ;;
+  h2load) exp_connections=1 ;;
   leanin)
     case "$arm" in
     lean-client-*)
@@ -1413,24 +1625,42 @@ validate_cscale_semantics() {
     ERR="p50_agg=${KV[p50_agg]} expected $exp_p50agg"
     return 1
   fi
-  local exp_cpu=proc-tree
-  if [ "${KV[source_harness]}" = run-client-investigation ] ||
-    [ "${KV[source_harness]}" = client-scaling-leanin-driver ]; then
-    exp_cpu=driver-window
-  fi
-  if [ "${KV[cpu_construction]}" != "$exp_cpu" ]; then
-    ERR="cpu_construction=${KV[cpu_construction]} expected $exp_cpu"
-    return 1
+  if [ "$wrapper_mode" -eq 1 ]; then
+    local exp_cpu_w=proc-tree
+    if [ "${KV[source_harness]}" = run-client-investigation ] ||
+      [ "${KV[source_harness]}" = client-scaling-leanin-driver ]; then
+      exp_cpu_w=driver-window
+    fi
+    if [ "${KV[cpu_construction]}" != "$exp_cpu_w" ]; then
+      ERR="cpu_construction=${KV[cpu_construction]} expected $exp_cpu_w"
+      return 1
+    fi
+  else
+    local exp_cpu=""
+    case "${KV[source_harness]}" in
+    node-cluster-client) exp_cpu=client-window-child-sum ;;
+    h2load) exp_cpu=loadgen-window-proc-tree ;;
+    run-client-perf)
+      if [ "${KV[client]}" = std ]; then exp_cpu=std-invocation-proc-tree; else exp_cpu=client-window-self; fi
+      ;;
+    run-client-investigation | client-scaling-leanin-driver | anchor-node-client | anchor-hyper-client)
+      exp_cpu=client-window-self
+      ;;
+    esac
+    if [ "${KV[cpu_construction]}" != "$exp_cpu" ]; then
+      ERR="cpu_construction=${KV[cpu_construction]} expected $exp_cpu"
+      return 1
+    fi
   fi
   local exp_source exp_window exp_pending
   exp_source=proc-net-tcp
-  exp_window="client-run"
+  exp_window=client-run
   case "${KV[source_harness]}" in
   node-cluster-client)
     exp_source=node-cluster-client-proc
     exp_window=child-run
     ;;
-  run-client-investigation | run-client-perf | client-scaling-leanin-driver) exp_window=peer-active ;;
+  run-client-investigation | run-client-perf | client-scaling-leanin-driver | h2load) exp_window=peer-active ;;
   esac
   if [ "${KV[observation_source]}" != "$exp_source" ]; then
     ERR="observation_source=${KV[observation_source]} expected $exp_source"
@@ -1441,7 +1671,7 @@ validate_cscale_semantics() {
     return 1
   fi
   case "${KV[source_harness]}" in
-  anchor-node-client | anchor-hyper-client | node-cluster-client) exp_pending="${KV[concurrency]}" ;;
+  anchor-node-client | anchor-hyper-client | node-cluster-client | h2load) exp_pending="${KV[concurrency]}" ;;
   run-client-perf) exp_pending=64 ;;
   *) exp_pending="" ;;
   esac
@@ -1476,6 +1706,134 @@ validate_cscale_semantics() {
   elif [ "$HAS_BP_SUFFIX" -ne 0 ]; then
     ERR="unexpected backpressure suffix"
     return 1
+  fi
+  if [ "$wrapper_mode" -eq 1 ]; then
+    return 0
+  fi
+  local exp_model=""
+  case "${KV[client]}:${KV[runtime]}" in
+  leanin:leanin) exp_model=single-process-carrier-threads ;;
+  std:std) exp_model=single-process-client-facade ;;
+  node:single) exp_model=single-process-event-loop ;;
+  node:multi-process) exp_model=multi-process-event-loops ;;
+  hyper:single) exp_model=single-process-current-thread-runtime ;;
+  hyper:multi) exp_model=single-process-multi-thread-tokio-runtime ;;
+  h2load:h2load) exp_model=h2load-process ;;
+  esac
+  if [ -z "$exp_model" ] || [ "${KV[client_process_model]}" != "$exp_model" ]; then
+    ERR="client_process_model=${KV[client_process_model]} expected $exp_model"
+    return 1
+  fi
+  local exp_role=client-vs-anchor
+  if [ "${KV[client]}" = h2load ]; then exp_role=loadgen-anchor-server-ceiling; fi
+  if [ "${KV[client_role]}" != "$exp_role" ]; then
+    ERR="client_role=${KV[client_role]} expected $exp_role"
+    return 1
+  fi
+  if [ "${KV[server_cpu_construction]}" != peer-proc-tree-invocation ]; then
+    ERR="server_cpu_construction=${KV[server_cpu_construction]} expected peer-proc-tree-invocation"
+    return 1
+  fi
+  if [[ ! ${KV[server_construction]} =~ ^anchor-hyper\;runtime=(single|multi)\;workers=([1-9][0-9]*)\;declared_workers=([1-9][0-9]*|auto)\;workload=([a-z]+)\;max_streams=([0-9]+)$ ]]; then
+    ERR="server_construction invalid: ${KV[server_construction]}"
+    return 1
+  fi
+  local srv_runtime="${BASH_REMATCH[1]}" srv_workers="${BASH_REMATCH[2]}" srv_wl="${BASH_REMATCH[4]}" srv_max="${BASH_REMATCH[5]}"
+  local exp_srv_wl="${KV[workload]}" exp_max_streams=0
+  if [ "${KV[workload]}" = handshake ]; then exp_srv_wl=bodyless; fi
+  if [ "${KV[protocol]}" = h2 ]; then exp_max_streams="${KV[m]}"; fi
+  if [ "$srv_wl" != "$exp_srv_wl" ]; then
+    ERR="server_construction workload=$srv_wl expected $exp_srv_wl"
+    return 1
+  fi
+  if [ "$srv_max" != "$exp_max_streams" ]; then
+    ERR="server_construction max_streams=$srv_max expected $exp_max_streams"
+    return 1
+  fi
+  if [ "${KV[client]}" = h2load ]; then
+    local exp_loadgen_m=1 exp_loadgen_conc=1
+    if [ "${KV[protocol]}" = h2 ]; then exp_loadgen_m=8 exp_loadgen_conc=8; fi
+    case "$arm" in
+    loadgen-anchor-h1) [ "${KV[protocol]}" = h1 ] || { ERR="loadgen-anchor-h1 requires protocol h1"; return 1; } ;;
+    loadgen-anchor-h2) [ "${KV[protocol]}" = h2 ] || { ERR="loadgen-anchor-h2 requires protocol h2"; return 1; } ;;
+    esac
+    if [ "${KV[workload]}" != bodyless ]; then
+      ERR="loadgen workload must be bodyless: ${KV[workload]}"
+      return 1
+    fi
+    if [ "${KV[handshake]}" != none ]; then
+      ERR="loadgen handshake must be none: ${KV[handshake]}"
+      return 1
+    fi
+    if [ "${KV[connections]}" != 1 ] || [ "${KV[max_connections]}" != default ] ||
+      [ "${KV[m]}" != "$exp_loadgen_m" ] || [ "${KV[concurrency]}" != "$exp_loadgen_conc" ] ||
+      [ "${KV[pending_limit]}" != "${KV[concurrency]}" ]; then
+      ERR="loadgen construction fields invalid: connections=${KV[connections]} max_connections=${KV[max_connections]} m=${KV[m]} concurrency=${KV[concurrency]} pending=${KV[pending_limit]}"
+      return 1
+    fi
+    if [ "${KV[match_class]}" != ceiling-reference ] ||
+      [ "${KV[matched_against]}" != "server=anchor-hyper;workload=bodyless;protocol=${KV[protocol]};connections=1;m=${KV[m]}" ] ||
+      [ "${KV[diagnostic_reason]}" != loadgen-ceiling ]; then
+      ERR="loadgen classification invalid: class=${KV[match_class]} against=${KV[matched_against]} reason=${KV[diagnostic_reason]}"
+      return 1
+    fi
+    return 0
+  fi
+  local expected_m=1
+  if [ "${KV[protocol]}" = h2 ]; then expected_m=8; fi
+  local reason="" candidate=0 arm_candidate
+  for arm_candidate in "${matched_arms[@]}"; do
+    if [ "$arm_candidate" = "$arm" ]; then candidate=1; fi
+  done
+  if [ "${KV[workload]}" = handshake ] &&
+    { [ "${KV[handshake]}" = cold ] || [ "${KV[handshake]}" = reuse ]; }; then
+    reason="handshake-${KV[handshake]}"
+  elif [ "${KV[workload]}" != bodyless ]; then
+    reason=workload-not-bodyless
+  elif [ "${KV[handshake]}" != none ]; then
+    reason="handshake-${KV[handshake]}"
+  else
+    case "$arm" in
+    lean-standalone | lean-originpool | std-standalone) reason=non-distributed-client ;;
+    node-h1-cluster-c1 | node-h2-cluster-c1) reason=cluster-c1-duplicate-single ;;
+    hyper-h1-single-c2 | hyper-h1-single-c4 | hyper-h1-single-c8 | \
+      hyper-h2-single-c2 | hyper-h2-single-c4 | hyper-h2-single-c8)
+      reason=single-runtime-connections-sweep
+      ;;
+    esac
+    if [ -z "$reason" ]; then
+      if [ "${KV[connections]}" -ne "${KV[workers]}" ]; then
+        reason=connections-not-workers
+      elif [ "${KV[concurrency]}" -ne 8 ]; then
+        reason=concurrency-not-matched
+      elif [ "${KV[m]}" -ne "$expected_m" ]; then
+        reason=m-not-matched
+      elif [ "${KV[max_connections]}" != default ]; then
+        reason=max-connections-not-default
+      elif [ "$candidate" -ne 1 ]; then
+        reason=arm-not-matched
+      else
+        case "$arm" in
+        node-h1-cluster-* | node-h2-cluster-*)
+          if [ "${KV[processes]}" -ne "${KV[workers]}" ]; then reason=arm-not-matched; fi
+          ;;
+        esac
+      fi
+    fi
+  fi
+  if [ -n "$reason" ]; then
+    if [ "${KV[match_class]}" != diagnostic-only ] || [ "${KV[matched_against]}" != none ] ||
+      [ "${KV[diagnostic_reason]}" != "$reason" ]; then
+      ERR="classification expected diagnostic-only/none/$reason got ${KV[match_class]}/${KV[matched_against]}/${KV[diagnostic_reason]}"
+      return 1
+    fi
+  else
+    local exp_against="workers=${KV[workers]};connections=${KV[connections]};protocol=${KV[protocol]};m=${KV[m]};concurrency=8;workload=bodyless;server=anchor-hyper;server_runtime=${srv_runtime};server_workers=${srv_workers}"
+    if [ "${KV[match_class]}" != matched-reference ] || [ "${KV[matched_against]}" != "$exp_against" ] ||
+      [ "${KV[diagnostic_reason]}" != none ]; then
+      ERR="classification expected matched-reference/$exp_against/none got ${KV[match_class]}/${KV[matched_against]}/${KV[diagnostic_reason]}"
+      return 1
+    fi
   fi
   return 0
 }
@@ -1575,18 +1933,24 @@ validate_child_semantics() {
 }
 
 validate_cluster_group() {
-  # $1 allow_none_server_cpu, $2 allow_failure, $3 agg_line; CLUSTER_CHILDREN array
-  local allow_none="$1" allow_fail="$2" agg_line="$3"
+  # $1 allow_none_server_cpu, $2 allow_failure, $3 agg_line, $4 wrapper_mode (0 harness, 1 wrapper)
+  local allow_none="$1" allow_fail="$2" agg_line="$3" wrapper_mode="${4:-0}"
   ERR=""
-  if ! parse_cscale_line "$agg_line"; then return 1; fi
-  if ! validate_cscale_semantics "$allow_none" "$allow_fail"; then return 1; fi
+  local -a agg_keys=("${CSCALE_KEYS[@]}")
+  if [ "$wrapper_mode" -eq 1 ]; then
+    if ! parse_wrapper_cscale_line "$agg_line"; then return 1; fi
+    agg_keys=("${WRAPPER_CSCALE_KEYS[@]}")
+  else
+    if ! parse_cscale_line "$agg_line"; then return 1; fi
+  fi
+  if ! validate_cscale_semantics "$allow_none" "$allow_fail" "$wrapper_mode"; then return 1; fi
   if [ "${KV[source_harness]}" != node-cluster-client ]; then
     ERR="cluster aggregate source_harness invalid"
     return 1
   fi
   local -A AGG=()
   local k
-  for k in "${CSCALE_KEYS[@]}"; do AGG[$k]="${KV[$k]}"; done
+  for k in "${agg_keys[@]}"; do AGG[$k]="${KV[$k]}"; done
   local n="${AGG[processes]}"
   if [ "${#CLUSTER_CHILDREN[@]}" -ne "$n" ]; then
     ERR="cluster processes=$n but ${#CLUSTER_CHILDREN[@]} child rows"
@@ -1766,6 +2130,9 @@ meta_val_for_synthetic() {
   connection_observation) printf 'declared versus observed loopback connections sampled from /proc/net/tcp with upper median; no data-path relay' ;;
   duplex_211) printf 'stable-lean-arms:lean-standalone,lean-client-n1,lean-client-n2,lean-originpool;refused:lean-client-n4,lean-client-n8;node-hyper-anchors-unaffected' ;;
   backpressure_construction) printf 'leanin-std-delegated-to-run-client-perf:leanin-h2-validates-98304-byte-prefix-and-cancels-below-production-1024-frame-response-cap;node-hyper-anchors-full-256KiB-response' ;;
+  cpu_quota_source) printf '/sys/fs/cgroup/cpu.max' ;;
+  matrix_profile) printf 'default' ;;
+  matched_construction) printf 'none' ;;
   caveat) printf 'same-host loopback local development-loop measurements under observed affinity and cgroup CPU quota with usable_cpus=4; not canonical reference-instance rows; cadence: re-measure when host, topology, quota, toolchain or construction changes' ;;
   esac
 }
@@ -1800,16 +2167,21 @@ make_syn_anchor() {
   SYN[clients]=1 SYN[connections]=1 SYN[max_connections]=default SYN[m]=1 SYN[concurrency]=1 SYN[pending_limit]=1
   SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400 SYN[completed]=100
   SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000 SYN[p50_agg]=single
-  SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050 SYN[cpu_construction]=proc-tree
-  SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345 SYN[pinning]=none
+  SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
+  SYN[total_wall_s]=0.500 SYN[window_cpu_s]=0.100 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.100
+  SYN[cpu_construction]=client-window-self SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345 SYN[pinning]=none
   SYN[declared_construction]=node-single-h1-effective-max-connections SYN[observed_connections_samples]=3
   SYN[observed_connections_min]=0 SYN[observed_connections_median]=1 SYN[observed_connections_max]=1
   SYN[observation_source]=proc-net-tcp SYN[observation_window]=client-run SYN[duplex_211]=not-applicable
   SYN[backpressure_construction]=none SYN[source_harness]=anchor-node-client SYN[source_row]=synthetic/anchor.row
+  SYN[client_process_model]=single-process-event-loop SYN[client_role]=client-vs-anchor
+  SYN[server_construction]='anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=bodyless;max_streams=0'
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=diagnostic-only SYN[matched_against]=none SYN[diagnostic_reason]=concurrency-not-matched
 }
 make_syn_bp() {
   # $1 proto (h1|h2)
-  local proto="$1"
+  local proto="$1" maxs=0
   SYN=() SYN_BP_SUFFIX=0
   SYN[round]=1 SYN[arm]=lean-client-n1 SYN[client]=leanin SYN[execution]=interpreted SYN[protocol]="$proto"
   SYN[workload]=backpressure SYN[runtime]=leanin SYN[workers]=1 SYN[declared_workers]=1 SYN[processes]=1
@@ -1818,18 +2190,25 @@ make_syn_bp() {
     SYN[max_connections]=default SYN[m]=8 SYN[concurrency]=1 SYN[handshake]=cold
     SYN[declared_construction]=leanin-h2-one-connection-per-worker
     SYN_BP_SUFFIX=1
+    maxs=8
   else
     SYN[max_connections]=1 SYN[m]=1 SYN[concurrency]=8 SYN[handshake]=none
     SYN[declared_construction]=leanin-h1-workers-x-effective-max-connections
   fi
   SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400 SYN[completed]=100 SYN[failed]=0 SYN[busy]=0
   SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000 SYN[p50_agg]=single SYN[p99_agg]=single
-  SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050 SYN[cpu_construction]=proc-tree
+  SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
+  SYN[total_wall_s]=0.500 SYN[window_cpu_s]=0.100 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.100
+  SYN[cpu_construction]=client-window-self
   SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345 SYN[pinning]=none
   SYN[observed_connections_samples]=3 SYN[observed_connections_min]=0 SYN[observed_connections_median]=1
   SYN[observed_connections_max]=1 SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active
   SYN[duplex_211]=not-applicable SYN[backpressure_construction]=delegated-c1 SYN[source_harness]=run-client-perf
   SYN[source_row]="synthetic/bp-${proto}.row"
+  SYN[client_process_model]=single-process-carrier-threads SYN[client_role]=client-vs-anchor
+  SYN[server_construction]="anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=backpressure;max_streams=${maxs}"
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=diagnostic-only SYN[matched_against]=none SYN[diagnostic_reason]=workload-not-bodyless
 }
 make_syn_direct_leanin() {
   SYN=() SYN_BP_SUFFIX=0
@@ -1839,12 +2218,19 @@ make_syn_direct_leanin() {
   SYN[pending_limit]=64 SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400
   SYN[completed]=100 SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000
   SYN[p50_agg]=single SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
-  SYN[cpu_construction]=driver-window SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345
+  SYN[window_cpu_s]=0.100 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.100
+  SYN[cpu_construction]=client-window-self SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345
   SYN[pinning]=none SYN[declared_construction]=leanin-h1-workers-x-effective-max-connections
   SYN[observed_connections_samples]=3 SYN[observed_connections_min]=0 SYN[observed_connections_median]=1
   SYN[observed_connections_max]=1 SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active
   SYN[duplex_211]=not-applicable SYN[backpressure_construction]=none
   SYN[source_harness]=client-scaling-leanin-driver SYN[source_row]=synthetic/direct.row
+  SYN[total_wall_s]=0.500 SYN[max_ns]=3000 SYN[sampler_kind]=bounded-log-histogram
+  SYN[sampler_buckets]=514 SYN[task_count]=1 SYN[lane_loops]=0:1
+  SYN[client_process_model]=single-process-carrier-threads SYN[client_role]=client-vs-anchor
+  SYN[server_construction]='anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=bodyless;max_streams=0'
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=diagnostic-only SYN[matched_against]=none SYN[diagnostic_reason]=concurrency-not-matched
 }
 make_syn_std_timing() {
   SYN=() SYN_BP_SUFFIX=0
@@ -1854,35 +2240,53 @@ make_syn_std_timing() {
   SYN[pending_limit]=64 SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400
   SYN[completed]=100 SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000
   SYN[p50_agg]=single SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
-  SYN[cpu_construction]=driver-window SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12346
+  SYN[total_wall_s]=0.500 SYN[window_cpu_s]=0.100 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.100
+  SYN[cpu_construction]=client-window-self SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12346
   SYN[pinning]=none SYN[declared_construction]=std-standalone-single-h1
   SYN[observed_connections_samples]=3 SYN[observed_connections_min]=0 SYN[observed_connections_median]=1
   SYN[observed_connections_max]=1 SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active
   SYN[duplex_211]=not-applicable SYN[backpressure_construction]=none
   SYN[source_harness]=run-client-investigation SYN[source_row]=synthetic/std.row
+  SYN[client_process_model]=single-process-client-facade SYN[client_role]=client-vs-anchor
+  SYN[server_construction]='anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=bodyless;max_streams=0'
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=diagnostic-only SYN[matched_against]=none SYN[diagnostic_reason]=non-distributed-client
 }
 emit_syn_cinv_client() {
   local requests=$((10#${SYN[completed]} + 10#${SYN[failed]} + 10#${SYN[busy]}))
-  printf 'cinv-client client=leanin mode=timing execution=%s protocol=%s workload=%s arm=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0\n' \
+  printf 'cinv-client client=leanin mode=timing execution=%s protocol=%s workload=%s arm=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 total_wall_s=%s max_ns=%s sampler_kind=%s sampler_buckets=%s task_count=%s lane_loops=%s\n' \
     "${SYN[execution]}" "${SYN[protocol]}" "${SYN[workload]}" "${SYN[arm]}" \
     "${SYN[workers]}" "${SYN[declared_workers]}" "${SYN[connections]}" \
     "${SYN[max_connections]}" "${SYN[m]}" "${SYN[concurrency]}" "${SYN[pending_limit]}" \
     "${SYN[handshake]}" "${SYN[warmup_s]}" "${SYN[measure_s]}" "$requests" "${SYN[wall_s]}" \
     "${SYN[completed]}" "${SYN[failed]}" "${SYN[busy]}" "${SYN[req_s]}" \
-    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}"
+    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" \
+    "${SYN[total_wall_s]}" "${SYN[max_ns]}" "${SYN[sampler_kind]}" \
+    "${SYN[sampler_buckets]}" "${SYN[task_count]}" "${SYN[lane_loops]}"
 }
 emit_syn_cinv_timing() {
   local requests=$((10#${SYN[completed]} + 10#${SYN[failed]} + 10#${SYN[busy]}))
-  printf 'cinv-timing round=1 arm=%s client=leanin mode=timing execution=%s protocol=%s workload=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 server_cpu_s=%s load_before=%s load_after=%s peer_port=%s pinning=%s\n' \
+  printf 'cinv-timing round=1 arm=%s client=leanin mode=timing execution=%s protocol=%s workload=%s runtime=leanin workers=%s declared_workers=%s connections=%s max_connections=%s m=%s concurrency=%s pending_limit=%s handshake=%s warmup_s=%s measure_s=%s requests=%s wall_s=%s completed=%s failed=%s busy=%s req_s=%s p50_ns=%s p99_ns=%s window_cpu_s=%s pre_window_cpu_s=0.000 total_cpu_s=0.010 h2_open_p50_ns=0 h2_open_total_ns=0 h2_pull_p50_ns=0 h2_pull_total_ns=0 run_p50_ns=0 run_total_ns=0 source_open_calls=0 source_next_calls=0 source_open_ns=0 source_next_ns=0 total_wall_s=%s max_ns=%s sampler_kind=%s sampler_buckets=%s task_count=%s lane_loops=%s server_cpu_s=%s load_before=%s load_after=%s peer_port=%s pinning=%s\n' \
     "${SYN[arm]}" "${SYN[execution]}" "${SYN[protocol]}" "${SYN[workload]}" \
     "${SYN[workers]}" "${SYN[declared_workers]}" "${SYN[connections]}" \
     "${SYN[max_connections]}" "${SYN[m]}" "${SYN[concurrency]}" "${SYN[pending_limit]}" \
     "${SYN[handshake]}" "${SYN[warmup_s]}" "${SYN[measure_s]}" "$requests" "${SYN[wall_s]}" \
     "${SYN[completed]}" "${SYN[failed]}" "${SYN[busy]}" "${SYN[req_s]}" \
-    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" "${SYN[server_cpu_s]}" \
-    "${SYN[load_before]}" "${SYN[load_after]}" "${SYN[peer_port]}" "${SYN[pinning]}"
+    "${SYN[p50_ns]}" "${SYN[p99_ns]}" "${SYN[client_cpu_s]}" \
+    "${SYN[total_wall_s]}" "${SYN[max_ns]}" "${SYN[sampler_kind]}" \
+    "${SYN[sampler_buckets]}" "${SYN[task_count]}" "${SYN[lane_loops]}" \
+    "${SYN[server_cpu_s]}" "${SYN[load_before]}" "${SYN[load_after]}" \
+    "${SYN[peer_port]}" "${SYN[pinning]}"
 }
 
+drop_syn_key_token() {
+  local key="$1"
+  awk -v k="$key=" '{ out=""; for (i=1; i<=NF; i++) { if (index($i,k) != 1) out = (out == "" ? $i : out " " $i) } print out }'
+}
+extract_syn_key_token() {
+  local line="$1" key="$2"
+  awk -v k="$key=" '{ for (i=1; i<=NF; i++) if (index($i,k) == 1) { print $i; exit } }' <<<"$line"
+}
 seed_syn_direct_raw() {
   local base="$1" client_line="$2" timing_line="$3"
   printf '%s\n' "$client_line" >"$base.client.out"
@@ -1901,13 +2305,61 @@ make_syn_cluster_agg() {
   SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400 SYN[completed]=200
   SYN[failed]=0 SYN[busy]=0 SYN[req_s]=200.000 SYN[p50_ns]=1500 SYN[p99_ns]=3500
   SYN[p50_agg]=completed_weighted_mean SYN[p99_agg]=completed_weighted_mean
-  SYN[client_cpu_s]=0.200 SYN[server_cpu_s]=0.100 SYN[cpu_construction]=proc-tree
+  SYN[client_cpu_s]=0.200 SYN[server_cpu_s]=0.100
+  SYN[total_wall_s]=0.500 SYN[window_cpu_s]=0.200 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.200
+  SYN[cpu_construction]=client-window-child-sum
   SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345 SYN[pinning]=none
   SYN[declared_construction]=node-cluster-h1-sum-of-child-connections
   SYN[observed_connections_samples]=3 SYN[observed_connections_min]=0 SYN[observed_connections_median]=2
   SYN[observed_connections_max]=2 SYN[observation_source]=node-cluster-client-proc
   SYN[observation_window]=child-run SYN[duplex_211]=not-applicable SYN[backpressure_construction]=none
   SYN[source_harness]=node-cluster-client SYN[source_row]=synthetic/cluster.row
+  SYN[client_process_model]=multi-process-event-loops SYN[client_role]=client-vs-anchor
+  SYN[server_construction]='anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=bodyless;max_streams=0'
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=diagnostic-only SYN[matched_against]=none SYN[diagnostic_reason]=concurrency-not-matched
+}
+make_syn_matched() {
+  SYN=() SYN_BP_SUFFIX=0
+  SYN[round]=1 SYN[arm]=hyper-h1-multi-t2 SYN[client]=hyper SYN[execution]=anchor SYN[protocol]=h1
+  SYN[workload]=bodyless SYN[runtime]=multi SYN[workers]=2 SYN[declared_workers]=2 SYN[processes]=1
+  SYN[clients]=1 SYN[connections]=2 SYN[max_connections]=default SYN[m]=1 SYN[concurrency]=8 SYN[pending_limit]=8
+  SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400 SYN[completed]=100
+  SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000 SYN[p50_agg]=single
+  SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
+  SYN[total_wall_s]=0.500 SYN[window_cpu_s]=0.100 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.100
+  SYN[cpu_construction]=client-window-self SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345 SYN[pinning]=none
+  SYN[declared_construction]=hyper-h1-explicit-connection-pool SYN[observed_connections_samples]=3
+  SYN[observed_connections_min]=0 SYN[observed_connections_median]=2 SYN[observed_connections_max]=2
+  SYN[observation_source]=proc-net-tcp SYN[observation_window]=client-run SYN[duplex_211]=not-applicable
+  SYN[backpressure_construction]=none SYN[source_harness]=anchor-hyper-client SYN[source_row]=synthetic/matched.row
+  SYN[client_process_model]=single-process-multi-thread-tokio-runtime SYN[client_role]=client-vs-anchor
+  SYN[server_construction]='anchor-hyper;runtime=multi;workers=2;declared_workers=2;workload=bodyless;max_streams=0'
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=matched-reference
+  SYN[matched_against]='workers=2;connections=2;protocol=h1;m=1;concurrency=8;workload=bodyless;server=anchor-hyper;server_runtime=multi;server_workers=2'
+  SYN[diagnostic_reason]=none
+}
+make_syn_loadgen() {
+  SYN=() SYN_BP_SUFFIX=0
+  SYN[round]=1 SYN[arm]=loadgen-anchor-h2 SYN[client]=h2load SYN[execution]=anchor SYN[protocol]=h2
+  SYN[workload]=bodyless SYN[runtime]=h2load SYN[workers]=1 SYN[declared_workers]=1 SYN[processes]=1
+  SYN[clients]=1 SYN[connections]=1 SYN[max_connections]=default SYN[m]=8 SYN[concurrency]=8 SYN[pending_limit]=8
+  SYN[handshake]=none SYN[warmup_s]=0.100 SYN[measure_s]=0.300 SYN[wall_s]=0.400 SYN[completed]=100
+  SYN[failed]=0 SYN[busy]=0 SYN[req_s]=100.000 SYN[p50_ns]=1000 SYN[p99_ns]=2000 SYN[p50_agg]=single
+  SYN[p99_agg]=single SYN[client_cpu_s]=0.100 SYN[server_cpu_s]=0.050
+  SYN[total_wall_s]=0.500 SYN[window_cpu_s]=0.100 SYN[pre_window_cpu_s]=0.000 SYN[total_cpu_s]=0.100
+  SYN[cpu_construction]=loadgen-window-proc-tree SYN[load_before]=0.10 SYN[load_after]=0.20 SYN[peer_port]=12345 SYN[pinning]=none
+  SYN[declared_construction]=h2load-anchor-server-ceiling-h2 SYN[observed_connections_samples]=3
+  SYN[observed_connections_min]=0 SYN[observed_connections_median]=1 SYN[observed_connections_max]=1
+  SYN[observation_source]=proc-net-tcp SYN[observation_window]=peer-active SYN[duplex_211]=not-applicable
+  SYN[backpressure_construction]=none SYN[source_harness]=h2load SYN[source_row]=synthetic/loadgen.row
+  SYN[client_process_model]=h2load-process SYN[client_role]=loadgen-anchor-server-ceiling
+  SYN[server_construction]='anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=bodyless;max_streams=8'
+  SYN[server_cpu_construction]=peer-proc-tree-invocation
+  SYN[match_class]=ceiling-reference
+  SYN[matched_against]='server=anchor-hyper;workload=bodyless;protocol=h2;connections=1;m=8'
+  SYN[diagnostic_reason]=loadgen-ceiling
 }
 make_syn_child() {
   # $1 slot $2 pid $3 wall $4 completed $5 p50 $6 p99 $7 req_s $8 status $9 failed
@@ -1957,21 +2409,72 @@ run_synthetic_controls() {
   elif ! validate_meta_semantics; then
     log_fail "synthetic meta positive: semantics failed: $ERR"
   fi
-  phase_done "$before" "synthetic meta positive control: valid 53-key meta block accepted"
+  phase_done "$before" "synthetic meta positive control: valid 56-key meta block accepted"
 
   before=$fail
-  local meta_neg_names=(missing reordered badkey empty badgit)
-  local meta_neg_frags=("expected 53" "expected key" "expected key" "empty value" "git_head")
+  local meta_unavailable="$syn_dir/meta.unavailable" meta_matched="$syn_dir/meta.matched" meta_unavail_path="$syn_dir/meta.unavailable-path"
+  sed -e 's/^cscale-meta cpu_quota=.*/cscale-meta cpu_quota=unavailable/' \
+    -e 's/^cscale-meta cpu_quota_source=.*/cscale-meta cpu_quota_source=none/' \
+    -e 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=unavailable;usable_cpus=4#' \
+    "$meta_valid" >"$meta_unavailable"
+  if ! load_meta_file "$meta_unavailable" || ! validate_meta_semantics; then
+    log_fail "synthetic meta positive unavailable/source-none: $ERR"
+  fi
+  sed -e 's/^cscale-meta cpu_quota=.*/cscale-meta cpu_quota=unavailable/' \
+    -e 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=unavailable;usable_cpus=4#' \
+    "$meta_valid" >"$meta_unavail_path"
+  if ! load_meta_file "$meta_unavail_path" || ! validate_meta_semantics; then
+    log_fail "synthetic meta positive unavailable with path source: $ERR"
+  fi
+  sed -e 's/^cscale-meta matrix_profile=.*/cscale-meta matrix_profile=matched/' \
+    -e 's#^cscale-meta matched_construction=.*#cscale-meta matched_construction=concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling#' \
+    "$meta_valid" >"$meta_matched"
+  if ! load_meta_file "$meta_matched" || ! validate_meta_semantics; then
+    log_fail "synthetic meta positive matched profile: $ERR"
+  fi
+  phase_done "$before" "synthetic meta positive controls: valid 56-key meta, unavailable/source-none and unavailable-path quota, and matched matrix construction accepted"
+
+  before=$fail
+  local meta_neg_names=(missing reordered badkey empty badgit source-missing source-empty \
+    source-relative source-none-numeric quota-abc quota-unavailable-slash quota-numeric-abc \
+    quota-max-zero disc-missing-quota disc-garbage-quota disc-empty-quota disc-usable-zero \
+    disc-usable-text disc-nproc-mismatch disc-usable-exceeds matrix-bogus matrix-matched-none \
+    matrix-default-matched)
+  local meta_neg_frags=("expected 56" "expected key" "expected key" "empty value" "git_head" \
+    "expected 56" "empty value for cpu_quota_source" "cpu_quota_source malformed" \
+    "cpu_quota_source=none requires" "cpu_quota malformed" "cpu_quota malformed" \
+    "cpu_quota malformed" "cpu_quota malformed" "missing cpu_quota=" \
+    "disagrees with meta cpu_quota" "empty value for cpu_quota" "usable_cpus not a positive integer" \
+    "usable_cpus not a positive integer" "nproc/nproc_all disagree" "usable_cpus exceeds" \
+    "matrix_profile invalid" "matched_construction=" "expected none")
   local i
-  for i in 0 1 2 3 4; do
+  for i in "${!meta_neg_names[@]}"; do
     label="${meta_neg_names[$i]}"
     expfile="$syn_dir/meta.$label"
     case "$label" in
-    missing) head -n 52 "$meta_valid" >"$expfile" ;;
+    missing) head -n 55 "$meta_valid" >"$expfile" ;;
     reordered) awk 'NR==1{a=$0} NR==2{print; print a; next} NR>2{print}' "$meta_valid" >"$expfile" ;;
     badkey) sed '1s/^cscale-meta timestamp=/cscale-meta timestmp=/' "$meta_valid" >"$expfile" ;;
     empty) sed 's/^cscale-meta host=.*/cscale-meta host=/' "$meta_valid" >"$expfile" ;;
     badgit) sed 's/^cscale-meta git_head=.*/cscale-meta git_head=not40hex/' "$meta_valid" >"$expfile" ;;
+    source-missing) grep -v '^cscale-meta cpu_quota_source=' "$meta_valid" >"$expfile" ;;
+    source-empty) sed 's/^cscale-meta cpu_quota_source=.*/cscale-meta cpu_quota_source=/' "$meta_valid" >"$expfile" ;;
+    source-relative) sed 's/^cscale-meta cpu_quota_source=.*/cscale-meta cpu_quota_source=relative\/cpu.max/' "$meta_valid" >"$expfile" ;;
+    source-none-numeric) sed 's/^cscale-meta cpu_quota_source=.*/cscale-meta cpu_quota_source=none/' "$meta_valid" >"$expfile" ;;
+    quota-abc) sed 's/^cscale-meta cpu_quota=.*/cscale-meta cpu_quota=abc/' "$meta_valid" >"$expfile" ;;
+    quota-unavailable-slash) sed 's/^cscale-meta cpu_quota=.*/cscale-meta cpu_quota=unavailable\/1/' "$meta_valid" >"$expfile" ;;
+    quota-numeric-abc) sed 's/^cscale-meta cpu_quota=.*/cscale-meta cpu_quota=400000\/abc/' "$meta_valid" >"$expfile" ;;
+    quota-max-zero) sed 's/^cscale-meta cpu_quota=.*/cscale-meta cpu_quota=max\/0/' "$meta_valid" >"$expfile" ;;
+    disc-missing-quota) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;usable_cpus=4#' "$meta_valid" >"$expfile" ;;
+    disc-garbage-quota) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=abc;usable_cpus=4#' "$meta_valid" >"$expfile" ;;
+    disc-empty-quota) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=;usable_cpus=4#' "$meta_valid" >"$expfile" ;;
+    disc-usable-zero) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=400000/100000;usable_cpus=0#' "$meta_valid" >"$expfile" ;;
+    disc-usable-text) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=400000/100000;usable_cpus=abc#' "$meta_valid" >"$expfile" ;;
+    disc-nproc-mismatch) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=3;nproc_all=8;affinity_count=4;cpu_quota=400000/100000;usable_cpus=4#' "$meta_valid" >"$expfile" ;;
+    disc-usable-exceeds) sed 's#^cscale-meta usable_cpu_disclosure=.*#cscale-meta usable_cpu_disclosure=nproc=4;nproc_all=8;affinity_count=4;cpu_quota=400000/100000;usable_cpus=5#' "$meta_valid" >"$expfile" ;;
+    matrix-bogus) sed 's/^cscale-meta matrix_profile=.*/cscale-meta matrix_profile=bogus/' "$meta_valid" >"$expfile" ;;
+    matrix-matched-none) sed 's/^cscale-meta matrix_profile=.*/cscale-meta matrix_profile=matched/' "$meta_valid" >"$expfile" ;;
+    matrix-default-matched) sed 's#^cscale-meta matched_construction=.*#cscale-meta matched_construction=concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling#' "$meta_valid" >"$expfile" ;;
     esac
     if syn_meta_rejected "$expfile"; then
       if [[ $ERR != *"${meta_neg_frags[$i]}"* ]]; then
@@ -1981,7 +2484,7 @@ run_synthetic_controls() {
       log_fail "synthetic meta negative $label: invalid meta block was accepted"
     fi
   done
-  phase_done "$before" "synthetic meta negative controls: 5 malformed meta blocks rejected"
+  phase_done "$before" "synthetic meta negative controls: ${#meta_neg_names[@]} malformed/source/disclosure/matrix meta blocks rejected"
 
   make_syn_anchor
   local anchor_line
@@ -2003,6 +2506,15 @@ run_synthetic_controls() {
   make_syn_cluster_agg
   local cluster_agg_line
   cluster_agg_line="$(emit_syn_cscale)"
+  make_syn_matched
+  local matched_line
+  matched_line="$(emit_syn_cscale)"
+  make_syn_loadgen
+  local loadgen_line
+  loadgen_line="$(emit_syn_cscale)"
+  local wrapper_line
+  wrapper_line="$(awk '{printf "%s", $1; for (i = 2; i <= 47; i++) printf " %s", $i; print ""}' <<<"$anchor_line")"
+  wrapper_line="${wrapper_line/ cpu_construction=client-window-self/ cpu_construction=proc-tree}"
   make_syn_child 1 101 0.400 100 1000 3000 100.000 ok 0
   local child1
   child1="$(emit_syn_child)"
@@ -2017,7 +2529,24 @@ run_synthetic_controls() {
   if ! syn_cscale_accepted "$direct_line"; then log_fail "synthetic direct LeanIn timing positive: $ERR"; fi
   if ! syn_cscale_accepted "$std_line"; then log_fail "synthetic delegated std timing positive: $ERR"; fi
   if ! syn_cscale_accepted "$cluster_agg_line"; then log_fail "synthetic cluster aggregate positive: $ERR"; fi
-  phase_done "$before" "synthetic cscale positive controls: anchor, delegated h1/h2 backpressure, direct LeanIn timing, delegated std timing, cluster aggregate accepted"
+  if ! syn_cscale_accepted "$matched_line"; then log_fail "synthetic matched-reference positive: $ERR"; fi
+  if ! syn_cscale_accepted "$loadgen_line"; then log_fail "synthetic loadgen ceiling positive: $ERR"; fi
+  if ! parse_wrapper_cscale_line "$wrapper_line"; then
+    log_fail "synthetic wrapper cscale positive parse: $ERR"
+  elif ! validate_cscale_semantics 0 0 1; then
+    log_fail "synthetic wrapper cscale positive semantics: $ERR"
+  fi
+  if parse_wrapper_cscale_line "$anchor_line"; then
+    log_fail "synthetic wrapper cscale negative harness row: 57-key row accepted by wrapper parser"
+  elif [[ $ERR != *"expected 47 tokens"* ]]; then
+    log_fail "synthetic wrapper cscale negative harness row: unexpected error: $ERR"
+  fi
+  if parse_cscale_line "$wrapper_line"; then
+    log_fail "synthetic wrapper cscale negative wrapper row: 46-key row accepted by harness parser"
+  elif [[ $ERR != *"expected 58 or 60 tokens"* ]]; then
+    log_fail "synthetic wrapper cscale negative wrapper row: unexpected error: $ERR"
+  fi
+  phase_done "$before" "synthetic cscale positive controls: anchor, delegated h1/h2 backpressure, direct LeanIn timing, delegated std timing, cluster aggregate, matched-reference, loadgen ceiling and separate wrapper schema accepted"
 
   before=$fail
   CLUSTER_CHILDREN=("$child1" "$child2")
@@ -2032,20 +2561,93 @@ run_synthetic_controls() {
   # parse/semantic negatives
   neg_names+=(missing-key reordered-key unknown-key duplicate-key suffix-on-anchor missing-suffix-h2bp)
   neg_lines+=("${anchor_line/ arm=node-h1/}" "${anchor_line/ round=1 arm=node-h1/ arm=node-h1 round=1}" "${anchor_line/ round=1/ rnd=1}" "${anchor_line/ round=1/ round=1 round=1}" "${anchor_line} backpressure_prefix_bytes=98304 backpressure_cancel=true" "${bp_h2_line/ backpressure_prefix_bytes=98304 backpressure_cancel=true/}")
-  neg_frags+=("expected 47 or 49 tokens" "position 2 expected round" "position 2 expected round" "expected 47 or 49 tokens" "unexpected backpressure suffix" "missing backpressure suffix")
+  neg_frags+=("expected 58 or 60 tokens" "position 2 expected round" "position 2 expected round" "expected 58 or 60 tokens" "unexpected backpressure suffix" "missing backpressure suffix")
   local derived_line="${bp_h1_line/ arm=lean-client-n1/ arm=lean-client-n2}"
   derived_line="${derived_line/ workers=1 declared_workers=1/ workers=2 declared_workers=2}"
   neg_names+=(wrong-suffix handshake-cold-anchor handshake-cold-h1bp derived-connections p50-agg-mismatch p50-gt-p99 observed-order bad-construction bad-source-harness bad-execution bad-observation bad-cpu-construction bad-runtime)
-  neg_lines+=("${bp_h2_line/backpressure_prefix_bytes=98304/backpressure_prefix_bytes=4096}" "${anchor_line/ handshake=none/ handshake=cold}" "${bp_h1_line/ handshake=none/ handshake=cold}" "$derived_line" "${cluster_agg_line/ p50_agg=completed_weighted_mean/ p50_agg=single}" "${anchor_line/ p50_ns=1000/ p50_ns=3000}" "${anchor_line/ observed_connections_min=0/ observed_connections_min=2}" "${anchor_line/ declared_construction=node-single-h1-effective-max-connections/ declared_construction=node-cluster-h1-sum-of-child-connections}" "${anchor_line/ source_harness=anchor-node-client/ source_harness=anchor-hyper-client}" "${anchor_line/ execution=anchor/ execution=interpreted}" "${cluster_agg_line/ observation_source=node-cluster-client-proc/ observation_source=proc-net-tcp}" "${anchor_line/ cpu_construction=proc-tree/ cpu_construction=driver-window}" "${anchor_line/ runtime=single/ runtime=multi}")
-  neg_frags+=("backpressure_prefix_bytes must be 98304" "must be none for workload bodyless" "must be none for workload backpressure" "connections=" "p50_agg" "p50_ns > p99_ns" "observed connections min/median/max out of order" "declared_construction=" "source_harness=" "execution" "observation_source=" "cpu_construction=" "runtime=")
+  neg_lines+=("${bp_h2_line/backpressure_prefix_bytes=98304/backpressure_prefix_bytes=4096}" "${anchor_line/ handshake=none/ handshake=cold}" "${bp_h1_line/ handshake=none/ handshake=cold}" "$derived_line" "${cluster_agg_line/ p50_agg=completed_weighted_mean/ p50_agg=single}" "${anchor_line/ p50_ns=1000/ p50_ns=3000}" "${anchor_line/ observed_connections_min=0/ observed_connections_min=2}" "${anchor_line/ declared_construction=node-single-h1-effective-max-connections/ declared_construction=node-cluster-h1-sum-of-child-connections}" "${anchor_line/ source_harness=anchor-node-client/ source_harness=anchor-hyper-client}" "${anchor_line/ execution=anchor/ execution=interpreted}" "${cluster_agg_line/ observation_source=node-cluster-client-proc/ observation_source=proc-net-tcp}" "${anchor_line/ cpu_construction=client-window-self/ cpu_construction=driver-window}" "${anchor_line/ runtime=single/ runtime=multi}")
+  neg_frags+=("backpressure_prefix_bytes must be 98304" "must be none for workload bodyless" "must be none for workload backpressure" "connections=" "p50_agg" "p50_ns > p99_ns" "observed connections min/median/max out of order" "declared_construction=" "source_harness=" "execution" "observation_source=" "cpu_construction invalid" "runtime=")
   neg_names+=(direct-label-investigation std-label-direct)
   neg_lines+=("${direct_line/ source_harness=client-scaling-leanin-driver/ source_harness=run-client-investigation}" "${std_line/ source_harness=run-client-investigation/ source_harness=client-scaling-leanin-driver}")
   neg_frags+=("source_harness=" "source_harness=")
+  local bp_h2_no_suffix="${bp_h2_line/ backpressure_prefix_bytes=98304 backpressure_cancel=true/}"
+  local bp_h2_suffix_before_tail="${bp_h2_no_suffix/ total_wall_s=/ backpressure_prefix_bytes=98304 backpressure_cancel=true total_wall_s=}"
+  local loadgen_bad_workload="${loadgen_line/ workload=bodyless/ workload=small}"
+  loadgen_bad_workload="${loadgen_bad_workload/;workload=bodyless;/;workload=small;}"
+  local loadgen_bad_m="${loadgen_line/ m=8 concurrency=8/ m=4 concurrency=8}"
+  loadgen_bad_m="${loadgen_bad_m/;max_streams=8/;max_streams=4}"
+  neg_names+=(tail-missing tail-reordered tail-extra suffix-misplaced-h2bp total-wall-bad-decimal \
+    window-cpu-bad-decimal pre-window-bad-decimal total-cpu-bad-decimal client-cpu-mismatch \
+    bad-process-model bad-role bad-server-construction bad-server-workload bad-server-max-streams \
+    bad-server-cpu-construction matched-against-mismatch bad-diagnostic-reason wrong-match-class \
+    bad-cpu-construction-field loadgen-bad-workload loadgen-bad-m loadgen-bad-class \
+    loadgen-bad-process-model loadgen-bad-role loadgen-bad-construction loadgen-bad-harness \
+    loadgen-bad-observation wrapper-shape-to-harness)
+  neg_lines+=(
+    "$(printf '%s\n' "$anchor_line" | drop_syn_key_token total_wall_s)"
+    "${anchor_line/ total_wall_s=0.500 window_cpu_s=0.100/ window_cpu_s=0.100 total_wall_s=0.500}"
+    "$anchor_line bogus=1"
+    "$bp_h2_suffix_before_tail"
+    "${anchor_line/ total_wall_s=0.500/ total_wall_s=0.5}"
+    "${anchor_line/ window_cpu_s=0.100/ window_cpu_s=0.1}"
+    "${anchor_line/ pre_window_cpu_s=0.000/ pre_window_cpu_s=0.00}"
+    "${anchor_line/ total_cpu_s=0.100/ total_cpu_s=abc}"
+    "${anchor_line/ window_cpu_s=0.100/ window_cpu_s=0.200}"
+    "${anchor_line/ client_process_model=single-process-event-loop/ client_process_model=bogus}"
+    "${anchor_line/ client_role=client-vs-anchor/ client_role=bogus}"
+    "${anchor_line/ server_construction=anchor-hyper/ server_construction=bogus}"
+    "${anchor_line/;workload=bodyless;/;workload=small;}"
+    "${anchor_line/;max_streams=0/;max_streams=1}"
+    "${anchor_line/ server_cpu_construction=peer-proc-tree-invocation/ server_cpu_construction=bogus}"
+    "${matched_line/server_workers=2/server_workers=3}"
+    "${matched_line/ diagnostic_reason=none/ diagnostic_reason=concurrency-not-matched}"
+    "${matched_line/ match_class=matched-reference/ match_class=diagnostic-only}"
+    "${anchor_line/ cpu_construction=client-window-self/ cpu_construction=bogus}"
+    "$loadgen_bad_workload"
+    "$loadgen_bad_m"
+    "${loadgen_line/ match_class=ceiling-reference/ match_class=matched-reference}"
+    "${loadgen_line/ client_process_model=h2load-process/ client_process_model=bogus}"
+    "${loadgen_line/ client_role=loadgen-anchor-server-ceiling/ client_role=client-vs-anchor}"
+    "${loadgen_line/ declared_construction=h2load-anchor-server-ceiling-h2/ declared_construction=h2load-anchor-server-ceiling-h1}"
+    "${loadgen_line/ source_harness=h2load/ source_harness=anchor-hyper-client}"
+    "${loadgen_line/ observation_window=peer-active/ observation_window=client-run}"
+    "$wrapper_line"
+  )
+  neg_frags+=(
+    "expected 58 or 60 tokens"
+    "expected total_wall_s"
+    "expected 58 or 60 tokens"
+    "expected total_wall_s"
+    "total_wall_s not three decimals"
+    "window_cpu_s not three decimals"
+    "pre_window_cpu_s not three decimals"
+    "total_cpu_s not three decimals"
+    "client_cpu_s=0.100 != window_cpu_s=0.200"
+    "client_process_model="
+    "client_role="
+    "server_construction invalid"
+    "server_construction workload="
+    "server_construction max_streams="
+    "server_cpu_construction="
+    "classification expected"
+    "classification expected"
+    "classification expected"
+    "cpu_construction invalid"
+    "loadgen workload must be bodyless"
+    "loadgen construction fields invalid"
+    "loadgen classification invalid"
+    "client_process_model="
+    "client_role="
+    "declared_construction="
+    "source_harness="
+    "observation_window="
+    "expected 58 or 60 tokens"
+  )
   for i in "${!neg_names[@]}"; do
     label="${neg_names[$i]}"
     line="${neg_lines[$i]}"
     # Verify the mutation actually changed the fixture so the detector is exercised.
-    if [ "$line" = "$anchor_line" ] || [ "$line" = "$bp_h1_line" ] || [ "$line" = "$bp_h2_line" ] || [ "$line" = "$direct_line" ] || [ "$line" = "$std_line" ] || [ "$line" = "$cluster_agg_line" ]; then
+    if [ "$line" = "$anchor_line" ] || [ "$line" = "$bp_h1_line" ] || [ "$line" = "$bp_h2_line" ] || [ "$line" = "$direct_line" ] || [ "$line" = "$std_line" ] || [ "$line" = "$cluster_agg_line" ] || [ "$line" = "$matched_line" ] || [ "$line" = "$loadgen_line" ]; then
       log_fail "synthetic cscale negative $label: fixture mutation did not apply"
       continue
     fi
@@ -2136,6 +2738,96 @@ run_synthetic_controls() {
     elif [[ $ERR != *wall_s* ]]; then
       log_fail "synthetic direct raw negative mismatch-row-client: unexpected error: $ERR"
     fi
+
+    rbase="$raw_dir/tail-binding"
+    seed_syn_direct_raw "$rbase" "$direct_client_line" "$direct_timing_line"
+    printf '%s\n' "${direct_timing_line/ total_wall_s=0.500 / total_wall_s=0.501 }" >"$rbase.row"
+    if validate_direct_leanin_raw_pair "$rbase"; then
+      log_fail "synthetic direct raw negative tail-binding: accepted"
+    elif [[ $ERR != *total_wall_s* ]]; then
+      log_fail "synthetic direct raw negative tail-binding: unexpected error: $ERR"
+    fi
+
+    local tail_keys=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+    local tail_tokens="" tk
+    for tk in "${tail_keys[@]}"; do
+      tail_tokens+=" $(extract_syn_key_token "$direct_timing_line" "$tk")"
+    done
+    local -a cinv_neg_names=() cinv_neg_lines=() cinv_neg_frags=() cinv_neg_kinds=()
+    cinv_neg_names+=(wrong-sampler-kind buckets-513 buckets-zero total-wall-short total-wall-text \
+      max-ns-negative max-ns-text max-ns-lt-p99 task-count-zero task-count-text \
+      lane-loops-dash lane-loops-colon lane-loops-sum reorder-tail extra-tail-token)
+    cinv_neg_kinds+=(client client client client client client client client client client \
+      client client client client client)
+    cinv_neg_lines+=(
+      "${direct_client_line/ sampler_kind=bounded-log-histogram / sampler_kind=array }"
+      "${direct_client_line/ sampler_buckets=514 / sampler_buckets=513 }"
+      "${direct_client_line/ sampler_buckets=514 / sampler_buckets=0 }"
+      "${direct_client_line/ total_wall_s=0.500 / total_wall_s=0.5 }"
+      "${direct_client_line/ total_wall_s=0.500 / total_wall_s=abc }"
+      "${direct_client_line/ max_ns=3000 / max_ns=-1 }"
+      "${direct_client_line/ max_ns=3000 / max_ns=abc }"
+      "${direct_client_line/ p99_ns=2000 / p99_ns=9000 }"
+      "${direct_client_line/ task_count=1 / task_count=0 }"
+      "${direct_client_line/ task_count=1 / task_count=abc }"
+      "${direct_client_line/ lane_loops=0:1/ lane_loops=0-1}"
+      "${direct_client_line/ lane_loops=0:1/ lane_loops=0:}"
+      "${direct_client_line/ lane_loops=0:1/ lane_loops=0:2}"
+      "${direct_client_line/ sampler_kind=bounded-log-histogram sampler_buckets=514 / sampler_buckets=514 sampler_kind=bounded-log-histogram }"
+      "$direct_client_line sampler_buckets=514"
+    )
+    cinv_neg_frags+=(sampler_kind "expected 514" "sampler_buckets not positive" total_wall_s total_wall_s \
+      max_ns max_ns "max_ns < p99_ns" task_count task_count lane_loops lane_loops \
+      "lane_loops loop sum" position "expected 45 tokens")
+    local missing_key
+    for missing_key in "${tail_keys[@]}"; do
+      cinv_neg_names+=("missing-${missing_key}")
+      cinv_neg_kinds+=(client)
+      cinv_neg_lines+=("$(printf '%s\n' "$direct_client_line" | drop_syn_key_token "$missing_key")")
+      cinv_neg_frags+=("expected 45 tokens")
+    done
+    local timing_without_tail timing_tail_moved
+    timing_without_tail="$(printf '%s\n' "$direct_timing_line" | drop_syn_key_token total_wall_s)"
+    for tk in max_ns sampler_kind sampler_buckets task_count lane_loops; do
+      timing_without_tail="$(printf '%s\n' "$timing_without_tail" | drop_syn_key_token "$tk")"
+    done
+    timing_tail_moved="$timing_without_tail$tail_tokens"
+    cinv_neg_names+=(timing-missing-task-count timing-tail-after-pinning timing-max-ns-lt-p99 timing-extra-tail)
+    cinv_neg_kinds+=(timing timing timing timing)
+    cinv_neg_lines+=(
+      "$(printf '%s\n' "$direct_timing_line" | drop_syn_key_token task_count)"
+      "$timing_tail_moved"
+      "${direct_timing_line/ max_ns=3000 / max_ns=1000 }"
+      "$direct_timing_line sampler_buckets=514"
+    )
+    cinv_neg_frags+=("expected 51 tokens" total_wall_s "max_ns < p99_ns" "expected 51 tokens")
+    local ni negline negkind negfrag
+    for ni in "${!cinv_neg_names[@]}"; do
+      label="${cinv_neg_names[$ni]}"
+      negline="${cinv_neg_lines[$ni]}"
+      negkind="${cinv_neg_kinds[$ni]}"
+      negfrag="${cinv_neg_frags[$ni]}"
+      if [ "$negline" = "$direct_client_line" ] || [ "$negline" = "$direct_timing_line" ]; then
+        log_fail "synthetic cinv negative $label: fixture mutation did not apply"
+        continue
+      fi
+      if [ "$negkind" = client ]; then
+        if validate_cinv_client_line "$negline"; then
+          log_fail "synthetic cinv negative $label: invalid client row was accepted"
+        elif [[ $ERR != *"$negfrag"* ]]; then
+          log_fail "synthetic cinv negative $label: rejected with unexpected error: $ERR"
+        fi
+      else
+        if validate_cinv_timing_line "$negline"; then
+          log_fail "synthetic cinv negative $label: invalid timing row was accepted"
+        elif [[ $ERR != *"$negfrag"* ]]; then
+          log_fail "synthetic cinv negative $label: rejected with unexpected error: $ERR"
+        fi
+      fi
+    done
+    # Restore CSC after the direct row was parsed for the positive pair.
+    parse_cscale_line "$direct_line" || log_fail "synthetic direct raw setup: lost direct cscale row: $ERR"
+    phase_done "$before" "synthetic cinv appended-field negative controls: ${#cinv_neg_names[@]} malformed/missing/reordered/relation rows rejected"
   fi
   phase_done "$before" "synthetic direct LeanIn raw controls: valid pair accepted; missing/extra files, token order, relation and binding negatives rejected"
 
@@ -2288,7 +2980,11 @@ run_help_checks() {
     '.lake/cscale-provenance' '.lake/build/bin/cscale_leanin_driver' \
     '--no-build direct native rows require matching provenance' \
     'executable binary' 'materialized dependencies' \
-    'refuse before --out creation/peer start'; do
+    'refuse before --out creation/peer start' '--matrix' 'matched' 'h2load' \
+    'matched-reference' 'diagnostic-only' 'ceiling-reference' \
+    'loadgen-anchor-server-ceiling' 'cpu_quota_source' 'matrix_profile' \
+    'matched_construction' 'server_construction' 'matched_against' \
+    'diagnostic_reason' 'client_process_model' 'client_role'; do
     if ! grep -Fq -- "$tok" "$LAST_STDOUT"; then log_fail "help scaling: missing token $tok"; fi
   done
   if grep -Fq 'PORT ' "$LAST_STDOUT"; then log_fail "help scaling: emitted PORT (started a peer)"; fi
@@ -2377,10 +3073,26 @@ wrapper_refusal_case() {
   check_dir_empty "wrapper refusal $label" "$rt" || true
 }
 
+make_path_without_h2load() {
+  local dst="$1"
+  rm -rf "$dst"
+  mkdir -p "$dst"
+  local tool path
+  for tool in bash env node lake lean git timeout mkfifo sed awk grep sort head tail tr \
+    cut paste getconf nproc hostname date uname sleep mkdir rm cp mv cmp touch seq wc cat \
+    mktemp find sha256sum taskset cargo rustc; do
+    path="$(command -v "$tool" 2>/dev/null || true)"
+    if [ -n "$path" ]; then ln -s "$path" "$dst/$tool"; fi
+  done
+}
+
 run_refusal_checks() {
   local before
   before=$fail
   harness_refusal_case arm-unknown 'unknown arm entry: nope' --arm nope
+  harness_refusal_case matrix-invalid '--matrix expects default or matched, got: bogus' --matrix bogus
+  harness_refusal_case matched-arm-not-matched 'unknown matched arm entry: node-h1-cluster-c1' --matrix matched --arms node-h1-cluster-c1
+  harness_refusal_case matched-workload 'matched matrix profile requires --workloads bodyless, got: small' --matrix matched --workloads small
   harness_refusal_case workload-unknown 'unknown workload entry: nope' --workload nope
   harness_refusal_case protocol-unknown 'unknown protocol entry: nope' --protocol nope
   harness_refusal_case unknown-flag 'unknown argument: --bogus' --bogus
@@ -2411,6 +3123,39 @@ run_refusal_checks() {
   harness_refusal_case duplex-n4 '--workload duplex on arm lean-client-n4 is excluded by the known HTTP/2 duplex receive-cancellation race (#211); stable arms are lean-standalone, lean-client-n1, lean-client-n2 and lean-originpool' --arm lean-client-n4 --protocol h2 --workload duplex
   harness_refusal_case duplex-n8 '--workload duplex on arm lean-client-n8 is excluded by the known HTTP/2 duplex receive-cancellation race (#211); stable arms are lean-standalone, lean-client-n1, lean-client-n2 and lean-originpool' --arm lean-client-n8 --protocol h2 --workload duplex
   phase_done "$before" "harness refusals: LeanIn n4/n8 H2 duplex refused with #211 stable-arm wording"
+
+  before=$fail
+  harness_refusal_case loadgen-workload 'loadgen arms support only --workload bodyless, got small' --arm loadgen-anchor-h1 --workload small
+  harness_refusal_case loadgen-handshake '--handshake is not applicable to loadgen arms' --arm loadgen-anchor-h1 --handshake cold
+  harness_refusal_case loadgen-maxconn 'loadgen construction fixes --max-connections default for protocol h1, got 1' --arm loadgen-anchor-h1 --max-connections 1
+  harness_refusal_case loadgen-conc 'loadgen construction fixes --concurrency 8 for protocol h2, got 1' --arm loadgen-anchor-h2 --concurrency 1
+  harness_refusal_case loadgen-m 'loadgen construction fixes --m 8 for protocol h2, got 1' --arm loadgen-anchor-h2 --m 1
+  harness_refusal_case loadgen-pending 'loadgen rows report pending_limit equal to concurrency; --pending-limit 2 must equal 1 for protocol h1' --arm loadgen-anchor-h1 --pending-limit 2
+  harness_refusal_case loadgen-connections 'loadgen construction fixes --connections 1 for protocol h1, got 2' --arm loadgen-anchor-h1 --connections 2
+  local no_h2load_path="$tmp_dir/path-no-h2load" no_h2load_rt="$tmp_dir/ref-no-h2load"
+  make_path_without_h2load "$no_h2load_path"
+  mkdir -p "$no_h2load_rt"
+  local no_h2load_rc=0
+  env TMPDIR="$no_h2load_rt" PATH="$no_h2load_path" timeout --kill-after=2s 15s \
+    "$BASH" bench/scripts/run-client-scaling.sh --arm loadgen-anchor-h1 --workload bodyless \
+    --no-build --out "$no_h2load_rt/out" \
+    >"$tmp_dir/ref-no-h2load.stdout" 2>"$tmp_dir/ref-no-h2load.stderr" || no_h2load_rc=$?
+  if [ "$no_h2load_rc" -ne 1 ]; then
+    log_fail "harness refusal no-h2load: exit $no_h2load_rc expected 1"
+  fi
+  if [ -s "$tmp_dir/ref-no-h2load.stdout" ]; then
+    log_fail "harness refusal no-h2load: stdout not empty"
+  fi
+  local no_h2load_first
+  no_h2load_first="$(sed -n '1p' "$tmp_dir/ref-no-h2load.stderr")"
+  if [ "$no_h2load_first" != 'FAIL run-client-scaling: h2load not found (required for loadgen-anchor-h1/loadgen-anchor-h2 ceiling arms; run inside the dev shell)' ]; then
+    log_fail "harness refusal no-h2load: stderr first line: $no_h2load_first"
+  fi
+  if [ -e "$no_h2load_rt/out" ]; then
+    log_fail "harness refusal no-h2load: --out directory was created"
+  fi
+  check_dir_empty "harness refusal no-h2load" "$no_h2load_rt" || true
+  phase_done "$before" "harness refusals: loadgen workload/handshake/fixed-construction and missing-h2load controlled PATH refused before work"
 
   before=$fail
   harness_refusal_case bp-h1-maxconn 'delegated C1 backpressure construction requires --max-connections 1 for protocol h1, got 2' --arm lean-client-n1 --protocol h1 --workload backpressure --max-connections 2
@@ -2513,12 +3258,13 @@ make_expected_spec() {
     sched_hs=none
   fi
   local exec_label=anchor
-  if [ "$A_CLIENT" != node ] && [ "$A_CLIENT" != hyper ]; then
+  if [ "$A_CLIENT" != node ] && [ "$A_CLIENT" != hyper ] && [ "$A_CLIENT" != h2load ]; then
     if [ "$is_bp_lean" -eq 1 ]; then exec_label=interpreted; else exec_label="$execopt"; fi
   fi
   local connections=1
   case "$A_CLIENT" in
   std) connections=1 ;;
+  h2load) connections=1 ;;
   leanin)
     case "$arm" in
     lean-client-*) if [ "$proto" = h1 ]; then connections=$((A_WORKERS * eff_mc)); else connections="$A_WORKERS"; fi ;;
@@ -2544,20 +3290,30 @@ make_expected_spec() {
   hyper) harness=anchor-hyper-client ;;
   leanin) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness="client-scaling-leanin-driver"; fi ;;
   std) if [ "$workload" = backpressure ]; then harness=run-client-perf; else harness=run-client-investigation; fi ;;
+  h2load) harness=h2load ;;
   esac
+  if [ "$A_CLIENT" = h2load ]; then
+    if [ "$proto" = h1 ]; then conc_val=1; else conc_val=8; fi
+    pending="$conc_val"
+  fi
   local p50agg=single
   if [ "$harness" = node-cluster-client ]; then p50agg=completed_weighted_mean; fi
-  local cpu_construct=proc-tree
-  if [ "$harness" = run-client-investigation ] || [ "$harness" = client-scaling-leanin-driver ]; then
-    cpu_construct=driver-window
-  fi
+  local cpu_construct=""
+  case "$harness" in
+  node-cluster-client) cpu_construct=client-window-child-sum ;;
+  h2load) cpu_construct=loadgen-window-proc-tree ;;
+  run-client-perf)
+    if [ "$A_CLIENT" = std ]; then cpu_construct=std-invocation-proc-tree; else cpu_construct=client-window-self; fi
+    ;;
+  *) cpu_construct=client-window-self ;;
+  esac
   local obs_source=proc-net-tcp obs_window=client-run
   case "$harness" in
   node-cluster-client)
     obs_source=node-cluster-client-proc
     obs_window=child-run
     ;;
-  run-client-investigation | run-client-perf | client-scaling-leanin-driver) obs_window=peer-active ;;
+  run-client-investigation | run-client-perf | client-scaling-leanin-driver | h2load) obs_window=peer-active ;;
   esac
   local duplex=not-applicable
   if [ "$workload" = duplex ]; then
@@ -2569,7 +3325,68 @@ make_expected_spec() {
   fi
   local decl
   decl="$(expected_declared_construction "$arm" "$A_CLIENT" "$proto")"
-  printf '%s\n' "$arm|$proto|$workload|$A_CLIENT|$A_RUNTIME|$A_WORKERS|$A_WORKERS|$A_PROCESSES|$A_CLIENTS|$connections|$maxc|$m|$conc_val|$pending|$row_hs|$sched_hs|$exec_label|$p50agg|$cpu_construct|$decl|$obs_source|$obs_window|$duplex|$bp|$harness|$mc|$conc"
+  local exp_model=""
+  case "$A_CLIENT:$A_RUNTIME" in
+  leanin:leanin) exp_model=single-process-carrier-threads ;;
+  std:std) exp_model=single-process-client-facade ;;
+  node:single) exp_model=single-process-event-loop ;;
+  node:multi-process) exp_model=multi-process-event-loops ;;
+  hyper:single) exp_model=single-process-current-thread-runtime ;;
+  hyper:multi) exp_model=single-process-multi-thread-tokio-runtime ;;
+  h2load:h2load) exp_model=h2load-process ;;
+  esac
+  local exp_role=client-vs-anchor
+  if [ "$A_CLIENT" = h2load ]; then exp_role=loadgen-anchor-server-ceiling; fi
+  local exp_class="" exp_reason=""
+  if [ "$A_CLIENT" = h2load ]; then
+    exp_class=ceiling-reference
+    exp_reason=loadgen-ceiling
+  else
+    local candidate=0 arm_candidate
+    for arm_candidate in "${matched_arms[@]}"; do
+      if [ "$arm_candidate" = "$arm" ]; then candidate=1; fi
+    done
+    local expected_m=1
+    if [ "$proto" = h2 ]; then expected_m=8; fi
+    if [ "$workload" = handshake ] && { [ "$row_hs" = cold ] || [ "$row_hs" = reuse ]; }; then
+      exp_reason="handshake-${row_hs}"
+    elif [ "$workload" != bodyless ]; then
+      exp_reason=workload-not-bodyless
+    elif [ "$row_hs" != none ]; then
+      exp_reason="handshake-${row_hs}"
+    else
+      case "$arm" in
+      lean-standalone | lean-originpool | std-standalone) exp_reason=non-distributed-client ;;
+      node-h1-cluster-c1 | node-h2-cluster-c1) exp_reason=cluster-c1-duplicate-single ;;
+      hyper-h1-single-c2 | hyper-h1-single-c4 | hyper-h1-single-c8 | \
+        hyper-h2-single-c2 | hyper-h2-single-c4 | hyper-h2-single-c8)
+        exp_reason=single-runtime-connections-sweep
+        ;;
+      esac
+      if [ -z "$exp_reason" ]; then
+        if [ "$connections" -ne "$A_WORKERS" ]; then
+          exp_reason=connections-not-workers
+        elif [ "$conc_val" -ne 8 ]; then
+          exp_reason=concurrency-not-matched
+        elif [ "$m" -ne "$expected_m" ]; then
+          exp_reason=m-not-matched
+        elif [ "$maxc" != default ]; then
+          exp_reason=max-connections-not-default
+        elif [ "$candidate" -ne 1 ]; then
+          exp_reason=arm-not-matched
+        elif [ "$A_CLIENT" = node ] && [ "$A_RUNTIME" = multi-process ] && [ "$A_PROCESSES" -ne "$A_WORKERS" ]; then
+          exp_reason=arm-not-matched
+        fi
+      fi
+    fi
+    if [ -z "$exp_reason" ]; then
+      exp_class=matched-reference
+      exp_reason=none
+    else
+      exp_class=diagnostic-only
+    fi
+  fi
+  printf '%s\n' "$arm|$proto|$workload|$A_CLIENT|$A_RUNTIME|$A_WORKERS|$A_WORKERS|$A_PROCESSES|$A_CLIENTS|$connections|$maxc|$m|$conc_val|$pending|$row_hs|$sched_hs|$exec_label|$p50agg|$cpu_construct|$decl|$obs_source|$obs_window|$duplex|$bp|$harness|$mc|$conc|$exp_model|$exp_role|peer-proc-tree-invocation|$exp_class|$exp_reason"
 }
 
 # ---------------------------------------------------------------------------
@@ -2597,10 +3414,12 @@ meta_expect() {
 verify_meta_block() {
   # $1 label, $2 stdout, $3 expected out_abs, $4 rounds, $5 warmup, $6 measure,
   # $7 arms_csv, $8 workloads_csv, $9 protocols_csv, ${10} execution,
-  # ${11} server_cpus, ${12} client_cpus, ${13} pinning, ${14} observation_interval_ms
+  # ${11} server_cpus, ${12} client_cpus, ${13} pinning, ${14} observation_interval_ms,
+  # ${15} matrix_profile (default default)
   local label="$1" stdout="$2" out_abs="$3" rounds="$4" warmup="$5" measure="$6"
   local arms_csv="$7" workloads_csv="$8" protocols_csv="$9" execution="${10}"
   local server_cpus_exp="${11}" client_cpus_exp="${12}" pinning_exp="${13}" obs_ms="${14}"
+  local matrix_exp="${15:-default}"
   local before=$fail
   local meta_file="$tmp_dir/$label.meta"
   local bad_lines bad_order
@@ -2626,15 +3445,21 @@ verify_meta_block() {
     meta_expect "$label" client_cpus "$client_cpus_exp"
     meta_expect "$label" pinning "$pinning_exp"
     meta_expect "$label" observation_interval_ms "$obs_ms"
+    meta_expect "$label" matrix_profile "$matrix_exp"
+    local exp_matched_construction=none
+    if [ "$matrix_exp" = matched ]; then
+      exp_matched_construction="concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling"
+    fi
+    meta_expect "$label" matched_construction "$exp_matched_construction"
     # metadata.txt checks
     local mf="$out_abs/metadata.txt"
     if [ ! -s "$mf" ]; then
       log_fail "$label metadata: $mf missing or empty"
     else
-      local head53="$tmp_dir/$label.metadata.head"
-      head -n 53 "$mf" >"$head53"
-      if ! cmp -s "$head53" "$meta_file"; then
-        log_fail "$label metadata: first 53 lines do not equal stdout cscale-meta lines"
+      local head56="$tmp_dir/$label.metadata.head"
+      head -n 56 "$mf" >"$head56"
+      if ! cmp -s "$head56" "$meta_file"; then
+        log_fail "$label metadata: first 56 lines do not equal stdout cscale-meta lines"
       fi
       local headings=('# raw topology' '# lscpu' '# affinity' '# cgroup' '# cpu.max' '# meminfo' '# loadavg' '# uname' '# toolchain')
       local prev=0 ln h
@@ -2650,7 +3475,148 @@ verify_meta_block() {
       done
     fi
   fi
-  phase_done "$before" "$label meta+metadata: 53-key fixed order, values, and metadata.txt sections"
+  phase_done "$before" "$label meta+metadata: 56-key fixed order, values, and metadata.txt sections"
+}
+
+check_legacy_cperf_raw_row() {
+  # $1 file, $2 expected client, $3 expected runtime (or empty for either)
+  local file="$1" exp_client="$2" exp_runtime="$3"
+  local -a lines=() toks=()
+  mapfile -t lines <"$file" || {
+    ERR="could not read $file"
+    return 1
+  }
+  if [ "${#lines[@]}" -ne 1 ]; then
+    ERR="$file expected exactly 1 line, got ${#lines[@]}"
+    return 1
+  fi
+  local line="${lines[0]}"
+  if [[ $line != cperf-client\ * ]]; then
+    ERR="$file missing cperf-client prefix"
+    return 1
+  fi
+  read -r -a toks <<<"$line"
+  if [ "${toks[*]}" != "$line" ]; then
+    ERR="$file irregular whitespace"
+    return 1
+  fi
+  local -a keys=(client protocol workload runtime workers declared_workers connections
+    max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed
+    failed busy req_s p50_ns p99_ns)
+  if [ "${#toks[@]}" -ne 22 ]; then
+    ERR="$file expected 22 tokens, got ${#toks[@]}"
+    return 1
+  fi
+  local -A V=()
+  local i key token val
+  for ((i = 0; i < ${#keys[@]}; i++)); do
+    key="${keys[$i]}"
+    token="${toks[$((i + 1))]}"
+    if [[ $token != "$key="* ]]; then
+      ERR="$file token $((i + 2)) expected $key=<value>, got $token"
+      return 1
+    fi
+    val="${token#"$key="}"
+    if [ -z "$val" ]; then
+      ERR="$file empty $key"
+      return 1
+    fi
+    V[$key]="$val"
+  done
+  if [ "${V[client]}" != "$exp_client" ]; then
+    ERR="$file client=${V[client]} expected $exp_client"
+    return 1
+  fi
+  if [ -n "$exp_runtime" ] && [ "${V[runtime]}" != "$exp_runtime" ]; then
+    ERR="$file runtime=${V[runtime]} expected $exp_runtime"
+    return 1
+  fi
+  if ! is_pos_uint "${V[completed]}"; then
+    ERR="$file completed must be > 0: ${V[completed]}"
+    return 1
+  fi
+  if [ "${V[failed]}" != 0 ] || [ "${V[busy]}" != 0 ]; then
+    ERR="$file failed/busy must be 0: ${V[failed]}/${V[busy]}"
+    return 1
+  fi
+  if [ "${V[p50_ns]}" -gt "${V[p99_ns]}" ]; then
+    ERR="$file p50_ns > p99_ns"
+    return 1
+  fi
+  return 0
+}
+
+check_cperf_delegated_raw_row() {
+  # $1 file, $2 protocol
+  local file="$1" proto="$2"
+  local -a lines=() toks=()
+  mapfile -t lines <"$file" || {
+    ERR="could not read $file"
+    return 1
+  }
+  if [ "${#lines[@]}" -ne 1 ]; then
+    ERR="$file expected exactly 1 line, got ${#lines[@]}"
+    return 1
+  fi
+  local line="${lines[0]}"
+  if [[ $line != cperf\ * ]]; then
+    ERR="$file missing cperf prefix"
+    return 1
+  fi
+  read -r -a toks <<<"$line"
+  if [ "${toks[*]}" != "$line" ]; then
+    ERR="$file irregular whitespace"
+    return 1
+  fi
+  local -a keys=("${CPERF_KEYS[@]}")
+  local expected=41
+  if [ "$proto" = h2 ]; then
+    keys+=(backpressure_prefix_bytes backpressure_cancel)
+    expected=43
+  fi
+  if [ "${#toks[@]}" -ne "$((expected))" ]; then
+    ERR="$file expected $expected tokens, got ${#toks[@]}"
+    return 1
+  fi
+  if [ "${toks[0]}" != cperf ]; then
+    ERR="$file expected prefix cperf, got ${toks[0]}"
+    return 1
+  fi
+  local -A V=()
+  local i key token val
+  for ((i = 0; i < ${#keys[@]}; i++)); do
+    key="${keys[$i]}"
+    token="${toks[$((i + 1))]}"
+    if [[ $token != "$key="* ]]; then
+      ERR="$file token $((i + 2)) expected $key=<value>, got $token"
+      return 1
+    fi
+    val="${token#"$key="}"
+    if [ -z "$val" ]; then
+      ERR="$file empty $key"
+      return 1
+    fi
+    V[$key]="$val"
+  done
+  if [ "$proto" = h2 ]; then
+    if [ "${V[backpressure_prefix_bytes]}" != 98304 ] || [ "${V[backpressure_cancel]}" != true ]; then
+      ERR="$file h2 backpressure suffix values invalid"
+      return 1
+    fi
+  fi
+  if ! is_pos_uint "${V[completed]}"; then
+    ERR="$file completed must be > 0: ${V[completed]}"
+    return 1
+  fi
+  if [ "${V[failed]}" != 0 ] || [ "${V[busy]}" != 0 ]; then
+    ERR="$file failed/busy must be 0: ${V[failed]}/${V[busy]}"
+    return 1
+  fi
+  if [ "${V[p50_ns]}" -gt "${V[p99_ns]}" ]; then
+    ERR="$file p50_ns > p99_ns"
+    return 1
+  fi
+  return 0
 }
 
 check_raw_files() {
@@ -2685,6 +3651,15 @@ check_raw_files() {
       log_fail "$label raw: anchor .row first token $first_tok expected cperf-client"
       ok=1
     fi
+    local exp_client_raw=node exp_runtime_raw=single
+    if [ "$harness" = anchor-hyper-client ]; then
+      exp_client_raw=hyper
+      exp_runtime_raw=""
+    fi
+    if ! check_legacy_cperf_raw_row "$base.row" "$exp_client_raw" "$exp_runtime_raw"; then
+      log_fail "$label raw: $ERR"
+      ok=1
+    fi
     if [ ! -s "$base.client.out" ]; then
       log_fail "$label raw: $base.client.out missing or empty"
       ok=1
@@ -2713,9 +3688,14 @@ check_raw_files() {
       log_fail "$label raw: delegated timing .row first token $first_tok expected cinv-timing"
       ok=1
     fi
-    if [ "$harness" = run-client-perf ] && [ "$first_tok" != cperf ]; then
-      log_fail "$label raw: delegated backpressure .row first token $first_tok expected cperf"
-      ok=1
+    if [ "$harness" = run-client-perf ]; then
+      if [ "$first_tok" != cperf ]; then
+        log_fail "$label raw: delegated backpressure .row first token $first_tok expected cperf"
+        ok=1
+      elif ! check_cperf_delegated_raw_row "$base.row" "${KV[protocol]:-}"; then
+        log_fail "$label raw: $ERR"
+        ok=1
+      fi
     fi
     if [ ! -s "$base.source.out" ]; then
       log_fail "$label raw: $base.source.out missing or empty"
@@ -2744,10 +3724,40 @@ check_raw_files() {
       fi
     fi
     ;;
+  h2load)
+    if [ "$first_tok" != cperf-client ]; then
+      log_fail "$label raw: loadgen .row first token $first_tok expected cperf-client"
+      ok=1
+    fi
+    if ! check_legacy_cperf_raw_row "$base.row" h2load h2load; then
+      log_fail "$label raw: $ERR"
+      ok=1
+    fi
+    if [ ! -s "$base.client.out" ]; then
+      log_fail "$label raw: $base.client.out missing or empty"
+      ok=1
+    fi
+    if [ ! -f "$base.client.err" ]; then
+      log_fail "$label raw: missing $base.client.err"
+      ok=1
+    fi
+    if [ ! -s "$base.connections.samples" ]; then
+      log_fail "$label raw: $base.connections.samples missing or empty"
+      ok=1
+    fi
+    ;;
   node-cluster-client)
     if [ "$first_tok" != cscale ]; then
       log_fail "$label raw: cluster .row first token $first_tok expected cscale"
       ok=1
+    fi
+    if [ -s "$base.row" ]; then
+      local wrapper_row_line
+      wrapper_row_line="$(sed -n '1p' "$base.row")"
+      if ! parse_wrapper_cscale_line "$wrapper_row_line"; then
+        log_fail "$label raw: cluster wrapper .row invalid: $ERR"
+        ok=1
+      fi
     fi
     if [ ! -s "$base.children.row" ]; then
       log_fail "$label raw: $base.children.row missing or empty"
@@ -2867,7 +3877,28 @@ verify_run_rows() {
       # exp fields: 0 arm 1 proto 2 workload 3 client 4 runtime 5 workers 6 declared_workers
       # 7 processes 8 clients 9 connections 10 max_connections 11 m 12 concurrency 13 pending_limit
       # 14 row_hs 15 sched_hs 16 exec 17 p50agg 18 cpu_construct 19 declared 20 obs_source
-      # 21 obs_window 22 duplex 23 bp 24 harness 25 mc 26 conc
+      # 21 obs_window 22 duplex 23 bp 24 harness 25 mc 26 conc 27 process_model 28 role
+      # 29 server_cpu_construction 30 match_class 31 diagnostic_reason
+      local exp_base="round${round}-s${seq}-${exp_fields[0]}-${exp_fields[1]}-${exp_fields[2]}-mc${exp_fields[10]}-m${exp_fields[11]}-c${exp_fields[12]}-${exp_fields[15]}"
+      local base_path="$out_abs/$exp_base"
+      local exp_path="$base_path.row"
+      local exp_server_const="" peer_srv_runtime="" peer_srv_workers="" peer_srv_decl=""
+      local peer_srv_line="" peer_srv_a="" peer_srv_b="" peer_srv_c="" peer_srv_d=""
+      local peer_srv_wl="${exp_fields[2]}"
+      if [ "$peer_srv_wl" = handshake ]; then peer_srv_wl=bodyless; fi
+      local peer_max_streams=0
+      if [ "${exp_fields[1]}" = h2 ]; then peer_max_streams="${exp_fields[11]}"; fi
+      if [ -f "$base_path.peer.out" ]; then
+        peer_srv_line="$(sed -n '/^serve-server /{p;q;}' "$base_path.peer.out" 2>/dev/null)"
+      fi
+      read -r peer_srv_a peer_srv_b peer_srv_c peer_srv_d <<<"$peer_srv_line"
+      if [ "$peer_srv_a" = serve-server ] && [[ $peer_srv_b == runtime=* ]] &&
+        [[ $peer_srv_c == workers=* ]] && [[ $peer_srv_d == declared_workers=* ]]; then
+        peer_srv_runtime="${peer_srv_b#runtime=}"
+        peer_srv_workers="${peer_srv_c#workers=}"
+        peer_srv_decl="${peer_srv_d#declared_workers=}"
+        exp_server_const="anchor-hyper;runtime=$peer_srv_runtime;workers=$peer_srv_workers;declared_workers=$peer_srv_decl;workload=$peer_srv_wl;max_streams=$peer_max_streams"
+      fi
       local field_pairs=(
         "arm:${exp_fields[0]}" "protocol:${exp_fields[1]}" "workload:${exp_fields[2]}"
         "client:${exp_fields[3]}" "runtime:${exp_fields[4]}" "workers:${exp_fields[5]}"
@@ -2879,6 +3910,9 @@ verify_run_rows() {
         "observation_source:${exp_fields[20]}" "observation_window:${exp_fields[21]}"
         "duplex_211:${exp_fields[22]}" "backpressure_construction:${exp_fields[23]}"
         "source_harness:${exp_fields[24]}"
+        "client_process_model:${exp_fields[27]}" "client_role:${exp_fields[28]}"
+        "server_cpu_construction:${exp_fields[29]}" "match_class:${exp_fields[30]}"
+        "diagnostic_reason:${exp_fields[31]}"
       )
       local pair key expv
       for pair in "${field_pairs[@]}"; do
@@ -2905,13 +3939,29 @@ verify_run_rows() {
         log_fail "$label row round $round seq $seq: measure_s=${RV[measure_s]} expected $measure3"
         row_errs=1
       fi
-      local exp_base="round${round}-s${seq}-${exp_fields[0]}-${exp_fields[1]}-${exp_fields[2]}-mc${exp_fields[10]}-m${exp_fields[11]}-c${exp_fields[12]}-${exp_fields[15]}"
-      local exp_path="$out_abs/$exp_base.row"
       if [ "${RV[source_row]}" != "$exp_path" ]; then
         log_fail "$label row round $round seq $seq: source_row=${RV[source_row]} expected $exp_path"
         row_errs=1
       fi
-      local base_path="$out_abs/$exp_base"
+      if [ -z "$exp_server_const" ]; then
+        log_fail "$label row round $round seq $seq: peer serve-server line missing in $base_path.peer.out"
+        row_errs=1
+      else
+        if [ "${RV[server_construction]:-}" != "$exp_server_const" ]; then
+          log_fail "$label row round $round seq $seq: server_construction=${RV[server_construction]:-} expected $exp_server_const"
+          row_errs=1
+        fi
+        local exp_against=none
+        if [ "${exp_fields[30]}" = ceiling-reference ]; then
+          exp_against="server=anchor-hyper;workload=bodyless;protocol=${exp_fields[1]};connections=1;m=${exp_fields[11]}"
+        elif [ "${exp_fields[30]}" = matched-reference ]; then
+          exp_against="workers=${exp_fields[5]};connections=${exp_fields[9]};protocol=${exp_fields[1]};m=${exp_fields[11]};concurrency=8;workload=bodyless;server=anchor-hyper;server_runtime=$peer_srv_runtime;server_workers=$peer_srv_workers"
+        fi
+        if [ "${RV[matched_against]:-}" != "$exp_against" ]; then
+          log_fail "$label row round $round seq $seq: matched_against=${RV[matched_against]:-} expected $exp_against"
+          row_errs=1
+        fi
+      fi
       local child_file=""
       local child_lines=()
       local n_children=0
@@ -3568,6 +4618,35 @@ for bp_proto in h1 h2; do
   phase_done "$before" "backpressure $bp_proto dry-run: delegated C1 row, suffix/labels, raw files and cleanup"
 done
 
+# Heavy dry-run 7: matched matrix subset including both loadgen ceiling arms.
+out_matched="$tmp_dir/out-matched"
+run_matched="$tmp_dir/tmp-matched"
+mkdir -p "$run_matched"
+before=$fail
+matched_arms_csv='lean-client-n1,node-h1-cluster-c2,hyper-h1-multi-t2,loadgen-anchor-h1,loadgen-anchor-h2'
+run_harness_cmd matched 600 "$run_matched" \
+  --matrix matched --arms "$matched_arms_csv" --protocols h1,h2 --workloads bodyless \
+  --warmup-seconds 0.1 --measure-seconds 0.3 --rounds 1 --out "$out_matched"
+if [ "$LAST_RC" -ne 0 ]; then
+  log_fail "matched dry-run: exit $LAST_RC"
+  tail -n 10 "$LAST_STDERR" >&2 || true
+else
+  verify_meta_block matched "$LAST_STDOUT" "$out_matched" 1 0.1 0.3 \
+    "$matched_arms_csv" bodyless h1,h2 native none none none 50 matched
+  matched_specs=(
+    "lean-client-n1|h1|bodyless|default|8|none"
+    "lean-client-n1|h2|bodyless|default|8|none"
+    "node-h1-cluster-c2|h1|bodyless|default|8|none"
+    "hyper-h1-multi-t2|h1|bodyless|default|8|none"
+    "loadgen-anchor-h1|h1|bodyless|default|8|none"
+    "loadgen-anchor-h2|h2|bodyless|default|8|none"
+  )
+  verify_run_rows matched "$LAST_STDOUT" "$out_matched" 1 0.100 0.300 native none "${matched_specs[@]}"
+fi
+check_dir_empty "matched dry-run" "$run_matched" || true
+check_env_processes_gone "matched dry-run" "$run_matched" || true
+phase_done "$before" "matched dry-run: 56-line matched meta, matched-reference and ceiling-reference rows, legacy anchor/loadgen raw rows, loadgen cleanup"
+
 # ---------------------------------------------------------------------------
 # Standalone Node cluster wrapper accept and failure-propagation controls
 # ---------------------------------------------------------------------------
@@ -3681,10 +4760,10 @@ start_wrapper_accept() {
       log_fail "wrapper accept: first line is not cscale"
     else
       local agg_sem_ok=1
-      if ! parse_cscale_line "$agg"; then
+      if ! parse_wrapper_cscale_line "$agg"; then
         log_fail "wrapper accept aggregate: $ERR"
         agg_sem_ok=0
-      elif ! validate_cscale_semantics 0 0; then
+      elif ! validate_cscale_semantics 0 0 1; then
         log_fail "wrapper accept aggregate: $ERR"
         agg_sem_ok=0
       fi
@@ -3714,7 +4793,7 @@ start_wrapper_accept() {
         fi
       fi
       CLUSTER_CHILDREN=("${wlines[1]}" "${wlines[2]}")
-      if validate_cluster_group 0 0 "$agg"; then
+      if validate_cluster_group 0 0 "$agg" 1; then
         pass "wrapper accept: aggregate/child relations valid"
       else
         log_fail "wrapper accept cluster relations: $ERR"
@@ -3784,7 +4863,7 @@ start_wrapper_failure() {
     if [[ $agg != cscale\ * ]]; then
       log_fail "wrapper failure: first line is not cscale"
     else
-      if parse_cscale_line "$agg" && validate_cscale_semantics 1 1; then
+      if parse_wrapper_cscale_line "$agg" && validate_cscale_semantics 1 1 1; then
         if [ "${KV[failed]:-0}" -le 0 ] || [ "${KV[completed]:-0}" -ne 0 ]; then
           log_fail "wrapper failure: aggregate does not show failed>0 completed=0"
         fi
@@ -3796,7 +4875,7 @@ start_wrapper_failure() {
         log_fail "wrapper failure aggregate: $ERR"
       fi
       CLUSTER_CHILDREN=("${flines[1]}" "${flines[2]}")
-      if validate_cluster_group 1 1 "$agg"; then
+      if validate_cluster_group 1 1 "$agg" 1; then
         pass "wrapper failure: aggregate/child failure relations valid"
       else
         log_fail "wrapper failure cluster relations: $ERR"
@@ -3874,7 +4953,7 @@ phase_done "$before" "cleanup controls: no generated driver run dirs; env-proces
 
 before=$fail
 for label in main cinv native1 native2 native3 native-prov-green native-bin-green \
-  native-dep-green native-final hs-cold hs-reuse sweep bp-h1 bp-h2; do
+  native-dep-green native-final hs-cold hs-reuse sweep bp-h1 bp-h2 matched; do
   rt="$tmp_dir/tmp-$label"
   if [ -d "$rt" ]; then
     check_dir_empty "final $label" "$rt" || true
