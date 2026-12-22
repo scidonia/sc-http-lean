@@ -108,6 +108,7 @@ counts.
   inherited `«leanin-core»` entry and derived leanin-core package-file check), updating the
   pinned `performance-doc-shape.sh` fact in lockstep and preserving historical rows; final
   client numbers remain with `V`/`B3`.
+- **C1 documentation amendment.** C1 adds `AGENTS.md`, `README.md`, `packages/transport-leanin/README.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the expanded 36-row ClientFacadeContract (CF26-CF29) and `/proc/self` CPU/RSS observations; historical `docs/PERFORMANCE.md` rows remain preserved and final C1 measurements stay with V.
 - **B3 shared-surface amendment.** B3 adds `bench/scripts/run-client-fastpath-ab.sh` to its owned paths so the A/B wrapper's canonical `cperf` and timing `cinv-timing` parsers accept the new standardized tail fields added by A1/A2, with `client-fastpath-shape.sh` covering real row schemas instead of only synthetic stubs; existing canonical/timing modes and controls are preserved. Option B (reverting A1/A2 row schema) is rejected.
 - **Streaming proxy primitives (#226-#229).** The proxy spike found measured blockers for
   long-lived streaming pass-through (H1/H2 width-4 blocking-pool starvation of a 5th gated SSE
@@ -1011,7 +1012,12 @@ counts.
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Client.lean",
         "packages/transport-leanin/TransportLeanin/Client/",
-        "packages/transport-leanin/check/"
+        "packages/transport-leanin/check/",
+        "AGENTS.md",
+        "README.md",
+        "packages/transport-leanin/README.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
