@@ -184,6 +184,9 @@ inductive StreamKind where
   | duplex
   /-- A subscription whose message payloads are delivered incrementally. -/
   | subscription
+  /-- A streaming response whose final response head, DATA pieces, trailers and end are delivered
+  incrementally; both HTTP/1.1 and HTTP/2 serve it. -/
+  | streaming
 deriving Repr, BEq, DecidableEq
 
 /-- One increment observed on a unified incremental stream. -/
@@ -192,6 +195,14 @@ inductive StreamEvent where
   | piece (piece : Http.StreamPiece)
   /-- One subscription message payload. -/
   | message (payload : ByteArray)
+  /-- The final response head, delivered before any body piece. -/
+  | head (response : Http.StreamResponse)
+  /-- One non-empty response body piece in wire order. -/
+  | data (bytes : ByteArray)
+  /-- Trailing fields after the body, only when non-empty and in wire order. -/
+  | trailers (fields : Array Http.Header)
+  /-- Normal body completion, delivered once after the last `.data` or `.trailers`. -/
+  | end
 
 /-- Typed refusal raised by the unified stream policy before or during a stream operation. This
 type is distinct from the legacy `StreamFailure` vocabulary, whose constructor set is unchanged. -/

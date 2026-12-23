@@ -3175,6 +3175,10 @@ def describeStreamEventOption : Option Http.Session.StreamEvent → String
   | some (.piece (.data bytes)) => s!"some (.piece (.data {describeBytes bytes}))"
   | some (.piece (.trailers _)) => "some (.piece (.trailers _))"
   | some (.message bytes) => s!"some (.message {describeBytes bytes})"
+  | some (.head response) => s!"some (.head status={response.status.code})"
+  | some (.data bytes) => s!"some (.data {describeBytes bytes})"
+  | some (.trailers fields) => s!"some (.trailers {fields.size} fields)"
+  | some .end => "some .end"
 
 def h2CloseEventsOk (events : Array String) (oldConn newConn : Nat) : Bool :=
   let closeTag := s!"close {oldConn}"

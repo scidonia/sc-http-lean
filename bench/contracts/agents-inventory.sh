@@ -926,6 +926,7 @@ require_standalone_command 'ConnectPlacementContract.lean'
 require_standalone_command 'ConnectWakeKeyContract.lean'
 require_standalone_command 'OwnerAffinityContract.lean'
 require_standalone_command 'ClientStreamPolicyContract.lean'
+require_standalone_command 'ClientStreamingContract.lean'
 require_standalone_command 'ClientVerificationContract.lean'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS outbound-contract: outbound mailbox contract entry and command present\n'

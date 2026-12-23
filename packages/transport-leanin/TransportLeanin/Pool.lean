@@ -22,7 +22,12 @@
   available before the body, each pull is one `Stream.read?`, and an abandoned stream calls
   `Stream.close` promptly so its carrier is released before the pool's own close. A switching
   response has no HTTP body: its carrier is released through `Stream.takeover?` and
-  `Takeover.close` before the head is returned.
+  `Takeover.close` before the head is returned. Each pull yields body bytes or the trailing
+  fields (`StreamPiece.trailers`) in wire order before `read?` reports `none`; the buffered
+  drain routes assemble only the body and leave `Response.trailers` empty. The adapter's
+  exchange is request-body write-first: the rendered request head and whole request body or
+  `bodySource` are written before the response head is read, so request-body and response
+  streaming do not interleave on this HTTP/1.1 carrier route.
 
   The owner route — `pooledCarrier`, and the `pooledPool` that installs it — submits every carrier
   operation's root on worker 0's pinned lane of the supplied executor and pins every resumed step

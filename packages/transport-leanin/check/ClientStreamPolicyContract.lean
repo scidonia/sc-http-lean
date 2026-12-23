@@ -38,6 +38,10 @@
     delivered piece, running body bound with best-effort cancel, redirect follow versus blocked
     redirect after delivery, missing raw `next?`, cancel recording `.cancelled` and preventing a
     pending replay, and duplex `complete` without the raw adapter.
+  * `csp-unified-streaming-policy`: ordered head/data/trailers/end pass-through for
+    `Session.openStreamWith kind := .streaming`, running body-bound refusal on data, typed
+    cancel/deadline pass-through and replay prevention, missing raw `next?` refusal, and head
+    delivery blocking redirect follow and replay with non-delivery controls.
   * `csp-unified-subscription-policy`: ordered message delivery and matching assembled response,
     raw `complete?` delegation, throwing callback containment reporting the typed delivery failure
     while cancel remains usable, message body bound before delivery, and owner guard before the raw
@@ -221,12 +225,20 @@ def describeEvent? : Option Http.Session.StreamEvent → String
   | some (.piece (.data bytes)) => s!"piece.data {repr bytes.toList}"
   | some (.piece (.trailers headers)) => s!"piece.trailers ({headers.size} fields)"
   | some (.message payload) => s!"message {repr payload.toList}"
+  | some (.head response) => s!"head status={response.status.code}"
+  | some (.data bytes) => s!"data {repr bytes.toList}"
+  | some (.trailers fields) => s!"trailers ({fields.size} fields)"
+  | some .end => "end"
 
 def streamEventEq (a b : Http.Session.StreamEvent) : Bool :=
   match a, b with
   | .piece (.data x), .piece (.data y) => bytesEq x y
   | .piece (.trailers x), .piece (.trailers y) => x.toList == y.toList
   | .message x, .message y => bytesEq x y
+  | .head x, .head y => x == y
+  | .data x, .data y => bytesEq x y
+  | .trailers x, .trailers y => x.toList == y.toList
+  | .end, .end => true
   | _, _ => false
 
 def checkNextOkNone (failures : IO.Ref (Array String)) (label : String)
@@ -344,6 +356,35 @@ def makeRaw (rc : RawCounters)
       | some result => some (do
           rc.nextCalls.modify (· + 1)
           pure result)
+    complete? := match completeResult with
+      | none => none
+      | some result => some (do
+          rc.completeCalls.modify (· + 1)
+          pure result)
+    cancel := do
+      rc.cancelCalls.modify (· + 1)
+      pure cancelResult
+    deadline := do
+      rc.deadlineCalls.modify (· + 1)
+      pure deadlineResult }
+
+/-- Build a raw stream whose `next?` is a scripted IO action, counting every raw call. -/
+def makeScriptedRaw (rc : RawCounters)
+    (streamIdResult : Except (Http.Session.StreamPolicyFailure FixtureError) (Option UInt32))
+    (awaitResult : Except (Http.Session.StreamPolicyFailure FixtureError) Response)
+    (nextResult : Option (IO (Except (Http.Session.StreamPolicyFailure FixtureError)
+      (Option Http.Session.StreamEvent))))
+    (completeResult : Option (Except (Http.Session.StreamPolicyFailure FixtureError) Unit) := none)
+    (cancelResult : Except (Http.Session.StreamPolicyFailure FixtureError) Unit := .ok ())
+    (deadlineResult : Except (Http.Session.StreamPolicyFailure FixtureError) Unit := .ok ()) :
+    Http.Session.RawStream FixtureError :=
+  { streamId? := do
+      rc.streamIdCalls.modify (· + 1)
+      pure streamIdResult
+    await := do
+      rc.awaitCalls.modify (· + 1)
+      pure awaitResult
+    next? := nextResult
     complete? := match completeResult with
       | none => none
       | some result => some (do
@@ -1705,6 +1746,7 @@ def makeMultiplex (poolEvents : PoolEvents)
             | .awaitOnly => "awaitOnly"
             | .duplex => "duplex"
             | .subscription => "subscription"
+            | .streaming => "streaming"
           poolEvents.log s!"openPolicyStream:{connection}:{kindName}:{request.url.path}"
           openPolicy connection request kind)
       | none => none }
@@ -3836,6 +3878,22 @@ def loopbackDuplexUnifiedPolicyRow (executor : LoopbackExecutor)
                               fail failures
                                 s!"duplex unified policy: next? delivered unexpected message {repr payload.toList}"
                               go := false
+                          | .ok (some (.head response)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected head status {response.status.code}"
+                              go := false
+                          | .ok (some (.data payload)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected data {repr payload.toList}"
+                              go := false
+                          | .ok (some (.trailers fields)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected trailers ({fields.size} fields)"
+                              go := false
+                          | .ok (some .end) => do
+                              fail failures
+                                "duplex unified policy: next? delivered unexpected end"
+                              go := false
                           | .error failure => do
                               fail failures
                                 s!"duplex unified policy: next? failed before the end: {repr failure}"
@@ -4910,6 +4968,231 @@ def poolClosureDrainRow : IO (Array String) := do
 
   failures.get
 
+/-! ## Row `csp-unified-streaming-policy` -/
+
+def streamingPolicyRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let req := requestOf originDuplexUrl
+  let head : Http.StreamResponse :=
+    { status := { code := 200 }
+      headers := #[Header.ofValid "content-type" "text/event-stream" (by decide),
+        Header.ofValid "x-stream-id" "policy-stream" (by decide)] }
+  let trailerFields : Array Header := #[Header.ofValid "x-tail" "done" (by decide)]
+  let assembled : Response :=
+    { status := { code := 200 }
+      headers := head.headers
+      body := utf8 "abcd"
+      trailers := trailerFields }
+
+  -- Ordered head/data/trailers/end pass-through, terminal response with trailers, and
+  -- streaming complete that does not consult the raw complete? operation.
+  let hooks ← Hooks.new
+  let rc ← RawCounters.new
+  let index ← IO.mkRef (0 : Nat)
+  let events : Array Http.Session.StreamEvent := #[
+    .head head, .data (utf8 "ab"), .data (utf8 "cd"), .trailers trailerFields, .end]
+  let raw := makeScriptedRaw rc (.ok (some 7)) (.ok assembled)
+    (some (scriptedNext rc index events)) (some (.ok ()))
+  let opens ← IO.mkRef (0 : Nat)
+  let transport := makeTransport hooks (some fun _ _ => do
+    opens.modify (· + 1)
+    pure (.ok raw))
+  let session := sessionOf hooks transport (makeConfig hooks)
+  match ← Http.Session.Session.openStreamWith session req
+      (kind := .streaming) (options := {}) with
+  | .error failure => fail failures s!"streaming ordered: open refused: {repr failure}"
+  | .ok stream => do
+      checkOkStreamId failures "streaming ordered: stream id" (some 7) (← stream.streamId?)
+      for expected in events do
+        checkNextOkEvent failures "streaming ordered: event pass-through" expected
+          (← stream.next?)
+      checkNextOkNone failures "streaming ordered: next? ends" (← stream.next?)
+      match ← stream.await with
+      | .error failure =>
+          fail failures s!"streaming ordered: await error {repr failure}"
+      | .ok response => do
+          checkEq failures "streaming ordered: await status" 200 response.status.code
+          checkEq failures "streaming ordered: await headers"
+            head.headers.toList response.headers.toList
+          checkBytes failures "streaming ordered: await body" (utf8 "abcd") response.body
+          checkEq failures "streaming ordered: await trailers"
+            trailerFields.toList response.trailers.toList
+      checkOkUnit failures "streaming ordered: complete ok" (← stream.complete)
+      checkEq failures "streaming ordered: raw complete? untouched" 0
+        (← rc.completeCalls.get)
+      checkEq failures "streaming ordered: raw next? pulls" 6 (← rc.nextCalls.get)
+      checkEq failures "streaming ordered: raw await call" 1 (← rc.awaitCalls.get)
+      checkEq failures "streaming ordered: one open" 1 (← opens.get)
+
+  -- Running body bound counts only data octets: head is accepted, over-limit data refuses,
+  -- cancels the raw stream once, and later next?/await report the same terminal refusal.
+  let boundHooks ← Hooks.new
+  let boundRc ← RawCounters.new
+  let boundIndex ← IO.mkRef (0 : Nat)
+  let boundRaw := makeScriptedRaw boundRc (.ok (some 1)) (.ok assembled)
+    (some (scriptedNext boundRc boundIndex #[.head head, .data (utf8 "12345")]))
+    (some (.ok ()))
+  let boundTransport := makeTransport boundHooks
+    (some fun _ _ => pure (.ok boundRaw))
+  let boundSession := sessionOf boundHooks boundTransport (makeConfig boundHooks)
+  match ← Http.Session.Session.openStreamWith boundSession req
+      (kind := .streaming) (options := { maxBodyBytes := some 4 }) with
+  | .error failure => fail failures s!"streaming bound: open refused: {repr failure}"
+  | .ok stream => do
+      checkNextOkEvent failures "streaming bound: head accepted" (.head head)
+        (← stream.next?)
+      checkFailureResult failures "streaming bound: over-limit data refused"
+        (← stream.next?) (.refusal (.bodyTooLarge 4))
+      checkFailureResult failures "streaming bound: repeating next? refused"
+        (← stream.next?) (.refusal (.bodyTooLarge 4))
+      checkFailureResult failures "streaming bound: await refused"
+        (← stream.await) (.refusal (.bodyTooLarge 4))
+      checkEq failures "streaming bound: cancels once" 1 (← boundRc.cancelCalls.get)
+      checkEq failures "streaming bound: no further raw next?" 2 (← boundRc.nextCalls.get)
+      checkEq failures "streaming bound: raw await untouched" 0
+        (← boundRc.awaitCalls.get)
+
+  -- Typed cancel and deadline pass through and prevent a pending replay before any sleep.
+  let cancelHooks ← Hooks.new
+  let cancelRc ← RawCounters.new
+  let cancelOpens ← IO.mkRef (0 : Nat)
+  let cancelRaw := makeRaw cancelRc (.ok (some 1))
+    (.error (.stream (.transport (.transient "transient"))))
+    none none (.error (.stream (.cancelled))) (.ok ())
+  let cancelTransport := makeTransport cancelHooks (some fun _ _ => do
+    cancelOpens.modify (· + 1)
+    pure (.ok cancelRaw))
+  let cancelSession := sessionOf cancelHooks cancelTransport (makeConfig cancelHooks)
+  match ← Http.Session.Session.openStreamWith cancelSession req
+      (kind := .streaming) (options := {}) with
+  | .error failure => fail failures s!"streaming cancel: open refused: {repr failure}"
+  | .ok stream => do
+      checkFailureResult failures "streaming cancel: typed pass-through"
+        (← stream.cancel) (.stream (.cancelled))
+      checkFailureResult failures "streaming cancel: await reports signal"
+        (← stream.await) (.stream (.cancelled))
+      checkEq failures "streaming cancel: no replay open" 1 (← cancelOpens.get)
+      checkEq failures "streaming cancel: no retry sleep" 0 (← cancelHooks.sleeps.get).size
+
+  let deadlineHooks ← Hooks.new
+  let deadlineRc ← RawCounters.new
+  let deadlineOpens ← IO.mkRef (0 : Nat)
+  let deadlineRaw := makeRaw deadlineRc (.ok (some 1))
+    (.error (.stream (.transport (.transient "transient"))))
+    none none (.ok ()) (.error (.stream (.deadline)))
+  let deadlineTransport := makeTransport deadlineHooks (some fun _ _ => do
+    deadlineOpens.modify (· + 1)
+    pure (.ok deadlineRaw))
+  let deadlineSession := sessionOf deadlineHooks deadlineTransport (makeConfig deadlineHooks)
+  match ← Http.Session.Session.openStreamWith deadlineSession req
+      (kind := .streaming) (options := {}) with
+  | .error failure => fail failures s!"streaming deadline: open refused: {repr failure}"
+  | .ok stream => do
+      checkFailureResult failures "streaming deadline: typed pass-through"
+        (← stream.deadline) (.stream (.deadline))
+      checkFailureResult failures "streaming deadline: await reports signal"
+        (← stream.await) (.stream (.deadline))
+      checkEq failures "streaming deadline: no replay open" 1 (← deadlineOpens.get)
+      checkEq failures "streaming deadline: no retry sleep" 0
+        (← deadlineHooks.sleeps.get).size
+
+  -- Missing raw next? refuses `.unsupportedKind .streaming` and cancels once.
+  let missingHooks ← Hooks.new
+  let missingRc ← RawCounters.new
+  let missingRaw := makeRaw missingRc (.ok (some 1)) (.ok assembled) none none
+  let missingTransport := makeTransport missingHooks
+    (some fun _ _ => pure (.ok missingRaw))
+  let missingSession := sessionOf missingHooks missingTransport (makeConfig missingHooks)
+  match ← Http.Session.Session.openStreamWith missingSession req
+      (kind := .streaming) (options := {}) with
+  | .error failure => fail failures s!"streaming missing next: open refused: {repr failure}"
+  | .ok stream => do
+      checkFailureResult failures "streaming missing next: refusal"
+        (← stream.next?) (.refusal (.unsupportedKind .streaming))
+      checkEq failures "streaming missing next: cancels once" 1
+        (← missingRc.cancelCalls.get)
+
+  -- Delivering the head blocks redirect follow; without delivery the redirect follows.
+  let redirectHead : Http.StreamResponse :=
+    { status := { code := 302 }
+      headers := #[Header.ofValid "Location" "http://other.example/b" (by decide)] }
+  let redirectResponse : Response :=
+    { status := { code := 302 }, headers := redirectHead.headers }
+  let followedResponse : Response := { status := { code := 200 }, body := utf8 "followed" }
+  let runRedirectCase (deliverHead : Bool) (label : String)
+      (expectedStatus : Nat) (expectedBody : ByteArray) (expectedOpens : Nat) : IO Unit := do
+    let caseHooks ← Hooks.new
+    let caseOpens ← IO.mkRef (0 : Nat)
+    let firstRc ← RawCounters.new
+    let firstIndex ← IO.mkRef (0 : Nat)
+    let firstRaw := makeScriptedRaw firstRc (.ok (some 1)) (.ok redirectResponse)
+      (some (scriptedNext firstRc firstIndex #[.head redirectHead])) none
+    let secondRaw := makeRaw (← RawCounters.new) (.ok (some 3)) (.ok followedResponse)
+    let caseTransport := makeTransport caseHooks (some fun _ _ => do
+      let n ← caseOpens.modifyGet fun n => (n, n + 1)
+      if n == 0 then pure (.ok firstRaw) else pure (.ok secondRaw))
+    let caseSession := sessionOf caseHooks caseTransport (makeConfig caseHooks)
+    match ← Http.Session.Session.openStreamWith caseSession req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail failures s!"{label}: open refused: {repr failure}"
+    | .ok stream => do
+        if deliverHead then
+          checkNextOkEvent failures s!"{label}: head delivered" (.head redirectHead)
+            (← stream.next?)
+        match ← stream.await with
+        | .error failure => fail failures s!"{label}: await error {repr failure}"
+        | .ok response => do
+            checkEq failures s!"{label}: status" expectedStatus response.status.code
+            checkBytes failures s!"{label}: body" expectedBody response.body
+        checkEq failures s!"{label}: open count" expectedOpens (← caseOpens.get)
+  runRedirectCase true "streaming redirect blocked after head" 302 ByteArray.empty 1
+  runRedirectCase false "streaming redirect control follows" 200 (utf8 "followed") 2
+
+  -- Delivering the head also blocks replay of a retryable failure; without delivery it replays.
+  let runReplayCase (deliverHead : Bool) (label : String)
+      (expectedFailure : Bool) (expectedOpens : Nat) : IO Unit := do
+    let caseHooks ← Hooks.new
+    let caseOpens ← IO.mkRef (0 : Nat)
+    let firstRc ← RawCounters.new
+    let firstIndex ← IO.mkRef (0 : Nat)
+    let firstRaw := makeScriptedRaw firstRc (.ok (some 1))
+      (.error (.stream (.transport (.transient "transient"))))
+      (some (scriptedNext firstRc firstIndex #[.head head])) none
+    let replayed : Response := { status := { code := 200 }, body := utf8 "replayed" }
+    let secondRaw := makeRaw (← RawCounters.new) (.ok (some 3))
+      (.ok replayed)
+    let caseTransport := makeTransport caseHooks (some fun _ _ => do
+      let n ← caseOpens.modifyGet fun n => (n, n + 1)
+      if n == 0 then pure (.ok firstRaw) else pure (.ok secondRaw))
+    let caseSession := sessionOf caseHooks caseTransport (makeConfig caseHooks)
+    match ← Http.Session.Session.openStreamWith caseSession req
+        (kind := .streaming) (options := {}) with
+    | .error failure => fail failures s!"{label}: open refused: {repr failure}"
+    | .ok stream => do
+        if deliverHead then
+          checkNextOkEvent failures s!"{label}: head delivered" (.head head)
+            (← stream.next?)
+        match ← stream.await with
+        | .error failure =>
+            if expectedFailure then
+              checkEq failures s!"{label}: typed failure"
+                (.stream (.transport (.transient "transient"))) failure
+            else
+              fail failures s!"{label}: unexpected error {repr failure}"
+        | .ok response =>
+            if expectedFailure then
+              fail failures s!"{label}: expected retryable failure, got status {response.status.code}"
+            else do
+              checkEq failures s!"{label}: replay status" 200 response.status.code
+              checkBytes failures s!"{label}: replay body" (utf8 "replayed") response.body
+        checkEq failures s!"{label}: open count" expectedOpens (← caseOpens.get)
+        checkEq failures s!"{label}: retry sleeps"
+          (if expectedFailure then 0 else 1) (← caseHooks.sleeps.get).size
+  runReplayCase true "streaming replay blocked after head" true 1
+  runReplayCase false "streaming replay control replays" false 2
+
+  failures.get
+
 /-! ## Report and entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -4946,7 +5229,8 @@ def run (args : List String) : IO UInt32 := do
     ("csp-h2pool-owner-lane", h2PoolOwnerLaneRow executor),
     ("csp-pool-policy-stream-limit", poolPolicyStreamLimitRow),
     ("csp-subscription-delivery-failure", subscriptionDeliveryFailureRow),
-    ("csp-pool-closure-drain", poolClosureDrainRow)]
+    ("csp-pool-closure-drain", poolClosureDrainRow),
+    ("csp-unified-streaming-policy", streamingPolicyRow)]
   let mut ok := true
   for (id, row) in rows do
     let failures ← row

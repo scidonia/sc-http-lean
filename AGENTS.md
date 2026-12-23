@@ -85,7 +85,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and reuse decisions as separate surfaces. Adapter-driven redirect and retry through a session
   are still not covered, and the suite does not claim them. The unified `Http.Session` stream
   policy, owner-bound pool handle/connection lifecycle, and H2 adapter alignment are pinned
-  outside the suite by `packages/transport-leanin/check/ClientStreamPolicyContract.lean`,
+  outside the suite by `packages/transport-leanin/check/ClientStreamPolicyContract.lean`, and the
+  client streaming vocabulary/early-head and loopback SSE surfaces by
+  `tests/client/StreamContract.lean` and `packages/transport-leanin/check/ClientStreamingContract.lean`,
   described under Checks. The LeanIn pooled route is built through the public
   `TransportLeanin.sharedPooledPool` entry, and `POOL5-leanin` drives two loopless independent
   callers while the loop owner drives worker 0 until both complete, so that row is a `PASS`
@@ -165,8 +167,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `apply` never opens a source (it uses `precomputedDigest?` or `.streaming none`; the session
   performs the streaming fold). The client core imports no `LeanIn`, `Std.Async`, or runtime
   module; its pure contracts are
-  `tests/client/ClientCoreContract.lean` and `tests/client/SignerContract.lean` under Checks and
-  open no socket, read no clock, and start no peer.
+  `tests/client/ClientCoreContract.lean`, `tests/client/SignerContract.lean` and
+  `tests/client/StreamContract.lean` under Checks and open no socket, read no clock, and start
+  no peer.
 - `Http.Session` request signing is configured by defaulted `Config.profile`,
   `Config.signer : Option Http.Client.RequestSigner` and `Config.now : IO Nat := pure 0`; `now`
   is sampled once per signing call only when a profile signer or `RequestSigner` runs.
@@ -278,14 +281,27 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   global cache or registry, and binds two standalones of one origin to independent connections;
   `Standalone.run`/`openStream` share the client result types and policy and refuse a foreign
   worker/executor or absent lane typed before adapter work, with HTTP/1.1 openStream serving
-  await-only streams and refusing other kinds as `.refusal (.unsupportedKind kind)` before pool
-  work while HTTP/2 serves await-only, duplex and subscription; `Standalone.close` is
+  await-only and streaming streams and refusing `.duplex`/`.subscription` as
+  `.refusal (.unsupportedKind kind)` before pool work while HTTP/2 serves await-only, duplex,
+  subscription and streaming; `Standalone.close` is
   owner-only, drains active work up to the deadline, closes connections and settles its pinned
-  actor, and is idempotent. `StreamHandle` is opaque and owner-bound: `streamId?`, `next?`,
+  actor, and is idempotent. `StreamKind.streaming` exposes the final response head before body
+  DATA through `StreamEvent.head`, non-empty body pieces as `.data`, optional non-empty trailing
+  fields as `.trailers`, and normal completion as `.end`, with terminal `Response.trailers`
+  populated from trailing fields; HTTP/1.1 writes the request head and whole body or
+  `bodySource` before reading the response head (write-first limit, with interleaved duplex
+  request-body streaming HTTP/2-only), releases a reusable carrier on completion, and closes on
+  read failure/cancel/deadline, while HTTP/2 publishes the early head from
+  `Http.H2.Multiplexer.stepObserved` through `H2Connection.nextEvent`; pooled `Client`
+  (`Config.pool`) and the generic `Http.Session.Pool` carrier-stream path serve the same event
+  order. `StreamHandle` is opaque and owner-bound: `streamId?`, `next?`,
   `await`, `complete`, `cancel` and `deadline` each observe the current owner lane before touching
   the adapter (`.refusal .unboundContext` for an absent lane, `.refusal .wrongWorker` for another
   worker or executor), never migrate, and deliver pieces and results on the opening owner lane;
-  `await` drains the body under `options.maxBodyBytes` or the destination/client default. The
+  `next?` pulls `.piece` data/trailers for `.duplex`, `.message` for `.subscription`, and
+  `.head`/`.data`/`.trailers`/`.end` for `.streaming`; `await` drains the body under
+  `options.maxBodyBytes` or the destination/client default and returns the terminal `Response`
+  with its `trailers`. The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
   nor `Std.Async`. Honest limitations of the HTTP/2 and HTTP/1.1 facade behavior are recorded
@@ -1009,6 +1025,16 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
+  ```
+
+- Pure streaming vocabulary and HTTP/2 early-head observation (`Http.Session.StreamKind.streaming`,
+  `StreamEvent.head`/`.data`/`.trailers`/`.end`, defaulted `Response.trailers`, and
+  `Http.H2.Multiplexer.Observation.responseHead`/`stepObserved` over in-memory values and HPACK
+  frames). The check opens no socket, reads no clock, starts no peer, prints one `PASS` line per
+  assertion, and exits nonzero on a mismatch:
+
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
   ```
 
 - UTC date and time formatting:
@@ -2157,8 +2183,9 @@ Run every command through the flake from the repository root.
   `[duplexPeer, profilePeer, h2Peer]`: `check/H2OutboundDuplexPeer.c`,
   `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`,
   all compiled with `-pthread`. It loads the self-contained LeanIn `libleanin_LeanIn.so`
-  `--load-dynlib` flag. Its 17
-  rows are `csp-unified-await-policy`, `csp-unified-duplex-policy`,
+  `--load-dynlib` flag. Its 18
+  rows are `csp-unified-await-policy`, `csp-unified-streaming-policy`,
+  `csp-unified-duplex-policy`,
   `csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
   `csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
   `csp-pool-owner-single-connection`, `csp-pool-owner-handle-refusal`,
@@ -2166,7 +2193,7 @@ Run every command through the flake from the repository root.
   `csp-pool-closure-drain`, `csp-pool-duplex-and-unsupported-kind`,
   `csp-pool-policy-stream-limit`, `csp-h2pool-owner-lane`,
   `csp-loopback-duplex-unified-policy`, `csp-loopback-subscription-unified-policy`, and
-  `csp-loopback-owner-guard`. The thirteen in-memory session/pool rows and
+  `csp-loopback-owner-guard`. The fourteen in-memory session/pool rows and
   `csp-h2pool-owner-lane` run in process regardless of peer arguments; each missing peer argument
   fails its loopback row with a named `setup:` failure and makes the executable exit nonzero. Each
   row prints `PASS <row-id>` or `FAIL <row-id>: <details>`.
@@ -2183,6 +2210,26 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 60s lake env lean \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
       --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
+  ```
+
+- `transport-leanin` client streaming contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`; it drives the public `TransportLeanin.Client` and
+  `TransportLeanin.Client.Standalone` `.streaming` handles and pooled `Client`
+  (`Config.pool := some pool`) through check-owned in-process loopback HTTP/1.1 and h2c peers on
+  `127.0.0.1` ephemeral ports, with deterministic gates and no external peer files, wall-clock
+  sleep, elapsed-time assertion, or private adapter state. It loads the self-contained LeanIn
+  `libleanin_LeanIn.so` `--load-dynlib` flag. Its five rows are CS1 HTTP/2 early head before DATA,
+  ordered data pieces, trailers, end and terminal response trailers; CS2 HTTP/2
+  cancel/deadline/reset and pooled connection reuse/close; CS3 HTTP/1.1 incremental
+  head/data/trailers/end, keep-alive reuse, close-on-abandon, write-first request body, and
+  `.duplex`/`.subscription` refusals; CS4 generic `Http.Session.Pool` carrier-stream streaming,
+  reuse, close-on-abandon and missing-`exchangeStream` refusal plus pooled HTTP/1.1 reuse; and
+  CS5 delayed-token SSE complete/cancel/deadline and pooled reuse rows for HTTP/1.1 and HTTP/2.
+  Each row prints `PASS <id>` or `FAIL <id>: detail` and the process exits nonzero on any FAIL.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as

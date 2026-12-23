@@ -1229,6 +1229,7 @@ being collected, and whether the stream has reached a terminal state. -/
 private structure StreamState where
   bytes : Nat := 0
   finished : Bool := false
+  completed : Bool := false
 
 /-- A live pooled response stream. `head` is the final response head, available before any body
 byte; `read?` pulls body pieces in arrival order and reports `none` once the exchange completed;
@@ -1323,7 +1324,7 @@ private def pullStream (pool : Pool Connection Error) (origin : Option Key)
         abandonStream pool origin connection source
         pure (.error error)
     | .ok (.ok none) => do
-        state.set { current with finished := true }
+        state.set { current with finished := true, completed := true }
         finishStream pool origin connection request source.head current.bytes
         pure (.ok none)
     | .ok (.ok (some (.data bytes))) => do
@@ -2814,6 +2815,117 @@ private partial def drainCarrierResponse (pool : Pool Connection Error) (key? : 
   | .ok (some (.trailers _)) =>
       drainCarrierResponse pool key? connection request source state body
 
+/-- Pull the next streaming event from a carrier-backed `.streaming` stream: non-empty data
+pieces and non-empty trailers in wire order, and `.end` once after normal completion. A piece
+read after completion, abandonment or failure stops with `none` without a synthetic `.end`. -/
+private partial def nextCarrierStreaming (pool : Pool Connection Error) (key? : Option Key)
+    (connection : Connection) (request : Request) (source : CarrierStream Error)
+    (state : IO.Ref StreamState) (body : IO.Ref ByteArray)
+    (trailers : IO.Ref (Array Http.Header)) :
+    IO (Except (StreamPolicyFailure Error) (Option StreamEvent)) := do
+  match ← pool.pullStream key? connection request source state with
+  | .error error => pure (.error (.stream (.transport error)))
+  | .ok none => do
+      let current ← state.get
+      if current.completed then
+        pure (.ok (some .end))
+      else
+        pure (.ok none)
+  | .ok (some (.data bytes)) =>
+      if bytes.isEmpty then
+        nextCarrierStreaming pool key? connection request source state body trailers
+      else do
+        body.modify fun acc => acc ++ bytes
+        pure (.ok (some (.data bytes)))
+  | .ok (some (.trailers fields)) =>
+      if fields.isEmpty then
+        nextCarrierStreaming pool key? connection request source state body trailers
+      else do
+        trailers.modify fun acc => acc ++ fields
+        pure (.ok (some (.trailers fields)))
+
+/-- Drain the remaining pieces of a carrier-backed `.streaming` response, accumulating body bytes
+and trailing fields in wire order. Completion goes through `pullStream`, so the pool's reuse
+decision and adapter veto run once. -/
+private partial def drainCarrierStreamingResponse (pool : Pool Connection Error)
+    (key? : Option Key) (connection : Connection) (request : Request)
+    (source : CarrierStream Error) (state : IO.Ref StreamState)
+    (body : IO.Ref ByteArray) (trailers : IO.Ref (Array Http.Header)) :
+    IO (Except (StreamPolicyFailure Error) Response) := do
+  match ← pool.pullStream key? connection request source state with
+  | .error error => pure (.error (.stream (.transport error)))
+  | .ok none => do
+      let assembled ← body.get
+      let fields ← trailers.get
+      pure (.ok {
+        version := source.head.version
+        status := source.head.status
+        headers := source.head.headers
+        body := assembled
+        trailers := fields })
+  | .ok (some (.data bytes)) => do
+      body.modify fun acc => acc ++ bytes
+      drainCarrierStreamingResponse pool key? connection request source state body trailers
+  | .ok (some (.trailers fields)) => do
+      trailers.modify fun acc => acc ++ fields
+      drainCarrierStreamingResponse pool key? connection request source state body trailers
+
+/-- Open a `.streaming` stream over one carrier from the carrier's `CarrierStream`
+`exchangeStream` capability: acquire under the key, emit the head before pulling pieces, map
+pieces to `.data` (empty pieces omitted) and `.trailers` (empty fields omitted), emit `.end` on
+normal completion, assemble the terminal `Response` with trailers on `await`, and use the
+existing reuse/close-on-abandon rules. Cancellation or deadline closes the stream without
+returning its carrier to the idle bucket. -/
+private def openCarrierStreamingRaw (pool : Pool Connection Error) (key : Key)
+    (request : Request)
+    (exchangeStream : Connection → Request → IO (Except Error (CarrierStream Error))) :
+    IO (Except (StreamPolicyFailure Error) (RawStream Error)) := do
+  let origin? := some key.origin
+  match ← pool.acquire request (some key) with
+  | .error error => pure (.error (.stream (.transport error)))
+  | .ok connection => do
+      let opened : Except IO.Error (Except Error (CarrierStream Error)) ←
+        try do pure (.ok (← exchangeStream connection request))
+        catch error => pure (.error error)
+      match opened with
+      | .error thrown => do
+          try
+            pool.closeCarrier origin? connection
+          catch _ => pure ()
+          pure (.error (.stream (.adapterFailure (toString thrown))))
+      | .ok (.error error) => do
+          pool.closeCarrier origin? connection
+          pure (.error (.stream (.transport error)))
+      | .ok (.ok source) => do
+          let state ← IO.mkRef ({} : StreamState)
+          let body ← IO.mkRef (ByteArray.empty : ByteArray)
+          let trailers ← IO.mkRef (#[] : Array Http.Header)
+          let headShown ← IO.mkRef false
+          let key? := some key
+          let raw : RawStream Error :=
+            { streamId? := pure (.ok none)
+              await := drainCarrierStreamingResponse pool key? connection request source state
+                body trailers
+              next? := some (do
+                let current ← state.get
+                if current.finished then
+                  pure (.ok none)
+                else do
+                  let shown ← headShown.get
+                  if !shown then
+                    headShown.set true
+                    pure (.ok (some (.head source.head)))
+                  else
+                    nextCarrierStreaming pool key? connection request source state body trailers)
+              complete? := none
+              cancel := do
+                pool.stopStream key? connection source state
+                pure (.ok ())
+              deadline := do
+                pool.stopStream key? connection source state
+                pure (.ok ()) }
+          pure (.ok raw)
+
 /-- Open a `.duplex` stream over one carrier from the carrier's `Carrier.exchangeStream`
 capability: acquire an idle or fresh carrier under the same key, build a raw stream whose
 `next?` pulls `StreamPiece`s and whose `await` drains the remaining pieces into an assembled
@@ -2868,8 +2980,12 @@ private def openCarrierDuplexRaw (pool : Pool Connection Error) (key : Key)
 owner keying, coalesced lazy connection open, idle/GOAWAY/transport-loss lifecycle, and an
 owner-bound handle that re-observes the owner lane at every operation. `.awaitOnly` serves the
 existing multiplex admission queue; `.duplex`/`.subscription` use the multiplexer's policy stream
-capability when present, else `.duplex` uses the carrier's `exchangeStream`; unsupported kinds are
-refused typed before any acquire. -/
+capability when present, else `.duplex` uses the carrier's `exchangeStream`; `.streaming` uses
+the carrier's `exchangeStream` incremental path when present, else is refused typed with
+`.unsupportedKind` before any acquire. `.streaming` emits the response head, non-empty data
+pieces, non-empty trailers and end in order, carries trailers into the terminal `Response`, and
+applies the existing reuse decision on completion and close-on-abandon on cancel/deadline;
+unsupported kinds are refused typed before any acquire. -/
 def openStreamRaw (pool : Pool Connection Error) (request : Request)
     (kind : StreamKind := .awaitOnly) :
     IO (Except (StreamPolicyFailure Error) (RawStream Error)) := do
@@ -2911,6 +3027,11 @@ def openStreamRaw (pool : Pool Connection Error) (request : Request)
                     | some _ => pool.openMuxPolicyRaw multiplex key request .subscription
                     | none => pure (.error (.refusal (.unsupportedKind .subscription)))
                 | none => pure (.error (.refusal (.unsupportedKind .subscription)))
+            | .streaming =>
+                match pool.carrier.exchangeStream with
+                | some exchangeStream =>
+                    pool.openCarrierStreamingRaw key request exchangeStream
+                | none => pure (.error (.refusal (.unsupportedKind .streaming)))
           match ← opened with
           | .error failure => pure (.error failure)
           | .ok raw => pure (.ok (pool.guardRawStream guard raw))

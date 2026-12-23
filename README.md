@@ -56,13 +56,13 @@ operations the caller supplies or overrides.
 
 | Module | Contents |
 | --- | --- |
-| `Http.Value` | `Method`, `Status`, `Version`, `Header`, `Url`, `Query`, `Request`, `Response`, `StreamResponse`, `StreamPiece`, `BodySource`, `BodySource.EagerBytes` and `BodyReader`. `BodySource.ofBytes` builds a fixed-bytes source with a reader and `BodySource.eagerBytes?` reads its attested bytes. Paths and received queries keep their wire spelling; header construction goes through checked entry points. |
+| `Http.Value` | `Method`, `Status`, `Version`, `Header`, `Url`, `Query`, `Request`, `Response` (with a defaulted `trailers : Array Header := #[]` field), `StreamResponse`, `StreamPiece`, `BodySource`, `BodySource.EagerBytes` and `BodyReader`. `BodySource.ofBytes` builds a fixed-bytes source with a reader and `BodySource.eagerBytes?` reads its attested bytes. Paths and received queries keep their wire spelling; header construction goes through checked entry points. |
 | `Http.Wire` | The request-head renderer, the response-head parser, fixed-length, chunked, close-delimited and no-body framing, trailers, and typed refusals for malformed, smuggling and injection cases. `Http.Wire.Coding` is an opt-in one-shot gzip decode over a body that has already ended. |
 | `Http.Engine` | The pure exchange state machine: request write actions, response head, body chunks, trailers, completion, protocol switching, and typed wire, deadline and cancellation failures. |
 | `Http.Policy` | Retry (attempt budget, idempotence, jitter), redirect (method and body rewriting, cross-origin credential stripping, hop limit) and connection reuse (version, `Connection` tokens, body state). |
 | `Http.Client` | The pure client core facade: destination configuration, a request builder, deterministic header merging with cross-origin credential stripping, a lightweight defaults/profile view, and a pure request-signer view. `Http.Client.Config` defines `Origin` canonical by construction through `Origin.ofUrl?` (lowercased scheme and host with the effective port, ignoring path and query, refusing non-`http`/`https` schemes and empty hosts), `Verification` (optional additional CA file; verification is always enabled), `ClientIdentity`, `TlsConfig` (verification, client identity, opt-in post-handshake authentication), and `DestinationConfig` (`origin`, protocol `Preference`, TLS settings, `Retry.Policy`, `Redirect.Limits`, `maxBodyBytes` defaulting to `Http.Wire.defaultMaxBodyBytes`), with `DestinationConfig.ofUrl?` and `protocolPlan` through `Http.Protocol.decide`. `Http.Client.Request` defines `RequestBuilder` with readable `method`/`url`/`headers`, private body and body-source fields so the two body forms stay mutually exclusive, case-insensitive header replacement and append, `fromRequest` refusing a conflicting request with the `Request.bodyConflict?` detail, and `build`. `Http.Client.HeaderPolicy` defines `isCredentialField`, `stripCredentials`, deterministic `merge` (request headers override defaults case-insensitively, ascending by lowercased name, stable) and `headersForHop` (cross-origin stripping over the merged set through `Http.Policy.Redirect.sameOrigin`, retaining non-credential defaults). `Http.Client.Profile` defines `Auth` (bearer and basic), the pure destination-bound `Signer` hook with `Signer.apply` and its typed refusals, `Profile` defaults/auth/signer/overrides layers, `resolvedDefaults?`, and `prepareHop` (defaults and override merge, cross-origin strip before signing, then destination-bound signing). `Http.Client.Signer` defines `DigestOrigin`, `BodyDigest`, `StreamingDigest`, `SignerBody`, `BodyRequirement`, `SignerContext`, `SignerRequest`, `SignerDestination`, the typed `SignerFailure` vocabulary with `describe`, and `RequestSigner` (destination binding, body requirement, `allowRetry`, optional `precomputedDigest?` and `streamingDigest?` hooks, and pure `checkDestination`/`bodyView`/`applyBody`/`apply`), together with `prepareBaseRequest` (profile defaults merge) and `signHop` (profile signer first, then request signer); no signing or hash algorithm is implemented, and the pure `apply` never opens a source. The facade imports no runtime, reads no clock, and opens no socket. |
-| `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution (with public `resolveLocation?`), an ordered trace, retry and redirect application, a bounded whole-response route, and the unified stream policy: `Session.openStreamWith`, `openDuplex` and `openSubscription` over `Transport.openStreamPolicy?`/`RawStream` for `StreamKind.awaitOnly`, `.duplex` and `.subscription`; `StreamOptions` (redirect following, body bound, `OwnerGuard`); `PolicyStream` and `SubscriptionHandle`; typed `StreamRefusal` and `StreamPolicyFailure` (including `.deliveryFailed`); `Config.ownerLane?`; and pure `OwnerToken`/`OwnerGuard`/`OwnerLane` observation re-read at open and at every handle operation. The session also accepts an optional `Config.profile`, `Config.signer` (`Http.Client.RequestSigner`) and `Config.now` timestamp source: signing runs per attempt and redirect hop from the unsigned hop base after redirect resolution and cross-origin credential stripping, bound to the signer's destination unless `.any`, with streaming bodies exposing a precomputed or streaming-fold digest and unbufferable whole-body refusals; signer failures are typed `Failure.signer`/`SourceSendFailure.signer` before the attempt writes any request byte (with the `.wholeBytes` refusal before any source open) and stream routes map them through `StreamFailure.adapterFailure`/`StreamPolicyFailure.stream (.adapterFailure _)` with the `SignerFailure.describe` detail; replay after a failure additionally requires signer permission (`RequestSigner.allowRetry`, default `false`; a profile-only signer permits no replay). |
-| `Http.Session.Pool` | A connection pool keyed by `(OwnerToken, Origin)` in its default `OwnershipMode.perOwner` mode or by origin alone with explicit `.shared`; per-key idle bounds, coalesced lazy multiplexed opens with one connection per key, owner-bound handles refusing `wrongWorker`/`unboundContext`, shared FIFO stream admission bounded by `maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS` across await, duplex and subscription streams, `ConnectionState` and adapter-hooked `ConnectionEnd` (`graceful`/`goAway`/`transportLost`) retirement with graceful close and `muxIdleTtlMs` idle retention, a stream route via `openStream`/`openStreamRaw`, `connectionState?`, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
+| `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution (with public `resolveLocation?`), an ordered trace, retry and redirect application, a bounded whole-response route, and the unified stream policy: `Session.openStreamWith`, `openDuplex` and `openSubscription` over `Transport.openStreamPolicy?`/`RawStream` for `StreamKind.awaitOnly`, `.duplex`, `.subscription` and `.streaming`; `StreamEvent.head` delivers the final response head before any body piece, `.data` delivers non-empty body pieces in order, `.trailers` delivers non-empty trailing fields, and `.end` marks normal completion, while `.piece` and `.message` remain the `.duplex`/`.subscription` events; terminal `Response.trailers` carries trailing fields for `.streaming`; `StreamOptions` (redirect following, body bound, `OwnerGuard`); `PolicyStream` and `SubscriptionHandle`; typed `StreamRefusal` and `StreamPolicyFailure` (including `.deliveryFailed`); `Config.ownerLane?`; and pure `OwnerToken`/`OwnerGuard`/`OwnerLane` observation re-read at open and at every handle operation. The session also accepts an optional `Config.profile`, `Config.signer` (`Http.Client.RequestSigner`) and `Config.now` timestamp source: signing runs per attempt and redirect hop from the unsigned hop base after redirect resolution and cross-origin credential stripping, bound to the signer's destination unless `.any`, with streaming bodies exposing a precomputed or streaming-fold digest and unbufferable whole-body refusals; signer failures are typed `Failure.signer`/`SourceSendFailure.signer` before the attempt writes any request byte (with the `.wholeBytes` refusal before any source open) and stream routes map them through `StreamFailure.adapterFailure`/`StreamPolicyFailure.stream (.adapterFailure _)` with the `SignerFailure.describe` detail; replay after a failure additionally requires signer permission (`RequestSigner.allowRetry`, default `false`; a profile-only signer permits no replay). |
+| `Http.Session.Pool` | A connection pool keyed by `(OwnerToken, Origin)` in its default `OwnershipMode.perOwner` mode or by origin alone with explicit `.shared`; per-key idle bounds, coalesced lazy multiplexed opens with one connection per key, owner-bound handles refusing `wrongWorker`/`unboundContext`, shared FIFO stream admission for multiplexed streams bounded by `maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS` across await, duplex and subscription streams, and a carrier-stream `.streaming` route over `Carrier.exchangeStream` emitting `.head` before non-empty `.data`, optional non-empty `.trailers` and `.end` with keep-alive reuse on completion and close-on-abandon, `ConnectionState` and adapter-hooked `ConnectionEnd` (`graceful`/`goAway`/`transportLost`) retirement with graceful close and `muxIdleTtlMs` idle retention, a stream route via `openStream`/`openStreamRaw`, `connectionState?`, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
 | `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. `Frame.encodeBatch` validates and encodes caller-supplied `(maskKey × Frame)` pairs into one concatenated `ByteArray`; it does not generate fresh keys, and `encode`, `encodeServer`, and `decode` are unchanged. |
 | `Http.WebSocket.SendQueue` | The pure outbound queue: `SendQueueConfig` (`maxQueuedMessages`, `maxQueuedBytes`, `maxBatchMessages`, `maxBatchBytes`, `coalesce`), `OutboundKind` (`.text` and `.binary` only), `QueueKind` (`.text`, `.binary`, `.ping`, `.pong`, `.close`, `.closeEcho`), `OutboundMessage`, `QueueEntry`, `QueueState`, `EnqueueOutcome` (`.accepted seq`, `.full`, `.closed`), `tryEnqueue`, `enqueueControl`, `commitClose`, `commitCloseAndEnqueue`, `takeBatch`, `markWritten`, and `fragmentOutbound`. It has no I/O, carrier, or runtime types. |
@@ -207,8 +207,9 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   unrepresentable `Location` values report typed `RedirectFailure.unsupportedLocation`, and the
   additive `onTrace` callback reports `RedirectTrace` events in h/1.1 order; early responses
   surface through `StreamHandle.await` with the body gate finished. The route's behavior is pinned
-  by the eleven outbound route contracts plus the outbound mailbox, outbound lane-handoff wake
-  and seventeen-row `ClientStreamPolicyContract` standalone contracts registered in `AGENTS.md`,
+  by the eleven outbound route contracts plus the outbound mailbox, outbound lane-handoff wake,
+  the eighteen-row `ClientStreamPolicyContract` and the client streaming
+  `ClientStreamingContract`/`StreamContract` checks registered in `AGENTS.md`,
   and the
   [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
 - The direct-import `TransportLeanin.Client` facade exposes a multi-worker `Client`
@@ -1011,8 +1012,13 @@ request bytes, headers and replay behavior keep their legacy behavior.
   dispatcher's redirect route follows redirect chains over cleartext h2c sessions (opening a new
   session across origins; TLS and retry integration are not part of that route). The unified
   `Http.Session` stream policy applies retry, redirect, trace and body-bound controls to await-only,
-  duplex and subscription streams through a transport's stream capability, including
-  `Outbound.sessionTransport`. The server's routes speak HTTP/1.1 and its `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline`
+  duplex, subscription and streaming streams through a transport's stream capability; the client
+  adapters serve `.streaming`, while `Outbound.sessionTransport` serves await-only, duplex and
+  subscription kinds. A `.streaming` stream delivers `StreamEvent.head` before body DATA,
+  incremental non-empty `.data` pieces, optional non-empty `.trailers` and `.end`; HTTP/1.1 writes
+  the request head and whole body or `bodySource` before reading the response head (write-first
+  limit), while interleaved duplex request-body streaming remains HTTP/2-only and HTTP/1.1 refuses
+  `.duplex`/`.subscription` typed. The server's routes speak HTTP/1.1 and its `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline`
   and `serveH2SinglePinnedStreaming` routes serve h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
@@ -1056,6 +1062,13 @@ assertion:
 nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
 ```
 
+The pure streaming vocabulary and HTTP/2 early-head observation contract runs the same way over
+in-memory values and codec frames, printing one `PASS` line per assertion:
+
+```bash
+nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
+```
+
 The LeanIn client facade contract runs from the `transport-leanin` package directory and prints
 one `PASS` or `FAIL` line per row:
 
@@ -1071,6 +1084,17 @@ records known limitations and never counts as a pass. Its exact focused command 
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
+```
+
+The client streaming contract
+`packages/transport-leanin/check/ClientStreamingContract.lean` has no `lake_exe` target and runs
+through the package Lake environment after `lake build TransportLeanin` with the self-contained
+LeanIn `libleanin_LeanIn.so` `--load-dynlib` flag. It prints one `PASS` line per row for CS1-CS5
+covering HTTP/2 early head/trailers, HTTP/1.1 incremental responses and reuse/close-on-abandon,
+generic pool carrier streams, delayed-token SSE lifecycle rows, and cancel/deadline outcomes:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
 ```
 
 The independent standalone suite

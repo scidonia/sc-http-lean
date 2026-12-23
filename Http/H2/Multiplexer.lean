@@ -146,6 +146,11 @@ inductive Action where
   /-- Publish a stream's terminal outcome to the handle that owns its token. -/
   | publish (streamId : UInt32) (outcome : Except StreamError Result)
 
+/-- One observation the driver may report without changing the connection's protocol state. -/
+inductive Observation where
+  /-- The final, non-informational, non-101 response head is now recorded for `streamId`. -/
+  | responseHead (streamId : UInt32) (response : Http.StreamResponse)
+
 /-- The unsent body bytes of one request, the declared length of a body source, and the octets a
 source has produced so far. `pending` holds whole-body bytes or buffered source pieces; `offset`
 skips the already-framed prefix; `complete` is set once the final piece (or source end) has
@@ -427,7 +432,8 @@ block in a position the stream cannot accept is a connection-level refusal. A bl
 stream returns the outcome to publish; the caller removes the routing in the same transition. -/
 private def applyHeaderBlock (state : State) (id : UInt32) (block : ByteArray)
     (endStream : Bool) :
-    Except StreamError (State × Array (UInt32 × Except StreamError Result)) := do
+    Except StreamError
+      (State × Array (UInt32 × Except StreamError Result) × Array Observation) := do
   match findReading? state.streams id with
   | none => throw (.protocol (.unexpectedFrame .headers id))
   | some reading =>
@@ -451,19 +457,25 @@ private def applyHeaderBlock (state : State) (id : UInt32) (block : ByteArray)
           if endStream then
             throw (.protocol (.unexpectedFrame .headers id))
           else
-            pure (state, #[])
+            pure (state, #[], #[])
         else
           let reading := { reading with head := some (status, headers) }
-          if endStream then
-            pure (retire state id reading)
-          else
-            pure ({ state with streams := updateReading state.streams id (fun _ => reading) },
-              #[])
+          let head : Http.StreamResponse :=
+            { version := { major := 2 }, status := status, headers := headers }
+          let (next, retired) :=
+            if endStream then
+              retire state id reading
+            else
+              ({ state with streams := updateReading state.streams id (fun _ => reading) },
+                #[])
+          pure (next, retired, #[Observation.responseHead id head])
     | some _ =>
       if !endStream then throw (.protocol .trailersWithoutEndStream)
       match parseTrailers fields with
       | .error error => throw (.protocol error)
-      | .ok trailers => pure (retire state id { reading with trailers })
+      | .ok trailers =>
+        let (next, retired) := retire state id { reading with trailers }
+        pure (next, retired, #[])
 
 /-- Spend one unit of stream `id`'s per-response frame budget and increment its count. -/
 private def countFrame (state : State) (id : UInt32) :
@@ -520,6 +532,8 @@ private structure FrameResult where
   outbound : Array Codec.Frame := #[]
   /-- The terminal outcomes to publish before installing `state`. -/
   retired : Array (UInt32 × Except StreamError Result) := #[]
+  /-- The observations this frame produced, in order. -/
+  observed : Array Observation := #[]
 
 /-- Handle one received frame when no fragmented header block is pending, returning the next state,
 the control frames the driver must emit, and any stream outcomes to publish first. A frame this
@@ -613,8 +627,9 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
       | .ok block =>
         let endStream := Codec.Flags.has frame.flags Codec.Flags.endStream
         if Codec.Flags.has frame.flags Codec.Flags.endHeaders then
-          let (state, retired) ← applyHeaderBlock state frame.streamId block endStream
-          pure { state, retired }
+          let (state, retired, observed) ←
+            applyHeaderBlock state frame.streamId block endStream
+          pure { state, retired, observed }
         else
           let frames :=
             match findReading? state.streams frame.streamId with
@@ -657,8 +672,9 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
           let block := concatByteArrays pending.fragments
           match findReading? state.streams frame.streamId with
           | some _ =>
-            let (state, retired) ← applyHeaderBlock state frame.streamId block pending.endStream
-            pure { state, retired }
+            let (state, retired, observed) ←
+              applyHeaderBlock state frame.streamId block pending.endStream
+            pure { state, retired, observed }
           | none =>
             if retiredStream state frame.streamId then
               -- The stream was cancelled while its header block was still fragmented. The rest
@@ -945,7 +961,7 @@ the control frames it calls for, admit queued submissions the transition frees c
 drain buffered request bodies. While a fragmented header block is pending, only its CONTINUATION
 may arrive (RFC 9113 §6.2); every other frame type or stream is a connection-level refusal. -/
 private def handleFrame (state : State) (frame : Codec.Frame) :
-    Except StreamError (State × Array Action) := do
+    Except StreamError (State × Array Action × Array Observation) := do
   match state.pending with
   | some pending =>
     if frame.frameType != .continuation || frame.streamId != pending.streamId then
@@ -975,7 +991,8 @@ private def handleFrame (state : State) (frame : Codec.Frame) :
         updated ++ newlyAdmitted
     | _ => newlyAdmitted
   let (final, drainActions) := drainUploads admitted affected
-  pure (final, publishActions ++ outboundActions ++ admitActions ++ drainActions)
+  pure (final, publishActions ++ outboundActions ++ admitActions ++ drainActions,
+    result.observed)
 
 /-- Handle a validated submission: allocate the next odd client identifier, enqueue the request,
 admit it when capacity exists, and frame any body bytes the current credit allows. -/
@@ -1076,23 +1093,39 @@ private def handleBodyEnd (state : State) (id : UInt32) :
           let (final, drainActions) := drainUploads state [id]
           pure (final, drainActions)
 
-/-- One deterministic step: same state and event give the same next state and ordered actions.
-A step that refuses at the connection level returns the typed error; the driver then applies
-`failAll`. -/
-def step (state : State) (event : Event) :
-    Except StreamError (State × Array Action) :=
+/-- One deterministic step: same state and event give the same next state, ordered actions and
+observations. The observations carry the final response head at the transition that first records
+it; a step that refuses at the connection level returns the typed error, and the driver then
+applies `failAll`. -/
+def stepObserved (state : State) (event : Event) :
+    Except StreamError (State × Array Action × Array Observation) := do
   match event with
   | .frame frame => handleFrame state frame
-  | .submit block endStream body declared =>
-    handleSubmit state block endStream body declared
-  | .bodyChunk id piece last => handleBodyChunk state id piece last
-  | .bodyEnd id => handleBodyEnd state id
+  | .submit block endStream body declared => do
+      let (next, actions) ← handleSubmit state block endStream body declared
+      pure (next, actions, #[])
+  | .bodyChunk id piece last => do
+      let (next, actions) ← handleBodyChunk state id piece last
+      pure (next, actions, #[])
+  | .bodyEnd id => do
+      let (next, actions) ← handleBodyEnd state id
+      pure (next, actions, #[])
   | .bodyFailed id detail =>
-    pure (terminateStreamState state id (.unsupportedRequest detail))
+      let (next, actions) := terminateStreamState state id (.unsupportedRequest detail)
+      pure (next, actions, #[])
   | .cancel id =>
-    pure (terminateStreamState state id .cancelled)
+      let (next, actions) := terminateStreamState state id .cancelled
+      pure (next, actions, #[])
   | .deadline id =>
-    pure (terminateStreamState state id .deadline)
+      let (next, actions) := terminateStreamState state id .deadline
+      pure (next, actions, #[])
+
+/-- One deterministic step: the same next state and ordered actions as `stepObserved`, discarding
+its observations. -/
+def step (state : State) (event : Event) :
+    Except StreamError (State × Array Action) := do
+  let (next, actions, _) ← stepObserved state event
+  pure (next, actions)
 
 end Multiplexer
 

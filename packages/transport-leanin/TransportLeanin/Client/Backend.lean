@@ -6,6 +6,13 @@
   `PinnedEntry`. Construction plans the protocol through `Negotiation.plan` and opens no socket;
   the actor opens lazily on the first request. All socket and protocol state stays on the owner
   lane.
+
+  HTTP/1.1 `.streaming` is request-body write-first: `Connection.start` writes the rendered
+  request head and the whole request body or `bodySource` before the response head is read, so
+  HTTP/1.1 does not interleave request-body streaming with response streaming; `.duplex` stays
+  refused typed before any pool work. A completed `.streaming` exchange returns its carrier to
+  the H1 pool when `Connection.reusable?` allows it, and an abandoned or failed one closes its
+  carrier instead.
 -/
 import Http.Client.Config
 import Http.Session
@@ -149,8 +156,15 @@ def Backend.runBuffered (binding : OwnerBinding) (backend : Backend)
               let _ ← H1Pool.release pool lease reusable
               pure (.ok response)
 
-/-- Open one raw stream of `kind` over the backend. HTTP/2 serves every kind; HTTP/1.1 serves
-await-only and refuses the other kinds typed before any pool work. -/
+/-- Open one raw stream of `kind` over the backend. HTTP/2 serves await-only, duplex,
+subscription and streaming streams; streaming emits the final response head before body DATA,
+then DATA pieces, optional trailers and end through `StreamHandle.next?`. HTTP/1.1 serves
+await-only and streaming; streaming acquires an `H1Pool` lease, runs
+`Connection.start ... .keepAlive` on the owner lane and delivers the head before pulling
+`Stream.read?` pieces, with keep-alive reuse on completion and close-on-abandon. HTTP/1.1
+`.streaming` is request-body write-first: the rendered request head and whole body/bodySource
+are written before the response head is read. HTTP/1.1 refuses `.duplex` and `.subscription`
+typed before any pool work. -/
 def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
     (controls : IO TransportLeanin.Controls) (request : Request)
     (kind : Http.Session.StreamKind) (limit : Nat) :
@@ -164,7 +178,7 @@ def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
           pure (.ok (.h2 conn handle kind limit))
   | .h1 pool _ =>
       match kind with
-      | .awaitOnly =>
+      | .awaitOnly | .streaming =>
           match ← H1Pool.acquire pool with
           | .error err => pure (.error (.stream (.transport err)))
           | .ok lease =>
@@ -187,6 +201,7 @@ def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
                     stream? := some stream
                     lease := lease
                     head := stream.response
+                    streaming := kind == .streaming
                     completed := false
                     released := false
                     result? := none
