@@ -10720,6 +10720,12 @@ teardown-wrapper-deleted@@@former try/catch `runStreamingDriverWithTeardown` wra
 teardown-awaitleaf@@@`Pinned.liftIO`/`PinnedConn.liftIO` refuse when `env.routeLive` is false
 teardown-preserved@@@all unrelated mailbox and `PinnedConn.awaitLeaf` uses are preserved
 no-route@@@No `HttpServerLeanin`, `TransportLeanin` or `WebSocketLeanin` route feature is adopted
+teardown-n233-submitted@@@adopts the `#316` submission primitives `Submitted.start`, `SelectArm.submitted` and `Submitted.cancelAndDrain`
+teardown-n233-waits@@@retained read wait (machine op `PinnedConn.recvAsync`) and its job wait (`StreamJob.awaitOwner`)
+teardown-n233-producer@@@response-body producer stays a `Pinned.spawn` child
+teardown-n233-cancel@@@cancels/drains the retained slots through the once-bound owner-lane `PinnedConn` context (`PinnedConn.awaitLeaf` and the route `opCtx`)
+teardown-n233-preserved@@@`pinnedClosedMessage`, the sink/job/producer/`WakeRegistration` cleanup and the existing capacity-1 `StreamJob` queue are preserved
+teardown-n233-no-claim@@@No public route or signature changed and no new feature route or new performance claim is introduced
 sc7-green@@@on pristine `v0.34.0`, `tests/pinned-conn-contract.sh SC7` exited 0
 sc7-green-record@@@`handlerRan=1|finalizerCount=1|finalizerTid=ownerTid|finalizeResult=userError|closedCausePreserved=1`
 sc7-red@@@On an isolated base `eb4b065` production tree with the fix-commit test files overlaid, SC7 exited 1 with
@@ -12887,8 +12893,9 @@ v027_require_section_fact "$v027_scope" scope-mailbox-034 'LeanIn `v0.34.0` carr
 v027_require_section_fact "$v027_scope" scope-unmatched 'unmatched-thread rows (including single-process `node-h1` rows) are diagnostic-only'
 v027_require_section_fact "$v027_scope" scope-matched 'Matched-thread rows are the only accepted Node and hyper comparison'
 v027_require_section_fact "$v027_scope" scope-235 '`#235` stays open/deferred'
-v027_require_section_fact "$v027_scope" scope-233 '`#233` and `#234` remain follow-up items for teardown workaround removal'
-v027_require_section_fact "$v027_scope" scope-leanin-follow 'adopts `Pinned.finally` while preserving the synchronous `pinnedCallback` bookkeeping'
+v027_require_section_fact "$v027_scope" scope-233 '`#233` adopts LeanIn `v0.34.0` `#316` `Submitted.start`/`SelectArm.submitted`/`Submitted.cancelAndDrain` for the streaming-response-sink driver'
+v027_require_section_fact "$v027_scope" scope-leanin-follow 'preserving `pinnedClosedMessage`, the synchronous `pinnedCallback` bookkeeping'
+v027_require_section_fact "$v027_scope" scope-234 '`#234` remains a follow-up item for teardown workaround removal'
 v027_require_section_fact "$v027_scope" scope-pin 'LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` is the current pin'
 v027_require_section_fact "$v027_scope" scope-v034 'LeanIn `v0.34.0` carries the `#315` `Pinned.finally` owner-stop teardown cleanup'
 v027_require_section_fact "$v027_scope" scope-issues '`#142`/`#143` are recommended to close once final acceptance holds and the matched-thread reference rows recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)** are in place'

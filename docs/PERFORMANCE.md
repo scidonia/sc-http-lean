@@ -9014,6 +9014,17 @@ driver teardown now registers `LeanIn.Runtime.Pinned.finally driver (teardownStr
 mailbox and `PinnedConn.awaitLeaf` uses are preserved. No `HttpServerLeanin`, `TransportLeanin` or
 `WebSocketLeanin` route feature is adopted.
 
+Streaming teardown adoption follow-up `#233` (current state): the streaming-response-sink driver
+in `packages/http-server-leanin/HttpServerLeanin/Server.lean` adopts the `#316` submission
+primitives `Submitted.start`, `SelectArm.submitted` and `Submitted.cancelAndDrain` for its
+retained read wait (machine op `PinnedConn.recvAsync`) and its job wait (`StreamJob.awaitOwner`),
+replacing the earlier D4b spawned-child/stop-arm workaround. The response-body producer stays a
+`Pinned.spawn` child; teardown registers `Pinned.finally` and cancels/drains the retained slots
+through the once-bound owner-lane `PinnedConn` context (`PinnedConn.awaitLeaf` and the route
+`opCtx`). `pinnedClosedMessage`, the sink/job/producer/`WakeRegistration` cleanup and the
+existing capacity-1 `StreamJob` queue are preserved. No public route or signature changed and no
+new feature route or new performance claim is introduced.
+
 Upstream stop-drain contract: on pristine `v0.34.0`, `tests/pinned-conn-contract.sh SC7` exited 0
 and recorded
 `handlerRan=1|finalizerCount=1|finalizerTid=ownerTid|finalizeResult=userError|closedCausePreserved=1`.
@@ -9779,10 +9790,12 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
 - **Issue disposition recommendations.** `#142`/`#143` are recommended to close once final
   acceptance holds and the matched-thread reference rows recorded under **Recorded v0.27.0
   matched-thread reference instance (LeanIn v0.34.0)** are in place, with `#319` tracked as the
-  sequential/non-eager residual. `#233` and `#234` remain follow-up items for teardown workaround
-  removal beyond the adopted P2 `Pinned.finally` fix, which removes the streaming-driver
-  try/catch wrapper and adopts `Pinned.finally` while preserving the synchronous
-  `pinnedCallback` bookkeeping and unrelated mailbox/`PinnedConn.awaitLeaf` uses. `#235` stays
+  sequential/non-eager residual. `#233` adopts LeanIn `v0.34.0` `#316`
+  `Submitted.start`/`SelectArm.submitted`/`Submitted.cancelAndDrain` for the
+  streaming-response-sink driver's retained read and job waits while preserving
+  `pinnedClosedMessage`, the synchronous `pinnedCallback` bookkeeping and unrelated
+  mailbox/`PinnedConn.awaitLeaf` uses; `#234` remains a follow-up item for teardown workaround
+  removal. `#235` stays
   open/deferred: the P4 fixture is test-only and covers H1 request streaming/limits plus the H2
   bodyful deterministic finite 502 refusal with a bodyless control, while H2 downstream
   request-body streaming/duplex remains a public-primitive composition gap for a follow-up.
@@ -9792,7 +9805,9 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   LeanIn `v0.34.0` carries the `#315` `Pinned.finally` owner-stop teardown cleanup, `#316`
   teardown-safe delivery, `#319` `FastRecvState` allocation trim, and the `#298`/`#302` bounded
   fast paths; the P2 streaming teardown adopts `Pinned.finally` and removes the inline
-  try/catch wrapper as recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime
+  try/catch wrapper, follow-up `#233` adopts the `#316` `Submitted.start`/`SelectArm.submitted`/
+  `Submitted.cancelAndDrain` waits and cancel/drain teardown in the streaming-response-sink
+  driver, and both are recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime
   verification**, with the `#319` sequential empty-buffer fallback and deferred mailbox/client
   residuals disclosed above.
 
