@@ -10760,9 +10760,10 @@ flake.
   ```
 
 - Focused client performance harness (pre-optimization client harness over the declared 13 arms
-  and 8 workloads against a fresh `anchor-hyper` peer per job; no reference-instance rows are
-  recorded yet and the canonical pre-optimization baseline remains to be run on the leased
-  reference instance; the historical client facade smoke rows are preserved):
+  and 8 workloads against a fresh `anchor-hyper` peer per job; the recorded reference-instance
+  rows and partial-coverage limit are under **Recorded v0.27.0 matched-thread reference instance
+  (LeanIn v0.34.0)**, with the full default matrix an available command rather than required;
+  the historical client facade smoke rows are preserved):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
@@ -10802,11 +10803,11 @@ flake.
 
 - Client scaling and cluster anchors (per-worker `TransportLeanin.Client` scaling, `Standalone`
   and `OriginPool` comparison, `TransportStd.Client`, Node cluster and hyper runtime-thread
-  anchors, handshake, workloads, duplex, and bounded backpressure rows, with the pending
-  reference-instance selection; exact campaign commands, construction, and recorded workstation
-  rows are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn
-  v0.26.1)**; measured values are recorded, never asserted and no reference-instance rows are
-  recorded yet):
+  anchors, handshake, workloads, duplex, and bounded backpressure rows; exact campaign commands,
+  construction, and recorded workstation rows are in `docs/PERFORMANCE.md` under **Client scaling
+  and cluster anchors (LeanIn v0.26.1)**, with the reference-instance matched and focused rows
+  under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**; measured values
+  are recorded, never asserted):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh
