@@ -85,16 +85,16 @@ continuation.
 ## Requirements
 
 The package is its own Lake workspace. It requires the root `http` package, the existing LeanIn
-client adapter for its pool and carrier types, and LeanIn directly at the `v0.30.0` release tag:
+client adapter for its pool and carrier types, and LeanIn directly at the `v0.34.0` release tag:
 
 ```lean
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
-require leanin from git "https://github.com/scidonia/leanin"@"v0.30.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 ```
 
-The manifest records LeanIn at revision `6d07ef3f43296b257f7798846d05a051069c976c` for the
-`v0.30.0` tag and resolves the inherited `«leanin-core»` package-relative at
+The manifest records LeanIn at revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` for the
+`v0.34.0` tag and resolves the inherited `«leanin-core»` package-relative at
 `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry; the workspace's `sc_tls`
 entry stays at `v0.8.0`, inherited through `transport-leanin`. The `v0.29.0` release line from
 `v0.26.1` carries #285 (`leanin-core`/`leanin-core-proofs` package split with the one self-contained
@@ -201,6 +201,33 @@ production Lean source adaptation is needed and no new HTTP route or feature is 
 the standard full gate, focused contracts, upstream v0.30.0 readiness/streaming/queue/
 ownership contracts, and #217 probes are recorded in `docs/PERFORMANCE.md` under **Recorded
 LeanIn v0.30.0 pin adoption and runtime verification**.
+
+The `v0.34.0` release from `v0.30.0` carries #308, #315, #316, #317, #298, #302, #319, #311,
+#322 and #323. #315 makes `Pinned.finally` run a refused finalizer's first step inline on the
+registered owner lane during owner-executor stop drain and preserve the closed cause; the
+streaming-response-sink driver teardown in `HttpServerLeanin/Server.lean` now uses
+`LeanIn.Runtime.Pinned.finally` and the former try/catch inline `PinnedConn.awaitLeaf` workaround
+is removed, while synchronous teardown bookkeeping keeps the private `pinnedCallback`
+(`PinnedConn.awaitLeaf`) because `Pinned.liftIO`/`PinnedConn.liftIO` refuse when
+`env.routeLive` is false and unrelated mailbox/`awaitLeaf` uses are preserved. #316 adds
+teardown-safe owner-lane delivery and opt-in `Submitted.cancel`/`drain`/`cancelAndDrain`;
+#317 adds `PinnedConnReadiness`/`observeReadiness`/`readinessAsync` with connection-private
+lookahead drained in order by every receive surface; #298 adds the bounded owner-wake fast path
+for `StreamJob`/`Mpsc`; #302 adds bounded client and internal fast paths and removes
+`PinnedClient.requireOwner` with zero downstream call sites; #319 trims `FastRecvState`
+allocations; #311 adds cooperative `BlockingToken` cancellation for `BlockingPool`; #322/#323
+add the opt-in `LeanIn.FS` File bridge and path-based `LeanIn.FS.Namespace` with
+`libfile_core.a` folded into `libleanin_LeanIn.so`. Limits and residuals: `StreamMailbox` list
+bookkeeping remains deferred under #298; broader client runtime #302 asks and the `Pinned`
+representation cleanup remain deferred; #319 makes no strict lock-free sequential-receive
+claim; #311 is cooperative only with no forced syscall preemption; #322/#323 cover POSIX
+regular files and directories only, with no `io_uring`, no FIFO/buffered sequential wrapper, no
+`openat` or fd-relative handles, and cancellation cannot recall an admitted syscall; no timing,
+ratio, throughput or weak-memory claim is made. No downstream production Lean source
+adaptation is needed and no new HTTP route or feature is adopted. The pin, audit, stop-drain
+SC7 red/green evidence, focused contract results and verification commands for this pin are
+recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.34.0 pin adoption and runtime
+verification**.
 
 H1P owner-lane adoption on this pin: `serveH1CarrierGroupPinnedStreaming`,
 `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`,
@@ -1766,9 +1793,9 @@ Script, contract and executable filenames stay unchanged.
 
 ## LeanIn upstream mapping and semantics
 
-The package routes wrap LeanIn runtime primitives at the pinned `v0.30.0` release; the earlier
+The package routes wrap LeanIn runtime primitives at the pinned `v0.34.0` release; the earlier
 adapted `LeanIn/Http` `v0.10.1` blobs remain documented in `THIRD_PARTY.md`. Upstream
-`LeanIn.Http` is removed at pinned `v0.30.0`, so no module in the package imports
+`LeanIn.Http` is removed at pinned `v0.34.0`, so no module in the package imports
 `LeanIn.Http`; the runtime names used are stable primitives and `runtime names unchanged`.
 Decision: no LeanIn upstream rename issue is warranted by this mapping; the package names
 describe the route matrix while runtime primitives keep their upstream names.

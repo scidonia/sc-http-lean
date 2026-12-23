@@ -368,12 +368,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.30.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.30.0` release (`6d07ef3f43296b257f7798846d05a051069c976c`), which contains
+check executable needs. LeanIn is the `v0.34.0` release (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -486,6 +486,28 @@ adopted. The standard full gate, focused contracts, upstream v0.30.0
 readiness/streaming/queue/ownership contracts, and #217 probes are recorded in
 `docs/PERFORMANCE.md` under **Recorded LeanIn v0.30.0 pin adoption and runtime
 verification**.
+
+The `v0.34.0` release from `v0.30.0` carries #308, #315, #316, #317, #298, #302, #319, #311,
+#322 and #323. #315 makes `Pinned.finally` run a refused finalizer's first step inline on the
+registered owner lane during owner-executor stop drain and preserve the closed cause; #316 adds
+teardown-safe owner-lane delivery and opt-in `Submitted.cancel`/`drain`/`cancelAndDrain`; #317
+adds `PinnedConnReadiness`/`observeReadiness`/`readinessAsync` with connection-private lookahead
+drained in order by every receive surface; #298 adds the bounded owner-wake fast path for
+`StreamJob`/`Mpsc`; #302 adds bounded client and internal fast paths and removes
+`PinnedClient.requireOwner` with zero downstream call sites; #319 trims `FastRecvState`
+allocations; #311 adds cooperative `BlockingToken` cancellation for `BlockingPool`; #322/#323
+add the opt-in `LeanIn.FS` File bridge and path-based `LeanIn.FS.Namespace` with
+`libfile_core.a` folded into `libleanin_LeanIn.so`. Limits and residuals: `StreamMailbox` list
+bookkeeping remains deferred under #298; broader client runtime #302 asks and the `Pinned`
+representation cleanup remain deferred; #319 makes no strict lock-free sequential-receive
+claim; #311 is cooperative only with no forced syscall preemption; #322/#323 cover POSIX
+regular files and directories only, with no `io_uring`, no FIFO/buffered sequential wrapper, no
+`openat` or fd-relative handles, and cancellation cannot recall an admitted syscall; no timing,
+ratio, throughput or weak-memory claim is made. Existing `PinnedClient` uses and
+`PinnedConn`/`StreamJob`/`BlockingPool` call sites need no source change, and no HTTP route or
+feature is adopted. The pin, audit, stop-drain SC7 red/green evidence, focused contract results
+and verification commands for this pin are recorded in `docs/PERFORMANCE.md` under
+**Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
 
 ## API
 
@@ -656,7 +678,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.30.0` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.34.0` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
