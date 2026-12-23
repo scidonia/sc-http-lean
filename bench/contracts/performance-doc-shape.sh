@@ -13001,7 +13001,7 @@ v027_ref_needles() {
 code-state@@@collector commit `834f2e3`
 leanin-pin@@@LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
 sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
-docs-commits@@@documentation-only commits `f86739c`, `8d162f4`, and the final documentation commit do not change code or bench binaries
+docs-commits@@@documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final documentation commit do not change code or bench binaries
 deleted-instance@@@The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned
 raw-external@@@raw outputs stay external and untracked
 host@@@leased spot `c4-highcpu-8` with 8 vCPU / 16 GB cloud shape (`ram_total_mb=15992`) in `europe-west9-a`
@@ -13092,6 +13092,7 @@ ws-rounds@@@rounds 3, messages 500, upgrades 100, warmup 20, connections 4, in-f
 ws-ceiling-ref@@@ceiling rows are reference-only raw TCP echo controls, not server route rows
 ws-32@@@The 32-arm table has 5 ceiling, 10 concurrent, 10 echo, 5 socket, and 2 upgrade rows
 final-root@@@Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and `http-suite`): 2238 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
+final-earlier@@@documentation-only commit `f86739c` on the identical collector code state `834f2e3`
 final-suite@@@1685 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0
 final-package@@@9919 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0
 final-c9b@@@the known pre-existing `C9b` `ECONNRESET` flake was observed once

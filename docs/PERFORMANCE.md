@@ -9801,7 +9801,8 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
 This section records the canonical v0.27.0 matched-thread reference instance on collector commit
 `834f2e3` (LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, `sc_tls`
 `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`). The documentation-only commits
-`f86739c`, `8d162f4`, and the final documentation commit do not change code or bench binaries.
+`b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final documentation commit do not
+change code or bench binaries.
 The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned;
 raw outputs stay external and untracked, and raw logs also include earlier `attempt1` and `sc_tls`
 miss attempts that are not used below. All values are recorded, never asserted.
@@ -10343,12 +10344,22 @@ ceiling rows are reference-only raw TCP echo controls, not server route rows.
 ### Final local verification bytes and limits
 
 Measured code state is collector commit `834f2e3` with LeanIn `v0.34.0` and `sc_tls` `v0.8.0`;
-documentation-only commits `f86739c`, `8d162f4`, and the final documentation commit do not change
-code or bench binaries. The final-bytes local verification recorded on these documentation bytes on
-collector `834f2e3` is:
+documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final
+documentation commit do not change code or bench binaries. The final-documentation-byte local
+verification recorded on these documentation bytes on collector `834f2e3` is:
 
 - Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and
   `http-suite`): 2238 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
+- H1 verification fixture shape contract on the rebased tree: 49 `PASS` / 0 `FAIL` / 0 `GAP`,
+  `H1_SHAPE_RC=0`.
+- Owned document-shape and inventory contracts on the final documentation bytes:
+  `performance-doc-shape.sh` 453 `PASS` / 0 `FAIL`, `agents-inventory.sh` 187 `PASS` / 0
+  `FAIL`, and `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`, all exit 0, and scoped
+  `treefmt --ci` reported 0 changed files.
+
+The earlier local verification recorded on documentation-only commit `f86739c` on the identical
+collector code state `834f2e3` is:
+
 - Suite entrypoints, root import closure, `tests/client` checks, and WebSocket handshake/frame
   checks: 1685 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
 - `http-server-leanin` route, H2, dispatch, pinned-recv, and import-closure contracts: 9919 `PASS`
@@ -10356,8 +10367,6 @@ collector `834f2e3` is:
   closure `all assertions passed`). On the first C9 run the known pre-existing `C9b` `ECONNRESET`
   flake was observed once (the over-field head refusal follow-up read failed with `ECONNRESET`),
   and the immediate retry passed.
-- H1 verification fixture shape contract on the rebased tree: 49 `PASS` / 0 `FAIL` / 0 `GAP`,
-  `H1_SHAPE_RC=0`.
 - Proxy fixture, transport client, and WebSocket contracts: the full downstream run printed 5345
   `PASS` / 0 `FAIL` / 1 `GAP`, exit 0, with only the expected `GAP CV11` (known limitations). An
   earlier pre-final run had one transient `FAIL CV3: CV3 h2 await streamId? mismatch`, and an
@@ -10369,10 +10378,6 @@ collector `834f2e3` is:
   are pre-existing and reproduced identically on the clean base `b9b5c17`, so the trace loop was
   run over the passing trace contracts and `http-pumptrace-contract` was omitted. The reference
   run did not include `http-pumptrace-contract`, so no reference-run status is claimed for it.
-- Owned document-shape and inventory contracts on the final documentation bytes:
-  `performance-doc-shape.sh` 453 `PASS` / 0 `FAIL`, `agents-inventory.sh` 187 `PASS` / 0
-  `FAIL`, and `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`, all exit 0, and scoped
-  `treefmt --ci` reported 0 changed files.
 
 Limits and cadence: values are from one shared leased reference instance with host-load variance
 recorded above and target noise; matched-thread rows are the only accepted Node and hyper
