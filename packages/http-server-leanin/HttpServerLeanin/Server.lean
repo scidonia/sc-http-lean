@@ -4021,8 +4021,12 @@ private def queuedGroupAcceptorProgram {cap : Nat} {Context : Type}
 /-- Serve buffered HTTP/1 on LeanIn's carrier-group route with queued connection placement.
 Protocol is `h1`, topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors:
 one acceptor runs on each worker/carrier, and the acceptors share one group-bound listener and
-port. Placement is `queued`: each accepted connection's body is queued on the shared work pool,
-with no per-connection pinned delivery route installed. The handler contract is
+port. Placement is `queued` with rehome: for `p > 1` each accepted fresh connection is rehomed
+through public `Conn.rehome` to a target carrier's loop chosen round-robin from the other carriers,
+and its buffered body and handler run inline on that target carrier's owner lane with a
+per-connection delivery route installed (`Conn.setDelivery`, direct view when qualified and the
+general fallback otherwise); `p = 1` runs the body on its own carrier's owner lane without rehome.
+The handler contract is
 `buffered` over `BufferedHandler Context`: the complete request body is read before dispatch, and
 the response body is drained before the head declares its size. `handlerContext` is the caller's
 own value for the handler. The route applies `serveH1SinglePinnedBuffered`'s buffered request and response
