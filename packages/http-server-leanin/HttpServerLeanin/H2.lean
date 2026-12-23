@@ -164,6 +164,21 @@
   allocate nothing or take no locks beyond the route-level counters and the externally measured
   evidence; the direct pinned `send`/`sendAll` eager send path and the deferred handoff retain
   their runtime registrations and are measured rather than asserted absent.
+
+  The approved inline owner-lane acceptance scope is the eager/ready fast path: attested
+  eager/fixed response sources, already-buffered or bodyless requests, and ready owner-lane
+  send/receive carry no per-request route/runtime mutex, condvar, global registry/stop-table lock,
+  or wake-all, with bounded owner-targeted handoff only for gated/off-owner work. Sequential
+  empty-buffer receive fallback remains a documented residual (#319: stop-registration/commit
+  basemutex ~5/req, global `Leaf.watchCancel` observer locks 3/req, `pinnedTaken` 2/req, and
+  downstream inline `Task.Cancel.new` token-mint allocations (2 `Std.Mutex` allocs/req,
+  downstream); H2 non-eager `pthread_mutex` and `CarrierLoop.notePoll` costs remain
+  (`pthread_mutex_lock` increment 0.381/req; `CarrierLoop.notePoll` increment 0.127/req,
+  floor 3)), adverse allocator-call rows are disclosed (inline
+  1138.93→1195.36 and dispatch-inline 1151.93→1195.05 calls/req, with Ir/req 196,155.1→141,093.3
+  and 198,503.8→141,050.6), and mailbox route adoption/speedups remain deferred (#302/#298/#316)
+  and are not claimed lock-free. No strict lock-free sequential-empty-buffer, zero-allocation, or
+  speedup claim is made.
 -/
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Server
@@ -631,7 +646,8 @@ connection's bounded targeted handoff queue and blocking-completion handoffs. `s
 `deferred-handlers=` count inline handlers that completed on their first synchronous step and
 those that suspended into the bounded owner-lane handoff, respectively. These counters describe
 the route-level instrumentation only; they are not a claim that LeanIn-internal pinned verbs are
-allocation-free or lock-free. -/
+allocation-free or lock-free. The approved acceptance scope and documented residuals are
+recorded in the module documentation at the top of this file. -/
 private structure StageInstrument where
   path : String
   cells : Array LeanIn.Runtime.AtomicUInt64

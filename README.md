@@ -874,11 +874,20 @@ reader open or blocking-pool hop. The inline path adopts LeanIn v0.30.0's eager 
 snapshot and direct owner-lane sends; `readEvent` is not used for the default read because its
 fallback delegates to `recvAsync`'s mutex/condvar arbiter, and the inline bounded handoff ring
 remains `LaneHandoff.Mpsc` rather than the single-producer `StreamJob`, while P2 keeps its
-per-stream capacity-1 `StreamJob` sink queue. The sequential empty-buffer receive fallback still
-retains the runtime's basemutex and `Leaf.watchCancel` locks and inline `Task.Cancel.new`
-allocations are downstream token mint (#319), so no strict lock-free sequential-receive or
-zero-allocation claim is made; mailbox native-ring/`StreamJob` adoption and the related general
-client/runtime (#302), stream-job/fallback (#298) and mailbox (#316) residuals are deferred. The
+per-stream capacity-1 `StreamJob` sink queue. The approved inline owner-lane acceptance scope is
+the eager/ready fast path: attested eager/fixed response sources, already-buffered or bodyless
+requests, and ready owner-lane send/receive carry no per-request route/runtime mutex, condvar,
+global registry/stop-table lock, or wake-all, with bounded owner-targeted handoff only for
+gated/off-owner work. Sequential empty-buffer receive fallback remains a documented residual
+(#319): stop-registration/commit basemutex ~5/req, global `Leaf.watchCancel` observer locks (3/req,
+8 wrapper-inclusive), `pinnedTaken` 2/req, and downstream inline `Task.Cancel.new` token-mint
+allocations (2 `Std.Mutex` allocs/req, downstream); H2 non-eager `pthread_mutex` and
+`CarrierLoop.notePoll` costs remain (`pthread_mutex_lock` increment 0.381/req; `CarrierLoop.notePoll`
+increment 0.127/req, floor 3). Adverse rows are disclosed: inline allocator calls/req 1138.93→1195.36
+and dispatch-inline 1151.93→1195.05 (with
+Ir/req 196,155.1→141,093.3 and 198,503.8→141,050.6). Mailbox route adoption and speedups remain
+deferred (#302/#298/#316) and are not claimed lock-free. No strict lock-free
+sequential-empty-buffer, zero-allocation, or speedup claim is made. The
 awaited handler computation, blocking-pool response action and controlled
 `PinnedConn.recvWithPinned` reads remain pinned route awaits with LeanIn `v0.30.0` stop
 registration and carrier wake. Paired workstation measurement at LeanIn `v0.26.1` under

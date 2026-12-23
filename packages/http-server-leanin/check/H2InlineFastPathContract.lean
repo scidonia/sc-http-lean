@@ -217,6 +217,20 @@
   sources report the blocking-pool fallback counters with the same wire response while peer reset
   suppresses later response frames and pulls.
 
+  Scope and residuals: H2FP21–H2FP23 pin route-level observations of the approved inline
+  owner-lane eager/ready acceptance scope (the eager/ready fast path carries no per-request
+  route/runtime mutex, condvar, global registry/stop-table lock, or wake-all; gated/off-owner work
+  uses bounded targeted handoff) through the documented stage fields and wire/source parity; they
+  do not observe LeanIn internals or claim strict lock-free sequential-empty-buffer receive. The
+  documented sequential empty-buffer fallback residual (#319: basemutex ~5/req, `Leaf.watchCancel`
+  observer locks, `pinnedTaken`, downstream inline `Task.Cancel.new` token mint (2 `Std.Mutex`
+  allocs/req, downstream)) and H2 non-eager `pthread_mutex`/`notePoll` costs (`pthread_mutex_lock`
+  increment 0.381/req; `CarrierLoop.notePoll` increment 0.127/req, floor 3), plus adverse
+  allocator-call rows (inline 1138.93→1195.36,
+  dispatch 1151.93→1195.05 calls/req), are disclosed in `docs/PERFORMANCE.md` and external
+  measurements; mailbox adoption/speedups remain deferred (#302/#298/#316) and are not claimed
+  lock-free; no zero-allocation or speedup claim is made.
+
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-inline-fastpath-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract'
 -/
