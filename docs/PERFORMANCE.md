@@ -9750,7 +9750,7 @@ adapters, LeanIn pin, or benchmark driver changes.
 This current-prose section records the approved scope rulings, issue dispositions, and open
 follow-ups for the `v0.27.0` release; historical sections and rows remain preserved as recorded.
 
-- **Strict lock-free scope ruling (approved phase-0).** The owner-lane eager/ready fast path is
+- **Strict lock-free scope ruling approved (2026-12-23).** The owner-lane eager/ready fast path is
   lock-free: attested eager/fixed response sources, already-buffered or parse-pending bodyless
   requests, and ready owner-lane send/receive carry no per-request route/runtime mutex, condvar,
   global registry, stop-table lock or wake-all, with bounded targeted handoff only for gated or
