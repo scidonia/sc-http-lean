@@ -80,6 +80,19 @@
        connection failure is contained as one exact `pinnedClosedMessage` report to
        `onBodyFailure`, the client observes the exact chunked-200 head with no body bytes, and
        the listener refuses new connections.
+    R8 `streaming-sink-route-owner-lane-refusals-containment-stop-drain` — the public
+       `serveH1SinglePinnedStreamingSink` route's handler and streaming producer TIDs equal the
+       route-call thread TID, `onAccepted?` records `some routeCallTid`; a stopped executor, a
+       non-owner calling thread and an owning thread with no registered carrier loop are each
+       refused as `.refused` with no announce and no handler invocation beside a valid
+       `count? := some 1` control; a throwing handler and a throwing gated producer are each
+       contained to their connection with the exact error reported once to `onBodyFailure` in
+       order beside exact controls, a throwing `onBodyFailure` becomes the route's exact failed
+       callback error with the handler error recorded once, and a throwing `onAccepted?` becomes
+       the route's exact failed observation error with no contained callback; an
+       `executor.stop` while a streamed producer is gated returns the route `.ok ()` without
+       releasing the producer gate, reports the exact `pinnedClosedMessage` once, and leaves the
+       client with the exact committed head and no body bytes or terminal chunk.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-single-pinned-streaming-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h1-single-pinned-streaming-contract'
@@ -96,6 +109,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Error
+import LeanIn.Task.Sync
 import Std.Sync.Mutex
 
 open Http
@@ -2619,6 +2633,628 @@ def runTypedRefusalsAndStopDrain : IO Bool := do
   let stopDrainOk ← runStopDrain
   pure (stoppedOk && nonOwnerOk && unregisteredOk && controlOk && stopDrainOk)
 
+/-! ## R8: streaming-sink single route owner lane, refusals, containment and stop-drain -/
+
+structure ChannelGate where
+  channel : LeanIn.Task.Sync.Channel Unit
+  state : Std.Mutex Bool
+  cv : Std.Condvar
+
+def ChannelGate.new : IO ChannelGate := do
+  let channel ← LeanIn.Task.Sync.Channel.new Unit 1
+  let state ← Std.Mutex.new false
+  let cv ← Std.Condvar.new
+  pure { channel := channel, state := state, cv := cv }
+
+def ChannelGate.release (gate : ChannelGate) : IO Unit := do
+  gate.state.atomically do
+    set true
+    gate.cv.notifyAll
+  LeanIn.Task.Sync.Channel.close gate.channel
+
+def ChannelGate.isSet (gate : ChannelGate) : IO Bool :=
+  gate.state.atomically do pure (← get)
+
+def ChannelGate.waitPinned (gate : ChannelGate) : LeanIn.Runtime.Pinned Unit := do
+  match ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Sync.Channel.recv gate.channel) with
+  | .value _ => pure ()
+  | .closed => pure ()
+  | .empty => throw (.userError "the check channel gate reported empty")
+
+def withStreamingSinkRoute {α : Type} (connections : Nat)
+    (handler : PinnedResponsePlanHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (onBodyFailure? : Option (IO.Error → IO Unit) := none)
+    (observe? : Option (Option Nat → IO Unit) := none)
+    (readControls : ReadControls := {}) :
+    IO (StreamingRouteRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let announcedRef ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announcedRouteRef ← IO.mkRef (none : Option LeanIn.Runtime.ListenerRoute)
+  let announceCountM ← Std.Mutex.new (0 : Nat)
+  let acceptedMutex ← Std.Mutex.new (#[] : Array (Option Nat))
+  let failuresMutex ← Std.Mutex.new (#[] : Array IO.Error)
+  let routeOutcomeRef ← IO.mkRef
+    (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+  let outerErrorRef ← IO.mkRef (none : Option IO.Error)
+  let callerTidRef ← IO.mkRef (none : Option Nat)
+  let callerLoopTidRef ← IO.mkRef (none : Option Nat)
+  let onBodyFailure : IO.Error → IO Unit :=
+    match onBodyFailure? with
+    | some handle => handle
+    | none => fun error => mutexPush failuresMutex error
+  let onAccepted? : Option (Option Nat → IO Unit) :=
+    match observe? with
+    | none => none
+    | some observe =>
+        some (fun value => do
+          mutexPush acceptedMutex value
+          observe value)
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        LeanIn.Runtime.withCarrierLoop fun loop => do
+          let callerTid := (← IO.getTID).toNat
+          let loopTid? ← loop.ownerTid?
+          callerTidRef.set (some callerTid)
+          callerLoopTidRef.set loopTid?
+          let result ← serveH1SinglePinnedStreamingSink loop executor ()
+            (LeanIn.Runtime.loopback 0) handler
+            (count? := some connections)
+            (announce := fun address route => do
+              mutexIncrement announceCountM
+              announcedRef.set (some address)
+              announcedRouteRef.set (some route)
+              Announce.publish announce address)
+            (onBodyFailure := onBodyFailure)
+            (onAccepted? := onAccepted?)
+            (readControls := readControls)
+          routeOutcomeRef.set (some result)
+      catch error =>
+        outerErrorRef.set (some error)
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      let routeOutcome? ← routeOutcomeRef.get
+      let accepted ← mutexRead acceptedMutex
+      let failures ← mutexRead failuresMutex
+      let announceCount ← mutexRead announceCountM
+      let callerTid? ← callerTidRef.get
+      let callerLoopTid? ← callerLoopTidRef.get
+      let outerError? ← outerErrorRef.get
+      let announced? ← announcedRef.get
+      let announcedRoute? ← announcedRouteRef.get
+      LeanIn.Runtime.Io.stop
+      pure { callerTid? := callerTid?, callerLoopTid? := callerLoopTid?,
+             announced? := announced?, announcedRoute? := announcedRoute?,
+             announceCount := announceCount, accepted := accepted, failures := failures,
+             routeOutcome? := routeOutcome?, outerError? := outerError?,
+             clientResult := .error error }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error _ => try executor.stop catch _error => pure ()
+      | .ok _ => pure ()
+      let _ ← IO.wait server
+      try executor.stop catch _error => pure ()
+      let routeOutcome? ← routeOutcomeRef.get
+      let accepted ← mutexRead acceptedMutex
+      let failures ← mutexRead failuresMutex
+      let announceCount ← mutexRead announceCountM
+      let callerTid? ← callerTidRef.get
+      let callerLoopTid? ← callerLoopTidRef.get
+      let outerError? ← outerErrorRef.get
+      let announced? ← announcedRef.get
+      let announcedRoute? ← announcedRouteRef.get
+      LeanIn.Runtime.Io.stop
+      pure { callerTid? := callerTid?, callerLoopTid? := callerLoopTid?,
+             announced? := announced?, announcedRoute? := announcedRoute?,
+             announceCount := announceCount, accepted := accepted, failures := failures,
+             routeOutcome? := routeOutcome?, outerError? := outerError?,
+             clientResult := outcome }
+
+def sinkCountHandler (invocations : IO.Ref Nat)
+    (response : Http.Server.Response) : PinnedResponsePlanHandler Unit :=
+  fun () _ => do
+    pinnedIO (invocations.modify fun count => count + 1)
+    pure (.finite response)
+
+def checkStreamingWireResponse (label : String) (wire : ByteArray)
+    (expectedStatus : Nat) (expectedBody : ByteArray) : IO Bool :=
+  match parseWireResponse wire with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok parsed => do
+      let statusOk ← checkEq
+        s!"{label}: status is the handler's status" expectedStatus parsed.statusCode
+      let bodyOk ← checkEqBytes
+        s!"{label}: body is the concatenated written pieces" expectedBody parsed.body
+      let encodings := parsed.headers.filter fun header => header.nameEq "transfer-encoding"
+      let encodingOk :=
+        encodings.size == 1 && encodings[0]?.map (fun header => header.value) == some "chunked"
+      let encodingCheck ← checkThat
+        s!"{label}: carries exactly one Transfer-Encoding: chunked field"
+        s!"observed Transfer-Encoding fields {reprStr (encodings.map fun header => header.value)}"
+        encodingOk
+      pure (statusOk && bodyOk && encodingCheck)
+
+def r8AffinityTarget : String := "/h1-single-pinned-sink/r8/affinity"
+def r8AffinityBody : ByteArray := "H1SinglePinnedSink-r8-affinity-body".toUTF8
+def r8ControlTarget : String := "/h1-single-pinned-sink/r8/control"
+def r8ThrowTarget : String := "/h1-single-pinned-sink/r8/throw"
+def r8StreamFailTarget : String := "/h1-single-pinned-sink/r8/stream-fail"
+def r8ControlBody : ByteArray := "H1SinglePinnedSink-r8-control-body".toUTF8
+def r8StreamError : IO.Error := IO.userError "check-sink-stream-boom"
+
+def runSinkOwnerLaneAffinity : IO Bool := do
+  let label := "R8 streaming-sink-route owner-lane-affinity"
+  try
+    let handlerTids ← Std.Mutex.new (#[] : Array Nat)
+    let producerTids ← Std.Mutex.new (#[] : Array Nat)
+    let handler : PinnedResponsePlanHandler Unit := fun () request => do
+      let tid ← pinnedIO tidNow
+      pinnedIO (mutexPush handlerTids tid)
+      let _ ← request.body.next
+      let head : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[] }
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let producerTid ← pinnedIO tidNow
+        pinnedIO (mutexPush producerTids producerTid)
+        let _ ← ResponseSink.write sink r8AffinityBody
+        let _ ← ResponseSink.end sink
+        pure ()
+      pure (.streaming head { trailers := #[], produce := producer })
+    let run ← withStreamingSinkRoute 1 handler
+      (fun port => singleCloseResponseClient port r8AffinityTarget)
+      (observe? := some (fun _ => pure ()))
+    let mut ok := true
+    ok := (← checkRouteOkRecorded
+      s!"{label}: the route returns .ok ()" run.routeOutcome? run.outerError?) && ok
+    ok := (← checkAnnouncedLoopback
+      s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+      run.announced?) && ok
+    ok := (← checkEq s!"{label}: the announce callback was invoked exactly once"
+      1 run.announceCount) && ok
+    ok := (← checkNoFailures s!"{label}: no connection body failed on the route"
+      run.failures) && ok
+    let routeTid? ← checkCallerTidPair label run.callerTid? run.callerLoopTid?
+    ok := (← checkEq s!"{label}: onAccepted? recorded one entry"
+      1 run.accepted.size) && ok
+    ok := (← checkAcceptedEntries
+      s!"{label}: every accepted-connection observation is some route-call TID"
+      run.accepted routeTid?) && ok
+    let handlerEntries ← mutexRead handlerTids
+    ok := (← checkEq s!"{label}: the handler entered once" 1 handlerEntries.size) && ok
+    ok := (← checkHandlerTids
+      s!"{label}: every handler IO.getTID equals the route-call TID"
+      handlerEntries routeTid?) && ok
+    let producerEntries ← mutexRead producerTids
+    ok := (← checkEq s!"{label}: the producer ran once" 1 producerEntries.size) && ok
+    ok := (← checkHandlerTids
+      s!"{label}: every producer IO.getTID equals the route-call TID"
+      producerEntries routeTid?) && ok
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the raw loopback client completes"
+          s!"the client failed: {errorTag error}"
+        ok := false
+    | .ok wire =>
+        ok := (← checkStreamingWireResponse s!"{label} client" wire 200 r8AffinityBody) && ok
+    pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (errorTag (error : IO.Error))
+    pure false
+
+def runSinkStoppedLaneRefusal : IO Bool := do
+  let label := "R8 streaming-sink-route stopped lane"
+  let invocations ← IO.mkRef (0 : Nat)
+  let announceCount ← IO.mkRef (0 : Nat)
+  let response ← responseWithLength 200 fixedBody
+  let handler := sinkCountHandler invocations response
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  executor.stop
+  let outcome ← LeanIn.Runtime.withCarrierLoop fun loop =>
+    serveH1SinglePinnedStreamingSink loop executor () (LeanIn.Runtime.loopback 0) handler
+      (announce := fun _ _ => announceCount.modify fun count => count + 1)
+      (onBodyFailure := fun _ => pure ())
+  try executor.stop catch _error => pure ()
+  LeanIn.Runtime.Io.stop
+  let mut ok := true
+  ok := (← checkRouteRefused
+    s!"{label}: a stopped executor is refused with .error (.refused .stoppedLane)"
+    LeanIn.Runtime.PinnedServeRefusal.stoppedLane (some outcome)) && ok
+  ok := (← checkEq s!"{label}: announce was never called" 0 (← announceCount.get)) && ok
+  ok := (← checkEq s!"{label}: no handler was invoked" 0 (← invocations.get)) && ok
+  pure ok
+
+def runSinkNonOwnerRefusal : IO Bool := do
+  let label := "R8 streaming-sink-route non-owner loop"
+  let invocations ← IO.mkRef (0 : Nat)
+  let announceCount ← IO.mkRef (0 : Nat)
+  let response ← responseWithLength 200 fixedBody
+  let handler := sinkCountHandler invocations response
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let probeOutcomeRef ← IO.mkRef
+    (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+  let probeFailureRef ← IO.mkRef (none : Option String)
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let probeTask : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+        try
+          let outcome ← serveH1SinglePinnedStreamingSink loop executor ()
+            (LeanIn.Runtime.loopback 0) handler
+            (announce := fun _ _ => announceCount.modify fun count => count + 1)
+            (onBodyFailure := fun _ => pure ())
+          probeOutcomeRef.set (some outcome)
+        catch error =>
+          probeFailureRef.set (some (describeErrorText error)))
+      _root_.Task.Priority.dedicated
+    match ← IO.wait probeTask with
+    | .ok () => pure ()
+    | .error error =>
+        if (← probeFailureRef.get).isNone then
+          probeFailureRef.set (some (describeErrorText error))
+        pure ()
+  try executor.stop catch _error => pure ()
+  LeanIn.Runtime.Io.stop
+  let mut ok := true
+  ok := (← checkEq s!"{label}: the probe reported no setup exception"
+    (none : Option String) (← probeFailureRef.get)) && ok
+  ok := (← checkRouteRefused
+    s!"{label}: a non-owner calling thread is refused with .error (.refused .nonOwner)"
+    LeanIn.Runtime.PinnedServeRefusal.nonOwner (← probeOutcomeRef.get)) && ok
+  ok := (← checkEq s!"{label}: announce was never called" 0 (← announceCount.get)) && ok
+  ok := (← checkEq s!"{label}: no handler was invoked" 0 (← invocations.get)) && ok
+  pure ok
+
+def runSinkUnregisteredLoopRefusal : IO Bool := do
+  let label := "R8 streaming-sink-route unregistered loop"
+  let invocations ← IO.mkRef (0 : Nat)
+  let announceCount ← IO.mkRef (0 : Nat)
+  let response ← responseWithLength 200 fixedBody
+  let handler := sinkCountHandler invocations response
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let probeOutcomeRef ← IO.mkRef
+    (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+  let probeFailureRef ← IO.mkRef (none : Option String)
+  let cleanupFailureRef ← IO.mkRef (none : Option String)
+  let probeTask : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let loop ← LeanIn.Runtime.Io.CarrierLoop.new
+      let cleanup : IO Unit := do
+        try
+          loop.shutdownAndFree
+        catch error =>
+          cleanupFailureRef.set (some (describeErrorText error))
+      try
+        (try
+          let outcome ← serveH1SinglePinnedStreamingSink loop executor ()
+            (LeanIn.Runtime.loopback 0) handler
+            (announce := fun _ _ => announceCount.modify fun count => count + 1)
+            (onBodyFailure := fun _ => pure ())
+          probeOutcomeRef.set (some outcome)
+        catch error =>
+          probeFailureRef.set (some (describeErrorText error)))
+      finally
+        cleanup)
+    _root_.Task.Priority.dedicated
+  match ← IO.wait probeTask with
+  | .ok () => pure ()
+  | .error error =>
+      if (← probeFailureRef.get).isNone then
+        probeFailureRef.set (some (describeErrorText error))
+      pure ()
+  try executor.stop catch _error => pure ()
+  LeanIn.Runtime.Io.stop
+  let mut ok := true
+  ok := (← checkEq s!"{label}: the probe reported no setup exception"
+    (none : Option String) (← probeFailureRef.get)) && ok
+  ok := (← checkEq s!"{label}: the loop cleanup reported no failure"
+    (none : Option String) (← cleanupFailureRef.get)) && ok
+  ok := (← checkRouteRefused
+    s!"{label}: an owning thread without a registered carrier loop is refused with .error (.refused .unregisteredThread)"
+    LeanIn.Runtime.PinnedServeRefusal.unregisteredThread (← probeOutcomeRef.get)) && ok
+  ok := (← checkEq s!"{label}: announce was never called" 0 (← announceCount.get)) && ok
+  ok := (← checkEq s!"{label}: no handler was invoked" 0 (← invocations.get)) && ok
+  pure ok
+
+def runSinkRefusalValidControl : IO Bool := do
+  let label := "R8 streaming-sink-route valid control"
+  let invocations ← IO.mkRef (0 : Nat)
+  let response ← responseWithLength 200 fixedBody
+  let handler := sinkCountHandler invocations response
+  let run ← withStreamingSinkRoute 1 handler
+    (fun port => singleCloseResponseClient port r8ControlTarget)
+  let mut ok := true
+  ok := (← checkRouteOkRecorded
+    s!"{label}: the valid count-bounded route returns .ok ()"
+    run.routeOutcome? run.outerError?) && ok
+  ok := (← checkAnnouncedLoopback
+    s!"{label}: the valid route announces IPv4 loopback with a nonzero port"
+    run.announced?) && ok
+  ok := (← checkEq s!"{label}: the valid route announces exactly once" 1 run.announceCount) && ok
+  ok := (← checkEq s!"{label}: the valid route invokes the handler once" 1 (← invocations.get)) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the valid route serves its exact 200 response"
+        s!"the client failed: {errorTag error}"
+      ok := false
+  | .ok wire =>
+      ok := (← checkWireResponse s!"{label} response" wire 200 fixedBody (some false)) && ok
+  pure ok
+
+def runSinkTypedRefusals : IO Bool := do
+  let stoppedOk ← runSinkStoppedLaneRefusal
+  let nonOwnerOk ← runSinkNonOwnerRefusal
+  let unregisteredOk ← runSinkUnregisteredLoopRefusal
+  let controlOk ← runSinkRefusalValidControl
+  pure (stoppedOk && nonOwnerOk && unregisteredOk && controlOk)
+
+def sinkContainHandler (controlResponse : Http.Server.Response) :
+    PinnedResponsePlanHandler Unit :=
+  fun () request => do
+    let target := request.head.target
+    if target == r8ThrowTarget then
+      throw containHandlerError
+    else if target == r8ControlTarget then
+      pure (.finite controlResponse)
+    else if target == r8StreamFailTarget then
+      let head : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[] }
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let _ ← ResponseSink.write sink ("partial".toUTF8)
+        throw r8StreamError
+      pure (.streaming head { trailers := #[], produce := producer })
+    else
+      pure (.finite { status := { code := 404 } })
+
+def sinkContainmentClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray × ByteArray × ByteArray) := do
+  let throwWire ← withClient port fun client =>
+    sendCloseRequestReadAll client (h1CloseRequest r8ThrowTarget)
+  let controlWire1 ← withClient port fun client =>
+    sendCloseRequestReadAll client (h1CloseRequest r8ControlTarget)
+  let streamWire ← withClient port fun client =>
+    sendCloseRequestReadAll client (h1CloseRequest r8StreamFailTarget)
+  let controlWire2 ← withClient port fun client =>
+    sendCloseRequestReadAll client (h1CloseRequest r8ControlTarget)
+  pure (throwWire, controlWire1, streamWire, controlWire2)
+
+def runSinkContainment : IO Bool := do
+  let label := "R8 streaming-sink-route containment"
+  try
+    let mut ok := true
+    let controlResponse ← responseWithLength 200 r8ControlBody
+    let runA ← withStreamingSinkRoute 4 (sinkContainHandler controlResponse)
+      sinkContainmentClient
+    ok := (← checkRouteOkRecorded
+      s!"{label}: the count-bounded route returns .ok () after contained failures"
+      runA.routeOutcome? runA.outerError?) && ok
+    let failuresCountOk ← checkEq
+      s!"{label}: onBodyFailure receives one entry per contained failure" 2 runA.failures.size
+    let failuresPayloadOk :=
+      match runA.failures[0]?, runA.failures[1]? with
+      | some first, some second =>
+          sameError containHandlerError first && sameError r8StreamError second
+      | _, _ => false
+    ok := failuresCountOk && ok
+    ok := (← checkThat
+      s!"{label}: onBodyFailure receives the exact handler error then the exact stream error"
+      s!"observed {describeErrors runA.failures}" failuresPayloadOk) && ok
+    match runA.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the throwing, stream-failure and control connections complete"
+          s!"the client failed: {errorTag error}"
+        ok := false
+    | .ok (throwWire, controlWire1, streamWire, controlWire2) => do
+        ok := (← checkEqBytes
+          s!"{label}: the throwing handler connection closes with zero response bytes"
+          ByteArray.empty throwWire) && ok
+        ok := (← checkWireResponse
+          s!"{label} control after the throwing handler" controlWire1
+          200 r8ControlBody (some false)) && ok
+        match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) streamWire with
+        | .error error => do
+            reportFailure s!"{label}: the failing producer leaves its committed head prefix"
+              (reprStr error)
+            ok := false
+        | .ok (head, rest) => do
+            ok := (← checkEq
+              s!"{label}: the failing producer committed the plan head status"
+              200 head.status.code) && ok
+            ok := (← checkEqBytes
+              s!"{label}: the failing producer leaves only its first piece chunk after the head"
+              ("7\r\npartial\r\n".toUTF8) rest) && ok
+            ok := (← checkThat
+              s!"{label}: the failing stream is not a complete response"
+              "a complete response parsed for the failing stream"
+              (match parseWireResponse streamWire with
+               | .ok _ => false
+               | .error _ => true)) && ok
+        ok := (← checkWireResponse
+          s!"{label} control after the failing producer" controlWire2
+          200 r8ControlBody (some false)) && ok
+    -- A throwing onBodyFailure becomes the route's typed failure.
+    let callbackSeen ← Std.Mutex.new (#[] : Array IO.Error)
+    let onFailureB : IO.Error → IO Unit := fun error => do
+      mutexPush callbackSeen error
+      throw containCallbackError
+    let runB ← withStreamingSinkRoute 1 (sinkContainHandler controlResponse)
+      (fun port => singleCloseResponseClient port r8ThrowTarget)
+      (onBodyFailure? := some onFailureB)
+    ok := (← checkRouteFailed
+      s!"{label}: a throwing onBodyFailure becomes the route's exact failed callback error"
+      containCallbackError runB.routeOutcome? runB.outerError?) && ok
+    let callbackRegister ← mutexRead callbackSeen
+    ok := (← checkOneFailure
+      s!"{label}: the throwing callback register shows the exact handler error once"
+      containHandlerError callbackRegister) && ok
+    match runB.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the callback-error connection closes with zero response bytes"
+          s!"the client failed: {errorTag error}"
+        ok := false
+    | .ok wire =>
+        ok := (← checkEqBytes
+          s!"{label}: the callback-error connection closes with zero response bytes"
+          ByteArray.empty wire) && ok
+    -- A throwing onAccepted? becomes the route's typed failure with no contained callback.
+    let runC ← withStreamingSinkRoute 1 (sinkCountHandler (← IO.mkRef (0 : Nat)) controlResponse)
+      (fun port => withClient port fun client => do
+        let _ : Except IO.Error Unit ← try
+            LeanIn.Net.Tcp.send client (h1CloseRequest r8ControlTarget)
+            pure (.ok ())
+          catch error => pure (.error error)
+        readToEndBestEffort client ByteArray.empty)
+      (observe? := some (fun _ => throw containObserveError))
+    ok := (← checkRouteFailed
+      s!"{label}: a throwing onAccepted? observation becomes the route's exact failed error"
+      containObserveError runC.routeOutcome? runC.outerError?) && ok
+    ok := (← checkNoFailures
+      s!"{label}: a throwing onAccepted? observation does not invoke the contained onBodyFailure"
+      runC.failures) && ok
+    match runC.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the observe-error connection closes with zero response bytes"
+          s!"the client failed: {errorTag error}"
+        ok := false
+    | .ok wire =>
+        ok := (← checkEqBytes
+          s!"{label}: the observe-error connection closes with zero response bytes"
+          ByteArray.empty wire) && ok
+    pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (errorTag (error : IO.Error))
+    pure false
+
+def r8StopTarget : String := "/h1-single-pinned-sink/r8/stop-drain"
+
+structure SinkStopRecord where
+  producerStarted : Bool := false
+  producerProceeded : Bool := false
+  endStatus? : Option ResponseSinkStatus := none
+
+def runSinkStopDrain : IO Bool := do
+  let label := "R8 streaming-sink-route stop-drain"
+  let head : StreamingResponseHead :=
+    { version := Version.http11, status := { code := 200 }, headers := #[] }
+  let releaseGate ← ChannelGate.new
+  let producerStartedGate ← Gate.new
+  let routeDoneGate ← Gate.new
+  let stopRecordRef ← IO.mkRef ({} : SinkStopRecord)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let routeOutcomeRef ← IO.mkRef
+    (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+  let routeDoneUnreleasedRef ← IO.mkRef (false : Bool)
+  let handler : PinnedResponsePlanHandler Unit := fun () _ => do
+    let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+      pinnedIO (stopRecordRef.modify fun r => { r with producerStarted := true })
+      pinnedIO producerStartedGate.release
+      ChannelGate.waitPinned releaseGate
+      pinnedIO (stopRecordRef.modify fun r => { r with producerProceeded := true })
+      let ended ← ResponseSink.end sink
+      pinnedIO (stopRecordRef.modify fun r => { r with endStatus? := some ended })
+    pure (.streaming head { trailers := #[], produce := producer })
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        let result ← LeanIn.Runtime.withCarrierLoop fun loop =>
+          serveH1SinglePinnedStreamingSink loop executor () (LeanIn.Runtime.loopback 0) handler
+            (count? := some 1)
+            (announce := fun address _ => Announce.publish announce address)
+            (onBodyFailure := fun error => mutexPush failures error)
+        routeOutcomeRef.set (some result)
+        routeDoneUnreleasedRef.set (!(← ChannelGate.isSet releaseGate))
+        routeDoneGate.release
+      catch error =>
+        routeDoneGate.release
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      reportFailure s!"{label}: the route publishes its loopback address"
+        (describeErrorText error)
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure false
+  | .ok address => do
+      let mut ok := true
+      ok := (← checkAnnouncedLoopback
+        s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        (some address)) && ok
+      let port := portOfAddress address
+      let controller : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+          producerStartedGate.wait
+          executor.stop
+          routeDoneGate.wait
+          releaseGate.release)
+        _root_.Task.Priority.dedicated
+      let clientResult : Except IO.Error ByteArray ←
+        LeanIn.Runtime.withCarrierLoop fun loop => do
+          let executorClient ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+          let result : Except IO.Error ByteArray ← try
+              LeanIn.Runtime.runOn loop executorClient (withClient port fun client =>
+                sendCloseRequestReadAll client (h1CloseRequest r8StopTarget))
+            catch error => pure (.error error)
+          executorClient.stop
+          pure result
+      let _ ← IO.wait controller
+      let _ ← IO.wait server
+      let routeOutcome? ← routeOutcomeRef.get
+      let failuresSnapshot ← mutexRead failures
+      let stopRecord ← stopRecordRef.get
+      let routeDoneUnreleased ← routeDoneUnreleasedRef.get
+      try executor.stop catch _error => pure ()
+      LeanIn.Runtime.Io.stop
+      ok := (← checkThat
+        s!"{label}: the route completed without waiting for the gated producer"
+        "the route completed only after the producer gate was released"
+        routeDoneUnreleased) && ok
+      ok := (← checkThat
+        s!"{label}: the gated producer did not proceed"
+        "the producer proceeded past its gate during stop-drain"
+        (stopRecord.producerStarted && !stopRecord.producerProceeded)) && ok
+      ok := (← checkRouteOkRecorded
+        s!"{label}: the route returns .ok () after stop-drain"
+        routeOutcome?) && ok
+      ok := (← checkOneFailure
+        s!"{label}: onBodyFailure receives the exact closed-settlement error once"
+        (IO.userError LeanIn.Runtime.pinnedClosedMessage) failuresSnapshot) && ok
+      match clientResult with
+      | .error error => do
+          reportFailure s!"{label}: the stop-drain client reads the committed head to its end"
+            s!"the client failed: {errorTag error}"
+          ok := false
+      | .ok wire => do
+          ok := (← checkEqBytes
+            s!"{label}: the stop-drain client observes the exact chunked-200 head with no body bytes or terminal chunk"
+            stopDrainExpectedWire wire) && ok
+      pure ok
+
+def runStreamingSinkRouteRow : IO Bool := do
+  let affinityOk ← runSinkOwnerLaneAffinity
+  let refusalsOk ← runSinkTypedRefusals
+  let containmentOk ← runSinkContainment
+  let stopDrainOk ← runSinkStopDrain
+  pure (affinityOk && refusalsOk && containmentOk && stopDrainOk)
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -2638,9 +3274,12 @@ def main : IO UInt32 := do
   let r6 ← runSafe "R6 controls-count-announce-observe-readcontrols"
     runControlsCountAnnounceObserveReadControls
   let r7 ← runSafe "R7 typed-refusals-and-stop-drain" runTypedRefusalsAndStopDrain
+  let r8 ← runSafe
+    "R8 streaming-sink-route-owner-lane-refusals-containment-stop-drain"
+    runStreamingSinkRouteRow
   let passes ← passCountRef.get
   let failures ← failCountRef.get
-  let ok := r1 && r2 && r3 && r4 && r5 && r6 && r7 && failures == 0
+  let ok := r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && failures == 0
   IO.println s!"H1 single-acceptor pinned streaming contract: {passes} PASS, {failures} FAIL"
   if ok then do
     IO.println "H1 single-acceptor pinned streaming contract: all assertions passed"

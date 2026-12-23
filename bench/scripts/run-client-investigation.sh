@@ -31,7 +31,10 @@
 # and launches that binary directly (valgrind wraps the binary in profile mode, so the spawned
 # PID is the callgrind_control target). The cache is generated/updated from the driver template
 # and repository toolchain, with the adapter package required by path and its already-
-# materialized packages copied under the scratch `.lake/packages`; the cache is reused across
+# materialized packages copied under the scratch `.lake/packages`; the generated LeanIn scratch
+# manifest carries the pinned adapter manifest's inherited `«leanin-core»` entry when that pin
+# declares it (and the copied leanin checkout is checked for leanin-core), while the std scratch
+# manifest has no such entry; the cache is reused across
 # invocations and removing that directory forces a clean native rebuild. The default remains
 # `lake env lean --run` (interpreted), and every meta/row/summary records `execution=` so
 # native and interpreted evidence are distinct.
@@ -176,8 +179,10 @@ common:
   --handshake defaults to cold for workload handshake, otherwise none.
   --native builds and runs a native scratch Lake executable under the untracked cache
   bench/results/client-investigation/native-build/<leanin|std>/ (source copied/checked each run;
-  remove the cache directory for a clean native rebuild); the default is interpreted
-  `lake env lean --run`. All meta/row/summary outputs carry execution=interpreted|native.
+  the LeanIn scratch manifest carries the pinned adapter manifest's inherited `«leanin-core»`
+  entry when declared; remove the cache directory for a clean native rebuild); the default is
+  interpreted `lake env lean --run`. All meta/row/summary outputs carry
+  execution=interpreted|native.
   -h, --help prints this usage and exits 0 without building or starting a peer.
 
 host gate note:
@@ -728,6 +733,8 @@ row_keys=(client mode execution protocol workload arm runtime workers declared_w
   h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns
   source_open_calls source_next_calls source_open_ns source_next_ns)
 
+leanin_tail_keys=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+
 meter_keys=(client mode protocol workload arm workers ready parked carriers fired busy_ns busy_s poll_count)
 
 validate_cinv_row() {
@@ -746,15 +753,19 @@ validate_cinv_row() {
     printf 'row invalid: leading, trailing or repeated whitespace\n' >&2
     return 1
   fi
-  local expected_tokens=$((1 + ${#row_keys[@]}))
+  local -a keys=("${row_keys[@]}")
+  if [ "$exp_client" = "leanin" ]; then
+    keys+=("${leanin_tail_keys[@]}")
+  fi
+  local expected_tokens=$((1 + ${#keys[@]}))
   if [ "${#tokens[@]}" -ne "$expected_tokens" ]; then
     printf 'row invalid: expected %s tokens, got %s\n' "$expected_tokens" "${#tokens[@]}" >&2
     return 1
   fi
   declare -A vals=()
   local idx key token
-  for ((idx = 0; idx < ${#row_keys[@]}; idx++)); do
-    key="${row_keys[$idx]}"
+  for ((idx = 0; idx < ${#keys[@]}; idx++)); do
+    key="${keys[$idx]}"
     token="${tokens[$((idx + 1))]}"
     if [[ $token != "$key="* ]]; then
       printf 'row invalid: position %s expected %s=<value>, got %s\n' "$((idx + 2))" "$key" "$token" >&2
@@ -825,6 +836,32 @@ validate_cinv_row() {
       return 1
     fi
   done
+  if [ "$exp_client" = "leanin" ]; then
+    if ! [[ ${vals[total_wall_s]} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+      printf 'row invalid: total_wall_s is not a three-decimal number: %s\n' \
+        "${vals[total_wall_s]}" >&2
+      return 1
+    fi
+    if ! [[ ${vals[max_ns]} =~ ^[0-9]+$ ]]; then
+      printf 'row invalid: max_ns is not an unsigned integer: %s\n' "${vals[max_ns]}" >&2
+      return 1
+    fi
+    for field in sampler_buckets task_count; do
+      if ! [[ ${vals[$field]} =~ ^[1-9][0-9]*$ ]]; then
+        printf 'row invalid: %s is not a positive integer: %s\n' "$field" "${vals[$field]}" >&2
+        return 1
+      fi
+    done
+    if [ "${vals[sampler_kind]}" != "bounded-log-histogram" ]; then
+      printf 'row invalid: sampler_kind=%s expected bounded-log-histogram\n' \
+        "${vals[sampler_kind]}" >&2
+      return 1
+    fi
+    if ! [[ ${vals[lane_loops]} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]]; then
+      printf 'row invalid: lane_loops is malformed: %s\n' "${vals[lane_loops]}" >&2
+      return 1
+    fi
+  fi
   if [ "${vals[completed]}" -le 0 ]; then
     printf 'row invalid: completed must be > 0: %s\n' "${vals[completed]}" >&2
     return 1
@@ -1202,7 +1239,7 @@ git_dirty_tracked() {
 }
 
 ensure_cached_dep() {
-  local label="$1" src="$2" dst="$3" want_rev="$4"
+  local label="$1" src="$2" dst="$3" want_rev="$4" required_subpath="${5:-}"
   [ -d "$src" ] ||
     fail "missing materialized dependency $label at $src for native build (expected manifest rev $want_rev)"
   local src_head
@@ -1220,6 +1257,9 @@ ensure_cached_dep() {
   fi
   if [ "$src_status" -ne 0 ]; then
     fail "materialized dependency $label at $src has modified tracked files (expected clean source at manifest rev $want_rev)"
+  fi
+  if [ -n "$required_subpath" ] && [ ! -f "$src/$required_subpath" ]; then
+    fail "materialized dependency $label at $src is missing $required_subpath (expected package files at manifest rev $want_rev)"
   fi
   if [ -d "$dst" ]; then
     local cached_head cached_status
@@ -1253,6 +1293,9 @@ ensure_cached_dep() {
   fi
   if [ "$final_status" -ne 0 ]; then
     fail "cached dependency $label at $dst has modified tracked files after refresh (expected clean at manifest rev $want_rev)"
+  fi
+  if [ -n "$required_subpath" ] && [ ! -f "$dst/$required_subpath" ]; then
+    fail "cached dependency $label at $dst is missing $required_subpath (expected package files at manifest rev $want_rev)"
   fi
 }
 
@@ -1354,6 +1397,8 @@ prepare_native_driver() {
   local pkg_manifest=""
   local adapter_path="" adapter_name="" adapter_pkg="" sc_tls_rev="" sc_tls_irev=""
   local leanin_rev="" leanin_irev=""
+  local leanin_core_dir="" leanin_core_config="" leanin_core_required=""
+  local leanin_core_rel="" leanin_core_entry=""
   if [ "$pkg" = "leanin" ]; then
     adapter_path="../../../../../packages/transport-leanin"
     adapter_name="transport-leanin"
@@ -1365,8 +1410,32 @@ prepare_native_driver() {
     leanin_irev="$(manifest_field "$pkg_manifest" leanin inputRev)"
     [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] && [ -n "$leanin_rev" ] && [ -n "$leanin_irev" ] ||
       fail "could not read leanin/sc_tls pin revisions from $pkg_manifest"
+    leanin_core_dir="$(manifest_field "$pkg_manifest" '«leanin-core»' dir)"
+    if [ -n "$leanin_core_dir" ]; then
+      leanin_core_config="$(manifest_field "$pkg_manifest" '«leanin-core»' configFile)"
+      if [ -z "$leanin_core_config" ]; then
+        leanin_core_config="lakefile.lean"
+      fi
+      if [[ "$leanin_core_dir" == .lake/packages/leanin/* ]]; then
+        leanin_core_rel="${leanin_core_dir#.lake/packages/leanin/}"
+      fi
+      if [ -n "$leanin_core_rel" ]; then
+        leanin_core_required="$leanin_core_rel/lakefile.lean"
+      else
+        leanin_core_required="leanin-core/lakefile.lean"
+      fi
+      leanin_core_entry=",
+  {\"type\": \"path\",
+   \"scope\": \"\",
+   \"name\": \"«leanin-core»\",
+   \"manifestFile\": \"lake-manifest.json\",
+   \"inherited\": true,
+   \"dir\": \"$leanin_core_dir\",
+   \"copy\": false,
+   \"configFile\": \"$leanin_core_config\"}"
+    fi
     ensure_cached_dep leanin "packages/transport-leanin/.lake/packages/leanin" \
-      "$native_dir/.lake/packages/leanin" "$leanin_rev"
+      "$native_dir/.lake/packages/leanin" "$leanin_rev" "$leanin_core_required"
     ensure_cached_dep sc_tls "packages/transport-leanin/.lake/packages/sc_tls" \
       "$native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
   else
@@ -1435,7 +1504,7 @@ EOF
    "manifestFile": "lake-manifest.json",
    "inputRev": "$leanin_irev",
    "inherited": true,
-   "configFile": "lakefile.lean"}],
+   "configFile": "lakefile.lean"}$leanin_core_entry],
  "name": "cinv_native_leanin",
  "lakeDir": ".lake",
  "fixedToolchain": true}

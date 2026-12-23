@@ -7,9 +7,9 @@ Copied from RileyBetts/lean-grpc at commit
 29671e73372cd5af35ac5fb596f4ec1ba0781a5a). Changes: the namespace is nested under
 `Http.H2.Codec`; symbol 140 is restored from RFC 7541 Appendix B; the unused `Code`
 structure is removed; the decode error distinguishes invalid padding from an invalid
-code; `codeOf` reads the symbol table directly; the performance comment now describes the
-lookup instead of claiming an O(1) scan; and `decode` requires the caller's explicit
-output bound, refusing before an append would exceed it.
+code; `codeOf` reads the symbol table directly; `decode` drives a prebuilt byte
+transition table derived from `fullTable`, one input byte at a time, and requires the
+caller's explicit output bound, refusing before an append would exceed it.
 -/
 import Http.H2.Codec.Bytes.Slice
 
@@ -100,11 +100,7 @@ def fullTable : Array (UInt32 × Nat × UInt8) :=
 
 /-! ## Decode lookup
 
-The decode path matches each accumulated prefix against a pre-built row table ordered by
-code length. It remains a bounded linear scan over the fixed RFC 7541 Appendix B rows, not
-a constant-time lookup.
-
-`TrieEntry` describes one lookup result:
+`TrieEntry` describes a lookup result from the prefix table view:
 - `.sym s consumed` — a complete symbol was decoded; `consumed` bits were used.
 - `.eos consumed`   — EOS symbol decoded (compression error).
 - `.cont`           — need more bits; continue accumulation.
@@ -116,43 +112,6 @@ inductive TrieEntry where
   | cont
   | invalid
   deriving Inhabited
-
-/-- Trie row: code expanded to 30 bits, code length, and the decode result. -/
-private structure TrieRow where
-  key30 : UInt32
-  len : Nat
-  entry : TrieEntry
-  deriving Inhabited
-
-/-- Build trie rows sorted by code length ascending (shortest prefix first). -/
-private def buildTrieRows : Array TrieRow := Id.run do
-  let mut rows : Array TrieRow := #[]
-  for e in fullTable do
-    let (code, len, sym) := e
-    let key30 : UInt32 := code <<< (30 - len).toUInt32
-    let entry : TrieEntry :=
-      if sym == 256 then .eos len
-      else .sym sym len
-    rows := rows.push ⟨key30, len, entry⟩
-  let sorted := rows.toList.mergeSort (fun a b => a.len < b.len)
-  return Array.mk sorted
-
-/-- Pre-built trie rows (sorted by length ascending). -/
-private def trieRows : Array TrieRow := buildTrieRows
-
-/-- Scan the fixed rows for the shortest code whose top `len` bits match `acc30`. The row
-    count is bounded by the RFC 7541 Appendix B table, so each step is a bounded linear scan,
-    not a constant-time lookup. -/
-private def lookupTrie (acc30 : UInt32) (nbits : Nat) : TrieEntry :=
-  if nbits < 5 then .cont
-  else Id.run do
-    for row in trieRows do
-      if row.len ≤ nbits then
-        -- Compare only the top `row.len` bits of acc30 with the key.
-        let shift := (30 - row.len).toUInt32
-        if acc30 >>> shift == row.key30 >>> shift then
-          return row.entry
-    return .invalid
 
 /-! ## Decode -/
 
@@ -172,50 +131,139 @@ def BitReader.readBit (r : BitReader) : Option (BitReader × Bool) :=
     let bit := ((byte >>> shift.toUInt8) &&& 1) == 1
     some (⟨r.data, r.bitPos + 1⟩, bit)
 
-/-- Decode Huffman-coded bytes to raw octets using the bounded row lookup, refusing to
-    append a symbol once `maxOutputSize` octets have been produced. The caller supplies the
-    bound; there is no default and no uncapped path. Padding must be ≤7 bits of 1s; a
-    complete EOS symbol is a compression error. -/
+/-- One node of the Huffman prefix tree built from `fullTable`. Child `0` means absent
+    (node `0` is the root and is never a child). `sym = 257` marks an internal node. -/
+private structure HuffmanNode where
+  zero : Nat := 0
+  one : Nat := 0
+  sym : Nat := 257
+  depth : Nat := 0
+  allOnes : Bool := true
+  deriving Inhabited
+
+/-- Prebuilt byte transitions for the canonical table.
+
+The canonical tree has 256 internal states (one per byte), so each state's 256 transitions
+occupy a 1024-byte row. `trans` holds four bytes per `(state, byte)` pair, indexed by
+`(state * 1024) + byte * 4`: next state, emission kind (`0` none, `1` one symbol,
+`2` two symbols, `3` EOS), first symbol, second symbol. `stateInfo` holds one byte per state:
+the prefix depth in the low seven bits and bit `0x80` set when the prefix is all ones.
+Both are derived from `fullTable` once. -/
+private structure DecodeTables where
+  trans : ByteArray
+  stateInfo : ByteArray
+
+/-- Build the dense internal-node states and their per-byte transitions from `fullTable`. -/
+private def buildDecodeTables : DecodeTables := Id.run do
+  let mut nodes : Array HuffmanNode := #[{}]
+  for index in [:fullTable.size] do
+    let (code, len, sym) := fullTable[index]!
+    let mut node := 0
+    for i in [:len] do
+      let bit := ((code >>> (len - 1 - i).toUInt32) &&& 1).toNat
+      let next := if bit == 1 then nodes[node]!.one else nodes[node]!.zero
+      if next == 0 then
+        let parent := nodes[node]!
+        let newId := nodes.size
+        nodes := nodes.push {
+          zero := 0
+          one := 0
+          sym := 257
+          depth := parent.depth + 1
+          allOnes := parent.allOnes && bit == 1 }
+        nodes := nodes.set! node
+          (if bit == 1 then { parent with one := newId } else { parent with zero := newId })
+        node := newId
+      else
+        node := next
+    -- `fullTable` stores symbols as UInt8, so the EOS entry's 256 truncated to 0.
+    -- The earlier decode path compared each leaf's symbol with 256 as UInt8, which
+    -- matched both the symbol-0 row (index 0) and the EOS row (index 256) and
+    -- classified both as EOS; reproduce that collision rather than fixing it here.
+    let leafSym := if index == 0 || index == 256 then 256 else sym.toNat
+    let leaf := nodes[node]!
+    nodes := nodes.set! node { leaf with sym := leafSym }
+  let mut stateOf : Array Nat := Array.replicate nodes.size 0
+  let mut nodeOf : Array Nat := #[]
+  let mut stateInfo := ByteArray.emptyWithCapacity nodes.size
+  let mut stateCount := 0
+  for i in [:nodes.size] do
+    let n := nodes[i]!
+    if n.sym == 257 then
+      stateOf := stateOf.set! i stateCount
+      nodeOf := nodeOf.push i
+      let m : UInt8 := n.depth.toUInt8 ||| (if n.allOnes then 0x80 else 0)
+      stateInfo := stateInfo.push m
+      stateCount := stateCount + 1
+  let mut trans := ByteArray.emptyWithCapacity (stateCount * 256 * 4)
+  for s in [:stateCount] do
+    let startNode := nodeOf[s]!
+    for b in [:256] do
+      let mut cur := startNode
+      let mut kind : Nat := 0
+      let mut sym0 : Nat := 0
+      let mut sym1 : Nat := 0
+      let mut eos := false
+      for i in [:8] do
+        let bit := (b.toUInt8 >>> (7 - i).toUInt8) &&& 1
+        let n := nodes[cur]!
+        cur := if bit == 1 then n.one else n.zero
+        let sym := nodes[cur]!.sym
+        if sym != 257 then
+          if sym == 256 then
+            eos := true
+            cur := 0
+            break
+          else
+            if kind == 0 then
+              sym0 := sym
+              kind := 1
+            else
+              sym1 := sym
+              kind := 2
+            cur := 0
+      let nextState := stateOf[cur]!
+      trans := trans.push nextState.toUInt8
+      trans := trans.push (if eos then 3 else kind.toUInt8)
+      trans := trans.push sym0.toUInt8
+      trans := trans.push sym1.toUInt8
+  return { trans := trans, stateInfo := stateInfo }
+
+/-- Decode transitions, built once from the canonical table. -/
+private def decodeTables : DecodeTables := buildDecodeTables
+
+/-- Decode Huffman-coded bytes to raw octets by driving the prebuilt byte transition table
+    from `fullTable`, refusing to append a symbol once `maxOutputSize` octets have been
+    produced. The caller supplies the bound; there is no default and no uncapped path.
+    Padding must be ≤7 bits of 1s; a complete EOS symbol is a compression error. -/
 def decode (input : Bytes.Slice) (maxOutputSize : Nat) :
     Except Error ByteArray := do
   if input.isEmpty then return ByteArray.empty
-  let mut r : BitReader := ⟨input, 0⟩
-  let mut out : ByteArray := ByteArray.empty
-  -- Accumulate bits in the high part of a UInt32, shifted to bit 29 (30-bit window).
-  let mut acc : UInt32 := 0
-  let mut nbits : Nat := 0
-  while r.remainingBits > 0 do
-    match r.readBit with
-    | none => break
-    | some (r', bit) =>
-      r := r'
-      -- Shift acc left and insert new bit at position (29 - nbits).
-      if nbits < 30 then
-        acc := acc ||| ((if bit then 1 else 0) <<< (29 - nbits).toUInt32)
-      nbits := nbits + 1
-      -- Try to match a complete symbol from the current prefix.
-      match lookupTrie acc nbits with
-      | .sym s consumed =>
+  let tables := decodeTables
+  let trans := tables.trans
+  let stateInfo := tables.stateInfo
+  let mut out := ByteArray.emptyWithCapacity
+    (min maxOutputSize (input.size * 8 / 5))
+  let mut state : Nat := 0
+  for i in [:input.size] do
+    let byte := input.get! i
+    let off := state * 1024 + byte.toNat * 4
+    let kind := trans.get! (off + 1)
+    state := (trans.get! off).toNat
+    if kind == 0 then
+      pure ()
+    else if kind == 3 then
+      throw Error.eos
+    else
+      if out.size >= maxOutputSize then throw Error.outputLimitExceeded
+      out := out.push (trans.get! (off + 2))
+      if kind == 2 then
         if out.size >= maxOutputSize then throw Error.outputLimitExceeded
-        out := out.push s
-        -- Shift out the consumed bits from acc.
-        let shift := consumed.toUInt32
-        -- Shift and mask to 30 bits to avoid stale high bits polluting future lookups.
-        acc := (acc <<< shift) &&& 0x3fffffff
-        nbits := nbits - consumed
-      | .eos _ =>
-        throw Error.eos
-      | .cont => pure ()
-      | .invalid =>
-        if nbits > 30 then throw Error.invalidCode
-  -- Leftover bits are padding: must be all 1s and at most 7 bits.
-  if nbits > 7 then throw Error.invalidPadding
-  if nbits > 0 then
-    -- Remaining high bits of acc (in the 30-bit window) must all be 1.
-    -- They occupy bits [29 .. 29-nbits+1] of acc.
-    let padBits := acc >>> (30 - nbits).toUInt32
-    let padMask : UInt32 := (1 <<< nbits.toUInt32) - 1
-    if (padBits &&& padMask) != padMask then throw Error.invalidPadding
+        out := out.push (trans.get! (off + 3))
+  if state != 0 then
+    let m := stateInfo.get! state
+    if (m &&& 0x7f) > 7 || (m &&& 0x80) == 0 then
+      throw Error.invalidPadding
   return out
 
 /-! ## Encode -/

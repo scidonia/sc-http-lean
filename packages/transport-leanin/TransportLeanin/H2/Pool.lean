@@ -43,8 +43,9 @@
     becomes `StreamFailure.cancelled`, `Error.protocolFailed .deadlineExpired` becomes
     `StreamFailure.deadline`, and every other adapter error (carrier transport, connection, HTTP/2
     protocol, HPACK, or request-framing refusal under the carrier's failure table) becomes
-    `StreamFailure.transport error`. `Http.Response` has no trailer field, so a result's
-    `trailers` are not represented in the assembled response;
+    `StreamFailure.transport error`. This std pool path leaves the assembled response's defaulted
+    `trailers` field empty; the client facade's `.streaming` path preserves a result's
+    `trailers`;
   * `cancel` and `deadline` forward to `Connection.cancel` and `Connection.deadline`; a typed
     failure from that signal is thrown as an `IO.Error` naming the operation and the adapter error,
     because the session handle's signal operations carry no typed failure channel;
@@ -110,8 +111,9 @@ open Http
 
 /-! ## Result and failure adaptation -/
 
-/-- Assemble the whole response the session handle reports from a completed HTTP/2 result.
-`Http.Response` has no trailer field, so `result.trailers` are not represented. -/
+/-- Assemble the whole response the session handle reports from a completed HTTP/2 result. This
+std pool path leaves the response's defaulted `trailers` field empty; the client facade's
+`.streaming` path preserves `result.trailers`. -/
 private def resultToResponse (result : Http.H2.Result) : Response :=
   { version := { major := 2, minor := none }
     status := result.status

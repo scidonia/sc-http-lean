@@ -107,43 +107,40 @@ private def parseFindByteFrom (bytes : ByteArray) (target : UInt8) (i : Nat) (re
     else
       parseFindByteFrom bytes target (i + 1) r
 
-private def parseFindByteInRange (bytes : ByteArray) (target : UInt8) (start stop : Nat) :
-    Option Nat :=
-  parseFindByteFrom bytes target start (stop - start)
+/-- A successful byte scan returns an index inside `[i, i + remaining)`. -/
+private theorem parseFindByteFrom_some_bounds (bytes : ByteArray) (target : UInt8) :
+    ∀ (i remaining j : Nat),
+      parseFindByteFrom bytes target i remaining = some j →
+      i ≤ j ∧ j < i + remaining := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+      intro j h
+      simp [parseFindByteFrom] at h
+  | succ r ih =>
+      intro j h
+      unfold parseFindByteFrom at h
+      by_cases hit : (bytes.get! i == target) = true
+      · simp only [hit, ite_true, Option.some.injEq] at h
+        subst h
+        constructor <;> omega
+      · simp only [hit, Bool.false_eq_true, ite_false] at h
+        have hb := ih (i + 1) j h
+        omega
 
-/-- Whether any octet in `[start, stop)` is outside ASCII (`≥ 0x80`). A line of ASCII octets is
-valid UTF-8; a line carrying a higher octet takes the UTF-8 decoding path. -/
-private def parseHasNonAsciiFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Bool :=
-  match remaining with
-  | 0 => false
-  | r + 1 =>
-    if 128 ≤ (bytes.get! i).toNat then true
-    else parseHasNonAsciiFrom bytes (i + 1) r
+/-- Whether an octet is outside ASCII (`≥ 0x80`). A line of ASCII octets is valid UTF-8; a line
+carrying a higher octet takes the UTF-8 decoding path. -/
+private def parseIsNonAsciiByte (b : UInt8) : Bool :=
+  if 128 ≤ b.toNat then true else false
 
-private def parseHasNonAsciiInRange (bytes : ByteArray) (start stop : Nat) : Bool :=
-  parseHasNonAsciiFrom bytes start (stop - start)
+private theorem parseIsNonAsciiByte_eq_false (b : UInt8) :
+    parseIsNonAsciiByte b = false ↔ b.toNat < 128 := by
+  unfold parseIsNonAsciiByte
+  split <;> simp_all <;> omega
 
 /-- Optional whitespace at a field value's edge: SP or HTAB only. -/
 private def isOptionalWhitespaceByte (b : UInt8) : Bool :=
   b == 32 || b == 9
-
-/-- Advance past leading SP and HTAB in `[i, i + remaining)`. -/
-private def parseTrimLeftFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Nat :=
-  match remaining with
-  | 0 => i
-  | r + 1 =>
-    if isOptionalWhitespaceByte (bytes.get! i) then
-      parseTrimLeftFrom bytes (i + 1) r
-    else i
-
-/-- Retreat from `stop` over trailing SP and HTAB, taking at most `remaining` steps. -/
-private def parseTrimRightFrom (bytes : ByteArray) (stop : Nat) (remaining : Nat) : Nat :=
-  match remaining with
-  | 0 => stop
-  | r + 1 =>
-    if isOptionalWhitespaceByte (bytes.get! (stop - 1)) then
-      parseTrimRightFrom bytes (stop - 1) r
-    else stop
 
 /-- The characters of `[start, start + remaining)` in order, built by walking the range from its
 last octet backward and consing each character onto the accumulator, so the recursion is
@@ -158,6 +155,132 @@ private def parseCharsFromBytesAux (bytes : ByteArray) (start : Nat) (remaining 
 
 private def parseCharsFromBytes (bytes : ByteArray) (start stop : Nat) : List Char :=
   parseCharsFromBytesAux bytes start (stop - start) []
+
+private theorem charOfNat_toNat_of_valid (n : Nat) (h : n.isValidChar) :
+    (Char.ofNat n).toNat = n := by
+  rw [Char.ofNat]
+  rw [dite_eq_left h]
+  simp [Char.ofNatAux]
+
+private theorem charOfNat_byte_toNat (b : UInt8) :
+    (Char.ofNat b.toNat).toNat = b.toNat := by
+  apply charOfNat_toNat_of_valid
+  unfold Nat.isValidChar
+  have hb : b.toNat < 256 := b.toNat_lt
+  omega
+
+private theorem charEqOfNat (b : UInt8) (lit : Char) :
+    (Char.ofNat b.toNat == lit) = (b.toNat == lit.toNat) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [beq_iff_eq]
+  constructor
+  · intro h; rw [← charOfNat_byte_toNat b, h]
+  · intro h; apply Char.toNat_inj.mp; rw [charOfNat_byte_toNat b]; exact h
+
+private theorem asciiChar_encode (n : Nat) (h : n < 128) :
+    String.utf8EncodeChar (Char.ofNat n) = [UInt8.ofNat n] := by
+  unfold String.utf8EncodeChar
+  have hval : (Char.ofNat n).val.toNat = n := charOfNat_toNat_of_valid n (by
+    unfold Nat.isValidChar; omega)
+  rw [hval]
+  simp [show n ≤ 127 by omega]
+
+private theorem asciiByte_encode (b : UInt8) (h : b.toNat < 128) :
+    String.utf8EncodeChar (Char.ofNat b.toNat) = [b] := by
+  rw [asciiChar_encode b.toNat h, UInt8.ofNat_toNat]
+
+private theorem get!_of_inBounds (bytes : ByteArray) (i : Nat) (h : i < bytes.size) :
+    bytes.get! i = bytes[i] := by
+  cases bytes with
+  | mk data =>
+    simp only [ByteArray.get!]
+    have hd : i < data.size := by
+      change i < (ByteArray.mk data).size at h
+      exact h
+    rw [getElem!_pos data i hd]
+    rfl
+
+/-- An ASCII range's octets are exactly the UTF-8 encoding of the one-character-per-octet list
+built from them. The proof only names that list; the runtime construction uses
+`String.ofByteArray`. -/
+private theorem parseCharsFromBytesAux_utf8Encode (bytes : ByteArray) (start : Nat) :
+    ∀ (remaining : Nat) (acc : List Char),
+      start + remaining ≤ bytes.size →
+      (∀ j, start ≤ j → j < start + remaining → (bytes.get! j).toNat < 128) →
+      (parseCharsFromBytesAux bytes start remaining acc).utf8Encode =
+        bytes.extract start (start + remaining) ++ acc.utf8Encode := by
+  intro remaining
+  induction remaining with
+  | zero =>
+    intro acc _ _
+    simp [parseCharsFromBytesAux]
+  | succ r ih =>
+    intro acc hbound hAscii
+    unfold parseCharsFromBytesAux
+    have hboundr : start + r ≤ bytes.size := by omega
+    have hAsciir : ∀ j, start ≤ j → j < start + r → (bytes.get! j).toNat < 128 := by
+      intro j hj hjlt; exact hAscii j hj (by omega)
+    have hlast := hAscii (start + r) (by omega) (by omega)
+    let b := bytes.get! (start + r)
+    have hpos : start + r < bytes.size := by omega
+    have hbget : b = bytes[start + r] := by
+      dsimp [b]
+      exact get!_of_inBounds bytes (start + r) hpos
+    have hrec := ih (Char.ofNat b.toNat :: acc) hboundr hAsciir
+    rw [hrec]
+    have hcons : (Char.ofNat b.toNat :: acc).utf8Encode =
+        (String.utf8EncodeChar (Char.ofNat b.toNat)).toByteArray ++ acc.utf8Encode := by
+      rw [List.utf8Encode_cons]
+      simp [List.utf8Encode_singleton]
+    rw [hcons]
+    have henc : (String.utf8EncodeChar (Char.ofNat b.toNat)).toByteArray =
+        [bytes[start + r]].toByteArray := by
+      rw [asciiByte_encode b hlast, hbget]
+    rw [henc]
+    rw [← ByteArray.append_assoc]
+    rw [ByteArray.extract_eq_extract_append_extract (a := bytes) (i := start)
+      (k := start + (r + 1)) (start + r) (by omega) (by omega)]
+    rw [show start + (r + 1) = start + r + 1 by omega]
+    rw [ByteArray.extract_add_one hpos]
+
+private theorem parseAsciiRange_eq_utf8Encode (bytes : ByteArray) (start stop : Nat)
+    (hstop : stop ≤ bytes.size)
+    (hAscii : ∀ j, start ≤ j → j < stop → (bytes.get! j).toNat < 128) :
+    bytes.extract start stop = (parseCharsFromBytes bytes start stop).utf8Encode := by
+  by_cases hle : start ≤ stop
+  · unfold parseCharsFromBytes
+    rw [parseCharsFromBytesAux_utf8Encode bytes start (stop - start) [] (by omega) (by
+      intro j hj hjlt
+      exact hAscii j hj (by omega))]
+    rw [show start + (stop - start) = stop by omega]
+    simp
+  · have hrem : stop - start = 0 := by omega
+    unfold parseCharsFromBytes
+    rw [hrem]
+    simp only [parseCharsFromBytesAux, List.utf8Encode_nil]
+    rw [ByteArray.extract_eq_empty_iff]
+    exact Nat.le_trans (Nat.min_le_left _ _) (by omega)
+
+/-- A validated ASCII range is valid UTF-8, so `String.ofByteArray` is total on it without a
+runtime validation pass. -/
+private theorem parseAsciiRange_isValidUTF8 (bytes : ByteArray) (start stop : Nat)
+    (hstop : stop ≤ bytes.size)
+    (hAscii : ∀ j, start ≤ j → j < stop → (bytes.get! j).toNat < 128) :
+    (bytes.extract start stop).IsValidUTF8 :=
+  ByteArray.IsValidUTF8.intro (parseCharsFromBytes bytes start stop)
+    (parseAsciiRange_eq_utf8Encode bytes start stop hstop hAscii)
+
+/-- Constructing a string from a validated ASCII range equals the one-character-per-octet list,
+so character-list validity proofs carry over to the byte-constructed string. -/
+private theorem parseAsciiRange_string (bytes : ByteArray) (start stop : Nat)
+    (hstop : stop ≤ bytes.size)
+    (hAscii : ∀ j, start ≤ j → j < stop → (bytes.get! j).toNat < 128) :
+    String.ofByteArray (bytes.extract start stop)
+        (parseAsciiRange_isValidUTF8 bytes start stop hstop hAscii) =
+      String.ofList (parseCharsFromBytes bytes start stop) := by
+  apply String.toByteArray_inj.mp
+  simp only [String.toByteArray_ofList]
+  exact parseAsciiRange_eq_utf8Encode bytes start stop hstop hAscii
 
 /-- The octets of `[start, stop)` as the one-character-per-octet carrier `Header.value` stores:
 each octet becomes the character of the same code point. No UTF-8 decoding happens, so a raw
@@ -220,48 +343,21 @@ private def isH1VersionToken (token : String) : Bool :=
 
 /-- Whether a byte is an ASCII hexadecimal digit, the only digit a percent escape may carry. -/
 private def parseIsAsciiHexDigitByte (b : UInt8) : Bool :=
-  isAsciiHexDigit (Char.ofNat b.toNat)
+  let n := b.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 70) || (97 ≤ n && n ≤ 102)
 
 /-- An RFC 3986 `pchar` tested on one octet. -/
 private def parseIsPcharByte (b : UInt8) : Bool :=
-  isPcharChar (Char.ofNat b.toNat)
+  let n := b.toNat
+  (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122) || (48 ≤ n && n ≤ 57)
+    || n == 45 || n == 46 || n == 95 || n == 126
+    || n == 33 || n == 36 || n == 38 || n == 39 || n == 40 || n == 41
+    || n == 42 || n == 43 || n == 44 || n == 59 || n == 61 || n == 58 || n == 64
 
 /-- An ASCII decimal digit octet. -/
 private def parseIsAsciiDecimalByte (b : UInt8) : Bool :=
   let n := b.toNat
   48 ≤ n && n ≤ 57
-
-/-- Whether the octets after the leading `/` are the rest of an origin-form target: `pchar` or
-`/`, plus `?`, and a `%` that begins exactly two hexadecimal digits. -/
-private def parseIsTargetTailBytesFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Bool :=
-  match remaining with
-  | 0 => true
-  | r + 1 =>
-    let b := bytes.get! i
-    if b == 37 then
-      match r with
-      | 0 => false
-      | r1 + 1 =>
-        match r1 with
-        | 0 => false
-        | r2 + 1 =>
-          if parseIsAsciiHexDigitByte (bytes.get! (i + 1)) then
-            if parseIsAsciiHexDigitByte (bytes.get! (i + 2)) then
-              parseIsTargetTailBytesFrom bytes (i + 3) r2
-            else false
-          else false
-    else if parseIsPcharByte b || b == 47 || b == 63 then
-      parseIsTargetTailBytesFrom bytes (i + 1) r
-    else false
-
-/-- Whether `[start, stop)` is an origin-form target: a slash-led path with an optional query,
-reported without decoding or normalizing. -/
-private def parseIsOriginFormTargetRange (bytes : ByteArray) (start stop : Nat) : Bool :=
-  if start < stop then
-    if bytes.get! start == 47 then
-      parseIsTargetTailBytesFrom bytes (start + 1) (stop - start - 1)
-    else false
-  else false
 
 /-- The index of the first CRLFCRLF whose four octets all lie inside the first `limit` input
 octets. The scan walks indices only, so a large input is never copied to bound the head; a
@@ -276,10 +372,62 @@ private def parseFindHeadEndFrom (input : ByteArray) (i : Nat) (remaining : Nat)
     else
       parseFindHeadEndFrom input (i + 1) r
 
+private theorem parseFindHeadEndFrom_some_bounds (input : ByteArray) :
+    ∀ (i remaining j : Nat),
+      parseFindHeadEndFrom input i remaining = some j →
+      i ≤ j ∧ j < i + remaining := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro j h
+    simp [parseFindHeadEndFrom] at h
+  | succ r ih =>
+    intro j h
+    unfold parseFindHeadEndFrom at h
+    by_cases hit :
+        (input.get! i == 13 && input.get! (i + 1) == 10 &&
+          input.get! (i + 2) == 13 && input.get! (i + 3) == 10) = true
+    · simp only [hit, ite_true, Option.some.injEq] at h
+      subst h
+      omega
+    · simp only [hit, Bool.false_eq_true, ite_false] at h
+      have := ih (i + 1) j h
+      omega
+
 private def findHeadEndWithin (input : ByteArray) (limit : Nat) : Option Nat :=
   let bound := min input.size limit
   if bound < 4 then none
   else parseFindHeadEndFrom input 0 (bound - 3)
+
+private theorem findHeadEndWithin_some_bound (input : ByteArray) (limit idx : Nat)
+    (h : findHeadEndWithin input limit = some idx) : idx + 4 ≤ input.size := by
+  unfold findHeadEndWithin at h
+  by_cases hsmall : min input.size limit < 4
+  · simp only [hsmall, ite_true] at h
+    cases h
+  · simp only [hsmall, ite_false] at h
+    have hb := parseFindHeadEndFrom_some_bounds input 0 (min input.size limit - 3) idx h
+    have hmin : min input.size limit ≤ input.size := Nat.min_le_left _ _
+    omega
+
+private theorem parseFindByteFrom_some_hit (bytes : ByteArray) (target : UInt8) :
+    ∀ (i remaining j : Nat),
+      parseFindByteFrom bytes target i remaining = some j →
+      bytes.get! j == target := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro j h
+    simp [parseFindByteFrom] at h
+  | succ r ih =>
+    intro j h
+    unfold parseFindByteFrom at h
+    by_cases hit : (bytes.get! i == target) = true
+    · simp only [hit, ite_true, Option.some.injEq] at h
+      subst h
+      exact hit
+    · simp only [hit, Bool.false_eq_true, ite_false] at h
+      exact ih (i + 1) j h
 
 /-- Whether a line feed in `[0, stop)` is not immediately preceded by a carriage return. -/
 private def parseHasBareLfFrom (input : ByteArray) (i : Nat) (remaining : Nat) : Bool :=
@@ -291,6 +439,35 @@ private def parseHasBareLfFrom (input : ByteArray) (i : Nat) (remaining : Nat) :
 
 private def parseHasBareLfSlice (input : ByteArray) (stop : Nat) : Bool :=
   parseHasBareLfFrom input 0 stop
+
+private theorem parseHasBareLfFrom_false_no_bare (input : ByteArray) :
+    ∀ (i remaining j : Nat),
+      parseHasBareLfFrom input i remaining = false →
+      i ≤ j → j < i + remaining → input.get! j == 10 → 0 < j := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro j _ _ hlt _
+    omega
+  | succ r ih =>
+    intro j h hj hjlt h10
+    unfold parseHasBareLfFrom at h
+    by_cases hcond :
+        (input.get! i == 10 && (i == 0 || input.get! (i - 1) != 13)) = true
+    · simp only [hcond, ite_true, Bool.true_eq_false] at h
+    · simp only [hcond, Bool.false_eq_true, ite_false] at h
+      by_cases hji : j = i
+      · subst j
+        have hnot : ¬(i == 0 || input.get! (i - 1) != 13) := by
+          intro h2
+          apply hcond
+          simp [h10, h2]
+        have hi0 : ¬ i = 0 := by
+          intro h0
+          apply hnot
+          simp [h0]
+        omega
+      · exact ih (i + 1) j h (by omega) (by omega) h10
 
 /-- Count line-feed octets in `[i, i + remaining)`. Callers have already refused any line feed
 that is not part of a CRLF, so this equals the number of CRLF pairs separating the lines. -/
@@ -311,42 +488,65 @@ private def parseFindCrlfFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : 
   | some lf => some (lf - 1)
   | none => none
 
-/-- A successful byte scan returns an index inside `[i, i + remaining)`. -/
-private theorem parseFindByteFrom_some_bounds (bytes : ByteArray) (target : UInt8) :
-    ∀ (i remaining j : Nat),
-      parseFindByteFrom bytes target i remaining = some j →
-      i ≤ j ∧ j < i + remaining := by
-  intro i remaining
-  induction remaining generalizing i with
-  | zero =>
-      intro j h
-      simp [parseFindByteFrom] at h
-  | succ r ih =>
-      intro j h
-      unfold parseFindByteFrom at h
-      by_cases hit : (bytes.get! i == target) = true
-      · simp only [hit, ite_true, Option.some.injEq] at h
-        subst h
-        constructor <;> omega
-      · simp only [hit, Bool.false_eq_true, ite_false] at h
-        have hb := ih (i + 1) j h
-        omega
+private theorem parseFindCrlfFrom_some_bounds (bytes : ByteArray) (i remaining crlf : Nat)
+    (h : parseFindCrlfFrom bytes i remaining = some crlf) :
+    crlf < i + remaining := by
+  unfold parseFindCrlfFrom at h
+  cases hf : parseFindByteFrom bytes 10 i remaining with
+  | none =>
+    rw [hf] at h
+    cases h
+  | some lf =>
+    rw [hf] at h
+    simp only [Option.some.injEq] at h
+    have hb := parseFindByteFrom_some_bounds bytes 10 i remaining lf hf
+    omega
 
-/-- A successful range scan returns an index inside `[start, stop)`. -/
-private theorem parseFindByteInRange_some_bounds (bytes : ByteArray) (target : UInt8)
-    (start stop j : Nat)
-    (h : parseFindByteInRange bytes target start stop = some j) :
-    start ≤ j ∧ j < stop := by
-  have hb := parseFindByteFrom_some_bounds bytes target start (stop - start) j h
-  omega
+private theorem parseFindCrlfFrom_some_pos (bytes : ByteArray) (i remaining crlf : Nat)
+    (hi : 0 < i) (h : parseFindCrlfFrom bytes i remaining = some crlf) :
+    crlf + 1 < i + remaining := by
+  unfold parseFindCrlfFrom at h
+  cases hf : parseFindByteFrom bytes 10 i remaining with
+  | none =>
+    rw [hf] at h
+    cases h
+  | some lf =>
+    rw [hf] at h
+    simp only [Option.some.injEq] at h
+    have hb := parseFindByteFrom_some_bounds bytes 10 i remaining lf hf
+    omega
 
 /-- Whether an octet is an RFC 9110 token character. -/
 private def parseIsTokenByte (b : UInt8) : Bool :=
-  isTokenChar (Char.ofNat b.toNat)
+  let n := b.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+    || n == 33 || n == 35 || n == 36 || n == 37 || n == 38 || n == 39
+    || n == 42 || n == 43 || n == 45 || n == 46 || n == 94 || n == 95
+    || n == 96 || n == 124 || n == 126
+
+private theorem parseIsTokenByte_eq (b : UInt8) :
+    parseIsTokenByte b = isTokenChar (Char.ofNat b.toNat) := by
+  unfold parseIsTokenByte isTokenChar
+  rw [charOfNat_byte_toNat b]
+  simp only [charEqOfNat]
+  simp only [Char.toNat]
+  simp
+
+private theorem parseIsTokenByte_ascii (b : UInt8) (h : parseIsTokenByte b = true) :
+    b.toNat < 128 := by
+  unfold parseIsTokenByte at h
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  omega
 
 /-- Whether an octet is a permitted field-value octet: HTAB, SP, VCHAR, or obs-text. -/
 private def parseIsFieldValueByte (b : UInt8) : Bool :=
-  isFieldValueChar (Char.ofNat b.toNat)
+  let n := b.toNat
+  n == 9 || (32 ≤ n && n ≤ 255 && n ≠ 127)
+
+private theorem parseIsFieldValueByte_eq (b : UInt8) :
+    parseIsFieldValueByte b = isFieldValueChar (Char.ofNat b.toNat) := by
+  unfold parseIsFieldValueByte isFieldValueChar
+  rw [charOfNat_byte_toNat b]
 
 /-- Whether every octet in `[start, start + remaining)` is a token octet. -/
 private def parseAllTokenBytesFrom (bytes : ByteArray) (start : Nat) (remaining : Nat) : Bool :=
@@ -386,7 +586,8 @@ private theorem parseCharsAuxAllToken_of_bytes (bytes : ByteArray) (start : Nat)
         have hAcc' : (Char.ofNat (bytes.get! (start + r)).toNat :: acc).all isTokenChar = true := by
           rw [List.all_cons]
           have h1 : isTokenChar (Char.ofNat (bytes.get! (start + r)).toNat) = true := by
-            simpa [parseIsTokenByte] using hByte
+            rw [← parseIsTokenByte_eq]
+            exact hByte
           simp [h1, hAcc]
         have hTail := ih (Char.ofNat (bytes.get! (start + r)).toNat :: acc) hAcc' hBytes
         unfold parseCharsFromBytesAux
@@ -413,7 +614,8 @@ private theorem parseCharsAuxAllFieldValue_of_bytes (bytes : ByteArray) (start :
         have hAcc' : (Char.ofNat (bytes.get! (start + r)).toNat :: acc).all isFieldValueChar = true := by
           rw [List.all_cons]
           have h1 : isFieldValueChar (Char.ofNat (bytes.get! (start + r)).toNat) = true := by
-            simpa [parseIsFieldValueByte] using hByte
+            rw [← parseIsFieldValueByte_eq]
+            exact hByte
           simp [h1, hAcc]
         have hTail := ih (Char.ofNat (bytes.get! (start + r)).toNat :: acc) hAcc' hBytes
         unfold parseCharsFromBytesAux
@@ -470,58 +672,285 @@ private theorem parseAllFieldValueBytes_subrange (bytes : ByteArray) (a remainin
   intro i hi hlt
   exact parseAllFieldValueBytes_check bytes a remaining hAll i (by omega) (by omega)
 
-/-- Leading SP/HTAB trimming never moves the start before its input index. -/
-private theorem parseTrimLeftFrom_ge (bytes : ByteArray) (i remaining : Nat) :
-    i ≤ parseTrimLeftFrom bytes i remaining := by
-  induction remaining generalizing i with
-  | zero => exact Nat.le_refl i
+/-- A range whose every octet is a token octet scans true. -/
+private theorem parseAllTokenBytes_of_forall (bytes : ByteArray) :
+    ∀ (start remaining : Nat),
+      (∀ i, start ≤ i → i < start + remaining →
+        parseIsTokenByte (bytes.get! i) = true) →
+      parseAllTokenBytesFrom bytes start remaining = true := by
+  intro start remaining
+  induction remaining generalizing start with
+  | zero =>
+      intro _
+      rfl
   | succ r ih =>
-    unfold parseTrimLeftFrom
+      intro h
+      unfold parseAllTokenBytesFrom
+      have hLast := h (start + r) (by omega) (by omega)
+      simp only [hLast, ite_true]
+      apply ih
+      intro i hi hlt
+      exact h i (by omega) (by omega)
+
+/-- The result of scanning a field value's raw octets, validating it, and tracking its trimmed
+edges and whether any octet is outside ASCII, all in one pass. -/
+private structure FieldValueScan where
+  ok : Bool
+  trimmedStart : Nat
+  trimmedStop : Nat
+  hasNonAscii : Bool
+
+/-- Scan `[i, i + remaining)` as field-value octets, recording validity, the first and last
+non-whitespace octets' bounds, and whether an obs-text octet is present. All octets are visited
+once. -/
+private def parseScanFieldValueFrom (bytes : ByteArray) (i remaining : Nat)
+    (ok : Bool) (started : Bool) (trimmedStart trimmedStop : Nat)
+    (hasNonAscii : Bool) : FieldValueScan :=
+  match remaining with
+  | 0 => { ok := ok, trimmedStart := trimmedStart, trimmedStop := trimmedStop,
+           hasNonAscii := hasNonAscii }
+  | r + 1 =>
+    let b := bytes.get! i
+    let ok' := ok && parseIsFieldValueByte b
+    let na' := hasNonAscii || parseIsNonAsciiByte b
+    if isOptionalWhitespaceByte b then
+      parseScanFieldValueFrom bytes (i + 1) r ok' started trimmedStart trimmedStop na'
+    else if started then
+      parseScanFieldValueFrom bytes (i + 1) r ok' true trimmedStart (i + 1) na'
+    else
+      parseScanFieldValueFrom bytes (i + 1) r ok' true i (i + 1) na'
+
+/-- A successful field-value scan proves every scanned octet is a permitted field-value octet. -/
+private theorem parseScanFieldValueFrom_ok (bytes : ByteArray) :
+    ∀ (i remaining : Nat) (ok : Bool) (started : Bool) (ts te : Nat) (na : Bool),
+      (parseScanFieldValueFrom bytes i remaining ok started ts te na).ok = true →
+      ok = true ∧ ∀ j, i ≤ j → j < i + remaining →
+        parseIsFieldValueByte (bytes.get! j) = true := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro ok started ts te na h
+    simp only [parseScanFieldValueFrom] at h
+    refine ⟨h, by intro j hj hjlt; omega⟩
+  | succ r ih =>
+    intro ok started ts te na h
+    simp only [parseScanFieldValueFrom] at h
+    by_cases hws : isOptionalWhitespaceByte (bytes.get! i) = true
+    · simp only [hws, ite_true] at h
+      have hrec := ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) started ts te
+        (na || parseIsNonAsciiByte (bytes.get! i)) h
+      rcases hrec with ⟨hok', htail⟩
+      have hok : ok = true := (Bool.and_eq_true_iff.mp hok').1
+      have hchk : parseIsFieldValueByte (bytes.get! i) = true :=
+        (Bool.and_eq_true_iff.mp hok').2
+      refine ⟨hok, ?_⟩
+      intro j hj hjlt
+      by_cases hji : j = i
+      · subst j; exact hchk
+      · exact htail j (by omega) (by omega)
+    · simp only [hws, Bool.false_eq_true, ite_false] at h
+      by_cases hst : started = true
+      · simp only [hst, ite_true] at h
+        have hrec := ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) true ts (i + 1)
+          (na || parseIsNonAsciiByte (bytes.get! i)) h
+        rcases hrec with ⟨hok', htail⟩
+        have hok : ok = true := (Bool.and_eq_true_iff.mp hok').1
+        have hchk : parseIsFieldValueByte (bytes.get! i) = true :=
+          (Bool.and_eq_true_iff.mp hok').2
+        refine ⟨hok, ?_⟩
+        intro j hj hjlt
+        by_cases hji : j = i
+        · subst j; exact hchk
+        · exact htail j (by omega) (by omega)
+      · simp only [hst, Bool.false_eq_true, ite_false] at h
+        have hrec := ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) true i (i + 1)
+          (na || parseIsNonAsciiByte (bytes.get! i)) h
+        rcases hrec with ⟨hok', htail⟩
+        have hok : ok = true := (Bool.and_eq_true_iff.mp hok').1
+        have hchk : parseIsFieldValueByte (bytes.get! i) = true :=
+          (Bool.and_eq_true_iff.mp hok').2
+        refine ⟨hok, ?_⟩
+        intro j hj hjlt
+        by_cases hji : j = i
+        · subst j; exact hchk
+        · exact htail j (by omega) (by omega)
+
+/-- A scan reporting no obs-text octet proves every scanned octet is ASCII. -/
+private theorem parseScanFieldValueFrom_ascii (bytes : ByteArray) :
+    ∀ (i remaining : Nat) (ok : Bool) (started : Bool) (ts te : Nat) (na : Bool),
+      (parseScanFieldValueFrom bytes i remaining ok started ts te na).hasNonAscii = false →
+      na = false ∧ ∀ j, i ≤ j → j < i + remaining →
+        (bytes.get! j).toNat < 128 := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro ok started ts te na h
+    simp only [parseScanFieldValueFrom] at h
+    refine ⟨h, by intro j hj hjlt; omega⟩
+  | succ r ih =>
+    intro ok started ts te na h
+    simp only [parseScanFieldValueFrom] at h
+    by_cases hws : isOptionalWhitespaceByte (bytes.get! i) = true
+    · simp only [hws, ite_true] at h
+      have hrec := ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) started ts te
+        (na || parseIsNonAsciiByte (bytes.get! i)) h
+      rcases hrec with ⟨hna', htail⟩
+      rw [Bool.or_eq_false_iff] at hna'
+      have hb : (bytes.get! i).toNat < 128 :=
+        (parseIsNonAsciiByte_eq_false (bytes.get! i)).mp hna'.2
+      refine ⟨hna'.1, ?_⟩
+      intro j hj hjlt
+      by_cases hji : j = i
+      · subst j; exact hb
+      · exact htail j (by omega) (by omega)
+    · simp only [hws, Bool.false_eq_true, ite_false] at h
+      by_cases hst : started = true
+      · simp only [hst, ite_true] at h
+        have hrec := ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) true ts (i + 1)
+          (na || parseIsNonAsciiByte (bytes.get! i)) h
+        rcases hrec with ⟨hna', htail⟩
+        rw [Bool.or_eq_false_iff] at hna'
+        have hb : (bytes.get! i).toNat < 128 :=
+          (parseIsNonAsciiByte_eq_false (bytes.get! i)).mp hna'.2
+        refine ⟨hna'.1, ?_⟩
+        intro j hj hjlt
+        by_cases hji : j = i
+        · subst j; exact hb
+        · exact htail j (by omega) (by omega)
+      · simp only [hst, Bool.false_eq_true, ite_false] at h
+        have hrec := ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) true i (i + 1)
+          (na || parseIsNonAsciiByte (bytes.get! i)) h
+        rcases hrec with ⟨hna', htail⟩
+        rw [Bool.or_eq_false_iff] at hna'
+        have hb : (bytes.get! i).toNat < 128 :=
+          (parseIsNonAsciiByte_eq_false (bytes.get! i)).mp hna'.2
+        refine ⟨hna'.1, ?_⟩
+        intro j hj hjlt
+        by_cases hji : j = i
+        · subst j; exact hb
+        · exact htail j (by omega) (by omega)
+
+/-- The trimmed bounds produced by the fused scan stay inside the scanned range in order. -/
+private theorem parseScanFieldValueFrom_trim_bounds (bytes : ByteArray) :
+    ∀ (stop lo i remaining : Nat) (ok : Bool) (started : Bool) (ts te : Nat) (na : Bool),
+      lo ≤ i →
+      i + remaining ≤ stop →
+      (started = false → ts = stop ∧ te = stop) →
+      (started = true → lo ≤ ts ∧ ts < te ∧ te ≤ i) →
+      let r := parseScanFieldValueFrom bytes i remaining ok started ts te na
+      lo ≤ r.trimmedStart ∧ r.trimmedStart ≤ r.trimmedStop ∧ r.trimmedStop ≤ stop := by
+  intro stop lo i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro ok started ts te na hlo hbound hfalse htrue
+    simp only [parseScanFieldValueFrom]
+    cases started with
+    | false =>
+      rcases hfalse rfl with ⟨hts, hte⟩
+      rw [hts, hte]
+      have hle : lo ≤ stop := by omega
+      exact ⟨hle, Nat.le_refl stop, Nat.le_refl stop⟩
+    | true =>
+      rcases htrue rfl with ⟨h1, h2, h3⟩
+      have hle : i ≤ stop := by omega
+      exact ⟨h1, Nat.le_of_lt h2, by omega⟩
+  | succ r ih =>
+    intro ok started ts te na hlo hbound hfalse htrue
+    simp only [parseScanFieldValueFrom]
     by_cases hws : isOptionalWhitespaceByte (bytes.get! i) = true
     · simp only [hws, ite_true]
-      exact Nat.le_trans (Nat.le_succ i) (ih (i + 1))
-    · simp [hws]
+      apply ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) started ts te
+        (na || parseIsNonAsciiByte (bytes.get! i))
+      · omega
+      · omega
+      · exact hfalse
+      · intro hs
+        rcases htrue hs with ⟨h1, h2, h3⟩
+        exact ⟨h1, h2, by omega⟩
+    · simp only [hws, Bool.false_eq_true, ite_false]
+      by_cases hst : started = true
+      · simp only [hst, ite_true]
+        apply ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) true ts (i + 1)
+          (na || parseIsNonAsciiByte (bytes.get! i))
+        · omega
+        · omega
+        · intro hnf; contradiction
+        · intro _
+          rcases htrue hst with ⟨h1, h2, h3⟩
+          exact ⟨h1, by omega, by omega⟩
+      · simp only [hst, Bool.false_eq_true, ite_false]
+        apply ih (i + 1) (ok && parseIsFieldValueByte (bytes.get! i)) true i (i + 1)
+          (na || parseIsNonAsciiByte (bytes.get! i))
+        · omega
+        · omega
+        · intro hnf; contradiction
+        · intro _
+          exact ⟨hlo, by omega, by omega⟩
 
-/-- Leading SP/HTAB trimming consumes at most the given remaining octets. -/
-private theorem parseTrimLeftFrom_le (bytes : ByteArray) (i remaining : Nat) :
-    parseTrimLeftFrom bytes i remaining ≤ i + remaining := by
+/-- Find the first colon in `[i, i + remaining)` while checking that every octet before it is a
+token octet: one pass over the field name. -/
+private def parseFindColonAndNameTokenFrom (bytes : ByteArray) (i remaining : Nat)
+    (tokenOk : Bool) : Option (Nat × Bool) :=
+  match remaining with
+  | 0 => none
+  | r + 1 =>
+    let b := bytes.get! i
+    if b == 58 then some (i, tokenOk)
+    else parseFindColonAndNameTokenFrom bytes (i + 1) r
+      (tokenOk && parseIsTokenByte b)
+
+/-- A found colon lies inside the scanned name range. -/
+private theorem parseFindColonAndNameTokenFrom_bounds (bytes : ByteArray) :
+    ∀ (i remaining : Nat) (tokenOk : Bool) (colon : Nat) (ok : Bool),
+      parseFindColonAndNameTokenFrom bytes i remaining tokenOk = some (colon, ok) →
+      i ≤ colon ∧ colon < i + remaining := by
+  intro i remaining
   induction remaining generalizing i with
-  | zero => exact Nat.le_refl i
+  | zero =>
+    intro tokenOk colon ok h
+    simp only [parseFindColonAndNameTokenFrom] at h
+    cases h
   | succ r ih =>
-    unfold parseTrimLeftFrom
-    by_cases hws : isOptionalWhitespaceByte (bytes.get! i) = true
-    · simp only [hws, ite_true]
-      have := ih (i + 1)
+    intro tokenOk colon ok h
+    simp only [parseFindColonAndNameTokenFrom] at h
+    by_cases hc : (bytes.get! i == 58) = true
+    · simp only [hc, ite_true, Option.some.injEq, Prod.mk.injEq] at h
       omega
-    · simp [hws]
+    · simp only [hc, Bool.false_eq_true, ite_false] at h
+      have := ih (i + 1) _ colon ok h
+      omega
 
-/-- Trailing SP/HTAB trimming never moves the stop past its input index. -/
-private theorem parseTrimRightFrom_le (bytes : ByteArray) (stop remaining : Nat) :
-    parseTrimRightFrom bytes stop remaining ≤ stop := by
-  induction remaining generalizing stop with
-  | zero => exact Nat.le_refl stop
+/-- A name scan that reports the token check passed proves every octet before the colon is a
+token octet. -/
+private theorem parseFindColonAndNameTokenFrom_token (bytes : ByteArray) :
+    ∀ (i remaining : Nat) (tokenOk : Bool) (colon : Nat) (ok : Bool),
+      parseFindColonAndNameTokenFrom bytes i remaining tokenOk = some (colon, ok) →
+      ok = true →
+      tokenOk = true ∧
+        ∀ j, i ≤ j → j < colon → parseIsTokenByte (bytes.get! j) = true := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro tokenOk colon ok h
+    simp only [parseFindColonAndNameTokenFrom] at h
+    cases h
   | succ r ih =>
-    unfold parseTrimRightFrom
-    by_cases hws : isOptionalWhitespaceByte (bytes.get! (stop - 1)) = true
-    · simp only [hws, ite_true]
-      have := ih (stop - 1)
-      omega
-    · simp [hws]
-
-/-- Trailing SP/HTAB trimming consumes at most the given remaining octets. -/
-private theorem parseTrimRightFrom_ge (bytes : ByteArray) (stop remaining : Nat)
-    (h : remaining ≤ stop) : stop - remaining ≤ parseTrimRightFrom bytes stop remaining := by
-  induction remaining generalizing stop with
-  | zero => simp [parseTrimRightFrom]
-  | succ r ih =>
-    have hpos : 1 ≤ stop := by omega
-    unfold parseTrimRightFrom
-    by_cases hws : isOptionalWhitespaceByte (bytes.get! (stop - 1)) = true
-    · simp only [hws, ite_true]
-      have h1 : r ≤ stop - 1 := by omega
-      have hres := ih (stop - 1) h1
-      omega
-    · simp [hws]
+    intro tokenOk colon ok h hok
+    simp only [parseFindColonAndNameTokenFrom] at h
+    by_cases hc : (bytes.get! i == 58) = true
+    · simp only [hc, ite_true, Option.some.injEq, Prod.mk.injEq] at h
+      rcases h with ⟨rfl, rfl⟩
+      exact ⟨hok, by intro j hj hjlt; omega⟩
+    · simp only [hc, Bool.false_eq_true, ite_false] at h
+      have hrec := ih (i + 1) _ colon ok h hok
+      rcases hrec with ⟨htok, htail⟩
+      have hparts : tokenOk = true ∧ parseIsTokenByte (bytes.get! i) = true :=
+        Bool.and_eq_true_iff.mp htok
+      refine ⟨hparts.1, ?_⟩
+      intro j hj hjlt
+      by_cases hji : j = i
+      · subst j; exact hparts.2
+      · exact htail j (by omega) (by omega)
 
 /-- A positive-length character range is nonempty. -/
 private theorem parseCharsFromBytesAux_ne_nil (bytes : ByteArray) (start : Nat) :
@@ -555,67 +984,131 @@ private theorem parseHeaderValidOfLists (nameList valueList : List Char)
     exact hNonEmpty ((String.ofList_eq_empty_iff (l := nameList)).mp hEq)
   simp [hNotEmp, hToken, hValue]
 
-/-- Parse one field line range `[start, stop)` from its raw octets. A line starting with SP or
-HTAB is obsolete line folding (RFC 9112 §5.2), which is refused rather than joined. The name byte
-range must be a token and the raw value byte range may carry only permitted field octets; the raw
-value is validated before SP/HTAB are trimmed from its edges, and the trimmed value octets map one
-to one onto `Header.value` characters. Each final string is built once from its validated range,
-and the header is constructed through the validated public route with the proof of the byte-range
-checks. -/
-private def parseFieldLineAt (input : ByteArray) (start stop : Nat) : Except Error Header :=
+/-- Parse one field line range `[start, stop)` from its raw octets in one pass. A line starting
+with SP or HTAB is obsolete line folding (RFC 9112 §5.2), which is refused rather than joined. The
+colon location and token check share one pass over the name, and the raw value check, left/right
+SP/HTAB trim tracking, and obs-text detection share one pass over the value. Each string is built
+once from its validated range: token names and ASCII values through `String.ofByteArray`, and
+trimmed values carrying obs-text through the one-character-per-octet carrier. -/
+private def parseFieldLineAt (input : ByteArray) (start stop : Nat)
+    (hstop : stop ≤ input.size) : Except Error Header :=
   if start == stop then
     .error (.malformedFieldLine "an empty field line")
   else if isOptionalWhitespaceByte (input.get! start) then
     .error .obsFold
   else
-    match hColon : parseFindByteInRange input 58 start stop with
+    match hColon : parseFindColonAndNameTokenFrom input start (stop - start) true with
     | none =>
       .error (.malformedFieldLine
         s!"a field line has no colon: {reprStr (bytesText (input.extract start stop))}")
-    | some colon =>
-      have hBounds : start ≤ colon ∧ colon < stop :=
-        parseFindByteInRange_some_bounds input 58 start stop colon hColon
+    | some (colon, nameTokenOk) =>
+      have hColonBounds : start ≤ colon ∧ colon < stop := by
+        have hb := parseFindColonAndNameTokenFrom_bounds input start (stop - start) true
+          colon nameTokenOk hColon
+        omega
       if hColonStart : colon = start then
         .error (.malformedFieldLine
           s!"a field line has an empty name: {reprStr (bytesText (input.extract start stop))}")
       else
         have hStartLtColon : start < colon := by omega
         let nameLen := colon - start
-        if hTokenBytes : parseAllTokenBytesFrom input start nameLen then
+        if hNameTokenOk : nameTokenOk = true then
+          have hNameTokenPoint : ∀ j, start ≤ j → j < colon →
+              parseIsTokenByte (input.get! j) = true :=
+            (parseFindColonAndNameTokenFrom_token input start (stop - start) true colon
+              nameTokenOk hColon hNameTokenOk).2
           let valueStart := colon + 1
-          let rawValueLen := stop - valueStart
-          if hRawValueBytes : parseAllFieldValueBytesFrom input valueStart rawValueLen then
-            let trimmedStart := parseTrimLeftFrom input valueStart rawValueLen
-            let trimmedStop := parseTrimRightFrom input stop (stop - trimmedStart)
-            have hStartGe : valueStart ≤ trimmedStart :=
-              parseTrimLeftFrom_ge input valueStart rawValueLen
-            have hStartLeStop : trimmedStart ≤ stop := by
-              have hle := parseTrimLeftFrom_le input valueStart rawValueLen
-              omega
-            have hStopLe : trimmedStop ≤ stop :=
-              parseTrimRightFrom_le input stop (stop - trimmedStart)
-            have hOrder : trimmedStart ≤ trimmedStop := by
-              have hge := parseTrimRightFrom_ge input stop (stop - trimmedStart)
-                (Nat.sub_le stop trimmedStart)
-              omega
+          have hValueStartLe : valueStart ≤ stop := by omega
+          let valueScan := parseScanFieldValueFrom input valueStart (stop - valueStart)
+            true false stop stop false
+          if hValueOk : valueScan.ok = true then
+            have hValueOkExpr :
+                (parseScanFieldValueFrom input valueStart (stop - valueStart)
+                  true false stop stop false).ok = true := by
+              simpa only [valueScan] using hValueOk
+            have hBounds : valueStart ≤ valueScan.trimmedStart ∧
+                valueScan.trimmedStart ≤ valueScan.trimmedStop ∧
+                valueScan.trimmedStop ≤ stop := by
+              have hRaw := parseScanFieldValueFrom_trim_bounds input stop valueStart
+                valueStart (stop - valueStart) true false stop stop false
+                (Nat.le_refl valueStart) (by omega) (by intro _; exact ⟨rfl, rfl⟩)
+                (by intro h; cases h)
+              simpa only [valueScan] using hRaw
+            have hRawAll : ∀ j, valueStart ≤ j → j < stop →
+                parseIsFieldValueByte (input.get! j) = true := by
+              have hres := parseScanFieldValueFrom_ok input valueStart (stop - valueStart)
+                true false stop stop false hValueOkExpr
+              intro j hj hjlt
+              exact hres.2 j hj (by omega)
+            let trimmedStart := valueScan.trimmedStart
+            let trimmedStop := valueScan.trimmedStop
+            have hTrimStartGe : valueStart ≤ trimmedStart := hBounds.1
+            have hTrimOrder : trimmedStart ≤ trimmedStop := hBounds.2.1
+            have hTrimStopLe : trimmedStop ≤ stop := hBounds.2.2
+            have hNameBytes : parseAllTokenBytesFrom input start nameLen = true := by
+              apply parseAllTokenBytes_of_forall input start nameLen
+              intro i hi hilt
+              exact hNameTokenPoint i hi (by omega)
             have hTrimmedBytes : parseAllFieldValueBytesFrom input trimmedStart
                 (trimmedStop - trimmedStart) = true := by
-              apply parseAllFieldValueBytes_subrange input valueStart rawValueLen hRawValueBytes
-                trimmedStart (trimmedStop - trimmedStart) hStartGe
-              omega
+              apply parseAllFieldValueBytes_of_forall input trimmedStart
+                (trimmedStop - trimmedStart)
+              intro i hi hilt
+              exact hRawAll i (by omega) (by omega)
             let nameList := parseCharsFromBytes input start colon
-            have hNameList :=
-              parseCharsAuxAllToken_of_bytes input start nameLen [] (by rfl) hTokenBytes
             let valueList := parseCharsFromBytes input trimmedStart trimmedStop
-            have hValueList :=
-              parseCharsAuxAllFieldValue_of_bytes input trimmedStart (trimmedStop - trimmedStart)
-                [] (by rfl) hTrimmedBytes
+            have hNameList : nameList.all isTokenChar = true :=
+              parseCharsAuxAllToken_of_bytes input start nameLen [] (by rfl) hNameBytes
+            have hValueList : valueList.all isFieldValueChar = true :=
+              parseCharsAuxAllFieldValue_of_bytes input trimmedStart
+                (trimmedStop - trimmedStart) [] (by rfl) hTrimmedBytes
             have hNameNonEmpty : nameList ≠ [] :=
               parseCharsFromBytesAux_ne_nil input start nameLen [] (by omega)
-            let name := String.ofList nameList
-            let value := String.ofList valueList
-            .ok (Header.ofValid name value
-              (parseHeaderValidOfLists nameList valueList hNameNonEmpty hNameList hValueList))
+            have hNameAscii : ∀ j, start ≤ j → j < colon →
+                (input.get! j).toNat < 128 := by
+              intro j hj hjlt
+              exact parseIsTokenByte_ascii (input.get! j) (hNameTokenPoint j hj hjlt)
+            let name := String.ofByteArray (input.extract start colon)
+              (parseAsciiRange_isValidUTF8 input start colon (by omega) hNameAscii)
+            have hNameStr : name = String.ofList nameList :=
+              parseAsciiRange_string input start colon (by omega) hNameAscii
+            have hAsciiOfFalse : valueScan.hasNonAscii = false →
+                ∀ j, valueStart ≤ j → j < stop →
+                  (input.get! j).toNat < 128 := by
+              intro hna j hj hjlt
+              have hnaExpr :
+                  (parseScanFieldValueFrom input valueStart (stop - valueStart)
+                    true false stop stop false).hasNonAscii = false := by
+                simpa only [valueScan] using hna
+              exact (parseScanFieldValueFrom_ascii input valueStart (stop - valueStart)
+                true false stop stop false hnaExpr).2 j hj (by omega)
+            let value :=
+              if hObs : valueScan.hasNonAscii = true then
+                parseRangeText input trimmedStart trimmedStop
+              else
+                String.ofByteArray (input.extract trimmedStart trimmedStop)
+                  (parseAsciiRange_isValidUTF8 input trimmedStart trimmedStop (by omega)
+                    (by
+                      intro j hj hjlt
+                      have hnaFalse : valueScan.hasNonAscii = false := by
+                        cases hval : valueScan.hasNonAscii <;> simp_all
+                      exact hAsciiOfFalse hnaFalse j (by omega) (by omega)))
+            have hValueStr : value = String.ofList valueList := by
+              dsimp only [value]
+              by_cases hObs : valueScan.hasNonAscii = true
+              · simp only [hObs]
+                rfl
+              · simp only [hObs]
+                have hnaFalse : valueScan.hasNonAscii = false := by
+                  cases hval : valueScan.hasNonAscii <;> simp_all
+                exact parseAsciiRange_string input trimmedStart trimmedStop (by omega)
+                  (by
+                    intro j hj hjlt
+                    exact hAsciiOfFalse hnaFalse j (by omega) (by omega))
+            have hValid : Header.Valid name value := by
+              rw [hNameStr, hValueStr]
+              exact parseHeaderValidOfLists nameList valueList hNameNonEmpty hNameList hValueList
+            .ok (Header.ofValid name value hValid)
           else
             .error (.malformedFieldLine
               s!"a field value carries a control character: {reprStr (bytesText (input.extract start stop))}")
@@ -625,20 +1118,30 @@ private def parseFieldLineAt (input : ByteArray) (start stop : Nat) : Except Err
 
 /-- Parse `remaining` field lines in order from `cursor` within `[cursor, limit)`, appending each
 successful header and stopping at the first refusal. -/
-private def parseFieldLinesAt (input : ByteArray) (cursor limit : Nat) (remaining : Nat)
-    (headers : Array Header) : Except Error (Array Header) :=
+private def parseFieldLinesAt (input : ByteArray) (cursor limit : Nat)
+    (hlimit : limit ≤ input.size) (hcursorLe : cursor ≤ limit) (hcursorPos : 0 < cursor)
+    (remaining : Nat) (headers : Array Header) : Except Error (Array Header) :=
   match remaining with
   | 0 => .ok headers
   | r + 1 =>
-    match parseFindCrlfFrom input cursor (limit - cursor) with
+    match hCrlf : parseFindCrlfFrom input cursor (limit - cursor) with
     | some c =>
-      match parseFieldLineAt input cursor c with
+      have hcLt : c < limit := by
+        have hb := parseFindCrlfFrom_some_bounds input cursor (limit - cursor) c hCrlf
+        omega
+      have hc2 : c + 2 ≤ limit := by
+        have hb := parseFindCrlfFrom_some_pos input cursor (limit - cursor) c hcursorPos hCrlf
+        omega
+      match parseFieldLineAt input cursor c (by omega) with
       | .error e => .error e
-      | .ok header => parseFieldLinesAt input (c + 2) limit r (headers.push header)
+      | .ok header =>
+        parseFieldLinesAt input (c + 2) limit hlimit hc2 (by omega) r (headers.push header)
     | none =>
-      match parseFieldLineAt input cursor limit with
+      match parseFieldLineAt input cursor limit hlimit with
       | .error e => .error e
-      | .ok header => parseFieldLinesAt input limit limit r (headers.push header)
+      | .ok header =>
+        parseFieldLinesAt input limit limit hlimit (Nat.le_refl limit)
+          (by omega) r (headers.push header)
 
 /-- A built-in method matching the exact ASCII spelling in `[start, stop)`, or `none`. -/
 private def parseBuiltinMethodFromRange (bytes : ByteArray) (start stop : Nat) : Option Method :=
@@ -670,20 +1173,210 @@ private def parseBuiltinMethodFromRange (bytes : ByteArray) (start stop : Nat) :
     else none
   | _ => none
 
-/-- The version for an exact `HTTP/<digit>.<digit>` token in `[start, stop)`, or `none`. -/
-private def parseH1VersionRange (bytes : ByteArray) (start stop : Nat) : Option Version :=
-  match stop - start with
-  | 8 =>
-    if bytes.get! start == 72 && bytes.get! (start + 1) == 84 &&
-        bytes.get! (start + 2) == 84 && bytes.get! (start + 3) == 80 &&
-        bytes.get! (start + 4) == 47 && bytes.get! (start + 6) == 46 then
-      let major := bytes.get! (start + 5)
-      let minor := bytes.get! (start + 7)
-      if parseIsAsciiDecimalByte major && parseIsAsciiDecimalByte minor then
-        some { major := major.toNat - 48, minor := some (minor.toNat - 48) }
-      else none
-    else none
-  | _ => none
+/-- One left-to-right pass state over a request line: separator positions, non-ASCII detection,
+and the validation states of the method, target, and version segments. -/
+private structure RequestLineScan where
+  hasNonAscii : Bool
+  spaceCount : Nat
+  sp1 : Nat
+  sp2 : Nat
+  methodOk : Bool
+  targetOk : Bool
+  targetLen : Nat
+  targetPercent : Nat
+  versionOk : Bool
+  versionLen : Nat
+
+private def RequestLineScan.initial : RequestLineScan where
+  hasNonAscii := false
+  spaceCount := 0
+  sp1 := 0
+  sp2 := 0
+  methodOk := true
+  targetOk := true
+  targetLen := 0
+  targetPercent := 0
+  versionOk := true
+  versionLen := 0
+
+/-- The expected octet of an `HTTP/<digit>.<digit>` version token at each position. -/
+private def parseVersionExpectedByte (index : Nat) (b : UInt8) : Bool :=
+  match index with
+  | 0 => b == 72
+  | 1 => b == 84
+  | 2 => b == 84
+  | 3 => b == 80
+  | 4 => b == 47
+  | 5 => parseIsAsciiDecimalByte b
+  | 6 => b == 46
+  | 7 => parseIsAsciiDecimalByte b
+  | _ => false
+
+/-- Advance the fused request-line scan by one octet: detect non-ASCII, locate the first two
+spaces, and validate the current method, target, or version segment in place. A third space is
+counted so the caller refuses any line that does not have exactly two separators. -/
+private def parseRequestLineScanStep (bytes : ByteArray) (i : Nat) (st : RequestLineScan) :
+    RequestLineScan :=
+  let b := bytes.get! i
+  let nonAscii := st.hasNonAscii || parseIsNonAsciiByte b
+  let updated :=
+    if b == 32 then
+      if st.spaceCount == 0 then
+        { st with sp1 := i, spaceCount := 1 }
+      else if st.spaceCount == 1 then
+        let targetOk := st.targetOk && (st.targetLen != 0) && (st.targetPercent == 0)
+        { st with sp2 := i, spaceCount := 2, targetOk := targetOk, targetPercent := 0 }
+      else
+        { st with spaceCount := st.spaceCount + 1 }
+    else if st.spaceCount == 0 then
+      { st with methodOk := st.methodOk && parseIsTokenByte b }
+    else if st.spaceCount == 1 then
+      let atStart := st.targetLen == 0
+      let okByte :=
+        if atStart then b == 47
+        else if st.targetPercent > 0 then parseIsAsciiHexDigitByte b
+        else if b == 37 then true
+        else parseIsPcharByte b || b == 47 || b == 63
+      let nextPercent :=
+        if atStart then 0
+        else if st.targetPercent > 0 then st.targetPercent - 1
+        else if b == 37 then 2
+        else 0
+      { st with targetOk := st.targetOk && okByte, targetLen := st.targetLen + 1, targetPercent := nextPercent }
+    else if st.spaceCount == 2 then
+      { st with versionOk := st.versionOk && (st.versionLen < 8) && parseVersionExpectedByte st.versionLen b, versionLen := st.versionLen + 1 }
+    else
+      st
+  { updated with hasNonAscii := nonAscii }
+
+private def parseRequestLineScanFrom (bytes : ByteArray) (i remaining : Nat)
+    (st : RequestLineScan) : RequestLineScan :=
+  match remaining with
+  | 0 => st
+  | r + 1 => parseRequestLineScanFrom bytes (i + 1) r (parseRequestLineScanStep bytes i st)
+
+private theorem parseRequestLineScanStep_ascii (bytes : ByteArray) (i : Nat)
+    (st : RequestLineScan) :
+    (parseRequestLineScanStep bytes i st).hasNonAscii = false →
+    st.hasNonAscii = false ∧ (bytes.get! i).toNat < 128 := by
+  intro h
+  unfold parseRequestLineScanStep at h
+  simp only at h
+  rw [Bool.or_eq_false_iff] at h
+  exact ⟨h.1, (parseIsNonAsciiByte_eq_false (bytes.get! i)).mp h.2⟩
+
+/-- A scan that reports no non-ASCII octet proves every scanned octet is ASCII. -/
+private theorem parseRequestLineScanFrom_ascii (bytes : ByteArray) :
+    ∀ (i remaining : Nat) (st : RequestLineScan),
+      (parseRequestLineScanFrom bytes i remaining st).hasNonAscii = false →
+      st.hasNonAscii = false ∧
+      ∀ j, i ≤ j → j < i + remaining → (bytes.get! j).toNat < 128 := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro st h
+    simp only [parseRequestLineScanFrom] at h
+    refine ⟨h, by intro j hj hjlt; omega⟩
+  | succ r ih =>
+    intro st h
+    simp only [parseRequestLineScanFrom] at h
+    have hrec := ih (i + 1) (parseRequestLineScanStep bytes i st) h
+    rcases hrec with ⟨hstep, htail⟩
+    have hb := parseRequestLineScanStep_ascii bytes i st hstep
+    refine ⟨hb.1, ?_⟩
+    intro j hj hjlt
+    by_cases hji : j = i
+    · subst j; exact hb.2
+    · exact htail j (by omega) (by omega)
+
+private theorem parseRequestLineScanStep_spaces (bytes : ByteArray) (start i : Nat)
+    (st : RequestLineScan)
+    (hs_le : start ≤ i)
+    (hinv1 : st.spaceCount = 1 → start ≤ st.sp1 ∧ st.sp1 < i)
+    (hinv2 : 2 ≤ st.spaceCount → start ≤ st.sp1 ∧ st.sp1 < st.sp2 ∧ st.sp2 < i) :
+    let st' := parseRequestLineScanStep bytes i st
+    (st'.spaceCount = 1 → start ≤ st'.sp1 ∧ st'.sp1 < i + 1) ∧
+    (2 ≤ st'.spaceCount → start ≤ st'.sp1 ∧ st'.sp1 < st'.sp2 ∧ st'.sp2 < i + 1) := by
+  unfold parseRequestLineScanStep
+  simp only
+  by_cases hb : (bytes.get! i == 32) = true
+  · simp only [hb, ite_true]
+    by_cases h0 : (st.spaceCount == 0) = true
+    · simp only [h0, ite_true]
+      constructor
+      · intro _; exact ⟨hs_le, by omega⟩
+      · intro h; omega
+    · simp only [h0, Bool.false_eq_true, ite_false]
+      by_cases h1 : (st.spaceCount == 1) = true
+      · simp only [h1, ite_true]
+        have hsc : st.spaceCount = 1 := by simpa using h1
+        have hprev := hinv1 hsc
+        constructor
+        · intro h; omega
+        · intro _; exact ⟨hprev.1, hprev.2, by omega⟩
+      · simp only [h1, Bool.false_eq_true, ite_false]
+        have hsc0 : st.spaceCount ≠ 0 := by simpa using h0
+        have hsc1 : st.spaceCount ≠ 1 := by simpa using h1
+        have hsc2 : 2 ≤ st.spaceCount := by omega
+        have hprev := hinv2 hsc2
+        constructor
+        · intro h; omega
+        · intro _; exact ⟨hprev.1, hprev.2.1, by omega⟩
+  · simp only [hb, Bool.false_eq_true, ite_false]
+    by_cases h0 : (st.spaceCount == 0) = true
+    · simp only [h0, ite_true]
+      have hsc0 : st.spaceCount = 0 := by simpa using h0
+      constructor
+      · intro h; omega
+      · intro h; omega
+    · simp only [h0, Bool.false_eq_true, ite_false]
+      by_cases h1 : (st.spaceCount == 1) = true
+      · simp only [h1, ite_true]
+        have hsc : st.spaceCount = 1 := by simpa using h1
+        have hprev := hinv1 hsc
+        constructor
+        · intro _; exact ⟨hprev.1, by omega⟩
+        · intro h; omega
+      · simp only [h1, Bool.false_eq_true, ite_false]
+        by_cases h2 : (st.spaceCount == 2) = true
+        · simp only [h2, ite_true]
+          have hsc : st.spaceCount = 2 := by simpa using h2
+          have hprev := hinv2 (by omega)
+          constructor
+          · intro h; omega
+          · intro _; exact ⟨hprev.1, hprev.2.1, by omega⟩
+        · simp only [h2, Bool.false_eq_true, ite_false]
+          have hsc0 : st.spaceCount ≠ 0 := by simpa using h0
+          have hsc1 : st.spaceCount ≠ 1 := by simpa using h1
+          have hsc2 : st.spaceCount ≠ 2 := by simpa using h2
+          have hge : 2 ≤ st.spaceCount := by omega
+          have hprev := hinv2 hge
+          constructor
+          · intro h; omega
+          · intro _; exact ⟨hprev.1, hprev.2.1, by omega⟩
+
+/-- A scan that counted exactly two spaces reports ordered space positions inside its range. -/
+private theorem parseRequestLineScanFrom_spaces (bytes : ByteArray) :
+    ∀ (start i remaining : Nat) (st : RequestLineScan),
+      start ≤ i →
+      (st.spaceCount = 1 → start ≤ st.sp1 ∧ st.sp1 < i) →
+      (2 ≤ st.spaceCount → start ≤ st.sp1 ∧ st.sp1 < st.sp2 ∧ st.sp2 < i) →
+      let st' := parseRequestLineScanFrom bytes i remaining st
+      (st'.spaceCount = 1 → start ≤ st'.sp1 ∧ st'.sp1 < i + remaining) ∧
+      (2 ≤ st'.spaceCount → start ≤ st'.sp1 ∧ st'.sp1 < st'.sp2 ∧
+        st'.sp2 < i + remaining) := by
+  intro start i remaining
+  induction remaining generalizing i with
+  | zero =>
+    intro st _ h1 h2
+    simp only [parseRequestLineScanFrom]
+    exact ⟨h1, h2⟩
+  | succ r ih =>
+    intro st hile h1 h2
+    simp only [parseRequestLineScanFrom]
+    have hstep := parseRequestLineScanStep_spaces bytes start i st hile h1 h2
+    have hrec := ih (i + 1) (parseRequestLineScanStep bytes i st) (by omega) hstep.1 hstep.2
+    simpa [Nat.add_assoc, Nat.add_comm 1 r] using hrec
 
 /-- Parse a request line carrying a non-ASCII octet or invalid UTF-8 by decoding the whole line,
 preserving the exact UTF-8 diagnostic and the `String.splitOn` / string-validation behavior of
@@ -715,86 +1408,147 @@ private def parseRequestLine (line : ByteArray) : Except Error (Method × String
     throw (.malformedRequestLine
       s!"expected '<method> <target> HTTP-version': {reprStr text}")
 
-/-- Validate the request-line method token in `[start, stop)`: match a built-in spelling on
-bytes, otherwise build the token and take the validated extension route. -/
-private def parseRequestLineMethod (input : ByteArray) (start stop : Nat) :
-    Except Error Method :=
-  match parseBuiltinMethodFromRange input start stop with
-  | some method => .ok method
-  | none =>
-    let token := parseRangeText input start stop
-    match MethodToken.of? token with
-    | some methodToken => .ok (Method.extension methodToken)
-    | none => .error (.invalidMethod token)
-
-/-- Parse the request line range `[start, stop)`: exactly two SP octets separating a method
-token, origin-form target, and version token, each validated on its own. Any line carrying a
-non-ASCII octet takes the decoding path. -/
-private def parseRequestLineAt (input : ByteArray) (start stop : Nat) :
-    Except Error (Method × String × Version) :=
-  if parseHasNonAsciiInRange input start stop then
+/-- Parse the request line range `[start, stop)` in one left-to-right pass: detect any
+non-ASCII octet (taking the text decoding path when present), count the two SP separators while
+validating the method token, origin-form target, and version token on byte predicates, then apply
+the error precedence `malformedRequestLine`, `invalidMethod`, `invalidTarget`, `invalidVersion`.
+Accepted ASCII method, target, and version tokens are constructed once from validated ranges. -/
+private def parseRequestLineAt (input : ByteArray) (start stop : Nat)
+    (hstop : stop ≤ input.size) : Except Error (Method × String × Version) :=
+  let scan := parseRequestLineScanFrom input start (stop - start) RequestLineScan.initial
+  if hNonAscii : scan.hasNonAscii = true then
     parseRequestLine (input.extract start stop)
   else
-    match parseFindByteInRange input 32 start stop with
-    | none =>
+    have hScanFalse : scan.hasNonAscii = false := by
+      cases hval : scan.hasNonAscii <;> simp_all
+    have hAscii : ∀ j, start ≤ j → j < stop → (input.get! j).toNat < 128 := by
+      have hres := parseRequestLineScanFrom_ascii input start (stop - start)
+        RequestLineScan.initial (by simpa only [scan] using hScanFalse)
+      intro j hj hjlt
+      exact hres.2 j hj (by omega)
+    if hSpaceCount : scan.spaceCount = 2 then
+      have hSpacesRaw := parseRequestLineScanFrom_spaces input start start (stop - start)
+        RequestLineScan.initial (Nat.le_refl start)
+        (by intro h; simp [RequestLineScan.initial] at h)
+        (by intro h; simp [RequestLineScan.initial] at h)
+      have hSpaces := hSpacesRaw.2 (by
+        change 2 ≤ scan.spaceCount
+        rw [hSpaceCount]
+        exact Nat.le_refl 2)
+      have hSpacesScan : start ≤ scan.sp1 ∧ scan.sp1 < scan.sp2 ∧
+          scan.sp2 < start + (stop - start) := by
+        simpa only [scan] using hSpaces
+      have hsp1Le : start ≤ scan.sp1 := hSpacesScan.1
+      have hsp1Lt : scan.sp1 < scan.sp2 := hSpacesScan.2.1
+      have hStartLeStop : start ≤ stop := by
+        by_cases hle : start ≤ stop
+        · exact hle
+        · have hSub : stop - start = 0 := Nat.sub_eq_zero_of_le (Nat.le_of_not_ge hle)
+          have h := hSpacesScan.2.2
+          omega
+      have hSum : start + (stop - start) = stop := Nat.add_sub_of_le hStartLeStop
+      have hsp2Lt : scan.sp2 < stop := by
+        have h := hSpacesScan.2.2
+        omega
+      have hMethodAscii : ∀ j, start ≤ j → j < scan.sp1 →
+          (input.get! j).toNat < 128 := by
+        intro j hj hjlt
+        exact hAscii j hj (by omega)
+      let methodResult : Except Error Method :=
+        match parseBuiltinMethodFromRange input start scan.sp1 with
+        | some method => .ok method
+        | none =>
+          let token := String.ofByteArray (input.extract start scan.sp1)
+            (parseAsciiRange_isValidUTF8 input start scan.sp1 (by omega) hMethodAscii)
+          if scan.methodOk then
+            match MethodToken.of? token with
+            | some methodToken => .ok (Method.extension methodToken)
+            | none => .error (.invalidMethod token)
+          else
+            .error (.invalidMethod token)
+      match methodResult with
+      | .error e => .error e
+      | .ok method =>
+        let targetStart := scan.sp1 + 1
+        let versionStart := scan.sp2 + 1
+        have hTargetAscii : ∀ j, targetStart ≤ j → j < scan.sp2 →
+            (input.get! j).toNat < 128 := by
+          intro j hj hjlt
+          exact hAscii j (by omega) (by omega)
+        let target := String.ofByteArray (input.extract targetStart scan.sp2)
+          (parseAsciiRange_isValidUTF8 input targetStart scan.sp2 (by omega) hTargetAscii)
+        if scan.targetOk then
+          if scan.versionOk && (scan.versionLen == 8) then
+            let major := (input.get! (versionStart + 5)).toNat - 48
+            let minor := (input.get! (versionStart + 7)).toNat - 48
+            .ok (method, target, { major := major, minor := some minor })
+          else
+            have hVersionAscii : ∀ j, versionStart ≤ j → j < stop →
+                (input.get! j).toNat < 128 := by
+              intro j hj hjlt
+              exact hAscii j (by omega) hjlt
+            .error (.invalidVersion
+              (String.ofByteArray (input.extract versionStart stop)
+                (parseAsciiRange_isValidUTF8 input versionStart stop hstop hVersionAscii)))
+        else
+          .error (.invalidTarget target)
+    else
       .error (.malformedRequestLine
         s!"expected '<method> <target> HTTP-version': {reprStr (parseRangeText input start stop)}")
-    | some sp1 =>
-      match parseFindByteInRange input 32 (sp1 + 1) stop with
-      | none =>
-        .error (.malformedRequestLine
-          s!"expected '<method> <target> HTTP-version': {reprStr (parseRangeText input start stop)}")
-      | some sp2 =>
-        match parseFindByteInRange input 32 (sp2 + 1) stop with
-        | some _ =>
-          .error (.malformedRequestLine
-            s!"expected '<method> <target> HTTP-version': {reprStr (parseRangeText input start stop)}")
-        | none =>
-          match parseRequestLineMethod input start sp1 with
-          | .error e => .error e
-          | .ok method =>
-            if parseIsOriginFormTargetRange input (sp1 + 1) sp2 then
-              match parseH1VersionRange input (sp2 + 1) stop with
-              | some version =>
-                .ok (method, parseRangeText input (sp1 + 1) sp2, version)
-              | none =>
-                .error (.invalidVersion (parseRangeText input (sp2 + 1) stop))
-            else
-              .error (.invalidTarget (parseRangeText input (sp1 + 1) sp2))
 
 /-- Parse the head content before its terminating CRLFCRLF: refuse more field lines than the
 caller allows before validating the request line or any field line, then parse the request line
 and each field line in received order. -/
-private def parseHeadContent (input : ByteArray) (idx fieldCount maxHeaderFields : Nat) :
+private def parseHeadContent (input : ByteArray) (idx fieldCount maxHeaderFields : Nat)
+    (hidx : idx ≤ input.size) (hNoBare : parseHasBareLfSlice input (idx + 4) = false) :
     Except Error RequestHead :=
   if fieldCount > maxHeaderFields then
     .error (.tooManyHeaderFields maxHeaderFields)
   else
-    match parseFindCrlfFrom input 0 idx with
+    match hCrlf : parseFindCrlfFrom input 0 idx with
     | none =>
-      match parseRequestLineAt input 0 idx with
+      match parseRequestLineAt input 0 idx hidx with
       | .error e => .error e
       | .ok (method, target, version) =>
         .ok ({ method := method, target := target, version := version, headers := #[] } : RequestHead)
     | some firstCrlf =>
-      match parseRequestLineAt input 0 firstCrlf with
+      have hFirstPlus2 : firstCrlf + 2 ≤ idx := by
+        unfold parseFindCrlfFrom at hCrlf
+        cases hfind : parseFindByteFrom input 10 0 idx with
+        | none =>
+          rw [hfind] at hCrlf
+          cases hCrlf
+        | some lf =>
+          rw [hfind] at hCrlf
+          simp only [Option.some.injEq] at hCrlf
+          have hb := parseFindByteFrom_some_bounds input 10 0 idx lf hfind
+          have h10 := parseFindByteFrom_some_hit input 10 0 idx lf hfind
+          have hlfLt : lf < idx := by omega
+          have hlfPos : 0 < lf :=
+            parseHasBareLfFrom_false_no_bare input 0 (idx + 4) lf hNoBare
+              (Nat.zero_le lf) (by omega) h10
+          omega
+      match parseRequestLineAt input 0 firstCrlf (by omega) with
       | .error e => .error e
       | .ok (method, target, version) =>
-        match parseFieldLinesAt input (firstCrlf + 2) idx fieldCount #[] with
+        match parseFieldLinesAt input (firstCrlf + 2) idx hidx hFirstPlus2 (by omega)
+            fieldCount #[] with
         | .error e => .error e
         | .ok headers =>
           .ok { method := method, target := target, version := version, headers := headers }
 
 /-- Handle a head whose terminating CRLFCRLF starts at `idx`: refuse a bare LF in the head
 before counting field lines, then parse the head content and return the remaining bytes. -/
-private def parseRequestHeadFound (input : ByteArray) (maxHeaderFields idx : Nat) :
-    Except Error (RequestHead × ByteArray) :=
+private def parseRequestHeadFound (input : ByteArray) (maxHeaderFields idx : Nat)
+    (hBound : idx + 4 ≤ input.size) : Except Error (RequestHead × ByteArray) :=
   let size := idx + 4
-  if parseHasBareLfSlice input size then
+  if hBare : parseHasBareLfSlice input size = true then
     .error .bareLf
   else
+    have hNoBare : parseHasBareLfSlice input (idx + 4) = false := by
+      cases hv : parseHasBareLfSlice input size <;> simp_all
     let fieldCount := parseCountLfFrom input 0 idx 0
-    match parseHeadContent input idx fieldCount maxHeaderFields with
+    match parseHeadContent input idx fieldCount maxHeaderFields (by omega) hNoBare with
     | .error e => .error e
     | .ok head =>
       let rest := if size == input.size then ByteArray.empty else input.extract size input.size
@@ -822,8 +1576,10 @@ owner, however many they are. The target is returned exactly as the request line
 def parseRequestHead (limits : Http.Wire.Limits) (input : ByteArray) :
     Except Error (RequestHead × ByteArray) :=
   let limit := min input.size limits.maxHeadBytes
-  match findHeadEndWithin input limit with
-  | some idx => parseRequestHeadFound input limits.maxHeaderFields idx
+  match hFind : findHeadEndWithin input limit with
+  | some idx =>
+    have hBound : idx + 4 ≤ input.size := findHeadEndWithin_some_bound input limit idx hFind
+    parseRequestHeadFound input limits.maxHeaderFields idx hBound
   | none => parseRequestHeadNotFound input limits.maxHeadBytes
 
 /-! ## Request body framing and consumption -/
@@ -901,6 +1657,23 @@ UTF-8 bytes one at a time matches checking its characters. -/
 private def isTokenOctet (b : UInt8) : Bool :=
   isTokenChar (Char.ofNat b.toNat)
 
+/-- Whether a byte is an RFC 9110 field-value octet: HTAB, SP, visible ASCII, or obs-text. For
+an ASCII octet this matches `isFieldValueChar`; non-ASCII carrier characters take the character
+fallback so each still maps to the single octet its code point names. -/
+private def isFieldValueOctet (b : UInt8) : Bool :=
+  let n := b.toNat
+  n == 9 || (32 ≤ n && n ≤ 255 && n ≠ 127)
+
+/-- A zero-filled output buffer of exactly `size` octets. Emission writes each validated octet at
+its direct index, so the write pass performs no per-octet capacity check or growth. -/
+private def preallocatedBytes (size : Nat) : ByteArray :=
+  ByteArray.mk (Array.replicate size (0 : UInt8))
+
+/-- Write CRLF at `pos` and `pos + 1`. The caller's exact sizing guarantees both indices are in
+bounds of the preallocated buffer. -/
+private def writeCrlf (out : ByteArray) (pos : Nat) : ByteArray :=
+  (out.set! pos 13).set! (pos + 1) 10
+
 /-- The exact octet count of every field line from index `i` on, plus `acc`: each field is its
 name's UTF-8 octets, `": "`, the value's one-character-per-octet carrier length, and CRLF. The
 accumulator keeps the index walk tail-recursive. -/
@@ -920,69 +1693,92 @@ private inductive EncodePhase where
   | name
   | value
 
-/-- Validate and append the rest of a response head in one left-to-right pass: the reason
-phrase's UTF-8 octets, each field's token name and one-character-per-octet value, and the
-terminators. `out` has capacity for the whole head, so an accepted octet is appended in place and
-the first refused octet returns its typed error, discarding the partial buffer. `phase` names the
-part under inspection, `hi` names the field, and `pos` is the byte position in `reason`, `name`,
-or `value` according to the phase. -/
+/-- Validate and write the rest of a response head in one left-to-right pass per component: the
+reason phrase's UTF-8 octets, each field's token name and one-character-per-octet value, and the
+terminators. `out` is preallocated to the exact total octet count, and every accepted octet is
+written at `outPos` directly; the first refused octet returns its typed error, discarding the
+partial buffer. `phase` names the part under inspection, `hi` names the field, `pos` is the byte
+position in `reason`, `name`, or `value` according to the phase, and `outPos` is the next output
+index. -/
 private def encodeResponseHeadRest
     (reason : String) (headers : Array Header)
-    (hi : Nat) (name value : String) (pos : String.Pos.Raw)
+    (hi : Nat) (name value : String) (pos : String.Pos.Raw) (outPos : Nat)
     (phase : EncodePhase) (out : ByteArray) : Except Error ByteArray :=
   match phase with
   | .reason =>
     if h : pos.byteIdx < reason.utf8ByteSize then
       let b := String.getUTF8Byte reason pos (by
         simpa [String.rawEndPos, String.Pos.Raw.lt_iff] using h)
-      if isReasonPhraseByte b then
-        encodeResponseHeadRest reason headers 0 "" "" ⟨pos.byteIdx + 1⟩ .reason
-          (out.push b)
+      if b.toNat < 128 then
+        if isReasonPhraseByte b then
+          encodeResponseHeadRest reason headers 0 "" "" ⟨pos.byteIdx + 1⟩ (outPos + 1) .reason
+            (out.set! outPos b)
+        else
+          .error (.invalidReasonPhrase reason)
       else
-        .error (.invalidReasonPhrase reason)
+        -- Every obs-text octet is a reason-phrase octet.
+        encodeResponseHeadRest reason headers 0 "" "" ⟨pos.byteIdx + 1⟩ (outPos + 1) .reason
+          (out.set! outPos b)
     else
-      let out := (out.push 13).push 10
+      let out := writeCrlf out outPos
+      let outPos := outPos + 2
       if h0 : 0 < headers.size then
         let header := headers[0]
         if header.name.utf8ByteSize == 0 then
           .error (.invalidHeader .emptyName)
         else
-          encodeResponseHeadRest reason headers 0 header.name header.value ⟨0⟩ .name out
+          encodeResponseHeadRest reason headers 0 header.name header.value ⟨0⟩ outPos .name out
       else
-        .ok ((out.push 13).push 10)
+        .ok (writeCrlf out outPos)
   | .name =>
     if h : pos.byteIdx < name.utf8ByteSize then
       let b := String.getUTF8Byte name pos (by
         simpa [String.rawEndPos, String.Pos.Raw.lt_iff] using h)
-      if isTokenOctet b then
-        encodeResponseHeadRest reason headers hi name value ⟨pos.byteIdx + 1⟩ .name
-          (out.push b)
+      if b.toNat < 128 then
+        if isTokenOctet b then
+          encodeResponseHeadRest reason headers hi name value ⟨pos.byteIdx + 1⟩ (outPos + 1)
+            .name (out.set! outPos b)
+        else
+          .error (.invalidHeader (.nonTokenName name))
       else
         .error (.invalidHeader (.nonTokenName name))
     else
-      let out := (out.push 58).push 32
-      encodeResponseHeadRest reason headers hi name value ⟨0⟩ .value out
+      let out := (out.set! outPos 58).set! (outPos + 1) 32
+      encodeResponseHeadRest reason headers hi name value ⟨0⟩ (outPos + 2) .value out
   | .value =>
     if h : pos.byteIdx < value.utf8ByteSize then
-      let c := String.Pos.Raw.get value pos
-      have hc : 0 < (String.Pos.Raw.get value pos).utf8Size := Char.utf8Size_pos _
-      let next := pos.byteIdx + c.utf8Size
-      if isFieldValueChar c then
-        encodeResponseHeadRest reason headers hi name value ⟨next⟩ .value
-          (out.push (UInt8.ofNat c.toNat))
+      let b := String.getUTF8Byte value pos (by
+        simpa [String.rawEndPos, String.Pos.Raw.lt_iff] using h)
+      if b.toNat < 128 then
+        if isFieldValueOctet b then
+          encodeResponseHeadRest reason headers hi name value ⟨pos.byteIdx + 1⟩ (outPos + 1)
+            .value (out.set! outPos b)
+        else
+          .error (.invalidHeader (.controlInValue name))
       else
-        .error (.invalidHeader (.controlInValue name))
+        -- Non-ASCII carrier: decode the character and write the single octet its code point
+        -- names, preserving raw obs-text rather than its UTF-8 spelling.
+        let c := String.Pos.Raw.get value pos
+        have hc : 0 < (String.Pos.Raw.get value pos).utf8Size := Char.utf8Size_pos _
+        let next := pos.byteIdx + c.utf8Size
+        if isFieldValueChar c then
+          encodeResponseHeadRest reason headers hi name value ⟨next⟩ (outPos + 1) .value
+            (out.set! outPos (UInt8.ofNat c.toNat))
+        else
+          .error (.invalidHeader (.controlInValue name))
     else
-      let out := (out.push 13).push 10
+      let out := writeCrlf out outPos
+      let outPos := outPos + 2
       let nextHi := hi + 1
       if hn : nextHi < headers.size then
         let header := headers[nextHi]
         if header.name.utf8ByteSize == 0 then
           .error (.invalidHeader .emptyName)
         else
-          encodeResponseHeadRest reason headers nextHi header.name header.value ⟨0⟩ .name out
+          encodeResponseHeadRest reason headers nextHi header.name header.value ⟨0⟩ outPos .name
+            out
       else
-        .ok ((out.push 13).push 10)
+        .ok (writeCrlf out outPos)
 termination_by
   (match phase with | .reason => headers.size | _ => headers.size - hi,
    match phase with | .reason => 2 | .name => 1 | .value => 0,
@@ -1012,26 +1808,25 @@ know how the body will be delivered, so this function neither adds nor removes a
 def encodeResponseHead (status : Status) (headers : Array Header := #[])
     (version : Version := Version.http11) (reasonPhrase : String := "") :
     Except Error ByteArray :=
-  let total := 15 + reasonPhrase.utf8ByteSize + 2 + headersByteSize headers 0 0
-  let out := ByteArray.emptyWithCapacity total
   match version.minor with
   | some minor =>
     let major := version.major
     if major < 10 && minor < 10 then
-      let out :=
-        out.push 72 |>.push 84 |>.push 84 |>.push 80 |>.push 47
-          |>.push (UInt8.ofNat (48 + major))
-          |>.push 46
-          |>.push (UInt8.ofNat (48 + minor))
-          |>.push 32
       let code := status.code
       if 100 ≤ code && code ≤ 999 then
+        let total := 15 + reasonPhrase.utf8ByteSize + 2 + headersByteSize headers 0 0
+        let out := preallocatedBytes total
         let out :=
-          out.push (UInt8.ofNat (48 + code / 100))
-            |>.push (UInt8.ofNat (48 + (code / 10) % 10))
-            |>.push (UInt8.ofNat (48 + code % 10))
-            |>.push 32
-        encodeResponseHeadRest reasonPhrase headers 0 "" "" ⟨0⟩ .reason out
+          out.set! 0 72 |>.set! 1 84 |>.set! 2 84 |>.set! 3 80 |>.set! 4 47
+            |>.set! 5 (UInt8.ofNat (48 + major))
+            |>.set! 6 46
+            |>.set! 7 (UInt8.ofNat (48 + minor))
+            |>.set! 8 32
+            |>.set! 9 (UInt8.ofNat (48 + code / 100))
+            |>.set! 10 (UInt8.ofNat (48 + (code / 10) % 10))
+            |>.set! 11 (UInt8.ofNat (48 + code % 10))
+            |>.set! 12 32
+        encodeResponseHeadRest reasonPhrase headers 0 "" "" ⟨0⟩ 13 .reason out
       else
         .error (.statusOutOfRange code)
     else

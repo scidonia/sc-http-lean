@@ -1,8 +1,12 @@
 // Anchor HTTP server and client anchor in hyper 1.x on Tokio.
 //
 // Server role (default): serves the fixed 200-byte body on loopback with http1
-// or cleartext h2c (prior knowledge), prints `PORT <n>` before serving, and
-// exits 0 when stdin reaches EOF. The default request handling is unchanged.
+// or cleartext h2c (prior knowledge), prints `PORT <n>` and one
+// `serve-server runtime=<single|multi> workers=<n> declared_workers=<n|auto>`
+// line before serving, and exits 0 when stdin reaches EOF. The default request
+// handling and default unsized multi-thread Tokio runtime are unchanged.
+// `--runtime single` selects the current-thread runtime; `--runtime multi
+// --tokio-workers <n>` selects an explicit multi-thread worker count.
 // Behind `--workload` the peer also serves the focused client-performance
 // workloads; `--max-streams` sets the H2 advertised SETTINGS_MAX_CONCURRENT_STREAMS.
 //
@@ -36,13 +40,17 @@
 //     pending_limit=<n> handshake=<cold|reuse|none>
 //     warmup_s=<f.3> measure_s=<f.3> wall_s=<f.3>
 //     completed=<n> failed=<n> busy=0 req_s=<f.3> p50_ns=<n> p99_ns=<n>
+// `wall_s` is the measured-window wall seconds (warmup end through the end of
+// the measured loops). When `ANCHOR_METRICS_DIR` is set non-empty, the client
+// writes `<dir>/<pid>.metrics` with window_cpu_s, pre_window_cpu_s,
+// total_cpu_s, total_wall_s and measure_wall_s before printing the row.
 // The row is printed after the measured window; the process then waits for
 // stdin EOF before exiting (nonzero when any operation failed) so the
 // orchestrator can sample process CPU before releasing stdin.
 use std::convert::Infallible;
 use std::io::Write;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -167,6 +175,8 @@ struct ServerConfig {
     proto: Proto,
     workload: ServerWorkload,
     max_streams: Option<u32>,
+    runtime: RuntimeKind,
+    workers: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -538,6 +548,22 @@ async fn server_main(cfg: ServerConfig) {
         }
     };
     println!("PORT {port}");
+    let (workers, declared_workers) = match (cfg.runtime, cfg.workers) {
+        (RuntimeKind::Single, _) => (1, "1".to_string()),
+        (RuntimeKind::Multi, Some(workers)) => (workers, workers.to_string()),
+        (RuntimeKind::Multi, None) => (
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(1),
+            "auto".to_string(),
+        ),
+    };
+    println!(
+        "serve-server runtime={} workers={} declared_workers={}",
+        cfg.runtime.as_str(),
+        workers,
+        declared_workers
+    );
     if let Err(error) = std::io::stdout().flush() {
         eprintln!("anchor-hyper stdout flush failed: {error}");
         std::process::exit(1);
@@ -986,7 +1012,29 @@ fn percentile(sorted: &[u64], percentile: usize) -> u64 {
     sorted[index]
 }
 
+fn read_self_cpu_ticks() -> u64 {
+    // /proc/self/stat utime and stime are fields 14 and 15 (1-based); after the
+    // comm field's closing ") " the remaining whitespace-split fields start at
+    // state (field 3), so utime is index 11 and stime is index 12.
+    let text = match std::fs::read_to_string("/proc/self/stat") {
+        Ok(text) => text,
+        Err(_) => return 0,
+    };
+    let after = match text.rfind(") ") {
+        Some(index) => &text[index + 2..],
+        None => return 0,
+    };
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    if fields.len() < 13 {
+        return 0;
+    }
+    let utime = fields[11].parse::<u64>().unwrap_or(0);
+    let stime = fields[12].parse::<u64>().unwrap_or(0);
+    utime.saturating_add(stime)
+}
+
 async fn client_main(cfg: ClientConfig) -> i32 {
+    let process_start = Instant::now();
     let cfg = Arc::new(cfg);
     let data = Arc::new(WorkloadData::new());
     let pool = if cfg.handshake == HandshakeMode::Cold {
@@ -1008,6 +1056,15 @@ async fn client_main(cfg: ClientConfig) -> i32 {
     let t0 = Instant::now();
     let warmup_end = t0 + cfg.warmup;
     let measure_end = warmup_end + cfg.measure;
+    let pre_ticks = Arc::new(AtomicU64::new(0));
+    let pre_ticks_warmup = pre_ticks.clone();
+    let warmup_duration = cfg.warmup;
+    let warmup_handle = std::thread::spawn(move || {
+        if !warmup_duration.is_zero() {
+            std::thread::sleep(warmup_duration);
+        }
+        pre_ticks_warmup.store(read_self_cpu_ticks(), Ordering::SeqCst);
+    });
     let mut handles = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency {
         handles.push(tokio::spawn(run_worker(
@@ -1041,7 +1098,16 @@ async fn client_main(cfg: ClientConfig) -> i32 {
             }
         }
     }
-    let wall = t0.elapsed();
+    let _ = warmup_handle.join();
+    let end_ticks = read_self_cpu_ticks();
+    let wall = (t0 + cfg.warmup).elapsed();
+    let total_wall = process_start.elapsed();
+    let pre_ticks_val = pre_ticks.load(Ordering::SeqCst);
+    let window_ticks = end_ticks.saturating_sub(pre_ticks_val);
+    let cpu_scale = 100.0f64;
+    let window_cpu_s = window_ticks as f64 / cpu_scale;
+    let pre_window_cpu_s = pre_ticks_val as f64 / cpu_scale;
+    let total_cpu_s = end_ticks as f64 / cpu_scale;
     let measure_s = cfg.measure.as_secs_f64();
     let warmup_s = cfg.warmup.as_secs_f64();
     let req_s = if measure_s > 0.0 {
@@ -1057,6 +1123,28 @@ async fn client_main(cfg: ClientConfig) -> i32 {
         None => "default".to_string(),
     };
     let endpoint = format!("{}:{}", cfg.host, cfg.port);
+    if let Ok(metrics_dir) = std::env::var("ANCHOR_METRICS_DIR") {
+        if !metrics_dir.is_empty() {
+            if let Err(error) = std::fs::create_dir_all(&metrics_dir) {
+                eprintln!("anchor-hyper client metrics directory failed ({endpoint}): {error}");
+                return 1;
+            }
+            let metrics_path = std::path::Path::new(&metrics_dir)
+                .join(format!("{}.metrics", std::process::id()));
+            let metrics_text = format!(
+                "window_cpu_s={:.3}\npre_window_cpu_s={:.3}\ntotal_cpu_s={:.3}\ntotal_wall_s={:.3}\nmeasure_wall_s={:.3}\n",
+                window_cpu_s,
+                pre_window_cpu_s,
+                total_cpu_s,
+                total_wall.as_secs_f64(),
+                wall.as_secs_f64()
+            );
+            if let Err(error) = std::fs::write(&metrics_path, metrics_text) {
+                eprintln!("anchor-hyper client metrics write failed ({endpoint}): {error}");
+                return 1;
+            }
+        }
+    }
     let row = format!(
         "cperf-client client=hyper protocol={} workload={} runtime={} workers={} declared_workers={} connections={} max_connections={} m={} concurrency={} pending_limit={} handshake={} warmup_s={:.3} measure_s={:.3} wall_s={:.3} completed={} failed={} busy=0 req_s={:.3} p50_ns={} p99_ns={}",
         cfg.proto.as_str(),
@@ -1123,13 +1211,15 @@ async fn client_main(cfg: ClientConfig) -> i32 {
 
 const USAGE: &str = "\
 usage:
-  anchor-hyper --proto <h1|h2> [--role server] [--workload <fixed|bodyless|small|upload|streaming|duplex|subscription|backpressure>] [--max-streams <n>]
+  anchor-hyper --proto <h1|h2> [--role server] [--runtime <single|multi>] [--tokio-workers <n>] [--workload <fixed|bodyless|small|upload|streaming|duplex|subscription|backpressure>] [--max-streams <n>]
   anchor-hyper --role client --proto <h1|h2> --port <n> [--host <addr>] [--runtime <single|multi>] [--tokio-workers <n>] [--workload <bodyless|small|upload|streaming|duplex|subscription|handshake|backpressure>] [--warmup-ms <n>|--warmup-seconds <s>] [--duration-ms <n>|--measure-seconds <s>] [--connections <n>] [--max-connections <n>] [--m <n>] [--concurrency <n>] [--handshake <cold|reuse|none>]
 
 workloads: bodyless, small, upload, streaming, duplex (h2), subscription (h2),
 handshake (client, --handshake cold|reuse), backpressure
-The client prints one `cperf-client ...` keyed row after the measured window,
-then waits for stdin EOF before exiting (nonzero on any failure).";
+--tokio-workers requires an explicit --runtime multi on both roles.
+The server prints `PORT <n>` then one `serve-server ...` metadata row before
+serving. The client prints one `cperf-client ...` keyed row after the measured
+window, then waits for stdin EOF before exiting (nonzero on any failure).";
 
 fn usage_error(message: &str) -> ! {
     eprintln!("{message}");
@@ -1252,6 +1342,8 @@ fn parse_server(args: &[String]) -> ServerConfig {
     let mut proto: Option<Proto> = None;
     let mut workload = ServerWorkload::Fixed;
     let mut max_streams: Option<u32> = None;
+    let mut runtime: Option<RuntimeKind> = None;
+    let mut tokio_workers: Option<usize> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -1277,6 +1369,20 @@ fn parse_server(args: &[String]) -> ServerConfig {
                 }
                 max_streams = Some(parsed as u32);
             }
+            "--runtime" => {
+                let value = next_value(args, &mut index, "--runtime");
+                runtime = Some(match value.as_str() {
+                    "single" => RuntimeKind::Single,
+                    "multi" => RuntimeKind::Multi,
+                    other => usage_error(&format!(
+                        "unknown runtime {other:?} (expected single or multi)"
+                    )),
+                });
+            }
+            "--tokio-workers" => {
+                let value = next_value(args, &mut index, "--tokio-workers");
+                tokio_workers = Some(parse_positive_usize(&value, "--tokio-workers"));
+            }
             other => {
                 eprintln!("unexpected argument {other:?}");
                 eprintln!("{USAGE}");
@@ -1300,10 +1406,16 @@ fn parse_server(args: &[String]) -> ServerConfig {
     {
         usage_error("--workload duplex/subscription requires --proto h2");
     }
+    if tokio_workers.is_some() && runtime != Some(RuntimeKind::Multi) {
+        usage_error("--tokio-workers requires --runtime multi");
+    }
+    let runtime = runtime.unwrap_or(RuntimeKind::Multi);
     ServerConfig {
         proto,
         workload,
         max_streams,
+        runtime,
+        workers: tokio_workers,
     }
 }
 
@@ -1503,7 +1615,21 @@ fn main() {
     match detect_role(&args) {
         Role::Server => {
             let cfg = parse_server(&args);
-            let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            let runtime = match cfg.runtime {
+                RuntimeKind::Single => tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build(),
+                RuntimeKind::Multi => match cfg.workers {
+                    Some(workers) => tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(workers)
+                        .enable_all()
+                        .build(),
+                    None => tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build(),
+                },
+            };
+            let runtime = match runtime {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     eprintln!("anchor-hyper runtime failed: {error}");

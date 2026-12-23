@@ -288,7 +288,7 @@ cell_scalar() {
   local s="$1"
   if [ "${#s}" -ge 2 ] && [ "${s:0:1}" = '`' ] && [ "${s: -1}" = '`' ]; then
     local inner="${s:1:${#s}-2}"
-    if [[ "$inner" != *'`'* ]]; then
+    if [[ $inner != *'`'* ]]; then
       s="$inner"
     fi
   fi
@@ -360,7 +360,7 @@ table_cell_ident_ok() {
 table_cell_text_ok() {
   local tsv="$1" key_col="$2" key_val="$3" val_col="$4" text="$5" cell
   cell="$(table_row_cell "$tsv" "$key_col" "$key_val" "$val_col")" || return 1
-  [[ "$cell" == *"$text"* ]]
+  [[ $cell == *"$text"* ]]
 }
 
 table_axes_ok() {
@@ -375,12 +375,12 @@ table_axes_ok() {
     seg="${segs[$i]}"
     seg="${seg#"${seg%%[![:space:]]*}"}"
     seg="${seg%"${seg##*[![:space:]]}"}"
-    while [[ "$seg" == *'  '* ]]; do seg="${seg//  / }"; done
+    while [[ $seg == *'  '* ]]; do seg="${seg//  / }"; done
     if [ "$i" -lt 3 ]; then
       [ "$(cell_scalar "$seg")" = "${exp[$i]}" ] || return 1
     else
       e="${exp[$i]}"
-      [[ "$seg" == "$e" || "$seg" == "$e "* || "$seg" == "$e+"* ]] || return 1
+      [[ $seg == "$e" || $seg == "$e "* || $seg == "$e+"* ]] || return 1
     fi
   done
   return 0
@@ -803,6 +803,8 @@ require_file_fact "$package_readme" matrix-glossary topology-carrier-group '`car
 require_file_fact "$package_readme" matrix-glossary placement-axis 'placement'
 require_file_fact "$package_readme" matrix-glossary placement-pinned '`pinned`'
 require_file_fact "$package_readme" matrix-glossary placement-queued '`queued`'
+require_file_fact "$package_readme" matrix-glossary placement-queued-rehome 'rehomes the accepted connection body to a'
+require_file_fact "$package_readme" matrix-glossary placement-queued-target 'chosen target carrier'"'"'s owner lane'
 require_file_fact "$package_readme" matrix-glossary handler-contract-axis 'handler contract'
 require_file_fact "$package_readme" matrix-glossary handler-streaming '`streaming`'
 require_file_fact "$package_readme" matrix-glossary handler-buffered '`buffered`'
@@ -942,6 +944,21 @@ require_file_fact "$package_readme" matrix-routes dispatch-report-variant '`Disp
 require_file_fact "$package_readme" matrix-routes h2-default-dispatch '`H2Options.dispatch`'
 require_file_fact "$package_readme" matrix-routes h2-default-mailbox 'default `.mailbox`'
 require_file_fact "$package_readme" matrix-routes h2-inline-options '`H2InlineOptions`'
+require_file_fact "$package_readme" matrix-routes h2-trailer-siblings 'they add no canonical route-table'
+require_file_fact "$package_readme" matrix-routes h2-trailer-arms 'benchmark arms, or changes to the 20/26/17 arm counts'
+require_file_fact "$package_readme" matrix-routes sink-sibling-count 'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points'
+require_file_fact "$package_readme" matrix-routes sink-sibling-intro 'The five streaming-response-sink sibling entry points'
+for sink_route in \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH1SinglePinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'HttpServerLeanin.serveH2SinglePinnedStreamingSink'; do
+  require_file_fact "$package_readme" matrix-routes "sink-route-$sink_route" "$sink_route"
+done
+require_file_fact "$package_readme" matrix-routes sink-no-arm 'reuse the five corresponding route-matrix cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts'
+require_file_fact "$package_readme" matrix-routes sink-semantics 'commit/flush the streaming head before the producer'
+require_file_fact "$package_readme" matrix-routes sink-no-pool 'capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-routes: canonical route matrix rows and aliases present\n'
 fi
@@ -1016,6 +1033,41 @@ for unchanged_type in \
   '`ClientPool`'; do
   require_file_fact "$package_readme" matrix-dispatch "unchanged-$unchanged_type" "$unchanged_type"
 done
+for new_h2_fact in \
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'Http.H2.Server.Event.responseTrailers' \
+  'Http.H2.Server.encodeResponseTrailers' \
+  'Http.H2.Server.maxResponsePendingBytes' \
+  'Http.H2.Server.State.responsePendingBytes' \
+  'Http.H2.Server.State.responseCredit' \
+  'serveH2SharedPoolWidth'; do
+  require_file_fact "$package_readme" matrix-dispatch "new-h2-$new_h2_fact" "$new_h2_fact"
+done
+require_file_fact "$package_readme" matrix-dispatch h2-uniform-framing 'uniform non-final DATA plus one empty final DATA `END_STREAM` framing'
+for new_sink_fact in \
+  'Http.Server.StreamingResponseHead' \
+  'Http.Server.ResponseSinkStatus' \
+  'ResponseSink' \
+  'PinnedResponsePlan' \
+  'ResponsePlan' \
+  'PinnedResponsePlanHandler' \
+  'PinnedStreamingRequest' \
+  'PinnedStreamingBodyReader' \
+  'PinnedBodyRead' \
+  'H2ResponseSink' \
+  'H2ResponsePlan' \
+  'H2ResponsePlanResult' \
+  'H2ResponsePlanHandler'; do
+  require_file_fact "$package_readme" matrix-dispatch "new-sink-$new_sink_fact" "$new_sink_fact"
+done
+require_file_fact "$package_readme" matrix-dispatch sink-opaque 'opaque H1 sink token with `ready`/`write`/`end`/`waitClosed`/`status` operations; no public constructor, field, or eliminator'
+require_file_fact "$package_readme" matrix-dispatch sink-h2-opaque 'opaque H2 sink token with EAsync `ready`/`write`/`end`/`waitClosed`/`status` operations; no public constructor, field, or eliminator'
+require_file_fact "$package_readme" matrix-dispatch sink-no-pool 'capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream'
+require_file_fact "$package_readme" matrix-dispatch sink-finite-parity 'keep `.finite` eager/attested fast paths and existing routes unchanged'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-dispatch: dispatch-adjacent and handler/contract type facts present\n'
 fi
@@ -1239,6 +1291,239 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-mapping: benchmark vocabulary and focused-driver mapping present\n'
 fi
 
+# --- Matched-worker serving-matrix profile and server controls (package README) ---
+group_fail=0
+matched_profile_heading='### Matched-worker serving-matrix profile (26 arms)'
+matched_controls_heading='### Serving-matrix server controls and row metadata'
+focused_scaling_heading='### Focused scaling arms (17 arms)'
+for heading in "$matched_profile_heading" "$matched_controls_heading"; do
+  heading_count="$(grep -cxF -- "$heading" "$package_readme" || true)"
+  if [ "${heading_count:-0}" -ne 1 ]; then
+    printf 'FAIL matrix-matched: heading appears %s times in %s, expected exactly 1: %s\n' \
+      "${heading_count:-0}" "$package_readme" "$heading" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+done
+matched_profile_line="$(grep -nxF -- "$matched_profile_heading" "$package_readme" | cut -d: -f1 | head -n 1)"
+matched_controls_line="$(grep -nxF -- "$matched_controls_heading" "$package_readme" | cut -d: -f1 | head -n 1)"
+focused_scaling_line="$(grep -nxF -- "$focused_scaling_heading" "$package_readme" | cut -d: -f1 | head -n 1)"
+if [ -z "$matched_profile_line" ] || [ -z "$matched_controls_line" ] || [ -z "$focused_scaling_line" ]; then
+  printf 'FAIL matrix-matched: required matched/server-controls/focused-scaling headings missing for line order\n' >&2
+  fail=$((fail + 1))
+  group_fail=1
+elif ! { [ "$matched_profile_line" -lt "$matched_controls_line" ] && [ "$matched_controls_line" -lt "$focused_scaling_line" ]; }; then
+  printf 'FAIL matrix-matched: heading order invalid (matched profile %s, server controls %s, focused scaling %s)\n' \
+    "$matched_profile_line" "$matched_controls_line" "$focused_scaling_line" >&2
+  fail=$((fail + 1))
+  group_fail=1
+fi
+pkg_subsection() {
+  awk -v h="$2" '$0 == h {on=1; next} on && /^#/ {exit} on' "$1"
+}
+require_matched_profile_fact() {
+  local name="$1" text="$2"
+  if ! printf '%s' "$matched_profile_flat" | grep -qF -- "$text"; then
+    printf 'FAIL matrix-matched: missing %s in matched-worker profile section (%s)\n' "$name" "$text" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+matched_profile_section="$(pkg_subsection "$package_readme" "$matched_profile_heading")"
+matched_profile_flat="$(printf '%s\n' "$matched_profile_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [ -z "$matched_profile_flat" ]; then
+  printf 'FAIL matrix-matched: matched-worker profile section missing or empty\n' >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_matched_profile_fact driver '`bench/scripts/run-serving-matrix.sh`'
+  require_matched_profile_fact profiles '`--profile default|matched`'
+  require_matched_profile_fact default-profile '`default` is the historical 20-arm profile above'
+  require_matched_profile_fact matched-profile '`matched` declares the 26 matched-worker arms below in order'
+  require_matched_profile_fact matched-axis 'Node cluster, hyper single and explicit-multi, and Lean carrier-group workers at 1/2/4/8 for HTTP/1.1 and HTTP/2 under one fixed h2load construction'
+  require_matched_profile_fact construction 'one fresh server process per (arm, round)'
+  require_matched_profile_fact h2load 'h2load `-n <nrequests> -c 4` with `--h1` for H1 and `-p h2c -m 8` for H2'
+  require_matched_profile_fact warmup 'one discard 1000-request warmup on `h1-carrier-group-pinned-streaming`'
+  require_matched_profile_fact cpu-budget "worker-count matching pairs the server's request-processing worker/thread count, not a CPU budget"
+  require_matched_profile_fact diagnostic-rule 'unmatched-thread comparisons are diagnostic-only, never headline or acceptance evidence'
+fi
+matched_arms_table="$table_dir/matched-arms.tsv"
+if ! md_table_extract "$package_readme" \
+  'Canonical matched arm|Protocol|Server runtime / worker control' "$matched_arms_table"; then
+  printf 'FAIL matrix-matched: matched-worker arm table header not found in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_table_col_unique "$matched_arms_table" matrix-matched matched-arm-unique 1
+  matched_row_count="$(wc -l <"$matched_arms_table" | tr -d ' ')"
+  if [ "$matched_row_count" -ne 26 ]; then
+    printf 'FAIL matrix-matched: matched arm table has %s rows, expected exactly 26\n' "$matched_row_count" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+  matched_arm_specs=(
+    'node-h1-cluster-1|h1|node|1'
+    'node-h1-cluster-2|h1|node|2'
+    'node-h1-cluster-4|h1|node|4'
+    'node-h1-cluster-8|h1|node|8'
+    'hyper-h1-single|h1|hyper-single|1'
+    'hyper-h1-multi-1|h1|hyper-multi|1'
+    'hyper-h1-multi-2|h1|hyper-multi|2'
+    'hyper-h1-multi-4|h1|hyper-multi|4'
+    'hyper-h1-multi-8|h1|hyper-multi|8'
+    'h1-carrier-group-queued-buffered-w1|h1|lean-h1|1'
+    'h1-carrier-group-queued-buffered-w2|h1|lean-h1|2'
+    'h1-carrier-group-queued-buffered-w4|h1|lean-h1|4'
+    'h1-carrier-group-queued-buffered-w8|h1|lean-h1|8'
+    'node-h2-cluster-1|h2|node|1'
+    'node-h2-cluster-2|h2|node|2'
+    'node-h2-cluster-4|h2|node|4'
+    'node-h2-cluster-8|h2|node|8'
+    'hyper-h2-single|h2|hyper-single|1'
+    'hyper-h2-multi-1|h2|hyper-multi|1'
+    'hyper-h2-multi-2|h2|hyper-multi|2'
+    'hyper-h2-multi-4|h2|hyper-multi|4'
+    'hyper-h2-multi-8|h2|hyper-multi|8'
+    'h2-carrier-group-pinned-streaming-inline-w1|h2|lean-h2|1'
+    'h2-carrier-group-pinned-streaming-inline-w2|h2|lean-h2|2'
+    'h2-carrier-group-pinned-streaming-inline-w4|h2|lean-h2|4'
+    'h2-carrier-group-pinned-streaming-inline-w8|h2|lean-h2|8'
+  )
+  matched_index=0
+  for spec in "${matched_arm_specs[@]}"; do
+    IFS='|' read -r arm proto kind n <<<"$spec"
+    matched_index=$((matched_index + 1))
+    actual_arm="$(sed -n "${matched_index}p" "$matched_arms_table" | awk -F'\t' '{print $1}')"
+    actual_arm="$(cell_scalar "$actual_arm")"
+    if [ "$actual_arm" != "$arm" ]; then
+      printf 'FAIL matrix-matched: matched table row %s arm is %s, expected %s\n' "$matched_index" "$actual_arm" "$arm" >&2
+      fail=$((fail + 1))
+      group_fail=1
+    fi
+    require_table_cell_equals "$matched_arms_table" matrix-matched "matched-protocol-$arm" 1 "$arm" 2 "$proto"
+    case "$kind" in
+    node)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-node-$arm" 1 "$arm" 3 "Node cluster, $n worker"
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-node-control-$arm" 1 "$arm" 3 "\`--execution cluster --workers $n\`"
+      ;;
+    hyper-single)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-single-$arm" 1 "$arm" 3 'hyper current-thread runtime'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-single-control-$arm" 1 "$arm" 3 '`--runtime single`'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-single-workers-$arm" 1 "$arm" 3 'workers=1'
+      ;;
+    hyper-multi)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-multi-$arm" 1 "$arm" 3 'hyper explicit multi-thread Tokio'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-multi-control-$arm" 1 "$arm" 3 "\`--runtime multi --tokio-workers $n\`"
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-hyper-multi-workers-$arm" 1 "$arm" 3 "$n worker thread"
+      ;;
+    lean-h1)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h1-$arm" 1 "$arm" 3 'Lean carrier-group queued buffered'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h1-control-$arm" 1 "$arm" 3 "\`--workers $n\`"
+      ;;
+    lean-h2)
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h2-$arm" 1 "$arm" 3 'Lean carrier-group pinned streaming inline'
+      require_table_cell_text "$matched_arms_table" matrix-matched "matched-lean-h2-control-$arm" 1 "$arm" 3 "\`--workers $n\`"
+      ;;
+    esac
+  done
+fi
+matched_controls_section="$(pkg_subsection "$package_readme" "$matched_controls_heading")"
+matched_controls_flat="$(printf '%s\n' "$matched_controls_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_matched_controls_fact() {
+  local name="$1" text="$2"
+  if ! printf '%s' "$matched_controls_flat" | grep -qF -- "$text"; then
+    printf 'FAIL matrix-matched: missing %s in server-controls section (%s)\n' "$name" "$text" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+if [ -z "$matched_controls_flat" ]; then
+  printf 'FAIL matrix-matched: server-controls section missing or empty\n' >&2
+  fail=$((fail + 1))
+  group_fail=1
+else
+  require_matched_controls_fact driver '`bench/scripts/run-serving-matrix.sh`'
+  require_matched_controls_fact profiles '`--profile default|matched`'
+  require_matched_controls_fact options '`--rounds N`, `--nrequests N`, `--out DIR`, and `--skip-arm NAME`'
+  require_matched_controls_fact defaults '`default` is the 20-arm profile above and `matched` is the 26-arm profile above.'
+  require_matched_controls_fact lean-workers 'Every worker-aware mode honors `--workers N` (default 1)'
+  require_matched_controls_fact pinned-streaming-workers '`h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N `serve-carrier` rows'
+  require_matched_controls_fact pinned-streaming-no-connection 'it emits no `serve-connection` rows because its route has no `onAccepted?` observer'
+  require_matched_controls_fact lean-matched-routes 'Matched Lean H1 uses `h1-carrier-group-queued-buffered` and matched Lean H2 uses `h2-carrier-group-pinned-streaming-inline`'
+  require_matched_controls_fact lean-connections 'both emit sorted `serve-connection` rows and one `serve-connection-total` row'
+  require_matched_controls_fact lean-server-attestation 'Every HTTP serving mode emits one truthful `serve-server mode=<canonical mode> runtime=leanin workers=<actual> declared_workers=<declared>` row after `PORT <n>` and before serving.'
+  require_matched_controls_fact node-anchor '`node bench/anchor-node/server.mjs --proto h1|h2` keeps the single-process anchor (`--execution single --workers 1`, the default)'
+  require_matched_controls_fact node-cluster '`--execution cluster --workers N`, which forks N Node cluster worker processes sharing one announced loopback listener'
+  require_matched_controls_fact node-single-metadata 'serve-server runtime=single workers=1 declared_workers=1'
+  require_matched_controls_fact node-cluster-metadata 'serve-server runtime=cluster workers=N declared_workers=N'
+  require_matched_controls_fact node-refusal 'invalid worker or execution combinations refuse with usage text and no `PORT`'
+  require_matched_controls_fact hyper-controls '`anchor-hyper` server role accepts `--runtime single|multi` and `--tokio-workers N` (positive; `--tokio-workers` requires explicit `--runtime multi`)'
+  require_matched_controls_fact hyper-single-metadata '`--runtime single` builds the current-thread runtime and reports `serve-server runtime=single workers=1 declared_workers=1`'
+  require_matched_controls_fact hyper-multi-metadata '`--runtime multi --tokio-workers N` builds explicit multi-thread Tokio with N worker threads and reports `serve-server runtime=multi workers=N declared_workers=N`'
+  require_matched_controls_fact hyper-auto-metadata 'default unsized multi-thread runtime reports `serve-server runtime=multi workers=<available_parallelism> declared_workers=auto`'
+  require_matched_controls_fact hyper-refusal 'Invalid combinations refuse with usage text and no `PORT`.'
+  require_matched_controls_fact driver-validation 'fails on a missing, duplicate, or mismatched row'
+  require_matched_controls_fact meta-profile '`matrix-meta profile=<default|matched>`'
+  require_matched_controls_fact meta-server-workers 'keyed `server_workers`'
+  require_matched_controls_fact meta-construction '`construction`'
+  require_matched_controls_fact matrix-server-row '`matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N|auto>` row immediately before each `matrix round=<r> arm=<arm> url_port=<port> workers=<N> runtime=<token> req_s=<number> p50=<latency> p99=<latency> max=<latency>` row'
+  require_matched_controls_fact matrix-max 'where `max` is the h2load maximum request latency'
+  require_matched_controls_fact matrix-carrier 'sorted `matrix-carrier` rows beside each measured Lean arm'
+  require_matched_controls_fact matrix-connections '`matrix-connection` rows with one `matrix-connection-total` row forwarding Lean accepted-loop connection distribution for observer arms (every matched Lean arm; anchors emit none)'
+  require_matched_controls_fact docs-pointer 'recorded rows and diagnostic-only unmatched-thread rule live in `docs/PERFORMANCE.md` under **Recorded workstation development-loop matched-worker serving matrix (2026-12-21)**'
+  require_matched_controls_fact external-raw 'raw outputs are kept outside the tracked repository'
+  require_matched_controls_fact never-measured 'measured values are never asserted'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS matrix-matched: matched-worker profile heading, 26-arm table/order, definition/diagnostic rule, and server-controls section present\n'
+fi
+
+group_fail=0
+if grep -qF -- 'bench fixes' "$package_readme"; then
+  printf 'FAIL matrix-matched: stale bench-fixes worker wording remains in %s\n' "$package_readme" >&2
+  fail=$((fail + 1))
+  group_fail=1
+fi
+if [ -f "$mode_table" ]; then
+  mode_row_cell="$(table_row_cell "$mode_table" 1 'h1-serve' 3)" || mode_row_cell=''
+  for needle in 'serveH1CarrierGroupPinnedStreaming' '--workers n' 'default 1' 'n workers = n carriers = n acceptors'; do
+    if ! [[ $mode_row_cell == *"$needle"* ]]; then
+      printf 'FAIL matrix-matched: h1-serve mode row missing worker behavior %s (cell: %s)\n' "$needle" "$mode_row_cell" >&2
+      fail=$((fail + 1))
+      group_fail=1
+    fi
+  done
+  if [[ $mode_row_cell == *'p = 1'* || $mode_row_cell == *'bench fixes'* ]]; then
+    printf 'FAIL matrix-matched: h1-serve mode row still carries stale p = 1 / bench fixes wording\n' >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS matrix-matched-stale: stale bench-fixes p = 1 cell absent and h1-serve worker behavior corrected\n'
+fi
+
+group_fail=0
+root_readme_flat="$(tr '\n' ' ' <"$root_readme" | tr -s '[:space:]' ' ')"
+require_root_matched_fact() {
+  local name="$1" text="$2"
+  if ! printf '%s' "$root_readme_flat" | grep -qF -- "$text"; then
+    printf 'FAIL docs-matched-pointer: missing %s in %s (%s)\n' "$name" "$root_readme" "$text" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+require_root_matched_fact driver 'bench/scripts/run-serving-matrix.sh'
+require_root_matched_fact profiles '`--profile default` (the historical twenty-arm matrix) and a `--profile matched` (26 matched-worker arms'
+require_root_matched_fact matched-axis 'Node cluster workers, hyper single/explicit-multi runtimes, and Lean carrier-group workers at 1/2/4/8 for HTTP/1.1 and HTTP/2 under one fixed h2load construction'
+require_root_matched_fact anchors 'Node `--execution cluster --workers N`, hyper `--runtime single|multi --tokio-workers N`'
+require_root_matched_fact serve-server 'emit `serve-server` metadata that the driver validates'
+require_root_matched_fact docs-pointer 'Construction, the matched-worker definition, the recorded 26-arm table, and the diagnostic-only unmatched-thread rule are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop matched-worker serving matrix (2026-12-21)**'
+require_root_matched_fact external-raw 'raw outputs stay outside the tracked repository and measured values are never asserted'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS docs-matched-pointer: root README carries matched-profile pointer, controls, PERFORMANCE section pointer, diagnostic rule, and raw/never-asserted wording\n'
+fi
+
 # --- Compatibility/deprecation policy, LeanIn mapping, annotation policy ---
 group_fail=0
 for fact in \
@@ -1260,7 +1545,10 @@ group_fail=0
 for fact in \
   'Runtime.serveGroupCarriers' \
   'serveGroupCarriersWithReport' \
-  'serveGroupCarriersShared' \
+  'startCarriersFromOnExit' \
+  'Conn.rehome' \
+  'Spawn.spawnOn' \
+  'Conn.setDelivery' \
   'Runtime.serveSingleOwner' \
   'Runtime.servePinned' \
   'serveUntilStopped' \
@@ -1269,7 +1557,7 @@ for fact in \
   'Conn.serveBody' \
   'LeanIn/Http' \
   'v0.10.1' \
-  'v0.28.1' \
+  'v0.34.0' \
   '`serveGroupCarriersPinned`' \
   'no LeanIn upstream rename issue is warranted' \
   'LeanIn.Http' \
@@ -1298,7 +1586,7 @@ else
     'serveH1CarrierGroupPinnedDispatchWithReport|serveGroupCarriersWithReport'
     'serveH2CarrierGroupPinnedStreaming|Runtime.serveGroupCarriers'
     'serveH2CarrierGroupPinnedStreamingInline|Runtime.serveGroupCarriers'
-    'serveH1CarrierGroupQueuedBuffered|serveGroupCarriersShared'
+    'serveH1CarrierGroupQueuedBuffered|Conn.rehome'
     'StdHandler|Runtime.serveUntilStopped'
     'Compat|Runtime.serveUntilStopped'
   )
@@ -1308,8 +1596,12 @@ else
     require_table_cell_ident "$leanin_table" matrix-leanin \
       "leanin-map-$route" 1 "$route" 2 "$primitive"
   done
+  for h1q_extra in 'Spawn.spawnOn' 'Conn.setDelivery' 'Io.directViewPlan'; do
+    require_table_cell_ident "$leanin_table" matrix-leanin \
+      "leanin-map-serveH1CarrierGroupQueuedBuffered-$h1q_extra" 1 'serveH1CarrierGroupQueuedBuffered' 2 "$h1q_extra"
+  done
   queued_single_route='serveH1SingleQueuedBuffered'
-  for primitive in 'Listener.bind' 'startCarriersFrom' 'spawnShared' 'Conn.serveBody'; do
+  for primitive in 'Listener.bind' 'startCarriersFrom' 'Conn.rehome' 'Spawn.spawnOn'; do
     require_table_cell_ident "$leanin_table" matrix-leanin \
       "leanin-map-$queued_single_route-$primitive" 1 "$queued_single_route" 2 "$primitive"
   done
@@ -1332,6 +1624,11 @@ for fact in \
   require_file_fact "$package_readme" matrix-history "policy-$fact" "$fact"
 done
 require_file_fact "$package_readme" matrix-history performance-doc 'docs/PERFORMANCE.md'
+require_file_fact "$package_readme" matrix-h1q rehome-placement '`queued-carrier-rehome-placement`'
+require_file_fact "$package_readme" matrix-h1q direct-slot '`hits=0 fallbacks=0`'
+require_file_fact "$package_readme" matrix-h1q shared-group-count '242 PASS across rows'
+require_file_fact "$package_readme" matrix-h1q rehome-spawn '`Conn.rehome`'
+require_file_fact "$package_readme" matrix-h1q spawn-on '`Spawn.spawnOn`'
 require_file_fact "$package_readme" matrix-history h1-doc 'bench/scripts/H1-VERIFICATION.md'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-history: historical-row annotation policy present\n'
@@ -1353,8 +1650,33 @@ for route in \
   'serveH1SingleQueuedBuffered' \
   'serveH2CarrierGroupPinnedStreaming' \
   'serveH2CarrierGroupPinnedStreamingInline' \
-  'serveH2SinglePinnedStreaming'; do
+  'serveH2SinglePinnedStreaming' \
+  'serveH1CarrierGroupPinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'serveH2SinglePinnedStreamingSink'; do
   require_file_fact "$root_readme" docs-new-names "root-route-$route" "$route"
+done
+for fact in \
+  'http-server-leanin-proxy-streaming-sink-contract' \
+  '1316 assertions across PS1–PS10' \
+  'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points'; do
+  require_file_fact "$root_readme" docs-new-names "root-sink-$fact" "$fact"
+done
+for fact in \
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'maxResponsePendingBytes' \
+  'responsePendingBytes' \
+  'responseCredit' \
+  'encodeResponseTrailers' \
+  'serveH2SharedPoolWidth' \
+  'compiled reader child'; do
+  require_file_fact "$root_readme" docs-new-names "root-h2-$fact" "$fact"
 done
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS docs-new-names: root README route names and glossary pointer present\n'
@@ -1391,15 +1713,52 @@ for route in \
   'serveH1SingleQueuedBuffered' \
   'serveH2CarrierGroupPinnedStreaming' \
   'serveH2CarrierGroupPinnedStreamingInline' \
-  'serveH2SinglePinnedStreaming'; do
+  'serveH2SinglePinnedStreaming' \
+  'serveH1CarrierGroupPinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'serveH2SinglePinnedStreamingSink'; do
   require_agents_behavior_fact "agents-behavior-route-$route" "$route"
 done
 for handler in \
   'BufferedHandler' \
   'PinnedStreamingHandler' \
   'H2StreamingHandler' \
-  'ReadControls'; do
+  'H2Response' \
+  'H2TrailerStreamingHandler' \
+  'ReadControls' \
+  'StreamingResponseHead' \
+  'ResponseSinkStatus' \
+  'ResponseSink' \
+  'PinnedResponsePlan' \
+  'ResponsePlan' \
+  'PinnedResponsePlanHandler' \
+  'PinnedStreamingRequest' \
+  'PinnedBodyRead' \
+  'PinnedStreamingBodyReader' \
+  'H2ResponseSink' \
+  'H2ResponsePlan' \
+  'H2ResponsePlanResult' \
+  'H2ResponsePlanHandler'; do
   require_agents_behavior_fact "agents-behavior-handler-$handler" "$handler"
+done
+for fact in \
+  'serveH2CarrierGroupPinnedStreamingTrailers' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'maxResponsePendingBytes' \
+  'responsePendingBytes' \
+  'responseCredit' \
+  'encodeResponseTrailers' \
+  'serveH2SharedPoolWidth' \
+  'compiled reader child' \
+  'uniform framing' \
+  'http-server-leanin-proxy-streaming-sink-contract' \
+  '1316 PASS assertions across rows PS1–PS10' \
+  'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points' \
+  'no blocking-pool worker pinned per idle or gated stream'; do
+  require_agents_behavior_fact "agents-behavior-h2-$fact" "$fact"
 done
 for route in \
   'serveH1CarrierGroupPinnedBuffered' \
@@ -1433,9 +1792,28 @@ for mode in \
   'h2-carrier-group-pinned-streaming-dispatch-inline'; do
   require_file_fact "$performance" docs-performance "performance-mode-$mode" "$mode"
 done
+for sink_route in \
+  'serveH1CarrierGroupPinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingSink' \
+  'serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'serveH2SinglePinnedStreamingSink' \
+  'http-server-leanin-proxy-streaming-sink-contract'; do
+  require_file_fact "$performance" docs-performance "performance-sink-$sink_route" "$sink_route"
+done
 require_file_fact "$performance" docs-performance historical-old-row '| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |'
 require_file_fact "$performance" docs-performance historical-old-meta 'oldshape-meta arms=h1-shared,h1-compat,node-h1'
 require_file_fact "$performance" docs-performance historical-old-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+for fact in \
+  'H2TrailerStreamingHandler' \
+  'serveH2CarrierGroupPinnedStreamingInlineTrailers' \
+  'serveH2SinglePinnedStreamingTrailers' \
+  'maxResponsePendingBytes' \
+  'encodeResponseTrailers' \
+  'serveH2SharedPoolWidth' \
+  'compiled connection reader child'; do
+  require_file_fact "$performance" docs-performance "performance-h2-$fact" "$fact"
+done
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS docs-performance: PERFORMANCE route matrix pointer, annotation, and historical anchors present\n'
 fi
@@ -1467,6 +1845,84 @@ require_file_fact "$transport_leanin" docs-transport client-facade-legacy-h1 'h1
 require_file_fact "$transport_leanin" docs-transport client-facade-alias-policy 'legacy'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS docs-transport: transport-leanin README canonical client-facade modes present\n'
+fi
+
+# --- H1P owner-lane adoption and revision-11 criterion facts ---
+group_fail=0
+require_h1p_flat_fact() {
+  local file="$1" name="$2" text="$3"
+  local flat
+  flat="$(tr '\n' ' ' <"$file" | tr -s '[:space:]' ' ')"
+  if [[ $flat != *"$text"* ]]; then
+    printf 'FAIL docs-h1p: missing %s in %s\n' "$name" "$file" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$package_readme" "pkg-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+adoption-pointer@@@H1P owner-lane adoption on this pin
+recv-send@@@Pinned streaming reads through `PinnedConn.recvWithPinned` (direct receive) and writes through `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`
+buffered-direct-loop@@@the pinned buffered group runs a direct owner-lane `Pinned` loop (not a compiled `recvWith?`/`sendAsync` machine) with the owner context bound once per connection
+buffered-owner-context@@@binds its handler owner context once per connection
+buffered-table-loop@@@The connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine): it reads through `PinnedConn.recvWithPinned`
+inline-fused@@@dispatch inline uses fused owner-lane bookkeeping
+mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation deferred on `#298`/`#302`/`#316`
+p2-preserved@@@The P2 streaming-response-sink routes (`ResponseSink`, `StreamJob`, `PinnedResponsePlan`) are preserved unchanged.
+criterion@@@the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all)
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+adverse@@@pipelined group streaming Ir `+6.3%` and alloc `+11.5%`, pipelined single streaming Ir `+6.4%` and alloc `+11.6%`, and dispatch inline pipelined throughput `-22.9%`
+throughput@@@`1.042x` group streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox (deferred baseline) and `1.962x` pinned buffered
+report-pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+EOF
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$root_readme" "root-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+criterion@@@The H1P owner-lane adoption on LeanIn `v0.30.0` satisfies the approved revision-11 acceptance criterion
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+buffered-direct-loop@@@The connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine)
+mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation
+send-helper@@@PinnedConn.sendAllOnDeliverRoute
+EOF
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$agents" "agents-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+adoption-bullet@@@H1P owner-lane adoption on LeanIn `v0.30.0`
+criterion@@@the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all)
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation deferred on `#298`/`#302`/`#316`
+p2-preserved@@@P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes are preserved
+send-helper@@@PinnedConn.sendAllOnDeliverRoute
+EOF
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$performance" "performance-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+heading@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+criterion@@@the owner-lane eager/ready fast path is lock-free with no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@Final state `412 PASS / 0 FAIL`; base `408 PASS / 4 FAIL` on the scenarios' own `pinnedTaken` assertions
+adverse@@@Adverse rows disclosed: pipelined group streaming Ir `+6.3%` and alloc `+11.5%`; pipelined single streaming Ir `+6.4%` and alloc `+11.6%`; dispatch inline pipelined throughput `-22.9%`.
+paired-params@@@h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1
+pipelined-client@@@Pipelined external Node client (`N=10000` one-write batches, 3 rounds
+mailbox-deferred@@@The dispatch mailbox selection is deferred baseline (`#298`/`#302`/`#316`), not claimed lock-free or faster.
+residual-basemutex@@@`std::mutex`/`lean_io_basemutex` lock
+residual-watch@@@`Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`)
+throughput@@@`62223 -> 64857` (`1.042x`)
+pipelined-group@@@`75028 -> 81719` (`+8.9%`)
+pipelined-inline@@@dispatch inline `55785 -> 43009` (`-22.9%`
+preserved@@@The historical v0.30.0 pin section and earlier sections and rows remain preserved as history
+EOF
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS docs-h1p: H1P owner-lane adoption descriptions, revision-11 criterion, residual #319, adverse rows, contract results, and preserved history present across the documents\n'
 fi
 
 # --- Whole-document guards ---

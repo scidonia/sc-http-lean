@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.28.1 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.34.0 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,8 +21,8 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.28.1 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.28.1"
+/-- LeanIn, pinned to the v0.34.0 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
@@ -364,5 +364,25 @@ and stop-safe drain. It is not a default target and links with the same native a
 route checks. -/
 lean_exe «http-server-leanin-h1-single-pinned-streaming-contract» where
   root := `H1SinglePinnedStreamingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 route fast-path contract: loopback scenarios through the public pinned streaming and
+upgrade routes observe attested eager fixed response sources without opened readers, bodyless and
+bodyful request-cursor parity, generic and gated fallback controls, trailer and error behavior, and
+handover continuation bytes. It is not a default target and links with the same native arguments as
+the route checks. -/
+lean_exe «http-server-leanin-h1-route-fastpath-contract» where
+  root := `H1RouteFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The streaming response-sink route contract: check-owned loopback clients and an HTTP/2 peer
+drive the public owner-lane streaming response sink/plan routes of both protocols, observing head
+commitment before producers, backpressured pieces, trailers, request trailers, close/reset/stop
+cancellation and no blocking-pool pinning. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-proxy-streaming-sink-contract» where
+  root := `ProxyStreamingSinkContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

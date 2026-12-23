@@ -215,9 +215,9 @@ cross-origin credentials stripped with `:authority` rebound per hop, the buffere
 replay matrix including a started source's blocked 307 returned as-is and a body-dropping 302
 followed without reopening the source, and the early-response rows), plus the standalone
 connect-placement, wake-key, owner-affinity, pinned-receive and outbound-mailbox contracts under
-`check/contracts/`, and the top-level `check/H2OutboundLaneHandoffContract.lean` and unified
-stream policy contract `check/ClientStreamPolicyContract.lean`, described under
-Build and check.
+`check/contracts/`, and the top-level `check/H2OutboundLaneHandoffContract.lean`, unified
+stream policy contract `check/ClientStreamPolicyContract.lean` and client streaming contract
+`check/ClientStreamingContract.lean`, described under Build and check.
 
 ## Client facade
 
@@ -313,8 +313,9 @@ connections, and no registry or per-worker map is used.
 
 `Standalone.run` and `Standalone.openStream` have the same request and stream result types as
 `Client.run` and `Client.openStream` and apply the same shared policy. HTTP/1.1 serves
-await-only streams and refuses other kinds typed as `.refusal (.unsupportedKind kind)` before any
-pool work; HTTP/2 serves await-only, duplex and subscription streams. `Standalone.close : Standalone → LeanIn.Task.Async (Except Error (Option Error))` is owner-only, refuses queued work
+await-only and streaming streams and refuses `.duplex`/`.subscription` typed as
+`.refusal (.unsupportedKind kind)` before any pool work; HTTP/2 serves await-only, duplex,
+subscription and streaming streams. `Standalone.close : Standalone → LeanIn.Task.Async (Except Error (Option Error))` is owner-only, refuses queued work
 with `closing`, drains active work up to the deadline, closes its connection pool or connection
 and settles its pinned actor, and is idempotent. An absent lane returns typed `unboundContext`, a
 foreign executor `wrongExecutor` and another worker of the same executor `wrongWorker`; stream
@@ -334,18 +335,43 @@ before touching the adapter: an absent lane returns `.refusal .unboundContext`; 
 or executor returns `.refusal .wrongWorker`; only the opening owner lane reaches the underlying
 session, stream or policy driver. Handles never migrate and delivered pieces stay on the owner
 lane. `streamId?` reports the stream identifier when the transport exposes one; `next?` pulls
-the next incremental event; `await` waits for the terminal response, draining the body under
-the handle's body bound (`options.maxBodyBytes` or the destination/client default); `complete`
+the next incremental event (`.piece` value pieces for `.duplex`, `.message` payloads for
+`.subscription`, and `.head` before non-empty `.data` pieces, optional non-empty `.trailers` and
+`.end` for `.streaming`); `await` waits for the terminal response, draining the body under
+the handle's body bound (`options.maxBodyBytes` or the destination/client default) and returning
+the terminal `Response` with its `trailers`; `complete`
 completes the client side; `cancel` and `deadline` deliver their per-stream signals. Because the
 handle's operations check the owner before touching the adapter, a refused call produces no
-adapter effect.
+adapter effect. For `.streaming`, HTTP/1.1 writes the request head and whole body or `bodySource`
+before reading the response head (write-first limit, with interleaved duplex request-body
+streaming HTTP/2-only); completion returns a reusable HTTP/1.1 carrier to its pool while read
+failure, cancel or deadline closes it, and HTTP/2 publishes the early response head from
+`Http.H2.Multiplexer.stepObserved` through `H2Connection.nextEvent`. Pooled `Client`
+(`Config.pool`) uses the same path, and the generic `Http.Session.Pool` `openStreamRaw`
+`.streaming` route serves the same event order over a carrier's `exchangeStream` with reuse and
+close-on-abandon.
 
 ### Verification and benchmark
 
-The facade's behavior is covered by `transport-leanin-client-facade-contract` and by the
-independent no-`lake_exe` verification suite `check/ClientVerificationContract.lean`; the client
-facade benchmark is `bench/contracts/client-facade-bench.sh`. All three are described under
-Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`.
+The facade's behavior is covered by `transport-leanin-client-facade-contract`, the independent
+no-`lake_exe` verification suite `check/ClientVerificationContract.lean` and the client streaming
+contract `check/ClientStreamingContract.lean` (with the pure streaming vocabulary contract
+`tests/client/StreamContract.lean` at the repository root); the client
+facade benchmark is `bench/contracts/client-facade-bench.sh`. All are described under
+Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`. Paired client
+runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks are recorded in
+`check/ClientRuntimeOverheadEvidence.md`. The C1/C2/C3 client work and paired overhead rows are
+recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v0.30.0)**, and
+the P3 client streaming surface is recorded under **Recorded v0.27.0 streaming proxy primitives
+and fixture (LeanIn v0.30.0)**; mailbox route adoption and speedups remain deferred (`#298`
+option 2+1 / scope ruling, `#302`/`#316`), unmatched-thread rows are diagnostic-only and
+matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.34.0` is the
+current pin with the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302` bounded fast paths
+recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
+
+The final v0.27.0 matched-thread reference instance client rows, including the partial
+`bodyless`/`small` coverage and the `anchor-hyper` H2 failure, are recorded in `docs/PERFORMANCE.md`
+under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.
 
 ## Requirements
 
@@ -353,24 +379,146 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.28.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.28.1` release (`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`), which contains
+check executable needs. LeanIn is the `v0.34.0` release (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
-entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The `v0.28.1` release
-line from `v0.26.1` carries #286/#287 (raw callbacks marked MT before publication and
-carrier-loop raw/direct drain on abort/stop, fixing the #217 crash and idle-peer EOF hang), #279
-(one self-contained `libleanin_LeanIn.so` loaded through one `--load-dynlib` entry, with active
-commands updated), and additive or defaulted #280/#283/#284 changes (private inject-cell split,
-owner-lane `Submitted`/deadline/`selectOwner` arms, and defaulted `ConnectedStream`/`PinnedStream`
-`finish?`/`FinishError` and carrier `finish`), with no public API removal and no production
-source adoption of the new HTTP features. It supplies the concurrency runtime and
-the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
+entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
+the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
+`«leanin-core-proofs»` entry. The `v0.29.0` release line from `v0.26.1` carries #285
+(`leanin-core`/`leanin-core-proofs` package split with the one self-contained
+`libleanin_LeanIn.so` loaded through one `--load-dynlib` entry preserved), #291 (netuv
+event-ready return, parked wake handshake, owner-loop wheel wake elision, wake-registry unlock,
+no write-request allocation on full/partial `uv_try_write`), #290 (owner-origin commit fast paths,
+TLS lane provenance and fast owner predicates, targeted per-lane wakes, owner raw delivery wake
+skip), #292 (Pinned owner-lane primitives), #293 (chosen-worker placement, rehome and direct
+raw-slot lanes), #294 (async/executor primitives), and carried #286/#287 (raw callbacks marked MT
+before publication and carrier-loop raw/direct drain on abort/stop, fixing the #217 crash and
+idle-peer EOF hang); #278 is deferred. No public API is removed and no production source adoption
+of the new HTTP features is made. It supplies the concurrency runtime and the TCP carrier only:
+it declares no `sc_tls` requirement and ships no TLS module, so the
 `sc_tls` `v0.8.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
+
+The `v0.29.1` patch release from `v0.29.0` carries #295: an owner-lane eager pinned send fast path
+on the existing `PinnedConn.sendOnDeliverRoute`, `sendAllOnDeliverRoute`, `send` and `sendAll` APIs,
+with no public API, signature, typed-outcome or awaitability-row change. Full eager owner-lane
+success performs one synchronous owner-thread borrowed `uv_try_write`/`uv_try_writev` with no
+per-send `Std.Mutex`/`Std.Condvar`, stop/raw/direct registry, `Leaf.watchCancel`,
+`sub_lock`/wake/`uv_async_send`, or payload copy or allocation, guarded by a fixed per-connection
+native atomic write-order guard; decline, `EAGAIN`, partial-prefix exact remainder (never resent),
+close, stop and cancel use the existing fallback engine unchanged. OWN9/OWN10 contracts and
+callgrind/paired P295 records are upstream; wall time is inconclusive and no throughput claim is
+made. Existing `PinnedConn.send` and `PinnedConn.sendAll` call sites benefit when owner-lane and
+eager-eligible without source change; `sendAsync`/`sendAllAsync` remain the existing
+queued/machine-await path.
+
+The `v0.29.2` patch release from `v0.29.1` carries #297: an owner-lane eager pinned receive fast
+path on the existing `PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWithPinned`, `recvWith?` and
+`recvAsync` APIs, with no public API, signature, typed-outcome, awaitability-row or semantic
+change. The eager path uses a new owner-read slot and the lock-free atomic `np_ticket_next`,
+removing per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal, per-read
+Lean ticket lock, and per-loop table/poll mutex work from eager receive; the native `sub_lock`
+park/wake/application handshake remains (+2 `uv_mutex_lock` per read). Decline (foreign, closed,
+busy or stopped), direct-view, timed or stalled, and awaited Join receives keep the existing
+general/fallback path unchanged; the `recvAsync` mutex/condvar arbiter is unchanged. OWN8-OWN12
+contracts and P297 callgrind records are upstream; callgrind gives deterministic symbol-count
+evidence only, with no wall-time, throughput, ratio or threshold claim, and there is no
+lossless-cancelable receive promise. Retained #298 residuals are stop registration/`commitStopItemCore`,
+`Leaf.watchCancel`/context-cancel observer, `Task.Cancel.new`, `ProcessWaits.register`, pinned
+scheduling `pinnedTaken`, mailbox basemutex/pthread costs, the metered executor `fireMetered` lock,
+and remaining owner-read fast-path costs. The package's WebSocket and carrier reads go through
+`LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?`, outside the five `PinnedConn` surfaces and
+unchanged at `v0.29.2`; the client runtime later adopts the v0.29.3+ `PinnedConn` receive and
+`Pinned.liftIO` fast paths as recorded below, and no HTTP feature or route is adopted.
+
+The `v0.29.3` patch release from `v0.29.2` carries #300: a no-controls owner-lane eager
+receive/settlement fast path on the direct `PinnedConn.recvOnDeliverRoute`, `recv?`,
+`recvWithPinned`, `recvWith?` and `recvAsync` APIs and the narrow internal compiled carried
+pinned-body `route.awaitOp` receive shape for `recvWith?`/`recvAsync`, with no public API,
+signature, awaitability-row, typed-outcome, stop, fresh-token or fallback-semantics change.
+Already-buffered bytes or observed EOF settle inline on the owner lane through the new internal
+`np_ctx_owner_read_buffered` export (`OwnerBufferedRead`/`OwnerBufferedReadPlan`/
+`ownerBufferedRead` bridge), removing per-request `OwnerStop` registration/commit,
+`Leaf.watchCancel`, `Task.Cancel.new`, `ProcessWaits.register` and pinned scheduling
+`pinnedTaken` on that common no-controls shape. A decline, controls-present (deadline or stop),
+parked or empty buffer, first EOF before EOF observation, closed/cancelled/error gate, or
+aliased/stored/ascribed/different-`PinnedConn` operand keeps the existing typed fallback
+(`fastControlledRecv`/general controlled receive or `(PinnedConn.route c).awaitOp`). OWN8-OWN14
+contracts, including OWN13/OWN14 eager zero-delta and callgrind relations, and P300 callgrind
+records are upstream; callgrind supplies deterministic symbol-count evidence only, with no
+wall-time, throughput, ratio or threshold claim. Retained #298 residuals remain
+mailbox/`Task.Join`/`Drain`, native `sub_lock` (+2 `uv_mutex_lock`/read), owner-thread TLS
+admission/direct-gate atomics, per-entry atomic spin bit, `np_ticket_next`, foreign withdrawal
+context-registry lock, generic `Pinned.placeOn`/`route.run` wrapper floors and the metered
+executor `fireMetered` lock; no lossless-cancelable receive promise and no general weak-memory
+proof are claimed. The HTTP/2 outbound reader machine remains on `PinnedConn.recvWith?`, gaining
+the eager path when route controls are the default empty controls, with deadline- or
+stop-controlled routes using the typed fallback; the HTTP/2 client connection read path now uses
+`PinnedConn.recvWithPinned` with per-lane read-stop reuse. Carried v0.29.2 fixes are unchanged;
+no HTTP feature is adopted.
+
+The `v0.30.0` release from `v0.29.3` carries #303, #304, #305 and #298, with carried v0.29.3
+#300 unchanged. #303 adds owner-lane non-blocking readiness and select: `PinnedConn.readEvent`
+(`Task.EAsync LeanIn.Net.Error PinnedConnEvent` with `.readable bytes`/`.peerClose`/
+`.peerReset`), sticky `PinnedConn.state`/`PinnedConnState` (`closed`, `writeShutdown`,
+`peerClosed`, `peerReset`), and successful `PinnedConn.shutdown` recording the sticky
+`PinnedConnState.writeShutdown` field. #304 adds public Pinned owner-lane client streaming:
+`Pinned.liftIO`, `Pinned.awaitTask` (the verified public name; no `Pending.awaitTask`
+exists), `PinnedClient.openSession`, and `PinnedBodySource`/`ClientSession`/`StreamHandle`
+with one active stream per session, one-chunk pump and backpressure. #305 adds per-carrier
+client actor/session ownership and chosen-worker stream jobs through `WorkerBinding`,
+`OwnerSession` and `StreamJobOwner`. #298 adds the bounded native `LeanIn.Runtime.StreamJob`
+queue over `c/stream_job.c` (fixed positive capacity of accepted-but-unsettled items,
+borrowed/owned push, FIFO batches, settle-released backpressure, strict owner-route
+single-waiter wakes, idempotent close/cancel/destroy). Limits and residuals: no
+wall-time/throughput/ratio/latency threshold or timing claim, and no C/weak-memory/
+linearizability/zero-copy/async-borrowed-write proof claim; accepted concurrent native
+operations are non-recallable; the `StreamMailbox` per-job ticket/waiter-list path remains
+the unchanged explicit fallback and its targeted-wake residual is deferred on #298; #302
+remains next-minor work after remeasurement; generic pollable fd/IoSource #308 and FUSE
+primitives remain separate future/0.31.0 work (FUSE adapter-side); #311 BlockingPool
+cooperative cancellation remains a later general candidate; #309/#310/#312/#313 closed with
+no separate LeanIn work requested; the carried #300 eager no-controls receive/settlement
+fast path and its documented fallback and retained costs are unchanged. Existing
+`PinnedConn.shutdown` call sites in `Client/H2Connection.lean` record the sticky
+`writeShutdown` flag on success without source change. The client runtime adopts
+`Pinned.liftIO` (internal `pinnedLift` in `Client/Runtime.lean`) for short owner-lane state
+operations and `PinnedConn.recvWithPinned` for HTTP/2 connection reads, with per-call
+owner-check/pool-resolution caching and reusable H1/H2 stop tasks; paired client profile/timing
+rows, per-request counts and remaining LeanIn #302 asks (general zero-allocation `Pinned.liftIO`,
+direct owner-lane client I/O without per-op Join/Cancel/ticket/route/stop machinery, cheaper
+OwnerToken/mark_mt) are recorded in
+`packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`; no HTTP route or feature is
+adopted. The standard full gate, focused contracts, upstream v0.30.0
+readiness/streaming/queue/ownership contracts, and #217 probes are recorded in
+`docs/PERFORMANCE.md` under **Recorded LeanIn v0.30.0 pin adoption and runtime
+verification**.
+
+The `v0.34.0` release from `v0.30.0` carries #308, #315, #316, #317, #298, #302, #319, #311,
+#322 and #323. #315 makes `Pinned.finally` run a refused finalizer's first step inline on the
+registered owner lane during owner-executor stop drain and preserve the closed cause; #316 adds
+teardown-safe owner-lane delivery and opt-in `Submitted.cancel`/`drain`/`cancelAndDrain`; #317
+adds `PinnedConnReadiness`/`observeReadiness`/`readinessAsync` with connection-private lookahead
+drained in order by every receive surface; #298 adds the bounded owner-wake fast path for
+`StreamJob`/`Mpsc`; #302 adds bounded client and internal fast paths and removes
+`PinnedClient.requireOwner` with zero downstream call sites; #319 trims `FastRecvState`
+allocations; #311 adds cooperative `BlockingToken` cancellation for `BlockingPool`; #322/#323
+add the opt-in `LeanIn.FS` File bridge and path-based `LeanIn.FS.Namespace` with
+`libfile_core.a` folded into `libleanin_LeanIn.so`. Limits and residuals: `StreamMailbox` list
+bookkeeping remains deferred under #298; broader client runtime #302 asks and the `Pinned`
+representation cleanup remain deferred; #319 makes no strict lock-free sequential-receive
+claim; #311 is cooperative only with no forced syscall preemption; #322/#323 cover POSIX
+regular files and directories only, with no `io_uring`, no FIFO/buffered sequential wrapper, no
+`openat` or fd-relative handles, and cancellation cannot recall an admitted syscall; no timing,
+ratio, throughput or weak-memory claim is made. Existing `PinnedClient` uses and
+`PinnedConn`/`StreamJob`/`BlockingPool` call sites need no source change, and no HTTP route or
+feature is adopted. The pin, audit, stop-drain SC7 red/green evidence, focused contract results
+and verification commands for this pin are recorded in `docs/PERFORMANCE.md` under
+**Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
 
 ## API
 
@@ -541,7 +689,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.28.1` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.34.0` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
@@ -634,7 +782,9 @@ The package's checks stay here; the repository conformance suite does not collec
 The client facade behavior contract is `transport-leanin-client-facade-contract`. It runs from
 the package directory with its check-owned in-process loopback HTTP/1.1 and HTTP/2 peer on
 `127.0.0.1` ephemeral ports and a harness clock for drain deadlines; no external process, fixture
-file, public network, wall-clock sleep, elapsed-time assertion or model is used. It prints one
+file, public network, wall-clock sleep, elapsed-time assertion or model is used. CF26-CF29 read
+only the Linux process `/proc/self/stat` fields 14+15 and `/proc/self/status` `VmRSS` as
+fixed-count segment observations; no elapsed time or throughput is asserted. It prints one
 `PASS <id>` or `FAIL <id>: detail` line per row and exits nonzero on any failure:
 
 ```bash
@@ -644,7 +794,7 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-client-facade-contract'
 ```
 
-Its 32 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
+Its 36 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
 resolution; `CF2` HTTP/2 single connection and stream-limit queue; `CF3` HTTP/1.1 default queue,
 typed `busy` and cancelled waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1
 backpressure, body bound and stream laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2
@@ -668,10 +818,14 @@ non-reusable close, lazy growth, queueing, cancellation and opening-reservation 
 `CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback and body-source controls;
 `CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and
 queued-waiter FIFO controls; `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation,
-interleaving and fallback controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame
-failure, loss, reset, GOAWAY and stream-queueing controls; `CF21` and `CF23` pin the corrected
-HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool
-boundary.
+interleaving and fallback controls; `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame
+failure, loss, reset, GOAWAY and stream-queueing controls; `CF26-h2-handle-reuse` bounded
+handle-table reuse and stale-token isolation; `CF27-h2-cancel-goaway-close` cancel/deadline,
+GOAWAY/connection-loss and close lifecycle controls; `CF28-h2-handle-release` open-failure,
+policy retry/redirect supersession and upload/duplex/subscription release controls; and
+`CF29-h2-long-run` fixed-count segmented steady-state CPU/RSS regression over buffered and
+`openStream` paths; `CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity
+accounting and close ordering at the existing public pool boundary.
 
 The independent verification suite `check/ClientVerificationContract.lean` is ordinary
 non-`module` Lean with no `lake_exe` target; it runs from the package directory through the Lake
@@ -786,26 +940,29 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Nine standalone contracts carry their run commands in their file headers and have no `lake_exe`
+Ten standalone contracts carry their run commands in their file headers and have no `lake_exe`
 target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin`: the
 five under `check/contracts/` (`ConnectPlacementContract.lean`, `ConnectWakeKeyContract.lean`,
 `OwnerAffinityContract.lean`, `OutboundPinnedRecvContract.lean` and
 `OutboundMailboxContract.lean`), `check/H2OutboundLaneHandoffContract.lean`,
-`check/ClientStreamPolicyContract.lean`, `check/SettleAsDataGuardContract.lean` and
+`check/ClientStreamPolicyContract.lean`, `check/ClientStreamingContract.lean`,
+`check/SettleAsDataGuardContract.lean` and
 `check/ClientVerificationContract.lean`. The five under `check/contracts/`,
 `check/H2OutboundLaneHandoffContract.lean` and `check/ClientStreamPolicyContract.lean` also take
 a peer compiled into a temporary directory outside the repository, and those seven wrap their
 Lean program in a process timeout; `check/ClientVerificationContract.lean` wraps its run in a
-180-second timeout. All nine load the self-contained LeanIn `libleanin_LeanIn.so`
+180-second timeout, and `check/ClientStreamingContract.lean` runs its in-process loopback peers
+with no external peer files. All ten load the self-contained LeanIn `libleanin_LeanIn.so`
 `--load-dynlib` flag, which bundles the LeanIn native libraries and the LaneHandoff common and Mpsc
 libraries used by the commands that import `TransportLeanin.H2.Outbound` (including
 `check/ClientStreamPolicyContract.lean`, which also takes three peer paths, and
 `check/ClientVerificationContract.lean`).
 
 `check/ClientStreamPolicyContract.lean` pins the unified session stream policy and its pool and H2
-adapter alignment in 17 rows. Its pure rows run in process over in-memory `Transport`/`RawStream`
+adapter alignment in 18 rows. Its pure rows run in process over in-memory `Transport`/`RawStream`
 and `Pool.Carrier`/`Pool.Multiplex` fixtures plus the live LeanIn owner-lane row
-(`csp-h2pool-owner-lane`): `csp-unified-await-policy`, `csp-unified-duplex-policy`,
+(`csp-h2pool-owner-lane`): `csp-unified-await-policy`, `csp-unified-streaming-policy`,
+`csp-unified-duplex-policy`,
 `csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
 `csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
 `csp-pool-owner-single-connection`, `csp-pool-owner-handle-refusal`,
@@ -819,7 +976,21 @@ The three loopback rows (`csp-loopback-duplex-unified-policy`,
 Each row prints `PASS <row-id>` or `FAIL <row-id>: <details>`; each missing loopback peer argument
 fails its row with a named `setup:` failure and makes the executable exit nonzero. The file header
 carries the focused command with the temporary peer builds and the self-contained LeanIn
-`libleanin_LeanIn.so` `--load-dynlib` flag.
+`libleanin_LeanIn.so` `--load-dynlib` flag. Its `csp-unified-streaming-policy` row pins ordered
+`.streaming` head/data/trailers/end pass-through, cumulative data body-bound refusal, typed
+cancel/deadline without replay, missing raw `next?` refusal, and head-delivery blocking redirect
+or replay with non-delivery controls.
+
+`check/ClientStreamingContract.lean` pins the client `.streaming` facade and pooled lifecycle in
+five rows with check-owned in-process loopback HTTP/1.1 and h2c peers: CS1 HTTP/2 early head
+before DATA, ordered data pieces, trailers, end and terminal response trailers; CS2 HTTP/2
+cancel/deadline/reset and pooled connection reuse/close; CS3 HTTP/1.1 incremental
+head/data/trailers/end, keep-alive reuse, close-on-abandon, write-first request body, and
+`.duplex`/`.subscription` refusals; CS4 generic `Http.Session.Pool` carrier-stream `.streaming`
+reuse/close-on-abandon and missing-`exchangeStream` refusal plus pooled HTTP/1.1 reuse; and CS5
+delayed-token SSE complete/cancel/deadline and pooled reuse rows for HTTP/1.1 and HTTP/2. Its
+focused command is in `AGENTS.md`; the repository-root pure streaming vocabulary and early-head
+contract is `tests/client/StreamContract.lean` (SS1-SS3).
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,

@@ -21,11 +21,14 @@ the caller's hooks and clock, a set stop token stops it as a cancellation, and t
 bound is the carrier read's own. The client holds no separate timer or clock.
 
 `WebSocketLeanin.Socket` presents the same connection as an ordinary connected byte stream:
-`read?`/`readWith?` run over the message-level receive path, `write` splits a buffer into complete
-binary data messages, and `stream` supplies the `ConnectedStream` record that `BufReader` and
-`BufferedWriter` wrap. Message boundaries are invisible at that surface, control frames are
-handled inside the connection, and the view and the message-level API share one cursor on the same
-client.
+`read?`/`readWith?` run over the message-level receive path, `readView?`/`readWithView?` return
+borrowed views over the same retained-offset buffer, `write` splits a buffer into complete binary
+data messages at the configured chunk bound, and `stream` supplies the `ConnectedStream` record
+that `BufReader` and `BufferedWriter` wrap. Message boundaries are invisible at that surface,
+control frames are handled inside the connection, and the view and the message-level API share one
+cursor on the same client. The additive config fields keep the existing single-frame sends and
+1 MiB write split as defaults, and the batch/message view receives and outbound fragmentation and
+payload limit are available without changing the existing message API.
 -/
 import WebSocketLeanin.Config
 import WebSocketLeanin.Error

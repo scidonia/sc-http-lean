@@ -169,106 +169,101 @@ private inductive ClientAcquireStep where
   | wait (latch : Latch ClientBackend)
   | create (latch : Latch ClientBackend)
 
-/-- Acquire (or lazily create single-flight) this client's per-worker backend for `origin` on
-the current owner lane. A pending latch is always installed in the client entry table before
-anyone awaits it; a concurrent close can therefore only resolve it, never leave a local latch
-stranded. -/
+/-- Acquire (or lazily create single-flight) this client's per-worker backend for the entry
+keyed by `key` on the current owner lane. A pending latch is always installed in the client
+entry table before anyone awaits it; a concurrent close can therefore only resolve it, never
+leave a local latch stranded. -/
 private def acquireBackend (impl : ClientImpl) (binding : OwnerBinding)
-    (origin : Http.Client.Origin) :
+    (key : PoolKey) (endpoint : EndpointConfig) :
     LeanIn.Task.Async (Except Error ClientBackend) := do
-  match ← LeanIn.Task.Async.ofIO (checkUsable impl) with
-  | some error => pure (.error error)
-  | none =>
-      let key := impl.config.connection.poolKey origin
-      let endpoint := endpointFor impl.config origin
-      let step ← LeanIn.Task.Async.ofIO (α := ClientAcquireStep)
-        (impl.state.atomically do
-          let st ← get
-          match st.phase with
-          | .closing => pure (.reject .closing)
-          | .closed => pure (.reject .closed)
-          | .open =>
-              match findClientEntryIndex st.entries binding.worker key with
-              | some idx =>
-                  match st.entries[idx]? with
-                  | some entry =>
-                      match entry.status with
-                      | .ready backend => pure (.ready backend)
-                      | .pending latch => pure (.wait latch)
-                  | none => pure (.reject .closed)
-              | none =>
-                  let latch ← Latch.new (α := ClientBackend)
-                  let entry : ClientEntry := {
-                    worker := binding.worker, key := key, status := .pending latch }
-                  set { st with entries := st.entries.push entry }
-                  pure (.create latch))
-      match step with
-      | .reject error => pure (.error error)
-      | .ready backend => pure (.ok backend)
-      | .wait latch => latch.await
-      | .create ownLatch =>
-          let created : Except Error ClientBackend ←
-            match impl.pool? with
-            | some pool => do
-                match ← Internal.OriginPool.acquire pool binding endpoint impl.controls with
+  let step ← LeanIn.Task.Async.ofIO (α := ClientAcquireStep)
+    (impl.state.atomically do
+      let st ← get
+      match st.phase with
+      | .closing => pure (.reject .closing)
+      | .closed => pure (.reject .closed)
+      | .open =>
+          match findClientEntryIndex st.entries binding.worker key with
+          | some idx =>
+              match st.entries[idx]? with
+              | some entry =>
+                  match entry.status with
+                  | .ready backend => pure (.ready backend)
+                  | .pending latch => pure (.wait latch)
+              | none => pure (.reject .closed)
+          | none =>
+              let latch ← Latch.new (α := ClientBackend)
+              let entry : ClientEntry := {
+                worker := binding.worker, key := key, status := .pending latch }
+              set { st with entries := st.entries.push entry }
+              pure (.create latch))
+  match step with
+  | .reject error => pure (.error error)
+  | .ready backend => pure (.ok backend)
+  | .wait latch => latch.await
+  | .create ownLatch =>
+      let created : Except Error ClientBackend ←
+        match impl.pool? with
+        | some pool => do
+            match ← Internal.OriginPool.acquire pool binding endpoint impl.controls with
+            | .error error => pure (.error error)
+            | .ok lease =>
+                pure (.ok {
+                  backend := lease.backend
+                  binding := lease.binding
+                  endpoint := lease.endpoint
+                  controls := lease.controls
+                  pooled := true
+                  poolEntryId? := some lease.entryId })
+        | none =>
+            match impl.executor with
+            | ⟨_, e⟩ =>
+                match ← Backend.create e binding endpoint impl.controls with
                 | .error error => pure (.error error)
-                | .ok lease =>
+                | .ok backend =>
                     pure (.ok {
-                      backend := lease.backend
-                      binding := lease.binding
-                      endpoint := lease.endpoint
-                      controls := lease.controls
-                      pooled := true
-                      poolEntryId? := some lease.entryId })
-            | none =>
-                match impl.executor with
-                | ⟨_, e⟩ =>
-                    match ← Backend.create e binding endpoint impl.controls with
-                    | .error error => pure (.error error)
-                    | .ok backend =>
-                        pure (.ok {
-                          backend := backend
-                          binding := binding
-                          endpoint := endpoint
-                          controls := impl.controls
-                          pooled := false
-                          poolEntryId? := none })
-          match created with
-          | .error error => do
-              LeanIn.Task.Async.ofIO do
-                impl.state.atomically do
-                  let st ← get
-                  set { st with entries := st.entries.filter (fun e =>
-                    !(e.worker == binding.worker && e.key == key)) }
-              LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error error))
-              pure (.error error)
-          | .ok cb => do
-              let installed ← LeanIn.Task.Async.ofIO (α := Bool)
-                (impl.state.atomically do
-                  let st ← get
-                  if st.phase != .open then
-                    pure false
-                  else
-                    match findClientEntryIndex st.entries binding.worker key with
-                    | some idx =>
-                        set { st with entries := st.entries.modify idx (fun _ =>
-                          { worker := binding.worker, key := key,
-                            status := .ready cb }) }
-                        pure true
-                    | none => pure false)
-              if installed then do
-                LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.ok cb))
-                pure (.ok cb)
-              else do
-                let _ ← closeClientBackend impl cb
-                let closeError ← LeanIn.Task.Async.ofIO
-                  (impl.state.atomically do
-                    let st ← get
-                    match st.phase with
-                    | .closed => pure Error.closed
-                    | _ => pure Error.closing)
-                LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error closeError))
-                pure (.error closeError)
+                      backend := backend
+                      binding := binding
+                      endpoint := endpoint
+                      controls := impl.controls
+                      pooled := false
+                      poolEntryId? := none })
+      match created with
+      | .error error => do
+          LeanIn.Task.Async.ofIO do
+            impl.state.atomically do
+              let st ← get
+              set { st with entries := st.entries.filter (fun e =>
+                !(e.worker == binding.worker && e.key == key)) }
+          LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error error))
+          pure (.error error)
+      | .ok cb => do
+          let installed ← LeanIn.Task.Async.ofIO (α := Bool)
+            (impl.state.atomically do
+              let st ← get
+              if st.phase != .open then
+                pure false
+              else
+                match findClientEntryIndex st.entries binding.worker key with
+                | some idx =>
+                    set { st with entries := st.entries.modify idx (fun _ =>
+                      { worker := binding.worker, key := key,
+                        status := .ready cb }) }
+                    pure true
+                | none => pure false)
+          if installed then do
+            LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.ok cb))
+            pure (.ok cb)
+          else do
+            let _ ← closeClientBackend impl cb
+            let closeError ← LeanIn.Task.Async.ofIO
+              (impl.state.atomically do
+                let st ← get
+                match st.phase with
+                | .closed => pure Error.closed
+                | _ => pure Error.closing)
+            LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error closeError))
+            pure (.error closeError)
 
 private def mapOwnerToStreamFailure : Error →
     Http.Session.StreamPolicyFailure Error
@@ -336,15 +331,30 @@ def Client.run (client : Client) (request : Request) :
       | some error => pure (.error (.transport error))
       | none =>
           let settings := Internal.settingsFor impl.config
+          let initialUrl := request.url
+          let initialFacts :=
+            match Http.Client.Origin.ofUrl? initialUrl with
+            | none => none
+            | some origin =>
+                some (origin, impl.config.connection.poolKey origin,
+                  Internal.endpointFor impl.config origin)
           let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
             fun req limit => do
               match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
               | some error => pure (.error error)
               | none =>
-                  match Http.Client.Origin.ofUrl? req.url with
+                  let facts :=
+                    if req.url == initialUrl then initialFacts
+                    else
+                      match Http.Client.Origin.ofUrl? req.url with
+                      | none => none
+                      | some origin =>
+                          some (origin, impl.config.connection.poolKey origin,
+                            Internal.endpointFor impl.config origin)
+                  match facts with
                   | none => pure (.error (.unresolvedDestination req.url))
-                  | some origin => do
-                      match ← Internal.acquireBackend impl binding origin with
+                  | some (_, key, endpoint) => do
+                      match ← Internal.acquireBackend impl binding key endpoint with
                       | .error error => pure (.error error)
                       | .ok cb =>
                           Internal.Backend.runBuffered cb.binding cb.backend cb.controls
@@ -372,10 +382,13 @@ def Client.openStream (client : Client) (request : Request)
           match Http.Client.Origin.ofUrl? request.url with
           | none => pure (.error (.stream (.transport (.unresolvedDestination request.url))))
           | some origin => do
-              match ← Internal.acquireBackend impl binding origin with
+              let key := impl.config.connection.poolKey origin
+              let endpoint := Internal.endpointFor impl.config origin
+              match ← Internal.acquireBackend impl binding key endpoint with
               | .error error => pure (.error (.stream (.transport error)))
-              | .ok cb => do
+              | .ok _ => do
                   let settings := Internal.settingsFor impl.config
+                  let initialUrl := request.url
                   let openRaw : Request → Http.Session.StreamKind → Nat →
                       LeanIn.Task.Async
                         (Except (Http.Session.StreamPolicyFailure Error)
@@ -384,11 +397,21 @@ def Client.openStream (client : Client) (request : Request)
                       match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
                       | some error => pure (.error (.stream (.transport error)))
                       | none =>
-                          match Http.Client.Origin.ofUrl? req.url with
+                          let resolved :=
+                            if req.url == initialUrl then
+                              some (origin, key, endpoint)
+                            else
+                              match Http.Client.Origin.ofUrl? req.url with
+                              | none => none
+                              | some reqOrigin =>
+                                  some (reqOrigin,
+                                    impl.config.connection.poolKey reqOrigin,
+                                    Internal.endpointFor impl.config reqOrigin)
+                          match resolved with
                           | none => pure (.error (.stream (.transport
                             (.unresolvedDestination req.url))))
-                          | some reqOrigin => do
-                              match ← Internal.acquireBackend impl binding reqOrigin with
+                          | some (_, reqKey, reqEndpoint) => do
+                              match ← Internal.acquireBackend impl binding reqKey reqEndpoint with
                               | .error error => pure (.error (.stream (.transport error)))
                               | .ok reqCb =>
                                   Internal.Backend.openStreamRaw reqCb.binding reqCb.backend

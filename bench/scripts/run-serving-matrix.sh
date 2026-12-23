@@ -6,19 +6,34 @@
 #
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh
+#   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh --profile matched
+#
+# Two profiles exist:
+#   default (default)  the historical 20-arm matrix, including the -m 1 h2load
+#                      concurrency twins and the single-process Node anchors.
+#   matched            the 26-arm matched-worker matrix: Node cluster, hyper
+#                      single/explicit-multi, and Lean carrier-group workers at
+#                      1/2/4/8 for H1 and H2 under one fixed h2load construction.
 #
 # The driver builds bench-serving once in the active dev shell and launches
-# the built binary directly for each Lean arm.
+# the built binary directly for each Lean arm. Every arm's server is started
+# with a fresh process per (arm, round); its stdout is captured and its
+# `serve-server` metadata is validated against the arm's expected runtime and
+# worker count before any measurement row is printed. A missing, duplicate, or
+# mismatched metadata row fails the run.
 #
 # The figures are workstation development-loop baselines; canonical figures come
 # from the leased reference gcloud instance.
 set -u
 
+profile="default"
 rounds=3
 nrequests=10000
 out_dir="bench/results"
 
-arms=(h1-carrier-group-pinned-streaming node-h1 h1-single-pinned-buffered hyper-h1 h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
+default_arms=(h1-carrier-group-pinned-streaming node-h1 h1-single-pinned-buffered hyper-h1 h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
+matched_arms=(node-h1-cluster-1 node-h1-cluster-2 node-h1-cluster-4 node-h1-cluster-8 hyper-h1-single hyper-h1-multi-1 hyper-h1-multi-2 hyper-h1-multi-4 hyper-h1-multi-8 h1-carrier-group-queued-buffered-w1 h1-carrier-group-queued-buffered-w2 h1-carrier-group-queued-buffered-w4 h1-carrier-group-queued-buffered-w8 node-h2-cluster-1 node-h2-cluster-2 node-h2-cluster-4 node-h2-cluster-8 hyper-h2-single hyper-h2-multi-1 hyper-h2-multi-2 hyper-h2-multi-4 hyper-h2-multi-8 h2-carrier-group-pinned-streaming-inline-w1 h2-carrier-group-pinned-streaming-inline-w2 h2-carrier-group-pinned-streaming-inline-w4 h2-carrier-group-pinned-streaming-inline-w8)
+arms=("${default_arms[@]}")
 skip_arms=()
 fixed_clients=4
 h2_max_streams=8
@@ -38,7 +53,7 @@ server_fd_open=0
 build_log=""
 
 usage() {
-  printf 'usage: bash bench/scripts/run-serving-matrix.sh [--rounds N] [--nrequests N] [--out DIR] [--skip-arm NAME]\n' >&2
+  printf 'usage: bash bench/scripts/run-serving-matrix.sh [--profile default|matched] [--rounds N] [--nrequests N] [--out DIR] [--skip-arm NAME]\n' >&2
 }
 
 cleanup_current() {
@@ -93,12 +108,97 @@ canonical_arm() {
   esac
 }
 
+lean_server_mode() {
+  # $1 = Lean arm; echoes the bench-serving --mode value for it.
+  case "$1" in
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-inline)
+    printf '%s\n' "$1"
+    ;;
+  h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4)
+    printf 'h2-carrier-group-pinned-streaming\n'
+    ;;
+  h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4)
+    printf 'h2-carrier-group-pinned-streaming-dispatch-inline\n'
+    ;;
+  h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4)
+    printf 'h2-carrier-group-pinned-streaming-inline\n'
+    ;;
+  h1-carrier-group-queued-buffered-w*)
+    printf 'h1-carrier-group-queued-buffered\n'
+    ;;
+  h2-carrier-group-pinned-streaming-inline-w*)
+    printf 'h2-carrier-group-pinned-streaming-inline\n'
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+arm_server_expectation() {
+  # $1 = arm; echoes "runtime workers declared mode", where workers/declared are
+  # a positive digit string or "auto" (unsized default multi-thread hyper), and
+  # mode is the expected Lean `serve-server mode=` value or "-" for anchors.
+  case "$1" in
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-mailbox | h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1)
+    printf 'leanin 1 1 %s\n' "$(lean_server_mode "$1")"
+    ;;
+  h1-carrier-group-pinned-dispatch-inline-4 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline-4)
+    printf 'leanin 4 4 %s\n' "$(lean_server_mode "$1")"
+    ;;
+  h1-carrier-group-queued-buffered-w* | h2-carrier-group-pinned-streaming-inline-w*)
+    local n="${1##*-w}"
+    printf 'leanin %s %s %s\n' "$n" "$n" "$(lean_server_mode "$1")"
+    ;;
+  node-h1 | node-h2 | node-h2-m1)
+    printf 'single 1 1 -\n'
+    ;;
+  node-h1-cluster-* | node-h2-cluster-*)
+    local n="${1##*-}"
+    printf 'cluster %s %s -\n' "$n" "$n"
+    ;;
+  hyper-h1 | hyper-h2 | hyper-h2-m1)
+    printf 'multi auto auto -\n'
+    ;;
+  hyper-h1-single | hyper-h2-single)
+    printf 'single 1 1 -\n'
+    ;;
+  hyper-h1-multi-* | hyper-h2-multi-*)
+    local n="${1##*-}"
+    printf 'multi %s %s -\n' "$n" "$n"
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+arm_emits_connections() {
+  case "$1" in
+  h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4 | h1-carrier-group-queued-buffered-w* | h2-carrier-group-pinned-streaming-inline-w*)
+    return 0
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
 trap 'cleanup_current' EXIT
 trap 'cleanup_current; exit 130' INT
 trap 'cleanup_current; exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+  --profile)
+    [ "$#" -ge 2 ] || fail "--profile expects a value"
+    profile="$2"
+    shift 2
+    ;;
+  --profile=*)
+    profile="${1#--profile=}"
+    shift
+    ;;
   --rounds)
     [ "$#" -ge 2 ] || fail "--rounds expects a value"
     rounds="$2"
@@ -146,6 +246,14 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$profile" in
+default | matched) ;;
+*) fail "--profile expects default or matched, got '$profile'" ;;
+esac
+case "$profile" in
+default) arms=("${default_arms[@]}") ;;
+matched) arms=("${matched_arms[@]}") ;;
+esac
 case "$rounds" in
 '' | *[!0-9]*) fail "--rounds expects a positive integer, got '$rounds'" ;;
 esac
@@ -277,10 +385,23 @@ printf 'matrix-meta rustc_version=%s\n' "$rustc_version"
 printf 'matrix-meta hyper_version=%s\n' "$hyper_version"
 printf 'matrix-meta tokio_version=%s\n' "$tokio_version"
 printf 'matrix-meta out_dir=%s\n' "$out_dir"
+printf 'matrix-meta profile=%s\n' "$profile"
 printf 'matrix-meta arms=%s\n' "${arms[*]}"
 if [ "${#skip_arms[@]}" -gt 0 ]; then
   printf 'matrix-meta skipped_arms=%s\n' "${skip_arms[*]}"
 fi
+server_workers_meta=""
+for arm in "${arms[@]}"; do
+  expectation="$(arm_server_expectation "$arm")" ||
+    fail "no server expectation for arm $arm"
+  read -r exp_runtime exp_workers exp_declared exp_mode <<<"$expectation"
+  if [ -n "$server_workers_meta" ]; then
+    server_workers_meta+=","
+  fi
+  server_workers_meta+="$arm:$exp_workers"
+done
+printf 'matrix-meta server_workers=%s\n' "$server_workers_meta"
+printf 'matrix-meta construction=%s\n' "fixed h2load construction: -n <nrequests> -c $fixed_clients per arm, H1 --h1, H2 -p h2c -m $h2_max_streams; one fresh server process per (arm, round); only the server worker-count axis varies (Node cluster workers, hyper runtime/threads, Lean workers); warmup $warmup_nrequests requests on $warmup_arm"
 printf 'matrix-meta rounds=%s\n' "$rounds"
 printf 'matrix-meta nrequests=%s\n' "$nrequests"
 printf 'matrix-meta clients=%s\n' "$fixed_clients"
@@ -293,10 +414,10 @@ printf 'matrix-meta caveat=%s\n' "these are workstation development-loop baselin
 arm_proto() {
   # $1 = arm name; echoes its HTTP protocol (h1 or h2).
   case "$1" in
-  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | node-h1 | hyper-h1)
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | node-h1 | hyper-h1 | node-h1-cluster-* | hyper-h1-single | hyper-h1-multi-* | h1-carrier-group-queued-buffered-w*)
     printf 'h1\n'
     ;;
-  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1)
+  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1 | node-h2-cluster-* | hyper-h2-single | hyper-h2-multi-* | h2-carrier-group-pinned-streaming-inline-w*)
     printf 'h2\n'
     ;;
   *)
@@ -308,7 +429,7 @@ arm_proto() {
 start_server() {
   # $1 = arm, $2 = stdout capture path. The -m 1 arms are driver-side h2load
   # concurrency flags: they start the same server mode as their matched -m 8 twin.
-  local arm="$1" capture="$2" proto mode=""
+  local arm="$1" capture="$2" proto mode="" workers=""
   local -a workers_args=()
   server_out="$capture"
   server_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-matrix-in.XXXXXX")" || return 1
@@ -317,44 +438,46 @@ start_server() {
     return 1
   fi
   case "$arm" in
-  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-inline)
-    mode="$arm"
-    ;;
-  h2-carrier-group-pinned-streaming-m1)
-    mode="h2-carrier-group-pinned-streaming"
-    ;;
-  h2-carrier-group-pinned-streaming-4)
-    mode="h2-carrier-group-pinned-streaming"
-    workers_args=(--workers 4)
-    ;;
-  h2-carrier-group-pinned-streaming-dispatch-inline-m1)
-    mode="h2-carrier-group-pinned-streaming-dispatch-inline"
-    ;;
-  h2-carrier-group-pinned-streaming-dispatch-inline-4)
-    mode="h2-carrier-group-pinned-streaming-dispatch-inline"
-    workers_args=(--workers 4)
-    ;;
-  h2-carrier-group-pinned-streaming-inline-m1)
-    mode="h2-carrier-group-pinned-streaming-inline"
-    ;;
-  h2-carrier-group-pinned-streaming-inline-4)
-    mode="h2-carrier-group-pinned-streaming-inline"
-    workers_args=(--workers 4)
-    ;;
-  esac
-  case "$arm" in
+  # Default-profile Lean arms (the -4 concurrency twins pass --workers 4 to the
+  # base mode; the dispatch-inline-4 mode itself defaults to four carriers).
   h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4)
+    mode="$(lean_server_mode "$arm")" || return 1
+    case "$arm" in
+    h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline-4)
+      workers_args=(--workers 4)
+      ;;
+    esac
     # Launch the binary built once at driver start rather than starting a dev
     # shell for every Lean arm.
     "$server_bin" --mode "$mode" "${workers_args[@]}" \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
+  h1-carrier-group-queued-buffered-w* | h2-carrier-group-pinned-streaming-inline-w*)
+    mode="$(lean_server_mode "$arm")" || return 1
+    workers="${arm##*-w}"
+    "$server_bin" --mode "$mode" --workers "$workers" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
   node-h1 | node-h2 | node-h2-m1)
     node bench/anchor-node/server.mjs --proto "$proto" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
+  node-h1-cluster-* | node-h2-cluster-*)
+    workers="${arm##*-}"
+    node bench/anchor-node/server.mjs --proto "$proto" --execution cluster --workers "$workers" \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
   hyper-h1 | hyper-h2 | hyper-h2-m1)
     "$hyper_anchor_bin" --proto "$proto" \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
+  hyper-h1-single | hyper-h2-single)
+    "$hyper_anchor_bin" --proto "$proto" --runtime single \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
+  hyper-h1-multi-* | hyper-h2-multi-*)
+    workers="${arm##*-}"
+    "$hyper_anchor_bin" --proto "$proto" --runtime multi --tokio-workers "$workers" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
   *)
@@ -400,15 +523,15 @@ wait_for_exit() {
 }
 
 parse_h2load_summary() {
-  # $1 = raw h2load output; prints "req_s p50 p99 succeeded failed errored timeout"
-  # with every value bound to its keyed label: the throughput token on the
-  # finished line, the median and p99 columns named in the stats header, and the
-  # labelled request counts.
+  # $1 = raw h2load output; prints "req_s p50 p99 max succeeded failed errored
+  # timeout" with every value bound to its keyed label: the throughput token on
+  # the finished line, the median/p99/max columns named in the stats header, and
+  # the labelled request counts.
   printf '%s\n' "$1" | awk '
     BEGIN {
-      req_s = ""; p50 = ""; p99 = ""
+      req_s = ""; p50 = ""; p99 = ""; max_lat = ""
       succeeded = ""; failed = ""; errored = ""; timed_out = ""
-      header = 0; median_col = 0; p99_col = 0
+      header = 0; median_col = 0; p99_col = 0; max_col = 0
     }
     $1 == "finished" && $2 == "in" {
       for (i = 2; i <= NF; i++) {
@@ -424,14 +547,16 @@ parse_h2load_summary() {
       }
     }
     !header {
-      m = 0; p = 0
+      m = 0; p = 0; x = 0
       for (i = 1; i <= NF; i++) {
         if ($i == "median") m = i
         if ($i == "p99") p = i
+        if ($i == "max") x = i
       }
-      if (m > 0 && p > 0) {
+      if (m > 0 && p > 0 && x > 0) {
         median_col = m
         p99_col = p
+        max_col = x
         header = 1
         next
       }
@@ -444,14 +569,15 @@ parse_h2load_summary() {
       if (colon > 0) {
         p50 = $(colon + median_col)
         p99 = $(colon + p99_col)
+        max_lat = $(colon + max_col)
       }
     }
     END {
-      if (req_s == "" || p50 == "" || p99 == "" || succeeded == "" ||
-          failed == "" || errored == "" || timed_out == "") {
+      if (req_s == "" || p50 == "" || p99 == "" || max_lat == "" ||
+          succeeded == "" || failed == "" || errored == "" || timed_out == "") {
         exit 1
       }
-      printf "%s %s %s %s %s %s %s\n", req_s, p50, p99, succeeded, failed, errored, timed_out
+      printf "%s %s %s %s %s %s %s %s\n", req_s, p50, p99, max_lat, succeeded, failed, errored, timed_out
     }
   '
 }
@@ -470,9 +596,12 @@ run_measurement() {
   local round="$1" arm="$2" requests="$3" raw_out="$4" emit="$5"
   local label="round=$round arm=$arm"
   local capture port rc parse_result load_out detail proto
-  local req_s p50 p99 succeeded failed errored timed_out
-  local carrier_row
-  local -a load_args=() carrier_rows=()
+  local req_s p50 p99 max_lat succeeded failed errored timed_out
+  local carrier_row connection_row row connections connections_sum connections_total
+  local expectation exp_runtime exp_workers exp_declared exp_mode
+  local meta_line meta_mode meta_runtime meta_workers meta_declared
+  local connection_expected=0
+  local -a load_args=() carrier_rows=() meta_lines=() connection_rows=() total_rows=()
 
   capture="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-server.XXXXXX")" ||
     fail "$label: mktemp failed for server capture"
@@ -492,10 +621,10 @@ run_measurement() {
 
   load_args=(-n "$requests")
   case "$arm" in
-  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | node-h1 | hyper-h1)
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | node-h1 | hyper-h1 | node-h1-cluster-* | hyper-h1-single | hyper-h1-multi-* | h1-carrier-group-queued-buffered-w*)
     load_args+=(--h1 -c "$fixed_clients")
     ;;
-  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | hyper-h2)
+  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | hyper-h2 | node-h2-cluster-* | hyper-h2-single | hyper-h2-multi-* | h2-carrier-group-pinned-streaming-inline-w*)
     load_args+=(-p h2c -m "$h2_max_streams" -c "$fixed_clients")
     ;;
   h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-inline-m1 | node-h2-m1 | hyper-h2-m1)
@@ -536,20 +665,107 @@ run_measurement() {
   while IFS= read -r carrier_row; do
     carrier_rows+=("$carrier_row")
   done < <(grep '^serve-carrier ' "$capture" 2>/dev/null || true)
+  meta_lines=()
+  while IFS= read -r row; do
+    meta_lines+=("$row")
+  done < <(grep '^serve-server ' "$capture" 2>/dev/null || true)
+  connection_rows=()
+  while IFS= read -r row; do
+    connection_rows+=("$row")
+  done < <(grep '^serve-connection ' "$capture" 2>/dev/null || true)
+  total_rows=()
+  while IFS= read -r row; do
+    total_rows+=("$row")
+  done < <(grep '^serve-connection-total ' "$capture" 2>/dev/null || true)
   cleanup_current
+
+  expectation="$(arm_server_expectation "$arm")" ||
+    fail "$label: no server expectation for arm $arm"
+  read -r exp_runtime exp_workers exp_declared exp_mode <<<"$expectation"
+  if [ "${#meta_lines[@]}" -ne 1 ]; then
+    fail "$label: $arm emitted ${#meta_lines[@]} serve-server metadata lines, expected exactly 1"
+  fi
+  meta_line="${meta_lines[0]}"
+  if ! [[ $meta_line =~ ^serve-server( mode=([^ ]+))?[[:space:]]runtime=([^ ]+)[[:space:]]workers=([0-9]+)[[:space:]]declared_workers=([0-9]+|auto)$ ]]; then
+    fail "$label: malformed serve-server metadata line '$meta_line'"
+  fi
+  if [ "$exp_mode" = "-" ]; then
+    if [ -n "${BASH_REMATCH[1]}" ]; then
+      fail "$label: anchor $arm emitted unexpected mode field in '$meta_line'"
+    fi
+  else
+    if [ -z "${BASH_REMATCH[1]}" ]; then
+      fail "$label: $arm serve-server metadata line lacks mode=<canonical> ('$meta_line')"
+    fi
+  fi
+  meta_mode="${BASH_REMATCH[2]}"
+  meta_runtime="${BASH_REMATCH[3]}"
+  meta_workers="${BASH_REMATCH[4]}"
+  meta_declared="${BASH_REMATCH[5]}"
+  if [ "$exp_mode" != "-" ] && [ "$meta_mode" != "$exp_mode" ]; then
+    fail "$label: $arm server mode=$meta_mode, expected mode=$exp_mode"
+  fi
+  if [ "$meta_runtime" != "$exp_runtime" ]; then
+    fail "$label: $arm server runtime=$meta_runtime, expected runtime=$exp_runtime"
+  fi
+  if [ "$exp_workers" = "auto" ]; then
+    if [ "$meta_workers" -lt 1 ]; then
+      fail "$label: $arm server workers=$meta_workers, expected a positive worker count"
+    fi
+  elif [ "$meta_workers" != "$exp_workers" ]; then
+    fail "$label: $arm server workers=$meta_workers, expected workers=$exp_workers"
+  fi
+  if [ "$exp_declared" = "auto" ]; then
+    if [ "$meta_declared" != "auto" ]; then
+      fail "$label: $arm server declared_workers=$meta_declared, expected declared_workers=auto"
+    fi
+  elif [ "$meta_declared" != "$exp_declared" ]; then
+    fail "$label: $arm server declared_workers=$meta_declared, expected declared_workers=$exp_declared"
+  fi
+
+  if arm_emits_connections "$arm"; then
+    connection_expected=1
+  fi
+  if [ "$connection_expected" -eq 1 ]; then
+    if [ "${#connection_rows[@]}" -lt 1 ]; then
+      fail "$label: $arm emitted no serve-connection rows"
+    fi
+    if [ "${#total_rows[@]}" -ne 1 ]; then
+      fail "$label: $arm emitted ${#total_rows[@]} serve-connection-total rows, expected exactly 1"
+    fi
+    connections_sum=0
+    for connection_row in "${connection_rows[@]}"; do
+      if ! [[ $connection_row =~ (^|[[:space:]])connections=([0-9]+)([[:space:]]|$) ]]; then
+        fail "$label: malformed serve-connection row '$connection_row'"
+      fi
+      connections="${BASH_REMATCH[2]}"
+      connections_sum=$((connections_sum + 10#$connections))
+    done
+    if ! [[ ${total_rows[0]} =~ (^|[[:space:]])connections=([0-9]+)([[:space:]]|$) ]]; then
+      fail "$label: malformed serve-connection-total row '${total_rows[0]}'"
+    fi
+    connections_total="${BASH_REMATCH[2]}"
+    if [ "$connections_sum" -ne "$((10#$connections_total))" ]; then
+      fail "$label: $arm serve-connection rows sum to $connections_sum but serve-connection-total reports $connections_total"
+    fi
+  else
+    if [ "${#connection_rows[@]}" -ne 0 ] || [ "${#total_rows[@]}" -ne 0 ]; then
+      fail "$label: $arm emitted serve-connection rows but is expected to emit none"
+    fi
+  fi
 
   parse_result="$(parse_h2load_summary "$load_out")"
   rc=$?
   if [ "$rc" -ne 0 ] || [ -z "$parse_result" ]; then
     fail "$label: could not parse h2load summary (raw output: ${raw_out:-discarded})"
   fi
-  read -r req_s p50 p99 succeeded failed errored timed_out <<<"$parse_result"
+  read -r req_s p50 p99 max_lat succeeded failed errored timed_out <<<"$parse_result"
 
   if ! is_number "$req_s"; then
     fail "$label: parsed req_s '$req_s' is not numeric (raw output: ${raw_out:-discarded})"
   fi
-  if ! is_latency "$p50" || ! is_latency "$p99"; then
-    fail "$label: parsed latency p50='$p50' p99='$p99' is not numeric with a unit (raw output: ${raw_out:-discarded})"
+  if ! is_latency "$p50" || ! is_latency "$p99" || ! is_latency "$max_lat"; then
+    fail "$label: parsed latency p50='$p50' p99='$p99' max='$max_lat' is not numeric with a unit (raw output: ${raw_out:-discarded})"
   fi
   if [ "$succeeded" -ne "$requests" ] || [ "$failed" -ne 0 ] ||
     [ "$errored" -ne 0 ] || [ "$timed_out" -ne 0 ]; then
@@ -557,13 +773,23 @@ run_measurement() {
   fi
 
   if [ "$emit" -eq 1 ]; then
-    printf 'matrix %s %s url_port=%s req_s=%s p50=%s p99=%s\n' \
-      "$round" "$arm" "$port" "$req_s" "$p50" "$p99"
+    printf 'matrix-server round=%s arm=%s runtime=%s workers=%s declared_workers=%s\n' \
+      "$round" "$arm" "$meta_runtime" "$meta_workers" "$meta_declared"
+    printf 'matrix %s %s url_port=%s workers=%s runtime=%s req_s=%s p50=%s p99=%s max=%s\n' \
+      "$round" "$arm" "$port" "$meta_workers" "$meta_runtime" "$req_s" "$p50" "$p99" "$max_lat"
     if [ "${#carrier_rows[@]}" -gt 0 ]; then
       for carrier_row in "${carrier_rows[@]}"; do
         printf 'matrix-carrier round=%s arm=%s %s\n' \
           "$round" "$arm" "${carrier_row#serve-carrier }"
       done
+    fi
+    if [ "$connection_expected" -eq 1 ]; then
+      for connection_row in "${connection_rows[@]}"; do
+        printf 'matrix-connection round=%s arm=%s %s\n' \
+          "$round" "$arm" "${connection_row#serve-connection }"
+      done
+      printf 'matrix-connection-total round=%s arm=%s connections=%s\n' \
+        "$round" "$arm" "$((10#$connections_total))"
     fi
   fi
 }

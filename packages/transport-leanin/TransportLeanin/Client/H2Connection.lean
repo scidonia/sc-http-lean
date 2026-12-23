@@ -13,8 +13,10 @@
   next piece only after the previous piece has been written. Response DATA frames are intercepted
   per stream and fed to the pure core only as the consumer reads: an await consumes the response,
   a duplex or subscription handle pulls one piece per `next?`, and the core's `WINDOW_UPDATE`
-  actions are written at that point. Control frames (SETTINGS, PING, WINDOW_UPDATE, RST_STREAM)
-  process immediately.
+  actions are written at that point. A `.streaming` response is instead fed to the pure core as
+  each frame arrives, so its receive-window updates, frame budget and retirement stay current
+  while the final response head, DATA pieces, trailers and end are queued as handle events for
+  `nextEvent`. Control frames (SETTINGS, PING, WINDOW_UPDATE, RST_STREAM) process immediately.
 
   GOAWAY is intercepted before the pure step (which refuses it as a connection error). The peer's
   last stream identifier is read from the frame: streams above it, and queued submissions that
@@ -65,7 +67,8 @@ private def resultToResponse (result : Http.H2.Result) : Response :=
   { version := { major := 2, minor := none }
     status := result.status
     headers := result.headers
-    body := result.body }
+    body := result.body
+    trailers := result.trailers }
 
 private def errorOfStreamOutcome : Http.H2.StreamError → Error
   | .transport .closed => .connectionLost "the HTTP/2 connection closed"
@@ -173,15 +176,86 @@ end BodyGate
 
 /-! ## Shared state -/
 
-private structure H2HandleShared where
+/-- The generation-safe token naming one live stream handle slot. A slot is only addressed when
+its current generation matches the token, so a stale token cannot reach a reused slot. -/
+private structure H2HandleToken where
+  index : Nat
+  generation : Nat
+deriving DecidableEq, BEq
+
+/-- The owner-visible state cell of one stream handle, carrying the stream identifier assigned by
+the lane, the first terminal outcome delivered for the handle, and the queued streaming events
+for a `.streaming` handle. Events are consumed from `eventsOffset`; the cell is cleared when the
+last event is taken and the handle's terminal outcome is observed. -/
+private structure H2HandleState where
+  streamId? : Option UInt32 := none
+  result? : Option H2StreamResult := none
+  events : Array Http.Session.StreamEvent := #[]
+  eventsOffset : Nat := 0
+  eventWaiters : Array (Latch Unit) := #[]
+
+/-- Append one streaming event to a handle's event queue, restarting the storage once the queue
+has drained so a long-lived stream does not retain consumed events. -/
+private def appendHandleEvent (hs : H2HandleState)
+    (event : Http.Session.StreamEvent) : H2HandleState :=
+  if hs.eventsOffset >= hs.events.size then
+    { hs with events := #[event], eventsOffset := 0 }
+  else if hs.eventsOffset == 0 then
+    { hs with events := hs.events.push event }
+  else if hs.eventsOffset * 2 >= hs.events.size then
+    { hs with
+        events := (hs.events.extract hs.eventsOffset hs.events.size).push event,
+        eventsOffset := 0 }
+  else
+    { hs with events := hs.events.push event }
+
+private structure H2HandleImpl where
+  token : H2HandleToken
+  state : Std.Mutex H2HandleState
+
+private structure H2HandleSpec where
+  ty : Type
+  ofImpl : H2HandleImpl → ty
+  toImpl : ty → H2HandleImpl
+
+private def h2HandleSpecImpl : H2HandleSpec where
+  ty := H2HandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque h2HandleSpec : H2HandleSpec := h2HandleSpecImpl
+
+/-- An opaque reference to one registered HTTP/2 stream handle: a generation-safe slot token and
+its owner-visible state cell. No public constructor or field exposes either. -/
+def H2Handle : Type := h2HandleSpec.ty
+
+private def H2Handle.ofImpl (impl : H2HandleImpl) : H2Handle :=
+  h2HandleSpec.ofImpl impl
+
+private def H2Handle.toImpl (handle : H2Handle) : H2HandleImpl :=
+  h2HandleSpec.toImpl handle
+
+private def handleToken (handle : H2Handle) : H2HandleToken :=
+  (H2Handle.toImpl handle).token
+
+private def handleStateCell (handle : H2Handle) : Std.Mutex H2HandleState :=
+  (H2Handle.toImpl handle).state
+
+private structure H2HandleEntry where
   kind : Http.Session.StreamKind
   limit : Nat
+  stateCell? : Option (Std.Mutex H2HandleState)
   streamId? : Option UInt32 := none
   result? : Option H2StreamResult := none
   awaitWaiters : Array (Latch H2StreamResult) := #[]
 
+private structure H2HandleSlot where
+  generation : Nat := 0
+  entry? : Option H2HandleEntry := none
+
 private structure OpenReq where
-  handleId : Nat
+  handle : H2HandleToken
+  stateCell? : Option (Std.Mutex H2HandleState)
   kind : Http.Session.StreamKind
   block : ByteArray
   endStream : Bool
@@ -192,18 +266,18 @@ private structure OpenReq where
   autoConsume : Bool := false
 
 private inductive H2Command where
-  | pull (handleId : Nat) (latch : Latch (Option ByteArray))
-  | wakeAwait (handleId : Nat)
-  | cancel (handleId : Nat) (latch : Latch Unit)
-  | deadline (handleId : Nat) (latch : Latch Unit)
-  | complete (handleId : Nat) (latch : Latch Unit)
-  | bodyChunk (handleId : Nat) (piece : ByteArray)
-  | bodyEnd (handleId : Nat)
-  | bodyFailed (handleId : Nat) (detail : String)
+  | pull (handle : H2HandleToken) (latch : Latch (Option ByteArray))
+  | wakeAwait (handle : H2HandleToken)
+  | cancel (handle : H2HandleToken) (latch : Latch Unit)
+  | deadline (handle : H2HandleToken) (latch : Latch Unit)
+  | complete (handle : H2HandleToken) (latch : Latch Unit)
+  | bodyChunk (handle : H2HandleToken) (piece : ByteArray)
+  | bodyEnd (handle : H2HandleToken)
+  | bodyFailed (handle : H2HandleToken) (detail : String)
 
 private structure SharedState where
-  nextHandleId : Nat := 0
-  streams : Array (Option H2HandleShared) := #[]
+  handles : Array H2HandleSlot := #[]
+  freeSlots : Array Nat := #[]
   newOpens : Array OpenReq := #[]
   deferredOpens : Array OpenReq := #[]
   commands : Array H2Command := #[]
@@ -264,19 +338,6 @@ private def H2Connection.shared (conn : H2Connection) : H2Shared :=
 private instance : Inhabited (LeanIn.Runtime.Pinned α) :=
   ⟨LeanIn.Runtime.Pinned.fail default⟩
 
-private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α) :
-    LeanIn.Runtime.Pinned α := do
-  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
-    let outcome : Except IO.Error α ←
-      try pure (.ok (← action)) catch error => pure (.error error)
-    resume (match outcome with
-      | .ok value => .value value
-      | .error error => .error error)
-  match result with
-  | .value value => pure value
-  | .error error => throw error
-  | .abort error => throw error
-
 private def pinnedSend (pc : LeanIn.Runtime.PinnedConn) (bytes : ByteArray) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
   LeanIn.Runtime.Pinned.handle
@@ -293,59 +354,21 @@ private def pinnedShutdown (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pin
     (show LeanIn.Runtime.Pinned Unit from LeanIn.Runtime.PinnedConn.shutdown pc)
     (fun _ => pure ())
 
-private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → BaseIO Unit :=
-  fun item => do
-    let _ ← (LeanIn.Runtime.PinnedConn.route pc).admissionPush item
-    pure ()
-
-private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
-    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
-      LeanIn.Async.AbortDestination → IO Unit) :
-    LeanIn.Runtime.Pinned (Except IO.Error α) := do
-  let route := LeanIn.Runtime.PinnedConn.route pc
-  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
-    fun pc' =>
-      ⟨fun k ctx => do
-        start pc'
-          ({ done := fun value => k (.ok value) ctx,
-             fail := fun error => k (.error error) ctx } :
-            LeanIn.Async.CompletionOf IO.Error α)
-          (fun _ => pure ())
-      ⟩
-  route.run body
-
-private async def recvWithMachine (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (clock : LeanIn.Runtime.Clock)
-    (controls : LeanIn.Runtime.PinnedRecvControls) :
-    Except LeanIn.Net.Error (Option (Option ByteArray)) := do
-  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
-    await (LeanIn.Async.awaitOp push
-      (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
-  return outcome
-
 private def pinnedRecvWith? (pc : LeanIn.Runtime.PinnedConn)
     (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) := do
-  match ← runPinnedMachine pc (fun pc' done abort =>
-      recvWithMachine.runWithAbort pc' (ownerPush pc') clock controls done abort) with
-  | .ok outcome => pure outcome
-  | .error routeError =>
-      if toString routeError ==
-          toString (LeanIn.Runtime.PinnedConn.route pc).closedError then
-        pure (.error .closed)
-      else
-        pure (.error (.io (toString routeError)))
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) :=
+  LeanIn.Runtime.PinnedConn.recvWithPinned pc clock controls
 
 private def causeText (error : IO.Error) : String := toString error
 
 /-! ## Connection lane state -/
 
 private structure ActiveStream where
-  handleId : Nat
+  handle : H2HandleToken
   streamId : UInt32
   kind : Http.Session.StreamKind
+  stateCell? : Option (Std.Mutex H2HandleState) := none
   autoConsume : Bool := false
   rawData : Array Http.H2.Codec.Frame := #[]
   rawDataOffset : Nat := 0
@@ -364,6 +387,7 @@ private structure LaneState where
   drainDeadlineAt : Option Nat := none
   timerCancel? : Option LeanIn.Task.Cancel := none
   suppressed : Array UInt32 := #[]
+  readStopTask? : Option (LeanIn.Task.Task Unit) := none
 
 /-- Append to a buffered response-frame queue, restarting the storage once the queue is drained so
 a long-lived stream never retains consumed frames. -/
@@ -414,7 +438,7 @@ private def appendLaneBuffer (lane : LaneState) (bytes : ByteArray) : LaneState 
         buffer := (lane.buffer.extract lane.bufferOffset lane.buffer.size) ++ bytes,
         bufferOffset := 0 }
 
-private def findActiveByHandle (active : Array ActiveStream) (handleId : Nat) :
+private def findActiveByHandle (active : Array ActiveStream) (handle : H2HandleToken) :
     Option (Nat × ActiveStream) :=
   let rec go (i fuel : Nat) : Option (Nat × ActiveStream) :=
     match fuel with
@@ -423,7 +447,7 @@ private def findActiveByHandle (active : Array ActiveStream) (handleId : Nat) :
         match active[i]? with
         | none => none
         | some item =>
-            if item.handleId == handleId then some (i, item) else go (i + 1) fuel
+            if item.handle == handle then some (i, item) else go (i + 1) fuel
   go 0 active.size
 
 private def findActiveByStream (active : Array ActiveStream) (streamId : UInt32) :
@@ -450,36 +474,140 @@ private def resolvePullWaiters (shared : H2Shared) (waiters : Array (Latch (Opti
   for waiter in waiters do
     Latch.resolve waiter shared.push (.ok none)
 
-private def completeStream (shared : H2Shared) (handleId : Nat)
+private def validEntry? (st : SharedState) (token : H2HandleToken) :
+    Option H2HandleEntry :=
+  match st.handles[token.index]? with
+  | some slot =>
+      if slot.generation == token.generation then slot.entry? else none
+  | none => none
+
+private def putEntry (st : SharedState) (token : H2HandleToken)
+    (entry : H2HandleEntry) : SharedState :=
+  match st.handles[token.index]? with
+  | some slot =>
+      if slot.generation == token.generation then
+        let nextSlot := { slot with entry? := some entry }
+        { st with handles := st.handles.set! token.index nextSlot }
+      else st
+  | none => st
+
+private def appendHandleSlot (st : SharedState) (stateCell? : Option (Std.Mutex H2HandleState))
+    (kind : Http.Session.StreamKind) (limit : Nat)
+    (waiters : Array (Latch H2StreamResult)) : SharedState × H2HandleToken :=
+  let index := st.handles.size
+  let token : H2HandleToken := { index := index, generation := 0 }
+  let entry : H2HandleEntry :=
+    { kind := kind, limit := limit, stateCell? := stateCell?, awaitWaiters := waiters }
+  let initial : H2HandleSlot := { generation := 0, entry? := some entry }
+  ({ st with handles := st.handles.push initial }, token)
+
+private def allocateHandle (st : SharedState)
+    (stateCell? : Option (Std.Mutex H2HandleState))
+    (kind : Http.Session.StreamKind) (limit : Nat)
+    (waiters : Array (Latch H2StreamResult) := #[]) :
+    SharedState × H2HandleToken :=
+  match st.freeSlots[st.freeSlots.size - 1]? with
+  | some index =>
+      match st.handles[index]? with
+      | some slot =>
+          if slot.entry?.isNone then
+            let token : H2HandleToken := { index := index, generation := slot.generation }
+            let entry : H2HandleEntry :=
+              { kind := kind, limit := limit, stateCell? := stateCell?,
+                awaitWaiters := waiters }
+            let nextSlot := { slot with entry? := some entry }
+            ({ st with
+                handles := st.handles.set! index nextSlot,
+                freeSlots := st.freeSlots.extract 0 (st.freeSlots.size - 1) }, token)
+          else appendHandleSlot st stateCell? kind limit waiters
+      | none => appendHandleSlot st stateCell? kind limit waiters
+  | none => appendHandleSlot st stateCell? kind limit waiters
+
+/-- Record the first terminal outcome for a handle, resolve its waiters once, and return the slot
+to the free list. The state cell is written before the slot is cleared so an owner observing a
+missing token always finds the terminal outcome. -/
+private def completeHandle (shared : H2Shared) (token : H2HandleToken)
     (result : H2StreamResult) : IO Unit := do
-  let waiters ← shared.state.atomically do
-    let st ← get
-    match st.streams[handleId]? with
-    | some (some hs) =>
-        if hs.result?.isSome then
-          pure (#[] : Array (Latch H2StreamResult))
-        else
-          set { st with streams := st.streams.set! handleId (some { hs with result? := some result }) }
-          pure hs.awaitWaiters
-    | _ => pure (#[] : Array (Latch H2StreamResult))
-  for waiter in waiters do
-    Latch.resolve waiter shared.push (.ok result)
+  let taken : Option (Http.Session.StreamKind × Option (Std.Mutex H2HandleState) ×
+      Array (Latch H2StreamResult)) ←
+    shared.state.atomically do
+      let st ← get
+      match validEntry? st token with
+      | some entry =>
+          if entry.result?.isSome then
+            pure none
+          else
+            let updated :=
+              { entry with result? := some result, awaitWaiters := #[] }
+            set (putEntry st token updated)
+            pure (some (entry.kind, entry.stateCell?, entry.awaitWaiters))
+      | none => pure none
+  match taken with
+  | none => pure ()
+  | some (kind, cell?, waiters) => do
+      let mut eventWaiters : Array (Latch Unit) := #[]
+      match cell? with
+      | some cell =>
+          let wake ← cell.atomically do
+            let hs ← get
+            if hs.result?.isSome then
+              let ws := hs.eventWaiters
+              set { hs with eventWaiters := #[] }
+              pure ws
+            else
+              let hs' :=
+                match kind with
+                | .streaming =>
+                    match result with
+                    | .response response =>
+                        let withTrailers :=
+                          if response.trailers.isEmpty then hs
+                          else appendHandleEvent hs (.trailers response.trailers)
+                        let withEnd := appendHandleEvent withTrailers .end
+                        { withEnd with result? := some result }
+                    | _ => { hs with result? := some result }
+                | _ => { hs with result? := some result }
+              let ws := hs'.eventWaiters
+              set { hs' with eventWaiters := #[] }
+              pure ws
+          eventWaiters := wake
+      | none => pure ()
+      for waiter in eventWaiters do
+        Latch.resolve waiter shared.push (.ok ())
+      for waiter in waiters do
+        Latch.resolve waiter shared.push (.ok result)
+      shared.state.atomically do
+        let st ← get
+        match st.handles[token.index]? with
+        | some slot =>
+            if slot.generation == token.generation then
+              match slot.entry? with
+              | some entry =>
+                  if entry.result?.isSome then
+                    let freed : H2HandleSlot :=
+                      { generation := slot.generation + 1, entry? := none }
+                    set { st with
+                      handles := st.handles.set! token.index freed,
+                      freeSlots := st.freeSlots.push token.index }
+              | none => pure ()
+            else pure ()
+        | none => pure ()
 
-private def setStreamId (shared : H2Shared) (handleId : Nat) (streamId : UInt32) : IO Unit :=
+private def setStreamId (shared : H2Shared) (token : H2HandleToken)
+    (cell? : Option (Std.Mutex H2HandleState)) (streamId : UInt32) : IO Unit := do
   shared.state.atomically do
     let st ← get
-    match st.streams[handleId]? with
-    | some (some hs) =>
-        set { st with streams := st.streams.set! handleId (some { hs with streamId? := some streamId }) }
-    | _ => pure ()
-
-private def getHandleShared (shared : H2Shared) (handleId : Nat) :
-    IO (Option H2HandleShared) :=
-  shared.state.atomically do
-    let st ← get
-    pure (match st.streams[handleId]? with
-      | some (some hs) => some hs
-      | _ => none)
+    match validEntry? st token with
+    | some entry =>
+        set (putEntry st token { entry with streamId? := some streamId })
+    | none => pure ()
+  match cell? with
+  | some cell =>
+      cell.atomically do
+        let hs ← get
+        if hs.streamId?.isNone then
+          set { hs with streamId? := some streamId }
+  | none => pure ()
 
 private structure WakeActions where
   stopToken? : Option LeanIn.Task.Cancel := none
@@ -539,9 +667,10 @@ private def deferOpen (shared : H2Shared) (req : OpenReq) : IO Bool :=
       pure false
 
 private def rejectOpen (shared : H2Shared) (req : OpenReq) (error : Error) : IO Unit := do
+  completeHandle shared req.handle (.failure error)
   match req.latch? with
   | some latch => Latch.resolve latch shared.push (.error error)
-  | none => completeStream shared req.handleId (.failure error)
+  | none => pure ()
 
 private def failAllOpens (shared : H2Shared) (error : Error) : IO Unit := do
   let opens ← shared.state.atomically do
@@ -569,7 +698,7 @@ private def failQueuedActive (shared : H2Shared) (laneRef : IO.Ref LaneState) (e
       match item.gate? with
       | some gate => gate.finish
       | none => pure ()
-      completeStream shared item.handleId (.failure error)
+      completeHandle shared item.handle (.failure error)
     laneRef.set { lane with active := remaining }
 
 private def failLaneActive (shared : H2Shared) (laneRef : IO.Ref LaneState)
@@ -581,7 +710,7 @@ private def failLaneActive (shared : H2Shared) (laneRef : IO.Ref LaneState)
       match item.gate? with
       | some gate => gate.finish
       | none => pure ()
-      completeStream shared item.handleId (.failure error)
+      completeHandle shared item.handle (.failure error)
     laneRef.set { lane with active := #[] }
 
 private def admitGates (laneRef : IO.Ref LaneState) : Pinned Unit := do
@@ -641,7 +770,7 @@ private partial def performActionsListFrom (pc : LeanIn.Runtime.PinnedConn) (sha
                   match item.gate? with
                   | some gate => gate.finish
                   | none => pure ()
-                  completeStream shared item.handleId (streamResultOfOutcome outcome)
+                  completeHandle shared item.handle (streamResultOfOutcome outcome)
             performActionsListFrom pc shared laneRef suppressed maxFrameSize
               actions (index + 1) ByteArray.empty #[]
     | .writeFrame frame =>
@@ -675,29 +804,68 @@ private partial def performActionsListFrom (pc : LeanIn.Runtime.PinnedConn) (sha
 private def performActionsList (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (maxFrameSize : Nat)
     (actions : Array Http.H2.Multiplexer.Action) : Pinned (Except Error Unit) := do
-  let suppressed ← pinnedIO do pure (← laneRef.get).suppressed
+  let suppressed ← pinnedLift do pure (← laneRef.get).suppressed
   performActionsListFrom pc shared laneRef suppressed maxFrameSize actions 0
     ByteArray.empty #[]
 
+/-- The event-state cell of the active `.streaming` stream named by `streamId`, if any. -/
+private def findStreamingCell? (lane : LaneState) (streamId : UInt32) :
+    Option (Std.Mutex H2HandleState) :=
+  match findActiveByStream lane.active streamId with
+  | some (_, item) => if item.kind == .streaming then item.stateCell? else none
+  | none => none
+
+/-- Queue one streaming event on the active stream's handle cell and wake any pending
+`nextEvent` waiters through the shared owner-lane push. -/
+private def enqueueStreamEvent (shared : H2Shared) (laneRef : IO.Ref LaneState)
+    (streamId : UInt32) (event : Http.Session.StreamEvent) : IO Unit := do
+  let cell? ← do
+    let lane ← laneRef.get
+    pure (findStreamingCell? lane streamId)
+  match cell? with
+  | none => pure ()
+  | some cell =>
+      let waiters ← cell.atomically do
+        let hs ← get
+        let next := appendHandleEvent hs event
+        let ws := hs.eventWaiters
+        set { next with eventWaiters := #[] }
+        pure ws
+      for waiter in waiters do
+        Latch.resolve waiter shared.push (.ok ())
+
 private def applyEvent (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (event : Http.H2.Multiplexer.Event) :
+    (laneRef : IO.Ref LaneState) (event : Http.H2.Multiplexer.Event)
+    (dataEvent? : Option (UInt32 × ByteArray) := none) :
     Pinned (Except Error Unit) := do
-  let stepped : Except Http.H2.StreamError (Nat × Array Http.H2.Multiplexer.Action) ←
-    pinnedIO do
+  let stepped : Except Http.H2.StreamError
+      (Nat × Array Http.H2.Multiplexer.Action × Array Http.H2.Multiplexer.Observation) ←
+    pinnedLift do
       let lane ← laneRef.get
-      match Http.H2.Multiplexer.step lane.core event with
+      match Http.H2.Multiplexer.stepObserved lane.core event with
       | .error error => pure (Except.error error)
-      | .ok (next, actions) =>
+      | .ok (next, actions, observations) =>
           laneRef.set { lane with core := next }
-          pure (Except.ok (Http.H2.Multiplexer.State.maxFrameSize next, actions))
+          pure (Except.ok
+            (Http.H2.Multiplexer.State.maxFrameSize next, actions, observations))
   match stepped with
   | .error error => pure (.error (connectionErrorOfStreamError error))
-  | .ok (maxFrameSize, actions) =>
+  | .ok (maxFrameSize, actions, observations) =>
+      pinnedIO do
+        for observation in observations do
+          match observation with
+          | .responseHead streamId response =>
+              enqueueStreamEvent shared laneRef streamId (.head response)
+        match dataEvent? with
+        | some (streamId, payload) =>
+            if !payload.isEmpty then
+              enqueueStreamEvent shared laneRef streamId (.data payload)
+        | none => pure ()
       performActionsList pc shared laneRef maxFrameSize actions
 
 /-! ## Stream commands -/
 
-private partial def bodyWorker (shared : H2Shared) (gate : BodyGate) (handleId : Nat)
+private partial def bodyWorker (shared : H2Shared) (gate : BodyGate) (handle : H2HandleToken)
     (source : Http.BodySource) : IO Unit := do
   let offerBody (command : H2Command) : IO Bool := do
     if ← gate.isFinished then
@@ -719,16 +887,16 @@ private partial def bodyWorker (shared : H2Shared) (gate : BodyGate) (handleId :
           if bytes.isEmpty then
             pull reader
           else
-            if ← offerBody (.bodyChunk handleId bytes) then
+            if ← offerBody (.bodyChunk handle bytes) then
               gate.noteOffered bytes.size
               pull reader
             else
               pure ()
       | .end =>
-          let _ ← offerBody (.bodyEnd handleId)
+          let _ ← offerBody (.bodyEnd handle)
           pure ()
       | .error detail =>
-          let _ ← offerBody (.bodyFailed handleId
+          let _ ← offerBody (.bodyFailed handle
             s!"the request body source failed: {detail}")
           pure ()
   try
@@ -736,13 +904,13 @@ private partial def bodyWorker (shared : H2Shared) (gate : BodyGate) (handleId :
       let reader ← source.openReader
       pull reader
   catch error => do
-    let _ ← offerBody (.bodyFailed handleId
+    let _ ← offerBody (.bodyFailed handle
       s!"the request body source failed: {toString error}")
     pure ()
 
 private partial def submitOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (req : OpenReq) : Pinned (Except Error Unit) := do
-  let lane ← pinnedIO laneRef.get
+  let lane ← pinnedLift laneRef.get
   let core := lane.core
   let streamId := UInt32.ofNat (Http.H2.Multiplexer.State.nextClientStreamId core)
   match Http.H2.Multiplexer.submitRefusal? core req.block with
@@ -755,16 +923,22 @@ private partial def submitOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shar
         | some _ => pure (some (← BodyGate.new))
         | none => pure (none : Option BodyGate)
       let active : ActiveStream :=
-        { handleId := req.handleId
+        { handle := req.handle
           streamId := streamId
           kind := req.kind
+          stateCell? := req.stateCell?
           autoConsume := req.autoConsume
           gate? := gate? }
-      pinnedIO (laneRef.modify fun l => { l with active := l.active.push active })
+      pinnedLift (laneRef.modify fun l => { l with active := l.active.push active })
       match ← applyEvent pc shared laneRef
           (.submit req.block req.endStream req.body req.declared) with
       | .error error =>
           pinnedIO do
+            let lane ← laneRef.get
+            laneRef.set { lane with
+              active := lane.active.filter fun item =>
+                !(item.handle == req.handle) }
+            completeHandle shared req.handle (.failure error)
             match req.latch? with
             | some latch => Latch.resolve latch shared.push (.error error)
             | none => pure ()
@@ -774,13 +948,13 @@ private partial def submitOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shar
           pure (.error error)
       | .ok () =>
           pinnedIO do
-            setStreamId shared req.handleId streamId
+            setStreamId shared req.handle req.stateCell? streamId
             match req.latch? with
             | some latch => Latch.resolve latch shared.push (.ok (some streamId))
             | none => pure ()
             match req.source, gate? with
             | some source, some gate =>
-                let _ ← IO.asTask (bodyWorker shared gate req.handleId source)
+                let _ ← IO.asTask (bodyWorker shared gate req.handle source)
                   _root_.Task.Priority.dedicated
                 pure ()
             | _, _ => pure ()
@@ -792,11 +966,12 @@ private inductive PullFound where
   | missing
 
 private partial def pullNext (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat) (latch : Latch (Option ByteArray)) :
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken)
+    (latch : Latch (Option ByteArray)) :
     Pinned (Except Error Unit) := do
-  let found : PullFound ← pinnedIO do
+  let found : PullFound ← pinnedLift do
     let lane ← laneRef.get
-    match findActiveByHandle lane.active handleId with
+    match findActiveByHandle lane.active handle with
     | none => pure .missing
     | some (index, item) =>
         match activeRawTake? item with
@@ -827,17 +1002,18 @@ private partial def pullNext (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
             pinnedIO (Latch.resolve latch shared.push (.ok (some payload)))
             pure (.ok ())
           else
-            pullNext pc shared laneRef handleId latch
+            pullNext pc shared laneRef handle latch
   | .waiting => pure (.ok ())
   | .missing =>
       pinnedIO (Latch.resolve latch shared.push (.ok none))
       pure (.ok ())
 
 private def feedBufferedForHandle (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat) : Pinned (Except Error Unit) := do
-  let frames ← pinnedIO do
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken) :
+    Pinned (Except Error Unit) := do
+  let frames ← pinnedLift do
     let lane ← laneRef.get
-    match findActiveByHandle lane.active handleId with
+    match findActiveByHandle lane.active handle with
     | none => pure (#[] : Array Http.H2.Codec.Frame)
     | some (index, item) =>
         let frames :=
@@ -863,20 +1039,22 @@ private def feedBufferedForHandle (pc : LeanIn.Runtime.PinnedConn) (shared : H2S
   pure outcome
 
 private def processPullCommand (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat) (latch : Latch (Option ByteArray)) :
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken)
+    (latch : Latch (Option ByteArray)) :
     Pinned (Except Error Unit) := do
-  pullNext pc shared laneRef handleId latch
+  pullNext pc shared laneRef handle latch
 
 private def processAwaitWake (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat) : Pinned (Except Error Unit) := do
-  feedBufferedForHandle pc shared laneRef handleId
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken) :
+    Pinned (Except Error Unit) := do
+  feedBufferedForHandle pc shared laneRef handle
 
 private def processSignal (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat) (latch : Latch Unit)
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken) (latch : Latch Unit)
     (isDeadline : Bool) : Pinned (Except Error Unit) := do
-  let streamId? ← pinnedIO do
+  let streamId? ← pinnedLift do
     let lane ← laneRef.get
-    pure (match findActiveByHandle lane.active handleId with
+    pure (match findActiveByHandle lane.active handle with
       | some (_, item) => some item.streamId
       | none => none)
   match streamId? with
@@ -893,11 +1071,11 @@ private def processSignal (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
           pure (.ok ())
 
 private def processComplete (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat) (latch : Latch Unit) :
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken) (latch : Latch Unit) :
     Pinned (Except Error Unit) := do
   let result? ← pinnedIO do
     let lane ← laneRef.get
-    match findActiveByHandle lane.active handleId with
+    match findActiveByHandle lane.active handle with
     | none => pure (none)
     | some (index, item) =>
         if item.sourceDone then
@@ -921,11 +1099,11 @@ private def processComplete (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
           pure (.ok ())
 
 private def processBodyCommand (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (laneRef : IO.Ref LaneState) (handleId : Nat)
+    (laneRef : IO.Ref LaneState) (handle : H2HandleToken)
     (eventFor : UInt32 → Http.H2.Multiplexer.Event) : Pinned (Except Error Unit) := do
-  let streamId? ← pinnedIO do
+  let streamId? ← pinnedLift do
     let lane ← laneRef.get
-    pure (match findActiveByHandle lane.active handleId with
+    pure (match findActiveByHandle lane.active handle with
       | some (_, item) =>
           if Http.H2.Multiplexer.State.streamActive lane.core item.streamId then
             some item.streamId
@@ -938,17 +1116,17 @@ private def processBodyCommand (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shar
 private def processCommand (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (command : H2Command) : Pinned (Except Error Unit) :=
   match command with
-  | .pull handleId latch => processPullCommand pc shared laneRef handleId latch
-  | .wakeAwait handleId => processAwaitWake pc shared laneRef handleId
-  | .cancel handleId latch => processSignal pc shared laneRef handleId latch false
-  | .deadline handleId latch => processSignal pc shared laneRef handleId latch true
-  | .complete handleId latch => processComplete pc shared laneRef handleId latch
-  | .bodyChunk handleId piece =>
-      processBodyCommand pc shared laneRef handleId (fun id => .bodyChunk id piece false)
-  | .bodyEnd handleId =>
-      processBodyCommand pc shared laneRef handleId (fun id => .bodyEnd id)
-  | .bodyFailed handleId detail =>
-      processBodyCommand pc shared laneRef handleId (fun id => .bodyFailed id detail)
+  | .pull handle latch => processPullCommand pc shared laneRef handle latch
+  | .wakeAwait handle => processAwaitWake pc shared laneRef handle
+  | .cancel handle latch => processSignal pc shared laneRef handle latch false
+  | .deadline handle latch => processSignal pc shared laneRef handle latch true
+  | .complete handle latch => processComplete pc shared laneRef handle latch
+  | .bodyChunk handle piece =>
+      processBodyCommand pc shared laneRef handle (fun id => .bodyChunk id piece false)
+  | .bodyEnd handle =>
+      processBodyCommand pc shared laneRef handle (fun id => .bodyEnd id)
+  | .bodyFailed handle detail =>
+      processBodyCommand pc shared laneRef handle (fun id => .bodyFailed id detail)
 
 private partial def processCommandsAt (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (commands : Array H2Command) (index : Nat) :
@@ -962,12 +1140,12 @@ private partial def processCommandsAt (pc : LeanIn.Runtime.PinnedConn) (shared :
 
 private def processOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (req : OpenReq) : Pinned (Except Error Unit) := do
-  let lane ← pinnedIO laneRef.get
+  let lane ← pinnedLift laneRef.get
   if lane.closing then
     pinnedIO (rejectOpen shared req .closing)
     pure (.ok ())
   else if lane.draining then
-    let accepted ← pinnedIO (deferOpen shared req)
+    let accepted ← pinnedLift (deferOpen shared req)
     if !accepted then
       pinnedIO (rejectOpen shared req (.busy "the pending queue is full"))
     pure (.ok ())
@@ -996,7 +1174,14 @@ private partial def processOpensAt (pc : LeanIn.Runtime.PinnedConn) (shared : H2
     Pinned (Except Error Unit) := do
   if h : index < opens.size then
     match ← processOpen pc shared laneRef opens[index] with
-    | .error error => pure (.error error)
+    | .error error => do
+        pinnedIO do
+          for j in [:opens.size] do
+            if j > index then
+              match opens[j]? with
+              | some req => rejectOpen shared req error
+              | none => pure ()
+        pure (.error error)
     | .ok () => processOpensAt pc shared laneRef opens (index + 1)
   else
     pure (.ok ())
@@ -1052,7 +1237,7 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
   | none =>
       pure (.error (.connectionLost "the HTTP/2 peer sent a malformed GOAWAY frame"))
   | some lastStreamId =>
-      let lane ← pinnedIO laneRef.get
+      let lane ← pinnedLift laneRef.get
       if lane.draining || lane.closing then
         pure (.ok ())
       else
@@ -1074,11 +1259,11 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
             match item.gate? with
             | some gate => gate.finish
             | none => pure ()
-            completeStream shared item.handleId
+            completeHandle shared item.handle
               (.failure (.goAwayUnprocessed lastStreamId))
           pure failed
         let ids := failedIds.map fun entry => entry.2
-        pinnedIO do
+        pinnedLift do
           laneRef.modify fun l =>
             { l with
                 draining := true
@@ -1100,17 +1285,20 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
 private inductive DataEntry where
   | foreign
   | auto
+  | streaming
   | pull (index : Nat) (item : ActiveStream) (waiter : Latch (Option ByteArray))
   | buffered
 
 private def handleDataFrame (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (frame : Http.H2.Codec.Frame) : Pinned (Except Error Unit) := do
-  let entry : DataEntry ← pinnedIO do
+  let entry : DataEntry ← pinnedLift do
     let lane ← laneRef.get
     match findActiveByStream lane.active frame.streamId with
     | none => pure .foreign
     | some (index, item) =>
-        if item.autoConsume then
+        if item.kind == .streaming then
+          pure .streaming
+        else if item.autoConsume then
           pure .auto
         else
           match popPullWaiter? item.pullWaiters with
@@ -1128,6 +1316,13 @@ private def handleDataFrame (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
   | .buffered => pure (.ok ())
   | .foreign => applyEvent pc shared laneRef (.frame frame)
   | .auto => applyEvent pc shared laneRef (.frame frame)
+  | .streaming =>
+      let payload :=
+        match Http.H2.Codec.applicationPayload? frame with
+        | .ok bytes => bytes
+        | .error _ => ByteArray.empty
+      applyEvent pc shared laneRef (.frame frame)
+        (if payload.isEmpty then none else some (frame.streamId, payload))
   | .pull index item waiter =>
       let payload :=
         match Http.H2.Codec.applicationPayload? frame with
@@ -1144,7 +1339,7 @@ private def handleDataFrame (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
           else
             pinnedIO do
               let lane ← laneRef.get
-              match findActiveByHandle lane.active item.handleId with
+              match findActiveByHandle lane.active item.handle with
               | some (idx, current) =>
                   laneRef.set { lane with
                     active := replaceActive lane.active idx
@@ -1181,13 +1376,13 @@ private partial def decodeBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared 
 private def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error Unit) := do
-  let (buffer, offset) ← pinnedIO do
+  let (buffer, offset) ← pinnedLift do
     let lane ← laneRef.get
     pure (lane.buffer, lane.bufferOffset)
   if buffer.size == 0 && offset == 0 then
     pure (.ok ())
   else if offset >= buffer.size then do
-    pinnedIO <| laneRef.modify fun l =>
+    pinnedLift <| laneRef.modify fun l =>
       { l with buffer := ByteArray.empty, bufferOffset := 0 }
     pure (.ok ())
   else
@@ -1197,11 +1392,11 @@ private def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sha
         if remaining == offset then
           pure (.ok ())
         else if remaining >= buffer.size then do
-          pinnedIO <| laneRef.modify fun l =>
+          pinnedLift <| laneRef.modify fun l =>
             { l with buffer := ByteArray.empty, bufferOffset := 0 }
           pure (.ok ())
         else do
-          pinnedIO <| laneRef.modify fun l =>
+          pinnedLift <| laneRef.modify fun l =>
             { l with buffer := buffer, bufferOffset := remaining }
           pure (.ok ())
 
@@ -1247,49 +1442,61 @@ private def computeWaitBound (ctrl : TransportLeanin.Controls) (lane : LaneState
 private partial def waitRead (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error (Option ByteArray)) := do
-  let bound ← pinnedIO do
-    let lane ← laneRef.get
-    computeWaitBound ctrl lane
+  let lane ← pinnedLift laneRef.get
+  let bound ← pinnedIO (computeWaitBound ctrl lane)
   match bound with
   | .failure error => pure (.error error)
   | .skip => do
-      pinnedIO (shared.state.atomically do
+      pinnedLift (shared.state.atomically do
         let st ← get
         set { st with drainExpired := true })
       pure (.ok none)
   | .block deadline =>
-      let armed ← pinnedIO do
+      let laneTask? ← pinnedLift do
+        pure (← laneRef.get).readStopTask?
+      let stopTask ← pinnedLift do
+        match laneTask? with
+        | some task =>
+            let reusable ← stopTaskReusable task
+            if reusable then pure task else newStopTask
+        | none => newStopTask
+      let armed ← pinnedLift (α := Option (LeanIn.Task.Task Unit)) do
         shared.state.atomically do
           let st ← get
           if st.wakePending then
             set { st with wakePending := false }
             pure (none)
           else
-            let cell ← LeanIn.Task.Join.new (α := Unit)
-            let token ← LeanIn.Task.Cancel.new
-            set { st with readStop? := some token }
-            pure (some (LeanIn.Task.Task.mk cell token))
+            set { st with readStop? := some stopTask.token }
+            pure (some stopTask)
       match armed with
-      | none => pure (.ok none)
+      | none =>
+          pinnedLift (laneRef.modify fun l => { l with readStopTask? := some stopTask })
+          pure (.ok none)
       | some stopTask => do
+          pinnedLift do
+            laneRef.modify fun l => { l with readStopTask? := none }
           let result ← pinnedRecvWith? pc ctrl.clock
             { size := 65536, deadline := deadline, stop := some stopTask }
-          pinnedIO do
+          pinnedLift do
             shared.state.atomically do
               let st ← get
               set { st with readStop? := none }
+          let reusable ← pinnedLift (stopTaskReusable stopTask)
+          if reusable then
+            pinnedLift (laneRef.modify fun l => { l with readStopTask? := some stopTask })
           match result with
           | .ok (some (some bytes)) => pure (.ok (some bytes))
           | .ok (some none) =>
               pure (.error (.connectionLost "the HTTP/2 peer closed the connection"))
           | .ok none => do
               -- A read deadline or drain read bound expired.
-              let lane ← pinnedIO laneRef.get
+              let lane ← pinnedLift laneRef.get
               let now ← pinnedIO ctrl.clock.now
               match lane.drainDeadlineAt with
               | some inst =>
                   if now >= inst then
-                    pinnedIO do
+                    pinnedLift do
                       shared.state.atomically do
                         let st ← get
                         set { st with drainExpired := true }
@@ -1304,7 +1511,7 @@ private partial def waitRead (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
           | .error .closed =>
               pure (.error (.connectionLost "the HTTP/2 connection closed"))
           | .error .deadline => do
-              let lane ← pinnedIO laneRef.get
+              let lane ← pinnedLift laneRef.get
               let now ← pinnedIO ctrl.clock.now
               match lane.drainDeadlineAt with
               | some inst =>
@@ -1440,13 +1647,13 @@ private def handshake (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
 
 private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) : Pinned (Except Error Unit) := do
-  let already ← pinnedIO do
+  let already ← pinnedLift do
     let lane ← laneRef.get
     pure lane.closing
   if already then
     pure (.ok ())
   else do
-    pinnedIO (laneRef.modify fun l => { l with closing := true })
+    pinnedLift (laneRef.modify fun l => { l with closing := true })
     -- Reject pending opens and queued submissions; active admitted streams drain to completion.
     pinnedIO do
       let st ← shared.state.atomically do
@@ -1470,7 +1677,7 @@ private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Share
           match item.gate? with
           | some gate => gate.finish
           | none => pure ()
-          completeStream shared item.handleId (.failure .closing)
+          completeHandle shared item.handle (.failure .closing)
         else
           kept := kept.push item
       laneRef.set { lane with active := kept, suppressed := lane.suppressed ++ ids }
@@ -1489,11 +1696,11 @@ private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Share
 private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error Unit) := do
-  let (opens, commands, closeReq, drainExp) ← pinnedIO (takeLaneInputs shared)
+  let (opens, commands, closeReq, drainExp) ← pinnedLift (takeLaneInputs shared)
   -- Close request handling.
   let closeOutcome ←
     if closeReq then
-      let already ← pinnedIO do let lane ← laneRef.get; pure lane.closing
+      let already ← pinnedLift do let lane ← laneRef.get; pure lane.closing
       if !already then
         handleCloseInLane pc shared ctrl laneRef
       else pure (.ok ())
@@ -1526,10 +1733,10 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
             cancelDrainTimer laneRef
             pure (.error error)
         | .ok () => do
-            let lane ← pinnedIO laneRef.get
+            let lane ← pinnedLift laneRef.get
             if lane.closing || lane.draining then
               -- Refresh the expired flag from shared state.
-              let expired ← pinnedIO do
+              let expired ← pinnedLift do
                 shared.state.atomically do
                   let st ← get
                   pure (st.drainExpired || drainExp)
@@ -1549,7 +1756,7 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                     pure (.error error)
                 | .ok none => laneLoopWork pc shared ctrl laneRef
                 | .ok (some bytes) => do
-                    pinnedIO (laneRef.modify fun l => appendLaneBuffer l bytes)
+                    pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
                     laneLoopWork pc shared ctrl laneRef
             else
               let readOutcome ← waitRead pc shared ctrl laneRef
@@ -1560,7 +1767,7 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                   pure (.error error)
               | .ok none => laneLoopWork pc shared ctrl laneRef
               | .ok (some bytes) => do
-                  pinnedIO (laneRef.modify fun l => appendLaneBuffer l bytes)
+                  pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
                   laneLoopWork pc shared ctrl laneRef
 
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
@@ -1568,13 +1775,15 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
     Pinned (Except Error Unit) := do
   let firstErr : Option Error ←
     if first then
-      let deferred ← pinnedIO (takeDeferredOpens shared)
+      let deferred ← pinnedLift (takeDeferredOpens shared)
       match ← processOpensAt pc shared laneRef deferred 0 with
       | .error error => pure (some error)
       | .ok () => pure none
     else pure none
   match firstErr with
-  | some error => pure (.error error)
+  | some error => do
+      failLaneActive shared laneRef error
+      pure (.error error)
   | none => laneLoopWork pc shared ctrl laneRef
 
 private def laneBody (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared) :
@@ -1620,12 +1829,8 @@ private def drainIdleCommands (shared : H2Shared) : IO Unit := do
     | .cancel _ latch => Latch.resolve latch shared.push (.ok ())
     | .deadline _ latch => Latch.resolve latch shared.push (.ok ())
     | .complete _ latch => Latch.resolve latch shared.push (.ok ())
-    | .wakeAwait handleId =>
-        match ← getHandleShared shared handleId with
-        | some hs =>
-            if hs.result?.isNone then
-              completeStream shared handleId (.failure .closed)
-        | none => pure ()
+    | .wakeAwait handle =>
+        completeHandle shared handle (.failure .closed)
     | .bodyChunk _ _ => pure ()
     | .bodyEnd _ => pure ()
     | .bodyFailed _ _ => pure ()
@@ -1644,9 +1849,42 @@ private def finishClose (shared : H2Shared) (error? : Option Error) : IO Unit :=
       pure st.closeWaiters
   for waiter in waiters do
     Latch.resolve waiter shared.push (.ok error?)
+  -- Fail every still-registered handle with the close error and clear its slot.
+  let closeError := error?.getD .closed
+  let live : Array H2HandleToken ← shared.state.atomically do
+    let st ← get
+    let mut out : Array H2HandleToken := #[]
+    for i in [:st.handles.size] do
+      match st.handles[i]? with
+      | some slot =>
+          match slot.entry? with
+          | some _ =>
+              let token : H2HandleToken :=
+                { index := i, generation := slot.generation }
+              out := out.push token
+          | none => pure ()
+      | none => pure ()
+    pure out
+  for token in live do
+    completeHandle shared token (.failure closeError)
+  -- Reclaim any slot whose terminal state was already recorded.
+  shared.state.atomically do
+    let st ← get
+    let mut handles := st.handles
+    let mut free := st.freeSlots
+    for i in [:handles.size] do
+      match handles[i]? with
+      | some slot =>
+          if slot.entry?.isSome then
+            let freed : H2HandleSlot :=
+              { generation := slot.generation + 1, entry? := none }
+            handles := handles.set! i freed
+            free := free.push i
+      | none => pure ()
+    set { st with handles := handles, freeSlots := free }
 
 private def managerWait (shared : H2Shared) : Pinned Unit := do
-  let cell? ← pinnedIO do
+  let cell? ← pinnedLift do
     shared.state.atomically do
       let st ← get
       if st.managerPending || !st.newOpens.isEmpty || !st.deferredOpens.isEmpty ||
@@ -1678,7 +1916,7 @@ private def timeoutMillis (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
 private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (shared : H2Shared) : Pinned Unit := do
   -- Close with no active episode is handled here.
-  let closeNow ← pinnedIO do
+  let closeNow ← pinnedLift do
     shared.state.atomically do
       let st ← get
       pure (st.closeRequested && !st.closed)
@@ -1689,12 +1927,12 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       finishClose shared none
     pure ()
   else do
-    let closed ← pinnedIO do
+    let closed ← pinnedLift do
       shared.state.atomically do pure (← get).closed
     if closed then
       pure ()
     else do
-      let hasWork ← pinnedIO do
+      let hasWork ← pinnedLift do
         shared.state.atomically do
           let st ← get
           if st.commands.isEmpty then
@@ -1737,7 +1975,7 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                 | address :: rest =>
                     remaining := rest
                     attempted := true
-                    pinnedIO do
+                    pinnedLift do
                       shared.state.atomically do
                         let st ← get
                         set { st with
@@ -1752,9 +1990,9 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                       LeanIn.Runtime.connectPinned (α := Unit) e address.address
                         shared.connectTimeoutMs body
                     let outcome ← pinnedAsync (Internal.runPinnedOn e shared.worker program)
-                    let epEstablished ← pinnedIO do
+                    let epEstablished ← pinnedLift do
                       shared.state.atomically do pure (← get).episodeEstablished
-                    let epError? ← pinnedIO do
+                    let epError? ← pinnedLift do
                       shared.state.atomically do pure (← get).episodeError?
                     match outcome with
                     | .error failure =>
@@ -1777,7 +2015,7 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                           established := true
                           stop := true
               -- Re-check whether a close arrived during connect.
-              let closeReq ← pinnedIO do
+              let closeReq ← pinnedLift do
                 shared.state.atomically do
                   let st ← get
                   pure (st.closeRequested && !st.closed)
@@ -1789,7 +2027,7 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                 pure ()
               else if !established then do
                 -- Connect or handshake failed: fail waiting opens with the typed failed-open error.
-                let error ← pinnedIO do
+                let error ← pinnedLift do
                   shared.state.atomically do
                     let st ← get
                     pure (st.episodeError?.getD (lastError.getD
@@ -1876,13 +2114,13 @@ private def encodeOpen (request : Request) : Except Error EncodedOpen :=
 
 private def openRequest (conn : H2Connection) (request : Request)
     (kind : Http.Session.StreamKind) (limit : Nat) :
-    LeanIn.Task.Async (Except Error Nat) := do
+    LeanIn.Task.Async (Except Error H2Handle) := do
   let shared := H2Connection.shared conn
   match encodeOpen request with
   | .error error => pure (.error error)
   | .ok encoded =>
       let registered : Except Error
-          (Nat × Latch (Option UInt32) × WakeActions) ←
+          (H2Handle × Latch (Option UInt32) × WakeActions) ←
         LeanIn.Task.Async.ofIO do
           shared.state.atomically do
             let st ← get
@@ -1892,153 +2130,246 @@ private def openRequest (conn : H2Connection) (request : Request)
               pure (Except.error .closing)
             else
               let latch ← Latch.new (α := Option UInt32)
-              let id := st.nextHandleId
-              let hs : H2HandleShared := { kind := kind, limit := limit }
-              let streams :=
-                if id < st.streams.size then st.streams.set! id (some hs)
-                else st.streams.push (some hs)
+              let cell ← Std.Mutex.new ({} : H2HandleState)
+              let (st', token) := allocateHandle st (some cell) kind limit
               let req : OpenReq :=
-                { handleId := id, kind := kind, block := encoded.block,
+                { handle := token, stateCell? := some cell, kind := kind,
+                  block := encoded.block,
                   endStream := encoded.endStream, body := encoded.body,
                   declared := encoded.declared, source := encoded.source,
                   latch? := some latch }
-              let (st', wake) := notifyWorkState
-                { st with
-                    nextHandleId := id + 1
-                    streams := streams
-                    newOpens := st.newOpens.push req }
-              set st'
-              pure (Except.ok (id, latch, wake))
+              let (st'', wake) := notifyWorkState
+                { st' with newOpens := st'.newOpens.push req }
+              set st''
+              let handle := H2Handle.ofImpl { token := token, state := cell }
+              pure (Except.ok (handle, latch, wake))
       match registered with
       | .error error => pure (.error error)
-      | .ok (handleId, latch, wake) => do
+      | .ok (handle, latch, wake) => do
           let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
           match ← latch.await with
-          | .ok (some _) => pure (.ok handleId)
-          | .ok none => pure (.error .closed)
+          | .ok (some _) => pure (.ok handle)
+          | .ok none => do
+              let _ ← LeanIn.Task.Async.ofIO
+                (completeHandle shared (handleToken handle) (.failure .closed))
+              pure (.error .closed)
           | .error error => pure (.error error)
 
 /-- Open one stream of `kind` on the connection actor. The caller has already checked the owner
-lane. The request is validated and encoded before it reaches the lane; the returned handle id is
+lane. The request is validated and encoded before it reaches the lane; the returned handle is
 registered only after the lane submitted it (or queued it under the server's stream limit). -/
 def H2Connection.openStream (conn : H2Connection) (request : Request)
     (kind : Http.Session.StreamKind) (limit : Nat) :
-    LeanIn.Task.Async (Except Error Nat) :=
+    LeanIn.Task.Async (Except Error H2Handle) :=
   openRequest conn request kind limit
 
 /-- Report the wire stream identifier once the lane has allocated it, or `none` for a stream that
 has not been submitted. -/
-def H2Connection.streamId? (conn : H2Connection) (handleId : Nat) :
+def H2Connection.streamId? (conn : H2Connection) (handle : H2Handle) :
     LeanIn.Task.Async (Except Error (Option UInt32)) := do
-  match ← LeanIn.Task.Async.ofIO (getHandleShared (H2Connection.shared conn) handleId) with
-  | some hs => pure (Except.ok hs.streamId?)
-  | none => pure (Except.error .closed)
+  let _ := conn
+  let hs ← LeanIn.Task.Async.ofIO do
+    (handleStateCell handle).atomically do pure (← get)
+  pure (Except.ok hs.streamId?)
 
 /-- Pull the next response body piece for a duplex or subscription stream, feeding one raw DATA
 frame to the pure core (emitting its receive-window updates) per pull. -/
-def H2Connection.nextPiece (conn : H2Connection) (handleId : Nat) :
+def H2Connection.nextPiece (conn : H2Connection) (handle : H2Handle) :
     LeanIn.Task.Async (Except Error (Option ByteArray)) := do
   let shared := H2Connection.shared conn
-  let outcome : Except Error
-      (Option (Latch (Option ByteArray)) × WakeActions) ←
+  let cached ← LeanIn.Task.Async.ofIO do
+    (handleStateCell handle).atomically do pure (← get).result?
+  match cached with
+  | some _ => pure (.ok none)
+  | none =>
+      let outcome : Except Error
+          (Option (Latch (Option ByteArray)) × WakeActions) ←
+        LeanIn.Task.Async.ofIO do
+          shared.state.atomically do
+            let st ← get
+            match validEntry? st (handleToken handle) with
+            | some entry =>
+                match entry.result? with
+                | some _ => pure (Except.ok (none, {}))
+                | none =>
+                    if st.closed then
+                      pure (Except.error .closed)
+                    else
+                      let latch ← Latch.new (α := Option ByteArray)
+                      let (st', wake) := notifyWorkState
+                        { st with
+                            commands := st.commands.push (.pull (handleToken handle) latch) }
+                      set st'
+                      pure (Except.ok (some latch, wake))
+            | none => pure (Except.error .closed)
+      match outcome with
+      | .error error => do
+          let now ← LeanIn.Task.Async.ofIO do
+            (handleStateCell handle).atomically do pure (← get).result?
+          match now with
+          | some _ => pure (.ok none)
+          | none => pure (.error error)
+      | .ok (latch?, wake) => do
+          let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
+          match latch? with
+          | none => pure (.ok none)
+          | some latch => latch.await
+
+/-- One wait/pop iteration over a `.streaming` handle's event queue, parking on a fresh latch
+in the handle cell when the queue is empty and no terminal outcome is recorded yet. -/
+private partial def nextEventLoop (cell : Std.Mutex H2HandleState) :
+    LeanIn.Task.Async (Except Error (Option Http.Session.StreamEvent)) := do
+  let poll : Except Error (Option (Option Http.Session.StreamEvent)) ×
+      Option (Latch Unit) ←
     LeanIn.Task.Async.ofIO do
-      shared.state.atomically do
-        let st ← get
-        match st.streams[handleId]? with
-        | some (some hs) =>
+      cell.atomically do
+        let hs ← get
+        match hs.events[hs.eventsOffset]? with
+        | some event =>
+            let next := hs.eventsOffset + 1
+            if next >= hs.events.size then
+              set { hs with events := #[], eventsOffset := 0 }
+            else
+              set { hs with eventsOffset := next }
+            pure (Except.ok (some (some event)), none)
+        | none =>
             match hs.result? with
-            | some _ => pure (Except.ok (none, {}))
+            | some (.response _) =>
+                pure (Except.ok (some none), none)
+            | some .cancelled =>
+                pure (Except.error (.transport (.protocolFailed .cancelled)), none)
+            | some .deadline =>
+                pure (Except.error (.transport (.protocolFailed .deadlineExpired)), none)
+            | some (.failure error) =>
+                pure (Except.error error, none)
             | none =>
-                if st.closed then
-                  pure (Except.error .closed)
-                else
-                  let latch ← Latch.new (α := Option ByteArray)
-                  let (st', wake) := notifyWorkState
-                    { st with commands := st.commands.push (.pull handleId latch) }
-                  set st'
-                  pure (Except.ok (some latch, wake))
-        | _ => pure (Except.error .closed)
-  match outcome with
-  | .error error => pure (.error error)
-  | .ok (latch?, wake) => do
-      let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
-      match latch? with
+                let latch ← Latch.new (α := Unit)
+                set { hs with eventWaiters := hs.eventWaiters.push latch }
+                pure (Except.ok none, some latch)
+  match poll with
+  | (.error error, _) => pure (.error error)
+  | (.ok (some event), _) =>
+      match event with
+      | some value => pure (.ok (some value))
       | none => pure (.ok none)
-      | some latch => latch.await
+  | (.ok none, some latch) =>
+      match ← latch.await with
+      | .ok () => nextEventLoop cell
+      | .error error => pure (.error error)
+  | (.ok none, none) => pure (.ok none)
+
+/-- Pull the next incremental event of a `.streaming` stream: the final response head before any
+DATA, each non-empty DATA payload in wire order, an optional non-empty trailers event, then one
+`.end` on normal completion, and `none` after that. On a typed failure, cancellation, deadline,
+reset, GOAWAY or close no synthetic `.end` or trailers is emitted; once queued events are drained
+the lane's terminal failure is reported through `Error` (cancellation and deadline carry the
+adapter's `protocolFailed .cancelled` / `.deadlineExpired` values), and every later call returns
+that same terminal failure. The owner-visible state cell carries the queue and waiters, so the
+handle table's bounded slot array and generation tokens are untouched. -/
+def H2Connection.nextEvent (conn : H2Connection) (handle : H2Handle) :
+    LeanIn.Task.Async (Except Error (Option Http.Session.StreamEvent)) := do
+  let _ := conn
+  nextEventLoop (handleStateCell handle)
 
 private inductive AwaitWait where
   | resolved (result : H2StreamResult)
+  | stale
   | waiting (latch : Latch H2StreamResult)
 
 /-- Wait for the stream's terminal response. For await-only streams this starts consuming;
-for duplex and subscription streams it drains remaining buffered response data and then waits. -/
-def H2Connection.awaitResponse (conn : H2Connection) (handleId : Nat) :
+for duplex and subscription streams it drains remaining buffered response data and then waits.
+For a `.streaming` stream the terminal response carries the assembled body and trailers. -/
+def H2Connection.awaitResponse (conn : H2Connection) (handle : H2Handle) :
     LeanIn.Task.Async (Except Error H2StreamResult) := do
   let shared := H2Connection.shared conn
-  let outcome : Except Error (AwaitWait × WakeActions) ←
-    LeanIn.Task.Async.ofIO do
-      shared.state.atomically do
-        let st ← get
-        match st.streams[handleId]? with
-        | some (some hs) =>
-            match hs.result? with
-            | some result =>
-                pure (Except.ok (AwaitWait.resolved result, {}))
-            | none =>
-                if st.closed then
-                  pure (Except.ok (AwaitWait.resolved (.failure .closed), {}))
-                else
-                  let latch ← Latch.new (α := H2StreamResult)
-                  let hs' := { hs with awaitWaiters := hs.awaitWaiters.push latch }
-                  let (st', wake) := notifyWorkState
-                    { st with
-                        streams := st.streams.set! handleId (some hs'),
-                        commands := st.commands.push (.wakeAwait handleId) }
-                  set st'
-                  pure (Except.ok (AwaitWait.waiting latch, wake))
-        | _ => pure (Except.ok (AwaitWait.resolved (.failure .closed), {}))
-  match outcome with
-  | .error error => pure (.error error)
-  | .ok (wait, wake) => do
-      let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
-      match wait with
-      | .resolved result => pure (.ok result)
-      | .waiting latch => latch.await
+  let cached ← LeanIn.Task.Async.ofIO do
+    (handleStateCell handle).atomically do pure (← get).result?
+  match cached with
+  | some result => pure (.ok result)
+  | none =>
+      let outcome : Except Error (AwaitWait × WakeActions) ←
+        LeanIn.Task.Async.ofIO do
+          shared.state.atomically do
+            let st ← get
+            match validEntry? st (handleToken handle) with
+            | some entry =>
+                match entry.result? with
+                | some result =>
+                    pure (Except.ok (AwaitWait.resolved result, {}))
+                | none =>
+                    if st.closed then
+                      pure (Except.ok (AwaitWait.resolved (.failure .closed), {}))
+                    else
+                      let latch ← Latch.new (α := H2StreamResult)
+                      let updated :=
+                        { entry with awaitWaiters := entry.awaitWaiters.push latch }
+                      let st' := putEntry st (handleToken handle) updated
+                      let (st'', wake) := notifyWorkState
+                        { st' with
+                            commands :=
+                              st'.commands.push (.wakeAwait (handleToken handle)) }
+                      set st''
+                      pure (Except.ok (AwaitWait.waiting latch, wake))
+            | none => pure (Except.ok (AwaitWait.stale, {}))
+      match outcome with
+      | .error error => pure (.error error)
+      | .ok (wait, wake) => do
+          let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
+          match wait with
+          | .resolved result => pure (.ok result)
+          | .waiting latch => latch.await
+          | .stale =>
+              let now ← LeanIn.Task.Async.ofIO do
+                (handleStateCell handle).atomically do pure (← get).result?
+              match now with
+              | some result => pure (.ok result)
+              | none => pure (.ok (.failure .closed))
 
 /-- Send a cancel signal for one handle. The lane routes it to the pure core, which emits one
 `RST_STREAM` for an active stream or retires a queued stream before any wire write. -/
-private def enqueueSignal (shared : H2Shared) (handleId : Nat)
+private def enqueueSignal (shared : H2Shared) (handle : H2Handle)
     (make : Latch Unit → H2Command) : LeanIn.Task.Async (Except Error Unit) := do
-  let outcome : Option (Latch Unit × WakeActions) ← LeanIn.Task.Async.ofIO do
-    shared.state.atomically do
-      let st ← get
-      if st.closed then
-        pure none
-      else
-        let latch ← Latch.new (α := Unit)
-        let (st', wake) := notifyWorkState
-          { st with commands := st.commands.push (make latch) }
-        set st'
-        pure (some (latch, wake))
-  match outcome with
-  | none => pure (.error .closed)
-  | some (latch, wake) => do
+  let setup : Except Error (Option (Latch Unit × WakeActions)) ←
+    LeanIn.Task.Async.ofIO do
+      shared.state.atomically do
+        let st ← get
+        if st.closed then
+          pure (Except.error .closed)
+        else
+          match validEntry? st (handleToken handle) with
+          | some entry =>
+              if entry.result?.isSome then
+                pure (Except.ok none)
+              else
+                let latch ← Latch.new (α := Unit)
+                let (st', wake) := notifyWorkState
+                  { st with commands := st.commands.push (make latch) }
+                set st'
+                pure (Except.ok (some (latch, wake)))
+          | none => pure (Except.ok none)
+  match setup with
+  | .error error => pure (.error error)
+  | .ok none => pure (.ok ())
+  | .ok (some (latch, wake)) => do
       let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
       latch.await
 
-def H2Connection.cancelStream (conn : H2Connection) (handleId : Nat) :
+def H2Connection.cancelStream (conn : H2Connection) (handle : H2Handle) :
     LeanIn.Task.Async (Except Error Unit) :=
-  enqueueSignal (H2Connection.shared conn) handleId (fun latch => .cancel handleId latch)
+  enqueueSignal (H2Connection.shared conn) handle
+    (fun latch => .cancel (handleToken handle) latch)
 
 /-- Deliver the caller's deadline signal to one handle. -/
-def H2Connection.deadlineStream (conn : H2Connection) (handleId : Nat) :
+def H2Connection.deadlineStream (conn : H2Connection) (handle : H2Handle) :
     LeanIn.Task.Async (Except Error Unit) :=
-  enqueueSignal (H2Connection.shared conn) handleId (fun latch => .deadline handleId latch)
+  enqueueSignal (H2Connection.shared conn) handle
+    (fun latch => .deadline (handleToken handle) latch)
 
 /-- Complete the client side of a stream (for a subscription with a request body source). -/
-def H2Connection.completeStream (conn : H2Connection) (handleId : Nat) :
+def H2Connection.completeStream (conn : H2Connection) (handle : H2Handle) :
     LeanIn.Task.Async (Except Error Unit) :=
-  enqueueSignal (H2Connection.shared conn) handleId (fun latch => .complete handleId latch)
+  enqueueSignal (H2Connection.shared conn) handle
+    (fun latch => .complete (handleToken handle) latch)
 
 private def bufferedStreamOutcome : H2StreamResult → Except Error Response
   | .response response => .ok response
@@ -2065,23 +2396,17 @@ private def runBufferedRequest (conn : H2Connection) (request : Request) (limit 
               pure (Except.error .closing)
             else
               let latch ← Latch.new (α := H2StreamResult)
-              let id := st.nextHandleId
-              let hs : H2HandleShared :=
-                { kind := .awaitOnly, limit := limit, awaitWaiters := #[latch] }
-              let streams :=
-                if id < st.streams.size then st.streams.set! id (some hs)
-                else st.streams.push (some hs)
+              let (st', token) :=
+                allocateHandle st none .awaitOnly limit #[latch]
               let req : OpenReq :=
-                { handleId := id, kind := .awaitOnly, block := encoded.block,
+                { handle := token, stateCell? := none, kind := .awaitOnly,
+                  block := encoded.block,
                   endStream := encoded.endStream, body := encoded.body,
                   declared := encoded.declared, source := encoded.source,
                   latch? := none, autoConsume := true }
-              let (st', wake) := notifyWorkState
-                { st with
-                    nextHandleId := id + 1
-                    streams := streams
-                    newOpens := st.newOpens.push req }
-              set st'
+              let (st'', wake) := notifyWorkState
+                { st' with newOpens := st'.newOpens.push req }
+              set st''
               pure (Except.ok (latch, wake))
       match registered with
       | .error error => pure (.error error)
@@ -2101,8 +2426,8 @@ def H2Connection.runBuffered (conn : H2Connection) (request : Request) (limit : 
   | some _ =>
       match ← H2Connection.openStream conn request .awaitOnly limit with
       | .error error => pure (.error error)
-      | .ok handleId =>
-          match ← H2Connection.awaitResponse conn handleId with
+      | .ok handle =>
+          match ← H2Connection.awaitResponse conn handle with
           | .error error => pure (.error error)
           | .ok result => pure (bufferedStreamOutcome result)
 

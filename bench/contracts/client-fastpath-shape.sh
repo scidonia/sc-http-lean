@@ -4,6 +4,14 @@
 # Contract: the paired client fast-path A/B harness exposes a bounded external CLI,
 # refusal surface, fixed-order cfab-meta/cfab-event/cfab-pair grammar, subprocess
 # invocation argv and raw output layout under bench/scripts/run-client-fastpath-ab.sh.
+# The wrapper accepts both the legacy inline rows (28/30-key cperf, 44-key
+# cinv-timing) and the standardized inline rows (40/42-key cperf with the
+# construction tail, 50-key cinv-timing with the six-key sampler tail before
+# server_cpu_s), pairs across legacy base and standardized optimized runs, and
+# rejects malformed, reordered, unknown and misplaced tail/suffix keys with named
+# diagnostics. Fixture stubs exercise legacy, standardized and mixed-schema rows;
+# headroom rows stay raw-log-only; completed stays strictly positive; no measured
+# performance value is asserted.
 #
 # Actor: a shell caller running the contract from the repository root inside the dev
 # shell, invoking the real script CLI for help and validation/refusal probes and a
@@ -66,6 +74,7 @@ LAST_STDOUT=""
 LAST_STDERR=""
 LAST_TMPDIR=""
 PAIR_LINES=()
+CFAB_STUB_SCHEMA_MODE=legacy
 
 for required in bench/scripts/run-client-fastpath-ab.sh bench/lakefile.lean \
   packages/transport-leanin/lakefile.lean packages/transport-std/lakefile.lean; do
@@ -190,7 +199,7 @@ run_fixture() {
   shift 4
   local opt_head
   opt_head="$(fgit -C "$fixture" rev-parse HEAD 2>/dev/null || true)"
-  local -a env_args=("CFAB_STUB_OPT_HEAD=$opt_head")
+  local -a env_args=("CFAB_STUB_OPT_HEAD=$opt_head" "CFAB_STUB_SCHEMA=$CFAB_STUB_SCHEMA_MODE")
   if [ -n "$mutation" ]; then
     env_args+=("CFAB_STUB_MUTATION=$mutation")
   fi
@@ -319,6 +328,12 @@ if [ -n "${CFAB_STUB_OPT_HEAD:-}" ] && [ "$head" = "$CFAB_STUB_OPT_HEAD" ]; then
   variant="optimized"
 fi
 mutation="${CFAB_STUB_MUTATION:-}"
+schema_mode="${CFAB_STUB_SCHEMA:-legacy}"
+row_schema="$schema_mode"
+if [ "$schema_mode" = "base-legacy-opt-new" ]; then
+  if [ "$variant" = "optimized" ]; then row_schema="new"; else row_schema="legacy"; fi
+fi
+if [ "$row_schema" != "new" ]; then row_schema="legacy"; fi
 lines=()
 
 replace_kv() {
@@ -448,7 +463,27 @@ for arm in "${arm_list[@]}"; do
         req="100.000"; p50=1000; p99=2000; ccpu="0.500"; scpu="0.600"
       fi
     fi
-    line="cperf round=1 arm=$arm client=$client runtime=$runtime protocol=$proto workload=$row_wl workers=$workers clients=$clients connections=$connections max_connections=$mc m=$mval concurrency=$conc pending_limit=$pl handshake=$hs warmup_s=$warmup3 measure_s=$measure3 wall_s=0.250 completed=10 failed=0 busy=0 req_s=$req p50_ns=$p50 p99_ns=$p99 client_cpu_s=$ccpu server_cpu_s=$scpu load_before=0.100 load_after=0.120 peer_port=40000"
+    local_pmodel=""
+    case "$client" in
+    std) local_pmodel=single-process-client-facade ;;
+    leanin) local_pmodel=single-process-carrier-threads ;;
+    node) local_pmodel=single-process-event-loop ;;
+    hyper)
+      if [ "$runtime" = multi ]; then local_pmodel=single-process-multi-thread-tokio-runtime; else local_pmodel=single-process-current-thread-runtime; fi
+      ;;
+    esac
+    local_srv_wl="$row_wl"
+    [ "$row_wl" = handshake ] && local_srv_wl=bodyless
+    local_max_streams=0
+    [ "$proto" = h2 ] && local_max_streams="$mval"
+    local_cpu_construct=client-window-self
+    [ "$client" = std ] && local_cpu_construct=std-invocation-proc-tree
+    core_line="cperf round=1 arm=$arm client=$client runtime=$runtime protocol=$proto workload=$row_wl workers=$workers clients=$clients connections=$connections max_connections=$mc m=$mval concurrency=$conc pending_limit=$pl handshake=$hs warmup_s=$warmup3 measure_s=$measure3 wall_s=0.250 completed=10 failed=0 busy=0 req_s=$req p50_ns=$p50 p99_ns=$p99 client_cpu_s=$ccpu server_cpu_s=$scpu load_before=0.100 load_after=0.120 peer_port=40000"
+    if [ "$row_schema" = new ]; then
+      line="$core_line total_wall_s=0.500 window_cpu_s=$ccpu pre_window_cpu_s=0.000 total_cpu_s=0.600 client_process_model=$local_pmodel client_role=client-vs-anchor server_construction=anchor-hyper;runtime=single;workers=1;declared_workers=1;workload=$local_srv_wl;max_streams=$local_max_streams server_cpu_construction=peer-proc-tree-invocation match_class=diagnostic-only matched_against=none diagnostic_reason=focused-client-harness cpu_construction=$local_cpu_construct"
+    else
+      line="$core_line"
+    fi
     if [ "$wl" = "backpressure" ] && [[ $arm == lean-* ]]; then
       line="$line backpressure_prefix_bytes=98304 backpressure_cancel=true"
     fi
@@ -474,6 +509,28 @@ for arm in "${arm_list[@]}"; do
     duplicate-key) line="$line round=1" ;;
     unknown-key) line="$line bogus=1" ;;
     missing-key) line="$(drop_kv "$line" peer_port)" ;;
+    new-missing-tail-key) line="$(drop_kv "$line" total_wall_s)" ;;
+    new-reorder-tail) line="${line/ total_wall_s=0.500 window_cpu_s=$ccpu/ window_cpu_s=$ccpu total_wall_s=0.500}" ;;
+    new-unknown-tail-key) line="${line/ total_wall_s=/ bogus_tail=}" ;;
+    new-extra-token) line="$line bogus=1" ;;
+    new-suffix-before-tail)
+      line="${line% backpressure_prefix_bytes=98304 backpressure_cancel=true}"
+      line="${line/ total_wall_s=/ backpressure_prefix_bytes=98304 backpressure_cancel=true total_wall_s=}"
+      ;;
+    new-suffix-wrong-key) line="${line/ backpressure_prefix_bytes=/ backpressure_prefix=}" ;;
+    new-suffix-bad-value) line="${line/ backpressure_prefix_bytes=98304/ backpressure_prefix_bytes=4096}" ;;
+    new-suffix-reorder) line="${line/ backpressure_prefix_bytes=98304 backpressure_cancel=true/ backpressure_cancel=true backpressure_prefix_bytes=98304}" ;;
+    new-bad-total-wall) line="$(replace_kv "$line" total_wall_s 0.5)" ;;
+    new-cpu-mismatch) line="$(replace_kv "$line" window_cpu_s 9.999)" ;;
+    new-wrong-process-model) line="$(replace_kv "$line" client_process_model bogus)" ;;
+    new-wrong-role) line="$(replace_kv "$line" client_role bogus)" ;;
+    new-wrong-server-construction) line="$(replace_kv "$line" server_construction bogus)" ;;
+    new-wrong-server-cpu) line="$(replace_kv "$line" server_cpu_construction bogus)" ;;
+    new-wrong-match-class) line="$(replace_kv "$line" match_class bogus)" ;;
+    new-wrong-matched-against) line="$(replace_kv "$line" matched_against bogus)" ;;
+    new-wrong-diagnostic-reason) line="$(replace_kv "$line" diagnostic_reason bogus)" ;;
+    new-wrong-cpu-construction) line="$(replace_kv "$line" cpu_construction bogus)" ;;
+    new-zero-completed) line="$(replace_kv "$line" completed 0)" ;;
     esac
     lines+=("$line")
     if [ "$arm" = "hyper-h1-multi" ] || [ "$arm" = "hyper-h2-multi" ]; then
@@ -549,6 +606,12 @@ if [ -n "${CFAB_STUB_OPT_HEAD:-}" ] && [ "$head" = "$CFAB_STUB_OPT_HEAD" ]; then
   variant="optimized"
 fi
 mutation="${CFAB_STUB_MUTATION:-}"
+schema_mode="${CFAB_STUB_SCHEMA:-legacy}"
+row_schema="$schema_mode"
+if [ "$schema_mode" = "base-legacy-opt-new" ]; then
+  if [ "$variant" = "optimized" ]; then row_schema="new"; else row_schema="legacy"; fi
+fi
+if [ "$row_schema" != "new" ]; then row_schema="legacy"; fi
 lines=()
 
 replace_kv() {
@@ -696,6 +759,11 @@ if [ "$mode" = "timing" ]; then
     soc="0"; snc="2"; son="0"; snn="20"; scpu="0.050"
   fi
   tline="cinv-timing round=1 arm=$arm client=$client mode=timing execution=native protocol=$protocol workload=$workload runtime=$runtime workers=$workers declared_workers=$workers connections=$conns max_connections=$max_connections m=$m_arg concurrency=$concurrency pending_limit=$pending_arg handshake=$handshake warmup_s=$warmup3 measure_s=$measure3 requests=20 wall_s=0.250 completed=20 failed=0 busy=0 req_s=$req p50_ns=$p50 p99_ns=$p99 window_cpu_s=$wcpu pre_window_cpu_s=$pre total_cpu_s=$tcpu h2_open_p50_ns=$hop h2_open_total_ns=$htot h2_pull_p50_ns=$hpull h2_pull_total_ns=$hptot run_p50_ns=$rp run_total_ns=$rtot source_open_calls=$soc source_next_calls=$snc source_open_ns=$son source_next_ns=$snn server_cpu_s=$scpu load_before=0.100 load_after=0.120 peer_port=40000 pinning=$pin_val"
+  new_max_ns=$((p99 + 1000))
+  new_tail="total_wall_s=0.350 max_ns=$new_max_ns sampler_kind=bounded-log-histogram sampler_buckets=514 task_count=$concurrency lane_loops=0:$concurrency"
+  if [ "$row_schema" = new ]; then
+    tline="${tline/ server_cpu_s=/ $new_tail server_cpu_s=}"
+  fi
   case "$mutation" in
   missing-timing-row) tline="" ;;
   whitespace-lead) tline=" $tline" ;;
@@ -731,6 +799,22 @@ if [ "$mode" = "timing" ]; then
   p50-gt-p99) tline="$(replace_kv "$tline" p50_ns 999999)" ;;
   bad-three-decimal) tline="$(replace_kv "$tline" req_s 1.2)" ;;
   nonnumeric-ns) tline="$(replace_kv "$tline" p50_ns abc)" ;;
+  new-timing-missing-tail) tline="$(drop_kv "$tline" total_wall_s)" ;;
+  new-timing-reorder-tail) tline="${tline/ total_wall_s=0.350 max_ns=$new_max_ns/ max_ns=$new_max_ns total_wall_s=0.350}" ;;
+  new-timing-unknown-tail) tline="${tline/ total_wall_s=/ bogus_tail=}" ;;
+  new-timing-extra-tail) tline="$tline bogus=1" ;;
+  new-timing-tail-after-trailer)
+    tline="${tline/ $new_tail/}"
+    tline="$tline $new_tail"
+    ;;
+  new-timing-bad-total-wall) tline="$(replace_kv "$tline" total_wall_s 0.5)" ;;
+  new-timing-bad-sampler-kind) tline="$(replace_kv "$tline" sampler_kind array)" ;;
+  new-timing-wrong-buckets) tline="$(replace_kv "$tline" sampler_buckets 513)" ;;
+  new-timing-task-count-zero) tline="$(replace_kv "$tline" task_count 0)" ;;
+  new-timing-malformed-lane-loops) tline="$(replace_kv "$tline" lane_loops 0-1)" ;;
+  new-timing-lane-sum) tline="$(replace_kv "$tline" lane_loops 0:2)" ;;
+  new-timing-max-lt-p99) tline="$(replace_kv "$tline" max_ns 1000)" ;;
+  new-timing-zero-completed) tline="$(replace_kv "$tline" completed 0)" ;;
   esac
   if [ -n "$tline" ]; then
     lines+=("$tline")
@@ -1669,6 +1753,133 @@ check_canonical_positive() {
   return $((1 - ok))
 }
 
+check_canonical_raw_log_schema() {
+  local label="$1" log_file="$2" schema_kind="$3"
+  local -a core_keys=(round arm client runtime protocol workload workers clients
+    connections max_connections m concurrency pending_limit handshake warmup_s measure_s
+    wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s
+    load_before load_after peer_port)
+  local -a tail_keys=(total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s
+    client_process_model client_role server_construction server_cpu_construction
+    match_class matched_against diagnostic_reason cpu_construction)
+  local -a suffix_keys=(backpressure_prefix_bytes backpressure_cancel)
+  local line prefix_count=0
+  local -a lines=()
+  mapfile -t lines <"$log_file" || {
+    log_fail "$label: could not read raw log $log_file"
+    return 1
+  }
+  for line in "${lines[@]}"; do
+    case "$line" in
+    cperf\ *)
+      prefix_count=$((prefix_count + 1))
+      local -a toks=()
+      read -r -a toks <<<"$line"
+      local -a expected=("${core_keys[@]}")
+      if [ "$schema_kind" = new ]; then
+        expected+=("${tail_keys[@]}")
+        local nkeys=$((${#toks[@]} - 1))
+        if [ "$nkeys" -eq 42 ]; then
+          expected+=("${suffix_keys[@]}")
+        elif [ "$nkeys" -ne 40 ]; then
+          log_fail "$label: new cperf row has $nkeys key tokens, expected 40 or 42"
+        fi
+      else
+        local nkeys=$((${#toks[@]} - 1))
+        if [ "$nkeys" -eq 30 ]; then
+          expected+=("${suffix_keys[@]}")
+        elif [ "$nkeys" -ne 28 ]; then
+          log_fail "$label: legacy cperf row has $nkeys key tokens, expected 28 or 30"
+        fi
+      fi
+      if [ "${#toks[@]}" -ne "$((${#expected[@]} + 1))" ]; then
+        log_fail "$label: cperf row token count ${#toks[@]} does not match expected $((${#expected[@]} + 1))"
+        continue
+      fi
+      local i key
+      for ((i = 0; i < ${#expected[@]}; i++)); do
+        key="${expected[$i]}"
+        if [[ ${toks[$((i + 1))]} != "$key="* ]]; then
+          log_fail "$label: cperf token $((i + 2)) expected $key=<value>, got ${toks[$((i + 1))]}"
+          break
+        fi
+      done
+      ;;
+    cperf-headroom\ *)
+      local -a htoks=()
+      read -r -a htoks <<<"$line"
+      local -a hexpected=("${core_keys[@]}")
+      if [ "$schema_kind" = new ]; then hexpected+=("${tail_keys[@]}"); fi
+      hexpected+=(source_arm)
+      if [ "${#htoks[@]}" -ne "$((${#hexpected[@]} + 1))" ]; then
+        log_fail "$label: headroom row has ${#htoks[@]} tokens, expected $((${#hexpected[@]} + 1))"
+        continue
+      fi
+      local hi hkey
+      for ((hi = 0; hi < ${#hexpected[@]}; hi++)); do
+        hkey="${hexpected[$hi]}"
+        if [[ ${htoks[$((hi + 1))]} != "$hkey="* ]]; then
+          log_fail "$label: headroom token $((hi + 2)) expected $hkey=<value>, got ${htoks[$((hi + 1))]}"
+          break
+        fi
+      done
+      ;;
+    esac
+  done
+  if [ "$prefix_count" -eq 0 ]; then
+    log_fail "$label: no raw cperf rows found in $log_file"
+    return 1
+  fi
+  return 0
+}
+
+check_timing_raw_log_schema() {
+  local label="$1" log_file="$2" schema_kind="$3"
+  local -a core_keys=(round arm client mode execution protocol workload runtime workers
+    declared_workers connections max_connections m concurrency pending_limit handshake
+    warmup_s measure_s requests wall_s completed failed busy req_s p50_ns p99_ns
+    window_cpu_s pre_window_cpu_s total_cpu_s h2_open_p50_ns h2_open_total_ns
+    h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns source_open_calls
+    source_next_calls source_open_ns source_next_ns)
+  local -a tail_keys=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+  local -a trailer_keys=(server_cpu_s load_before load_after peer_port pinning)
+  local -a expected=("${core_keys[@]}")
+  if [ "$schema_kind" = new ]; then expected+=("${tail_keys[@]}"); fi
+  expected+=("${trailer_keys[@]}")
+  local line count=0
+  local -a lines=()
+  mapfile -t lines <"$log_file" || {
+    log_fail "$label: could not read raw log $log_file"
+    return 1
+  }
+  for line in "${lines[@]}"; do
+    case "$line" in
+    cinv-timing\ *)
+      count=$((count + 1))
+      local -a toks=()
+      read -r -a toks <<<"$line"
+      if [ "${#toks[@]}" -ne "$((${#expected[@]} + 1))" ]; then
+        log_fail "$label: cinv-timing row has ${#toks[@]} tokens, expected $((${#expected[@]} + 1))"
+        continue
+      fi
+      local i key
+      for ((i = 0; i < ${#expected[@]}; i++)); do
+        key="${expected[$i]}"
+        if [[ ${toks[$((i + 1))]} != "$key="* ]]; then
+          log_fail "$label: cinv-timing token $((i + 2)) expected $key=<value>, got ${toks[$((i + 1))]}"
+          break
+        fi
+      done
+      ;;
+    esac
+  done
+  if [ "$count" -ne 1 ]; then
+    log_fail "$label: expected 1 raw cinv-timing row in $log_file, got $count"
+    return 1
+  fi
+  return 0
+}
+
 timing_expect_values() {
   local arm="$1" proto="$2" wl="$3" hs="$4" conc="$5" mc="$6" mval="$7" pl="$8"
   local workers client runtime conns mc_eff
@@ -2008,6 +2219,33 @@ check_canonical_positive "canonical-nobuild" "$out" 1 1 "$POS_FIXTURE" "$POS_BAS
 phase_clean "$before" "canonical-e2e: 34 cfab-meta keys, alternating ordered cfab-events, paired cperf rows with unit/construction/ratio (numeric and na), cperf-headroom/backpressure rows raw-only, exact argv, raw/metadata artifacts, temp cleanup, sentinel preserved, rounds 1/2 and --no-build"
 
 before="$fail"
+CFAB_STUB_SCHEMA_MODE=new
+out="$tmp_dir/out-canonical-new-r1"
+run_fixture "canonical-new-r1" "$POS_FIXTURE" "" 30 canonical --base-rev "$POS_BASE" \
+  --arms "$canon_arms_input" --workloads "$canon_wl_input" --rounds 1 \
+  --warmup-seconds 0.2 --measure-seconds 0.5 --out "$out"
+check_canonical_positive "canonical-new-r1" "$out" 1 0 "$POS_FIXTURE" "$POS_BASE" "$POS_HEAD" || true
+for variant in base optimized; do
+  check_canonical_raw_log_schema "canonical-new-r1-$variant" \
+    "$out/logs/canonical-r1-$variant.out" new || true
+done
+check_sentinel_untouched "canonical-new-r1" "$POS_FIXTURE" || true
+
+CFAB_STUB_SCHEMA_MODE=base-legacy-opt-new
+out="$tmp_dir/out-canonical-mixed-r1"
+run_fixture "canonical-mixed-r1" "$POS_FIXTURE" "" 30 canonical --base-rev "$POS_BASE" \
+  --arms "$canon_arms_input" --workloads "$canon_wl_input" --rounds 1 \
+  --warmup-seconds 0.2 --measure-seconds 0.5 --out "$out"
+check_canonical_positive "canonical-mixed-r1" "$out" 1 0 "$POS_FIXTURE" "$POS_BASE" "$POS_HEAD" || true
+check_canonical_raw_log_schema "canonical-mixed-r1-base" \
+  "$out/logs/canonical-r1-base.out" legacy || true
+check_canonical_raw_log_schema "canonical-mixed-r1-optimized" \
+  "$out/logs/canonical-r1-optimized.out" new || true
+check_sentinel_untouched "canonical-mixed-r1" "$POS_FIXTURE" || true
+CFAB_STUB_SCHEMA_MODE=legacy
+phase_clean "$before" "canonical-standardized-e2e: standardized 40/42-key cperf rows and mixed legacy-base/standardized-optimized runs pair with identical identities/metrics/ratios, raw token order verified, headroom raw-only, cleanup"
+
+before="$fail"
 canon_negatives=(
   "whitespace-lead|base tree emitted no cperf rows"
   "whitespace-trail|leading, trailing or repeated whitespace"
@@ -2015,8 +2253,8 @@ canon_negatives=(
   "malformed-token|malformed key=value token"
   "empty-value|malformed key=value token"
   "duplicate-key|duplicate key"
-  "unknown-key|unexpected key"
-  "missing-key|missing key"
+  "unknown-key|cperf row has 29 key tokens"
+  "missing-key|cperf row has 27 key tokens"
   "p50-gt-p99|p50_ns > p99_ns"
   "nonzero-failed|failed must be 0"
   "nonzero-busy|busy must be 0"
@@ -2055,6 +2293,42 @@ for entry in "${canon_negatives[@]}"; do
   check_parser_refusal "$label" "$expect" || true
 done
 phase_clean "$before" "canonical-parser-controls: malformed/missing/duplicate/mismatched/relation-violating cperf rows and meta refuse with same-run positive controls and no partial cfab rows"
+
+before="$fail"
+canon_new_negatives=(
+  "new-missing-tail-key|cperf row has 39 key tokens"
+  "new-reorder-tail|cperf token 30 expected key 'total_wall_s', got 'window_cpu_s'"
+  "new-unknown-tail-key|cperf token 30 expected key 'total_wall_s', got 'bogus_tail'"
+  "new-extra-token|cperf row has 41 key tokens"
+  "new-suffix-before-tail|cperf token 30 expected key 'total_wall_s', got 'backpressure_prefix_bytes'"
+  "new-suffix-wrong-key|backpressure_prefix_bytes must be the penultimate key"
+  "new-suffix-bad-value|backpressure_prefix_bytes must be 98304"
+  "new-suffix-reorder|backpressure_prefix_bytes must be the penultimate key"
+  "new-bad-total-wall|total_wall_s is not a three-decimal number"
+  "new-cpu-mismatch|!= window_cpu_s=9.999"
+  "new-wrong-process-model|client_process_model='bogus' expected"
+  "new-wrong-role|client_role='bogus' expected 'client-vs-anchor'"
+  "new-wrong-server-construction|server_construction invalid: 'bogus'"
+  "new-wrong-server-cpu|server_cpu_construction='bogus' expected 'peer-proc-tree-invocation'"
+  "new-wrong-match-class|match_class='bogus' expected 'diagnostic-only'"
+  "new-wrong-matched-against|matched_against='bogus' expected 'none'"
+  "new-wrong-diagnostic-reason|diagnostic_reason='bogus' expected 'focused-client-harness'"
+  "new-wrong-cpu-construction|cpu_construction='bogus' expected"
+  "new-zero-completed|completed must be positive"
+)
+CFAB_STUB_SCHEMA_MODE=new
+for entry in "${canon_new_negatives[@]}"; do
+  mutation="${entry%%|*}"
+  expect="${entry#*|}"
+  label="canon-new-neg-$mutation"
+  out="$tmp_dir/out-$label"
+  run_fixture "$label" "$POS_FIXTURE" "$mutation" 30 canonical --base-rev "$POS_BASE" \
+    --arms "$canon_arms_input" --workloads "$canon_wl_input" --rounds 1 \
+    --warmup-seconds 0.2 --measure-seconds 0.5 --no-build --out "$out"
+  check_parser_refusal "$label" "$expect" || true
+done
+CFAB_STUB_SCHEMA_MODE=legacy
+phase_clean "$before" "canonical-standardized-parser-controls: malformed/reordered/unknown/extra tail keys, misplaced/wrong suffix, bad decimals, CPU mismatch, wrong labels/construction and zero completed refuse with named diagnostics and no partial cfab rows"
 
 # ---------------------------------------------------------------------------
 # Phase 5: timing positive end-to-end and parser negative controls
@@ -2145,6 +2419,79 @@ done
 phase_clean "$before" "timing-e2e: cinv-meta/cinv-timing rows paired in fixed metric order, native provenance stable 64-hex, selection/pinning echoes, exact argv including --no-build only when requested, cleanup"
 
 before="$fail"
+CFAB_STUB_SCHEMA_MODE=new
+out="$tmp_dir/out-timing-new-default"
+run_fixture "timing-new-default" "$POS_FIXTURE" "" 30 timing --base-rev "$POS_BASE" \
+  --arm lean-standalone --protocol h1 --workload bodyless \
+  --warmup-seconds 0.1 --measure-seconds 0.2 --out "$out"
+timing_expect_values lean-standalone h1 bodyless none 1 default 1 64
+T_IDENTITY="$base_identity"
+T_VARIANT="$base_variant"
+check_positive_common "timing-new-default" "$out" timing 1 0 || true
+assert_meta_eq "timing-new-default" mode timing || true
+assert_meta_eq "timing-new-default" execution native || true
+assert_meta_contains "timing-new-default" selection "mode=timing;arm=lean-standalone;protocol=h1;workload=bodyless;handshake=none;concurrency=1;max_connections=default;m=1;clients=1;pending_limit=64" || true
+check_timing_sequence "timing-new-default" "$out" 1 "$T_IDENTITY" "$T_VARIANT" || true
+check_has_ratio_na_and_numeric "timing-new-default" "$LAST_STDOUT" || true
+for variant in base optimized; do
+  raw_dir="$out/raw/timing/r1/$variant"
+  check_argv_file "timing-new-default-$variant" "$raw_dir/argv.txt" \
+    bench/scripts/run-client-investigation.sh timing --native \
+    --arm lean-standalone --protocol h1 --workload bodyless --handshake none \
+    --concurrency 1 --max-connections default --m 1 --clients 1 --pending-limit 64 \
+    --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 --out "$raw_dir" || true
+  check_timing_raw_log_schema "timing-new-default-$variant" \
+    "$out/logs/timing-r1-$variant.out" new || true
+done
+check_sentinel_untouched "timing-new-default" "$POS_FIXTURE" || true
+
+out="$tmp_dir/out-timing-new-pinned"
+run_fixture "timing-new-pinned" "$POS_FIXTURE" "" 30 timing --base-rev "$POS_BASE" \
+  --arm lean-standalone --protocol h2 --workload handshake --handshake reuse \
+  --concurrency 2 --max-connections default --m 3 --clients 1 --pending-limit 8 \
+  --server-cpus 0 --client-cpus 1 --warmup-seconds 0.1 --measure-seconds 0.2 \
+  --rounds 1 --out "$out"
+timing_expect_values lean-standalone h2 handshake reuse 2 default 3 8
+T_IDENTITY="$base_identity"
+T_VARIANT="$base_variant"
+check_positive_common "timing-new-pinned" "$out" timing 1 0 || true
+assert_meta_eq "timing-new-pinned" pinning "server=0;client=1" || true
+assert_meta_eq "timing-new-pinned" server_cpus 0 || true
+assert_meta_eq "timing-new-pinned" client_cpus 1 || true
+check_timing_sequence "timing-new-pinned" "$out" 1 "$T_IDENTITY" "$T_VARIANT" || true
+for variant in base optimized; do
+  raw_dir="$out/raw/timing/r1/$variant"
+  check_argv_file "timing-new-pinned-$variant" "$raw_dir/argv.txt" \
+    bench/scripts/run-client-investigation.sh timing --native \
+    --arm lean-standalone --protocol h2 --workload handshake --handshake reuse \
+    --concurrency 2 --max-connections default --m 3 --clients 1 --pending-limit 8 \
+    --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 --out "$raw_dir" \
+    --server-cpus 0 --client-cpus 1 || true
+  check_timing_raw_log_schema "timing-new-pinned-$variant" \
+    "$out/logs/timing-r1-$variant.out" new || true
+done
+
+CFAB_STUB_SCHEMA_MODE=base-legacy-opt-new
+out="$tmp_dir/out-timing-mixed-default"
+run_fixture "timing-mixed-default" "$POS_FIXTURE" "" 30 timing --base-rev "$POS_BASE" \
+  --arm lean-standalone --protocol h1 --workload bodyless \
+  --warmup-seconds 0.1 --measure-seconds 0.2 --out "$out"
+timing_expect_values lean-standalone h1 bodyless none 1 default 1 64
+T_IDENTITY="$base_identity"
+T_VARIANT="$base_variant"
+check_positive_common "timing-mixed-default" "$out" timing 1 0 || true
+check_timing_sequence "timing-mixed-default" "$out" 1 "$T_IDENTITY" "$T_VARIANT" || true
+for variant in base optimized; do
+  schema_kind=legacy
+  if [ "$variant" = optimized ]; then schema_kind=new; fi
+  check_timing_raw_log_schema "timing-mixed-default-$variant" \
+    "$out/logs/timing-r1-$variant.out" "$schema_kind" || true
+done
+check_sentinel_untouched "timing-mixed-default" "$POS_FIXTURE" || true
+CFAB_STUB_SCHEMA_MODE=legacy
+phase_clean "$before" "timing-standardized-e2e: 50-key cinv-timing rows with sampler tail before server_cpu_s pair for default/pinned cases, mixed legacy-base/standardized-optimized pairs succeed, raw token order and argv verified, cleanup"
+
+before="$fail"
 timing_negatives=(
   "missing-timing-row|expected exactly one cinv-timing row, got 0"
   "duplicate-timing-row|multiple cinv-timing rows"
@@ -2154,8 +2501,8 @@ timing_negatives=(
   "malformed-token|malformed key=value token"
   "empty-value|malformed key=value token"
   "duplicate-row-key|duplicate key"
-  "unknown-row-key|unexpected key"
-  "missing-row-key|missing key"
+  "unknown-row-key|cinv-timing row has 45 key tokens"
+  "missing-row-key|cinv-timing row has 43 key tokens"
   "wrong-round-row|round=2 expected 1"
   "wrong-mode-row|mode=profile expected timing"
   "wrong-execution-row|execution=interpreted expected native"
@@ -2220,6 +2567,36 @@ run_fixture "$label" "$POS_FIXTURE" "changed-provenance-round2" 30 timing \
   --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 2 --no-build --out "$out"
 check_parser_refusal "$label" "changed between rounds" || true
 phase_clean "$before" "timing-parser-controls: malformed/missing/duplicate/mismatched/relation-violating cinv rows and meta plus malformed/missing/changed provenance refuse with no partial cfab rows"
+
+before="$fail"
+timing_new_negatives=(
+  "new-timing-missing-tail|cinv-timing row has 49 key tokens"
+  "new-timing-reorder-tail|expected key 'total_wall_s', got 'max_ns'"
+  "new-timing-unknown-tail|expected key 'total_wall_s', got 'bogus_tail'"
+  "new-timing-extra-tail|cinv-timing row has 51 key tokens"
+  "new-timing-tail-after-trailer|expected key 'total_wall_s', got 'server_cpu_s'"
+  "new-timing-bad-total-wall|total_wall_s is not a three-decimal number"
+  "new-timing-bad-sampler-kind|sampler_kind='array' expected 'bounded-log-histogram'"
+  "new-timing-wrong-buckets|sampler_buckets=513 expected 514"
+  "new-timing-task-count-zero|task_count must be positive"
+  "new-timing-malformed-lane-loops|lane_loops is malformed"
+  "new-timing-lane-sum|lane_loops loop sum 2 != task_count 1"
+  "new-timing-max-lt-p99|max_ns=1000 < p99_ns=2000"
+  "new-timing-zero-completed|completed must be positive"
+)
+CFAB_STUB_SCHEMA_MODE=new
+for entry in "${timing_new_negatives[@]}"; do
+  mutation="${entry%%|*}"
+  expect="${entry#*|}"
+  label="timing-new-neg-$mutation"
+  out="$tmp_dir/out-$label"
+  run_fixture "$label" "$POS_FIXTURE" "$mutation" 30 timing --base-rev "$POS_BASE" \
+    --arm lean-standalone --protocol h1 --workload bodyless \
+    --warmup-seconds 0.1 --measure-seconds 0.2 --no-build --out "$out"
+  check_parser_refusal "$label" "$expect" || true
+done
+CFAB_STUB_SCHEMA_MODE=legacy
+phase_clean "$before" "timing-standardized-parser-controls: missing/reordered/unknown/extra tail, misplaced tail, bad decimals, sampler kind/buckets, task_count, lane_loops grammar/sum, max_ns<p99_ns and zero completed refuse with named diagnostics and no partial cfab rows"
 
 # ---------------------------------------------------------------------------
 # Phase 6: profile positive end-to-end and parser negative controls

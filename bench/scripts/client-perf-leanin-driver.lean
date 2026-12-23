@@ -124,6 +124,9 @@ def padLeft3 (n : Nat) : String :=
 def formatMillis3 (millis : Nat) : String :=
   s!"{millis / 1000}.{padLeft3 (millis % 1000)}"
 
+def formatNanosSeconds3 (nanos : Nat) : String :=
+  formatMillis3 ((nanos + 500000) / 1000000)
+
 def formatRate3 (completed measureNanos : Nat) : String :=
   Id.run do
     if measureNanos == 0 then
@@ -132,15 +135,132 @@ def formatRate3 (completed measureNanos : Nat) : String :=
       let scaled := (completed * 1000000000000 + measureNanos / 2) / measureNanos
       return s!"{scaled / 1000}.{padLeft3 (scaled % 1000)}"
 
-def percentile (sorted : Array Nat) (percent : Nat) : Nat :=
+def parseSelfStatTicks (content : String) : Option Nat :=
+  match content.splitOn ") " with
+  | [] => none
+  | parts =>
+      let tail := parts.getLast!
+      let fields := ((tail.splitOn " ").filter fun s => !s.isEmpty).toArray
+      if fields.size < 13 then
+        none
+      else
+        match fields[11]!.toNat?, fields[12]!.toNat? with
+        | some userTicks, some systemTicks => some (userTicks + systemTicks)
+        | _, _ => none
+
+def readSelfCpuTicks : IO Nat := do
+  let content ← IO.FS.readFile "/proc/self/stat"
+  match parseSelfStatTicks content with
+  | some ticks => pure ticks
+  | none => throw (IO.userError "could not parse /proc/self/stat utime/stime ticks")
+
+def formatCpuTicks (ticks : Nat) : String :=
+  formatMillis3 (ticks * 10)
+
+/-! ## Bounded log histogram sampler -/
+
+def samplerSubBuckets : Nat := 16
+def samplerOctaves : Nat := 32
+def samplerOverflowBucket : Nat := 1 + samplerSubBuckets * samplerOctaves
+def samplerBuckets : Nat := samplerOverflowBucket + 1
+def samplerKind : String := "bounded-log-histogram"
+
+def latencyBucket (nanos : Nat) : Nat :=
+  if nanos == 0 then
+    0
+  else
+    let octave := Nat.log2 nanos
+    if octave >= samplerOctaves then
+      samplerOverflowBucket
+    else
+      let base := 1 <<< octave
+      let offset := nanos - base
+      let sub := (offset * samplerSubBuckets) / base
+      1 + octave * samplerSubBuckets + sub
+
+def bucketUpperBound (bucket maxNanos : Nat) : Nat :=
+  if bucket == 0 then
+    0
+  else if bucket == samplerOverflowBucket then
+    maxNanos
+  else
+    let idx := bucket - 1
+    let octave := idx / samplerSubBuckets
+    let sub := idx % samplerSubBuckets
+    let base := 1 <<< octave
+    let upper := base + ((sub + 1) * base) / samplerSubBuckets
+    min upper maxNanos
+
+structure Histogram where
+  counts : Array Nat := Array.replicate samplerBuckets 0
+  count : Nat := 0
+  sum : Nat := 0
+  max : Nat := 0
+deriving Inhabited
+
+def Histogram.merge (left right : Histogram) : Histogram :=
+  { counts := (Array.range samplerBuckets).map fun i =>
+      left.counts[i]! + right.counts[i]!
+    count := left.count + right.count
+    sum := left.sum + right.sum
+    max := Nat.max left.max right.max }
+
+def Histogram.insert (hist : Histogram) (nanos : Nat) : Histogram :=
+  let idx := latencyBucket nanos
+  { counts := hist.counts.set! idx (hist.counts[idx]! + 1)
+    count := hist.count + 1
+    sum := hist.sum + nanos
+    max := Nat.max hist.max nanos }
+
+def Histogram.quantile (hist : Histogram) (percent : Nat) : Nat :=
   Id.run do
-    if sorted.isEmpty then
+    if hist.count == 0 then
       return 0
     else
-      let n := sorted.size
-      let rank := (percent * n + 99) / 100
-      let index := if rank == 0 then 0 else rank - 1
-      return sorted[index.min (n - 1)]!
+      let rank := (percent * hist.count + 99) / 100
+      let target := if rank == 0 then 0 else rank - 1
+      let mut cumulative := 0
+      for i in [0:samplerBuckets] do
+        cumulative := cumulative + hist.counts[i]!
+        if cumulative > target then
+          return bucketUpperBound i hist.max
+      return hist.max
+
+structure HistogramCells where
+  buckets : Array (IO.Ref Nat)
+  countRef : IO.Ref Nat
+  sumRef : IO.Ref Nat
+  maxRef : IO.Ref Nat
+
+def HistogramCells.new : IO HistogramCells := do
+  let bucketRefs ← (List.range samplerBuckets).mapM fun _ => IO.mkRef (0 : Nat)
+  let countRef ← IO.mkRef (0 : Nat)
+  let sumRef ← IO.mkRef (0 : Nat)
+  let maxRef ← IO.mkRef (0 : Nat)
+  pure { buckets := bucketRefs.toArray, countRef := countRef, sumRef := sumRef, maxRef := maxRef }
+
+def HistogramCells.record (cells : HistogramCells) (nanos : Nat) : IO Unit := do
+  let idx := latencyBucket nanos
+  let bucketRef ← match cells.buckets[idx]? with
+    | some r => pure r
+    | none => throw (IO.userError s!"sampler bucket {idx} out of range")
+  let current ← bucketRef.get
+  bucketRef.set (current + 1)
+  let count ← cells.countRef.get
+  cells.countRef.set (count + 1)
+  let sum ← cells.sumRef.get
+  cells.sumRef.set (sum + nanos)
+  let currentMax ← cells.maxRef.get
+  if nanos > currentMax then
+    cells.maxRef.set nanos
+
+def HistogramCells.snapshot (cells : HistogramCells) : IO Histogram := do
+  let counts ← cells.buckets.toList.mapM fun r => r.get
+  pure {
+    counts := counts.toArray
+    count := ← cells.countRef.get
+    sum := ← cells.sumRef.get
+    max := ← cells.maxRef.get }
 
 inductive OpOutcome where
   | ok
@@ -151,7 +271,7 @@ structure WorkerStats where
   completed : Nat := 0
   failed : Nat := 0
   busy : Nat := 0
-  samples : Array Nat := #[]
+  samples : Histogram := {}
   errors : Array String := #[]
 deriving Inhabited
 
@@ -165,7 +285,7 @@ def WorkerStats.merge (left right : WorkerStats) : WorkerStats :=
   { completed := left.completed + right.completed
     failed := left.failed + right.failed
     busy := left.busy + right.busy
-    samples := left.samples ++ right.samples
+    samples := left.samples.merge right.samples
     errors := appendErrors left.errors right.errors }
 
 def WorkerStats.record (stats : WorkerStats) (outcome : OpOutcome)
@@ -175,7 +295,7 @@ def WorkerStats.record (stats : WorkerStats) (outcome : OpOutcome)
       if counting then
         { stats with
             completed := stats.completed + 1
-            samples := stats.samples.push latencyNanos }
+            samples := stats.samples.insert latencyNanos }
       else stats
   | .busy =>
       { stats with busy := stats.busy + 1 }
@@ -184,6 +304,59 @@ def WorkerStats.record (stats : WorkerStats) (outcome : OpOutcome)
           failed := stats.failed + 1
           errors := if stats.errors.size < 5 then stats.errors.push detail
                     else stats.errors }
+
+structure PerfCells where
+  completedRef : IO.Ref Nat
+  failedRef : IO.Ref Nat
+  busyRef : IO.Ref Nat
+  errorsRef : IO.Ref (Array String)
+  samples : HistogramCells
+
+def PerfCells.new : IO PerfCells := do
+  let completedRef ← IO.mkRef (0 : Nat)
+  let failedRef ← IO.mkRef (0 : Nat)
+  let busyRef ← IO.mkRef (0 : Nat)
+  let errorsRef ← IO.mkRef (#[] : Array String)
+  let samples ← HistogramCells.new
+  pure {
+    completedRef := completedRef
+    failedRef := failedRef
+    busyRef := busyRef
+    errorsRef := errorsRef
+    samples := samples }
+
+def PerfCells.record (cells : PerfCells) (outcome : OpOutcome)
+    (counting : Bool) (latencyNanos : Nat) : IO Unit := do
+  match outcome with
+  | .ok =>
+      if counting then do
+        let completed ← cells.completedRef.get
+        cells.completedRef.set (completed + 1)
+        cells.samples.record latencyNanos
+  | .busy => do
+      let busy ← cells.busyRef.get
+      cells.busyRef.set (busy + 1)
+  | .failed detail => do
+      let failed ← cells.failedRef.get
+      cells.failedRef.set (failed + 1)
+      let errors ← cells.errorsRef.get
+      if errors.size < 5 then
+        cells.errorsRef.set (errors.push detail)
+
+def PerfCells.snapshot (cells : PerfCells) : IO WorkerStats := do
+  pure {
+    completed := ← cells.completedRef.get
+    failed := ← cells.failedRef.get
+    busy := ← cells.busyRef.get
+    samples := ← cells.samples.snapshot
+    errors := ← cells.errorsRef.get }
+
+structure PerfResult where
+  stats : WorkerStats := {}
+  wallNanos : Nat := 0
+  preCpuTicks : Nat := 0
+  windowCpuTicks : Nat := 0
+  totalCpuTicks : Nat := 0
 
 /-! ## Response validation -/
 
@@ -691,22 +864,50 @@ def resolvePlan (options : Options) : IO Plan := do
       warmupNanos := warmupNanos
       measureNanos := measureNanos }
 
-def formatRow (plan : Plan) (stats : WorkerStats) (wallNanos : Nat) : String :=
+def workerCountFor (concurrency workers w : Nat) : Nat :=
   Id.run do
-    let sorted := stats.samples.qsort (fun a b => a < b)
-    let p50 := percentile sorted 50
-    let p99 := percentile sorted 99
+    let base := concurrency / workers
+    let rem := concurrency % workers
+    return base + (if w < rem then 1 else 0)
+
+def joinComma (parts : List String) : String :=
+  match parts with
+  | [] => ""
+  | x :: xs => xs.foldl (fun acc s => acc ++ "," ++ s) x
+
+def laneLoopCounts (plan : Plan) : List (Nat × Nat) :=
+  if plan.arm == "lean-standalone" || plan.arm == "lean-originpool" then
+    [(0, plan.concurrency)]
+  else
+    (List.range plan.workers).map fun w =>
+      (w, workerCountFor plan.concurrency plan.workers w)
+
+def laneLoopsToken (plan : Plan) : String :=
+  joinComma ((laneLoopCounts plan).map fun entry => s!"{entry.1}:{entry.2}")
+
+def taskCountFor (plan : Plan) : Nat :=
+  (laneLoopCounts plan).foldl (fun acc entry => acc + entry.2) 0
+
+def formatRow (plan : Plan) (result : PerfResult) (totalWallNanos : Nat) : String :=
+  Id.run do
+    let stats := result.stats
+    let p50 := stats.samples.quantile 50
+    let p99 := stats.samples.quantile 99
     let reqS := formatRate3 stats.completed plan.measureNanos
-    let wallS := formatMillis3 ((wallNanos + 500000) / 1000000)
+    let wallS := formatMillis3 ((result.wallNanos + 500000) / 1000000)
+    let totalWallS := formatNanosSeconds3 totalWallNanos
     let warmS := formatMillis3 plan.warmupMillis
     let measS := formatMillis3 plan.measureMillis
+    let windowCpu := formatCpuTicks result.windowCpuTicks
+    let preCpu := formatCpuTicks result.preCpuTicks
+    let totalCpu := formatCpuTicks result.totalCpuTicks
     let freshPrefix := plan.protocol == "h2" && plan.workload == "backpressure"
     let handshakeLabel := if freshPrefix then "cold" else plan.handshake
     let suffix :=
       if freshPrefix then
         s!" backpressure_prefix_bytes={backpressurePrefixBytes} backpressure_cancel=true"
       else ""
-    return s!"cperf-client client=leanin protocol={plan.protocol} workload={plan.workload} runtime=leanin workers={plan.workers} declared_workers={plan.declaredWorkers} connections={plan.connections} max_connections={plan.maxConnectionsLabel} m={plan.m} concurrency={plan.concurrency} pending_limit={plan.pendingLimit} handshake={handshakeLabel} warmup_s={warmS} measure_s={measS} wall_s={wallS} completed={stats.completed} failed={stats.failed} busy={stats.busy} req_s={reqS} p50_ns={p50} p99_ns={p99}{suffix}"
+    return s!"cperf-client client=leanin protocol={plan.protocol} workload={plan.workload} runtime=leanin workers={plan.workers} declared_workers={plan.declaredWorkers} connections={plan.connections} max_connections={plan.maxConnectionsLabel} m={plan.m} concurrency={plan.concurrency} pending_limit={plan.pendingLimit} handshake={handshakeLabel} warmup_s={warmS} measure_s={measS} wall_s={wallS} completed={stats.completed} failed={stats.failed} busy={stats.busy} req_s={reqS} p50_ns={p50} p99_ns={p99} window_cpu_s={windowCpu} pre_window_cpu_s={preCpu} total_cpu_s={totalCpu} total_wall_s={totalWallS} max_ns={stats.samples.max} sampler_kind={samplerKind} sampler_buckets={samplerBuckets} task_count={taskCountFor plan} lane_loops={laneLoopsToken plan}{suffix}"
 
 /-! ## Runtime helpers and per-arm driving -/
 
@@ -744,26 +945,31 @@ def runUnpinnedIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
     LeanIn.Task.Join.resolveFirst cell push value))
   awaitJoinCell cell
 
-partial def measureLoop (op : Nat → LeanIn.Task.Async OpOutcome)
-    (warmupEnd measureEnd : Nat) (seq : Nat) (stats : WorkerStats) :
+partial def phaseLoopGo (op : Nat → LeanIn.Task.Async OpOutcome)
+    (endNanos : Nat) (counting : Bool) (seq : Nat) (cells : PerfCells) :
     LeanIn.Task.Async WorkerStats := do
   let now ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-  if now >= measureEnd then
-    pure stats
+  if now >= endNanos then
+    LeanIn.Task.Async.ofIO cells.snapshot
   else do
-    let counting := now >= warmupEnd
     let started ← LeanIn.Task.Async.ofIO IO.monoNanosNow
     let outcome ← op seq
     let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-    let latency := ended - started
-    measureLoop op warmupEnd measureEnd (seq + 1)
-      (stats.record outcome counting latency)
+    LeanIn.Task.Async.ofIO (cells.record outcome counting (ended - started))
+    phaseLoopGo op endNanos counting (seq + 1) cells
 
-def runWorkerProgram (op : Nat → LeanIn.Task.Async OpOutcome)
-    (warmupEnd measureEnd count : Nat) : LeanIn.Task.Async WorkerStats := do
+def phaseLoop (op : Nat → LeanIn.Task.Async OpOutcome)
+    (endNanos : Nat) (counting : Bool) (seq : Nat) :
+    LeanIn.Task.Async WorkerStats := do
+  let cells ← LeanIn.Task.Async.ofIO PerfCells.new
+  phaseLoopGo op endNanos counting seq cells
+
+def runPhaseProgram (op : Nat → LeanIn.Task.Async OpOutcome)
+    (endNanos : Nat) (counting : Bool) (count : Nat) :
+    LeanIn.Task.Async WorkerStats := do
   let mut tasks : Array (LeanIn.Task.Task WorkerStats) := #[]
   for _ in [0:count] do
-    let task ← LeanIn.Task.Async.spawn (measureLoop op warmupEnd measureEnd 0 {})
+    let task ← LeanIn.Task.Async.spawn (phaseLoop op endNanos counting 0)
     tasks := tasks.push task
   let mut total : WorkerStats := {}
   for task in tasks do
@@ -771,11 +977,69 @@ def runWorkerProgram (op : Nat → LeanIn.Task.Async OpOutcome)
     total := total.merge stats
   pure total
 
-def workerCountFor (concurrency workers w : Nat) : Nat :=
-  Id.run do
-    let base := concurrency / workers
-    let rem := concurrency % workers
-    return base + (if w < rem then 1 else 0)
+def combinePhases (warm measure : WorkerStats) : WorkerStats :=
+  { measure with
+      failed := warm.failed + measure.failed
+      busy := warm.busy + measure.busy
+      errors := appendErrors warm.errors measure.errors }
+
+def makePerfResult (warm measure : WorkerStats)
+    (measureStart measureEnd preTicks endTicks : Nat) : PerfResult :=
+  let windowTicks := if endTicks >= preTicks then endTicks - preTicks else 0
+  { stats := combinePhases warm measure
+    wallNanos := measureEnd - measureStart
+    preCpuTicks := preTicks
+    windowCpuTicks := windowTicks
+    totalCpuTicks := endTicks }
+
+def runUnpinnedPhasesFrom (plan : Plan) (warmEnd : Nat)
+    (op : Nat → LeanIn.Task.Async OpOutcome) : LeanIn.Task.Async PerfResult := do
+  let warmStats ← runPhaseProgram op warmEnd false plan.concurrency
+  let preTicks ← LeanIn.Task.Async.ofIO readSelfCpuTicks
+  let measureStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+  let measureEndNanos := measureStart + plan.measureNanos
+  let measureStats ← runPhaseProgram op measureEndNanos true plan.concurrency
+  let measureEnd ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+  let endTicks ← LeanIn.Task.Async.ofIO readSelfCpuTicks
+  pure (makePerfResult warmStats measureStats measureStart measureEnd preTicks endTicks)
+
+def runPinnedPhase {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
+    (op : Nat → LeanIn.Task.Async OpOutcome)
+    (endNanos : Nat) (counting : Bool) :
+    LeanIn.Task.Async (Except String WorkerStats) := do
+  let mut entries : Array (LeanIn.Runtime.PinnedEntry WorkerStats) := #[]
+  for w in [0:plan.workers] do
+    let count := workerCountFor plan.concurrency plan.workers w
+    if count > 0 then do
+      let body := pinnedAsync (runPhaseProgram op endNanos counting count)
+      match ← LeanIn.Runtime.Pinned.startOn e w body with
+      | .error refusal =>
+          return .error s!"Pinned.startOn worker {w} refused: {reprStr refusal}"
+      | .ok entry => entries := entries.push entry
+  let mut total : WorkerStats := {}
+  for entry in entries do
+    match ← LeanIn.Runtime.PinnedEntry.await entry with
+    | .completed stats => total := total.merge stats
+    | .failed cause => return .error s!"worker entry failed: {cause}"
+    | .cancelled cause => return .error s!"worker entry cancelled: {cause}"
+    | .laneStopped => return .error "worker entry settled laneStopped"
+  pure (.ok total)
+
+def runPinnedPhasesFrom {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
+    (warmEnd : Nat) (op : Nat → LeanIn.Task.Async OpOutcome) :
+    LeanIn.Task.Async (Except String PerfResult) := do
+  match ← runPinnedPhase plan e op warmEnd false with
+  | .error detail => pure (.error detail)
+  | .ok warmStats => do
+      let preTicks ← LeanIn.Task.Async.ofIO readSelfCpuTicks
+      let measureStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+      let measureEndNanos := measureStart + plan.measureNanos
+      match ← runPinnedPhase plan e op measureEndNanos true with
+      | .error detail => pure (.error detail)
+      | .ok measureStats => do
+          let measureEnd ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+          let endTicks ← LeanIn.Task.Async.ofIO readSelfCpuTicks
+          pure (.ok (makePerfResult warmStats measureStats measureStart measureEnd preTicks endTicks))
 
 /-- Build the operation closure for one client arm. `choose` selects the public `Client`
 handle per operation sequence (single handle for `lean-client-n*`, alternating handles for
@@ -878,29 +1142,7 @@ def freshOriginPoolBackpressureOperation {cap : Nat} (e : LeanIn.Runtime.Executo
           LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.close pool)
           pure result
 
-/-- Run one pinned worker program per lane, carrying that lane's share of the offered
-concurrency. -/
-def runPinnedWorkers {cap : Nat} (plan : Plan) (e : LeanIn.Runtime.Executor cap)
-    (op : Nat → LeanIn.Task.Async OpOutcome)
-    (warmupEnd measureEnd : Nat) : LeanIn.Task.Async (Except String WorkerStats) := do
-  let mut entries : Array (LeanIn.Runtime.PinnedEntry WorkerStats) := #[]
-  for w in [0:plan.workers] do
-    let count := workerCountFor plan.concurrency plan.workers w
-    if count > 0 then do
-      let body := pinnedAsync (runWorkerProgram op warmupEnd measureEnd count)
-      match ← LeanIn.Runtime.Pinned.startOn e w body with
-      | .error refusal =>
-          return .error s!"Pinned.startOn worker {w} refused: {reprStr refusal}"
-      | .ok entry => entries := entries.push entry
-  let mut total : WorkerStats := {}
-  for entry in entries do
-    match ← LeanIn.Runtime.PinnedEntry.await entry with
-    | .completed stats => total := total.merge stats
-    | .failed cause => return .error s!"worker entry failed: {cause}"
-    | .cancelled cause => return .error s!"worker entry cancelled: {cause}"
-    | .laneStopped => return .error "worker entry settled laneStopped"
-  pure (.ok total)
-def runLeanin (plan : Plan) : IO (Except String (WorkerStats × Nat)) := do
+def runLeanin (plan : Plan) : IO (Except String PerfResult) := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 plan.workers
   let hooks ← LeanIn.Runtime.Hooks.new
   let clock ← pure (LeanIn.Runtime.Clock.live hooks)
@@ -912,56 +1154,48 @@ def runLeanin (plan : Plan) : IO (Except String (WorkerStats × Nat)) := do
   if plan.arm == "lean-standalone" then
     let config ← makeStandaloneConfig plan.port plan.protocol
       plan.effectiveMaxConnections plan.pendingLimit
-    let driver : LeanIn.Task.Async (Except String (WorkerStats × Nat)) := do
-      let t0 ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-      let warmupEnd := t0 + plan.warmupNanos
-      let measureEnd := warmupEnd + plan.measureNanos
+    let driver : LeanIn.Task.Async (Except String PerfResult) := do
+      let warmStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+      let warmEnd := warmStart + plan.warmupNanos
       if coldHandshake then
-        let stats ← runWorkerProgram
+        let result ← runUnpinnedPhasesFrom plan warmEnd
           (fun _ => coldHandshakeOperation e config controls plan.port)
-          warmupEnd measureEnd plan.concurrency
-        let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-        pure (.ok (stats, ended - t0))
+        pure (.ok result)
       else if freshH2Backpressure then
-        let stats ← runWorkerProgram
+        let result ← runUnpinnedPhasesFrom plan warmEnd
           (fun _ => freshStandaloneBackpressureOperation e config controls plan.port)
-          warmupEnd measureEnd plan.concurrency
-        let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-        pure (.ok (stats, ended - t0))
+        pure (.ok result)
       else
         match ← Standalone.new e config controls with
         | .error error =>
             pure (.error s!"Standalone.new failed: {reprStr error}")
         | .ok standalone => do
-            let stats ← runWorkerProgram
+            let result ← runUnpinnedPhasesFrom plan warmEnd
               (standaloneOperation plan standalone)
-              warmupEnd measureEnd plan.concurrency
-            let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
             let closeDetail? ←
               match ← Standalone.close standalone with
               | .ok none => pure (none : Option String)
               | .ok (some error) => pure (some s!"standalone close note: {reprStr error}")
               | .error error => pure (some s!"standalone close failed: {reprStr error}")
-            let stats := match closeDetail? with
-              | none => stats
-              | some detail => stats.record (.failed detail) false 0
-            pure (.ok (stats, ended - t0))
+            let result := match closeDetail? with
+              | none => result
+              | some detail =>
+                  { result with stats := result.stats.record (.failed detail) false 0 }
+            pure (.ok result)
     let (_, outcome) ← LeanIn.Runtime.runCarriers e 1 driver
     pure outcome
   else if plan.arm == "lean-originpool" then
     if freshH2Backpressure then
-      let driver : LeanIn.Task.Async (Except String (WorkerStats × Nat)) := do
-        let t0 ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-        let warmupEnd := t0 + plan.warmupNanos
-        let measureEnd := warmupEnd + plan.measureNanos
+      let driver : LeanIn.Task.Async (Except String PerfResult) := do
+        let warmStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+        let warmEnd := warmStart + plan.warmupNanos
         let op := freshOriginPoolBackpressureOperation e controls plan push
-        let stats ← runWorkerProgram op warmupEnd measureEnd plan.concurrency
-        let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-        pure (.ok (stats, ended - t0))
+        let result ← runUnpinnedPhasesFrom plan warmEnd op
+        pure (.ok result)
       let (_, outcome) ← LeanIn.Runtime.runCarriers e 1 driver
       pure outcome
     else
-      let driver : LeanIn.Task.Async (Except String (WorkerStats × Nat)) := do
+      let driver : LeanIn.Task.Async (Except String PerfResult) := do
         let pool ← LeanIn.Task.Async.ofIO
           (TransportLeanin.Client.OriginPool.new e controls)
         let config := makeClientConfig plan.protocol plan.effectiveMaxConnections
@@ -979,63 +1213,52 @@ def runLeanin (plan : Plan) : IO (Except String (WorkerStats × Nat)) := do
             pure (.error s!"origin-pool Client.new B failed: {reprStr error}")
         | .ok clientA, .ok clientB => do
             let choose := fun seq => if seq % 2 == 0 then clientA else clientB
-            let t0 ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-            let warmupEnd := t0 + plan.warmupNanos
-            let measureEnd := warmupEnd + plan.measureNanos
-            let stats ←
+            let warmStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+            let warmEnd := warmStart + plan.warmupNanos
+            let result ←
               if coldHandshake then do
                 let config ← LeanIn.Task.Async.ofIO
                   (makeStandaloneConfig plan.port plan.protocol
                     plan.effectiveMaxConnections plan.pendingLimit)
-                runWorkerProgram
+                runUnpinnedPhasesFrom plan warmEnd
                   (fun _ => coldHandshakeOperation e config controls plan.port)
-                  warmupEnd measureEnd plan.concurrency
               else
-                runWorkerProgram
-                  (clientOperation plan choose)
-                  warmupEnd measureEnd plan.concurrency
-            let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-            let mut stats := stats
+                runUnpinnedPhasesFrom plan warmEnd (clientOperation plan choose)
+            let mut result := result
             match ← runUnpinnedIO push (TransportLeanin.Client.Client.close clientA) with
             | none => pure ()
             | some error =>
-                stats := stats.record (.failed s!"origin-pool Client.close A: {reprStr error}") false 0
+                result := { result with
+                  stats := result.stats.record
+                    (.failed s!"origin-pool Client.close A: {reprStr error}") false 0 }
             match ← runUnpinnedIO push (TransportLeanin.Client.Client.close clientB) with
             | none => pure ()
             | some error =>
-                stats := stats.record (.failed s!"origin-pool Client.close B: {reprStr error}") false 0
+                result := { result with
+                  stats := result.stats.record
+                    (.failed s!"origin-pool Client.close B: {reprStr error}") false 0 }
             LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.close pool)
-            pure (.ok (stats, ended - t0))
+            pure (.ok result)
       let (_, outcome) ← LeanIn.Runtime.runCarriers e 1 driver
       pure outcome
   else if coldHandshake then
     let config ← makeStandaloneConfig plan.port plan.protocol
       plan.effectiveMaxConnections plan.pendingLimit
-    let driver : LeanIn.Task.Async (Except String (WorkerStats × Nat)) := do
-      let t0 ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-      let warmupEnd := t0 + plan.warmupNanos
-      let measureEnd := warmupEnd + plan.measureNanos
+    let driver : LeanIn.Task.Async (Except String PerfResult) := do
+      let warmStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+      let warmEnd := warmStart + plan.warmupNanos
       let op := fun _ => coldHandshakeOperation e config controls plan.port
-      match ← runPinnedWorkers plan e op warmupEnd measureEnd with
-      | .error detail => pure (.error detail)
-      | .ok stats =>
-          let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-          pure (.ok (stats, ended - t0))
+      runPinnedPhasesFrom plan e warmEnd op
     let (_, outcome) ← LeanIn.Runtime.runCarriers e plan.workers driver
     pure outcome
   else if freshH2Backpressure then
     let config := makeClientConfig plan.protocol plan.effectiveMaxConnections
       plan.pendingLimit none
-    let driver : LeanIn.Task.Async (Except String (WorkerStats × Nat)) := do
-      let t0 ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-      let warmupEnd := t0 + plan.warmupNanos
-      let measureEnd := warmupEnd + plan.measureNanos
+    let driver : LeanIn.Task.Async (Except String PerfResult) := do
+      let warmStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+      let warmEnd := warmStart + plan.warmupNanos
       let op := fun _ => freshClientBackpressureOperation e config controls plan.port push
-      match ← runPinnedWorkers plan e op warmupEnd measureEnd with
-      | .error detail => pure (.error detail)
-      | .ok stats =>
-          let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-          pure (.ok (stats, ended - t0))
+      runPinnedPhasesFrom plan e warmEnd op
     let (_, outcome) ← LeanIn.Runtime.runCarriers e plan.workers driver
     pure outcome
   else
@@ -1044,40 +1267,41 @@ def runLeanin (plan : Plan) : IO (Except String (WorkerStats × Nat)) := do
     match ← TransportLeanin.Client.Client.new e config controls with
     | .error error => pure (.error s!"Client.new failed: {reprStr error}")
     | .ok client =>
-        let driver : LeanIn.Task.Async (Except String (WorkerStats × Nat)) := do
-          let t0 ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-          let warmupEnd := t0 + plan.warmupNanos
-          let measureEnd := warmupEnd + plan.measureNanos
+        let driver : LeanIn.Task.Async (Except String PerfResult) := do
+          let warmStart ← LeanIn.Task.Async.ofIO IO.monoNanosNow
+          let warmEnd := warmStart + plan.warmupNanos
           let choose := fun _ => client
           let op := clientOperation plan choose
-          match ← runPinnedWorkers plan e op warmupEnd measureEnd with
+          match ← runPinnedPhasesFrom plan e warmEnd op with
           | .error detail => pure (.error detail)
-          | .ok stats => do
-              let mut total := stats
+          | .ok result => do
+              let mut total := result
               match ← runUnpinnedIO push (TransportLeanin.Client.Client.close client) with
               | none => pure ()
               | some error =>
-                  total := total.record
-                    (.failed s!"Client.close: {reprStr error}") false 0
-              let ended ← LeanIn.Task.Async.ofIO IO.monoNanosNow
-              pure (.ok (total, ended - t0))
+                  total := { total with
+                    stats := total.stats.record
+                      (.failed s!"Client.close: {reprStr error}") false 0 }
+              pure (.ok total)
         let (_, outcome) ← LeanIn.Runtime.runCarriers e plan.workers driver
         pure outcome
 
 /-! ## Entry point -/
 
-def printRowAndWait (plan : Plan) (stats : WorkerStats) (wallNanos : Nat) : IO UInt32 := do
-  let row := formatRow plan stats wallNanos
+def printRowAndWait (plan : Plan) (result : PerfResult) (driverStart : Nat) : IO UInt32 := do
+  let rowEnd ← IO.monoNanosNow
+  let row := formatRow plan result (rowEnd - driverStart)
   IO.println row
   (← IO.getStdout).flush
-  for error in stats.errors do
+  for error in result.stats.errors do
     IO.eprintln s!"client-perf-leanin driver failure: {error}"
   let stdin ← IO.getStdin
   let _ ← stdin.readToEnd
-  pure (if stats.failed > 0 then 1 else 0)
+  pure (if result.stats.failed > 0 then 1 else 0)
 
 def runMain (args : List String) : IO UInt32 := do
   try
+    let driverStart ← IO.monoNanosNow
     let options ← parseArgsAux args {}
     if options.help then
       IO.println usage
@@ -1088,7 +1312,7 @@ def runMain (args : List String) : IO UInt32 := do
       | .error detail =>
           IO.eprintln s!"client-perf-leanin driver: {detail}"
           pure 1
-      | .ok (stats, wallNanos) => printRowAndWait plan stats wallNanos
+      | .ok result => printRowAndWait plan result driverStart
   catch error =>
     IO.eprintln s!"client-perf-leanin driver: {error}"
     pure 2

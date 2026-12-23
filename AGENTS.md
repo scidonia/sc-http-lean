@@ -85,7 +85,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and reuse decisions as separate surfaces. Adapter-driven redirect and retry through a session
   are still not covered, and the suite does not claim them. The unified `Http.Session` stream
   policy, owner-bound pool handle/connection lifecycle, and H2 adapter alignment are pinned
-  outside the suite by `packages/transport-leanin/check/ClientStreamPolicyContract.lean`,
+  outside the suite by `packages/transport-leanin/check/ClientStreamPolicyContract.lean`, and the
+  client streaming vocabulary/early-head and loopback SSE surfaces by
+  `tests/client/StreamContract.lean` and `packages/transport-leanin/check/ClientStreamingContract.lean`,
   described under Checks. The LeanIn pooled route is built through the public
   `TransportLeanin.sharedPooledPool` entry, and `POOL5-leanin` drives two loopless independent
   callers while the loop owner drives worker 0 until both complete, so that row is a `PASS`
@@ -165,8 +167,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `apply` never opens a source (it uses `precomputedDigest?` or `.streaming none`; the session
   performs the streaming fold). The client core imports no `LeanIn`, `Std.Async`, or runtime
   module; its pure contracts are
-  `tests/client/ClientCoreContract.lean` and `tests/client/SignerContract.lean` under Checks and
-  open no socket, read no clock, and start no peer.
+  `tests/client/ClientCoreContract.lean`, `tests/client/SignerContract.lean` and
+  `tests/client/StreamContract.lean` under Checks and open no socket, read no clock, and start
+  no peer.
 - `Http.Session` request signing is configured by defaulted `Config.profile`,
   `Config.signer : Option Http.Client.RequestSigner` and `Config.now : IO Nat := pure 0`; `now`
   is sampled once per signing call only when a profile signer or `RequestSigner` runs.
@@ -278,14 +281,27 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   global cache or registry, and binds two standalones of one origin to independent connections;
   `Standalone.run`/`openStream` share the client result types and policy and refuse a foreign
   worker/executor or absent lane typed before adapter work, with HTTP/1.1 openStream serving
-  await-only streams and refusing other kinds as `.refusal (.unsupportedKind kind)` before pool
-  work while HTTP/2 serves await-only, duplex and subscription; `Standalone.close` is
+  await-only and streaming streams and refusing `.duplex`/`.subscription` as
+  `.refusal (.unsupportedKind kind)` before pool work while HTTP/2 serves await-only, duplex,
+  subscription and streaming; `Standalone.close` is
   owner-only, drains active work up to the deadline, closes connections and settles its pinned
-  actor, and is idempotent. `StreamHandle` is opaque and owner-bound: `streamId?`, `next?`,
+  actor, and is idempotent. `StreamKind.streaming` exposes the final response head before body
+  DATA through `StreamEvent.head`, non-empty body pieces as `.data`, optional non-empty trailing
+  fields as `.trailers`, and normal completion as `.end`, with terminal `Response.trailers`
+  populated from trailing fields; HTTP/1.1 writes the request head and whole body or
+  `bodySource` before reading the response head (write-first limit, with interleaved duplex
+  request-body streaming HTTP/2-only), releases a reusable carrier on completion, and closes on
+  read failure/cancel/deadline, while HTTP/2 publishes the early head from
+  `Http.H2.Multiplexer.stepObserved` through `H2Connection.nextEvent`; pooled `Client`
+  (`Config.pool`) and the generic `Http.Session.Pool` carrier-stream path serve the same event
+  order. `StreamHandle` is opaque and owner-bound: `streamId?`, `next?`,
   `await`, `complete`, `cancel` and `deadline` each observe the current owner lane before touching
   the adapter (`.refusal .unboundContext` for an absent lane, `.refusal .wrongWorker` for another
   worker or executor), never migrate, and deliver pieces and results on the opening owner lane;
-  `await` drains the body under `options.maxBodyBytes` or the destination/client default. The
+  `next?` pulls `.piece` data/trailers for `.duplex`, `.message` for `.subscription`, and
+  `.head`/`.data`/`.trailers`/`.end` for `.streaming`; `await` drains the body under
+  `options.maxBodyBytes` or the destination/client default and returns the terminal `Response`
+  with its `trailers`. The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
   nor `Std.Async`. Honest limitations of the HTTP/2 and HTTP/1.1 facade behavior are recorded
@@ -309,10 +325,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `sorryAx`.
 - The caller supplies the executor, its own handler context, the carrier count, and the address to
   `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`, `serveH1CarrierGroupPinnedDispatch`, `serveH2CarrierGroupPinnedStreaming` and
-  `serveH2CarrierGroupPinnedStreamingInline`. LeanIn's group binds the listener,
+  `serveH2CarrierGroupPinnedStreamingInline`, and their streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink`. LeanIn's group binds the listener,
   starts one dedicated worker per carrier, and delivers every accepted connection as a
-  `PinnedConn`. The pinned routes read each connection through `PinnedConn.recvWith?` under the
-  route's clock and per-call controls: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`,
+  `PinnedConn`. Pinned H1 routes read each connection through `PinnedConn.recvWithPinned` under the
+  route's clock and per-call controls, while the HTTP/2 routes read through
+  `PinnedConn.recvWith?` from their compiled connection reader child: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedBuffered`,
   `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatchWithReport` and `serveH1CarrierGroupPinnedDispatch` take an optional trailing
   `(readControls : ReadControls := {})`, `serveH2CarrierGroupPinnedStreaming` takes
   `H2Options.readControls : ReadControls := {}`, and `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming`
@@ -325,9 +342,10 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `serveH1CarrierGroupPinnedBuffered` they govern the request-head read and buffered body reads;
   `UpgradeChannel.recvWith?` takes caller-supplied per-call `LeanIn.Runtime.PinnedRecvControls` on
   the channel's route clock and returns the typed receive outcome unchanged. On `serveH2CarrierGroupPinnedStreaming`,
-  `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` they govern the connection reader: under `.inline` the
-  connection machine's direct `PinnedConn.recvWith?` reads, and under `.mailbox` the compiled
-  `readerLoopMachine` child.
+  `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` they govern the connection reader:
+  under `.mailbox` the compiled connection reader child reads through `PinnedConn.recvWith?`, while under `.inline`
+  the Pinned-native owner-lane loop reads through `PinnedConn.recvWithPinned` when caller controls are supplied and
+  through `PinnedConn.recvOnDeliverRoute` for the default no-controls read (`serveH2SinglePinnedStreaming` is fixed `.inline`).
   Connection teardown stays on that owner lane: the routes issue no foreign close or cancel and no
   per-write abort, and each Pinned connection closes on its own owner when its body or handover
   returns. On `serveH1CarrierGroupPinnedStreaming` and `serveH1CarrierGroupPinnedStreamingUpgrade`, LeanIn stops accepting after the first handler error and
@@ -388,17 +406,26 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   to the handler type, not a placement), `RequestLimits`, `count?`/`forceHandoff`/`announce`,
   the required `onBodyFailure` callback, and an optional `onAccepted?` observer. Topology is
   `carrier-group` with `p` workers = `p` carriers = `p` acceptors, one acceptor per
-  carrier/worker sharing one group-bound listener/port; placement is `queued` on the runtime's
-  shared work pool with no per-connection pinned delivery route installed; handler contract is
-  `buffered` (complete request body before dispatch, response body drained before the head
-  declares its size); protocol is `h1`. A per-connection failure is contained to that connection
-  and reported once to `onBodyFailure` while the route keeps serving and its result stays
-  `.ok ()`; a callback error, or a startup, accept, or close failure, surfaces in the route
-  result. When `onAccepted?` is `some observe`, each accepted connection calls public
-  `Conn.acceptedLoopId?` once and passes the result to `observe`; `none` performs no observation
-  call. `p = 1` is one worker = one carrier = one acceptor, the same route's single-carrier
-  instance. Existing `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1: one caller-owned loop with
-  1 acceptor and 1 worker, the acceptor being worker 0 on that loop, preserved unchanged.
+  carrier/worker sharing one group-bound listener/port; placement is `queued` with rehome: for
+  `p > 1`, each accepted fresh connection is rehomed through public `Conn.rehome` to a target
+  carrier's loop chosen round-robin from the other carriers and its buffered body and handler run
+  inline on that target carrier's owner lane with per-connection delivery installed
+  (`Conn.setDelivery`, direct view when qualified and general fallback otherwise); `p = 1` stays
+  on its own carrier's owner lane without rehome; on the v0.30.0 pinned group-listener path
+  `Io.directViewPlan` returns `none` and direct-slot counts record `hits=0 fallbacks=0`. Handler
+  contract is `buffered` (complete request body before dispatch, response body drained before the
+  head declares its size); protocol is `h1`. A per-connection failure is contained to that
+  connection and reported once to `onBodyFailure` while the route keeps serving and its result
+  stays `.ok ()`; a callback error, or a startup, accept, or close failure, surfaces in the route
+  result. When `onAccepted?` is `some observe`, the accepting carrier reads public
+  `Conn.acceptedLoopId?` once before any rehome and passes that accepting-loop value to `observe`
+  on the target body lane; `none` performs no observation call. `p = 1` is one worker = one
+  carrier = one acceptor, the same route's single-carrier instance. Existing
+  `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1: one caller-owned loop with 1
+  acceptor and 1 worker, the acceptor being worker 0 on that loop, preserved unchanged. The
+  contract `http-server-leanin-h1-shared-group-contract` records 242 PASS assertions across rows
+  R1–R6 and G1, with G1 `queued-carrier-rehome-placement` pinning target-lane placement (handler
+  TID equals target-lane observer TID and differs from the accepting-loop ID).
 - `serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn's pinned carrier-group route. The
   caller supplies the executor, its own generic handler context, `p` carriers, the address, a
   `BufferedHandler Context` (the buffered handler alias), `RequestLimits`, `count?`/`forceHandoff`/
@@ -412,13 +439,14 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   preparation/drain and response write stay on the accepting carrier's owner lane, with no queued
   placement, no shared inject, no cross-carrier migration and no route-owned blocking pool;
   handler contract is `buffered` (complete request body before dispatch, response body drained
-  before the head declares its size); protocol is `h1`. The compiled pinned-body connection machine
-  runs through `PinnedConn.route.run`, reads through `PinnedConn.recvWith?` under the resolved
-  `ReadControls`, writes response chunks with owner-lane machine-await
-  `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch, and steps the handler
-  `EAsync` on the owner lane through `PinnedConn.route` operation context/owner push; unlike
-  `serveH1SinglePinnedBuffered` it has no raw `Conn`/direct-view slot table and every write goes through the pinned
-  async send verbs. Buffered semantics match `serveH1SinglePinnedBuffered`: refusals (`431` head/trailer, `400`
+  before the head declares its size); protocol is `h1`. The connection loop runs directly in
+  `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine): it reads through
+  `PinnedConn.recvWithPinned` under the resolved `ReadControls` and per-call controls, writes
+  response chunks through `PinnedConn.sendOnDeliverRoute` or one coalesced
+  `PinnedConn.sendAllOnDeliverRoute` batch, keeps per-connection state in one unpublished
+  `OwnerLaneCell` with `PinnedConn.liftIO` bookkeeping, and binds its handler owner context once
+  per connection so the handler's `EAsync` steps on that owner lane; unlike
+  `serveH1SinglePinnedBuffered` it has no raw `Conn`/direct-view slot table. Buffered semantics match `serveH1SinglePinnedBuffered`: refusals (`431` head/trailer, `400`
   malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding) close
   before the handler runs, keep-alive reuse, at most one final response, informational `101`
   refused before any response byte, no handover, and `204`/`205`/`HEAD`/no-body handling. A
@@ -453,9 +481,13 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   its listener on the caller-owned loop with `Listener.bind`, announces once, runs one accept loop
   on a route-owned single-worker acceptor executor through `Runtime.runOn`, starts `n` pool
   carriers at worker indices `0..n-1` on the caller's executor through
-  `Runtime.startCarriersFrom`, and queues each accepted connection with
-  `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the pool executor's shared
-  route on the connection before the body's first step and closes it on exit. Request and
+  `Runtime.startCarriersFrom`, assigns each accepted fresh connection round-robin to a pool
+  worker `w` in `0..n-1`, rehomes it to that worker's carrier loop before any I/O through
+  `Conn.rehome`, and places its body task on that target worker's owner lane through
+  `Spawn.spawnOn`; the task publishes the target's home-lane delivery route on the connection,
+  installs a direct view when one qualifies, and drives the existing buffered connection machine
+  inline; body completion and refusal deliveries target the acceptor executor's worker-0 lane
+  through its installed home wake, falling back to its live owner-poll session. Request and
   response semantics reuse `serveH1SinglePinnedBuffered`'s `serveSharedConnectionMachine`/
   `handleConnectionBuffered` machine: refusals (`431` head/trailer, `400` malformed/duplicate
   framing, `413` fixed body over cap, `501` unsupported final coding) close before the handler
@@ -468,7 +500,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with
   result `.ok ()`; a failure raised by `onBodyFailure` becomes the route's exact error and stops
   accepting, and startup, accept or close failures surface in the route result. When `onAccepted?`
-  is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once on its pool
+  is `some observe`, the accepting carrier calls public `Conn.acceptedLoopId?` once on the
+  acceptor thread before any rehome and invokes `observe` with that cached value once on its pool
   body worker; `none` performs no observation call and changes no serving semantics. `count?`
   bounds admits, `announce` reports the bound address and listener route once, and `n = 0`, `n`
   greater than the executor's worker count, an absent carrier loop, or a loop owned by another
@@ -500,8 +533,14 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and listener close-once. No carrier group, carriers, queued placement (`Runtime.spawnShared`,
   `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), `ServerContext` or caller
   client pool is created or exposed; the route starts no loop and stops no executor. Connection,
-  request, body, handler, framing and send work stay on the owner lane while the response body
-  source's `openReader` and `next` pulls run on the route-owned width-4 blocking pool. Request
+  request, body, handler, framing and send work stay on the owner lane: request reads use
+  `PinnedConn.recvWithPinned` and writes use
+  `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`. A bodyless request takes
+  the lazy `.empty afterHead` cursor whose next observation is `.end` without allocating a body
+  cursor or owner-lane bookkeeping, an exact attested eager fixed response sends its head and body
+  in one coalesced `PinnedConn.sendAllOnDeliverRoute` batch on the owner lane without opening a
+  reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or
+  close-delimited response source runs its `openReader` and `next` pulls on the route-owned width-4 blocking pool. Request
   limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body
   over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer
   caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'s. A connection-scoped failure is
@@ -519,10 +558,104 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   its owner lane (`none` makes no observation call), and `readControls` governs the head and live
   body reads with an empty default using the route's own live clock, no per-read deadline and no
   stop arm. The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its
-  behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.
+  behavior in 346 PASS assertions across rows R1–R8 with no measured values asserted; R8 covers the streaming-response-sink route owner-lane affinity, typed refusals, containment and stop-drain.
+- H1/H2 streaming-response-sink sibling routes. The package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points); the five streaming-response-sink sibling entry points are
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`,
+  `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and
+  `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.
+- H1 route fast-path behavior. On the pinned H1 streaming, upgrade, dispatch inline/mailbox and
+  buffered routes, a response body source is eligible for the eager fixed path only when
+  `BodySource.eagerBytes?` returns bytes whose size equals the source's declared `length` and the
+  response is fixed-length with a body; the route serves those bytes without calling `openReader`
+  or `next`, with the pinned routes sending the encoded head and body in one coalesced
+  `PinnedConn.sendAllOnDeliverRoute` batch on the connection's owner lane and the buffered routes
+  returning the exact bytes through the shared buffered preparation while keeping
+  declared-length validation, drain-before-head and refusal behavior. Generic, mismatched,
+  unknown-length and gated sources keep head-first sending and blocking-pool streaming; HEAD and
+  no-body responses send the head alone and never open the source. A bodyless request uses the
+  private lazy request cursor whose next observation is `.end` with no
+  `PinnedBodyCursor` allocation or drain/flag leaves, while a bodyful request keeps the live
+  cursor and all body-cap, trailer, overflow and rest-byte behavior. Dispatch inline bookkeeping
+  uses fused owner-lane leaves and `OwnerLaneCell` state, while the dispatch mailbox selection
+  remains the merged base implementation (request state and route counters under their base
+  locks, `PinnedConn.awaitLeaf` result delivery, base mailbox job code and drain loops) deferred
+  on `#298`/`#302`/`#316`; it preserves admission, cancellation, teardown, report and FIFO
+  semantics and is not claimed lock-free or faster. The public loopback contract
+  `http-server-leanin-h1-route-fastpath-contract` pins 1135 assertions including R6 finite streaming-response-sink route parity for fast/generic parity, bodyless/bodyful
+  cursor parity, fallback and error controls, and upgrade handover bytes; existing route,
+  dispatch, mailbox and HTTP/2 mailbox contracts remain the preservation checks.
+- H1P owner-lane adoption on LeanIn `v0.30.0`. The pinned streaming, upgrade ordinary-response,
+  pinned buffered group and dispatch inline routes satisfy the approved revision-11 acceptance
+  criterion: the owner-lane eager/ready fast path is lock-free (no per-request route/runtime
+  mutex, condvar, global registry, stop-table lock or wake-all) for attested eager/fixed
+  response sources, already-buffered or parse-pending bodyless requests, and ready owner-lane
+  send/receive, with bounded targeted handoff only for gated or off-owner sources. Pinned
+  streaming reads via `PinnedConn.recvWithPinned` and sends via
+  `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`; the pinned buffered group
+  uses a direct owner-lane `Pinned` loop with the owner context bound once per connection; the
+  dispatch inline selection fuses owner-lane bookkeeping; the dispatch mailbox selection remains
+  the merged base implementation deferred on `#298`/`#302`/`#316`, not claimed lock-free or
+  faster. Sequential empty-buffer keep-alive fallback remains documented residual `#319`:
+  `std::mutex`/`lean_io_basemutex` lock `5.000/req` group streaming and `8.015/req` single
+  streaming (`5.000/req` dispatch inline), `Leaf.watchCancel` observer lock `8.000/req`
+  wrapper-inclusive, `pinnedTaken` `2/req`, and dispatch inline `Task.Cancel.new` allocating
+  `2.000/req` `Std.Mutex` cells downstream, with one stop-table registration/commit
+  (`3.000/req`). Disclosed adverse rows: pipelined group streaming Ir `+6.3%` and alloc
+  `+11.5%`, pipelined single streaming Ir `+6.4%` and alloc `+11.6%`, and dispatch inline
+  pipelined throughput `-22.9%`; sequential paired throughput ratios are `1.042x` group
+  streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox
+  (deferred baseline) and `1.962x` pinned buffered, with callgrind sequential Ir
+  `-26.9%`/`-27.5%`/`-49.1%`. The pinned
+  P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes are preserved. The public contract
+  `http-server-leanin-h1-fastpath-adoption-contract` records 412 assertions (`412 PASS / 0 FAIL`)
+  with base `c8f963d` red on its own `pinnedTaken` assertions (final steady deltas `16/16` bound
+  `16` for single/group streaming, `16/16` pinned buffered and `16/16` dispatch inline;
+  `pinnedBroadcasts` delta `0`); paired parameters are h2load `-n 2000 -c 4`, 3 rounds, warmup
+  500, workers=1, and the pipelined external Node client `N=10000`. Evidence, units and limits
+  are recorded in `docs/PERFORMANCE.md` under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**.
+- H1Q queued placement and rehome on LeanIn `v0.30.0`. `serveH1CarrierGroupQueuedBuffered` rehomes
+  fresh connections through `Conn.rehome` to a chosen target carrier's owner lane round-robin for
+  `p > 1` (buffered body and handler inline there with `Conn.setDelivery`; `p = 1` stays on its own
+  carrier) with `Io.directViewPlan` returning `none` and direct-slot counts `hits=0 fallbacks=0`
+  on the pinned group-listener path; `serveH1SingleQueuedBuffered` assigns accepted connections
+  round-robin, rehomes them to the target carrier loop through `Conn.rehome`, and places the body
+  through `Spawn.spawnOn`. The H1 shared-group contract records 242 PASS assertions across rows
+  R1–R6 and G1 (G1 `queued-carrier-rehome-placement` pins target-lane placement against base
+  `14e6109` red `241 PASS / 1 FAIL` and final `242 PASS / 0 FAIL`); the H1 single-queued contract
+  records 215 PASS assertions across rows R1–R7. The rows are recorded in `docs/PERFORMANCE.md`
+  under **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**.
+- v0.27.0 streaming proxy primitives and WebSocket/client surface. The P2 streaming-response-sink
+  routes (`ResponseSink`, `H2ResponseSink`, `PinnedResponsePlan`, `H2ResponsePlan`, capacity-1
+  `StreamJob`), P3 client streaming surface, and P4 test-only fixture/benchmark are recorded under
+  **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**; the fixture and
+  bench ship no library proxy route, policy, or configuration and `#235` remains deferred for H2
+  downstream request-body streaming/duplex. The W1/W2/W3 WebSocket client surface, eighteen
+  standalone contracts, canonical `Http.WebSocket.Session`, and nats-shape fixture/bench (no NATS
+  policy or server route) are recorded under **Recorded v0.27.0 WebSocket client surface (LeanIn
+  v0.30.0)**. The C1/C2/C3 client work, `ClientRuntimeOverheadEvidence.md` paired rows, and
+  remaining LeanIn `#302` asks are recorded under **Recorded v0.27.0 client work (LeanIn
+  v0.30.0)**. Current scope rulings and open follow-ups are recorded under **Scope rulings and
+  open follow-ups**: mailbox route adoption and speedups remain deferred (`#298` option 2+1 /
+  scope ruling, `#302`/`#316`) with existing merged mailbox rows preserved and not claimed
+  lock-free or faster; `#319` remains the sequential/non-eager residual; unmatched-thread rows
+  are diagnostic-only and matched-thread rows are the only accepted Node/hyper comparison; LeanIn
+  `v0.34.0` is the current pin and carries the `#315`/`#316` teardown fixes and `#319`/`#298`/
+  `#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin adoption and runtime
+  verification**, while `#233`/`#234` remain follow-up items for teardown workaround removal. The
+  final v0.27.0 matched-thread reference instance is recorded under **Recorded v0.27.0
+  matched-thread reference instance (LeanIn v0.34.0)** in `docs/PERFORMANCE.md` and under
+  **Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)** in
+  `bench/scripts/H1-VERIFICATION.md`.
+- Pre-existing C9 check timing note: the C9b `(serve)` refusal-end row observes a race-dependent
+  `ECONNRESET` on an over-field request head's follow-up on the same socket after a `431 Connection: close` response. It is not on the eager response path and is not masked or
+  reclassified: the failure text is the same at base `842846a2` (6 failures in 38 runs) and at
+  `d0ae157` (8 failures in 44 runs), with the identical `ECONNRESET` text. Treat that row as a
+  known pre-existing timing flake tracked for follow-up by the test maintainer; do not weaken its
+  assertion or suppress its output.
 - `serveH1CarrierGroupPinnedDispatch` serves through a `DispatchSelection`: `.inline` gives the handler the
-  connection's owner lane and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error
-  behavior; `.mailbox` buffers the request body on the owner lane and offers the handler
+  connection's owner lane with fused owner-lane bookkeeping and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error
+  behavior; `.mailbox` remains the merged base implementation (request state and route counters
+  under their base locks, base mailbox job code and drain loops) and buffers the request body on the owner lane, offering the handler
   computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection in
   `PinnedConn.awaitLeaf` until the outcome returns, so a full mailbox withholds that connection
   without parking its lane and a failed mailbox handler computation closes only its own connection
@@ -606,44 +739,122 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`,
   `H2Options.dispatch` (default `.mailbox`), `H2Options.readControls` (default `{}`),
   `H2Options.inlineResponsePrefetch : Bool := false`, `count?`,
-  `forceHandoff` and `announce` as the route's controls and no admission bound. One accepted
-  `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per connection
-  runs the handshake and frame/event loop through the connection route's `route.run`, launched
-  once in `serveConnection`. Under `.mailbox`, a compiled reader child spawned on that lane awaits
-  `PinnedConn.recvWith?` and forwards octets into the connection's event channel (also the wake
-  path for work completed off the owner lane); under `.inline`, the connection machine reads the
-  connection directly with `PinnedConn.recvWith?` under the route's clock and read controls and
-  spawns no reader child and crosses no event channel for connection reads. The compiled
-  connection machine awaits each coalesced write batch through `PinnedConn.sendAsync` (one chunk)
-  or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so only the
-  owner writes and every frame keeps its wire order. It answers the 24-octet client
+  `forceHandoff` and `announce` as the route's controls and no admission bound. Its trailer-aware
+  sibling `serveH2CarrierGroupPinnedStreamingTrailers` takes an `H2TrailerStreamingHandler` over
+  `H2Response` (`head : Http.Server.Response`, `trailers : Array Http.Header := #[]`); the
+  trailer-aware siblings for the inline and caller-owned routes are
+  `serveH2CarrierGroupPinnedStreamingInlineTrailers` and `serveH2SinglePinnedStreamingTrailers`.
+  One accepted `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per
+  connection runs the handshake and frame/event loop through the connection route's `route.run`,
+  launched once in `serveConnection`. Under `.mailbox`, a compiled reader child spawned on that
+  lane awaits `PinnedConn.recvWith?` under the route's clock and read controls and forwards octets
+  into the connection's event channel (also the wake path for work completed off the owner lane),
+  and the compiled connection machine awaits each coalesced write batch through
+  `PinnedConn.sendAsync` (one chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner
+  lane's machine-await, so only the owner writes and every frame keeps its wire order. Under
+  `.inline`, a Pinned-native owner-lane connection loop reads directly through
+  `PinnedConn.recvOnDeliverRoute` (default no-controls read) or `PinnedConn.recvWithPinned` (caller
+  read controls) with the LeanIn v0.30 eager first take and unchanged fallback, and writes each
+  coalesced batch through `PinnedConn.send` (one chunk) or `PinnedConn.sendAll` (several chunks)
+  from the owner-lane step; the fixed and eager inline paths create no event channel and no reader
+  child, and only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc`
+  handoff ring and its owner-lane reader child. It answers the 24-octet client
   connection preface and initial SETTINGS with the server's SETTINGS and the SETTINGS
   acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and submits
   every frame the core emits through those awaited batches (only the owner writes).
   `H2Options.readControls` shares the `ReadControls` surface and its default empty value
   preserves the existing read behavior.
   `H2Options.dispatch` selects how each request stream's handler computation runs. Under the
-  default `.mailbox`, each request stream's handler work is offered to that stream's own bounded
-  mailbox with one receiving computation as an `H2WorkItem` implementing `Dispatch.MailboxJob` in
-  `HttpServerLeanin/H2.lean` (leaving `Dispatch.lean` unchanged); the owner offers with `trySend`
-  only and never parks on a mailbox, so a stalled worker withholds that stream's receive credit
-  instead — no `WINDOW_UPDATE` is written until the handler consumes the body bytes, while
-  sibling streams complete. Under `.inline`, no per-stream mailbox channel is created, no
-  per-stream worker computation is spawned, and no `H2WorkItem` is offered through a channel: the
-  owner buffers the request body on its lane (reporting each buffered piece as consumed) and,
-  once the request side is complete — immediately for a bodyless request — runs the handler
-  computation on the connection's owner lane, so a later inline stream's handler starts only
-  after the previous one returns; a response body source's `openReader` and every `next` pull
-  still run on `serveGroupCarriersPinned`'s blocking pool. Inline response delivery is gated by
-  `H2Options.inlineResponsePrefetch : Bool := false`: with the default `false`, every inline
-  response body source streams through the unchanged streaming machine (`HEADERS` written before
-  the source is opened or pulled, pulling to its terminal `.end`, including known-small sources
-  gated at `openReader` or first pull); with `true`, an eligible known-length source at most
-  `h2InlineResponseBufferLimit` octets with no `Trailer` header field drains in one blocking-pool
-  action while other responses keep per-pull streaming, and `true` is the caller's attestation
-  that response body sources on the route are safe to pre-read; `inlineResponsePrefetch` is
-  ignored under `.mailbox`, whose response delivery is unchanged. Request body pieces carry the
-  core's cumulative stream offsets and the body cursor asserts contiguity under both selections; under `.mailbox`
+  default `.mailbox`, a bodyful request stream's handler work is offered to that stream's own
+  bounded mailbox with one receiving computation as an `H2WorkItem` implementing
+  `Dispatch.MailboxJob` in `HttpServerLeanin/H2.lean` (leaving `Dispatch.lean` unchanged); the
+  owner offers with `trySend` only and never parks on a mailbox, so a stalled worker withholds
+  that stream's receive credit instead — no `WINDOW_UPDATE` is written until the handler consumes
+  the body bytes, while sibling streams complete. A bodyless request stream (head with
+  `END_STREAM`) takes one direct worker task with a constant `.end` body reader and no per-stream
+  mailbox channel, work item, pending queue or close drain, spawned at the complete-frame-batch
+  flush so a same-batch reset retires it before the handler starts while bodyless handlers stay
+  off the owner lane and concurrent across streams. Under `.inline`, no per-stream mailbox
+  channel is created, no per-stream worker computation is spawned, and no `H2WorkItem` is offered
+  through a channel: the owner buffers the request body on its lane (reporting each buffered
+  piece as consumed) and, once the request side is complete — immediately for a bodyless request
+  — runs the handler computation on the connection's owner lane, so a later inline stream's
+  handler starts only after the previous one returns. After a handler returns a non-fast
+  streaming response under `.inline`, its owner-lane response pump opens and pulls the source
+  through `BlockingPool.spawnBlockingDirect` continuations returning to the owner lane, so the
+  owner keeps processing connection frames and observes a peer `RST_STREAM` or GOAWAY during a
+  live response and stops the pump with no further DATA; under `.mailbox` the response body pump
+  runs off-owner as a task on the shared executor fed through the connection's event channel. A
+  non-attested response body source's `openReader` and every `next` pull run on
+  the route's H2 blocking pool at width `serveH2SharedPoolWidth` (16), so more than four
+  concurrent long-lived streaming responses progress; H1 routes keep their width-4 pools. Every
+  non-head-only trailer-free response on both dispatch selections uses uniform framing: each
+  non-empty source piece is emitted immediately as non-final DATA (zero-sized pieces skipped, no
+  one-piece lookahead) and completion emits one empty final DATA with `END_STREAM`; prefetch and
+  attested responses use the same wire framing while attested keeps zero source opens and one
+  action batch. Every route response pump is credit-bounded by
+  `Http.H2.Server.maxResponsePendingBytes` (`65536`): it requests pending credit through
+  `ServerEvent.responseCreditRequest`, slices each source piece to the granted credit, sends one
+  chunk at a time, and awaits a fresh grant on a per-stream capacity-1 credit channel after each
+  DATA chunk without pulling while credit is zero; an inline owner-lane pump computes and slices
+  directly on the owner lane with no per-stream credit channel; a reset, retirement, GOAWAY or
+  connection failure closes the credit channel or stops the owner-lane pump. The pure core exposes
+  `State.responsePendingBytes` and `State.responseCredit` and refuses an over-bound
+  `.responseChunk` as a typed `.invalidEvent`. The core adds `Event.responseTrailers` and
+  `encodeResponseTrailers`, framing trailing headers as a trailing HEADERS/CONTINUATION block
+  carrying `END_STREAM` after every buffered body DATA octet drains under flow control; trailers
+  validate after the response head and before local close or a final body chunk (pseudo-header
+  or connection-specific fields, wrong-order and duplicate blocks are typed `.invalidEvent`
+  refusals), a trailer-bearing response skips the attested and prefetch fast paths, a head-only
+  response with nonempty trailers is a pre-byte stream-local failure, and reset, GOAWAY or
+  connection failure discards pending trailers. An
+  eligible strict attested eager response — `BodySource.eagerBytes?` present with declared
+  `length` equal to its bytes' size, at most `h2InlineResponseBufferLimit` octets, on a
+  non-head-only final response carrying no `Trailer` header field — is delivered from its
+  attested bytes regardless of `inlineResponsePrefetch`: on inline routes the owner lane steps
+  its head and body as one action batch with no reader open and no blocking-pool hop, and on
+  `.mailbox` routes the stream worker hands it to the owner lane as one response batch event
+  with no reader open or blocking-pool hop. Inline response delivery for non-attested sources is
+  gated by `H2Options.inlineResponsePrefetch : Bool := false`: With the default `false`, every non-attested inline response body source streams through the generic streaming machine: `HEADERS` is written on the owner lane before the source is opened or pulled, an owner-lane response pump pulls the source to its terminal `.end` through `BlockingPool.spawnBlockingDirect` continuations returning to the owner lane and feeds every non-empty piece as non-final DATA plus one empty final DATA with `END_STREAM` under the response pending credit bound, including known-small sources gated at `openReader` or first pull, and the owner observes a peer reset during a live response. With
+  `true`, a non-attested response body source with a known exact `source.length` at most `4096`
+  and a response carrying no `Trailer` header field (matched ASCII-case-insensitively) is drained
+  in one blocking-pool action (open plus the pulls up to the declared length, with no terminal
+  `.end` pull for a positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events are
+  stepped through the pure core in one action batch so contiguous frames coalesce into one write
+  batch where flow control permits; `true` is the caller's attestation that response body sources
+  on the route are safe to pre-read (do not block `openReader` or the first `next`). Under peer
+  flow-control backpressure, such as a zero or small initial stream send window, an eligible
+  opted-in response remains on the bounded fast path: it drains only its declared body of at most
+  `4096` octets, buffers that bounded body in the pure core response body, writes `HEADERS`, and
+  withholds `DATA` until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body
+  order with no loss; core flow control is never bypassed. Source-side gated or backpressured
+  sources stay on the streaming machine under the default `inlineResponsePrefetch := false` and
+  in ineligible-shape fallback, while `true` remains the caller's attestation that route sources
+  are safe to pre-read; no send window is bypassed. Unknown-length/streaming sources, over-limit
+  sources, responses carrying a `Trailer` header field, head-only/bodyless responses, and a
+  source that overruns its declared length keep the existing streaming delivery machine under
+  either option value for non-attested sources; `HEADERS`/`DATA` framing, flow control, failure
+  mapping, reset, stop and cancellation behavior are preserved, an overrun first frames the head
+  and pieces before its oversized piece in the prefetch batch and then continues the streaming
+  pump, and `inlineResponsePrefetch` is ignored under `.mailbox` for non-attested response
+  sources, whose generic streaming response machine uses the same credit-bounded uniform framing.
+  `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map
+  `H2InlineOptions.inlineResponsePrefetch` into inline delivery; the public route signatures are
+  unchanged except for the two additive option fields. The route contract
+  `http-server-leanin-h2-inline-fastpath-contract` pins these rows as H2FP1–H2FP23: H2FP1–H2FP7
+  cover non-attested opt-in-true fast/fallback parity, entry points, fallback controls, flow
+  control, typed failures, reset/stop and bounded buffering; H2FP8–H2FP13 cover attested inline
+  wire parity, entry points, fallback gates, flow control, head-only/bodyless and gated-source
+  rows; H2FP14–H2FP19 cover attested mailbox wire parity, fallback gates, bodyful requests, flow
+  control, head-only/bodyless and reset/failure rows under both mailbox option values; H2FP20
+  covers immediate non-final DATA before the next pull and exactly one empty final DATA
+  `END_STREAM` under both inline and mailbox routes with a HEAD control; H2FP21–H2FP23 cover the
+  v0.30.0 inline owner-lane adoption: H2FP21 pins the synchronous attested fast path and the
+  deferred-handler bounded handoff through the named stage fields, H2FP22 pins the gated prefetch
+  and default-false generic inline fallbacks including a reset during a gated pull, and H2FP23
+  pins the v0.30.0 eager/controlled-read path with a pre-fired read-control stop. Request
+  body pieces carry the core's cumulative stream offsets and the body cursor asserts contiguity
+  under both selections; under `.mailbox`
   handler computations run as cooperative async work on the executor, while under `.inline` the
   owner lane runs them. A peer `RST_STREAM` drains and closes that stream's mailbox, or retires
   its inline stream with its reset flag set, so no queued work starts and a body cursor reports
@@ -670,22 +881,69 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `serveH2CarrierGroupPinnedStreamingInline`, and `serveH2SinglePinnedStreaming`), owner-lane synchronous delivery and bookkeeping actions
   (`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`, `publishStreamIO`, inline work
   consumption, and failure bookkeeping) run in step in the compiled connection machine with no
-  stop registration, machine crossing or carrier wake, and the connection machine reads directly
-  with `PinnedConn.recvWith?` under the route's clock and read controls with no reader child and
-  no event-channel crossing while `.mailbox` keeps its compiled reader child and event channel.
+  stop registration, machine crossing or carrier wake. Under `.mailbox` dispatch, a compiled
+  reader child spawned on the connection's owner lane awaits `PinnedConn.recvWith?` under the
+  route's clock and read controls and forwards octets through the connection's event channel;
+  under `.inline`, a Pinned-native owner-lane connection loop reads directly through
+  `PinnedConn.recvOnDeliverRoute` (default) or `PinnedConn.recvWithPinned` (caller read controls)
+  with the LeanIn v0.30 eager first take and unchanged fallback, and writes through
+  `PinnedConn.send`/`sendAll`; inline handlers still run one at a time on the owner lane until
+  return, while a non-fast inline streaming response's body pump runs as an owner-lane
+  `BlockingPool.spawnBlockingDirect` continuation returning to the owner so the owner observes a
+  peer reset during a live response, with no fixed/eager reader child or event channel (only
+  off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and
+  its reader child).
   The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress
   ref and reports `.end` directly, while a request with a body owns one cursor-owned progress ref
   whose state is created on first pull; inline consumption advances by a head index without array
   copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed. The
-  diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts:
-  inline request samples report `spawns=0` and `channel=0`, while `.mailbox` request samples
-  report `spawns>=1` and their channel crossings. The retained response path still runs response
-  body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in
-  `inlineResponsePrefetch := true` response, per-pull streaming otherwise), and the awaited
-  handler computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync`
-  writes and `PinnedConn.recvWith?` reads remain pinned route awaits with LeanIn `v0.26.1`'s
-  foreign `commitStop` stop registration and carrier wake; no public owner-origin await or
-  restart-free handler probe exists at that pin. Paired workstation measurement at LeanIn
+  diagnostic `H2_STAGE_INSTRUMENT` writes one 23-field `h2-stage` record per sampled request:
+  `request`, `connection`, `stream`, `accept`, `read`, `decode`, `stream-open`, `handler-start`,
+  `handler-done`, `response-encode`, `write-complete`, `spawns`, `channel`, `outcome-awaits`,
+  `locks`, `waits`, `wake-alls`, `owner-stops`, `targeted-wakes`, `ring`, `sync-handlers`,
+  `deferred-handlers`. The `spawns` and `channel` fields are structural crossing counts: an
+  attested eager or head-only inline request sample reports `spawns=0` and `channel=0`, and a
+  non-attested inline streaming response keeps `spawns=0` and `channel=0` through its owner-lane
+  pump, with `outcome-awaits`/`ring`/`targeted-wakes` reporting blocking-pool continuations and
+  handoff wakes where they occur; `locks`, `waits` and `wake-alls` count H2 route-level
+  lock/condition-variable/wake-all operations instrumented by the route (not LeanIn-internal
+  runtime work, which is measured externally) and report zero on the eager inline path;
+  `owner-stops` counts connection owner-lane stop/handoff registrations made by route deferred
+  handoffs, `targeted-wakes` counts owner-lane targeted handoff completions, `ring` counts
+  entries placed through the connection's bounded targeted handoff queue and blocking-completion
+  handoffs, and `sync-handlers`/`deferred-handlers` count inline handlers completing on their
+  first synchronous step or suspending into the bounded owner-lane handoff. A `.mailbox` bodyless
+  request sample records `spawns=1` and `channel=1` when its response is an eligible attested
+  eager source, `spawns=4` and `channel=5` for a non-attested streaming response, `spawns=0` and
+  `channel=0` when reset retires it before its worker starts, `spawns=1` and `channel=0` for a
+  reset after handler start or an active-stream `failAll` row, `spawns=1` and `channel=1` for a
+  bodyless handler failure, and a bodyful mailbox control records `spawns>=1` and `channel>=1`.
+  The non-attested response path still runs response body sources on the route's H2 blocking pool
+  at width `serveH2SharedPoolWidth` (16) (one blocking-pool action for an eligible opted-in
+  `inlineResponsePrefetch := true` response, per-pull streaming otherwise), while an eligible
+  strict attested eager response is delivered from its attested bytes without a reader open or
+  blocking-pool hop. The inline path adopts LeanIn v0.30.0's eager owner-lane read
+  (`recvOnDeliverRoute` default, `recvWithPinned` with caller controls), `PinnedConn.state` sticky
+  snapshot, and direct owner-lane sends; `readEvent` is not used for the default read because its
+  fallback delegates to `recvAsync`'s mutex/condvar arbiter, and the inline bounded handoff ring
+  remains `LaneHandoff.Mpsc` rather than the single-producer `StreamJob`, while P2 keeps its
+  per-stream capacity-1 `StreamJob` sink queue. The approved inline owner-lane acceptance scope is
+  the eager/ready fast path: attested eager/fixed response sources, already-buffered or bodyless
+  requests, and ready owner-lane send/receive carry no per-request route/runtime mutex, condvar,
+  global registry/stop-table lock, or wake-all, with bounded owner-targeted handoff only for
+  gated/off-owner work. Sequential empty-buffer receive fallback remains a documented residual
+  (#319): stop-registration/commit basemutex ~5/req, global `Leaf.watchCancel` observer locks
+  (3/req, 8 wrapper-inclusive), `pinnedTaken` 2/req, and downstream inline `Task.Cancel.new`
+  token-mint allocations (2 `Std.Mutex` allocs/req, downstream); H2 non-eager `pthread_mutex` and
+  `CarrierLoop.notePoll` costs remain (`pthread_mutex_lock` increment 0.381/req;
+  `CarrierLoop.notePoll` increment 0.127/req, floor 3). Adverse rows are disclosed: inline
+  allocator calls/req 1138.93→1195.36 and dispatch-inline
+  1151.93→1195.05 (with Ir/req 196,155.1→141,093.3 and 198,503.8→141,050.6). Mailbox route
+  adoption and speedups remain deferred (#302/#298/#316) and are not claimed lock-free. No strict
+  lock-free sequential-empty-buffer, zero-allocation, or speedup claim is made.
+  The awaited handler computation, blocking-pool response action and controlled
+  `PinnedConn.recvWithPinned` reads remain pinned route awaits with LeanIn `v0.30.0` stop
+  registration and carrier wake. Paired workstation measurement at LeanIn
   `v0.26.1` under `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded
   median `h2-carrier-group-pinned-streaming-inline-n` req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and
   +89.93% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections on 4 carriers,
@@ -697,34 +955,62 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   mailbox `h2-carrier-group-pinned-streaming` control with no timing or throughput assertion.
 - Inline HTTP/2 response fast path. Across `serveH2CarrierGroupPinnedStreaming` with `.inline` dispatch, `serveH2CarrierGroupPinnedStreamingInline`, and
   `serveH2SinglePinnedStreaming`, the additive `H2Options.inlineResponsePrefetch : Bool := false` and
-  `H2InlineOptions.inlineResponsePrefetch : Bool := false` options gate the bounded buffered inline
-  response fast path, and the public `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds
-  it. With the default `false`, every inline response body source streams through the unchanged
-  streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is
-  pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.
-  With `true`, a response body source with a known exact `source.length` at most `4096` and a
-  response carrying no `Trailer` header field (matched ASCII-case-insensitively) is drained in one
-  blocking-pool action (open plus the pulls up to the declared length, with no terminal `.end` pull
-  for a positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events are stepped through the
-  pure core in one action batch so contiguous frames coalesce into one write batch where flow
-  control permits; `true` is the caller's attestation that response body sources on the route are
-  safe to pre-read (do not block `openReader` or the first `next`). Under peer flow-control
-  backpressure, such as a zero or small initial stream send window, an eligible opted-in response
-  remains on the bounded fast path: it drains only its declared body of at most `4096` octets,
-  buffers that bounded body in the pure core response body, writes `HEADERS`, and withholds `DATA`
-  until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body order with no
-  loss; core flow control is never bypassed. Source-side gated or backpressured sources stay on
-  the streaming machine under the default `inlineResponsePrefetch := false` and in
-  ineligible-shape fallback, while `true` remains the caller's attestation that route sources are
-  safe to pre-read; no send window is bypassed. Unknown-length/streaming
-  sources, over-limit sources, responses carrying a `Trailer` header field, head-only/bodyless
-  responses, and a source that overruns its declared length keep the existing streaming delivery
-  machine under either option value; `HEADERS`/`DATA` framing, flow control, failure mapping,
-  reset, stop and cancellation behavior are preserved, and `inlineResponsePrefetch` is ignored
-  under `.mailbox`, whose streaming response machine is unchanged. `serveH2CarrierGroupPinnedStreamingInline` and
+  `H2InlineOptions.inlineResponsePrefetch : Bool := false` options opt non-attested inline response
+  delivery into the bounded buffered inline response fast path, and the public
+  `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds it. An eligible strict attested
+  eager response — `BodySource.eagerBytes?` present with declared `length` equal to its bytes'
+  size, at most `4096` octets, no `Trailer` header field, on a non-head-only final response — is
+  delivered from its attested bytes regardless of `inlineResponsePrefetch`: on inline routes the
+  owner lane steps its head and body as one action batch with no reader open and no blocking-pool
+  hop, and on `.mailbox` routes the stream worker hands it to the owner lane as one response batch
+  event with no reader open or blocking-pool hop. With the default `false`, every non-attested
+  inline response body source streams through the generic streaming machine: `HEADERS` is
+  written on the owner lane before the source is opened or pulled, an owner-lane pump pulls the
+  source to its terminal `.end` through `BlockingPool.spawnBlockingDirect` continuations returning
+  to the owner lane and feeds non-final DATA per non-empty piece plus one empty final DATA with
+  `END_STREAM` under the response pending credit bound, including known-small sources gated at
+  `openReader` or first pull. With `true`, a non-attested
+  response body source with a known exact `source.length` at most `4096` and a response carrying
+  no `Trailer` header field (matched ASCII-case-insensitively) is drained in one blocking-pool
+  action (open plus the pulls up to the declared length, with no terminal `.end` pull for a
+  positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events are stepped through the pure
+  core in one action batch so contiguous frames coalesce into one write batch where flow control
+  permits; `true` is the caller's attestation that response body sources on the route are safe to
+  pre-read (do not block `openReader` or the first `next`). Under peer flow-control backpressure,
+  such as a zero or small initial stream send window, an eligible response remains on its bounded
+  fast path: it handles only its declared body of at most `4096` octets, buffers that bounded body
+  in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer
+  `WINDOW_UPDATE` supplies send credit, preserving header and body order with no loss; core flow
+  control is never bypassed. Source-side gated or backpressured sources stay on the streaming
+  machine under the default `inlineResponsePrefetch := false` and in ineligible-shape fallback,
+  while `true` remains the caller's attestation that route sources are safe to pre-read; no send
+  window is bypassed. Head-only and bodyless responses send the head with `END_STREAM` and never
+  open their source. Unknown-length/streaming sources, over-limit sources, responses carrying a
+  `Trailer` header field, and a source that overruns its declared length keep the existing
+  streaming delivery machine under either option value for non-attested sources; `HEADERS`/`DATA`
+  framing, flow control, failure mapping, reset, stop and cancellation behavior are preserved,
+  and `inlineResponsePrefetch` is ignored under `.mailbox` for non-attested response sources,
+  whose generic streaming response machine uses the same credit-bounded uniform framing and
+  off-owner mailbox pump path. A bodyless `.mailbox` request (head with
+  `END_STREAM`) takes one direct worker task with a constant `.end` body reader and no per-stream
+  mailbox channel, work item, pending queue or close drain, spawned at the complete-frame-batch
+  flush so a same-batch reset retires it before the handler starts while bodyless handlers stay
+  concurrent across streams; bodyful `.mailbox` requests keep the per-stream mailbox.
+  `serveH2CarrierGroupPinnedStreamingInline` and
   `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery; the public
   route signatures are unchanged except for the two additive option fields. The route contract
-  `http-server-leanin-h2-inline-fastpath-contract` pins these rows as H2FP1–H2FP7.
+  `http-server-leanin-h2-inline-fastpath-contract` pins these rows as H2FP1–H2FP23: H2FP1–H2FP7
+  cover non-attested opt-in-true fast/fallback parity, entry points, fallback controls, flow
+  control, typed failures, reset/stop and bounded buffering; H2FP8–H2FP13 cover attested inline
+  wire parity, entry points, fallback gates, flow control, head-only/bodyless and gated-source
+  rows; H2FP14–H2FP19 cover attested mailbox wire parity, fallback gates, bodyful requests, flow
+  control, head-only/bodyless and reset/failure rows under both mailbox option values; H2FP20
+  covers immediate non-final DATA before the next pull and exactly one empty final DATA
+  `END_STREAM` under both inline and mailbox routes with a HEAD control; H2FP21 pins the
+  synchronous attested inline fast path and deferred-handler bounded owner-lane handoff stage
+  fields, H2FP22 pins the gated prefetch, default-false generic and reset-during-pull inline
+  fallbacks, and H2FP23 pins the v0.30.0 eager/controlled-read inline path and pre-fired
+  read-control stop.
 - `serveH2CarrierGroupPinnedStreamingInline` serves h2c HTTP/2 as the inline serving shape on the same connection core:
   the caller supplies the executor, its own handler context, the carrier count `p`, the address,
   an `H2StreamingHandler` and the required `onFailure`, with the same `count?`, `forceHandoff` and
@@ -736,13 +1022,27 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   so no per-stream mailbox channel, worker computation or channel work item is created, each
   stream's request body is buffered on the connection's owner lane, and the handler computation
   runs on that owner lane with the next inline stream's handler starting only after the previous
-  one returns, serializing handler execution per connection. The connection machine, direct-read
-  inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage
-  instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'s unchanged. `serveH2CarrierGroupPinnedStreamingInline` maps
-  `H2InlineOptions.inlineResponsePrefetch` into inline delivery: with the default `false`, every
-  inline response body source streams through the unchanged streaming machine (`HEADERS` written
-  before opening or pulling, terminal `.end`); with `true`, the shared inline response fast path
-  applies to `serveH2CarrierGroupPinnedStreamingInline` for an eligible known-length non-`Trailer` response body at most
+  one returns, serializing handler execution per connection. The Pinned-native owner-lane
+  connection loop, writer, body cursors, failure policy, non-attested blocking-pool response
+  sources, stage instrument and startup controls are `serveH2CarrierGroupPinnedStreaming`'s
+  unchanged, with the owner-lane loop reading through `PinnedConn.recvOnDeliverRoute` or
+  `PinnedConn.recvWithPinned` and writing through `PinnedConn.send`/`sendAll` directly on the
+  owner lane and non-fast streaming response pumps running as owner-lane
+  `BlockingPool.spawnBlockingDirect` continuations returning to the owner so the owner observes a
+  peer reset during a live response; no fixed/eager inline path creates a reader child or event
+  channel, and only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc`
+  handoff ring and its reader child; the trailer-aware sibling
+  `serveH2CarrierGroupPinnedStreamingInlineTrailers` takes an `H2TrailerStreamingHandler` over
+  `H2Response`. An
+  eligible strict attested eager response is delivered from its attested bytes on the owner lane
+  regardless of `inlineResponsePrefetch`, and `serveH2CarrierGroupPinnedStreamingInline` maps
+  `H2InlineOptions.inlineResponsePrefetch` into inline delivery for non-attested sources: with
+  the default `false`, every non-attested inline response body source streams through the
+  generic streaming machine (`HEADERS` written before opening or pulling, owner-lane pump feeding
+  non-final DATA per non-empty piece plus one empty final DATA `END_STREAM` through
+  `BlockingPool.spawnBlockingDirect` continuations returning to the owner under the response
+  pending credit bound); with `true`, the shared inline response fast path
+  applies to `serveH2CarrierGroupPinnedStreamingInline` for an eligible non-attested known-length non-`Trailer` response body at most
   `h2InlineResponseBufferLimit` octets while other responses keep streaming, and `true` is the
   caller's attestation that response body sources on the route are safe to pre-read; the public
   route signatures are unchanged except for the two additive option fields. `serveH2CarrierGroupPinnedStreaming` keeps its
@@ -753,7 +1053,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no
   observation call.
 - Caller-owned HTTP/2 route. `serveH2SinglePinnedStreaming` serves h2c HTTP/2 on the caller's own `CarrierLoop`
-  through LeanIn `v0.28.1`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
+  through LeanIn `v0.30.0`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
   its own handler context, the address, an `H2StreamingHandler` and the required `onFailure`, with
   `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch : Bool := false`;
   fixed `.inline` dispatch), optional `count?` and `announce`, and the route returns
@@ -762,16 +1062,30 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `count?`/announce/close-once rollback and stop-safe drain, launches each accepted
   `PinnedConn → Pinned Unit` body non-blockingly on the accepting worker's owner lane with pinned
   delivery installed, and returns typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`,
-  `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`). The connection core is
-  `serveH2CarrierGroupPinnedStreaming`'s unchanged with fixed `.inline`, and it maps `H2InlineOptions.inlineResponsePrefetch`
-  into inline delivery: with the default `false`, every inline response body source streams
-  through the unchanged streaming machine (`HEADERS` written before opening or pulling, terminal
-  `.end`); with `true`, it shares the bounded inline response fast path
-  (`h2InlineResponseBufferLimit`, 4096) for eligible known-length non-`Trailer` response bodies
-  while other responses keep streaming, and `true` is the caller's attestation that response body
-  sources on the route are safe to pre-read; the public route signature is unchanged except for
-  the additive option fields. The route owns a width-4 response-source blocking
-  pool and shuts it down with `shutdownAndWait` after the runtime call returns or throws (waiting
+  `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`). The trailer-aware sibling
+  `serveH2SinglePinnedStreamingTrailers` takes an `H2TrailerStreamingHandler` over `H2Response`.
+  The connection core is
+  `serveH2CarrierGroupPinnedStreaming`'s unchanged with fixed `.inline`; the Pinned-native
+  owner-lane connection loop reads through `PinnedConn.recvOnDeliverRoute` or
+  `PinnedConn.recvWithPinned` and writes through `PinnedConn.send`/`sendAll`, non-fast inline
+  streaming response pumps run as owner-lane `BlockingPool.spawnBlockingDirect` continuations
+  returning to the owner so the owner observes a peer reset during a live response, every
+  non-head-only trailer-free response uses uniform non-final DATA plus one empty final DATA
+  `END_STREAM` framing, and every streaming pump is credit-bounded by
+  `Http.H2.Server.maxResponsePendingBytes`; an eligible strict attested eager response is
+  delivered from its attested bytes on the owner lane regardless of the option, and it maps
+  `H2InlineOptions.inlineResponsePrefetch` into inline delivery for non-attested sources: with
+  the default `false`, every non-attested inline response body source streams through the
+  generic streaming machine (`HEADERS` written before opening or pulling, owner-lane pump feeding
+  non-final DATA per non-empty piece plus one empty final DATA `END_STREAM` under the response
+  pending credit bound); with `true`, it shares
+  the bounded inline response fast path
+  (`h2InlineResponseBufferLimit`, 4096) for eligible non-attested known-length non-`Trailer`
+  response bodies while other responses keep streaming, and `true` is the caller's attestation
+  that response body sources on the route are safe to pre-read; the public route signature is
+  unchanged except for the additive option fields. The route owns a width-`serveH2SharedPoolWidth`
+  (16) response-source blocking pool and shuts it down with `shutdownAndWait` after the runtime
+  call returns or throws (waiting
   for every worker and unbounded if a response-source job never returns), and it reads the
   diagnostic `H2_STAGE_INSTRUMENT` as `serveH2CarrierGroupPinnedStreaming` does. On executor stop, registered pinned awaits
   close with `LeanIn.Runtime.pinnedClosedMessage`; an admitted parked body keeps the route in
@@ -858,6 +1172,31 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
   ```
 
+- Pure streaming vocabulary and HTTP/2 early-head observation (`Http.Session.StreamKind.streaming`,
+  `StreamEvent.head`/`.data`/`.trailers`/`.end`, defaulted `Response.trailers`, and
+  `Http.H2.Multiplexer.Observation.responseHead`/`stepObserved` over in-memory values and HPACK
+  frames). The check opens no socket, reads no clock, starts no peer, prints one `PASS` line per
+  assertion, and exits nonzero on a mismatch:
+
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
+  ```
+
+- Streaming proxy consumer fixture (`tests/proxy/ProxyStreamingFixtureCheck.lean`). Builds the
+  `tests/proxy` package and drives application-shaped pass-through fixture code over check-owned
+  loopback HTTP/1.1 and h2c downstream/upstream cells against scripted origin peers with in-process
+  gates and the injected harness clock; it covers delayed-token head/no-lookahead ordering,
+  headers/status/trailers, more than four concurrent streams, bounded backpressure and credit,
+  cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/`RequestLimits`, the
+  H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain,
+  with no wall-clock sleep or elapsed-time assertion, and reports H2 request-body streaming/duplex
+  as unsupported over the public primitives. Each assertion prints `PASS` or `FAIL` and the
+  executable exits nonzero on any failure:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/proxy && lake build proxy-streaming-fixture-check && timeout --kill-after=1s 180s lake exe proxy-streaming-fixture-check'
+  ```
+
 - UTC date and time formatting:
 
   ```bash
@@ -936,7 +1275,7 @@ Run every command through the flake from the repository root.
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 pinned-buffered group
   contract, the H1 single-queued contract, the H1 single-pinned streaming contract, the H1
-  fast-path adoption contract, the HTTP/2
+  fast-path adoption contract, the H1 route fast-path contract, the proxy streaming-sink contract, the HTTP/2
   inline fast-path, shared-serve and caller-owned serve contracts, and the import-closure check
   run from the package directory;
   each route check binds
@@ -976,6 +1315,10 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-single-pinned-streaming-contract &&
     lake build http-server-leanin-h1-fastpath-adoption-contract &&
     lake exe http-server-leanin-h1-fastpath-adoption-contract &&
+    lake build http-server-leanin-h1-route-fastpath-contract &&
+    lake exe http-server-leanin-h1-route-fastpath-contract &&
+    lake build http-server-leanin-proxy-streaming-sink-contract &&
+    lake exe http-server-leanin-proxy-streaming-sink-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-h2-inline-fastpath-contract &&
@@ -1023,7 +1366,9 @@ Run every command through the flake from the repository root.
   with refusals, informational refusal and same-run controls, per-connection containment through
   `onBodyFailure` with callback-error propagation, accepted-connection observation through
   `onAccepted?`, and the `p = 1` one-worker = one-carrier = one-acceptor instance; it prints one
-  `PASS`/`FAIL` line per assertion (164 PASS across rows R1–R6) and asserts no measured values.
+  `PASS`/`FAIL` line per assertion (242 PASS across rows R1–R6 and G1, with G1
+  `queued-carrier-rehome-placement` pinning target-lane placement and `hits=0 fallbacks=0`
+  direct-slot counts) and asserts no measured values.
   The H1 pinned-buffered group contract drives the public
   `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` route over check-owned loopback for
   carrier-group/pinned/buffered/h1: with `p = 2` carriers one announce on IPv4 loopback and both
@@ -1042,16 +1387,18 @@ Run every command through the flake from the repository root.
   single/queued/buffered/h1: with `n = 2` pool workers the announce is once on IPv4 loopback and
   the returned carriers are two distinct pool threads with worker-loop observations `[0,1]`;
   accepted loop ids equal the caller loop owner thread id and never a pool carrier thread id,
-  while handler entry thread ids are pool carrier thread ids and never the caller thread id; two
-  connections whose handlers enter a mutex barrier distribute across two distinct pool worker
-  thread ids while one handler blocks synchronously; buffered keep-alive exchanges (bodyless,
-  fixed, chunked-with-trailer, second bodyless and close) bound to scripted responses and a
-  same-run 101/200 control; refusal paths and `RequestLimits` with a same-run valid control;
-  per-connection containment through `onBodyFailure` with the exact error once and zero bytes,
-  callback-error propagation with the handler error registered once; the `n = 1` one-acceptor
-  plus one-pool-worker control; `count?` admission, `onAccepted?` some-vs-none observation, exact
-  validation user errors for `n = 0` and excessive `n`, and idempotent stop/join; it prints one
-  `PASS`/`FAIL` line per assertion (215 PASS across rows R1–R7) and asserts no measured values.
+  while handler entry thread ids are pool carrier thread ids and never the caller thread id; each
+  accepted fresh connection is rehomed to its assigned pool worker's carrier loop before any I/O
+  and its body task is placed through `Spawn.spawnOn`; two connections whose handlers enter a
+  mutex barrier distribute across two distinct pool worker thread ids while one handler blocks
+  synchronously; buffered keep-alive exchanges (bodyless, fixed, chunked-with-trailer, second
+  bodyless and close) bound to scripted responses and a same-run 101/200 control; refusal paths
+  and `RequestLimits` with a same-run valid control; per-connection containment through
+  `onBodyFailure` with the exact error once and zero bytes, callback-error propagation with the
+  handler error registered once; the `n = 1` one-acceptor plus one-pool-worker control; `count?`
+  admission, `onAccepted?` some-vs-none observation, exact validation user errors for `n = 0` and
+  excessive `n`, and idempotent stop/join; it prints one `PASS`/`FAIL` line per assertion (215
+  PASS across rows R1–R7) and asserts no measured values.
   The H1 single-pinned streaming contract drives the public
   `HttpServerLeanin.serveH1SinglePinnedStreaming` route over check-owned loopback for
   single/pinned/streaming/h1: a `count? := some 2` route announces IPv4 loopback once, the route
@@ -1067,22 +1414,45 @@ Run every command through the flake from the repository root.
   default-control route; typed `.refused .stoppedLane`, `.nonOwner` and `.unregisteredThread`
   outcomes beside a valid serve control; and stop-drain leaving the route in flight until a gated
   response source releases, containing the closed-settlement error once and returning `.ok ()`;
-  it prints one `PASS`/`FAIL` line per assertion (282 PASS across rows R1–R7) and asserts no
-  measured values.
+  it prints one `PASS`/`FAIL` line per assertion (346 PASS across rows R1–R8) and asserts no
+  measured values; R8 covers the streaming-response-sink route owner-lane affinity, typed refusals, containment and stop-drain.
+  The H1 route fast-path contract drives the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`,
+  `HttpServerLeanin.serveH1SinglePinnedStreaming`,
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade`,
+  `HttpServerLeanin.serveH1CarrierGroupPinnedDispatch` (inline and mailbox), and the buffered
+  `HttpServerLeanin.serveH1SinglePinnedBuffered`,
+  `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered`,
+  `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered`, and
+  `HttpServerLeanin.serveH1SingleQueuedBuffered` routes over check-owned loopback: exact attested
+  eager fixed responses serve with zero source opens and match same-run generic `onePieceReader`
+  controls in raw wire and parsed status, headers and body; bodyless and bodyful request-cursor
+  parity, keep-alive and pipelined rest bytes, throwing eager sources, moved-attestation fallback,
+  declared-length mismatches, generic error containment and gated fallback controls, and upgrade
+  handover continuation bytes are pinned across rows R1–R6 (including R4-e, R5-f, R5-g and R6 finite streaming-response-sink route parity); it
+  prints 1135 PASS assertions for the route fast-path contract and one `PASS`/`FAIL` line per assertion, exiting nonzero on failure.
+  The `http-server-leanin-proxy-streaming-sink-contract` drives the five H1/H2 streaming-response-sink sibling routes over check-owned loopback, covering H1/H2 head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset across both dispatch selections; it prints 1316 PASS assertions across rows PS1–PS10 and asserts no measured values.
   The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
   `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
   entry with loopback client streaming over a check-owned loopback peer, the public
   `Task.Async.currentOwnerLane?`/`worker?` observations on live carriers, synthetic and compiled
-  ownerless contexts, typed refusal/cancel settlements, and the qualifying
-  `HttpServerLeanin.serveH1SinglePinnedBuffered` direct-op counts (`Io.CarrierLoop.directOpCounts`) with a
-  same-run non-direct connection control; it prints one `PASS`/`FAIL` line per assertion and
-  exits nonzero on failure. The import-closure check
+  ownerless contexts, typed refusal/cancel settlements, and the H1 owner-lane adoption rows over
+  check-owned loopback: public `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedStreaming`,
+  `serveH1CarrierGroupPinnedBuffered`, `serveH1CarrierGroupPinnedDispatch` and
+  `serveH1CarrierGroupPinnedDispatchWithReport` steady-state exact-wire parity with bounded
+  `pinnedTaken`/zero `pinnedBroadcasts`, eager-receive pipelined and EOF preservation controls,
+  sequential empty-buffer fallback parity and typed deadline/stop/close/error controls, and the
+  qualifying `HttpServerLeanin.serveH1SinglePinnedBuffered` direct-op counts
+  (`Io.CarrierLoop.directOpCounts`) with a same-run non-direct connection control; it records
+  412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken`
+  assertions, prints one `PASS`/`FAIL` line per assertion and exits nonzero on failure. The import-closure check
   verifies that no package library or check module reaches a `LeanIn.Http` module; it resolves
   every check module with `Lean.importModules`, so it runs after every other check target is
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the H1
-  single-pinned streaming contract, the H1 fast-path adoption contract, the HTTP/2 inline
+  single-pinned streaming contract, the H1 fast-path adoption contract, the H1 route fast-path
+  contract, the proxy streaming-sink contract, the HTTP/2 inline
   fast-path contract's module, the HTTP/2
   shared-serve contract's module, the HTTP/2 caller-owned serve contract's module, the HTTP/2
   pinned raw-op contract's module and `c12`'s check module for it, without running the `c12`
@@ -1240,28 +1610,57 @@ Run every command through the flake from the repository root.
   doubles: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and
   fragmented/trailers outcome, DATA offset contiguity with `WINDOW_UPDATE` withheld until
   `bodyConsumed` releases the exact consumed octets plus padding, connection-level flow-control
-  refusal with once-only `failAll` outcomes, and response DATA under the peer's send windows with
-  `END_STREAM` on the final frame. The nine route contracts share the check-owned raw-HTTP/2
+  refusal with once-only `failAll` outcomes, response DATA under the peer's send windows with
+  `END_STREAM` on the final frame, the `maxResponsePendingBytes` (65536) pending bound and
+  `State.responsePendingBytes`/`State.responseCredit` accessors with typed `.invalidEvent`
+  refusal above the bound (`responsePendingBoundCase`), and `responseTrailersCase` covering
+  trailing HEADERS/CONTINUATION framing, validation refusals beside valid controls, zero-window
+  deferral, bodyless head-plus-trailers and reset disposal. The nine route contracts share the check-owned raw-HTTP/2
   loopback client and check-owned handler register, gates and callback register; their only doubles
   are scripted handlers, in-process gates and that register. The `h2-preface-contract` covers the
   preface answer and two requests framed on distinct streams: the server's SETTINGS and SETTINGS
   ACK, exact per-stream request heads, both responses, and a third request on the still-serving
   connection. The `h2-credit-contract` covers receive-credit withholding under a gated stream
-  worker: no frame or stream `WINDOW_UPDATE` for the gated stream while the gate holds, a sibling
-  completing, and after release the stream increments totalling the constructed wire payload
-  including padding with the handler receiving the exact application octets. The
-  `h2-reset-drain-contract` covers a reset stream's mailbox draining: no queued work starts for
-  the reset stream, its first post-reset body observation is the reset error rather than a queued
-  piece, no late frame is written for it, and a sibling completes. The `h2-body-order-contract`
+  worker: no frame or stream `WINDOW_UPDATE` for the gated stream while the gate holds, a bodyless
+  sibling completing through the direct worker (H2K1) while that credit is withheld, and after
+  release the stream increments totalling the constructed wire payload including padding with the
+  handler receiving the exact application octets. Its response-credit rows over both `.inline`
+  and `.mailbox` dispatch cover H2K2 zero-window pending bound and backpressure (zero peer window,
+  12x8192-octet counting source, HEADERS only, exactly 8 pulls/65536 octets at the snapshot,
+  then stream and connection `WINDOW_UPDATE` release the full 98304-octet body and resume pulls
+  to completion), H2K3 reset during the credit wait (stops at 8 pulls, later `WINDOW_UPDATE`
+  still pulls nothing, sibling completes), H2K4 read-control stop during the credit wait (typed
+  read-stopped stream and connection failure, no later pull or DATA), and H2K5 normal-window
+  uniform HEADERS/non-final DATA/empty final DATA control; H2K6 adds streaming-sink zero-window credit-bound write-slice/resume rows and H2K7 streaming-sink reset-during-credit-wait rows on both `.inline` and `.mailbox` dispatch; H2K1 expects stage counts
+  `spawns=4` and `channel=5`, and the contract prints 198 PASS assertions across rows H2K1–H2K7. The `h2-reset-drain-contract` covers reset
+  stream draining: no queued work starts for a reset bodyful stream, its first post-reset body
+  observation is the reset error rather than a queued piece, and no late frame is written for
+  it; for a bodyless mailbox stream a reset before the deferred worker start (H2R1) spawns no
+  worker and records no handler start, a handler already started observes its constant `.end`
+  cursor after reset (H2R2) and post-reset response frames are suppressed, and a sibling
+  completes; H2R3/H2R4 cover streaming-sink reset/GOAWAY cancellation, `.closed` operations, no late frames and sibling completion on both dispatch selections, and the contract prints 86 PASS assertions across rows H2R1–H2R4. The `h2-body-order-contract`
   covers offset-contiguous body delivery from fragmented padded and unpadded DATA frames equal to
-  the sent octets, a byte-identical one-frame control, and the `.trailers` variant. The
+  the sent octets, a byte-identical one-frame control, the `.trailers` variant, and H2B1 pairing a
+  bodyless stream on the direct mailbox worker with a bodyful stream order and uniform non-final
+  DATA plus empty final DATA framing; H2B2 covers response-trailers wire parity across the group
+  mailbox, group inline and single trailer routes with trailer-free, zero-window deferral and
+  bodyless head-plus-trailers rows; H2B3 covers fast-path skip, head-only pre-byte stream-local
+  refusal, preserved request `H2BodyRead.trailers`, reset/GOAWAY/read-stop pending discard, and
+  an `H2StreamingHandler` route control. The
   `h2-dispatch-contract` covers the public `serveH2CarrierGroupPinnedStreaming` dispatch selection: `.mailbox` and `.inline`
   serve byte-identical responses for the same fixed body, inline handler execution is serialized
   on the connection's owner lane, and a request with a body delivers the full buffered body to an
-  inline handler. The `h2-inline-fastpath-contract` covers the shared inline response fast path
-  (`h2InlineResponseBufferLimit`, 4096) across `serveH2CarrierGroupPinnedStreamingInline`, `serveH2CarrierGroupPinnedStreaming` (`.inline`), and
+  inline handler; H2D5–H2D8 cover the bodyless mailbox direct worker's constant `.end` cursor,
+  bodyless concurrency, early response beside a bodyful stream, and exact crossing counts (`4`/`5`
+  bodyless streaming and `1`/`1` attested eager bodyless against the bodyful control); H2D9
+  asserts eight concurrent inline long-lived streaming streams each receive HEADERS plus first
+  non-final DATA while their gates hold and complete on their own gate releases, and H2D10
+  asserts a peer `RST_STREAM` during a live gated inline response is observed and stops further
+  DATA while a sibling completes. The
+  `h2-inline-fastpath-contract` covers the shared inline response fast path
+  (`h2InlineResponseBufferLimit`, 4096) across `serveH2CarrierGroupPinnedStreamingInline`, `serveH2CarrierGroupPinnedStreaming` (`.inline` and `.mailbox`), and
   `serveH2SinglePinnedStreaming` from the route contract's opt-in-true fast/fallback rows, default-false
-  streaming rows, and mailbox control, in seven rows: H2FP1 opt-in-true fast-wire parity (200
+  streaming rows, attested inline and mailbox rows, uniform framing rows, and mailbox controls, in twenty-three rows: H2FP1 opt-in-true fast-wire parity (200
   single/multi-piece, 4096 at the bound, zero, early-end and overrun sources match unknown-length
   controls, with eligible positive exact-length sources opening once and stopping at their
   declared length without a terminal `.end` pull); H2FP2 opt-in-true inline entry points share
@@ -1278,7 +1677,19 @@ Run every command through the flake from the repository root.
   overrun fallback and a paired fast success control; H2FP6 opt-in-true reset/stop preservation
   with a peer reset retiring an incomplete stream and a pre-fired read-control stop preventing
   handler invocation; H2FP7 opt-in-true bounded buffering for over-bound single pieces and gated
-  sources falling back and streaming early HEADERS/DATA beside a paired fast control. The
+  sources falling back and streaming early HEADERS/DATA beside a paired fast control; H2FP8–H2FP13
+  cover attested inline wire parity, entry points, fallback gates, flow control, head-only/bodyless
+  and gated-source rows; H2FP14–H2FP19 cover attested mailbox wire parity, fallback gates, bodyful
+  requests, flow control, head-only/bodyless and reset/failure rows under both mailbox option
+  values; H2FP20 immediate-data-no-lookahead asserts a gated non-attested source delivers
+  piece 1 as non-final DATA while the gate holds under both inline and mailbox routes, then
+  remaining non-final pieces and exactly one empty final DATA `END_STREAM` with zero-sized pieces
+  skipped, beside a HEAD control writing HEADERS with `END_STREAM` and opening the source zero
+  times; H2FP21 inline-owner-lane-fastpath asserts a synchronous attested inline fast path and a
+  deferred handoff through the named stage fields; H2FP22 inline-owner-lane-gated-fallback
+  covers the paired synchronous attested, gated prefetch, default-false generic and
+  reset-during-gated-pull inline fallbacks; and H2FP23 inline-v030-eager-fastpath-fallback covers
+  the v0.30.0 eager/controlled-read inline path and pre-fired read-control stop. The
   `h2-failure-contract` covers the route's typed failure policy: a pre-response
   handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped
   callback while
@@ -1286,7 +1697,9 @@ Run every command through the flake from the repository root.
   header block each write a GOAWAY carrying the mapped RFC 9113 error code before closing with one
   connection-scoped callback and one stream-scoped row per active stream's `failAll` outcome; and
   under a full mailbox a gated handler receives every body piece at contiguous offsets and the
-  trailers block while a sibling completes. The `h2-shared-serve-contract` covers the public
+  trailers block while a sibling completes; H2F4–H2F6 keep the bodyless mailbox typed handler
+  failure, connection-refusal `failAll` and peer-close callback rows on the direct worker with no
+  mailbox drain crossings. The `h2-shared-serve-contract` covers the public
   `serveH2CarrierGroupPinnedStreamingInline` route: with `p = 2` carriers both carriers and workers start and each accepted
   connection is served on its accepting carrier's owner lane; the server SETTINGS frame carries
   the configured `H2InlineOptions.serverSettings`, both connections return the constructed fixed
@@ -1570,9 +1983,11 @@ Run every command through the flake from the repository root.
   check-owned in-process loopback HTTP/1.1 and HTTP/2 peers bound to `127.0.0.1` ephemeral ports,
   recording socket accepts and closes, request heads, headers, paths and bodies, HTTP/2 frames
   and serve scripts, with a harness clock for drain deadlines; no external process, fixture file,
-  public network, wall-clock sleep, elapsed-time assertion or private adapter state is used. Each
+  public network, wall-clock sleep, elapsed-time assertion or private adapter state is used.
+  CF26-CF29 read only the Linux process `/proc/self/stat` fields 14+15 and `/proc/self/status`
+  `VmRSS` as fixed-count segment observations; no elapsed time or throughput is asserted. Each
   row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure.
-  Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution; `CF2` HTTP/2 single
+  Its 36 rows are `CF1` multi-worker `Client` partition and owner resolution; `CF2` HTTP/2 single
   connection and stream-limit queue; `CF3` HTTP/1.1 default queue, typed `busy` and cancelled
   waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1 backpressure, body bound and stream
   laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2 flow-control backpressure and
@@ -1595,11 +2010,15 @@ Run every command through the flake from the repository root.
   buffered/stream fallback and body-source controls; `CF23-fastpath-h1-close-ordering` HTTP/1.1
   close-during-connect, close-command priority and queued-waiter FIFO controls;
   `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation, interleaving and fallback
-  controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset,
-  GOAWAY and stream-queueing controls. `CF21` and `CF23` pin the corrected HTTP/1.1
-  opening-reservation capacity accounting and close ordering at the existing public pool
-  boundary, with `CF22` as the preserved control. The existing `Pool` and `H2` surfaces and the
-  root `Http` import closure are unchanged.
+  controls; `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset,
+  GOAWAY and stream-queueing controls; `CF26-h2-handle-reuse` bounded handle-table reuse and
+  stale-token isolation; `CF27-h2-cancel-goaway-close` cancel/deadline, GOAWAY/connection-loss
+  and close lifecycle controls; `CF28-h2-handle-release` open-failure, policy retry/redirect
+  supersession and upload/duplex/subscription release controls; and `CF29-h2-long-run`
+  fixed-count segmented steady-state CPU/RSS regression over buffered and `openStream` paths.
+  `CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity accounting and close
+  ordering at the existing public pool boundary, with `CF22` as the preserved control. The
+  existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '
@@ -1701,6 +2120,9 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
   ```
+
+  Paired client runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks
+  are recorded in `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`.
 
 - `transport-leanin` pinned-receive contract. Runs from the package directory through
   `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build TransportLeanin`; its check-owned loopback h2c peer `check/contracts/OutboundPinnedRecvPeer.c`
@@ -1939,8 +2361,9 @@ Run every command through the flake from the repository root.
   `[duplexPeer, profilePeer, h2Peer]`: `check/H2OutboundDuplexPeer.c`,
   `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`,
   all compiled with `-pthread`. It loads the self-contained LeanIn `libleanin_LeanIn.so`
-  `--load-dynlib` flag. Its 17
-  rows are `csp-unified-await-policy`, `csp-unified-duplex-policy`,
+  `--load-dynlib` flag. Its 18
+  rows are `csp-unified-await-policy`, `csp-unified-streaming-policy`,
+  `csp-unified-duplex-policy`,
   `csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
   `csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
   `csp-pool-owner-single-connection`, `csp-pool-owner-handle-refusal`,
@@ -1948,7 +2371,7 @@ Run every command through the flake from the repository root.
   `csp-pool-closure-drain`, `csp-pool-duplex-and-unsupported-kind`,
   `csp-pool-policy-stream-limit`, `csp-h2pool-owner-lane`,
   `csp-loopback-duplex-unified-policy`, `csp-loopback-subscription-unified-policy`, and
-  `csp-loopback-owner-guard`. The thirteen in-memory session/pool rows and
+  `csp-loopback-owner-guard`. The fourteen in-memory session/pool rows and
   `csp-h2pool-owner-lane` run in process regardless of peer arguments; each missing peer argument
   fails its loopback row with a named `setup:` failure and makes the executable exit nonzero. Each
   row prints `PASS <row-id>` or `FAIL <row-id>: <details>`.
@@ -1965,6 +2388,26 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 60s lake env lean \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
       --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
+  ```
+
+- `transport-leanin` client streaming contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`; it drives the public `TransportLeanin.Client` and
+  `TransportLeanin.Client.Standalone` `.streaming` handles and pooled `Client`
+  (`Config.pool := some pool`) through check-owned in-process loopback HTTP/1.1 and h2c peers on
+  `127.0.0.1` ephemeral ports, with deterministic gates and no external peer files, wall-clock
+  sleep, elapsed-time assertion, or private adapter state. It loads the self-contained LeanIn
+  `libleanin_LeanIn.so` `--load-dynlib` flag. Its five rows are CS1 HTTP/2 early head before DATA,
+  ordered data pieces, trailers, end and terminal response trailers; CS2 HTTP/2
+  cancel/deadline/reset and pooled connection reuse/close; CS3 HTTP/1.1 incremental
+  head/data/trailers/end, keep-alive reuse, close-on-abandon, write-first request body, and
+  `.duplex`/`.subscription` refusals; CS4 generic `Http.Session.Pool` carrier-stream streaming,
+  reuse, close-on-abandon and missing-`exchangeStream` refusal plus pooled HTTP/1.1 reuse; and
+  CS5 delayed-token SSE complete/cancel/deadline and pooled reuse rows for HTTP/1.1 and HTTP/2.
+  Each row prints `PASS <id>` or `FAIL <id>: detail` and the process exits nonzero on any FAIL.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
@@ -2135,14 +2578,21 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
-- `websocket-leanin` standalone contracts. The ten contract files under
-  `packages/websocket-leanin/check/` — `SocketCloseCodeContract`, `SocketConnectContract`,
-  `SocketDeferredPongContract`, `SocketEmptyMessageContract`, `SocketEofNoCloseContract`,
-  `SocketMixedUseContract`, `SocketParkedCloseContract`, `SocketStreamRecvContract`,
-  `SocketWriteAfterPeerCloseContract`, and `StreamErrorMappingContract` — run from the package
-  directory through `lake env lean ... --run` because no `lake_exe` target exists for them, after
-  `lake build WebSocketLeanin`. `SocketConnectContract` takes the compiled loopback peer path as
-  its argument.
+- `websocket-leanin` standalone contracts. The eighteen contract files under
+  `packages/websocket-leanin/check/` — `CloseAdmissionContract`, `CloseTimeoutContract`,
+  `CloseWhileReadContract`, `ConcurrentWritersContract`, `SocketCloseCodeContract`,
+  `SocketConnectContract`, `SocketDeferredPongContract`, `SocketEmptyMessageContract`,
+  `SocketEofNoCloseContract`, `SocketMixedUseContract`, `SocketParkedCloseContract`,
+  `SocketStreamRecvContract`, `SocketWriteAfterPeerCloseContract`, `StreamErrorMappingContract`,
+  `SendQueueViewContract`, `ClientReceiveConfigContract`, `SendMailboxContract`, and
+  `PumpContract` — run because no `lake_exe` target exists for them. `SendQueueViewContract` is
+  pure, takes no argument, and runs from the repository root after `lake build Http` with
+  `lake env lean --run packages/websocket-leanin/check/SendQueueViewContract.lean`. The other
+  seventeen run from the package directory through `lake env lean ... --run` after
+  `lake build WebSocketLeanin`; `SocketConnectContract` takes the compiled loopback peer path as
+  its argument, `ConcurrentWritersContract` takes the compiled
+  `check/fixtures/concurrent-peer.c` path as its argument, and `ClientReceiveConfigContract`,
+  `SendMailboxContract`, and `PumpContract` take no argument.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '
@@ -2168,6 +2618,17 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
+  ```
+
+- `websocket-std` session core contracts. Two pure contracts under
+  `packages/websocket-std/check/` pin `Http.WebSocket.Session`:
+  `SessionCoreContract.lean` exercises the neutral transitions under both policies, and
+  `SessionPolicyParityContract.lean` compares `Policy.ordered` and `Policy.exclusive` on
+  identical inputs to pin shared outcomes and documented policy differences. Both run from the
+  repository root after building `Http`.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packages/websocket-std/check/SessionCoreContract.lean && lake env lean --run packages/websocket-std/check/SessionPolicyParityContract.lean'
   ```
 
 - HTTP/1.1 interop against nginx. The suite starts one nginx on three dynamically allocated
@@ -2302,7 +2763,7 @@ HTTP/2 serving and gated callgrind drivers (`bench/scripts/run-paired-h2-serving
 `bench/scripts/run-h2-callgrind.sh`) measure two exported trees in one session and record gated
 before/after profiles; the recorded rows live in `docs/PERFORMANCE.md` under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` to measure the opt-in bounded fast path; default routes (`inlineResponsePrefetch := false`) remain streaming and `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged. The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1` (measured code state `0537c96`) is recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; its shared-scaling rows are incomplete under issue #217, and canonical reference-instance rows remain pending.
+In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` for non-attested sources; the bench handler's fixed 200-byte `BodySource.ofBytes` response is a strict attested eager response, so all H2 bench arms take the attested fast path regardless of the option, `h2-carrier-group-pinned-streaming` sends the attested response as one response batch event and uses the direct worker for bodyless requests, and default routes (`inlineResponsePrefetch := false`) stream non-attested inline sources and ignore the option on non-attested `.mailbox` sources. The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1` (measured code state `0537c96`) is recorded in `docs/PERFORMANCE.md` under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**; its shared-scaling rows are incomplete under issue #217, and canonical reference-instance rows remain pending.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -2327,10 +2788,17 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `h2-carrier-group-pinned-streaming` and `h2-carrier-group-pinned-streaming --workers 4`, and
   adds one `h2-carrier-group-pinned-streaming --metered` run; also drives the `h1-carrier-group-queued-buffered` and `h1-carrier-group-queued-buffered --workers 4` rows and the `h1-carrier-group-pinned-buffered` and `h1-carrier-group-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode, and also the `h1-single-queued-buffered` and `h1-single-queued-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode, and the `h1-single-pinned-streaming` row with sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode;
   the `h1-carrier-group-pinned-streaming-upgrade` upgrade mode is covered by the WebSocket shape contract instead; the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`
-  to measure the opt-in bounded fast path, while `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged
-  and default routes (`inlineResponsePrefetch := false`) remain streaming; asserts the
-  `serve-carrier` row count, carrier-to-worker binding, cadence, and metered flag, with snapshot
-  values never asserted:
+  for non-attested sources while the handler's fixed attested `BodySource.ofBytes` response takes
+  the attested fast path regardless of the option, `h2-carrier-group-pinned-streaming` sends the
+  attested response as one response batch event and uses the direct worker for bodyless requests,
+  and default routes (`inlineResponsePrefetch := false`) stream non-attested inline sources and
+  ignore the option on non-attested `.mailbox` sources; each driven HTTP
+  serving mode also emits one truthful
+  `serve-server mode=<canonical mode> runtime=leanin workers=<actual> declared_workers=<declared>`
+  line after `PORT <n>` and before its `serve-carrier` rows, and
+  `h1-carrier-group-pinned-streaming` honors `--workers N` (default 1) and emits N carrier rows and
+  no `serve-connection` rows; it asserts the `serve-carrier` row count, carrier-to-worker binding,
+  cadence, and metered flag, with snapshot values never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
@@ -2346,18 +2814,36 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   beside each measured Lean arm's `matrix` row and their absence for anchors and warmup, and
   observes each `h2load` invocation's argv (request count, protocol/concurrency flags, and target
   URL port bound to its matrix line) through a transparent wrapper that `exec`s the real
-  `h2load`, with snapshot values never asserted:
+  `h2load`; every `matrix` row carries `workers`, `runtime`, and `max`, each `matrix` row is
+  immediately preceded by a validated `matrix-server` attestation, observer Lean arms forward
+  `matrix-connection`/`matrix-connection-total` rows summed to the total, anchors and warmup emit
+  none, and meta carries `profile=default`, keyed `server_workers`, and `construction`, with
+  snapshot values never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
 
+- Matched-worker matrix shape: asserts `bench/scripts/run-serving-matrix.sh --profile matched`
+  runs the fixed 26 matched-worker arms in declared order (Node cluster, hyper single/explicit-multi,
+  and Lean carrier-group workers at 1/2/4/8 for H1 and H2) under one fixed h2load construction with
+  worker-count matching by attested server workers (Node cluster worker processes, hyper runtime
+  threads, Lean carrier workers) rather than CPU budget, and with unmatched-thread comparisons
+  diagnostic-only, never headline or acceptance evidence; asserts validated `serve-server`
+  attestation, one `matrix-server` row before each `matrix` row, `workers`/`runtime`/`max` fields,
+  Lean accepted-loop `matrix-connection` distribution rows for every matched Lean arm and none for
+  anchors, 60 `matrix-carrier` rows, 52 raw files, meta `profile=matched` and keyed
+  `server_workers`, and refusal controls for unknown profile and missing values, with snapshot
+  values never asserted:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/matched-worker-matrix-shape.sh
+  ```
+
 - H2 serving shape: asserts the loopback shape of the multi-worker
   `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline`
   modes (`--workers 4` carrier rows) and the preserved `h2-carrier-group-pinned-streaming` and
-  `h2-carrier-group-pinned-streaming --workers 4` shapes, with the usage/help line listing the thirteen supported mode tokens including `h2-carrier-group-pinned-streaming-inline`, `h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean` to measure the opt-in
-  bounded fast path, `h2-carrier-group-pinned-streaming` keeps `.mailbox` dispatch unchanged, and default routes
-  (`inlineResponsePrefetch := false`) remain streaming; snapshot and throughput values never
+  `h2-carrier-group-pinned-streaming --workers 4` shapes, with the usage/help line listing the thirteen supported mode tokens including `h2-carrier-group-pinned-streaming-inline`, `h1-carrier-group-queued-buffered`, `h1-carrier-group-pinned-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming`, the `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean` for non-attested sources while the handler's fixed attested `BodySource.ofBytes` response takes the attested fast path regardless of the option, `h2-carrier-group-pinned-streaming` sends the attested response as one response batch event and uses the direct worker for bodyless requests, and default routes (`inlineResponsePrefetch := false`) stream non-attested inline sources and ignore the option on non-attested `.mailbox` sources; snapshot and throughput values never
   asserted:
 
   ```bash
@@ -2431,7 +2917,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH`, `--no-build`, and
   `--git-head REV` with its defaults unchanged; while asserting output shape and bindings only
   and never measured values; `serveH1SinglePinnedBuffered` and
-  `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms (`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)), and the historical matrix driver, contract, and recorded rows remain unchanged:
+  `serveH2SinglePinnedStreaming` are single shapes and are not scaling arms (`h1-single-pinned-buffered`/`serveH1SinglePinnedBuffered` is preserved for the historical 20-arm matrix (legacy `h1-shared`/`serveShared`)), and the historical 20-arm list, order, and recorded rows remain unchanged:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
@@ -2494,7 +2980,13 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   ```
 
 - Anchor servers: asserts each anchor announces its port, serves cleanly, serves the
-  byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF:
+  byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF;
+  covers the Node single-process (`--execution single --workers 1`) and cluster
+  (`--execution cluster --workers N`) anchors, hyper server `--runtime single|multi` and
+  `--tokio-workers N` controls, each server's
+  `serve-server runtime=<token> workers=<N> declared_workers=<N|auto>` metadata row after
+  `PORT <n>`, and refusal of invalid worker/runtime combinations with usage text and no `PORT`;
+  structural assertions only, never measured values:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
@@ -2520,6 +3012,26 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
+  ```
+
+- WebSocket client shape: asserts the WebSocket client shape contract runs
+  `bench/scripts/run-websocket-client-bench.sh` from the repository root inside the dev shell,
+  and that the runner compiles `packages/websocket-leanin/check/fixtures/nats-shape-peer.c` into a
+  temporary directory, copies `bench/scripts/websocket-client-fixture.lean` into a per-run
+  directory under the package build tree, builds `WebSocketLeanin`, and runs the driver over
+  loopback `127.0.0.1` with `--out` writing a byte-identical `websocket-client.log`; after the
+  parser's positive and twelve negative self-controls, the six declared `wsclient-bench scenario=...` rows (nats-shape with 16 subscriptions, 128 messages, 4 writers, and 128 frames;
+  coalesced-batch-slice with 48 batch messages; keepalive-pump; peer-close-full with peer close
+  code 1008; stop-before-close; and close-timeout) appear once in order before the `wsclient-bench summary scenarios=6 ok=6 fail=0` row, asserting output shape only and never measured values:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh
+  ```
+
+- Streaming proxy fixture shape: asserts the streaming proxy fixture check `tests/proxy/ProxyStreamingFixtureCheck.lean` and the four-cell benchmark `bench/scripts/run-proxy-streaming.sh` with its Node loopback SSE upstream `bench/scripts/proxy-upstream.mjs` and shape contract `bench/contracts/proxy-streaming-shape.sh`; the test-only fixture composes the public streaming-sink routes and streaming client in application-shaped code with no library proxy route, policy, or configuration, covering delayed-token head/no-lookahead ordering, headers/status/trailers, more than four concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/`RequestLimits`, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain, and reports H2 request-body streaming/duplex as unsupported over the public primitives; the shape contract runs positive and negative parser self-controls before a bounded 180s runner, requires the four fixed cell rows `h1_to_h1`, `h1_to_h2`, `h2_to_h1`, `h2_to_h2` plus the summary in exact key order with fixed counts and stdout/`--out` identity, and asserts fixture/bench output shape only with measured values never asserted:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh
   ```
 
 - Client facade benchmark: asserts `bench/contracts/client-facade-bench.sh` runs from the
@@ -2576,14 +3088,31 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `hyper-h2-single`, `hyper-h2-multi`) over the 8 workloads (`bodyless`, `small`, `upload`,
   `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`) with one fresh
   `anchor-hyper` loopback `127.0.0.1` peer per job (FIFO-held stdin, `PORT`, workload modes, H2
-  `--max-streams 8`). It validates the leading 40-key `cperf-meta` block, per-job 28-key `cperf`
-  rows (30-key for LeanIn H2 backpressure with `backpressure_prefix_bytes=98304` and
-  `backpressure_cancel=true`), 29-key `cperf-headroom` rows after each `hyper-h1-multi`/
-  `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi`, raw 21-key/23-key `cperf-client`
-  rows in per-job `.row` files under `--out`, `metadata.txt`, alternating round order, topology,
-  process-tree client/server CPU, load before and after, pinning via `--server-cpus`/`--client-cpus`,
-  `--arms`/`--workloads` subsets, `--help`, a bounded short-window dry-run, and prompt cleanup,
-  with same-run parser controls and measured values never asserted. The LeanIn H2 backpressure
+  `--max-streams 8`). It validates the leading 40-key `cperf-meta` block, per-job 40-key `cperf`
+  rows (28 legacy core keys plus 12 standardized tail keys after `peer_port`; 42-key for LeanIn
+  H2 backpressure with `backpressure_prefix_bytes=98304` and `backpressure_cancel=true` last
+  after `cpu_construction`), 41-key `cperf-headroom` rows after each `hyper-h1-multi`/
+  `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi` last, raw `cperf-client` rows in
+  per-job `.row` files under `--out` (legacy 21-key/22-token rows for `std-standalone`, Node, and
+  hyper; 30-key/31-token LeanIn rows appending `window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops` after `p99_ns`; and
+  32-key/33-token LeanIn H2 backpressure rows with the suffix last), `metadata.txt`, alternating
+  round order, topology, standardized timing fields (`wall_s` measured-window wall,
+  `client_cpu_s` equal to `window_cpu_s` measured-window process CPU, `pre_window_cpu_s` process
+  start through warmup, `total_cpu_s` at measure end, `total_wall_s` driver entry to row),
+  `cpu_construction` (`client-window-self`, `client-window-child-sum`,
+  `loadgen-window-proc-tree`, or `std-invocation-proc-tree`), `server_cpu_s` peer process-tree
+  with `server_cpu_construction=peer-proc-tree-invocation`, opt-in `ANCHOR_METRICS_DIR` sidecar
+  (`window_cpu_s pre_window_cpu_s total_cpu_s total_wall_s measure_wall_s`) with the default
+  21-key anchor stdout row unchanged, `client_process_model`, `client_role=client-vs-anchor`,
+  `server_construction` from the peer `serve-server` line, `match_class=diagnostic-only`,
+  `matched_against=none`, `diagnostic_reason=focused-client-harness`, bounded 514-bucket
+  `bounded-log-histogram` sampling (`sampler_buckets=514`, `task_count`, `lane_loops`), separate
+  warmup and measure phases with strict `completed>0` retained (the earlier `completed=0`
+  observation under issue #225 came from warmup in-flight work consuming the measure window and
+  is fixed by the separate phases), load before and after, pinning via
+  `--server-cpus`/`--client-cpus`, `--arms`/`--workloads` subsets, `--help`, a bounded
+  short-window dry-run, and prompt cleanup, with same-run parser controls and measured values
+  never asserted. The LeanIn H2 backpressure
   limit is the production 1024-frame per-stream response cap
   (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). It documents the LeanIn H2
   backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance
@@ -2630,11 +3159,28 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `lake-manifest.json`, `lean-toolchain`, materialized `leanin`/`sc_tls`,
   `.lake/cscale-provenance`, `.lake/build/bin/cscale_leanin_driver`, cache reuse, and
   `--no-build` provenance/binary/dependency refusals), the Node cluster wrapper
-  `bench/scripts/node-cluster-client.mjs`, hyper single/multi runtime parity, fixed-order
-  `cscale-meta` (53 keys), `cscale` (46 keys), and `cscale-child` (24 keys) rows, declared
-  versus observed connection distribution, delegated `std-standalone` timing and C1
-  backpressure rows, option/validation and cache provenance/binary/dependency refusals, issue
-  #211 duplex refusal/stable-arm rules, raw campaign rows under untracked
+  `bench/scripts/node-cluster-client.mjs`, hyper single/multi runtime parity, 35 declared arms
+  including `loadgen-anchor-h1`/`loadgen-anchor-h2`, `--matrix default|matched` (the matched
+  profile selects 24 matched reference/ceiling arms at bodyless and concurrency 8, producing 26
+  matched-reference rows plus 2 ceiling-reference rows across both protocols), fixed-order
+  `cscale-meta` (56 keys with `cpu_quota_source`, `matrix_profile`, and `matched_construction`
+  before `caveat`), `cscale` (57 keys with the 11 standardized tail keys after `source_row` and
+  the optional LeanIn H2 delegated backpressure suffix last after `diagnostic_reason`), and
+  `cscale-child` (24 keys) rows plus the 46-key wrapper `cscale` prefix grammar, declared
+  versus observed connection distribution, standardized timing and CPU constructions (`wall_s`,
+  `client_cpu_s` equal to `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`,
+  `client-window-self`, `client-window-child-sum`, `loadgen-window-proc-tree`, or
+  `std-invocation-proc-tree`, and `server_cpu_s` peer process-tree with
+  `server_cpu_construction=peer-proc-tree-invocation`), role and match classification
+  (`client_role=client-vs-anchor|loadgen-anchor-server-ceiling`,
+  `match_class=matched-reference|diagnostic-only|ceiling-reference`, `server_construction`,
+  `matched_against`, `diagnostic_reason`), opt-in `ANCHOR_METRICS_DIR` sidecars with the default
+  21-key anchor stdout row unchanged, `cpu_quota=unavailable` accepted with
+  `cpu_quota_source=none`, bounded 514-bucket histogram sampling, separate warmup and measure
+  phases with strict `completed>0` (issue #225), loadgen ceiling rows distinct from the
+  serving-matrix server-side h2load rows, delegated `std-standalone` timing and C1 backpressure
+  rows, option/validation and cache provenance/binary/dependency refusals, issue #211 duplex
+  refusal/stable-arm rules, raw campaign rows under untracked
   `bench/results/client-scaling/`, and bounded dry-run/cleanup shape, asserting shape and
   construction only and never measured values. Construction, commands, recorded workstation
   rows, limits, and the pending reference-instance selection are in `docs/PERFORMANCE.md`
@@ -2655,15 +3201,18 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   materializes the pinned LeanIn/sc_tls dependencies, builds the base and optimized trees
   sequentially, invokes `bench/scripts/run-client-perf.sh` and
   `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized
-  order per round, emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair`
+  order per round, accepts both legacy 28/30-key `cperf` rows and standardized 40/42-key rows
+  (pairing mixed legacy-base/standardized-optimized runs) and both legacy 44-key and
+  standardized 50-key `cinv-timing` rows with the six-key sampler tail before `server_cpu_s`,
+  emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair`
   rows with row-local `unit`/`construction` and `ratio_opt_over_base` fields, refuses invalid
   selections and `#211` `lean-client-n4`/`n8` H2 duplex, and writes raw logs/rows/metadata
-  under `--out` while removing its temporary base tree; the wrapper shape contract reports ten
-  phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total) with
-  help/validation/host-gate/repository-base-dependency-provenance refusals, synthetic
-  canonical/timing/profile parser controls, paired-row and metadata checks, cleanup, and
-  same-run affirmative controls, while asserting output shape only and never asserting
-  measured values. The recorded paired rows, host/toolchain/pinning/load metadata, raw paths,
+  under `--out` while removing its temporary base tree; the wrapper shape contract reports
+  fourteen phase `PASS` lines plus the summary `PASS` line (15 `PASS` lines total) with
+  help/validation/host-gate/repository-base-dependency-provenance refusals, legacy,
+  standardized, mixed-schema and real new-schema row coverage, canonical/timing/profile parser
+  controls, paired-row and metadata checks, cleanup, and same-run affirmative controls, while
+  asserting output shape only and never asserting measured values. The recorded paired rows, host/toolchain/pinning/load metadata, raw paths,
   preserved contracts, behavior correction, and limits are in `docs/PERFORMANCE.md` under
   **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**. This is an
   advisory, non-gating benchmark entry consistent with the benchmark surface statement above:
@@ -2727,17 +3276,22 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   its paired throughput construction, raw rows, median/min-max/delta table, gated callgrind
   construction, Ir/alloc/category summary tables and ratio unit/construction cells, limits, and
   cadence facts, its opt-in arm statement that `bench/ServeBench.lean`'s `h2-carrier-group-pinned-streaming-dispatch-inline` and `h2-carrier-group-pinned-streaming-inline` arms set `inlineResponsePrefetch := true` while default routes remain streaming and
-  `h2-carrier-group-pinned-streaming` mailboxes are unchanged, its per-tree `lake update` materialization, pinned
+  `h2-carrier-group-pinned-streaming` mailboxes are unchanged, its following historical-scope note on the attested eager fast path and bodyless mailbox direct-worker behavior, its per-tree `lake update` materialization, pinned
   checkout, rev-parse verification, and before/after build commands, and no process vocabulary,
   and the recorded workstation development-loop HTTP/2 inline connection overhead measurement
   section before Reproducing with its host and `systemd-run` scope metadata, callgrind/stage/
   scaling construction and tables, ratio unit/construction cells, paired options, limits,
   cadence, and focused structural-contract facts, and the client fast-path implementation and
   paired measurements section before Reproducing with its host/toolchain/revision/raw-path/
-  command facts, implemented fast paths and fallbacks, 32-row ClientFacadeContract and
+  command facts, implemented fast paths and fallbacks, 36-row ClientFacadeContract and
   CV/CSP/std/shape contract preservation, HTTP/1.1 behavior correction, native and canonical
   paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and
-  cadence facts, and the final v0.26.0 workstation development-loop verification section before
+  cadence facts, the recorded workstation development-loop matched-client reference matrix
+  section after the matched-worker section before the v0.29.0 pin adoption section with its
+  date, git head, metadata timestamp, host/toolchain, matched-client construction, loadgen
+  ceiling role separation, standardized metric definitions, 514-bucket histogram and profile
+  concurrency parity, #225 status, exact command, 28-row recorded table, and limits/cadence
+  facts, and the final v0.26.0 workstation development-loop verification section before
   Historical benchmark naming with its measured code state, host/cgroup/scope and tool facts,
   exact commands and raw paths, incomplete shared-scaling rows under issue #217 (two 9-row
   round-1 tables, no complete 17-arm median or stability claim), 27-row H1 old-shape and 4-row
@@ -2762,10 +3316,12 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. The suite and bench require them by
-path, so their manifests inherit the adapters' resolved pins; the nested
-`http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.28.1` tag.
+The adapter and server packages pin their native dependencies. All seven LeanIn-bearing manifests
+directly pin LeanIn at the same `v0.34.0` tag: `transport-leanin`, `http-server-leanin`,
+`websocket-leanin`, the nested `http-server-leanin/check/contracts` package, `bench`,
+`tests/suite` and `tests/proxy`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
+`«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core`, and no `«leanin-core-proofs»`
+package appears in the ordinary build graph.
 
 - `sc_tls` is pinned to the `v0.8.0` release tag (`766d720`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -2799,13 +3355,15 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   repository does not adopt; `Tls.Session` behavior is unchanged, and the bridge requires
   OpenSSL >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.28.1`
-  release tag (`4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, `http-server-leanin`, the nested
+  `http-server-leanin/check/contracts` package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
+  `v0.34.0` release tag (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). It carries
+  `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.28.1` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.34.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.8.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -2826,12 +3384,16 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   surface changes; `Io.stop` now aborts registered carrier loops as well as the default context.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
-  response encoding, and import no `LeanIn.Http` module; the package's nine core HTTP/1.1 routes
-  (`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`,
-  `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch` and
-  `serveH1CarrierGroupPinnedDispatchWithReport`) keep using the
+  response encoding, and import no `LeanIn.Http` module; the package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points): its eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings
+  `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`,
+  `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch`, `serveH1CarrierGroupPinnedDispatchWithReport`, `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) keep using the
   shared `Http` parser, framing, and encoder, and
-  `serveH2CarrierGroupPinnedStreaming` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core.
+  `serveH2CarrierGroupPinnedStreaming` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core,
+  with trailer-aware siblings `serveH2CarrierGroupPinnedStreamingTrailers`,
+  `serveH2CarrierGroupPinnedStreamingInlineTrailers`, and
+  `serveH2SinglePinnedStreamingTrailers` over `H2Response`/`H2TrailerStreamingHandler`. The five streaming-response-sink sibling entry points
+  `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`,
+  `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts; they expose runtime-neutral `Http.Server.StreamingResponseHead`/`Http.Server.ResponseSinkStatus`, opaque `ResponseSink`/`H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`), `PinnedResponsePlan`/`ResponsePlan`/`PinnedResponsePlanHandler`, `PinnedStreamingRequest`/`PinnedBodyRead`/`PinnedStreamingBodyReader`, and `H2ResponsePlan`/`H2ResponsePlanResult`/`H2ResponsePlanHandler`, commit/flush heads before producers, use capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and keep `.finite` delivery unchanged.
 
   The `TransportLeanin.Pool` dispatched-call context swapped its owner-wake push to
   `tryPushPinnedRaw` because a 0.14-era foreign pinned push did not wake a native-poll-parked
@@ -2867,7 +3429,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
-  itself superseded at the current `v0.28.1` pin by the `LaneHandoff.Mpsc` owner-wake path
+  itself superseded at the current `v0.34.0` pin by the `LaneHandoff.Mpsc` owner-wake path
   described above, which removes the read cell, wake cell and `Runtime.select` park. This
   note records the upstream retirement and the dispatcher's historical adoption.
 
@@ -2880,8 +3442,9 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs one long-lived compiled connection machine per connection
   (handshake and frame/event loop in one machine, launched once through the connection route's
   `route.run` from the single `runPinnedMachine` site in `serveConnection`, with compiled
-  event-loop children called recursively and, under `.mailbox`, the reader spawned as a compiled
-  child; under `.inline` the connection machine reads directly with `PinnedConn.recvWith?`), and
+  event-loop children called recursively and, under both `.inline` and `.mailbox`, the reader
+  spawned as a compiled child feeding the connection's event channel through
+  `PinnedConn.recvWith?`), and
   awaits each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
   chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so no
   owner-lane writer child or write channel remains; the per-event route-event awaits and the
@@ -2903,8 +3466,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `readerLoopMachine` runs as a compiled pinned-body child spawned from the connection's
   long-lived compiled machine through the connection route's owner-lane machine-await using
   `PinnedConn.recvWith?` with the route's clock and per-call controls, feeding the event channel
-  (under `.inline` the connection machine reads directly with no reader child or event-channel
-  crossing), and `serveConnection` starts no writer child (`Pinned.spawn` no longer starts any
+  under both `.inline` and `.mailbox` dispatch, and `serveConnection` starts no writer child (`Pinned.spawn` no longer starts any
   writer child at `serveH2CarrierGroupPinnedStreaming`, because the compiled connection machine awaits
   `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
   `settleAsData` keeps its item guard because raw IO step throws remain outside compiled
@@ -2917,12 +3479,11 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   over `Socket.readWith?`, carrying each receive's stop token and relative deadline through
   `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
   `some (some bytes)` for data, and the typed `StreamError.deadline` on expiry — pinned by
-  `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at
-  the remaining pinned-conn read sites: under `.mailbox` H2 `readerLoopMachine` via the
-  owner-route machine-await, spawned as a compiled child of the connection's long-lived compiled
-  machine, and under `.inline` the connection machine's direct `PinnedConn.recvWith?` read through
-  the same owner-route machine-await (`Pinned.spawn` starts no writer child at `serveH2CarrierGroupPinnedStreaming`; the
-  compiled connection machine awaits writes through `PinnedConn.sendAsync`/`sendAllAsync`), the
+  `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at the remaining pinned-conn read sites:
+  under both `.mailbox` and `.inline` H2 `readerLoopMachine` via the owner-route machine-await,
+  spawned as a compiled child of the connection's long-lived compiled machine (`Pinned.spawn`
+  starts no writer child at `serveH2CarrierGroupPinnedStreaming`; the compiled connection machine
+  awaits writes through `PinnedConn.sendAsync`/`sendAllAsync`), the
   server pinned route read sites
   (`readHeadPinned`, `PinnedBodyCursor.next`) and
   `UpgradeChannel` (`recv` through `recvWith?`; additive `UpgradeChannel.recvWith?` with the typed
@@ -3004,9 +3565,9 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
   path (#232 S2) remains deferred.
 
-  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.26.1`, `v0.27.0`, `v0.27.1`, `v0.28.0` and `v0.28.1`
-  are the releases on the current line; the current pin is `v0.28.1` at commit
-  `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3` (release commit `bc0e8f0`).
+  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.26.1`, `v0.27.0`, `v0.27.1`, `v0.28.0`, `v0.28.1`, `v0.29.0`, `v0.29.1`, `v0.29.2`, `v0.29.3`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0` and `v0.34.0`
+  are the releases on the current line; the current pin is `v0.34.0` at commit
+  `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` (tag `v0.34.0`, merge PR #324, release commit `cdde2d77`, commit date `2026-12-23T17:22:21+01:00`).
   `v0.24.0` adds controlled no-loss UDP receive and caches the
   `NETUV_RAW_CHECK` flag at context init. `v0.25.0` adds echo-path allocation/refcount/GC and
   lock/waiter-registration reductions (#243, #244), the public `Task.Async.currentOwnerLane?` and
@@ -3072,6 +3633,185 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   the results recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.28.1 pin adoption and
   runtime verification**. No production source change, new HTTP feature, release, or canonical
   reference-instance claim is included.
+
+  LeanIn `v0.29.0` carries #285 (`leanin-core`/`leanin-core-proofs` package split with the
+  one-entry `libleanin_LeanIn.so` loader preserved and `LeanIn.Model.RuntimeContract` relocated to
+  `LeanInCore.Model.RuntimeContract`, unused downstream), #291 (netuv event-ready return, parked
+  wake handshake, owner-loop wheel wake elision, wake-registry unlock, no write-request allocation
+  on full/partial `uv_try_write`), #290 (owner-origin commit fast paths, TLS lane provenance and
+  fast owner predicates, targeted per-lane wakes, owner raw delivery wake skip), #292 (Pinned
+  owner-lane primitives), #293 (chosen-worker placement, rehome and direct raw-slot lanes), #294
+  (async/executor primitives), and carried #286/#287; #278 is deferred. All six LeanIn-bearing
+  lakefiles, including `bench/lakefile.lean` and `tests/suite/lakefile.lean`, declare LeanIn
+  directly at `v0.29.0`, and all six manifests resolve inherited `«leanin-core»` package-relatively
+  at `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry. No public API is
+  removed, no downstream production Lean source adaptation is needed, and no new HTTP feature is
+  adopted. The full standard gate, focused contracts, and bounded #217 stress and idle-peer EOF
+  verification run green at this pin, with results recorded in `docs/PERFORMANCE.md` under
+  **Recorded LeanIn v0.29.0 pin adoption and runtime verification**.
+
+  LeanIn `v0.29.1` is a patch release carrying #295: an owner-lane eager pinned send fast path
+  on the existing `PinnedConn.sendOnDeliverRoute`, `sendAllOnDeliverRoute`, `send` and
+  `sendAll` APIs, with no public API, signature, typed-outcome or awaitability-row change. On
+  full eager owner-lane success, one synchronous owner-thread borrowed `uv_try_write` or
+  `uv_try_writev` settles inline with the existing typed outcome and no per-send
+  `Std.Mutex`/`Std.Condvar`, `Task.Join`, stop/raw/direct registry, `Leaf.watchCancel`,
+  `sub_lock`/wake/`uv_async_send`/wake-all, or payload copy or malloc; a fixed per-connection
+  native atomic write-order guard covers write, writev, shutdown, close and rehome ordering.
+  Decline, `EAGAIN`, partial-prefix exact remainder (never resent), close, stop and cancel use
+  the existing fallback engine unchanged. Empty input is a no-op after the owner-lane refusal; a
+  foreign lane is refused before socket work; explicit close reports `.io`, owner stop
+  `.closed`, and context cancel `.cancelled`. OWN9/OWN10 contracts and deterministic
+  callgrind/paired P295 records are recorded upstream; wall time is inconclusive and no
+  throughput claim is made. All six LeanIn-bearing lakefiles, including `bench/lakefile.lean`
+  and `tests/suite/lakefile.lean`, declare LeanIn directly at `v0.29.1`, and all six manifests
+  resolve inherited `«leanin-core»` package-relatively at `.lake/packages/leanin/leanin-core`
+  with no `«leanin-core-proofs»` entry. No public API is removed, no downstream production Lean
+  source adaptation is needed, and no new HTTP feature is adopted. The standard full gate,
+  focused contracts, upstream OWN9/OWN10, and bounded #217 stress and idle-peer EOF verification
+  run green at this pin, with results recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn
+  v0.29.1 pin adoption and runtime verification**.
+
+  LeanIn `v0.29.2` is a patch release carrying #297: an internal owner-lane eager pinned
+  receive fast path on the existing `PinnedConn.recvOnDeliverRoute`, `recv?`, `recvWithPinned`,
+  `recvWith?` and `recvAsync` APIs, with no public API, signature, typed-outcome,
+  awaitability-row or semantic change. The eager path uses a new owner-read slot and the
+  lock-free atomic `np_ticket_next`, removing per-read `carrierLoops` lookup, raw/direct
+  registry registration and withdrawal, per-read Lean ticket lock, and per-loop table/poll
+  mutex work from eager receive; the native `sub_lock` park/wake/application handshake remains
+  (+2 `uv_mutex_lock` per read). Decline (foreign/closed/busy/stopped), direct-view, timed or
+  stalled, and awaited Join receives use the existing general/fallback path unchanged, and the
+  `recvAsync` mutex/condvar arbiter is unchanged. OWN8-OWN12 contracts (including the OWN12
+  eager-receive callgrind relations) and P297 callgrind records are upstream; callgrind supplies
+  deterministic symbol-count evidence only, with no wall-time, throughput, ratio or threshold
+  claim. Retained #298 residuals are stop registration/`commitStopItemCore`,
+  `Leaf.watchCancel`/context-cancel observer, `Task.Cancel.new`, `ProcessWaits.register`,
+  pinned scheduling `pinnedTaken`, mailbox basemutex/pthread costs and the metered executor
+  `fireMetered` lock, plus the remaining owner-read fast-path costs (owner-thread TLS
+  admission/direct-gate atomics, per-entry atomic spin bit, `np_ticket_next`, native `sub_lock`
+  +2 `uv_mutex_lock`/read, foreign withdrawal context-registry lock); there is no
+  lossless-cancelable receive promise and no general weak-memory proof. All six LeanIn-bearing
+  lakefiles, including `bench/lakefile.lean` and `tests/suite/lakefile.lean`, declare LeanIn
+  directly at `v0.29.2`, and all six manifests resolve inherited `«leanin-core»`
+  package-relatively at `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»`
+  entry. Production `PinnedConn.recvWith?` call sites gain the eager path without source
+  change when route controls are the default empty controls; WebSocket and transport carrier
+  reads through `LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?` are outside the five surfaces
+  and unchanged. No public API is removed, no downstream production Lean source adaptation is
+  needed, and no new HTTP feature is adopted. The standard full gate, focused contracts,
+  upstream OWN8-OWN12, and bounded #217 stress and idle-peer EOF verification run green at
+  this pin, with results recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.29.2 pin
+  adoption and runtime verification**.
+
+  LeanIn `v0.29.3` is a patch release carrying #300: a no-controls owner-lane eager
+  receive/settlement fast path on the direct `PinnedConn.recvOnDeliverRoute`, `recv?`,
+  `recvWithPinned`, `recvWith?` and `recvAsync` APIs and the narrow internal compiled carried
+  pinned-body `route.awaitOp` receive shape for `recvWith?`/`recvAsync`. Already-buffered bytes
+  or observed EOF settle inline on the owner lane through the new internal
+  `np_ctx_owner_read_buffered` export (`OwnerBufferedRead`/`OwnerBufferedReadPlan`/
+  `ownerBufferedRead` bridge), removing per-request `OwnerStop` registration/commit,
+  `Leaf.watchCancel`, `Task.Cancel.new`, `ProcessWaits.register` and pinned scheduling
+  `pinnedTaken` on that common no-controls shape; no public API, signature, awaitability-row,
+  typed-outcome, stop, fresh-token or fallback-semantics change. A decline, controls-present
+  (deadline or stop), parked or empty buffer, first EOF before EOF observation,
+  closed/cancelled/error gate, or aliased/stored/ascribed/different-`PinnedConn` operand keeps
+  the existing typed fallback (`fastControlledRecv`/general controlled receive or
+  `(PinnedConn.route c).awaitOp`). Retained residuals remain mailbox/`Task.Join`/`Drain`,
+  native `sub_lock` (+2 `uv_mutex_lock`/read), owner-thread TLS admission/direct-gate atomics,
+  per-entry atomic spin bit, `np_ticket_next`, foreign withdrawal context-registry lock,
+  generic `Pinned.placeOn`/`route.run` wrapper floors, and the metered executor `fireMetered`
+  lock; there is no lossless-cancelable receive promise and no general weak-memory proof.
+  OWN8-OWN14 contracts, including OWN13/OWN14 eager zero-delta and callgrind relations, and
+  P300 callgrind records are upstream; callgrind supplies deterministic symbol-count evidence
+  only, with no wall-time, throughput, ratio or threshold claim. All six LeanIn-bearing
+  lakefiles, including `bench/lakefile.lean` and `tests/suite/lakefile.lean`, declare LeanIn
+  directly at `v0.29.3`, and all six manifests resolve inherited `«leanin-core»`
+  package-relatively at `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»`
+  entry. Production carried `PinnedConn.recvWith?` call sites gain the eager path without
+  source change when route controls are the default empty controls; WebSocket and transport
+  carrier reads through `LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?` are outside the five
+  surfaces and unchanged. No public API is removed, no downstream production Lean source
+  adaptation is needed, and no new HTTP feature is adopted. The standard full gate, focused
+  contracts, upstream OWN8-OWN14, and bounded #217 stress and idle-peer EOF verification run
+  green at this pin, with results recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn
+  v0.29.3 pin adoption and runtime verification**.
+
+  LeanIn `v0.30.0` is the current release on the line carrying #303, #304, #305 and #298,
+  plus carried v0.29.3 #300. #303 adds owner-lane non-blocking readiness and select:
+  `PinnedConn.readEvent` (`Task.EAsync LeanIn.Net.Error PinnedConnEvent` with `.readable bytes`/`.peerClose`/`.peerReset`), sticky `PinnedConn.state`/`PinnedConnState` (`closed`,
+  `writeShutdown`, `peerClosed`, `peerReset`), and successful `PinnedConn.shutdown` recording
+  the sticky `PinnedConnState.writeShutdown` field. #304 adds public Pinned owner-lane client
+  streaming: `Pinned.liftIO`, `Pinned.awaitTask` (the verified public name; no
+  `Pending.awaitTask` exists), `PinnedClient.openSession`, and
+  `PinnedBodySource`/`ClientSession`/`StreamHandle` with one active stream per session and
+  one-chunk pump/backpressure. #305 adds per-carrier client actor/session ownership and
+  chosen-worker stream jobs through `WorkerBinding`, `OwnerSession` and `StreamJobOwner`,
+  reusing the existing typed placement refusal constructors. #298 adds the bounded native
+  `LeanIn.Runtime.StreamJob` queue over `c/stream_job.c` (fixed positive capacity of
+  accepted-but-unsettled items, borrowed/owned push, FIFO batches, settle-released
+  backpressure, strict owner-route single-waiter wakes, idempotent close/cancel/destroy).
+  Limits and residuals: no wall-time, throughput, ratio, latency or timing threshold claim,
+  and no C/weak-memory/linearizability/zero-copy/async-borrowed-write proof claim; accepted
+  concurrent native operations are non-recallable; the `StreamMailbox` per-job
+  ticket/waiter-list path and its targeted-wake residual remain the unchanged explicit
+  fallback on #298; the client runtime remeasurement of #302, paired profile/timing rows,
+  per-request counts and exact asks are recorded in
+  `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`; #302 remains next-minor
+  work with those exact asks; generic pollable
+  fd/IoSource #308 and FUSE primitives remain separate future/0.31.0 work (FUSE
+  adapter-side); #311 BlockingPool cooperative cancellation remains a later general
+  candidate; #309/#310/#312/#313 closed with no separate LeanIn work requested; carried
+  v0.29.3 #300 eager receive/settlement and its documented fallback and retained costs are
+  unchanged, and v0.30.0 adds no claim superseding those limits. All six LeanIn-bearing
+  lakefiles, including `bench/lakefile.lean` and `tests/suite/lakefile.lean`, declare LeanIn
+  directly at `v0.30.0`, and all six manifests resolve inherited `«leanin-core»`
+  package-relatively at `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»`
+  entry. The client runtime adopts `Pinned.liftIO` (internal `pinnedLift` in
+  `Client/Runtime.lean`) for short owner-lane state operations and `PinnedConn.recvWithPinned`
+  for HTTP/2 connection reads, alongside per-call owner-check/pool-resolution caching and
+  reusable H1/H2 stop tasks; the paired rows, counts and remaining LeanIn #302 asks are
+  recorded in `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`; no new HTTP
+  route or feature is adopted. The standard full gate,
+  focused contracts, upstream v0.30.0 readiness/streaming/queue/ownership contracts, and
+  bounded #217 stress and idle-peer EOF verification are recorded in `docs/PERFORMANCE.md`
+  under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; upstream CW7 fails
+  on the pristine `v0.30.0` tag README bullet placement and `http-pumptrace-contract` carries
+  two pre-existing base failures, both recorded in that section.
+
+  LeanIn `v0.34.0` is the current release pin, carrying `v0.31.0` through `v0.34.0`: `v0.31.0`
+  carries #308 generic pollable fd/`IoSource` and #315 `Pinned.finally` cleanup under
+  owner-executor stop; `v0.32.0` carries #316 teardown-safe owner-lane delivery and opt-in
+  `Submitted.cancel`/`drain`/`cancelAndDrain`, #317 `PinnedConnReadiness`/`observeReadiness`/
+  `readinessAsync` with connection-private lookahead drained in order by every receive surface,
+  #298 bounded owner-wake fast path for `StreamJob`/`Mpsc`, and #302 bounded client and internal
+  fast paths with removal of `PinnedClient.requireOwner`; `v0.32.1` carries #319 `FastRecvState`
+  allocation trim; `v0.33.0` carries #311 cooperative `BlockingToken` cancellation for
+  `BlockingPool` plus #319/#322 design notes; and `v0.34.0` carries #322 the caller-owned
+  `BlockingPool` filesystem File bridge (`LeanIn.FS`) and #323 path-based
+  `LeanIn.FS.Namespace`, with `libfile_core.a` folded into `libleanin_LeanIn.so` (`file_core`
+  added to `productionNativeLibs`, `coreNativeLibs` and `coreLeanObjectPaths` upstream and to
+  five upstream whole-archive loader fixtures). The streaming-response-sink driver teardown in
+  `packages/http-server-leanin/HttpServerLeanin/Server.lean` adopts `LeanIn.Runtime.Pinned.finally`
+  and removes the former try/catch inline `PinnedConn.awaitLeaf` workaround; synchronous teardown
+  bookkeeping keeps the private `pinnedCallback` (`PinnedConn.awaitLeaf`) because
+  `Pinned.liftIO`/`PinnedConn.liftIO` refuse when `env.routeLive` is false, and all unrelated
+  mailbox and `PinnedConn.awaitLeaf` uses are preserved. Limits and residuals: `StreamMailbox`
+  list bookkeeping remains deferred under #298; broader client runtime #302 asks and the
+  `Pinned` representation cleanup remain deferred; #319 makes no strict lock-free
+  sequential-receive claim; #311 is cooperative only with no forced syscall preemption;
+  #322/#323 cover POSIX regular files and directories only, with no `io_uring`, no FIFO/buffered
+  sequential wrapper, no `openat` or fd-relative handles, and cancellation cannot recall an
+  admitted syscall; no timing, ratio, throughput or weak-memory claim is made. `PinnedClient.requireOwner`
+  is removed with zero downstream call sites; the only `requireOwner` mention in the repository is
+  the unrelated `PinnedConnRoute.requireOwner` route capability in `docs/PERFORMANCE.md`. No
+  downstream production Lean source adaptation is needed and no new HTTP route or feature is
+  adopted. All seven LeanIn-bearing lakefiles, including `bench/lakefile.lean`,
+  `tests/suite/lakefile.lean` and `tests/proxy/lakefile.lean`, declare LeanIn directly at
+  `v0.34.0`, and all seven manifests resolve inherited `«leanin-core»` package-relatively at
+  `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry; `sc_tls` remains at
+  `v0.8.0`. The pin, upstream audit, stop-drain SC7 red/green evidence, focused contract results
+  and verification commands for this pin are recorded in `docs/PERFORMANCE.md` under
+  **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
 
 ### LeanIn 0.10 follow-ups
 

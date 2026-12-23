@@ -26,6 +26,10 @@
 //     max_connections=<default|n> m=<n> concurrency=<n> pending_limit=<n>
 //     handshake=<cold|reuse|none> warmup_s=<f.3> measure_s=<f.3> wall_s=<f.3>
 //     completed=<n> failed=<n> busy=0 req_s=<f.3> p50_ns=<n> p99_ns=<n>
+// `wall_s` is the measured-window wall seconds (warmup end through the end of
+// the measured loops). When `ANCHOR_METRICS_DIR` is set non-empty, the
+// process writes `<dir>/<pid>.metrics` with window_cpu_s, pre_window_cpu_s,
+// total_cpu_s, total_wall_s and measure_wall_s before printing the row.
 // The row is printed after the measured window; the process then waits for
 // stdin EOF before exiting (nonzero when any operation failed) so the
 // orchestrator can sample process CPU before releasing stdin.
@@ -631,6 +635,7 @@ function percentile(sorted, percent) {
 }
 
 async function main() {
+  const processStartNs = process.hrtime.bigint();
   const options = parseArgs(process.argv.slice(2));
   const spec = workloadSpec(options.workload);
   const cold = options.handshake === "cold";
@@ -693,12 +698,30 @@ async function main() {
   const warmupEndNs = t0 + BigInt(Math.round(options.warmupMs * 1e6));
   const measureEndNs =
     warmupEndNs + BigInt(Math.round(options.measureMs * 1e6));
+  const preCpuPromise = new Promise((resolve) => {
+    if (options.warmupMs === 0) {
+      resolve(process.cpuUsage());
+      return;
+    }
+    setTimeout(() => resolve(process.cpuUsage()), options.warmupMs);
+  });
   const workers = [];
   for (let i = 0; i < options.concurrency; i++) {
     workers.push(runWorker(state, warmupEndNs, measureEndNs));
   }
   const results = await Promise.all(workers);
-  const wallSeconds = Number(process.hrtime.bigint() - t0) / 1e9;
+  const endNs = process.hrtime.bigint();
+  const endCpu = process.cpuUsage();
+  const preCpu = await preCpuPromise;
+  const wallSeconds = Number(endNs - warmupEndNs) / 1e9;
+  const totalWallSeconds = Number(endNs - processStartNs) / 1e9;
+  const microsToSeconds = (micros) => micros / 1e6;
+  const windowCpuSeconds = Math.max(
+    0,
+    microsToSeconds(endCpu.user + endCpu.system - (preCpu.user + preCpu.system)),
+  );
+  const preWindowCpuSeconds = microsToSeconds(preCpu.user + preCpu.system);
+  const totalCpuSeconds = microsToSeconds(endCpu.user + endCpu.system);
 
   let completed = 0;
   let failed = 0;
@@ -740,6 +763,17 @@ async function main() {
 
   for (const error of errors) {
     fs.writeSync(2, `anchor-node client failure: ${error}\n`);
+  }
+  const metricsDir = process.env.ANCHOR_METRICS_DIR || "";
+  if (metricsDir.length > 0) {
+    fs.mkdirSync(metricsDir, { recursive: true });
+    const metricsText =
+      `window_cpu_s=${windowCpuSeconds.toFixed(3)}\n` +
+      `pre_window_cpu_s=${preWindowCpuSeconds.toFixed(3)}\n` +
+      `total_cpu_s=${totalCpuSeconds.toFixed(3)}\n` +
+      `total_wall_s=${totalWallSeconds.toFixed(3)}\n` +
+      `measure_wall_s=${wallSeconds.toFixed(3)}\n`;
+    fs.writeFileSync(`${metricsDir}/${process.pid}.metrics`, metricsText, "utf8");
   }
   const row =
     `cperf-client client=node protocol=${options.proto} workload=${options.workload} runtime=single workers=1 declared_workers=1 connections=${options.effectiveConnections} max_connections=${options.maxConnectionsLabel} m=${options.m} concurrency=${options.concurrency} pending_limit=${options.concurrency} handshake=${options.handshake} warmup_s=${warmupSeconds.toFixed(3)} measure_s=${measureSeconds.toFixed(3)} wall_s=${wallSeconds.toFixed(3)} completed=${completed} failed=${failed} busy=0 req_s=${reqPerSecond.toFixed(3)} p50_ns=${p50} p99_ns=${p99}`;

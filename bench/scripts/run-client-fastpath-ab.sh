@@ -626,10 +626,16 @@ record_provenance() {
 
 # Canonical mode parser -----------------------------------------------------
 
-CANON_REQUIRED=(round arm client runtime protocol workload workers clients connections
+CANON_CORE_KEYS=(round arm client runtime protocol workload workers clients connections
   max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed
   failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port)
-CANON_ALLOWED=("${CANON_REQUIRED[@]}" backpressure_prefix_bytes backpressure_cancel)
+CANON_TAIL_KEYS=(total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model
+  client_role server_construction server_cpu_construction match_class matched_against
+  diagnostic_reason cpu_construction)
+CANON_SUFFIX_KEYS=(backpressure_prefix_bytes backpressure_cancel)
+CANON_REQUIRED=("${CANON_CORE_KEYS[@]}")
+CANON_ALLOWED=("${CANON_CORE_KEYS[@]}" "${CANON_SUFFIX_KEYS[@]}")
+CANON_ALLOWED_NEW=("${CANON_CORE_KEYS[@]}" "${CANON_TAIL_KEYS[@]}" "${CANON_SUFFIX_KEYS[@]}")
 CANON_IDENTITY=(arm client runtime protocol workload workers clients connections max_connections
   m concurrency pending_limit handshake)
 CANON_METRIC_KEYS=(req_s p50_ns p99_ns client_cpu_s server_cpu_s)
@@ -663,7 +669,61 @@ parse_canonical_file() {
       split_row_line "$line"
       [ "${LINE_TOKENS[0]}" = "cperf" ] || row_fail "does not start with cperf"
       parse_kv_tokens "${LINE_TOKENS[@]:1}"
-      require_row_keys "${CANON_REQUIRED[*]}" "${CANON_ALLOWED[*]}"
+      local -a canon_tokens=("${LINE_TOKENS[@]:1}")
+      local canon_schema="" canon_suffix=0 canon_idx canon_key canon_expected
+      case "${#canon_tokens[@]}" in
+      28)
+        canon_schema=legacy
+        ;;
+      30)
+        canon_schema=legacy
+        canon_suffix=1
+        ;;
+      40)
+        canon_schema=new
+        ;;
+      42)
+        canon_schema=new
+        canon_suffix=1
+        ;;
+      *)
+        row_fail "cperf row has ${#canon_tokens[@]} key tokens (expected 28/30 legacy or 40/42 standardized)"
+        ;;
+      esac
+      for ((canon_idx = 0; canon_idx < ${#CANON_CORE_KEYS[@]}; canon_idx++)); do
+        canon_key="${canon_tokens[$canon_idx]%%=*}"
+        canon_expected="${CANON_CORE_KEYS[$canon_idx]}"
+        [ "$canon_key" = "$canon_expected" ] ||
+          row_fail "cperf token $((canon_idx + 2)) expected key '$canon_expected', got '$canon_key'"
+      done
+      canon_idx=${#CANON_CORE_KEYS[@]}
+      if [ "$canon_schema" = new ]; then
+        local canon_tail_idx
+        for ((canon_tail_idx = 0; canon_tail_idx < ${#CANON_TAIL_KEYS[@]}; canon_tail_idx++)); do
+          canon_key="${canon_tokens[$((canon_idx + canon_tail_idx))]%%=*}"
+          canon_expected="${CANON_TAIL_KEYS[$canon_tail_idx]}"
+          [ "$canon_key" = "$canon_expected" ] ||
+            row_fail "cperf token $((canon_idx + canon_tail_idx + 2)) expected key '$canon_expected', got '$canon_key'"
+        done
+        canon_idx=$((canon_idx + ${#CANON_TAIL_KEYS[@]}))
+      fi
+      if [ "$canon_suffix" -eq 1 ]; then
+        canon_key="${canon_tokens[$canon_idx]%%=*}"
+        [ "$canon_key" = backpressure_prefix_bytes ] ||
+          row_fail "backpressure_prefix_bytes must be the penultimate key, got '$canon_key'"
+        canon_key="${canon_tokens[$((canon_idx + 1))]%%=*}"
+        [ "$canon_key" = backpressure_cancel ] ||
+          row_fail "backpressure_cancel must be the last key, got '$canon_key'"
+        [ "${ROW[backpressure_prefix_bytes]}" = "98304" ] ||
+          row_fail "backpressure_prefix_bytes must be 98304: '${ROW[backpressure_prefix_bytes]}'"
+        [ "${ROW[backpressure_cancel]}" = "true" ] ||
+          row_fail "backpressure_cancel must be true: '${ROW[backpressure_cancel]}'"
+      fi
+      if [ "$canon_schema" = legacy ]; then
+        require_row_keys "${CANON_REQUIRED[*]}" "${CANON_ALLOWED[*]}"
+      else
+        require_row_keys "${CANON_REQUIRED[*]} ${CANON_TAIL_KEYS[*]}" "${CANON_ALLOWED_NEW[*]}"
+      fi
       require_pos_uint round
       [ "${ROW[round]}" = "1" ] ||
         row_fail "round=${ROW[round]} but each subprocess invocation uses --rounds 1"
@@ -704,6 +764,45 @@ parse_canonical_file() {
       require_number load_before
       require_number load_after
       require_pos_uint peer_port
+      if [ "$canon_schema" = new ]; then
+        require_three_decimal total_wall_s
+        require_three_decimal window_cpu_s
+        require_three_decimal pre_window_cpu_s
+        require_three_decimal total_cpu_s
+        [ "${ROW[client_cpu_s]}" = "${ROW[window_cpu_s]}" ] ||
+          row_fail "client_cpu_s=${ROW[client_cpu_s]} != window_cpu_s=${ROW[window_cpu_s]}"
+        local canon_expected_model=""
+        case "${ROW[client]}:${ROW[runtime]}" in
+        leanin:leanin) canon_expected_model=single-process-carrier-threads ;;
+        std:std) canon_expected_model=single-process-client-facade ;;
+        node:single) canon_expected_model=single-process-event-loop ;;
+        hyper:single) canon_expected_model=single-process-current-thread-runtime ;;
+        hyper:multi) canon_expected_model=single-process-multi-thread-tokio-runtime ;;
+        *) row_fail "unknown client/runtime for client_process_model: '${ROW[client]}/${ROW[runtime]}'" ;;
+        esac
+        [ "${ROW[client_process_model]}" = "$canon_expected_model" ] ||
+          row_fail "client_process_model='${ROW[client_process_model]}' expected '$canon_expected_model'"
+        [ "${ROW[client_role]}" = "client-vs-anchor" ] ||
+          row_fail "client_role='${ROW[client_role]}' expected 'client-vs-anchor'"
+        [ "${ROW[match_class]}" = "diagnostic-only" ] ||
+          row_fail "match_class='${ROW[match_class]}' expected 'diagnostic-only'"
+        [ "${ROW[matched_against]}" = "none" ] ||
+          row_fail "matched_against='${ROW[matched_against]}' expected 'none'"
+        [ "${ROW[diagnostic_reason]}" = "focused-client-harness" ] ||
+          row_fail "diagnostic_reason='${ROW[diagnostic_reason]}' expected 'focused-client-harness'"
+        [ "${ROW[server_cpu_construction]}" = "peer-proc-tree-invocation" ] ||
+          row_fail "server_cpu_construction='${ROW[server_cpu_construction]}' expected 'peer-proc-tree-invocation'"
+        [[ ${ROW[server_construction]} =~ ^anchor-hyper\;runtime=(single|multi)\;workers=[1-9][0-9]*\;declared_workers=([1-9][0-9]*|auto)\;workload=[a-z]+\;max_streams=[0-9]+$ ]] ||
+          row_fail "server_construction invalid: '${ROW[server_construction]}'"
+        local canon_expected_cpu=""
+        if [ "${ROW[client]}" = "std" ]; then
+          canon_expected_cpu=std-invocation-proc-tree
+        else
+          canon_expected_cpu=client-window-self
+        fi
+        [ "${ROW[cpu_construction]}" = "$canon_expected_cpu" ] ||
+          row_fail "cpu_construction='${ROW[cpu_construction]}' expected '$canon_expected_cpu'"
+      fi
       pair_key=""
       for key in "${CANON_IDENTITY[@]}"; do
         pair_key+="${ROW[$key]}|"
@@ -782,12 +881,15 @@ pair_canonical_round() {
 
 # Timing mode parser --------------------------------------------------------
 
-TIMING_KEYS=(round arm client mode execution protocol workload runtime workers declared_workers
-  connections max_connections m concurrency pending_limit handshake warmup_s measure_s requests
-  wall_s completed failed busy req_s p50_ns p99_ns window_cpu_s pre_window_cpu_s total_cpu_s
-  h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns run_p50_ns run_total_ns
-  source_open_calls source_next_calls source_open_ns source_next_ns server_cpu_s load_before
-  load_after peer_port pinning)
+TIMING_CORE_KEYS=(round arm client mode execution protocol workload runtime workers
+  declared_workers connections max_connections m concurrency pending_limit handshake warmup_s
+  measure_s requests wall_s completed failed busy req_s p50_ns p99_ns window_cpu_s
+  pre_window_cpu_s total_cpu_s h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns h2_pull_total_ns
+  run_p50_ns run_total_ns source_open_calls source_next_calls source_open_ns source_next_ns)
+TIMING_TAIL_KEYS=(total_wall_s max_ns sampler_kind sampler_buckets task_count lane_loops)
+TIMING_TRAILER_KEYS=(server_cpu_s load_before load_after peer_port pinning)
+TIMING_KEYS=("${TIMING_CORE_KEYS[@]}" "${TIMING_TRAILER_KEYS[@]}")
+TIMING_NEW_KEYS=("${TIMING_CORE_KEYS[@]}" "${TIMING_TAIL_KEYS[@]}" "${TIMING_TRAILER_KEYS[@]}")
 TIMING_METRICS=(req_s p50_ns p99_ns window_cpu_s total_cpu_s server_cpu_s run_p50_ns
   h2_open_p50_ns h2_pull_p50_ns source_open_calls source_open_ns source_next_calls
   source_next_ns)
@@ -857,7 +959,24 @@ parse_timing_file() {
   split_row_line "$timing_line"
   [ "${LINE_TOKENS[0]}" = "cinv-timing" ] || row_fail "does not start with cinv-timing"
   parse_kv_tokens "${LINE_TOKENS[@]:1}"
-  require_row_keys "${TIMING_KEYS[*]}" "${TIMING_KEYS[*]}"
+  local -a timing_tokens=("${LINE_TOKENS[@]:1}")
+  local timing_schema="" timing_idx timing_key
+  local -a timing_expected_keys=()
+  if [ "${#timing_tokens[@]}" -eq "${#TIMING_KEYS[@]}" ]; then
+    timing_schema=legacy
+    timing_expected_keys=("${TIMING_KEYS[@]}")
+  elif [ "${#timing_tokens[@]}" -eq "${#TIMING_NEW_KEYS[@]}" ]; then
+    timing_schema=new
+    timing_expected_keys=("${TIMING_NEW_KEYS[@]}")
+  else
+    row_fail "cinv-timing row has ${#timing_tokens[@]} key tokens (expected ${#TIMING_KEYS[@]} legacy or ${#TIMING_NEW_KEYS[@]} standardized)"
+  fi
+  for ((timing_idx = 0; timing_idx < ${#timing_expected_keys[@]}; timing_idx++)); do
+    timing_key="${timing_tokens[$timing_idx]%%=*}"
+    [ "$timing_key" = "${timing_expected_keys[$timing_idx]}" ] ||
+      row_fail "cinv-timing token $((timing_idx + 2)) expected key '${timing_expected_keys[$timing_idx]}', got '$timing_key'"
+  done
+  require_row_keys "${timing_expected_keys[*]}" "${timing_expected_keys[*]}"
   local i
   for i in round workers declared_workers connections m concurrency pending_limit requests \
     completed failed busy p50_ns p99_ns h2_open_p50_ns h2_open_total_ns h2_pull_p50_ns \
@@ -902,8 +1021,31 @@ parse_timing_file() {
     row_fail "requests=${ROW[requests]} != completed+failed+busy"
   [ "$((10#${ROW[p50_ns]}))" -le "$((10#${ROW[p99_ns]}))" ] ||
     row_fail "p50_ns > p99_ns: ${ROW[p50_ns]} > ${ROW[p99_ns]}"
+  if [ "$timing_schema" = new ]; then
+    require_three_decimal total_wall_s
+    require_uint max_ns
+    [ "${ROW[sampler_kind]}" = "bounded-log-histogram" ] ||
+      row_fail "sampler_kind='${ROW[sampler_kind]}' expected 'bounded-log-histogram'"
+    require_pos_uint sampler_buckets
+    [ "${ROW[sampler_buckets]}" = "514" ] ||
+      row_fail "sampler_buckets=${ROW[sampler_buckets]} expected 514"
+    require_pos_uint task_count
+    [[ ${ROW[lane_loops]} =~ ^[0-9]+:[0-9]+(,[0-9]+:[0-9]+)*$ ]] ||
+      row_fail "lane_loops is malformed: '${ROW[lane_loops]}'"
+    local -a lane_pairs=()
+    IFS=',' read -r -a lane_pairs <<<"${ROW[lane_loops]}"
+    local lane_pair lane_loops_sum=0 lane_count
+    for lane_pair in "${lane_pairs[@]}"; do
+      lane_count="${lane_pair#*:}"
+      lane_loops_sum=$((10#$lane_loops_sum + 10#$lane_count))
+    done
+    [ "$lane_loops_sum" -eq "$((10#${ROW[task_count]}))" ] ||
+      row_fail "lane_loops loop sum $lane_loops_sum != task_count ${ROW[task_count]}"
+    [ "$((10#${ROW[max_ns]}))" -ge "$((10#${ROW[p99_ns]}))" ] ||
+      row_fail "max_ns=${ROW[max_ns]} < p99_ns=${ROW[p99_ns]}"
+  fi
   require_pos_uint peer_port
-  for key in "${TIMING_KEYS[@]}"; do
+  for key in "${timing_expected_keys[@]}"; do
     TIMING_DATA["$tag|$key"]="${ROW[$key]}"
   done
 }

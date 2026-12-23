@@ -5,7 +5,10 @@
   cause at `.transport`, so a caller can still distinguish a deadline, a cancellation, a
   receive failure, and a TLS refusal. A peer or handshake violation is `.protocol`, a message
   past the configured byte bound is `.messageLimit`, a fragmented message past the configured
-  fragment count is `.fragmentLimit`, and a second concurrent receive is `.busy`.
+  fragment count is `.fragmentLimit`, and a local admission refusal — a second concurrent
+  receive, a close while a receive or application write is active or already committed, or an
+  application send while this side's close is in flight — is `.busy`. An application send after
+  the close has ended reports the existing closed transport error.
 
   An operation that fails while releasing its carrier keeps both causes: `cleanupFailed` holds
   the failure that ended the operation and the transport's typed release failure. The class
@@ -60,7 +63,7 @@ def StreamError.toString : StreamError → String
   | .dns message => "dns: " ++ message
   | .deadline => "deadline: the operation's deadline expired"
   | .cancelled => "cancelled: the operation was cancelled"
-  | .busy => "busy: a receive is already in progress"
+  | .busy => "busy: a conflicting local operation is in progress"
   | .closed => "closed: the connection is closed"
   | .io message => "io: " ++ message
   | .protocol message => "protocol: " ++ message
@@ -99,8 +102,13 @@ inductive Error where
   | messageLimit (bound : Nat)
   /-- A fragmented message passed the configured fragment count; `bound` is that count. -/
   | fragmentLimit (bound : Nat)
-  /-- A receive is already in progress. This is a local admission refusal: the running receive
-  keeps the carrier, and the refused call does not touch it. -/
+  /-- A local admission refusal: an operation that cannot be admitted now. A second concurrent
+  receive, a close while a receive or application write is active, and a close after this side's
+  close already committed report this refusal without encoding, carrier I/O, or a failed state,
+  leaving the carrier untouched; a second receive or a close refused while another operation is
+  active is retryable after that operation ends. An application send while this side's close is in
+  flight (committed but the client has not ended) reports local `.busy`; once the close has ended,
+  a send reports the existing closed transport error. -/
   | busy
   /-- The operation failed and releasing the carrier after it also failed. `operation` is the
   failure that ended the operation; `cleanup` is the release failure kept typed, so neither
@@ -114,7 +122,7 @@ def Error.toString : Error → String
   | .protocol message => "protocol: " ++ message
   | .messageLimit bound => s!"message limit: {bound}"
   | .fragmentLimit bound => s!"fragment limit: {bound}"
-  | .busy => "busy: a receive is already in progress"
+  | .busy => "busy: a conflicting local operation is in progress"
   | .cleanupFailed operation cleanup =>
       Error.toString operation ++ "; releasing the carrier failed: "
         ++ TransportLeanin.Error.toString cleanup
@@ -139,7 +147,7 @@ def Error.toStreamError : Error → StreamError
       else .transport cause
   | .cleanupFailed operation _ => Error.toStreamError operation
 
-/-- Whether the failure is the local concurrent-receive refusal. -/
+/-- Whether the failure is the local admission refusal (receive, send, or close). -/
 def Error.isBusy : Error → Bool
   | .busy => true
   | _ => false

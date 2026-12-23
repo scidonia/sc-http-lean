@@ -1039,6 +1039,7 @@ private def resolveStreamOpener (session : Session Error) (kind : StreamKind) :
           | none => none
       | .duplex => none
       | .subscription => none
+      | .streaming => none
 
 /-- The typed refusal when the transport has no capability for `kind`. -/
 private def capabilityFailure (kind : StreamKind) : StreamPolicyFailure Error :=
@@ -1046,6 +1047,7 @@ private def capabilityFailure (kind : StreamKind) : StreamPolicyFailure Error :=
   | .awaitOnly => .stream .unsupported
   | .duplex => .refusal (.unsupportedKind kind)
   | .subscription => .refusal (.unsupportedKind kind)
+  | .streaming => .refusal (.unsupportedKind kind)
 
 /-- Run one raw adapter operation on `raw`. The legacy route lets an adapter exception propagate
 as its callers have always observed; the unified route catches it and reports
@@ -1342,6 +1344,10 @@ private def policyNext? (ctx : PolicyContext Error) :
                       | .piece (.data data) => data.size
                       | .piece (.trailers _) => 0
                       | .message payload => payload.size
+                      | .head _ => 0
+                      | .data data => data.size
+                      | .trailers _ => 0
+                      | .end => 0
                     let updated : Except StreamRefusal StreamEvent ←
                       ctx.state.atomically do
                         let st ← get
@@ -1372,6 +1378,7 @@ private def policyComplete (ctx : PolicyContext Error) :
       match ctx.kind with
       | .awaitOnly => pure (.ok ())
       | .duplex => pure (.ok ())
+      | .streaming => pure (.ok ())
       | .subscription =>
           let raw ← ctx.state.atomically do pure (← get).raw
           match raw.complete? with
@@ -1530,7 +1537,9 @@ private partial def subscriptionWorkerLoop {Error : Type} (stream : PolicyStream
             recordSubscriptionFailure state (.deliveryFailed (toString error))
             bestEffortCancelPolicy stream
         | none => subscriptionWorkerLoop stream onMessage state
-    | .ok (some (.piece _)) => subscriptionWorkerLoop stream onMessage state
+    | .ok (some (.piece _)) | .ok (some (.head _)) | .ok (some (.data _))
+    | .ok (some (.trailers _)) | .ok (some .end) =>
+        subscriptionWorkerLoop stream onMessage state
     | .ok none => pure ()
     | .error failure => do
         recordSubscriptionFailure state failure

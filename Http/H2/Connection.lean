@@ -115,7 +115,8 @@ def validateFrame (frame : Codec.Frame) : Except ProtocolError Unit := do
     match Codec.validateSettingsPayload frame.flags frame.payload with
     | .error error => throw (.malformedFrame error)
     | .ok () => pure ()
-  match Codec.applicationPayload? frame with
+  match Codec.applicationPayloadRange?
+      frame.frameType frame.flags frame.payload 0 frame.payload.size with
   | .error error => throw (.malformedFrame error)
   | .ok _ => pure ()
 

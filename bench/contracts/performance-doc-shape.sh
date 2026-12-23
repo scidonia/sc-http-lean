@@ -118,7 +118,18 @@
 # 27-row old-shape table, four cg-meta blocks, the 4-row callgrind summary with
 # values and deltas, limits/cadence/reference-instance-pending wording,
 # preserved existing H1 headings and old facts, section-scoped guards, and
-# clean/dirty self-controls.
+# clean/dirty self-controls. It also carries the Recorded workstation
+# development-loop matched-client reference matrix (2026-12-22) section after
+# the matched-worker section and before the v0.29.0 pin adoption section with
+# its heading order, host/toolchain/load, matched-client definition, loadgen
+# ceiling and role separation, standardized metric definitions, sidecar,
+# 514-bucket histogram/profile parity, #225 status, exact command, 28-row
+# shape/classification table, limits/cadence facts, and section-scoped guards.
+# It also carries the Focused carrier-group scaling harness section's approved
+# fixture/bench sink sentence, and Reproducing carries the streaming proxy
+# fixture benchmark bullet with driver and shape commands, four cells, fixed
+# counts, output-shape-only/no-measured-values wording, no reference rows
+# recorded here, and no library proxy route/policy/config.
 # Run from the repository root.
 set -u
 
@@ -3203,6 +3214,12 @@ require_harness_fact harness-serve-shared '`HttpServerLeanin.serveH1SinglePinned
 require_harness_fact harness-existing-h1-shared 'The `bench-serving --mode h1-single-pinned-buffered` mode drives `serveH1SinglePinnedBuffered` and is preserved for the historical 20-arm serving matrix; it is not a scaling arm of this driver.'
 require_harness_fact harness-h2-route '`HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` is the carrier-group/pinned/streaming/h2 route'
 require_harness_fact harness-h2-shared '`HttpServerLeanin.serveH2SinglePinnedStreaming` is the single/pinned/streaming/h2 caller-owned route'
+require_harness_fact harness-h2-reader-child 'A `.mailbox` route spawns one compiled connection reader child on the owner lane feeding the connection event channel; an `.inline` route uses a Pinned-native owner-lane connection loop reading through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writing through `PinnedConn.send`/`sendAll` with no fixed/eager reader child or event channel'
+require_harness_fact harness-h2-owner-lane-pump 'a non-fast inline streaming response'"'"'s body pump runs as an owner-lane `BlockingPool.spawnBlockingDirect` continuation returning to the owner so the owner observes a peer reset during a live response'
+require_harness_fact harness-h2-pool-width 'width `serveH2SharedPoolWidth` (16)'
+require_harness_fact harness-h2-credit-bound '`Http.H2.Server.maxResponsePendingBytes` (65536) through `State.responseCredit`'
+require_harness_fact harness-h2-uniform-framing 'every non-head-only trailer-free response uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing'
+require_harness_fact harness-h2-trailers '`serveH2CarrierGroupPinnedStreamingInlineTrailers` takes an `H2TrailerStreamingHandler` over `H2Response`'
 require_harness_fact harness-h2-shared-not-arm 'it is not a scaling arm'
 require_harness_fact harness-out-of-scope 'the single shapes `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1) and `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2) remain out of scope of this driver and are not scaling arms.'
 if guard_harness_owner_pinned <(printf '%s' "$harness_flat"); then
@@ -3214,9 +3231,11 @@ require_harness_fact harness-sixteen-arms 'The driver runs only these seventeen 
 require_harness_fact harness-pinned-buffered-route '`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` is the carrier-group/pinned/buffered/h1 route'
 require_harness_fact harness-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
 require_harness_fact harness-pinned-buffered-pinned-placement 'with no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
-require_harness_fact harness-pinned-buffered-compiled 'compiled pinned-body connection machine runs through `PinnedConn.route.run`'
-require_harness_fact harness-pinned-buffered-recv 'reads through `PinnedConn.recvWith?` under the resolved `ReadControls`'
-require_harness_fact harness-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_harness_fact harness-pinned-buffered-compiled 'connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine)'
+require_harness_fact harness-pinned-buffered-recv 'reads through `PinnedConn.recvWithPinned` under the resolved `ReadControls` and per-call controls'
+require_harness_fact harness-pinned-buffered-send 'writes response chunks through `PinnedConn.sendOnDeliverRoute` or one coalesced `PinnedConn.sendAllOnDeliverRoute` batch'
+require_harness_fact harness-pinned-buffered-owner-context 'binds its handler owner context once per connection'
+require_harness_fact harness-pinned-buffered-cell 'keeps per-connection state in one unpublished `OwnerLaneCell` with `PinnedConn.liftIO` bookkeeping'
 require_harness_fact harness-pinned-buffered-no-direct 'no raw `Conn`/direct-view slot table'
 require_harness_fact harness-pinned-buffered-observe '`onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane'
 require_harness_fact harness-pinned-buffered-all-n '`h1-carrier-group-pinned-buffered-n` for every `n` including `1` drives this route'
@@ -3242,14 +3261,16 @@ require_harness_fact harness-single-queued-drives '`h1-single-queued-buffered-n`
 require_harness_fact harness-single-queued-contract 'Its behavior is pinned by `http-server-leanin-h1-single-queued-contract` (215 PASS assertions across rows R1–R7, no measured values asserted).'
 require_harness_fact harness-single-queued-names '`h1-single-queued-buffered-n` and `serveH1SingleQueuedBuffered` name the single-topology queued-buffered arm and route directly'
 require_harness_fact harness-single-pinned-count 'For the `h1-single-pinned-streaming-1` arm the count convention is 1 acceptor on the caller-owned loop and worker 0 on that loop.'
-require_harness_fact harness-single-pinned-route '`HttpServerLeanin.serveH1SinglePinnedStreaming` is the single/pinned/streaming/h1 route: topology is `single` with one acceptor on the caller-owned `CarrierLoop` and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional streamed response body source over the route-owned width-4 blocking pool, and protocol is `h1`.'
+require_harness_fact harness-single-pinned-route '`HttpServerLeanin.serveH1SinglePinnedStreaming` is the single/pinned/streaming/h1 route: topology is `single` with one acceptor on the caller-owned `CarrierLoop` and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and a lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) plus an optional response body source that takes the exact attested eager fixed fast path or streams over the route-owned width-4 blocking pool, and protocol is `h1`.'
 require_harness_fact harness-single-pinned-runtime 'The route adopts LeanIn'"'"'s public `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is bound and announced on that loop, every accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`'"'"'s owner lane, and the runtime owns typed pre-start refusals, stop-safe drain and listener close-once.'
-require_harness_fact harness-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane while the response body source'"'"'s `openReader` and `next` pulls run on the width-4 blocking pool.'
+require_harness_fact harness-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane: a bodyless request takes the lazy request-body cursor whose next observation is `.end` without allocating a cursor or owner-lane bookkeeping, request reads use `PinnedConn.recvWithPinned` and writes use `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`, an exact attested eager fixed response sends its head and body in one coalesced `PinnedConn.sendAllOnDeliverRoute` batch on the owner lane without opening a reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or close-delimited response source runs its `openReader` and `next` pulls on the width-4 blocking pool.'
 require_harness_fact harness-single-pinned-containment 'A connection-scoped failure is contained: it writes no response byte before commitment, closes the connection through `PinnedConn.serve`'"'"'s close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the owner lane, and leaves the route serving with result `.ok ()`; a throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a throw from `onAccepted?` returns `.error (.failed observeError)`.'
 require_harness_fact harness-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained like any other connection-scoped failure and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
 require_harness_fact harness-single-pinned-pool 'After `Runtime.servePinned` returns or throws the route attempts its blocking pool'"'"'s `shutdownAndWait` once; a shutdown failure is never swallowed'
 require_harness_fact harness-single-pinned-drives '`h1-single-pinned-streaming-1` drives this route and is its single fixed arm.'
-require_harness_fact harness-single-pinned-contract 'Its behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (282 PASS assertions across rows R1–R7, no measured values asserted).'
+require_harness_fact harness-single-pinned-contract 'Its behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (346 PASS assertions across rows R1–R8, no measured values asserted).'
+require_harness_fact harness-streaming-sink-siblings 'The streaming-response-sink sibling routes `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and `HttpServerLeanin.serveH2SinglePinnedStreamingSink` are pinned by `http-server-leanin-proxy-streaming-sink-contract` (1316 assertions across PS1–PS10, no measured values asserted).'
+require_harness_fact harness-proxy-fixture 'The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.'
 require_harness_fact harness-single-pinned-names '`h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly'
 require_harness_fact harness-default-rounds '--rounds 5'
 require_harness_fact harness-default-warmup '--warmup-seconds 2'
@@ -3318,7 +3339,7 @@ require_harness_fact harness-dryrun-shape 'A 2-round short-window run executes a
 require_harness_fact harness-shape-sixteen '`shared-scaling-shape.sh` checks the fixed seventeen arms, their route/axis/count mapping, the alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row shape, raw files, and a bounded short-window dry-run.'
 require_harness_fact harness-serving-modes-single-queued '`serving-modes.sh` now includes the `h1-carrier-group-queued-buffered`, `h1-carrier-group-queued-buffered --workers 4`, `h1-carrier-group-pinned-buffered`, `h1-carrier-group-pinned-buffered --workers 4`, `h1-single-queued-buffered`, `h1-single-queued-buffered --workers 4` and `h1-single-pinned-streaming` rows with their `serve-connection` rows'
 require_harness_fact harness-h2-shape-twelve-tokens '`h2-serving-shape.sh` includes the `h1-carrier-group-pinned-buffered`, `h1-carrier-group-queued-buffered`, `h1-single-queued-buffered` and `h1-single-pinned-streaming` usage tokens among the thirteen supported mode tokens.'
-require_harness_fact harness-historical-matrix-unchanged 'The historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.'
+require_harness_fact harness-historical-matrix-unchanged 'The historical 20-arm list, order, and recorded rows remain unchanged.'
 require_harness_fact harness-baseline-h1-shared-1 '| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |'
 require_harness_fact harness-baseline-h1-shared-2 '| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |'
 require_harness_fact harness-baseline-h1-shared-4 '| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |'
@@ -3466,13 +3487,14 @@ require_focused_client_fact fc-root-devshell '`bench/scripts/run-client-perf.sh`
 require_focused_client_fact fc-single-builds 'It builds `TransportLeanin`, `TransportStd`, and the `anchor-hyper` release binary once'
 require_focused_client_fact fc-templates-cleanup 'copies the two owned templates `bench/scripts/client-perf-leanin-driver.lean` and `bench/scripts/client-perf-std-driver.lean` into the package build directories `packages/transport-leanin/.lake/build/client-perf/` and `packages/transport-std/.lake/build/client-perf/`, and removes the generated drivers and temporary files on exit.'
 require_focused_client_fact fc-fresh-peer 'starts one fresh `anchor-hyper` server peer on loopback `127.0.0.1` with FIFO-held stdin, waits for its `PORT` line, selects the peer workload mode, and passes `--max-streams 8` for HTTP/2 rows.'
-require_focused_client_fact fc-raw-row 'writes its raw 21-key `cperf-client` row (23-key for LeanIn HTTP/2 backpressure, with the two suffix keys after `p99_ns`) to a per-job `.row` file under `--out`'
+require_focused_client_fact fc-raw-row 'writes its raw `cperf-client` row to a per-job `.row` file under `--out`, and waits for stdin EOF so the orchestrator can sample process CPU before it exits. The raw row is the legacy 21-key (22-token) row for `std-standalone`, Node, and hyper; the LeanIn perf driver writes 30 keys (31 tokens) by appending `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, `max_ns`, `sampler_kind=bounded-log-histogram`, `sampler_buckets=514`, `task_count`, and `lane_loops` after `p99_ns`, and a LeanIn HTTP/2 backpressure row writes 32 keys (33 tokens) with `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `lane_loops`.'
 require_focused_client_fact fc-stdin-eof 'waits for stdin EOF so the orchestrator can sample process CPU before it exits.'
 require_focused_client_fact fc-meta-leading 'Stdout carries the leading 40-key `cperf-meta` block in fixed key order'
-require_focused_client_fact fc-cperf-order 'one 28-key `cperf` row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds'
-require_focused_client_fact fc-headroom-adjacency 'immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 29-key `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi` appended.'
+require_focused_client_fact fc-cperf-order 'one 40-key `cperf` row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds'
+require_focused_client_fact fc-headroom-adjacency 'immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 41-key `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi` appended last.'
 require_focused_client_fact fc-cperf-keys '`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`'
-require_focused_client_fact fc-backpressure-suffix 'LeanIn HTTP/2 backpressure rows carry 30 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port`.'
+require_focused_client_fact fc-cperf-tail 'followed by the 12 standardized tail keys in this exact order (`total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model client_role server_construction server_cpu_construction match_class matched_against diagnostic_reason cpu_construction`)'
+require_focused_client_fact fc-backpressure-suffix 'LeanIn HTTP/2 backpressure rows carry 42 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `cpu_construction`.'
 require_focused_client_fact fc-metadata-file 'Raw metadata, `lscpu`, CPU online and affinity output, load average, `uname`, and toolchain versions are written to `<out>/metadata.txt`; the first 40 lines match the `cperf-meta` block.'
 require_focused_client_fact fc-defaults 'Defaults are `--rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf`, all 13 arms and all 8 workloads, with `pinning=none` unless `--server-cpus` or `--client-cpus` is supplied.'
 require_focused_client_fact fc-options 'Options also include `--arms` and `--workloads` comma-separated subsets and `-h`/`--help`.'
@@ -3513,9 +3535,15 @@ require_focused_client_fact fc-duplex-contract-scope 'The bounded contract `benc
 require_focused_client_fact fc-duplex-harness-matrix 'The full harness and matrix in `bench/scripts/run-client-perf.sh` still support all 13 arms and all 8 workloads, including `lean-client-n4` and `lean-client-n8` H2 duplex when selected via `run-client-perf.sh`; the exemption narrows only the bounded shape contract coverage, not the harness. No retry-as-pass or masking is used.'
 require_focused_client_fact fc-common-peer 'The common fast peer is `anchor-hyper` in server role for both protocols and every workload.'
 require_focused_client_fact fc-node-server-unchanged 'the Node server `bench/anchor-node/server.mjs` is unchanged.'
-require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with no separate headroom process.'
-require_focused_client_fact fc-cpu-deltas 'client and server CPU seconds from process-tree `utime+stime` deltas in `/proc/<pid>/stat` divided by `getconf CLK_TCK`'
-require_focused_client_fact fc-load 'host load before and after from the first field of `/proc/loadavg`.'
+require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 40 keys plus `source_arm=hyper-<proto>-multi` last, derived from that client row with no separate headroom process.'
+require_focused_client_fact fc-cpu-deltas 'Every row carries the standardized timing fields inline: `wall_s` is the measured-window wall seconds; `client_cpu_s` equals `window_cpu_s` on every row and is the measured-window process CPU seconds; `pre_window_cpu_s` is process CPU from process start through warmup; `total_cpu_s` is process CPU at measure end; and `total_wall_s` is driver-entry-to-row wall seconds.'
+require_focused_client_fact fc-cpu-construction '`cpu_construction` is `client-window-self` for LeanIn, Node, and hyper rows and `std-invocation-proc-tree` for `std-standalone`'
+require_focused_client_fact fc-server-cpu-construction '`server_cpu_s` is the peer process-tree from before client start through the row, with `server_cpu_construction=peer-proc-tree-invocation`'
+require_focused_client_fact fc-anchor-sidecar 'Node and hyper anchors write `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s` to a single three-decimal-line metrics file in the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client` stdout row is unchanged, and `measure_wall_s` must equal the raw row'"'"'s `wall_s` with no sidecar written when the environment variable is unset.'
+require_focused_client_fact fc-roles 'The harness composes `client_process_model` from client and runtime (`single-process-carrier-threads` for LeanIn, `single-process-client-facade` for `std-standalone`, `single-process-event-loop` for Node, `single-process-current-thread-runtime` for hyper single, `single-process-multi-thread-tokio-runtime` for hyper multi), `client_role=client-vs-anchor`, `server_construction` from the peer'"'"'s `serve-server` line (`anchor-hyper;runtime=...;workers=...;declared_workers=...;workload=...;max_streams=...`), `match_class=diagnostic-only`, `matched_against=none`, and `diagnostic_reason=focused-client-harness`.'
+require_focused_client_fact fc-histogram 'The LeanIn perf driver uses a fixed 514-bucket bounded log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`; bucket 0 holds zero, 16 linear sub-buckets per octave over `[1, 2^32)`, and a fixed overflow bucket) and reports `max_ns`, `task_count`, and per-lane `lane_loops`, and it separates warmup and measured phases so an in-flight warmup operation cannot consume the measured window.'
+require_focused_client_fact fc-225 '`completed=0` is rejected and strict `completed>0` is retained; the earlier `completed=0` observation under issue #225 came from warmup in-flight work consuming the measured window and is fixed by the separate warmup and measure phases.'
+require_focused_client_fact fc-load 'Host load before and after comes from the first field of `/proc/loadavg`.'
 require_focused_client_fact fc-pinning 'Optional `--server-cpus` and `--client-cpus` prefix the peer and client commands with `taskset -c <list>` and record `server_cpus`, `client_cpus`, and `pinning` (`none` or `server=...; client=...`).'
 require_focused_client_fact fc-meta-keys 'The 40 `cperf-meta` keys include host, kernel, architecture, `nproc`, `nproc --all`, CPU model and governor, `lscpu` topology fields, CPU online mask, `cpus_allowed_list`, `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, Node/cargo/rustc/Lean versions, the hyper and tokio lockfile versions, git HEAD, LeanIn pin, pinning, load, window and round settings, selected arms and workloads, output directory, headroom construction, and the same-host loopback caveat'
 require_focused_client_fact fc-topology-sampled 'Hardware topology is sampled at run time, not assumed.'
@@ -3526,17 +3554,18 @@ require_focused_client_fact fc-command-anchor-workloads 'nix develop "path:$PWD"
 require_focused_client_fact fc-command-client-facade 'nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh'
 require_focused_client_fact fc-command-reference '--rounds 3 --warmup-seconds 2 --measure-seconds 5'
 require_focused_client_fact fc-command-reference-out '--out bench/results/client-perf-reference'
-require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block, the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files, `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without asserting measured values.'
+require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block, the 40/42-key `cperf` rows with the 12-key standardized tail and H2 backpressure suffix last, the 41-key `cperf-headroom` rows with `source_arm` last, raw 30/32-key LeanIn and 21-key legacy std/node/hyper `.row` files, the opt-in `ANCHOR_METRICS_DIR` five-key sidecars with `measure_wall_s==wall_s`, alternating round order, `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without asserting measured values.'
+require_focused_client_fact fc-fastpath-schema 'The paired fast-path wrapper `bench/scripts/run-client-fastpath-ab.sh` accepts both the legacy 28/30-key `cperf` rows and the standardized 40/42-key rows and both the legacy 44-key and standardized 50-key `cinv-timing` rows, pairing mixed legacy-base/standardized-optimized runs.'
 require_focused_client_fact fc-anchor-contract-description '`anchor-workloads.sh` checks the `anchor-hyper` server workload modes and Node/hyper client anchors on loopback.'
 require_focused_client_fact fc-historical-preserved 'The historical `client-facade-bench.sh` smoke script and its `cfbench` rows are preserved unchanged and are not replaced by this harness.'
-require_focused_client_fact fc-pending-no-rows 'The focused harness is ready for the canonical pre-optimization reference baseline, and no reference-instance rows are recorded yet.'
-require_focused_client_fact fc-pending-owned 'The baseline run is owned outside this documentation change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the harness lands'
-require_focused_client_fact fc-pending-bounded 'its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
-require_focused_client_fact fc-pending-no-placeholders 'The canonical rows will follow in a later documentation commit; no rows or placeholders are recorded here.'
-require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for that baseline, and the full matrix has not been run or recorded here:'
-require_focused_client_fact fc-pending-stable-duplex 'The canonical reference baseline remains pending and outside-owned; the reference-instance run owner chooses the stable duplex arms for the baseline and records the issue #211 limitation with the baseline.'
-require_focused_client_fact fc-reference-needs '(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with materialized `leanin` `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node 24 and cargo/rustc from the dev shell with the hyper anchor release build offline-capable, a writable untracked `--out` path, and enough time for the bounded selection.'
-require_focused_client_fact fc-reference-records 'The run records its actual git HEAD, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path with the canonical baseline when recorded.'
+require_focused_client_fact fc-pending-no-rows 'The focused harness baseline is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.'
+require_focused_client_fact fc-pending-owned 'The leased spot `c4-highcpu-8` reference instance ran per-workload selections for `bodyless`, `small`, `handshake`, and `backpressure`'
+require_focused_client_fact fc-pending-bounded 'runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
+require_focused_client_fact fc-pending-no-placeholders 'The recorded rows, partial-coverage limit, and issue #211 duplex limitation are in the reference section; no rows or placeholders are recorded here.'
+require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for the recorded baseline, and the full matrix has not been run or recorded here:'
+require_focused_client_fact fc-pending-stable-duplex 'the representative `upload`, `streaming`, `duplex`, and `subscription` arms were not run'
+require_focused_client_fact fc-reference-needs 'spot `c4-highcpu-8` (8 vCPU and 15 GiB, `europe-west9-a`), NixOS Linux `6.18.64` with `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, no desktop session or background load, the Lean toolchain from a copied store closure (`lean-toolchain` 4.35.0), materialized `leanin` `v0.34.0` (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) and `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node `v24.21.0`, and cargo/rustc with the hyper anchor release build offline-capable.'
+require_focused_client_fact fc-reference-records 'The run recorded its actual git HEAD `834f2e3`, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path outside the tracked repository.'
 require_focused_client_fact fc-limits-loopback 'Rows are same-host loopback client-and-peer measurements, so they include peer and client CPU together and are not server-only attribution'
 require_focused_client_fact fc-limits-arms 'not every possible client configuration and no multi-process cluster or worker-process client variants'
 require_focused_client_fact fc-limits-concurrency 'H1 concurrency is bounded by the `maxConnections` sweep and H2 concurrency by `m=8` and the declared 1/8/32/64 sweep.'
@@ -3558,8 +3587,8 @@ if ! printf '%s' "$opening_flat" | grep -qF -- 'A focused client performance har
   fail=1
   group_fail=1
 fi
-if ! printf '%s' "$opening_flat" | grep -qF -- 'it records no reference-instance rows yet, its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain preserved as workstation development-loop smoke and history.'; then
-  printf 'FAIL focused-client-context: opening no-rows or historical preservation mention missing\n' >&2
+if ! printf '%s' "$opening_flat" | grep -qF -- 'its recorded reference-instance rows and partial-coverage limitation are under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain preserved as workstation development-loop smoke and history.'; then
+  printf 'FAIL focused-client-context: opening reference pointer or historical preservation mention missing\n' >&2
   fail=1
   group_fail=1
 fi
@@ -3568,13 +3597,13 @@ if ! printf '%s' "$construction_flat" | grep -qF -- '**Focused client harness ro
   fail=1
   group_fail=1
 fi
-if ! printf '%s' "$construction_flat" | grep -qF -- 'Its construction, arm and workload definitions, commands, limits, and pending canonical pre-optimization reference baseline are in **Focused client performance harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`.'; then
+if ! printf '%s' "$construction_flat" | grep -qF -- 'Its construction, arm and workload definitions, commands, limits, and recorded reference-instance baseline coverage are in **Focused client performance harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`.'; then
   printf 'FAIL focused-client-context: Construction focused client pointer or shape contract missing\n' >&2
   fail=1
   group_fail=1
 fi
-if ! printf '%s' "$construction_flat" | grep -qF -- 'No measured values are asserted and no reference-instance rows are recorded yet.'; then
-  printf 'FAIL focused-client-context: Construction no-rows statement missing\n' >&2
+if ! printf '%s' "$construction_flat" | grep -qF -- 'No measured values are asserted; the recorded reference-instance rows and partial-coverage limitation are under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.'; then
+  printf 'FAIL focused-client-context: Construction reference pointer statement missing\n' >&2
   fail=1
   group_fail=1
 fi
@@ -3615,9 +3644,9 @@ require_reference_focused_fact() {
     group_fail=1
   fi
 }
-require_reference_focused_fact rf-pending-baseline 'The focused client performance harness baseline is prepared but not yet recorded: no reference-instance rows exist yet.'
-require_reference_focused_fact rf-bounded-selection 'using the bounded selection of all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure'
-require_reference_focused_fact rf-remeasure 'For the focused client rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run replaces the pending baseline as the canonical client rows.'
+require_reference_focused_fact rf-pending-baseline 'The focused client performance harness baseline is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**'
+require_reference_focused_fact rf-bounded-selection 'The prepared bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure'
+require_reference_focused_fact rf-remeasure 'For the focused client rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run replaces these recorded rows as the canonical client rows.'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS focused-client-context: intro, Construction, Fairness, and Reference instance focused client prose present\n'
 fi
@@ -4939,6 +4968,7 @@ require_h2io_fact history-preserved 'All earlier sections above are preserved as
 require_h2io_fact owner-lane-actions 'owner-lane synchronous work performed in step in the compiled connection machine'
 require_h2io_fact owner-lane-actions-list '`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`, `publishStreamIO`, inline work consumption, and failure bookkeeping'
 require_h2io_fact direct-read-inline "direct-read inline connection loop, where \`.inline\` reads directly through \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its reader child and event channel"
+require_h2io_fact direct-read-historical-annotation 'historical at LeanIn v0.26.1; on the current code `.mailbox` keeps its compiled reader child on the owner lane feeding the connection event channel while `.inline` uses a Pinned-native owner-lane connection loop reading through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` with no fixed/eager reader child or event channel, and a non-fast inline streaming response'"'"'s pump runs as an owner-lane `BlockingPool.spawnBlockingDirect` continuation returning to the owner so the owner observes a peer reset during a live response'
 require_h2io_fact lazy-cursor 'lazy inline request-body cursor and copy reductions'
 require_h2io_fact lazy-bodyless 'bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
 require_h2io_fact lazy-head-index 'the consumption queue advances by a head index without array copies'
@@ -4946,6 +4976,8 @@ require_h2io_fact lazy-buffer-copies 'buffer append/drop avoid copies when the b
 require_h2io_fact stage-counters 'The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts.'
 require_h2io_fact stage-inline-zero 'Every inline request sample reports `spawns=0` and `channel=0`'
 require_h2io_fact stage-mailbox-spawns '`.mailbox` request sample reports `spawns>=1`'
+require_h2io_fact current-mailbox-counter '`spawns=4` and `channel=5` for a non-attested streaming response'
+require_h2io_fact current-trailer-refusal 'head-only nonempty-trailer pre-byte stream-local refusal'
 require_h2io_fact retained-blocking-pool "retained response path still sends every response body source through the route's blocking-pool hop"
 require_h2io_fact retained-commit-stop 'LeanIn `v0.26.1`'"'"'s foreign `commitStop` stop registration and carrier wake'
 require_h2io_fact retained-no-probe 'no public owner-origin await or restart-free handler probe exists at that pin'
@@ -5658,15 +5690,18 @@ if [ -z "$s4_section" ]; then
   group_fail=1
 else
   require_s4_fact s4-facts-harness orchestrator '`bench/scripts/run-client-scaling.sh` is the campaign orchestrator. It validates declared arms, protocols, workloads, sweeps, and options before any build or process start, starts one fresh `anchor-hyper` loopback peer per row, observes client/server CPU and connection counts, and emits fixed-order row families.'
-  require_s4_fact s4-facts-harness arms33 'Its default declaration has `33` arms: LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`, `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`, `hyper-h2-multi-t1/t2/t4/t8`.'
+  require_s4_fact s4-facts-harness arms35 'Its default declaration has `35` arms: LeanIn `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`; `std-standalone`; Node `node-h1`, `node-h2`, `node-h1-cluster-c1/c2/c4/c8`, `node-h2-cluster-c1/c2/c4/c8`; hyper `hyper-h1-single`, `hyper-h1-single-c2/c4/c8`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-single-c2/c4/c8`, `hyper-h2-multi-t1/t2/t4/t8`; loadgen `loadgen-anchor-h1`, `loadgen-anchor-h2`.'
   require_s4_fact s4-facts-harness workloads 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, and `backpressure`.'
-  require_s4_fact s4-facts-harness options 'Options are `--arm`/`--arms`, `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`, `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`, `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`, `--measure-seconds`, `--rounds`, `--server-cpus`, `--client-cpus`, `--out`, `--no-build`, `--native`/`--execution native|interpreted`, `--observe-interval-ms`, and `-h`/`--help`.'
-  require_s4_fact s4-facts-harness cscale-meta-keys '- `cscale-meta` has `53` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction caveat`.'
-  require_s4_fact s4-facts-harness cscale-keys '- `cscale` has `46` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row`; LeanIn HTTP/2 delegated backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `source_row`.'
+  require_s4_fact s4-facts-harness options 'Options are `--matrix default|matched`, `--arm`/`--arms`, `--protocol`/`--protocols`, `--workload`/`--workloads`, `--handshake cold|reuse`, `--workers`, `--processes`, `--tokio-workers`, `--connections`, `--max-connections`, `--m`, `--clients`, `--concurrency`, `--pending-limit`, `--warmup-seconds`, `--measure-seconds`, `--rounds`, `--server-cpus`, `--client-cpus`, `--out`, `--no-build`, `--native`/`--execution native|interpreted`, `--observe-interval-ms`, and `-h`/`--help`.'
+  require_s4_fact s4-facts-harness matrix-profile 'The `--matrix default|matched` option selects the matrix profile (default `default`); `matched` restricts to the 24 matched reference/ceiling arms (`lean-client-n1/n2/n4/n8`, `node-h1`, `node-h2`, `node-h1-cluster-c2/c4/c8`, `node-h2-cluster-c2/c4/c8`, `hyper-h1-single`, `hyper-h1-multi-t1/t2/t4/t8`, `hyper-h2-single`, `hyper-h2-multi-t1/t2/t4/t8`, `loadgen-anchor-h1`, `loadgen-anchor-h2`) and defaults to `bodyless` and concurrency `8`.'
+  require_s4_fact s4-facts-harness cscale-meta-keys '- `cscale-meta` has `56` keys in fixed order: `timestamp host kernel arch nproc nproc_all nproc_usable cpu_model cpu_governor lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS RAYON_NUM_THREADS TOKIO_WORKER_THREADS cpu_quota usable_cpu_disclosure ram_total_mb ram_available_mb node_version cargo_version rustc_version hyper_version tokio_version lean_version lean_commit git_head leanin_pin sc_tls_pin pinning server_cpus client_cpus load_before load_after warmup_seconds measure_seconds rounds arms workloads protocols execution observation_interval_ms out_dir connection_observation duplex_211 backpressure_construction cpu_quota_source matrix_profile matched_construction caveat`.'
+  require_s4_fact s4-facts-harness cscale-meta-semantics '`cpu_quota_source` is `none` when `cpu_quota=unavailable`; `matrix_profile` is `default|matched`; `matched_construction` is `none` for `default` and `concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling` for `matched`.'
+  require_s4_fact s4-facts-harness cscale-keys '- `cscale` has `57` keys in fixed order: `round arm client execution protocol workload runtime workers declared_workers processes clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns p50_agg p99_agg client_cpu_s server_cpu_s cpu_construction load_before load_after peer_port pinning declared_construction observed_connections_samples observed_connections_min observed_connections_median observed_connections_max observation_source observation_window duplex_211 backpressure_construction source_harness source_row total_wall_s window_cpu_s pre_window_cpu_s total_cpu_s client_process_model client_role server_construction server_cpu_construction match_class matched_against diagnostic_reason`; LeanIn HTTP/2 delegated backpressure rows append `backpressure_prefix_bytes=98304 backpressure_cancel=true` last after `diagnostic_reason`.'
   require_s4_fact s4-facts-harness cscale-child-keys '- `cscale-child` has `24` keys in fixed order: `round arm slot pid status connections max_connections m concurrency handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns observed_connections_samples observed_connections_min observed_connections_median observed_connections_max start_offset_ms`.'
+  require_s4_fact s4-facts-harness wrapper-prefix 'Node cluster wrapper rows keep the `46`-key `cscale` prefix (the 11 standardized tail keys omitted) and have their own parser; the harness rejects a wrapper row in its 57-key grammar and the wrapper rejects a harness row in its 46-key grammar.'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s4-facts-harness: harness orchestrator, 33 arms, workloads, options, and 53/46/24-key row families present\n'
+  printf 'PASS s4-facts-harness: harness orchestrator, 35 arms, workloads, options, matrix profile, and 56/57/46/24-key row families present\n'
 fi
 
 group_fail=0
@@ -5682,7 +5717,9 @@ else
   require_s4_fact s4-facts-driver handshake 'Handshake `cold` constructs a fresh `Standalone` per operation; `reuse` retains the arm'"'"'s configured client/pool across requests.'
   require_s4_fact s4-facts-driver workload-validation 'Workloads are `bodyless`, `small`, `upload`, `streaming`, `duplex` (H2), `subscription` (H2), and `handshake` (cold/reuse); responses are validated for status `200`, exact body bytes/chunks, and `Content-Length` when present; `upload` and `duplex` wrap a `BodySource` so `openReader`/`next` call counts and durations are recorded.'
   require_s4_fact s4-facts-driver duplex-211 'Duplex on `lean-client-n4`/`n8` is refused under the known HTTP/2 duplex receive-cancellation race (issue #211); stable arms are `lean-standalone`, `lean-client-n1`, `lean-client-n2`, and `lean-originpool`.'
-  require_s4_fact s4-facts-driver cpu-driver 'CPU is `driver-window` (`window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s` from `/proc/self/stat` utime+stime ticks, excluding Lean elaboration); optional `--metered` prints a diagnostic `cinv-meter` row.'
+  require_s4_fact s4-facts-driver cpu-driver 'The driver reports standardized timing fields: `window_cpu_s` is measured-window process CPU self ticks, `pre_window_cpu_s` is process CPU from process start through warmup, `total_cpu_s` is CPU at measure end, and `total_wall_s` is driver-entry-to-row wall, with `cpu_construction=client-window-self`.'
+  require_s4_fact s4-facts-driver histogram 'It uses a fixed 514-bucket bounded log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`; bucket 0 zero, 16 linear sub-buckets per octave over `[1, 2^32)`, fixed overflow bucket) and exposes normalized `cinv-timing` fields `total_wall_s`, `max_ns`, `sampler_kind`, `sampler_buckets`, `task_count`, and `lane_loops` appended after `source_next_ns` and before `server_cpu_s`, with lane loop counts summing to `task_count`.'
+  require_s4_fact s4-facts-driver profile-parity 'Pinned `profile` mode distributes the request quota across `plan.concurrency` loops per worker lane the same way timing mode does (profile concurrency parity) and records the same `task_count`/`lane_loops` fields.'
   require_s4_fact s4-facts-driver raw-files 'Direct raw files are `.row/.client.out/.client.err/.peer.out/.peer.err/.connections.samples` (`.row` is the normalized `cinv-timing` line and `.client.out` carries one `cinv-client` row), with no `.source.*`, `.children.row`, `.pidfile`, or `source/` directory.'
 fi
 if [ "$group_fail" -eq 0 ]; then
@@ -5696,7 +5733,7 @@ if [ -z "$s4_section" ]; then
   group_fail=1
 else
   require_s4_fact s4-facts-cache cache-path '**Native LeanIn scratch cache:** direct native rows use untracked `bench/results/client-scaling/native-build/leanin/`.'
-  require_s4_fact s4-facts-cache cache-scratch '`Main.lean` is a byte copy of `bench/scripts/client-scaling-leanin-driver.lean`; the harness generates a scratch `lakefile.lean` (`fixedToolchain := true`, path dependency `../../../../../packages/transport-leanin`, `lean_exe cscale_leanin_driver`, `moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]`) and `lake-manifest.json` (transport-leanin, http, sc_tls/leanin pins read from `packages/transport-leanin/lake-manifest.json`), copies `lean-toolchain`, and materializes `.lake/packages/leanin` and `.lake/packages/sc_tls` from the package `.lake/packages` directories verified against the manifest revisions.'
+  require_s4_fact s4-facts-cache cache-scratch '`Main.lean` is a byte copy of `bench/scripts/client-scaling-leanin-driver.lean`; the harness generates a scratch `lakefile.lean` (`fixedToolchain := true`, path dependency `../../../../../packages/transport-leanin`, `lean_exe cscale_leanin_driver`, `moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]`) and `lake-manifest.json` (transport-leanin, http, sc_tls/leanin pins read from `packages/transport-leanin/lake-manifest.json`, plus LeanIn'"'"'s inherited `«leanin-core»` entry when the pinned adapter manifest declares it: type `path`, inherited `true`, copy `false`, `manifestFile` `lake-manifest.json`, empty scope, and `configFile`/`dir` derived from the pinned adapter entry), copies `lean-toolchain`, and materializes `.lake/packages/leanin` and `.lake/packages/sc_tls` from the package `.lake/packages` directories verified against the manifest revisions (including the manifest-derived `leanin-core` package file in the copied `leanin` checkout when declared).'
   require_s4_fact s4-facts-cache cache-provenance 'It writes a 64-hex provenance fingerprint at `.lake/cscale-provenance` and builds `.lake/build/bin/cscale_leanin_driver`.'
   require_s4_fact s4-facts-cache cache-reuse 'A matching provenance and executable binary reuse the cache without `lake build`.'
   require_s4_fact s4-facts-cache cache-refusals 'With `--no-build`, direct native rows require matching provenance, an executable binary, and valid materialized dependencies, and otherwise refuse before `--out` creation or peer start with diagnostics including `native driver provenance does not match ... rerun without --no-build`, `native driver binary missing at`, and `missing materialized dependency` / `does not match manifest rev`.'
@@ -5721,9 +5758,13 @@ else
   require_s4_fact s4-facts-delegated cluster-raw 'Children start independently without a barrier; `start_offset_ms` records each child'"'"'s spawn offset. Raw files are `.row/.children.row/.source.out/.source.err/.peer.out/.peer.err/.pidfile`, with no `.connections.samples`.'
   require_s4_fact s4-facts-delegated hyper-rows '**Hyper rows** invoke `bench/anchor-hyper --role client` directly (`source_harness=anchor-hyper-client`). Single-runtime arms run `runtime=single` (`workers=1`) including explicit connection pools (`hyper-{h1,h2}-single-c2/c4/c8`); multi-runtime arms run `runtime=multi --tokio-workers N` for `N` in `{1,2,4,8}` with connections matched to thread count by default and `--connections` overriding the declaration.'
   require_s4_fact s4-facts-delegated anchor-observation 'Anchor rows observe established loopback TCP connections to the peer port from `/proc/net/tcp` and `/proc/net/tcp6` state `01` sampled every `50` ms during the client run with upper median.'
+  require_s4_fact s4-facts-delegated loadgen '**Loadgen ceiling rows:** `loadgen-anchor-h1` and `loadgen-anchor-h2` start the same `anchor-hyper` server peer and run `h2load` against it (`--h1 -c 1 -m 1` for H1, `-p h2c -m 8 -c 1` for H2); they are load-generator/anchor-server ceiling references (`client_role=loadgen-anchor-server-ceiling`, `match_class=ceiling-reference`, `diagnostic_reason=loadgen-ceiling`, `matched_against=server=anchor-hyper;workload=bodyless;protocol=<p>;connections=1;m=<m>`) and are distinct from the server-side h2load rows of `run-serving-matrix.sh`.'
+  require_s4_fact s4-facts-delegated loadgen-row 'Their rows carry `client=h2load`, `runtime=h2load`, `declared_construction=h2load-anchor-server-ceiling-h1|h2`, `source_harness=h2load`, `cpu_construction=loadgen-window-proc-tree`, `client_process_model=h2load-process`, one connection, `pending_limit=concurrency`, fixed concurrency/m `1/1` H1 and `8/8` H2, and a 21-key raw `cperf-client` `.row`.'
+  require_s4_fact s4-facts-delegated roles '**Construction, roles, and match classification:** every row carries `client_process_model` (`single-process-carrier-threads`, `single-process-client-facade`, `single-process-event-loop`, `multi-process-event-loops`, `single-process-current-thread-runtime`, `single-process-multi-thread-tokio-runtime`, or `h2load-process`), `client_role` (`client-vs-anchor` or `loadgen-anchor-server-ceiling`), `server_construction` built from the peer'"'"'s `serve-server` line (`anchor-hyper;runtime=<single|multi>;workers=<N>;declared_workers=<N|auto>;workload=<mode>;max_streams=<n>`), and `server_cpu_construction=peer-proc-tree-invocation`.'
+  require_s4_fact s4-facts-delegated classification '`match_class=matched-reference` identifies rows on the 22 matched-reference arms at `connections=workers`, `concurrency=8`, `m=1` for H1 or `m=8` for H2, `max_connections=default`, `workload=bodyless`, with server `anchor-hyper`; `match_class=ceiling-reference` identifies the loadgen ceiling rows; `match_class=diagnostic-only` rows carry `matched_against=none` and a reason (`connections-not-workers`, `concurrency-not-matched`, `m-not-matched`, `max-connections-not-default`, `arm-not-matched`, `non-distributed-client`, `cluster-c1-duplicate-single`, `single-runtime-connections-sweep`, `workload-not-bodyless`, or `handshake-cold`/`handshake-reuse`) and are never matched-reference evidence.'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, and observation facts present\n'
+  printf 'PASS s4-facts-delegated: delegated std timing/backpressure, Node cluster, hyper, loadgen, roles, classification, and observation facts present\n'
 fi
 
 group_fail=0
@@ -5736,10 +5777,14 @@ else
   require_s4_fact s4-facts-connections cluster-inodes 'Node cluster rows sample per-child `/proc/<pid>/fd` socket inodes in `node-cluster-client.mjs`.'
   require_s4_fact s4-facts-connections leanin-shared 'LeanIn worker threads share one process, so per-worker connection distribution is declared by per-worker construction and externally observed only at process/server total. No data-path relay is used.'
   require_s4_fact s4-facts-connections cold-ephemeral 'Cold-handshake rows create ephemeral per-operation connections, so observed max and median can exceed the persistent declared connection count; min/median samples are diluted by the wider peer-active window, while max matches declared connections on steady rows.'
-  require_s4_fact s4-facts-connections cpu-construction '`client_cpu_s` is `driver-window` in-window self CPU for direct LeanIn and delegated std timing rows and process-tree client CPU (`cpu_construction=proc-tree`) for anchor and backpressure rows; `server_cpu_s` is the peer process-tree CPU.'
+  require_s4_fact s4-facts-connections cpu-construction '`client_cpu_s` equals `window_cpu_s` on every row and is the measured-window process CPU; `pre_window_cpu_s` is process CPU from process start through warmup, `total_cpu_s` is at measure end, and `total_wall_s` is driver entry to row.'
+  require_s4_fact s4-facts-connections cpu-construction-values '`cpu_construction` is `client-window-self` (direct LeanIn, delegated std timing and perf non-backpressure, and single-process anchor/backpressure client window CPU), `client-window-child-sum` (Node cluster child window sum, with aggregate `total_wall_s` the maximum child total wall), `loadgen-window-proc-tree` (h2load measured-invocation proc-tree CPU), or `std-invocation-proc-tree` (delegated std backpressure external proc-tree CPU).'
+  require_s4_fact s4-facts-connections server-cpu '`server_cpu_s` is the peer process-tree from before client start through the row (`server_cpu_construction=peer-proc-tree-invocation`); Node and hyper anchors emit `window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s` through the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client` stdout row is unchanged.'
+  require_s4_fact s4-facts-connections quota '`cpu_quota=unavailable` is accepted as an explicit token with `cpu_quota_source=none` when no readable cgroup quota source exists, and `usable_cpu_disclosure` carries the same token.'
+  require_s4_fact s4-facts-connections completed-225 '`completed=0` is rejected (strict `completed>0` retained); the earlier `completed=0` observation under issue #225 was caused by warmup in-flight work consuming the measured window and is fixed by separate warmup and measure phases.'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s4-facts-connections: declared-versus-observed connections, sampling, relay, cold-handshake, and CPU construction facts present\n'
+  printf 'PASS s4-facts-connections: declared-versus-observed connections, sampling, relay, cold-handshake, standardized metrics, quota, and #225 facts present\n'
 fi
 
 s4_expected_campaign_commands="$(
@@ -8390,7 +8435,7 @@ S3_FACTS
 
 s3_old_fact_needles() {
   cat <<'S3_OLD_FACTS'
-intro-old-pin@@@The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`.
+intro-old-pin@@@The current LeanIn pin is `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`.
 intro-old-final@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
 intro-final-rerun@@@final re-run
 intro-history@@@history
@@ -8950,7 +8995,7 @@ s3_emit_clean_fixture() {
   cat <<'S3_CLEAN_INTRO'
 # H1 verification fixture
 
-The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
+The current LeanIn pin is `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
 S3_CLEAN_INTRO
   printf '%s\n\n' "$s3_intro_pointer"
   cat <<'S3_CLEAN_SECTIONS'
@@ -9175,12 +9220,29 @@ fi
 # --- Recorded LeanIn v0.28.1 pin adoption and runtime verification ---
 nv_heading='## Recorded LeanIn v0.28.1 pin adoption and runtime verification'
 nv_prev_heading='## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)'
+nv_matched_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+nv_current_heading='## Recorded LeanIn v0.29.0 pin adoption and runtime verification'
+nv_latest_heading='## Recorded LeanIn v0.29.1 pin adoption and runtime verification'
+nv_latest2_heading='## Recorded LeanIn v0.29.2 pin adoption and runtime verification'
+nv_latest3_heading='## Recorded LeanIn v0.29.3 pin adoption and runtime verification'
 nv_hist_heading='## Historical benchmark naming'
 nv_repro_heading='## Reproducing'
-nv_open_pin='The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`.'
+nv_open_pin='The current LeanIn pin is `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`.'
 nv_open_sctls='The current `sc_tls` pin is `v0.8.0`'
-nv_open_pointer='**Recorded LeanIn v0.28.1 pin adoption and runtime verification**'
+nv_open_pointer='**Recorded LeanIn v0.34.0 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c298='**Recorded LeanIn v0.30.0 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c297='**Recorded LeanIn v0.29.3 pin adoption and runtime verification**'
+nv_open_preserved_pointer='**Recorded LeanIn v0.28.1 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c29='**Recorded LeanIn v0.29.0 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c295='**Recorded LeanIn v0.29.1 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c296='**Recorded LeanIn v0.29.2 pin adoption and runtime verification**'
 nv_stale_open_pin='The current LeanIn pin is `v0.26.1`'
+nv_stale_open_pin_v028='The current LeanIn pin is `v0.28.1`'
+nv_stale_open_pin_v029='The current LeanIn pin is `v0.29.0`'
+nv_stale_open_pin_v0291='The current LeanIn pin is `v0.29.1`'
+nv_stale_open_pin_v0292='The current LeanIn pin is `v0.29.2`'
+nv_stale_open_pin_v0293='The current LeanIn pin is `v0.29.3`'
+nv_stale_open_pin_v030='The current LeanIn pin is `v0.30.0`'
 nv_stale_measured_state='Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`'
 nv_stale_at_measured_state='at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`'
 
@@ -9245,7 +9307,7 @@ nv_check_opening() {
   local path="$1" flat bad=0
   flat="$(nv_opening_flat "$path")"
   if [[ $flat != *"$nv_open_pin"* ]]; then
-    printf 'FAIL opening-nv: current LeanIn v0.28.1 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: current LeanIn v0.34.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat != *"$nv_open_sctls"* ]]; then
@@ -9253,11 +9315,35 @@ nv_check_opening() {
     bad=1
   fi
   if [[ $flat != *"$nv_open_pointer"* ]]; then
-    printf 'FAIL opening-nv: pointer to the recorded v0.28.1 pin adoption section missing from PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: pointer to the recorded v0.34.0 pin adoption section missing from PERFORMANCE opening\n' >&2
     bad=1
   fi
-  if [[ $flat == *"$nv_stale_open_pin"* ]]; then
-    printf 'FAIL opening-nv: stale current LeanIn v0.26.1 pin statement remains in PERFORMANCE opening\n' >&2
+  if [[ $flat != *"$nv_open_preserved_pointer_c298"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.30.0 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer_c296"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.29.2 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer_c297"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.29.3 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer_c295"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.29.1 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer_c29"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.29.0 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.28.1 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat == *"$nv_stale_open_pin"* ]] || [[ $flat == *"$nv_stale_open_pin_v028"* ]] || [[ $flat == *"$nv_stale_open_pin_v029"* ]] || [[ $flat == *"$nv_stale_open_pin_v0291"* ]] || [[ $flat == *"$nv_stale_open_pin_v0292"* ]] || [[ $flat == *"$nv_stale_open_pin_v0293"* ]] || [[ $flat == *"$nv_stale_open_pin_v030"* ]]; then
+    printf 'FAIL opening-nv: stale current LeanIn pin statement remains in PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat == *"$nv_stale_at_measured_state"* ]]; then
@@ -9268,7 +9354,7 @@ nv_check_opening() {
 }
 
 nv_check_headings() {
-  local path="$1" bad=0 count prev_line new_line hist_line repro_line
+  local path="$1" bad=0 count prev_line new_line matched_line current_line latest_line latest2_line hist_line repro_line
   count="$(grep -cxF -- "$nv_heading" "$path" || true)"
   if [ "${count:-0}" -ne 1 ]; then
     printf 'FAIL headings-nv: recorded v0.28.1 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
@@ -9276,14 +9362,18 @@ nv_check_headings() {
   fi
   prev_line="$(awk -v h="$nv_prev_heading" '$0 == h {print NR; exit}' "$path")"
   new_line="$(awk -v h="$nv_heading" '$0 == h {print NR; exit}' "$path")"
+  matched_line="$(awk -v h="$nv_matched_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$nv_current_heading" '$0 == h {print NR; exit}' "$path")"
+  latest_line="$(awk -v h="$nv_latest_heading" '$0 == h {print NR; exit}' "$path")"
+  latest2_line="$(awk -v h="$nv_latest2_heading" '$0 == h {print NR; exit}' "$path")"
   hist_line="$(awk -v h="$nv_hist_heading" '$0 == h {print NR; exit}' "$path")"
   repro_line="$(awk -v h="$nv_repro_heading" '$0 == h {print NR; exit}' "$path")"
-  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
-    printf 'FAIL headings-nv: required headings missing for line order (final verification, v0.28.1 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$matched_line" ] || [ -z "$current_line" ] || [ -z "$latest_line" ] || [ -z "$latest2_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-nv: required headings missing for line order (final verification, v0.28.1 pin adoption, matched-worker matrix, v0.29.0 pin adoption, v0.29.1 pin adoption, v0.29.2 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
     bad=1
-  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
-    printf 'FAIL headings-nv: heading line order invalid (final verification %s, v0.28.1 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
-      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$matched_line" ] && [ "$matched_line" -lt "$current_line" ] && [ "$current_line" -lt "$latest_line" ] && [ "$latest_line" -lt "$latest2_line" ] && [ "$latest2_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-nv: heading line order invalid (final verification %s, v0.28.1 pin adoption %s, matched-worker %s, v0.29.0 pin adoption %s, v0.29.1 pin adoption %s, v0.29.2 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$matched_line" "$current_line" "$latest_line" "$latest2_line" "$hist_line" "$repro_line" >&2
     bad=1
   fi
   if [ -z "$(nv_section "$path")" ]; then
@@ -9374,8 +9464,1598 @@ nv_check_guards() {
   return "$bad"
 }
 
+# --- Recorded LeanIn v0.29.0 pin adoption and runtime verification ---
+c29_heading="$nv_current_heading"
+c29_prev_heading="$nv_matched_heading"
+c29_hist_heading="$nv_hist_heading"
+c29_repro_heading="$nv_repro_heading"
+c29_stale_pin='LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`'
+c29_section() {
+  awk -v h="$c29_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c29_flat_section() {
+  c29_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c29_fact_needles() {
+  cat <<'C29_FACTS'
+measured-state@@@Measured production and bench code state is `d1aa05eeeca52703b79792daaf3b930afcec08ab` (production and bench code final)
+measured-composition@@@base `7f6cefb02c9b9ea7777abb971341494657969195` plus commits `3a7e97e0b344d387a2604f463301e3cbfccc038d`
+measured-composition-src@@@`0e2a5a314a52ac32032ddb4f6d537a20c3f1e1a1`
+measured-composition-bench@@@`d1aa05eeeca52703b79792daaf3b930afcec08ab`
+docs-state@@@documentation is recorded on top of that code state
+leanin-pin@@@LeanIn `v0.29.0` at commit `494592a7937e45527a676d200f78b5e298e671c5`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+six-declarations@@@Six lakefiles declare LeanIn directly at `v0.29.0`
+bench-lakefile@@@`bench/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+six-manifests@@@The six LeanIn-bearing manifests
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+materialized-head@@@materialized LeanIn checkout reads back HEAD `494592a7937e45527a676d200f78b5e298e671c5` and exact tag `v0.29.0`
+upstream-sc-tls@@@declares no `sc_tls` requirement
+loader@@@`libleanin_LeanIn.so`
+issue-285@@@#285
+issue-291@@@#291
+issue-290@@@#290
+issue-292@@@#292
+issue-293@@@#293
+issue-294@@@#294
+carried-286-287@@@carried #286/#287
+deferred-278@@@#278 is deferred
+no-adaptation@@@no downstream production Lean source adaptation is needed
+no-new-feature@@@no new HTTP feature is adopted
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+host-nproc@@@`nproc=32`
+host-load@@@`3.58 4.09 3.90`
+scope-actual@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+bench-build@@@411 jobs
+stress-command@@@bash stress.sh <binary> 2 10 1 1
+eof-command@@@bash test_idle_eof2.sh
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+stress-counts@@@105104, 98963, 99585, 98393, 99256, 103863, 97400, 101801, 98020 and 94307 (996692 succeeded requests total)
+eof-iterations@@@4 iterations
+eof-workers@@@workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+eof-no-hang@@@no hang or core
+full-gate-build@@@root build 51 jobs
+full-gate-checks@@@eight `tests/*/Check.lean` checks all assertions passed with 1924 PASS lines
+full-gate-suite-build@@@`tests/suite` build 443 jobs
+full-gate-suite@@@199 suite PASS rows
+full-gate-result@@@total PASS=2123 FAIL=0 GAP=0
+import-closure-result@@@Root Http import closure: exit 0 with 6 PASS
+import-closure-modules@@@49 discovered modules resolved
+import-closure-746@@@746-module transitive closure contains no LeanIn or Std.Async module
+import-closure-h2@@@2113 `Http.H2`-family declarations reference no forbidden effects
+contracts-result@@@Focused contracts all exited 0 (21 executables)
+contracts-http-server@@@h1-route-fastpath (1119 PASS)
+contracts-transport@@@OutboundPinnedRecv
+contracts-suite@@@spawnshelltrace
+contracts-websocket@@@SocketStreamRecv (29 PASS)
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@Historical v0.28.1 and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+C29_FACTS
+}
+
+c29_command_needles() {
+  cat <<'C29_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+C29_COMMANDS
+}
+
+c29_check_headings() {
+  local path="$1" bad=0 count prev_line current_line hist_line repro_line
+  count="$(grep -cxF -- "$c29_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c29: recorded v0.29.0 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c29_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c29_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c29_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c29_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c29: required headings missing for line order (matched-worker matrix, v0.29.0 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c29: heading line order invalid (matched-worker %s, v0.29.0 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c29_section "$path")" ]; then
+    printf 'FAIL headings-c29: recorded v0.29.0 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c29_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c29_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c29: recorded v0.29.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c29: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c29_fact_needles)"
+  if [[ $flat == *"$c29_stale_pin"* ]]; then
+    printf 'FAIL facts-c29: stale v0.28.1 pin sentence remains in v0.29.0 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c29_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c29_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c29: recorded v0.29.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c29: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c29_command_needles)"
+  return "$bad"
+}
+
+c29_guard_process_vocab() {
+  c29_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c29_guard_local_path() {
+  c29_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c29_guard_escape() {
+  c29_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c29_guard_tmp_path() {
+  c29_section "$1" | grep -qF -- '/tmp/'
+}
+c29_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c29_section "$path")" ]; then
+    printf 'FAIL guards-c29: recorded v0.29.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c29_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c29: process or plan vocabulary in recorded v0.29.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c29_guard_local_path "$path"; then
+    printf 'FAIL guards-c29: machine-local or scratch path in recorded v0.29.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c29_guard_escape "$path"; then
+    printf 'FAIL guards-c29: escape artifact in recorded v0.29.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c29_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c29: /tmp/ literal in recorded v0.29.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Recorded LeanIn v0.29.1 pin adoption and runtime verification ---
+c295_heading="$nv_latest_heading"
+c295_prev_heading="$c29_heading"
+c295_hist_heading="$nv_hist_heading"
+c295_repro_heading="$nv_repro_heading"
+c295_stale_pin='LeanIn `v0.29.0` at commit `494592a7937e45527a676d200f78b5e298e671c5`'
+c295_section() {
+  awk -v h="$c295_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c295_flat_section() {
+  c295_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c295_fact_needles() {
+  cat <<'C295_FACTS'
+measured-state@@@Measured production and bench code state is `d959c089eb7eeed36c07e10958facf0579a3b2c6` (production and bench code final)
+measured-composition-base@@@base `956c3f966fabea490f395e66dadb46ac9d89cae1`
+measured-composition-pin@@@`8990e09bf0cd55e0633835c80a3fa8b2caa3e917` (pin declarations and manifests)
+measured-composition-src@@@`d959c089eb7eeed36c07e10958facf0579a3b2c6` (comment-only current-pin source updates)
+docs-state@@@documentation is recorded on top of that code state
+leanin-pin@@@LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`
+release-merge@@@merge PR #296
+release-commit@@@release commit `8487eea6a250cfb33ba32fc61457a80546fdc71d`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged
+six-declarations@@@Six lakefiles declare LeanIn directly at `v0.29.1`
+bench-lakefile@@@`bench/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+six-manifests@@@The six LeanIn-bearing manifests
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+materialized-head@@@materialized LeanIn checkout in all six packages reads back HEAD `1141cf43eb44188f6f35176e4cd71dced090b129` and exact tag `v0.29.1`
+upstream-net@@@`LeanIn/Runtime/Net.lean`
+upstream-net-symbols@@@`eagerSendGateOpen`, `chunksAfterPrefix` and `ownerLaneRefusalError` feed `sendOnDeliverRoute`, `sendAllOnDeliverRoute`, `send` and `sendAll`
+upstream-io@@@`LeanIn/Runtime/Io.lean`
+upstream-io-symbols@@@`OwnerWriteOutcome`, `OwnerWritePlan`, `ownerWriteOutcomeOf`, `ownerWritePlan`
+upstream-io-externs@@@`np_ctx_owner_try_write`/`np_ctx_owner_try_writev` externs
+upstream-netuv@@@`c/netuv.c`
+upstream-guard@@@`write_guard` with `conn_write_order_kind`, `conn_write_claim`, `np_ctx_owner_try_write` and `np_ctx_owner_try_writev`
+upstream-queue@@@queued write, writev, shutdown, close and rehome paths share the same pending guard
+upstream-docs-release@@@`docs/releases/0.29.1.md`
+upstream-docs-pinned@@@`docs/pinned-conn.md` (direct pinned sends and limits)
+upstream-docs-interface@@@`docs/interface.md` (direct pinned sends)
+upstream-tests-md@@@`tests/pinned-owner-lane-contract.md` (OWN9/OWN10)
+upstream-tests-sh@@@`tests/pinned-owner-lane-contract.sh`
+upstream-tests-files@@@`tests/pinned-owner-lane/OWN9-caller.lean`, `OWN9-measure.lean`, `OWN10-caller.lean`
+upstream-perf@@@`docs/PERFORMANCE.md` P295.1-P295.6
+lockfree@@@one synchronous owner-thread borrowed `uv_try_write`/`uv_try_writev` settles inline with the existing typed outcome and no per-send `Std.Mutex`/`Std.Condvar`, `Task.Join`, stop/raw/direct registry, `Leaf.watchCancel`, `sub_lock`/wake/`uv_async_send`/wake-all, or payload copy or malloc
+write-guard@@@fixed per-connection native atomic write-order guard covers write, writev, shutdown, close and rehome ordering
+fallback@@@Decline, `EAGAIN`, partial-prefix exact remainder (never resent), close, stop and cancel preserve the existing fallback engine unchanged
+empty-foreign@@@Empty input is a no-op after the owner-lane refusal; a foreign lane is refused before socket work; explicit close reports `.io`, owner stop `.closed`, and context cancel `.cancelled`
+callgrind-zero@@@zero forbidden increments per send in the fast modes except the bounded `-1 <= pthread_mutex_lock/unlock setup-floor increment <= 1` band
+callgrind-arcs@@@fast export and `uv_try_write` +1000, and zero fast-export to forbidden arcs
+callgrind-control@@@fallback-control affirmative control shows the detector symbols non-zero on the non-fast path
+walltime@@@wall-time campaign is inconclusive: no throughput ratio or threshold claim is made
+own9-own10@@@Upstream OWN9 and OWN10 selectors ran green at `v0.29.1` in a clean LeanIn checkout (exit 0, one validated record line each)
+downstream-none@@@no executable direct `sendOnDeliverRoute`/`sendAllOnDeliverRoute` call sites exist downstream
+downstream-server@@@`packages/http-server-leanin/HttpServerLeanin/Server.lean` (lines 1174, 1558, 1577-1581, 1594, 1687-1695 and others)
+downstream-upgrade@@@`packages/http-server-leanin/HttpServerLeanin/Upgrade.lean:70`
+downstream-h2conn@@@`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:284`
+downstream-outbound@@@`packages/transport-leanin/TransportLeanin/H2/Outbound.lean:518`
+downstream-async@@@`sendAsync`/`sendAllAsync` callers remain on the existing queued/machine-await path
+downstream-nochange@@@No production source behavior changes, no HTTP route is adopted, and the H1P/H2A branches are untouched
+residual-scope@@@the eager path covers only open/no-pending/owner-lane/live-route/context-cancel-unset/native-guard-admitted sends
+residual-async@@@`sendAsync`/`sendAllAsync` are not on the eager path
+residual-fallback@@@the fallback machinery is retained for decline, `EAGAIN`, partial-prefix remainder, close, stop and cancel
+residual-nonrecall@@@accepted native bytes or prefix are non-recallable, with no lossless-cancelable write
+residual-remainder@@@a partial remainder is exact and never resent
+residual-proof@@@no general zero-copy, async-borrow or weak-memory proof
+residual-own10@@@OWN10 assumes the 16 MiB parked-payload bound
+residual-unreachable@@@the absent-lane and non-admitted ready-close start states are unreachable at the public pinned boundary
+residual-wall@@@wall time is inconclusive
+residual-cw7@@@upstream release notes record pre-existing CW7/RR8 documentation fixture failures unchanged at base and final (outside this patch)
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+host-nproc@@@`nproc=32`
+host-load@@@`4.63 3.81 2.94`
+scope-actual@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.22.3`
+h2load-version@@@h2load `nghttp2/1.70.0`
+bench-build@@@411 jobs
+stress-command@@@bash stress.sh <binary> 2 10 1 1
+eof-command@@@bash test_idle_eof2.sh
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+stress-counts@@@103774, 103895, 104829, 101712, 99810, 105834, 105365, 105545, 106832 and 104236 (1041832 succeeded requests total)
+eof-iterations@@@4 iterations
+eof-workers@@@workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+eof-no-hang@@@no hang or core
+full-gate-build@@@root build 51 jobs
+full-gate-checks@@@eight `tests/*/Check.lean` checks all assertions passed with 1924 PASS lines
+full-gate-suite-build@@@`tests/suite` build 443 jobs
+full-gate-suite@@@199 suite PASS rows
+full-gate-result@@@total PASS=2123 FAIL=0 GAP=0
+import-closure-result@@@Root Http import closure: exit 0 with 6 PASS
+import-closure-modules@@@49 discovered modules resolved
+import-closure-746@@@746-module transitive closure contains no LeanIn or Std.Async module
+import-closure-h2@@@2113 `Http.H2`-family declarations reference no forbidden effects
+contracts-http-server@@@h1-fastpath-adoption (137 PASS), h1-route-fastpath (1119 PASS) and h2-pinned-raw-op (152 PASS)
+contracts-nested@@@mailbox-lanehandoff (4 PASS), server-pinned-recv (5 PASS) and h2-pinned-recv (2 PASS)
+contracts-transport@@@OutboundPinnedRecv, OutboundMailbox, H2OutboundLaneHandoff, H2OutboundLaneRelease, OwnerAffinity, ConnectWakeKey, ConnectPlacement and H2OutboundSession (78 PASS total)
+contracts-suite@@@spawnshelltrace, pumptrace, servershelltrace, h1trace and h2trace (25 PASS total)
+contracts-websocket@@@SocketParkedClose and SocketStreamRecv (36 PASS total)
+upstream-build@@@`lake build controls` built 163 jobs
+upstream-selectors@@@`bash tests/pinned-owner-lane-contract.sh OWN9` exited 0 and `bash tests/pinned-owner-lane-contract.sh OWN10` exited 0, each printing one validated record line
+shape-contracts@@@Shape contracts on the final bytes exited 0 with 572 PASS lines total: performance-doc-shape (336 PASS), route-matrix-shape (33 PASS), agents-inventory (156 PASS) and h1-verification-shape (47 PASS).
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@Historical v0.29.0 and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+C295_FACTS
+}
+
+c295_command_needles() {
+  cat <<'C295_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+lake build controls
+bash tests/pinned-owner-lane-contract.sh OWN9
+bash tests/pinned-owner-lane-contract.sh OWN10
+C295_COMMANDS
+}
+
+c295_check_headings() {
+  local path="$1" bad=0 count prev_line current_line hist_line repro_line
+  count="$(grep -cxF -- "$c295_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c295: recorded v0.29.1 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c295_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c295_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c295_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c295_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c295: required headings missing for line order (v0.29.0 pin adoption, v0.29.1 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c295: heading line order invalid (v0.29.0 pin adoption %s, v0.29.1 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c295_section "$path")" ]; then
+    printf 'FAIL headings-c295: recorded v0.29.1 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c295_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c295_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c295: recorded v0.29.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c295: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c295_fact_needles)"
+  if [[ $flat == *"$c295_stale_pin"* ]]; then
+    printf 'FAIL facts-c295: stale v0.29.0 pin sentence remains in v0.29.1 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c295_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c295_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c295: recorded v0.29.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c295: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c295_command_needles)"
+  return "$bad"
+}
+
+c295_guard_process_vocab() {
+  c295_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c295_guard_local_path() {
+  c295_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c295_guard_escape() {
+  c295_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c295_guard_tmp_path() {
+  c295_section "$1" | grep -qF -- '/tmp/'
+}
+c295_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c295_section "$path")" ]; then
+    printf 'FAIL guards-c295: recorded v0.29.1 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c295_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c295: process or plan vocabulary in recorded v0.29.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c295_guard_local_path "$path"; then
+    printf 'FAIL guards-c295: machine-local or scratch path in recorded v0.29.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c295_guard_escape "$path"; then
+    printf 'FAIL guards-c295: escape artifact in recorded v0.29.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c295_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c295: /tmp/ literal in recorded v0.29.1 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Recorded LeanIn v0.29.2 pin adoption and runtime verification ---
+c296_heading="$nv_latest2_heading"
+c296_prev_heading="$c295_heading"
+c296_hist_heading="$nv_hist_heading"
+c296_repro_heading="$nv_repro_heading"
+c296_stale_pin='LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`'
+c296_section() {
+  awk -v h="$c296_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c296_flat_section() {
+  c296_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c296_fact_needles() {
+  cat <<'C296_FACTS'
+measured-state@@@Measured production and bench code state is `2d5d7afa3186e1102e07d3473e5f3d7d1c4648c7` (production and bench code final)
+measured-composition-base@@@base `c8fb6cc61bb991c6da0b6696e02eafcfaf09376b`
+measured-composition-pin@@@`9e4f2163788b46566fe3507f79475899a0f536e2` (pin declarations and manifests)
+measured-composition-src@@@`2d5d7afa3186e1102e07d3473e5f3d7d1c4648c7` (comment-only current-pin source updates)
+docs-state@@@documentation is recorded on top of that code state
+leanin-pin@@@LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`
+tag-merge@@@tag `v0.29.2`, merge PR #299
+release-ref@@@release ref `origin/release/0.29.2` at commit `af4672c06f66fd9799eefcd61fd5486d87a5c8e7`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged
+six-declarations@@@Six lakefiles declare LeanIn directly at `v0.29.2`
+bench-lakefile@@@`bench/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+six-manifests@@@The six LeanIn-bearing manifests
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+materialized-head@@@materialized LeanIn checkout in all six packages reads back HEAD `f9f2456d9c563628c08cf2b2bd275c703e232d55` and exact tag `v0.29.2`
+receive-five@@@five receive surfaces are `recvOnDeliverRoute` (lines 3208-3211), `recv?` (lines 1978-2010), `recvWithPinned` (lines 2518-2523), `recvWith?` (lines 2480-2485) and `recvAsync` (from line 2582)
+receive-helpers@@@`controlledRecv` (lines 2435-2448) dispatches a no-controls owner-lane
+fast-controlled@@@`fastControlledRecv` (lines 2084-2161)
+general-controlled@@@`generalControlledRecv` (line 2207)
+upstream-io-externs@@@`npCtxOwnerRead`/`npCtxOwnerReadTake` (`np_ctx_owner_read`/`np_ctx_owner_read_take`) are at lines 738-742
+upstream-ticket@@@the ticket contract and source `npTicketNext`/`np_ticket_next` and `freshTicket` at lines 4096-4118
+upstream-owner-done@@@`ownerReadDone` and event 29 dispatch at lines 4612-4635 and 5497
+upstream-route-open@@@`ownerReadRouteOpen` at lines 9314-9318
+upstream-recvraw@@@`Io.recvRaw` owner-read admission at lines 9387-9397
+upstream-withdrawable@@@`Io.recvWithdrawable` owner-read admission with exact-ticket withdrawal at lines 9401-9430
+netuv-event@@@`EV_OWNER_READ` (lines 182-184)
+netuv-guard@@@`read_guard` (lines 312-316)
+netuv-entry@@@`owner_read_entry_t` with its tiny atomic spin lock (lines 555-571)
+netuv-ticket@@@lock-free ticket source `np_ticket_next` is at lines 1043-1055
+netuv-mirror@@@owner-read array and live mirror are at lines 1118-1119
+netuv-sublock@@@`sub_lock` is at line 1161 with its park/wake/application uses at lines 1191-1195 and 1248-1257
+netuv-owner-read@@@`np_ctx_owner_read` is at lines 7012-7081 and `np_ctx_owner_read_take` at lines 7087-7112
+release-doc@@@`docs/releases/0.29.2.md`
+pinned-doc@@@`docs/pinned-conn.md` lines 216-222
+p297-doc@@@`docs/PERFORMANCE.md` P297.1-P297.5 lines 6666-6778
+own12-md@@@OWN12 lines 1696-1869
+own8-md@@@OWN8 lines 1871-1950
+own11-md@@@OWN11 lines 1952-2056
+own9-10-md@@@retained OWN9/OWN10 lines 1449-1694
+contracts-files@@@`tests/pinned-owner-lane-contract.sh`, `tests/pinned-owner-lane/OWN12-caller.lean` and `tests/pinned-owner-lane/OWN9-measure.lean`
+eager-removed@@@per-read `carrierLoops` lookup, raw/direct registry registration and withdrawal
+ticket-lock-removed@@@the per-read Lean ticket lock (zero `lean_io_basemutex_lock`/`unlock` increments on the fast mode) and per-loop table/poll mutex work are removed
+owner-probes@@@OWN12 probes assert `np_ctx_owner_read=1`, `np_ctx_owner_read_take=1` and `np_uv_ctx_take_t=1`
+p297-fast@@@P297 records on `recv-fast` N=0 to 1000 increments of +1000 for `np_ctx_owner_read`, `np_ctx_owner_read_take` and `np_uv_ctx_take_t`
+p297-with-fast@@@on `recv-with-fast` N=0 to 200 +200 for `np_ctx_owner_read`/`np_ctx_owner_read_take`
+sub-lock-plus2@@@+2 `uv_mutex_lock`/read (P297 `uv_mutex_lock` 6000 to 2000
+fallback-unchanged@@@The general/fallback path is unchanged for a decline
+fallback-probe@@@`recv-fallback` N=0 to 1 records one declined `np_ctx_owner_read`, zero owner take and positive general-path raw-registry increments
+no-api-change@@@There is no public API, signature, typed-outcome, awaitability-row or semantic change
+net-byte-identical@@@`LeanIn/Runtime/Net.lean` is byte-identical between `v0.29.1` and `v0.29.2`
+no-lossless@@@no lossless-cancelable receive promise
+callgrind-band@@@bounded `-1 <= lean_io_condvar_wait/notify_all setup-floor increment <= 1` band
+walltime@@@no wall time was measured and no threshold, ratio, throughput or cross-invocation claim is made
+residual-stop@@@stop registration `onStopItem`/`commitStopItemCore`
+residual-watch@@@`Leaf.watchCancel`/context-cancel observer
+residual-cancel@@@`Task.Cancel.new`
+residual-waits@@@`ProcessWaits.register`
+residual-pinned@@@pinned scheduling `pinnedTaken`
+residual-mailbox@@@mailbox basemutex 41.07/request and pthread 60.18/request costs
+residual-meter@@@`Sched.Executor.newMetered`/`Executor.fireMetered` per-fired-item basemutex lock
+residual-fast@@@owner-thread TLS admission and `direct_gate` atomics
+residual-spin@@@per-entry atomic spin bit (`owner_read_entry_t.lock`, `owner_read_lock`/`unlock`)
+residual-foreign@@@foreign withdrawal's existing context-registry lock (`ctx_acquire`)
+downstream-http@@@`packages/http-server-leanin/HttpServerLeanin/H2.lean` (`readDirectMachine` line 798, `readerLoopMachine` line 838)
+downstream-server@@@`HttpServerLeanin/Server.lean` (`recvWithMachine` line 179, `readHeadBufferedPinned` line 2920, `bufferBodyPinned` line 2979)
+downstream-h2conn@@@`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` (line 324)
+downstream-outbound@@@`packages/transport-leanin/TransportLeanin/H2/Outbound.lean` (line 557)
+downstream-benefit@@@benefit without source change when route controls are the default empty controls
+downstream-contracts@@@Contract sites in `packages/http-server-leanin/check/H2PinnedRawOpContract.lean`
+downstream-ws@@@WebSocket and transport carrier reads (`packages/websocket-leanin/WebSocketLeanin/Socket.lean`, `TransportLeanin/Exchange.lean` and `TransportLeanin/H2/Carrier.lean`)
+downstream-no-benefit@@@outside the five `PinnedConn` surfaces and byte-identical between `v0.29.1` and `v0.29.2`
+downstream-nochange@@@No production source behavior changes, no HTTP route is adopted, and the H1P/H2A branches are untouched
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+host-nproc@@@`nproc=32`
+host-load@@@`1.53 2.79 2.26`
+scope-actual@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+bench-build@@@411 jobs
+stress-command@@@bash stress.sh <binary> 2 10 1 1
+eof-command@@@bash test_idle_eof2.sh
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+stress-counts@@@108610, 109853, 110007, 106568, 104544, 109810, 108781, 104119, 107451 and 109133 (1078876 succeeded requests total)
+eof-iterations@@@4 iterations
+eof-workers@@@workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+eof-no-hang@@@no hang or core
+full-gate-build@@@root build 51 jobs
+full-gate-checks@@@eight `tests/*/Check.lean` checks all assertions passed with 1924 PASS lines
+full-gate-suite-build@@@`tests/suite` build 443 jobs
+full-gate-suite@@@199 suite PASS rows
+full-gate-result@@@total PASS=2123 FAIL=0 GAP=0
+import-closure-result@@@Root Http import closure: exit 0 with 6 PASS
+import-closure-modules@@@49 discovered modules resolved
+import-closure-746@@@746-module transitive closure contains no LeanIn or Std.Async module
+import-closure-h2@@@2113 `Http.H2`-family declarations reference no forbidden effects
+contracts-http-server@@@`http-server-leanin` contracts (1408 PASS total on the recorded run: h1-fastpath-adoption, h1-route-fastpath and h2-pinned-raw-op; the `recv?`/`recvAsync` owner-lane rows print one PASS per received piece, so a rerun printed 1406 with every assertion passed)
+contracts-nested@@@nested mailbox-lanehandoff, server-pinned-recv and h2-pinned-recv contracts (12 PASS total)
+contracts-transport@@@OutboundPinnedRecv, OutboundMailbox, H2OutboundLaneHandoff, H2OutboundLaneRelease, OwnerAffinity, ConnectWakeKey, ConnectPlacement and H2OutboundSession contracts (78 PASS total)
+contracts-suite@@@ten `tests/suite` trace contracts (tracepair, racetrace, sendtrace, pooltrace, wstrace, h1trace, h2trace, spawnshelltrace, pumptrace and servershelltrace; 39 PASS total)
+contracts-websocket@@@socket, receive, connect and close contracts (130 PASS total)
+upstream-build@@@`lake build controls` built 163 jobs
+upstream-selectors@@@`bash tests/pinned-owner-lane-contract.sh OWN8`, `OWN9`, `OWN10`, `OWN11` and `OWN12` each exited 0 and printed one validated record line, including the OWN12 eager-receive callgrind relations
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@Historical v0.29.1 and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+C296_FACTS
+}
+
+c296_command_needles() {
+  cat <<'C296_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+lake build controls
+bash tests/pinned-owner-lane-contract.sh OWN8
+bash tests/pinned-owner-lane-contract.sh OWN9
+bash tests/pinned-owner-lane-contract.sh OWN10
+bash tests/pinned-owner-lane-contract.sh OWN11
+bash tests/pinned-owner-lane-contract.sh OWN12
+C296_COMMANDS
+}
+
+c296_check_headings() {
+  local path="$1" bad=0 count prev_line hist_line repro_line
+  count="$(grep -cxF -- "$c296_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c296: recorded v0.29.2 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c296_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c296_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c296_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c296_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c296: required headings missing for line order (v0.29.1 pin adoption, v0.29.2 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c296: heading line order invalid (v0.29.1 pin adoption %s, v0.29.2 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c296_section "$path")" ]; then
+    printf 'FAIL headings-c296: recorded v0.29.2 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c296_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c296_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c296: recorded v0.29.2 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c296: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c296_fact_needles)"
+  if [[ $flat == *"$c296_stale_pin"* ]]; then
+    printf 'FAIL facts-c296: stale v0.29.1 pin sentence remains in v0.29.2 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c296_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c296_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c296: recorded v0.29.2 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c296: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c296_command_needles)"
+  return "$bad"
+}
+
+c296_guard_process_vocab() {
+  c296_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c296_guard_local_path() {
+  c296_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c296_guard_escape() {
+  c296_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c296_guard_tmp_path() {
+  c296_section "$1" | grep -qF -- '/tmp/'
+}
+c296_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c296_section "$path")" ]; then
+    printf 'FAIL guards-c296: recorded v0.29.2 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c296_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c296: process or plan vocabulary in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c296_guard_local_path "$path"; then
+    printf 'FAIL guards-c296: machine-local or scratch path in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c296_guard_escape "$path"; then
+    printf 'FAIL guards-c296: escape artifact in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c296_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c296: /tmp/ literal in recorded v0.29.2 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Recorded LeanIn v0.29.3 pin adoption and runtime verification ---
+c297_heading="$nv_latest3_heading"
+c297_prev_heading="$c296_heading"
+c297_hist_heading="$nv_hist_heading"
+c297_repro_heading="$nv_repro_heading"
+c297_stale_pin='LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`'
+c297_section() {
+  awk -v h="$c297_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c297_flat_section() {
+  c297_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c297_fact_needles() {
+  cat <<'C297_FACTS'
+measured-state@@@Measured production and bench code state is `c85d481c0db75199f5d39e400bd28704c2a4b532` (production and bench code final)
+measured-composition-base@@@base `79256447d94ae227fa2025b7c96dd6f364e1845e`
+measured-composition-pin@@@`b66dadcfb7a9ec0c7980485fb1fec1d352c5c983` (pin declarations and manifests)
+measured-composition-src@@@`c85d481c0db75199f5d39e400bd28704c2a4b532` (comment-only current-pin source updates)
+docs-state@@@documentation is recorded on top of that code state
+leanin-pin@@@LeanIn `v0.29.3` at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`
+tag-merge@@@tag `v0.29.3`, merge PR #301
+release-commit@@@release commit `8af4528`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged
+six-declarations@@@Six lakefiles declare LeanIn directly at `v0.29.3`
+bench-lakefile@@@`bench/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+six-manifests@@@The six LeanIn-bearing manifests
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+sctls-entries@@@Every `sc_tls` entry stays at `v0.8.0` and commit `766d720d0cc55416b634772b192f807265c2e6c2`
+materialized-head@@@materialized LeanIn checkout in all six packages reads back HEAD `e83aa820b12af55dc103430cdbb37ba3b8d097ae` and exact tag `v0.29.3`, clean
+receive-five@@@five receive surfaces are `recvOnDeliverRoute` (lines 3289-3299), `recv?` (lines 2020-2028), `recvWithPinned` (lines 2583-2588), `recvWith?` (lines 2541-2546) and `recvAsync` (lines 2654-2670)
+eager-gate@@@`eagerRecvGateOpen` (lines 1971-1978) checks route live, explicit close unset
+controlled-dispatch@@@`recv?`, `recvWithPinned` and `recvWith?` through `controlledRecv` (lines 2483-2503) and `recvAsync` and `recvOnDeliverRoute` attempt `Io.ownerBufferedRead` first
+fallback-dispatch@@@a decline or closed gate runs `fastControlledRecv` (line 2132) or the existing read path, while controls-present runs `generalControlledRecv` (line 2255)
+classify-lowering@@@`LeanIn/Async.lean` `classifyPinnedRecvOp` (lines 1183-1216)
+eager-plan@@@`PinnedConnEagerAwaitPlan` helpers (`LeanIn/Runtime/Net.lean` lines 3599-3606
+await-helpers@@@lines 3769-3789 `awaitEagerRecvWith?` and lines 3800-3815 `awaitEagerRecvAsync`
+await-fallback@@@otherwise run the existing `(PinnedConn.route c).awaitOp` fallback
+io-bridge@@@`OwnerBufferedRead` (lines 9316-9322), `np_ctx_owner_read_buffered` extern (lines 9330-9331), `OwnerBufferedReadPlan` (lines 9339-9341) and `ownerBufferedRead` (lines 9346-9349, declining direct views before the native call)
+io-retained@@@existing `npCtxOwnerRead`/`npCtxOwnerReadTake` externs (lines 738-742), `npTicketNext` (line 4107) and the `Io.recvRaw`/`Io.recvWithdrawable` owner-read admissions (lines 9410-9464) are retained
+netuv-buffered@@@new `np_ctx_owner_read_buffered` (lines 7119-7182)
+netuv-guard@@@declines without consuming on any guard failure
+netuv-tag@@@returns constructor 0 declined / 1 eof / 2 data
+release-doc@@@`docs/releases/0.29.3.md` lines 1-16
+pinned-doc@@@`docs/pinned-conn.md` lines 218, 220 and 222
+p300-doc@@@`docs/PERFORMANCE.md` P300 lines 6780-6880
+p300-slopes@@@`np_ctx_owner_read_buffered` `1/1000` and `np_ctx_owner_read`/`np_ctx_owner_read_take`/`np_uv_ctx_take_t` `0/0` on every eager mode
+own-contract-doc@@@OWN13 lines 1883-2104, OWN14 lines 2105-2195, OWN8 line 2196 and OWN11 line 2277
+evidence-files@@@`bench/results/callgrind-p300-df0a20b.txt` and `bench/results/campaign-p300-df0a20b.md`
+eager-buffered-result@@@already-buffered bytes or observed end of stream settle inline on the owner lane through `np_ctx_owner_read_buffered`
+removed-ops@@@with no per-request `OwnerStop` registration/commit, `Leaf.watchCancel`, `Task.Cancel.new`, `Task.Join`/pinned-lane item, `ProcessWaits.register`, pinned scheduling `pinnedTaken` or native read registration
+no-api-change@@@There is no public API, signature, awaitability-row, typed-outcome, stop or fallback-semantics change
+no-lossless@@@no lossless-cancelable receive promise, and no general weak-memory proof
+callgrind-only@@@callgrind gives deterministic symbol-count evidence only, with no wall-time, throughput, ratio or threshold claim
+residuals@@@Retained #298 residuals remain without local change
+residual-mailbox@@@mailbox/`Task.Join`/`Drain` costs and the metered executor `Sched.Executor.newMetered`/`Executor.fireMetered` per-fired-item lock
+residual-sublock@@@native `sub_lock` park/wake/application handshake (+2 `uv_mutex_lock`/read)
+residual-tls@@@owner-thread TLS admission and direct-gate atomics
+residual-spin@@@per-entry atomic spin bit (`owner_read_entry_t.lock`, `owner_read_lock`/`unlock`)
+residual-ticket@@@lock-free `np_ticket_next`
+residual-foreign@@@foreign withdrawal's existing context-registry lock (`ctx_acquire`)
+residual-wrapper@@@generic `Pinned.placeOn`/`route.run` wrapper floors
+residual-eof-fallback@@@first end of stream before the native end-of-stream flag is observed falls back to the existing typed path
+downstream-zero@@@direct `PinnedConn.recvWithPinned` has zero callers in tracked `packages/`, `Http/`, `tests/suite/` and `bench/` (documentation mentions only)
+downstream-http@@@`packages/http-server-leanin/HttpServerLeanin/H2.lean` (`readDirectMachine` line 798, `readerLoopMachine` line 838)
+downstream-server@@@`packages/http-server-leanin/HttpServerLeanin/Server.lean` (`recvWithMachine` line 179, `readHeadBufferedPinned` line 2920, `bufferBodyPinned` line 2979)
+downstream-client@@@`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` (line 375)
+downstream-outbound@@@`packages/transport-leanin/TransportLeanin/H2/Outbound.lean` (line 557)
+downstream-benefit@@@default empty route controls on a carried same-identity `PinnedConn` take the eager path without source change
+downstream-contracts@@@Contract sites in `packages/http-server-leanin/check/H2PinnedRawOpContract.lean` (`recvAsync` line 648, default `recvWith?` line 682, direct route steps lines 1044, 1092 and 1129)
+downstream-ws@@@WebSocket and transport carrier reads (`packages/websocket-leanin/WebSocketLeanin/Socket.lean`, `packages/transport-leanin/TransportLeanin/Exchange.lean` and `TransportLeanin/H2/Carrier.lean`)
+downstream-no-benefit@@@outside the five `PinnedConn` surfaces and unchanged between `v0.29.2` and `v0.29.3`
+downstream-nochange@@@No production source behavior changes and no HTTP route is adopted
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+host-nproc@@@`nproc=32`
+scope-actual@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+upstream-layout@@@in-tree `leanin-core` path dependency left the untracked `.lake/packages` directory absent
+pin-result@@@`PIN_OK six lakefiles, six manifests, sc_tls unchanged`
+bench-build@@@411 jobs
+stress-counts@@@94005, 95134, 92041, 99100, 82267, 89868, 89393, 87661, 95477 and 100223 (925169 succeeded requests total)
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+eof-iterations@@@4 iterations, workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration
+full-gate@@@root build 51 jobs; eight `tests/*/Check.lean` checks all assertions passed with 2039 PASS lines; `tests/suite` build 443 jobs; 199 suite PASS rows
+full-gate-result@@@total PASS=2238 FAIL=0 GAP=0
+import-closure@@@exit 0 with 6 PASS; 49 discovered modules resolved; 746-module transitive closure contains no LeanIn or Std.Async module; 2113 `Http.H2`-family declarations reference no forbidden effects
+contracts-http-server@@@`http-server-leanin` contracts (1407 PASS total
+contracts-nested@@@nested mailbox-lanehandoff, server-pinned-recv and h2-pinned-recv contracts (12 PASS total)
+contracts-transport@@@78 PASS total
+contracts-suite@@@39 PASS total
+contracts-websocket@@@445 PASS total
+upstream-build@@@`lake build controls` built 163 jobs
+own14-record@@@record:pinnedOwnerLane|case=OWN14|eagerModes=7|probeRecords=8|slopePairs=8|fallbackControls=1|helperPositive=1|ownerReadZero=1|forbiddenZero=1|wrapperFloorRecorded=1|done=1
+shape-result@@@the four shape scripts (`performance-doc-shape.sh`, `route-matrix-shape.sh`, `agents-inventory.sh`, `h1-verification-shape.sh`) exited 0 with 609 PASS and 0 FAIL
+shape-checks@@@recorded v0.29.3 section checks, stale `v0.29.2` current-pin controls and preserved historical rows
+treefmt-changed@@@`treefmt --ci` on the ten other changed paths exited 0 with 0 changed files
+treefmt-route-matrix@@@`bench/contracts/route-matrix-shape.sh` carries the same four pre-existing base `shfmt` findings as base with no new formatting finding
+treefmt-unrelated@@@Whole-tree `treefmt --ci` observes pre-existing base formatting findings in 26 unrelated tracked files, left untouched
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@Historical v0.29.2 and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving
+C297_FACTS
+}
+
+c297_command_needles() {
+  cat <<'C297_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+lake build controls
+bash tests/pinned-owner-lane-contract.sh OWN8
+bash tests/pinned-owner-lane-contract.sh OWN9
+bash tests/pinned-owner-lane-contract.sh OWN10
+bash tests/pinned-owner-lane-contract.sh OWN11
+bash tests/pinned-owner-lane-contract.sh OWN12
+bash tests/pinned-owner-lane-contract.sh OWN13
+bash tests/pinned-owner-lane-contract.sh OWN14
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+C297_COMMANDS
+}
+
+c297_check_headings() {
+  local path="$1" bad=0 count prev_line hist_line repro_line
+  count="$(grep -cxF -- "$c297_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c297: recorded v0.29.3 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c297_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c297_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c297_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c297_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c297: required headings missing for line order (v0.29.2 pin adoption, v0.29.3 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c297: heading line order invalid (v0.29.2 pin adoption %s, v0.29.3 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c297_section "$path")" ]; then
+    printf 'FAIL headings-c297: recorded v0.29.3 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c297_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c297_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c297: recorded v0.29.3 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c297: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c297_fact_needles)"
+  if [[ $flat == *"$c297_stale_pin"* ]]; then
+    printf 'FAIL facts-c297: stale v0.29.2 pin sentence remains in v0.29.3 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c297_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c297_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c297: recorded v0.29.3 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c297: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c297_command_needles)"
+  return "$bad"
+}
+
+c297_guard_process_vocab() {
+  c297_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c297_guard_local_path() {
+  c297_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c297_guard_escape() {
+  c297_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c297_guard_tmp_path() {
+  c297_section "$1" | grep -qF -- '/tmp/'
+}
+c297_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c297_section "$path")" ]; then
+    printf 'FAIL guards-c297: recorded v0.29.3 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c297_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c297: process or plan vocabulary in recorded v0.29.3 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c297_guard_local_path "$path"; then
+    printf 'FAIL guards-c297: machine-local or scratch path in recorded v0.29.3 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c297_guard_escape "$path"; then
+    printf 'FAIL guards-c297: escape artifact in recorded v0.29.3 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c297_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c297: /tmp/ literal in recorded v0.29.3 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Recorded LeanIn v0.30.0 pin adoption and runtime verification ---
+c298_heading='## Recorded LeanIn v0.30.0 pin adoption and runtime verification'
+c298_prev_heading="$c297_heading"
+c298_hist_heading="$nv_hist_heading"
+c298_repro_heading="$nv_repro_heading"
+c298_stale_pin='LeanIn `v0.29.3` at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`'
+c298_section() {
+  awk -v h="$c298_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c298_flat_section() {
+  c298_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c298_fact_needles() {
+  cat <<'C298_FACTS'
+measured-state@@@Measured production and bench code state is `7feae52927c7df803b70eff1dff4f780010fdddd` (production and bench code final)
+measured-composition-base@@@base `b6582d78412046f3323ec1e9902525bad01c3983`
+measured-composition-pin@@@`0483407952ff14d257ad8eb2698b45bc551bfb2e` (pin declarations and manifests)
+measured-composition-src@@@`7feae52927c7df803b70eff1dff4f780010fdddd` (comment-only current-pin source updates)
+docs-state@@@documentation is recorded on top of that code state
+leanin-pin@@@LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`
+tag-merge@@@tag `v0.30.0`, merge PR #306
+release-commit@@@release commit `6b58e8c`, release-record commit `7f0d949`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged
+six-declarations@@@Six lakefiles declare LeanIn directly at `v0.30.0`
+bench-lakefile@@@`bench/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+six-manifests@@@The six LeanIn-bearing manifests
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+sctls-entries@@@Every `sc_tls` entry stays at `v0.8.0` and commit `766d720d0cc55416b634772b192f807265c2e6c2`
+materialized-head@@@materialized LeanIn checkout in all six packages reads back HEAD `6d07ef3f43296b257f7798846d05a051069c976c` and exact tag `v0.30.0`, clean
+release-doc@@@`docs/releases/0.30.0.md` lines 1-25
+carried-release-doc@@@`docs/releases/0.29.3.md` lines 1-16
+name-await-task@@@`Pinned.awaitTask` (`LeanIn/Runtime/Net.lean` line 1878); no `Pending.awaitTask` exists
+name-write-shutdown-field@@@`PinnedConnState.writeShutdown` field (`LeanIn/Runtime/Net.lean` lines 1271-1284)
+name-write-shutdown-shutdown@@@successful `PinnedConn.shutdown` (`LeanIn/Runtime/Net.lean` lines 3670-3675, flag write at line 3674)
+stream-job-archive@@@`lakefile.lean` adds `stream_job` to `productionNativeLibs` (line 22) and the `extern_lib stream_job` archive (lines 109-117)
+no-sc-tls@@@`v0.30.0` declares no `sc_tls` requirement in any lakefile
+read-event@@@`PinnedConn.readEvent` (lines 3034-3068) is a machine-op
+read-event-owner@@@checking owner-lane identity first with a refusal naming `PinnedConn.readEvent`
+read-event-short@@@short-circuiting sticky `peerReset` then `peerClosed` without submitting a new read
+read-event-reset@@@`.error (.io msg)` matching libuv `ECONNRESET`/connection-reset wording marks `peerReset`
+state-point@@@`PinnedConn.state` (lines 3072-3085) is a pinned operation (no Awaitable) returning point-in-time monotonic per-flag values
+shutdown-flag@@@`PinnedConn.shutdown` (lines 3670-3675) records `writeShutdown` on success
+d41@@@`docs/decisions.md` lines 902-910 (D41)
+por@@@`tests/proxy-owner-readiness-contract.md`/`tests/proxy-owner-readiness-contract.sh` (POR1-POR9
+new-surface-303@@@base observation `new surface` at `edc92e5d20eb927b45a1247c6b07ac4ce715be4e`
+limits-303-errno@@@has no typed errno constructor so reset classification is message-text matching
+limits-303-flags@@@sticky peer flags are set only by `readEvent`
+limits-303-state@@@`state` is a point-in-time per-flag read, not an atomic bundle
+limits-303-one@@@at most one read per call with no hidden retry or accumulation
+limits-303-lossless@@@no lossless-cancelable receive promise and an accepted native read cannot be recalled
+liftio@@@`Pinned.liftIO` is at `LeanIn/Runtime/Net.lean` lines 1847-1857, `Pinned.awaitTask` at lines 1878-1950
+liftio-conn@@@connection-bound companion `PinnedConn.liftIO` at lines 2078-2110
+tcp-anchors@@@`PinnedBodySource` is lines 3380-3386, `ClientSession` lines 3408-3436
+stream-anchors@@@`StreamHandle` lines 3445-3461, `ClientSession.openStream` line 3483
+pump@@@`StreamHandle.pumpRequest` line 3816
+open-session@@@`PinnedClient.openSession` line 3993 (lines 3987-4005)
+liftio-sync@@@`Pinned.liftIO` runs one synchronous owner-lane action after owner-identity, route-live and connection-closed checks
+await-task-context@@@`Pinned.awaitTask` runs an arbitrary runtime task on the caller's owner lane with derived context, closed settlement and an outer cancellation watch
+one-stream@@@a session admits one active stream at a time
+typed-refusals@@@returns typed `.closed`/`.busy`/`.cancelled` states or refusals
+one-chunk@@@`pumpRequest` pulls and sends one chunk per call with no background task or prefetch
+d40@@@`docs/decisions.md` lines 890-900 (D40)
+pcs@@@`tests/pinned-client-streaming-contract.md`/`.sh` (PCS1-PCS8
+limits-304-fixtures@@@same-host loopback scripted fixtures, one active stream per session, no real H2/H3 framing, no external network or live-clock assertion
+limits-304-liftio@@@the `Pinned.liftIO` action cannot be cancelled or preempted while it runs and a blocking action stalls its owner carrier
+limits-304-pinned@@@`Pinned.liftIO`/`Pinned.awaitTask` are pinned, not machine-awaitable
+diag@@@public diagnostic messages `workerBindingStoppedMessage`, `workerBindingForeignLaneMessage`, `ownerSessionClosedMessage` and `streamJobOwnerClosedMessage` are `LeanIn/Runtime/Net.lean` lines 8936-8952
+binding@@@`WorkerBinding` (lines 9009-9115) binds an exact in-range worker with `forWorker` (line 9024; no modulo normalization or worker-0 fallback
+current@@@captures the calling step's registered owner lane with `current` (line 9038
+ownersession@@@`OwnerSession` (lines 9149-9360) binds state and actor to one `WorkerBinding`
+steponowner@@@owner-only `stepOnOwner` line 9303 (refusing wrong lane `.foreignWorker` without running or mutating state)
+streamjobowner@@@`StreamJobOwner` (lines 9393-9612) composes one existing `StreamMailbox` with an owner drain loop bound to the exact worker
+strict-wake@@@`start` attaches a strict owner wake to the worker home admission and stores no shared fallback
+d42@@@`docs/decisions.md` lines 912-922 (D42)
+sjo@@@`tests/stream-job-ownership-contract.md`/`.sh` (SJ1-SJ6) and `tests/chosen-worker-placement-contract.md`/`.sh` (CW1-CW7)
+refusal-reuse@@@existing `WorkerPlacementRefusal` constructors `.invalidWorker`, `.foreignWorker` and `.stoppedLane` are reused with no new constructor or refusal row
+no-route@@@no proxy route, HTTP/SSE layer, new classifier, Awaitable, timer or loop primitive, or new timer/wake fallback is added
+sequential@@@drain is sequential on the chosen worker with no parallelism, fairness, progress, throughput or timing guarantee
+sj6-pure@@@SJ6 is a pure-text documentation/awaitability/pin consistency check with no runtime guarantee
+streamjob-file@@@`LeanIn/Runtime/StreamJob.lean` lines 1-782 define `PushOutcome` (line 54), `OwnerReady` (line 63)
+api-anchors@@@`attachOwner` line 669, `tryPush` line 692, `push` line 707, `awaitOwner` line 721, `takeBatch` line 730, `settle` line 740, `close` line 753, `cancel` line 766 and `destroy` line 777
+c-stream@@@`c/stream_job.c` lines 1-14 give the native coordinator design, lines 41-61 the `stream_job_t` fields, lines 119-434 the `np_stream_job_*` exports and lines 199-283 the reserved FIFO batch take
+queue-fixed@@@`StreamJob` is a fixed-topology bounded single-producer/single-owner queue over the native coordinator and HCORE `SlotTable`
+queue-cap@@@capacity is a fixed positive count of accepted-but-unsettled items (an item taken in-flight still occupies a permit until `settle`)
+queue-try@@@`tryPush` returns `.pushed`/`.full`/`.closed`, marks a borrowed payload MT and retains it once on acceptance and leaves it untouched on refusal
+queue-push@@@`push` owns its payload, parks a single producer when full, refuses a second parked producer `.busy`, wakes after `settle`, or returns `.closed` after `close`/`cancel`
+queue-batch@@@`takeBatch max` moves FIFO into `LaneHandoff.BatchOutcome` without releasing permits
+queue-settle@@@`settle` clamps to in-flight, releases those permits and wakes the single parked producer once when permits are released
+queue-attach@@@`attachOwner` stores only strict `ownerPush`, refusing missing or duplicate attachment and never falling back
+queue-await@@@`awaitOwner` returns `.work`/`.sealed`/`.closed` inline or parks at most one waiter (`.busy` for a second)
+queue-close@@@`close` gracefully seals admission, wakes parked producer/owner once, drains queued items and is idempotent
+queue-cancel@@@`cancel`/`destroy` claim once idempotently, drop residual queued payloads exactly once outside the coordinator lock, preserve in-flight owner items, wake parked waiters once with `.closed`, and no-op on repeated calls
+queue-refs@@@`docs/async-guide.md` lines 264-295, `docs/design/06-io-and-timers.md` lines 148-156, `docs/design/13-runtime-contract.md` line 657 and `tests/stream-job-queue-contract.md`/`.sh`
+queue-limits@@@fixed topology and strict route; no per-job ticket, multi-producer/multi-consumer, ownerless or thread-pool shape
+queue-fallback@@@`StreamMailbox`, `Task.Sync.Channel`, `Runtime.BlockingPool` and `LaneHandoff.Mpsc` remain unchanged explicit fallbacks
+queue-c-unverified@@@no formal refinement, C, weak-memory, linearizability, progress, fairness or throughput proof, and the C coordinator is unverified
+queue-measure@@@MEASURE records are paired observations, not thresholds, ratios or timing claims
+limits-nonclaims@@@no wall-time, throughput, ratio, latency or timing threshold claim; no C/weak-memory/linearizability/zero-copy/async-borrowed-write proof claim, and accepted concurrent native operations remain non-recallable
+limits-callgrind@@@callgrind, lock and registration counts where cited are deterministic symbol-count evidence only under recorded host limits, never thresholds
+limits-mailbox@@@The mailbox targeted-wake/`StreamMailbox` residual remains deferred on #298
+limits-mailbox-unchanged@@@the existing `StreamMailbox` per-job ticket/waiter-list path is unchanged as the explicit fallback and its targeted-wake improvement is not adopted in v0.30.0
+limits-302@@@General client runtime overhead #302 remains next-minor work after remeasurement
+limits-308@@@generic pollable fd/IoSource #308 and FUSE-specific primitives remain separate future/0.31.0 work (FUSE adapter-side)
+limits-311@@@#311 BlockingPool cooperative cancellation remains a later general candidate
+limits-closed@@@#309/#310/#312/#313 are closed with no separate LeanIn work requested
+limits-carried@@@Carried from v0.29.3 #300: the eager no-controls receive/settlement fast path and its documented fallback and retained costs remain as recorded in the v0.29.3 section and upstream `docs/releases/0.29.3.md`
+limits-carried-no@@@v0.30.0 adds no new claim superseding those limits
+downstream-zero@@@the new public v0.30.0 APIs have zero production call sites in tracked `packages/`, `Http/`, `tests/suite/` and `bench/`
+downstream-exchange@@@Existing `PinnedClient` uses stay at `packages/transport-leanin/TransportLeanin/Exchange.lean` lines 353-388 and 681
+downstream-carrier@@@`packages/transport-leanin/TransportLeanin/H2/Carrier.lean` lines 287-314, 388 and 472
+downstream-streamhandle@@@downstream `StreamHandle` matches in `packages/transport-leanin/TransportLeanin/Client/` and `check/` are downstream-owned `TransportLeanin` types, not upstream `LeanIn.Net.Tcp.StreamHandle`
+downstream-shutdown@@@Existing `PinnedConn.shutdown` call sites are `packages/http-server-leanin/check/H1FastPathAdoptionContract.lean` line 839 and `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` line 344
+downstream-shutdown-flag@@@successful shutdown additionally records the sticky `writeShutdown` flag on `PinnedConnState`, the return type and owner-lane teardown behavior are unchanged, and no call site reads the new flag or needs source change
+downstream-recv@@@Existing `PinnedConn.recvWith?`/`recvAsync` carried sites unchanged by v0.30.0 are `packages/http-server-leanin/HttpServerLeanin/H2.lean` line 912
+downstream-server@@@`packages/http-server-leanin/HttpServerLeanin/Server.lean` lines 179 (`recvWithMachine`), 2920 (`readHeadBufferedPinned`) and 2979 (`bufferBodyPinned`)
+downstream-client@@@`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` line 375, `packages/transport-leanin/TransportLeanin/H2/Outbound.lean` line 557
+downstream-contract-sites@@@`packages/http-server-leanin/check/H2PinnedRawOpContract.lean` lines 648, 682, 1044, 1092 and 1129
+downstream-no@@@No `HttpServerLeanin`, `TransportLeanin` or `WebSocketLeanin` production behavior or source is adopted, and no HTTP route feature is adopted
+host@@@Host `guanyin`, Linux `6.18.68` x86_64
+host-nproc@@@`nproc=32`
+scope@@@without a separate scope
+lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+node-version@@@Node `v24.21.0`
+h2load-version@@@h2load `nghttp2/1.70.0`
+upstream-layout@@@in-tree `leanin-core` path dependency required an empty untracked `.lake/packages` directory
+pin-result@@@each materialized `.lake/packages/leanin` reads back `HEAD=6d07ef3f43296b257f7798846d05a051069c976c` and `TAG=v0.30.0` clean
+bench-build@@@417 jobs
+stress-counts@@@94021, 88306, 55500, 46891, 60066, 61562, 54123, 47603, 51651 and 43821 (603544 succeeded requests total)
+stress-outcome@@@no SIGSEGV, no exit 139, no server hang, and server exit 0 on stdin EOF
+eof@@@4 iterations, workers=2
+eof-outcome@@@`EXITED rc=0` in every iteration, with no hang or core
+full-gate@@@root build 51 jobs; eight `tests/*/Check.lean` checks all assertions passed with 2039 PASS lines; `tests/suite` build 449 jobs; 199 suite PASS rows
+full-gate-result@@@total PASS=2238 FAIL=0 GAP=0
+import-closure@@@exit 0 with 6 PASS; 49 discovered modules resolved; 746-module transitive closure contains no LeanIn or Std.Async module; 2128 `Http.H2`-family declarations reference no forbidden effects
+http-contracts@@@`http-server-leanin` contracts (1403 PASS total
+nested-contracts@@@nested mailbox-lanehandoff, server-pinned-recv and h2-pinned-recv contracts (12 PASS total)
+transport-contracts@@@78 PASS total) exited 0
+ws-check@@@`websocket-leanin` check printed `all cases passed` (315 PASS total)
+suite-trace-pass@@@`http-spawnshelltrace-contract` passed (32 PASS rows total across the loop)
+suite-trace-fail@@@`http-pumptrace-contract` failed two rows, `h2-pump-lookahead-gated-pull-pairs` (`the second DATA frame was "efgh" last=false`) and `h2-pump-reset-during-pull-pairs` (`the reset stream observed 1 stream-1 DATA frames`), and the loop stopped before `http-servershell-trace-contract`
+suite-base@@@Both rows fail identically on the clean base `b6582d7` tree with LeanIn `v0.29.3`, so this is a pre-existing base failure and not caused by the pin move
+upstream-build@@@`lake build controls` built 167 jobs
+pcs8@@@PCS8|ok|closeStream=ok|postCloseRequest=error:closed|postCloseResponse=error:closed|openStream2=ok|dirtyClose=ok|openAfterDirty=error:closed|peerEof=1
+sj5@@@mailboxSubmit=submitted|mailboxFull=full|mailboxTakeOrder=a|mailboxPostCancel=closed|channelSend=sent|channelRecv=a|channelClosedSend=closed|channelClosedRecv=closed|poolRan=yes|mpscOfferA=accepted|mpscOfferB=full|mpscTakeOrder=a
+sj6-new-rows@@@newRows=16
+sj6-awaitability@@@awaitabilityRows=670
+sj6-refusal@@@refusalRows=82
+cw7@@@CW7 failed on the pristine `v0.30.0` tag: `README.md` line 367 carries the new `0.30.0` release bullet containing `chosen-worker`, which the CW7 forbidden-token regex matches, while the exact-line exclusion at `tests/chosen-worker-placement-contract.sh` lines 350-378 excludes only the historical `0.29.0` release bullet line
+measure-not@@@Queue `MEASURE` was not run; no timing, ratio or threshold claim is made
+shape-result@@@the four shape scripts (`performance-doc-shape.sh`, `route-matrix-shape.sh`, `agents-inventory.sh`, `h1-verification-shape.sh`) exited 0 with 628 PASS and 0 FAIL (`performance-doc-shape.sh` 391 PASS, `route-matrix-shape.sh` 33 PASS, `agents-inventory.sh` 157 PASS, `h1-verification-shape.sh` 47 PASS)
+shape-checks@@@recorded v0.30.0 section checks, stale `v0.29.3` current-pin controls and preserved historical rows
+treefmt-result@@@`treefmt --ci` on the changed paths traversed 26 files, emitted 11 files for processing, formatted 11 files (0 changed) and exited 0 with no new formatting finding
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@Historical v0.29.3 and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving changes.
+C298_FACTS
+}
+
+c298_command_needles() {
+  cat <<'C298_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving && lake build bench-h1-compat'
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+C298_COMMANDS
+}
+
+c298_check_headings() {
+  local path="$1" bad=0 count prev_line hist_line repro_line
+  count="$(grep -cxF -- "$c298_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c298: recorded v0.30.0 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c298_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c298_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c298_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c298_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c298: required headings missing for line order (v0.29.3 pin adoption, v0.30.0 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c298: heading line order invalid (v0.29.3 pin adoption %s, v0.30.0 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c298_section "$path")" ]; then
+    printf 'FAIL headings-c298: recorded v0.30.0 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c298_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c298_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c298: recorded v0.30.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c298: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c298_fact_needles)"
+  if [[ $flat == *"$c298_stale_pin"* ]]; then
+    printf 'FAIL facts-c298: stale v0.29.3 pin sentence remains in v0.30.0 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c298_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c298_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c298: recorded v0.30.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c298: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c298_command_needles)"
+  return "$bad"
+}
+
+c298_guard_process_vocab() {
+  c298_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c298_guard_local_path() {
+  c298_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c298_guard_escape() {
+  c298_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c298_guard_tmp_path() {
+  c298_section "$1" | grep -qF -- '/tmp/'
+}
+c298_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c298_section "$path")" ]; then
+    printf 'FAIL guards-c298: recorded v0.30.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c298_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c298: process or plan vocabulary in recorded v0.30.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c298_guard_local_path "$path"; then
+    printf 'FAIL guards-c298: machine-local or scratch path in recorded v0.30.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c298_guard_escape "$path"; then
+    printf 'FAIL guards-c298: escape artifact in recorded v0.30.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c298_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c298: /tmp/ literal in recorded v0.30.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Recorded LeanIn v0.34.0 pin adoption and runtime verification ---
+c34_heading='## Recorded LeanIn v0.34.0 pin adoption and runtime verification'
+c34_prev_heading='## Recorded H1P owner-lane adoption (LeanIn v0.30.0)'
+c34_hist_heading="$nv_hist_heading"
+c34_repro_heading="$nv_repro_heading"
+c34_stale_pin='LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`'
+c34_section() {
+  awk -v h="$c34_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+c34_flat_section() {
+  c34_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+c34_fact_needles() {
+  cat <<'C34_FACTS'
+measured-composition-base@@@base `16680198a223e37e741fc02ef518fb64fc5ffe85` plus pin commit `6ef42e4ddc1564137b3ed6e5d909462d26e2788b` and teardown commit `b5e874fa48b998db325b91c6769f1136b2192d3d`
+leanin-pin@@@LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
+tag-merge@@@tag `v0.34.0`, merge PR #324, release commit `cdde2d77`
+commit-date@@@commit date `2026-12-23T17:22:21+01:00`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` unchanged
+seven-declarations@@@Seven LeanIn-bearing Lake workspaces declare LeanIn directly at `v0.34.0`
+bench-lakefile@@@`bench/lakefile.lean`
+transport-lakefile@@@`packages/transport-leanin/lakefile.lean`
+http-lakefile@@@`packages/http-server-leanin/lakefile.lean`
+contracts-lakefile@@@`packages/http-server-leanin/check/contracts/lakefile.lean`
+websocket-lakefile@@@`packages/websocket-leanin/lakefile.lean`
+suite-lakefile@@@`tests/suite/lakefile.lean`
+proxy-lakefile@@@`tests/proxy/lakefile.lean`
+seven-manifests@@@All seven LeanIn-bearing manifests record LeanIn rev `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and inputRev `v0.34.0`
+inherited-false@@@`inherited: false`
+core-path@@@`.lake/packages/leanin/leanin-core`
+core-inherited@@@`inherited: true`
+no-proofs@@@no `«leanin-core-proofs»` entry
+sctls-entries@@@Every `sc_tls` entry stays at `v0.8.0` and commit `766d720d0cc55416b634772b192f807265c2e6c2`
+materialized-head@@@materialized LeanIn checkout in all seven workspaces reads back HEAD `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and exact tag `v0.34.0`, clean
+materialized-sctls@@@materialized `sc_tls` checkout reads back `766d720d0cc55416b634772b192f807265c2e6c2`
+manifest-assertion@@@manifest assertion reports 7 PASS/0 FAIL
+build-shared@@@`@leanin/LeanIn:shared` build ran 214 jobs and exited 0
+lib-size@@@`libleanin_LeanIn.so` is 24,437,456 bytes with `file_core` folded in
+strings-count@@@`strings` count for `file_core` is 1
+needed@@@the only `NEEDED` entries are system `libc`, `libpthread`, `libdl` and `libm`
+no-sc-tls@@@Upstream `v0.34.0` declares no `sc_tls` requirement in any lakefile
+audit-031@@@`v0.31.0` carries #308 generic pollable fd/`IoSource` and #315 `Pinned.finally` cleanup under owner-executor stop
+audit-032@@@`v0.32.0` carries #316 teardown-safe delivery and opt-in `Submitted.cancel`/`drain`/`cancelAndDrain`, #317 `PinnedConnReadiness`/`observeReadiness`/`readinessAsync` with connection-private lookahead drained in order by every receive surface, #298 bounded owner-wake fast path for `StreamJob`/`Mpsc`, and #302 bounded client and internal fast paths with removal of `PinnedClient.requireOwner`
+audit-0321@@@`v0.32.1` carries #319 `FastRecvState` allocation trim
+audit-033@@@`v0.33.0` carries #311 cooperative `BlockingToken` cancellation and #319/#322 design notes
+audit-034@@@`v0.34.0` carries #322 the caller-owned `BlockingPool` filesystem File bridge and #323 path-based `LeanIn.FS.Namespace`, plus `libfile_core.a` added to five upstream whole-archive loader fixtures
+limits-mailbox@@@`StreamMailbox` list bookkeeping remains deferred under #298
+limits-302@@@broader client runtime #302 asks and the `Pinned` representation cleanup remain deferred
+limits-319@@@#319 makes no strict lock-free sequential-receive claim
+limits-311@@@#311 is cooperative only with no forced syscall preemption
+limits-fs@@@#322/#323 cover POSIX regular files and directories only, with no `io_uring`, no FIFO/buffered sequential wrapper, no `openat` or fd-relative handles, and cancellation cannot recall an admitted syscall
+limits-nonclaims@@@no timing, ratio, throughput or weak-memory claim is made
+requireowner-removed@@@`PinnedClient.requireOwner` is removed with zero downstream call sites
+requireowner-doc@@@the only `requireOwner` mention in the repository is the unrelated `PinnedConnRoute.requireOwner` route capability in `docs/PERFORMANCE.md`
+downstream-audit@@@Existing `PinnedClient` uses in `Exchange.lean` and `H2/Carrier.lean`
+teardown-finally@@@`LeanIn.Runtime.Pinned.finally driver (teardownStreamingDriver pc rt)`
+teardown-wrapper-deleted@@@former try/catch `runStreamingDriverWithTeardown` wrapper and inline teardown outside `Pinned.finally` are deleted
+teardown-awaitleaf@@@`Pinned.liftIO`/`PinnedConn.liftIO` refuse when `env.routeLive` is false
+teardown-preserved@@@all unrelated mailbox and `PinnedConn.awaitLeaf` uses are preserved
+no-route@@@No `HttpServerLeanin`, `TransportLeanin` or `WebSocketLeanin` route feature is adopted
+sc7-green@@@on pristine `v0.34.0`, `tests/pinned-conn-contract.sh SC7` exited 0
+sc7-green-record@@@`handlerRan=1|finalizerCount=1|finalizerTid=ownerTid|finalizeResult=userError|closedCausePreserved=1`
+sc7-red@@@On an isolated base `eb4b065` production tree with the fix-commit test files overlaid, SC7 exited 1 with
+sc7-red-record@@@`handlerRan=1|finalizerCount=0|finalizerTid=0|finalizeMessage=pinnedFinallyRefusedMessage|closedCausePreserved=0`
+sc7-limits@@@Off-owner or absent-lane refusal keeps `pinnedFinallyRefusedMessage`, and SC7 covers only the one-carrier accepted-route stop drain
+upstream-build@@@pristine upstream `lake build controls` completed 169 jobs and exited 0
+focused-proxy@@@`http-server-leanin-proxy-streaming-sink-contract` 1316 PASS, 0 FAIL
+focused-single@@@`http-server-leanin-h1-single-pinned-streaming-contract` 346 PASS, 0 FAIL
+focused-route@@@`http-server-leanin-h1-route-fastpath-contract` 1135 PASS, 0 FAIL
+focused-adoption@@@`http-server-leanin-h1-fastpath-adoption-contract` 412 PASS
+focused-total@@@combined total 3209 PASS, 0 FAIL, including the PS3/R8 stop-drain rows that observe the exact `pinnedClosedMessage` once on `onBodyFailure` and the closed-cause stop drain
+limits-workstation@@@workstation development-loop results on a shared host
+limits-values@@@values are recorded, never asserted
+limits-canonical@@@make no release or canonical claim
+limits-history@@@recorded `v0.30.0` section and earlier sections and rows remain preserved as history
+cadence@@@Re-measure this section whenever the LeanIn pin, loader commands, or bench-serving changes.
+C34_FACTS
+}
+
+c34_command_needles() {
+  cat <<'C34_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+bash stress.sh <binary> 2 10 1 1
+bash test_idle_eof2.sh
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+nix develop -c lake build controls
+nix develop -c bash tests/pinned-conn-contract.sh SC7
+C34_COMMANDS
+}
+
+c34_check_headings() {
+  local path="$1" bad=0 count prev_line current_line hist_line repro_line
+  count="$(grep -cxF -- "$c34_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-c34: recorded v0.34.0 pin adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$c34_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  current_line="$(awk -v h="$c34_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$c34_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$c34_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$current_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-c34: required headings missing for line order (H1P owner-lane adoption, v0.34.0 pin adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$current_line" ] && [ "$current_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-c34: heading line order invalid (H1P owner-lane adoption %s, v0.34.0 pin adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$current_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(c34_section "$path")" ]; then
+    printf 'FAIL headings-c34: recorded v0.34.0 pin adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c34_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(c34_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-c34: recorded v0.34.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-c34: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(c34_fact_needles)"
+  if [[ $flat == *"$c34_stale_pin"* ]]; then
+    printf 'FAIL facts-c34: stale v0.30.0 pin sentence remains in v0.34.0 PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+c34_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(c34_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-c34: recorded v0.34.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-c34: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(c34_command_needles)"
+  return "$bad"
+}
+
+c34_guard_process_vocab() {
+  c34_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+c34_guard_local_path() {
+  c34_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+c34_guard_escape() {
+  c34_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+c34_guard_tmp_path() {
+  c34_section "$1" | grep -qF -- '/tmp/'
+}
+c34_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(c34_section "$path")" ]; then
+    printf 'FAIL guards-c34: recorded v0.34.0 pin adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if c34_guard_process_vocab "$path"; then
+    printf 'FAIL guards-c34: process or plan vocabulary in recorded v0.34.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c34_guard_local_path "$path"; then
+    printf 'FAIL guards-c34: machine-local or scratch path in recorded v0.34.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c34_guard_escape "$path"; then
+    printf 'FAIL guards-c34: escape artifact in recorded v0.34.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  if c34_guard_tmp_path "$path"; then
+    printf 'FAIL guards-c34: /tmp/ literal in recorded v0.34.0 pin adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Recorded H1P owner-lane adoption (LeanIn v0.30.0) ---
+h1p_heading='## Recorded H1P owner-lane adoption (LeanIn v0.30.0)'
+h1p_prev_heading="$c298_heading"
+h1p_hist_heading="$nv_hist_heading"
+h1p_repro_heading="$nv_repro_heading"
+h1p_section() {
+  awk -v h="$h1p_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+h1p_flat_section() {
+  h1p_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+h1p_fact_needles() {
+  cat <<'H1P_FACTS'
+measured-base@@@base `c8f963d75af0aa9411fbfcefcef28805bddc6aa6`
+measured-final@@@commit `506fdb8e0b3a0558490bb4d545466cb192f9966f`
+measured-blobs@@@identical `Server.lean` and `H1FastPathAdoptionContract.lean` blobs
+measured-commits@@@rebased as commits `28e625a` (pinned streaming), `695fdf5` (gated handoff), `829eff9` (pinned buffered group) and `82a2d19` (dispatch inline)
+base-revision@@@base revision `0558378ee35544ff2d3e3f7db27b8969e5d26137`
+final-bytes@@@The final callgrind, strace and throughput rows below were measured on the post-cleanup final bytes on base `0558378ee35544ff2d3e3f7db27b8969e5d26137`
+contract-sha@@@`dcc1ed129ec3ca80b8b33cfd18408a6a0817c372706ce268bf35d52ece782039`
+host@@@Host `guanyin`, Linux `6.18.68` x86_64, `nproc=32`, a shared host
+tool-versions@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0` and h2load `nghttp2/1.70.0`
+no-threshold@@@No wall-time, throughput, ratio, latency or timing threshold claim
+adopted-recv@@@`PinnedConn.recvWithPinned` (direct receive)
+adopted-send@@@`PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`
+adopted-liftio@@@`PinnedConn.liftIO` bookkeeping and `OwnerLaneCell` state
+buffered-direct-loop@@@the pinned buffered group runs a direct owner-lane `Pinned` loop (not a compiled `recvWith?`/`sendAsync` machine) with the owner context bound once per connection
+inline-fused@@@dispatch inline uses fused owner-lane bookkeeping and `OwnerLaneCell` state
+mailbox-deferred@@@The dispatch mailbox selection remains the merged base implementation
+mailbox-issues@@@deferred on `#298`/`#302`/`#316` and is not claimed lock-free or faster
+p2-preserved@@@The pinned P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes and their behavior remain unchanged
+criterion@@@Approved acceptance criterion (revision 11): the owner-lane eager/ready fast path is lock-free with no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all
+criterion-path@@@attested eager/fixed response sources, already-buffered or parse-pending bodyless requests, and ready owner-lane send/receive carry none of those per request, with bounded targeted handoff only for gated or off-owner sources
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract-result@@@Final state `412 PASS / 0 FAIL`; base `408 PASS / 4 FAIL` on the scenarios' own `pinnedTaken` assertions
+contract-rows@@@pinned streaming single and group `40 > 16`, pinned buffered `96 > 16`, dispatch inline `80 > 16`
+contract-deltas@@@Final steady deltas: pinned streaming single and group `16/16` bound `16`, pinned buffered `16/16`, dispatch inline `16/16`
+contract-broadcast@@@`pinnedBroadcasts` delta `0`
+contract-fallback@@@sequential fallback control records `14` bound `64` final versus `35` bound `64` base
+callgrind-sequential@@@group pinned streaming `125599.6 -> 91836.2` Ir/req (`-26.9%`)
+callgrind-single@@@single pinned streaming `129037.1 -> 93568.4` (`-27.5%`)
+callgrind-inline@@@dispatch inline `244797.8 -> 124553.4` (`-49.1%`)
+callgrind-pipelined@@@group pinned streaming `55908.5 -> 59435.2` Ir/req (`+6.3%`, alloc `603.7 -> 673.0`, `+11.5%`)
+callgrind-pipelined-single@@@single pinned streaming `55921.6 -> 59525.0` (`+6.4%`, alloc `603.6 -> 673.9`, `+11.6%`)
+callgrind-pipelined-inline@@@dispatch inline `175000.7 -> 93556.2` (`-46.5%`, alloc `2141.4 -> 1329.5`)
+symbol-writev@@@strace `write` `0.01/req` and eager response `writev` `1.00/req`
+symbol-recv@@@receive `np_ctx_owner_read_buffered` `1.000` (`2.000`), `np_ctx_owner_read` `3.000` (`4.000`)
+symbol-stop@@@`onStopItem` family `3.000` (`9.000`), `commitStopItemCore` `3.000` (`9.000`)
+symbol-watch@@@`Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) `8.000` (`0.000`)
+symbol-basemutex@@@`std::mutex`/`lean_io_basemutex` lock `5.000` group streaming, `8.015` single streaming, `5.000` dispatch inline (base `6.000`/`12.015`/`31.000`)
+symbol-mutexnew@@@`Std_Mutex_new` `0`/`0`/`2` (base `4`/`4`/`11`)
+symbol-inline-cancel@@@dispatch inline pipelined keeps `Task_Cancel_new` `1.000/req` and `Std_Mutex_new`/`basemutex_new` `2.000/req`
+strace@@@Strace (per request, all rows `requests=400` both sequential and pipelined): sequential total `10.07-10.24` syscalls/req (base `10.10-10.32`), `read` ~`1.03-1.04`, `epoll_pwait` ~`1.02`, `gettid` ~`1.06`, `write` `0.01`, eager response `writev` `1.00`
+strace-futex-seq@@@final group/single/inline sequential show no futex while base sequential single shows `48` futex (`0.12/req`)
+strace-pipelined@@@Pipelined total `4.09-4.36` syscalls/req (base `4.14-4.28`)
+strace-futex-pipe@@@final pipelined group/inline and base pipelined group/single/inline show no futex
+strace-futex-pipe-single@@@recorded final pipelined single series log shows `45` futex calls (`0.11/req`) and a repeat pipelined single run measured `4.12` syscalls/req total with no futex
+throughput-group@@@group pinned streaming `62223 -> 64857` (`1.042x`)
+throughput-single@@@single pinned streaming `57943 -> 60435` (`1.043x`)
+throughput-inline@@@dispatch inline `36728 -> 50182` (`1.366x`)
+throughput-mailbox@@@dispatch mailbox (deferred baseline) `24108 -> 29651` (`1.230x`)
+throughput-buffered@@@pinned buffered `29658 -> 58187` (`1.962x`)
+paired-params@@@h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1
+pipelined-client@@@Pipelined external Node client (`N=10000` one-write batches, 3 rounds
+pipelined-group@@@group pinned streaming `75028 -> 81719` (`+8.9%`)
+pipelined-single@@@single pinned streaming `75424 -> 83466` (`+10.6%`)
+adverse-inline@@@dispatch inline `55785 -> 43009` (`-22.9%`, adverse row disclosed)
+residual-table-basemutex@@@| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.015/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.015`/`31.000` | `#319` fallback observation |
+residual-table-watch@@@| `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) | `8.000/req` wrapper-inclusive | `0.000/req` | `#319` fallback observation |
+residual-table-pinned@@@| `pinnedTaken` | `2/req` (`16` over `N=8`) | `40` single/group, `96` buffered, `80` inline | contract bound `16` |
+residual-table-cancel@@@| `Task.Cancel.new` (dispatch inline downstream) | `2.000/req` `Std_Mutex_new`/`lean_io_basemutex_new` cells, not locked on the fast path | `11`/`12` cells | `#319` downstream observation |
+adverse-disclosed@@@Adverse rows disclosed: pipelined group streaming Ir `+6.3%` and alloc `+11.5%`; pipelined single streaming Ir `+6.4%` and alloc `+11.6%`; dispatch inline pipelined throughput `-22.9%`.
+limits@@@workstation development-loop observations on a shared host; values are recorded, never asserted; no release or canonical claim and no reference-instance rows
+preserved@@@The historical v0.30.0 pin section and earlier sections and rows remain preserved as history and are not re-measured
+cadence@@@Re-measure this section whenever the H1 pinned routes, `H1FastPathAdoptionContract`, the LeanIn pin or `bench-serving` changes.
+H1P_FACTS
+}
+h1p_command_needles() {
+  cat <<'H1P_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-fastpath-adoption-contract && timeout --kill-after=1s 120s lake exe http-server-leanin-h1-fastpath-adoption-contract'
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+H1P_COMMANDS
+}
+h1p_check_opening() {
+  local path="$1" flat
+  flat="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $flat != *'A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history.'* ]]; then
+    printf 'FAIL opening-h1p: recorded H1P owner-lane adoption pointer missing or altered in PERFORMANCE opening\n' >&2
+    return 1
+  fi
+  return 0
+}
+h1p_check_headings() {
+  local path="$1" bad=0 count prev_line new_line hist_line repro_line
+  count="$(grep -cxF -- "$h1p_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-h1p: recorded H1P owner-lane adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$h1p_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$h1p_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$h1p_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$h1p_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-h1p: required headings missing for line order (v0.30.0 pin adoption, H1P owner-lane adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-h1p: heading line order invalid (v0.30.0 pin adoption %s, H1P owner-lane adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(h1p_section "$path")" ]; then
+    printf 'FAIL headings-h1p: recorded H1P owner-lane adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+h1p_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(h1p_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-h1p: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(h1p_fact_needles)"
+  if [[ $flat == *'compiled pinned-body connection machine runs through `PinnedConn.route.run`'* ]]; then
+    printf 'FAIL facts-h1p: stale compiled pinned-body machine description remains in H1P section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+h1p_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(h1p_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-h1p: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(h1p_command_needles)"
+  return "$bad"
+}
+h1p_guard_process_vocab() {
+  h1p_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+h1p_guard_local_path() {
+  h1p_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+h1p_guard_escape() {
+  h1p_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+h1p_guard_tmp_path() {
+  h1p_section "$1" | grep -qF -- '/tmp/'
+}
+h1p_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(h1p_section "$path")" ]; then
+    printf 'FAIL guards-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if h1p_guard_process_vocab "$path"; then
+    printf 'FAIL guards-h1p: process or plan vocabulary in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  if h1p_guard_local_path "$path"; then
+    printf 'FAIL guards-h1p: machine-local or scratch path in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  if h1p_guard_escape "$path"; then
+    printf 'FAIL guards-h1p: escape artifact in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  if h1p_guard_tmp_path "$path"; then
+    printf 'FAIL guards-h1p: /tmp/ literal in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
 nv_emit_clean_fixture() {
-  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer"
+  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s, %s, %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c298" "$nv_open_preserved_pointer_c297" "$nv_open_preserved_pointer_c296" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
   printf '## Construction\n\nConstruction text.\n\n'
   printf '## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)\n\nPrevious section text.\n\n'
   printf '%s\n\n' "$nv_heading"
@@ -9388,6 +11068,75 @@ nv_emit_clean_fixture() {
     [ -z "$nv_line" ] && continue
     printf '%s\n' "$nv_line"
   done <<<"$(nv_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\n' "$nv_matched_heading"
+  printf 'Matched-worker matrix text.\n\n'
+  printf '%s\n\n' "$c29_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c29_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c29_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\n' "$c295_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c295_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c295_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\n' "$c296_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c296_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c296_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\n' "$c297_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c297_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c297_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\n' "$c298_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c298_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c298_command_needles)"
+  printf '```\n\n'
+  printf '%s\n\nH1P section text.\n\n' "$c34_prev_heading"
+  printf '%s\n\n' "$c34_heading"
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "${nv_line#*@@@}"
+  done <<<"$(c34_fact_needles)"
+  printf '\n```bash\n'
+  while IFS= read -r nv_line; do
+    [ -z "$nv_line" ] && continue
+    printf '%s\n' "$nv_line"
+  done <<<"$(c34_command_needles)"
   printf '```\n\n'
   cat <<'NV_CLEAN_TAIL'
 ## Historical benchmark naming
@@ -9457,8 +11206,22 @@ nv_remove_literal 'documentation was recorded at `23889a14d1b83684bdf8448ec42853
 nv_control_check missing-measured-docs nv_check_facts "$nv_control_tmp/dirty-measured-docs.md" "$nv_control_clean" dirty-fail
 nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$nv_control_clean" "$nv_control_tmp/dirty-command.md"
 nv_control_check missing-stress-command nv_check_commands "$nv_control_tmp/dirty-command.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.28.1`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
 nv_control_check stale-opening-pin nv_check_opening "$nv_control_tmp/dirty-stale-open-pin.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.28.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v028.md"
+nv_control_check stale-opening-pin-v028 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v028.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.29.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v029.md"
+nv_control_check stale-opening-pin-v029 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v029.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.29.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0291.md"
+nv_control_check stale-opening-pin-v0291 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0291.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.29.2`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0292.md"
+nv_control_check stale-opening-pin-v0292 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0292.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.29.3`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0293.md"
+nv_control_check stale-opening-pin-v0293 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0293.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.34.0`/The current LeanIn pin is `v0.30.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v030.md"
+nv_control_check stale-opening-pin-v030 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v030.md" "$nv_control_clean" dirty-fail
+nv_remove_literal '**Recorded LeanIn v0.29.1 pin adoption and runtime verification**' "$nv_control_clean" "$nv_control_tmp/dirty-missing-preserved-v0291-pointer.md"
+nv_control_check missing-preserved-v0291-pointer nv_check_opening "$nv_control_tmp/dirty-missing-preserved-v0291-pointer.md" "$nv_control_clean" dirty-fail
 awk '/^## Construction$/{print "at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`."; print; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-opening-measured-state.md"
 nv_control_check stale-opening-measured-state nv_check_opening "$nv_control_tmp/dirty-stale-opening-measured-state.md" "$nv_control_clean" dirty-fail
 awk -v h="$nv_heading" '$0 == h {print; print "Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`."; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-section-measured-state.md"
@@ -9473,9 +11236,342 @@ awk -v h="$nv_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "
 nv_control_check new-section-escape nv_check_guards "$nv_control_tmp/dirty-escape.md" "$nv_control_clean" dirty-fail
 awk -v h="$nv_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-tmp.md"
 nv_control_check new-section-tmp-path nv_check_guards "$nv_control_tmp/dirty-tmp.md" "$nv_control_clean" dirty-fail
+
+c29_control_clean="$nv_control_clean"
+c29_control_fail=0
+c29_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c29: %s detector result unexpected\n' "$name" >&2
+    c29_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c29: %s\n' "$name"
+}
+c29_control_check clean-headings c29_check_headings "$c29_control_clean" "$c29_control_clean" clean-pass
+c29_control_check clean-facts c29_check_facts "$c29_control_clean" "$c29_control_clean" clean-pass
+c29_control_check clean-commands c29_check_commands "$c29_control_clean" "$c29_control_clean" clean-pass
+c29_control_check clean-guards c29_check_guards "$c29_control_clean" "$c29_control_clean" clean-pass
+awk -v h="$c29_heading" '$0 == h {next} {print}' "$c29_control_clean" >"$nv_control_tmp/c29-dirty-missing-heading.md"
+c29_control_check missing-heading c29_check_headings "$nv_control_tmp/c29-dirty-missing-heading.md" "$c29_control_clean" dirty-fail
+awk -v prev="$c29_prev_heading" -v new="$c29_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c29_control_clean" >"$nv_control_tmp/c29-dirty-order-heading.md"
+c29_control_check wrong-heading-order c29_check_headings "$nv_control_tmp/c29-dirty-order-heading.md" "$c29_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.29.0` at commit `494592a7937e45527a676d200f78b5e298e671c5`' "$c29_control_clean" "$nv_control_tmp/c29-dirty-fact.md"
+c29_control_check missing-pin-fact c29_check_facts "$nv_control_tmp/c29-dirty-fact.md" "$c29_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c29_control_clean" "$nv_control_tmp/c29-dirty-command.md"
+c29_control_check missing-stress-command c29_check_commands "$nv_control_tmp/c29-dirty-command.md" "$c29_control_clean" dirty-fail
+awk -v h="$c29_heading" '$0 == h {print; print "planner"; next} {print}' "$c29_control_clean" >"$nv_control_tmp/c29-dirty-vocab.md"
+c29_control_check new-section-vocab c29_check_guards "$nv_control_tmp/c29-dirty-vocab.md" "$c29_control_clean" dirty-fail
+awk -v h="$c29_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c29_control_clean" >"$nv_control_tmp/c29-dirty-path.md"
+c29_control_check new-section-local-path c29_check_guards "$nv_control_tmp/c29-dirty-path.md" "$c29_control_clean" dirty-fail
+awk -v h="$c29_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c29_control_clean" >"$nv_control_tmp/c29-dirty-escape.md"
+c29_control_check new-section-escape c29_check_guards "$nv_control_tmp/c29-dirty-escape.md" "$c29_control_clean" dirty-fail
+awk -v h="$c29_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c29_control_clean" >"$nv_control_tmp/c29-dirty-tmp.md"
+c29_control_check new-section-tmp-path c29_check_guards "$nv_control_tmp/c29-dirty-tmp.md" "$c29_control_clean" dirty-fail
+
+c295_control_clean="$nv_control_clean"
+c295_control_fail=0
+c295_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c295: %s detector result unexpected\n' "$name" >&2
+    c295_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c295: %s\n' "$name"
+}
+c295_control_check clean-headings c295_check_headings "$c295_control_clean" "$c295_control_clean" clean-pass
+c295_control_check clean-facts c295_check_facts "$c295_control_clean" "$c295_control_clean" clean-pass
+c295_control_check clean-commands c295_check_commands "$c295_control_clean" "$c295_control_clean" clean-pass
+c295_control_check clean-guards c295_check_guards "$c295_control_clean" "$c295_control_clean" clean-pass
+awk -v h="$c295_heading" '$0 == h {next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-missing-heading.md"
+c295_control_check missing-heading c295_check_headings "$nv_control_tmp/c295-dirty-missing-heading.md" "$c295_control_clean" dirty-fail
+awk -v prev="$c295_prev_heading" -v new="$c295_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-order-heading.md"
+c295_control_check wrong-heading-order c295_check_headings "$nv_control_tmp/c295-dirty-order-heading.md" "$c295_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`' "$c295_control_clean" "$nv_control_tmp/c295-dirty-fact.md"
+c295_control_check missing-pin-fact c295_check_facts "$nv_control_tmp/c295-dirty-fact.md" "$c295_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c295_control_clean" "$nv_control_tmp/c295-dirty-command.md"
+c295_control_check missing-stress-command c295_check_commands "$nv_control_tmp/c295-dirty-command.md" "$c295_control_clean" dirty-fail
+awk -v h="$c295_heading" '$0 == h {print; print "planner"; next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-vocab.md"
+c295_control_check new-section-vocab c295_check_guards "$nv_control_tmp/c295-dirty-vocab.md" "$c295_control_clean" dirty-fail
+awk -v h="$c295_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-path.md"
+c295_control_check new-section-local-path c295_check_guards "$nv_control_tmp/c295-dirty-path.md" "$c295_control_clean" dirty-fail
+awk -v h="$c295_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-escape.md"
+c295_control_check new-section-escape c295_check_guards "$nv_control_tmp/c295-dirty-escape.md" "$c295_control_clean" dirty-fail
+awk -v h="$c295_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c295_control_clean" >"$nv_control_tmp/c295-dirty-tmp.md"
+c295_control_check new-section-tmp-path c295_check_guards "$nv_control_tmp/c295-dirty-tmp.md" "$c295_control_clean" dirty-fail
+
+c296_control_clean="$nv_control_clean"
+c296_control_fail=0
+c296_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c296: %s detector result unexpected\n' "$name" >&2
+    c296_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c296: %s\n' "$name"
+}
+c296_control_check clean-headings c296_check_headings "$c296_control_clean" "$c296_control_clean" clean-pass
+c296_control_check clean-facts c296_check_facts "$c296_control_clean" "$c296_control_clean" clean-pass
+c296_control_check clean-commands c296_check_commands "$c296_control_clean" "$c296_control_clean" clean-pass
+c296_control_check clean-guards c296_check_guards "$c296_control_clean" "$c296_control_clean" clean-pass
+awk -v h="$c296_heading" '$0 == h {next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-missing-heading.md"
+c296_control_check missing-heading c296_check_headings "$nv_control_tmp/c296-dirty-missing-heading.md" "$c296_control_clean" dirty-fail
+awk -v prev="$c296_prev_heading" -v new="$c296_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-order-heading.md"
+c296_control_check wrong-heading-order c296_check_headings "$nv_control_tmp/c296-dirty-order-heading.md" "$c296_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`' "$c296_control_clean" "$nv_control_tmp/c296-dirty-fact.md"
+c296_control_check missing-pin-fact c296_check_facts "$nv_control_tmp/c296-dirty-fact.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "LeanIn `v0.29.1` at commit `1141cf43eb44188f6f35176e4cd71dced090b129`."; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-stale-pin.md"
+c296_control_check stale-v0291-pin-fact c296_check_facts "$nv_control_tmp/c296-dirty-stale-pin.md" "$c296_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c296_control_clean" "$nv_control_tmp/c296-dirty-command.md"
+c296_control_check missing-stress-command c296_check_commands "$nv_control_tmp/c296-dirty-command.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "planner"; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-vocab.md"
+c296_control_check new-section-vocab c296_check_guards "$nv_control_tmp/c296-dirty-vocab.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-path.md"
+c296_control_check new-section-local-path c296_check_guards "$nv_control_tmp/c296-dirty-path.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-escape.md"
+c296_control_check new-section-escape c296_check_guards "$nv_control_tmp/c296-dirty-escape.md" "$c296_control_clean" dirty-fail
+awk -v h="$c296_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c296_control_clean" >"$nv_control_tmp/c296-dirty-tmp.md"
+c296_control_check new-section-tmp-path c296_check_guards "$nv_control_tmp/c296-dirty-tmp.md" "$c296_control_clean" dirty-fail
+
+c297_control_clean="$nv_control_clean"
+c297_control_fail=0
+c297_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c297: %s detector result unexpected\n' "$name" >&2
+    c297_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c297: %s\n' "$name"
+}
+c297_control_check clean-headings c297_check_headings "$c297_control_clean" "$c297_control_clean" clean-pass
+c297_control_check clean-facts c297_check_facts "$c297_control_clean" "$c297_control_clean" clean-pass
+c297_control_check clean-commands c297_check_commands "$c297_control_clean" "$c297_control_clean" clean-pass
+c297_control_check clean-guards c297_check_guards "$c297_control_clean" "$c297_control_clean" clean-pass
+awk -v h="$c297_heading" '$0 == h {next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-missing-heading.md"
+c297_control_check missing-heading c297_check_headings "$nv_control_tmp/c297-dirty-missing-heading.md" "$c297_control_clean" dirty-fail
+awk -v prev="$c297_prev_heading" -v new="$c297_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-order-heading.md"
+c297_control_check wrong-heading-order c297_check_headings "$nv_control_tmp/c297-dirty-order-heading.md" "$c297_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.29.3` at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`' "$c297_control_clean" "$nv_control_tmp/c297-dirty-fact.md"
+c297_control_check missing-pin-fact c297_check_facts "$nv_control_tmp/c297-dirty-fact.md" "$c297_control_clean" dirty-fail
+awk -v h="$c297_heading" '$0 == h {print; print "LeanIn `v0.29.2` at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`."; next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-stale-pin.md"
+c297_control_check stale-v0292-pin-fact c297_check_facts "$nv_control_tmp/c297-dirty-stale-pin.md" "$c297_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c297_control_clean" "$nv_control_tmp/c297-dirty-command.md"
+c297_control_check missing-stress-command c297_check_commands "$nv_control_tmp/c297-dirty-command.md" "$c297_control_clean" dirty-fail
+awk -v h="$c297_heading" '$0 == h {print; print "planner"; next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-vocab.md"
+c297_control_check new-section-vocab c297_check_guards "$nv_control_tmp/c297-dirty-vocab.md" "$c297_control_clean" dirty-fail
+awk -v h="$c297_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-path.md"
+c297_control_check new-section-local-path c297_check_guards "$nv_control_tmp/c297-dirty-path.md" "$c297_control_clean" dirty-fail
+awk -v h="$c297_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-escape.md"
+c297_control_check new-section-escape c297_check_guards "$nv_control_tmp/c297-dirty-escape.md" "$c297_control_clean" dirty-fail
+awk -v h="$c297_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c297_control_clean" >"$nv_control_tmp/c297-dirty-tmp.md"
+c297_control_check new-section-tmp-path c297_check_guards "$nv_control_tmp/c297-dirty-tmp.md" "$c297_control_clean" dirty-fail
+c298_control_clean="$nv_control_clean"
+c298_control_fail=0
+c298_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c298: %s detector result unexpected\n' "$name" >&2
+    c298_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c298: %s\n' "$name"
+}
+c298_control_check clean-headings c298_check_headings "$c298_control_clean" "$c298_control_clean" clean-pass
+c298_control_check clean-facts c298_check_facts "$c298_control_clean" "$c298_control_clean" clean-pass
+c298_control_check clean-commands c298_check_commands "$c298_control_clean" "$c298_control_clean" clean-pass
+c298_control_check clean-guards c298_check_guards "$c298_control_clean" "$c298_control_clean" clean-pass
+awk -v h="$c298_heading" '$0 == h {next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-missing-heading.md"
+c298_control_check missing-heading c298_check_headings "$nv_control_tmp/c298-dirty-missing-heading.md" "$c298_control_clean" dirty-fail
+awk -v prev="$c298_prev_heading" -v new="$c298_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-order-heading.md"
+c298_control_check wrong-heading-order c298_check_headings "$nv_control_tmp/c298-dirty-order-heading.md" "$c298_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`' "$c298_control_clean" "$nv_control_tmp/c298-dirty-fact.md"
+c298_control_check missing-pin-fact c298_check_facts "$nv_control_tmp/c298-dirty-fact.md" "$c298_control_clean" dirty-fail
+awk -v h="$c298_heading" '$0 == h {print; print "LeanIn `v0.29.3` at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`."; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-stale-pin.md"
+c298_control_check stale-v0293-pin-fact c298_check_facts "$nv_control_tmp/c298-dirty-stale-pin.md" "$c298_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c298_control_clean" "$nv_control_tmp/c298-dirty-command.md"
+c298_control_check missing-stress-command c298_check_commands "$nv_control_tmp/c298-dirty-command.md" "$c298_control_clean" dirty-fail
+awk -v h="$c298_heading" '$0 == h {print; print "planner"; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-vocab.md"
+c298_control_check new-section-vocab c298_check_guards "$nv_control_tmp/c298-dirty-vocab.md" "$c298_control_clean" dirty-fail
+awk -v h="$c298_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-path.md"
+c298_control_check new-section-local-path c298_check_guards "$nv_control_tmp/c298-dirty-path.md" "$c298_control_clean" dirty-fail
+awk -v h="$c298_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-escape.md"
+c298_control_check new-section-escape c298_check_guards "$nv_control_tmp/c298-dirty-escape.md" "$c298_control_clean" dirty-fail
+awk -v h="$c298_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-tmp.md"
+c298_control_check new-section-tmp-path c298_check_guards "$nv_control_tmp/c298-dirty-tmp.md" "$c298_control_clean" dirty-fail
+c34_control_clean="$nv_control_clean"
+c34_control_fail=0
+c34_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-c34: %s detector result unexpected\n' "$name" >&2
+    c34_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-c34: %s\n' "$name"
+}
+c34_control_check clean-headings c34_check_headings "$c34_control_clean" "$c34_control_clean" clean-pass
+c34_control_check clean-facts c34_check_facts "$c34_control_clean" "$c34_control_clean" clean-pass
+c34_control_check clean-commands c34_check_commands "$c34_control_clean" "$c34_control_clean" clean-pass
+c34_control_check clean-guards c34_check_guards "$c34_control_clean" "$c34_control_clean" clean-pass
+awk -v h="$c34_heading" '$0 == h {next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-missing-heading.md"
+c34_control_check missing-heading c34_check_headings "$nv_control_tmp/c34-dirty-missing-heading.md" "$c34_control_clean" dirty-fail
+awk -v prev="$c34_prev_heading" -v new="$c34_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-order-heading.md"
+c34_control_check wrong-heading-order c34_check_headings "$nv_control_tmp/c34-dirty-order-heading.md" "$c34_control_clean" dirty-fail
+nv_remove_literal 'LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`' "$c34_control_clean" "$nv_control_tmp/c34-dirty-fact.md"
+c34_control_check missing-pin-fact c34_check_facts "$nv_control_tmp/c34-dirty-fact.md" "$c34_control_clean" dirty-fail
+awk -v h="$c34_heading" '$0 == h {print; print "LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`."; next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-stale-pin.md"
+c34_control_check stale-v030-pin-fact c34_check_facts "$nv_control_tmp/c34-dirty-stale-pin.md" "$c34_control_clean" dirty-fail
+nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$c34_control_clean" "$nv_control_tmp/c34-dirty-command.md"
+c34_control_check missing-stress-command c34_check_commands "$nv_control_tmp/c34-dirty-command.md" "$c34_control_clean" dirty-fail
+awk -v h="$c34_heading" '$0 == h {print; print "planner"; next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-vocab.md"
+c34_control_check new-section-vocab c34_check_guards "$nv_control_tmp/c34-dirty-vocab.md" "$c34_control_clean" dirty-fail
+awk -v h="$c34_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-path.md"
+c34_control_check new-section-local-path c34_check_guards "$nv_control_tmp/c34-dirty-path.md" "$c34_control_clean" dirty-fail
+awk -v h="$c34_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-escape.md"
+c34_control_check new-section-escape c34_check_guards "$nv_control_tmp/c34-dirty-escape.md" "$c34_control_clean" dirty-fail
+awk -v h="$c34_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c34_control_clean" >"$nv_control_tmp/c34-dirty-tmp.md"
+c34_control_check new-section-tmp-path c34_check_guards "$nv_control_tmp/c34-dirty-tmp.md" "$c34_control_clean" dirty-fail
+h1p_control_clean="$nv_control_tmp/h1p-clean.md"
+{
+  printf '# Performance fixture\n\n%s A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history.\n\n' "$nv_open_pin"
+  printf '## Construction\n\nConstruction text.\n\n'
+  printf '%s\n\nPrevious section text.\n\n' "$c298_heading"
+  printf '%s\n' "$h1p_heading"
+  h1p_section "$doc"
+  printf '## Historical benchmark naming\n\nHistorical text.\n\n## Reproducing\n\nReproduce.\n'
+} >"$h1p_control_clean"
+h1p_control_fail=0
+h1p_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-h1p: %s detector result unexpected\n' "$name" >&2
+    h1p_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-h1p: %s\n' "$name"
+}
+h1p_control_check clean-opening h1p_check_opening "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-headings h1p_check_headings "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-facts h1p_check_facts "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-commands h1p_check_commands "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-guards h1p_check_guards "$h1p_control_clean" "$h1p_control_clean" clean-pass
+nv_remove_literal 'A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded' "$h1p_control_clean" "$nv_control_tmp/h1p-dirty-opening.md"
+h1p_control_check missing-opening-pointer h1p_check_opening "$nv_control_tmp/h1p-dirty-opening.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-missing-heading.md"
+h1p_control_check missing-heading h1p_check_headings "$nv_control_tmp/h1p-dirty-missing-heading.md" "$h1p_control_clean" dirty-fail
+awk -v prev="$h1p_prev_heading" -v new="$h1p_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-order-heading.md"
+h1p_control_check wrong-heading-order h1p_check_headings "$nv_control_tmp/h1p-dirty-order-heading.md" "$h1p_control_clean" dirty-fail
+nv_remove_literal 'Final state `412 PASS / 0 FAIL`' "$h1p_control_clean" "$nv_control_tmp/h1p-dirty-fact.md"
+h1p_control_check missing-contract-fact h1p_check_facts "$nv_control_tmp/h1p-dirty-fact.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "compiled pinned-body connection machine runs through `PinnedConn.route.run`"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-stale.md"
+h1p_control_check stale-compiled-description h1p_check_facts "$nv_control_tmp/h1p-dirty-stale.md" "$h1p_control_clean" dirty-fail
+nv_remove_literal 'bash bench/contracts/performance-doc-shape.sh' "$h1p_control_clean" "$nv_control_tmp/h1p-dirty-command.md"
+h1p_control_check missing-command h1p_check_commands "$nv_control_tmp/h1p-dirty-command.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "planner"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-vocab.md"
+h1p_control_check new-section-vocab h1p_check_guards "$nv_control_tmp/h1p-dirty-vocab.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-path.md"
+h1p_control_check new-section-local-path h1p_check_guards "$nv_control_tmp/h1p-dirty-path.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-escape.md"
+h1p_control_check new-section-escape h1p_check_guards "$nv_control_tmp/h1p-dirty-escape.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-tmp.md"
+h1p_control_check new-section-tmp-path h1p_check_guards "$nv_control_tmp/h1p-dirty-tmp.md" "$h1p_control_clean" dirty-fail
 rm -rf -- "$nv_control_tmp"
 if [ "$nv_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-nv: recorded v0.28.1 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$c29_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c29: recorded v0.29.0 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$c295_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c295: recorded v0.29.1 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$c296_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c296: recorded v0.29.2 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$c297_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c297: recorded v0.29.3 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$c298_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c298: recorded v0.30.0 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$c34_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-c34: recorded v0.34.0 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$h1p_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-h1p: recorded H1P owner-lane adoption detector controls failed\n' >&2
   fail=1
 fi
 
@@ -9485,7 +11581,7 @@ nv_check_opening "$doc" || {
   group_fail=1
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.28.1 current pin, sc_tls v0.8.0 current pin, and pin-adoption pointer\n'
+  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.34.0 current pin, sc_tls v0.8.0 current pin, current and preserved pin-adoption pointers\n'
 fi
 group_fail=0
 nv_check_headings "$doc" || {
@@ -9493,7 +11589,7 @@ nv_check_headings "$doc" || {
   group_fail=1
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS headings-nv: recorded LeanIn v0.28.1 pin adoption heading appears once between final verification and Historical benchmark naming\n'
+  printf 'PASS headings-nv: recorded LeanIn v0.28.1, v0.29.0, v0.29.1 and v0.29.2 pin adoption headings appear once in order around the matched-worker section before Historical benchmark naming\n'
 fi
 group_fail=0
 nv_check_facts "$doc" || {
@@ -9518,6 +11614,238 @@ nv_check_guards "$doc" || {
 }
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-nv: recorded v0.28.1 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c29_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c29: recorded LeanIn v0.29.0 pin adoption heading appears once after matched-worker and before Historical benchmark naming\n'
+fi
+group_fail=0
+c29_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c29: measured state/pins, declarations/manifests/core facts, audit summary, host/scope/tool facts, #217 outcomes, full-gate/import-closure/contract results, and limits/cadence facts present\n'
+fi
+group_fail=0
+c29_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c29: bench build, #217 stress/idle-peer EOF, full-gate, and import-closure commands recorded\n'
+fi
+group_fail=0
+c29_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c29: recorded v0.29.0 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c295_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c295: recorded LeanIn v0.29.1 pin adoption heading appears once after v0.29.0 and before Historical benchmark naming\n'
+fi
+group_fail=0
+c295_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c295: measured state/pins, declarations/manifests/core facts, #295 audit references, lock-free and fallback facts, downstream audit, residuals, host/tool facts, #217 outcomes, full-gate/import-closure/contract/upstream results, and limits/cadence facts present\n'
+fi
+group_fail=0
+c295_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c295: bench build, #217 stress/idle-peer EOF, full-gate, import-closure, and upstream OWN9/OWN10 commands recorded\n'
+fi
+group_fail=0
+c295_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c295: recorded v0.29.1 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c296_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c296: recorded LeanIn v0.29.2 pin adoption heading appears once after v0.29.1 and before Historical benchmark naming\n'
+fi
+group_fail=0
+c296_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c296: measured state/pins, declarations/manifests/core facts, #297 audit references, lock-free and fallback facts, residuals, downstream audit, host/tool facts, #217 outcomes, full-gate/import-closure/contract/upstream results, and limits/cadence facts present\n'
+fi
+group_fail=0
+c296_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c296: bench build, #217 stress/idle-peer EOF, full-gate, import-closure, and upstream OWN8-OWN12 commands recorded\n'
+fi
+group_fail=0
+c296_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c296: recorded v0.29.2 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c297_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c297: recorded LeanIn v0.29.3 pin adoption heading appears once after v0.29.2 and before Historical benchmark naming\n'
+fi
+group_fail=0
+c297_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c297: measured state/pins, declarations/manifests/core facts, #300 audit references, eager and fallback facts, residuals, downstream audit, host/tool facts, #217 outcomes, full-gate/import-closure/contract/upstream results, and limits/cadence facts present\n'
+fi
+group_fail=0
+c297_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c297: bench build, #217 stress/idle-peer EOF, full-gate, import-closure, upstream OWN8-OWN14, shape and treefmt commands recorded\n'
+fi
+group_fail=0
+c297_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c297: recorded v0.29.3 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c298_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c298: recorded LeanIn v0.30.0 pin adoption heading appears once after v0.29.3 and before Historical benchmark naming\n'
+fi
+group_fail=0
+c298_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c298: measured state/pins, declarations/manifests/core facts, #303/#304/#305/#298 audit references, limits/residuals, downstream audit, host/tool facts, #217 outcomes, full-gate/import-closure/contract/upstream results, and limits/cadence facts present\n'
+fi
+group_fail=0
+c298_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c298: bench build, #217 stress/idle-peer EOF, full-gate, import-closure, shape and treefmt commands recorded\n'
+fi
+group_fail=0
+c298_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c298: recorded v0.30.0 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+c34_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-c34: recorded LeanIn v0.34.0 pin adoption heading appears once after the recorded H1P section and before Historical benchmark naming\n'
+fi
+group_fail=0
+c34_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-c34: measured composition/pins, seven declarations/manifests/core facts, upstream audit/limits, teardown adoption, SC7 red/green, focused contracts, and limits/cadence facts present\n'
+fi
+group_fail=0
+c34_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-c34: full gate, import closure, #217 stress/idle-peer EOF, four shape scripts, treefmt, and upstream SC7 commands recorded\n'
+fi
+group_fail=0
+c34_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-c34: recorded v0.34.0 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+h1p_check_opening "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS opening-h1p: PERFORMANCE opening carries the recorded H1P owner-lane adoption pointer\n'
+fi
+group_fail=0
+h1p_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-h1p: recorded H1P owner-lane adoption heading appears once after v0.30.0 pin adoption and before Historical benchmark naming\n'
+fi
+group_fail=0
+h1p_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-h1p: measured state, adopted paths, revision-11 criterion, residual #319, adverse rows, contract results, paired parameters, limits, and cadence facts present\n'
+fi
+group_fail=0
+h1p_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-h1p: contract, shape and treefmt commands recorded in the H1P owner-lane adoption section\n'
+fi
+group_fail=0
+h1p_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h1p: recorded H1P owner-lane adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
 fi
 # --- Historical benchmark naming annotations and canonical current prose ---
 group_fail=0
@@ -9574,6 +11902,11 @@ for canonical_route in \
   'HttpServerLeanin.serveH2SinglePinnedStreaming' \
   'HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming' \
   'HttpServerLeanin.Compat.serveH1SinglePinnedBuffered' \
+  'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH1SinglePinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink' \
+  'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink' \
+  'HttpServerLeanin.serveH2SinglePinnedStreamingSink' \
   'HttpServerLeanin.serveGroupCarriersPinned'; do
   require_doc_fact "canonical-route-$canonical_route" "$canonical_route"
 done
@@ -9614,5 +11947,1217 @@ require_doc_fact historical-h2io-heading '## Recorded workstation development-lo
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS historical-annotations: historical rows/headings/commands preserved with old-to-canonical annotations and canonical current prose\n'
 fi
+
+# --- Recorded workstation development-loop matched-worker serving matrix (2026-12-21) ---
+b16_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+b16_prev_heading='## Recorded LeanIn v0.28.1 pin adoption and runtime verification'
+b16_next_heading='## Recorded LeanIn v0.29.0 pin adoption and runtime verification'
+b16_matched_client_heading='## Recorded workstation development-loop matched-client reference matrix (2026-12-22)'
+b16_hist_heading='## Historical benchmark naming'
+b16_table_header='| Arm | workers/runtime | req/s median (min–max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |'
+b16_table_sep='| --- | --- | ---: | ---: | ---: | ---: | --- |'
+b16_title='Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+
+b16_section() {
+  awk -v h="$b16_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+b16_flat_section() {
+  b16_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+b16_section_flat_needles() {
+  cat <<'B16_FACTS'
+label@@@26-arm matched-worker serving matrix
+profile@@@--profile matched
+rounds@@@--rounds 3
+nrequests@@@--nrequests 2000
+h1-h2load@@@--h1 -n 2000 -c 4
+h2-h2load@@@-p h2c -m 8 -n 2000 -c 4
+warmup@@@One discard 1000-request warmup
+external-raw@@@external measurements directory outside the tracked repository
+no-pinning@@@No CPU pinning, CPU affinity, or CPUQuota is used.
+runs@@@26 arms × 3 rounds
+measured-runs@@@78 measured runs
+node-cluster@@@Node cluster worker processes
+hyper-single@@@hyper current-thread runtime at `workers=1` (`--runtime single`)
+hyper-multi@@@multi-thread Tokio with explicit worker count `N` (`--runtime multi --tokio-workers N`)
+lean-routes@@@`bench-serving --mode h1-carrier-group-queued-buffered --workers N` for H1 and `--mode h2-carrier-group-pinned-streaming-inline --workers N` for H2
+carriers-acceptors@@@workers = `N` carriers = `N` acceptors
+only-worker-axis@@@Only the server worker count varies between matched siblings.
+cpu-budget@@@Worker-count matching is not CPU-budget matching: no CPU pinning or CPU budget is portioned across arms.
+server-attestation@@@serve-server runtime=<token> workers=<N> declared_workers=<N>
+matrix-server@@@matrix-server round=<r> arm=<arm> runtime=<token> workers=<N> declared_workers=<N>
+matrix-fields@@@the `matrix` row carries `url_port`, `workers`, `runtime`, `req_s`, `p50`, `p99`, and `max`
+matrix-connection@@@`matrix-connection` rows and one `matrix-connection-total` row
+anchors-none@@@anchors emit none
+unmatched-rule@@@A comparison between servers with different request-processing worker/thread counts is diagnostic only and is never headline or acceptance evidence.
+equal-thread@@@Only the matched-worker rows in this section pair equal server worker counts
+equal-thread-phrase@@@are equal-thread comparisons
+supersedes@@@the matched-worker section supersedes them for equal-thread comparisons.
+mechanism@@@Node cluster workers are separate OS processes with one event loop each, hyper workers are Tokio runtime threads, and Lean workers are LeanIn executor carrier threads that also run acceptors on a carrier-group route.
+limits-workstation@@@workstation development-loop rows on a shared 32-CPU host
+limits-canonical@@@not canonical reference-instance figures
+limits-no-claim@@@no release or canonical claim
+limits-cadence@@@Re-measure this section when the serving routes, anchor servers, LeanIn pin, serving-matrix driver construction, or host changes
+limits-reference@@@leased-reference-instance run replaces it as the canonical record
+B16_FACTS
+}
+b16_check_heading() {
+  local path="$1" bad=0 count new_line hist_line prev_line next_heading next_heading_line
+  count="$(grep -cxF -- "$b16_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-b16: matched-worker section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  new_line="$(grep -nxF -- "$b16_heading" "$path" | cut -d: -f1 | head -n 1)"
+  hist_line="$(grep -nxF -- "$b16_hist_heading" "$path" | cut -d: -f1 | head -n 1)"
+  prev_line="$(grep -nxF -- "$b16_prev_heading" "$path" | cut -d: -f1 | head -n 1)"
+  if [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$prev_line" ]; then
+    printf 'FAIL headings-b16: required headings missing for line order (v0.28.1 pin adoption, matched-worker matrix, v0.29.0 pin adoption, Historical benchmark naming)\n' >&2
+    return 1
+  fi
+  if [ "$new_line" -le "$prev_line" ] || [ "$new_line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-b16: matched-worker heading order invalid (v0.28.1 pin adoption %s, matched-worker %s, Historical benchmark naming %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" >&2
+    bad=1
+  fi
+  next_heading="$(awk -v n="$new_line" 'NR > n && /^## / {print; exit}' "$path")"
+  next_heading_line="$(awk -v n="$new_line" 'NR > n && /^## / {print NR; exit}' "$path")"
+  if [ "$next_heading" != "$b16_matched_client_heading" ]; then
+    printf 'FAIL headings-b16: matched-worker section is not immediately before the matched-client section (next heading: %s)\n' "${next_heading:-none}" >&2
+    bad=1
+  fi
+  if [ -z "$next_heading_line" ] || [ "$next_heading_line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-b16: matched-client section is not before Historical benchmark naming\n' >&2
+    bad=1
+  fi
+  local matched_client_line next_after_client
+  matched_client_line="$(grep -nxF -- "$b16_matched_client_heading" "$path" | cut -d: -f1 | head -n 1)"
+  next_after_client="$(awk -v n="$matched_client_line" 'NR > n && /^## / {print; exit}' "$path")"
+  if [ -z "$matched_client_line" ] || [ "$next_after_client" != "$b16_next_heading" ]; then
+    printf 'FAIL headings-b16: matched-client section is not immediately before the v0.29.0 pin adoption section (next heading: %s)\n' "${next_after_client:-none}" >&2
+    bad=1
+  fi
+  if [ -z "$(b16_section "$path")" ]; then
+    printf 'FAIL headings-b16: matched-worker section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+b16_check_paragraphs() {
+  local path="$1" bad=0 construction_flat headline_flat
+  construction_flat="$(awk '/^## Construction$/{on=1; next} on && /^## /{exit} on' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  headline_flat="$(awk '/^## Headline rows$/{on=1; next} on && /^## /{exit} on' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $construction_flat != *"Earlier recorded rows in this document that compare servers with different request-processing worker/thread counts"* ]]; then
+    printf 'FAIL construction-b16: Construction diagnostic note does not name unmatched-thread rows\n' >&2
+    bad=1
+  fi
+  if [[ $construction_flat != *"are diagnostic-only: they are not equal-thread comparisons and are never headline or acceptance evidence."* ]]; then
+    printf 'FAIL construction-b16: Construction diagnostic note missing diagnostic-only/not-equal-thread/never-headline wording\n' >&2
+    bad=1
+  fi
+  if [[ $construction_flat != *"The dated **$b16_title** section supersedes them for equal-thread comparisons; all historical rows, figures, headings, and annotations remain preserved as recorded."* ]]; then
+    printf 'FAIL construction-b16: Construction diagnostic note missing matched-section supersession and preservation wording\n' >&2
+    bad=1
+  fi
+  if [[ $headline_flat != *"Rows below that compare different server worker/thread counts are diagnostic-only and are never headline or acceptance evidence"* ]]; then
+    printf 'FAIL headline-b16: Headline diagnostic note missing diagnostic-only/never-headline wording\n' >&2
+    bad=1
+  fi
+  if [[ $headline_flat != *"the dated **$b16_title** section records the equal-thread matched-worker comparisons"* ]]; then
+    printf 'FAIL headline-b16: Headline diagnostic note missing matched-section pointer\n' >&2
+    bad=1
+  fi
+  if [[ $headline_flat != *"these historical rows remain preserved as recorded"* ]]; then
+    printf 'FAIL headline-b16: Headline diagnostic note missing historical preservation wording\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+b16_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(b16_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-b16: matched-worker section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-b16: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(b16_section_flat_needles)"
+  return "$bad"
+}
+b16_check_table() {
+  local path="$1" rows_tsv line_no arm wr kind expected_line bad=0
+  local -a expected=()
+  expected[0]='node-h1-cluster-1|1/cluster|anchor'
+  expected[1]='node-h1-cluster-2|2/cluster|anchor'
+  expected[2]='node-h1-cluster-4|4/cluster|anchor'
+  expected[3]='node-h1-cluster-8|8/cluster|anchor'
+  expected[4]='hyper-h1-single|1/single|anchor'
+  expected[5]='hyper-h1-multi-1|1/multi|anchor'
+  expected[6]='hyper-h1-multi-2|2/multi|anchor'
+  expected[7]='hyper-h1-multi-4|4/multi|anchor'
+  expected[8]='hyper-h1-multi-8|8/multi|anchor'
+  expected[9]='h1-carrier-group-queued-buffered-w1|1/leanin|lean'
+  expected[10]='h1-carrier-group-queued-buffered-w2|2/leanin|lean'
+  expected[11]='h1-carrier-group-queued-buffered-w4|4/leanin|lean'
+  expected[12]='h1-carrier-group-queued-buffered-w8|8/leanin|lean'
+  expected[13]='node-h2-cluster-1|1/cluster|anchor'
+  expected[14]='node-h2-cluster-2|2/cluster|anchor'
+  expected[15]='node-h2-cluster-4|4/cluster|anchor'
+  expected[16]='node-h2-cluster-8|8/cluster|anchor'
+  expected[17]='hyper-h2-single|1/single|anchor'
+  expected[18]='hyper-h2-multi-1|1/multi|anchor'
+  expected[19]='hyper-h2-multi-2|2/multi|anchor'
+  expected[20]='hyper-h2-multi-4|4/multi|anchor'
+  expected[21]='hyper-h2-multi-8|8/multi|anchor'
+  expected[22]='h2-carrier-group-pinned-streaming-inline-w1|1/leanin|lean'
+  expected[23]='h2-carrier-group-pinned-streaming-inline-w2|2/leanin|lean'
+  expected[24]='h2-carrier-group-pinned-streaming-inline-w4|4/leanin|lean'
+  expected[25]='h2-carrier-group-pinned-streaming-inline-w8|8/leanin|lean'
+  rows_tsv="$b16_tmp/matched-rows.tsv"
+  awk -v h="$b16_heading" -v hdr="$b16_table_header" -v sep="$b16_table_sep" '
+    $0 == h {insec=1; next}
+    insec && /^## / {exit}
+    insec && $0 == hdr {state=1; next}
+    state == 1 && $0 == sep {state=2; next}
+    state == 2 && /^\|/ {print; next}
+    state == 2 {exit}
+  ' "$path" >"$b16_tmp/matched-rows.raw"
+  awk -F'|' '
+    {
+      out = ""
+      for (i = 2; i < NF; i++) {
+        cell = $i
+        gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        out = (i == 2) ? cell : out "\t" cell
+      }
+      print out
+    }
+  ' "$b16_tmp/matched-rows.raw" >"$rows_tsv"
+  local row_count
+  row_count="$(wc -l <"$rows_tsv" | tr -d ' ')"
+  if [ "$row_count" -ne 26 ]; then
+    printf 'FAIL table-b16: matched-worker table has %s rows, expected exactly 26\n' "$row_count" >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b16_table_header" "$path"; then
+    printf 'FAIL table-b16: matched-worker table header missing or altered\n' >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b16_table_sep" "$path"; then
+    printf 'FAIL table-b16: matched-worker table separator missing or altered\n' >&2
+    bad=1
+  fi
+  local col
+  for ((line_no = 0; line_no < 26; line_no++)); do
+    expected_line="${expected[$line_no]}"
+    IFS='|' read -r arm wr kind <<<"$expected_line"
+    local row c1 c2 c3 c4 c5 c6 c7
+    row="$(sed -n "$((line_no + 1))p" "$rows_tsv")"
+    if [ -z "$row" ]; then
+      printf 'FAIL table-b16: missing row %s (%s)\n' "$((line_no + 1))" "$arm" >&2
+      bad=1
+      continue
+    fi
+    IFS=$'\t' read -r c1 c2 c3 c4 c5 c6 c7 <<<"$row"
+    c1="${c1#\`}"
+    c1="${c1%\`}"
+    if [ "$c1" != "$arm" ]; then
+      printf 'FAIL table-b16: row %s arm is %s, expected %s\n' "$((line_no + 1))" "$c1" "$arm" >&2
+      bad=1
+    fi
+    if [ "$c2" != "$wr" ]; then
+      printf 'FAIL table-b16: row %s (%s) workers/runtime is %s, expected %s\n' "$((line_no + 1))" "$arm" "$c2" "$wr" >&2
+      bad=1
+    fi
+    if ! [[ $c3 =~ ^[0-9]+\.[0-9]+\ \([0-9]+\.[0-9]+.*[0-9]+\.[0-9]+\)$ ]]; then
+      printf 'FAIL table-b16: row %s (%s) req/s median (min–max) shape invalid: %s\n' "$((line_no + 1))" "$arm" "$c3" >&2
+      bad=1
+    fi
+    for col in "$c4" "$c5" "$c6"; do
+      if ! [[ $col =~ ^[0-9]+(\.[0-9]+)?(ns|us|ms|s)$ ]]; then
+        printf 'FAIL table-b16: row %s (%s) latency token shape invalid: %s\n' "$((line_no + 1))" "$arm" "$col" >&2
+        bad=1
+      fi
+    done
+    if [ "$kind" = lean ]; then
+      local lean_dist_re='^\[[0-9]+(,[0-9]+)*\] / \[[0-9]+(,[0-9]+)*\] / \[[0-9]+(,[0-9]+)*\]$'
+      if ! [[ $c7 =~ $lean_dist_re ]]; then
+        printf 'FAIL table-b16: row %s (%s) Lean connection distribution shape invalid: %s\n' "$((line_no + 1))" "$arm" "${c7:-<empty>}" >&2
+        bad=1
+      fi
+    elif [ "$c7" != 'n/a' ]; then
+      printf 'FAIL table-b16: row %s (%s) anchor connection cell is %s, expected n/a\n' "$((line_no + 1))" "$arm" "${c7:-<empty>}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+b16_guard_process_vocab() {
+  b16_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+b16_guard_local_path() {
+  b16_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+b16_guard_escape() {
+  b16_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+b16_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(b16_section "$path")" ]; then
+    printf 'FAIL guards-b16: matched-worker section missing or empty\n' >&2
+    return 1
+  fi
+  if b16_guard_process_vocab "$path"; then
+    printf 'FAIL guards-b16: process or plan vocabulary in matched-worker section\n' >&2
+    bad=1
+  fi
+  if b16_guard_local_path "$path"; then
+    printf 'FAIL guards-b16: machine-local, scratch, or /tmp path in matched-worker section\n' >&2
+    bad=1
+  fi
+  if b16_guard_escape "$path"; then
+    printf 'FAIL guards-b16: escape artifact in matched-worker section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+b16_tmp="$(mktemp -d)"
+b16_control_fail=0
+b16_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-b16: %s detector result unexpected\n' "$name" >&2
+    b16_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-b16: %s\n' "$name"
+}
+b16_clean="$b16_tmp/clean.md"
+cp -- "$doc" "$b16_clean"
+if grep -qF -- "$b16_heading" "$b16_clean"; then
+  b16_control_check clean-heading b16_check_heading "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-paragraphs b16_check_paragraphs "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-facts b16_check_facts "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-table b16_check_table "$b16_clean" "$b16_clean" clean-pass
+  b16_control_check clean-guards b16_check_guards "$b16_clean" "$b16_clean" clean-pass
+  awk -v h="$b16_heading" '$0 == h {next} {print}' "$b16_clean" >"$b16_tmp/dirty-missing-heading.md"
+  b16_control_check missing-heading b16_check_heading "$b16_tmp/dirty-missing-heading.md" "$b16_clean" dirty-fail
+  nv_remove_literal 'not equal-thread comparisons' "$b16_clean" "$b16_tmp/dirty-paragraph.md"
+  b16_control_check missing-paragraph b16_check_paragraphs "$b16_tmp/dirty-paragraph.md" "$b16_clean" dirty-fail
+  nv_remove_literal '--profile matched' "$b16_clean" "$b16_tmp/dirty-fact.md"
+  b16_control_check missing-fact b16_check_facts "$b16_tmp/dirty-fact.md" "$b16_clean" dirty-fail
+  awk -v h="$b16_heading" '$0 == h {print; print "synthetic planner note"; next} {print}' "$b16_clean" >"$b16_tmp/dirty-vocab.md"
+  b16_control_check section-vocab b16_check_guards "$b16_tmp/dirty-vocab.md" "$b16_clean" dirty-fail
+  awk -v h="$b16_heading" '$0 == h {print; print "synthetic /home/maren/example"; next} {print}' "$b16_clean" >"$b16_tmp/dirty-path.md"
+  b16_control_check section-local-path b16_check_guards "$b16_tmp/dirty-path.md" "$b16_clean" dirty-fail
+  awk -v h="$b16_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$b16_clean" >"$b16_tmp/dirty-escape.md"
+  b16_control_check section-escape b16_check_guards "$b16_tmp/dirty-escape.md" "$b16_clean" dirty-fail
+fi
+if [ "$b16_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-b16: matched-worker doc detector controls failed\n' >&2
+  fail=1
+fi
+
+group_fail=0
+b16_check_heading "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-b16: matched-worker section heading appears once immediately before the v0.29.0 pin adoption section\n'
+fi
+group_fail=0
+b16_check_paragraphs "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS paragraphs-b16: Construction and Headline rows carry diagnostic-only unmatched-thread notes pointing at the matched section\n'
+fi
+group_fail=0
+b16_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-b16: matched-worker construction, definition, limits, cadence, and unmatched-thread rule facts present\n'
+fi
+group_fail=0
+b16_check_table "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS table-b16: 26 matched-worker table rows in declared order with worker/runtime bindings, numeric latency shapes, and Lean/anchor connection cells\n'
+fi
+group_fail=0
+b16_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-b16: matched-worker section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+rm -rf -- "$b16_tmp"
+
+# --- Recorded workstation development-loop matched-client reference matrix (2026-12-22) ---
+b17_heading='## Recorded workstation development-loop matched-client reference matrix (2026-12-22)'
+b17_prev_heading='## Recorded workstation development-loop matched-worker serving matrix (2026-12-21)'
+b17_next_heading='## Recorded LeanIn v0.29.0 pin adoption and runtime verification'
+b17_hist_heading='## Historical benchmark naming'
+b17_repro_heading='## Reproducing'
+b17_table_header='| Arm | Protocol | Workers | Connections | Concurrency | m | req_s | p50_ns | p99_ns | client_cpu_s | wall_s | total_wall_s | role/match |'
+b17_table_sep='| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |'
+
+b17_section() {
+  awk -v h="$b17_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+b17_flat_section() {
+  b17_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+b17_section_flat_needles() {
+  cat <<'B17_FACTS'
+label@@@28-row matched-client reference matrix
+date@@@on 2026-12-22
+git-head@@@9a8967575164034bc15c97887319cff37f3a58e0
+run-metadata-git-head@@@run metadata `git_head` recorded the preceding commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`
+timestamp@@@2026-12-22T11:01:30Z
+workstation@@@workstation development-loop rows, not canonical reference-instance figures
+host@@@host `guanyin`, Linux `6.18.68` (x86_64), `32` CPUs (`0-31`)
+cpu@@@AMD Ryzen 9 7950X3D 16-Core Processor
+ram@@@RAM `127907` MB total and `99752` MB available
+threads-env@@@thread environment variables `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` unset
+quota@@@`cpu_quota=unavailable` with `cpu_quota_source=none`
+disclosure@@@`nproc=32;nproc_all=32;affinity_count=32;cpu_quota=unavailable;usable_cpus=32`
+load@@@`6.27` before and `9.12` after the run
+lean@@@Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+leanin@@@LeanIn `v0.29.2`, `sc_tls` `v0.8.0`
+node@@@Node `v24.21.0`
+cargo@@@cargo `1.98.0 (797e8a9bc 2026-08-05)`
+rustc@@@rustc `1.98.1 (48a229cea 2026-09-01)`
+hyper@@@hyper `1.13.1`, and Tokio `1.54.2`
+external-raw@@@raw outputs directed to an external measurements directory outside the tracked repository
+command@@@nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 1 --warmup-seconds 0.3 --measure-seconds 1.0 --out <external measurements directory>
+matched-arms@@@The `--matrix matched` arm set has 24 arms: 22 matched-reference arms plus the two loadgen ceiling arms `loadgen-anchor-h1`, `loadgen-anchor-h2`.
+node-arms@@@Node single-process `node-h1`, `node-h2` and Node cluster `node-h1-cluster-c2`, `node-h1-cluster-c4`, `node-h1-cluster-c8`, `node-h2-cluster-c2`, `node-h2-cluster-c4`, `node-h2-cluster-c8`
+hyper-arms@@@hyper single-runtime `hyper-h1-single`, `hyper-h2-single` and hyper multi-runtime `hyper-h1-multi-t1`, `hyper-h1-multi-t2`, `hyper-h1-multi-t4`, `hyper-h1-multi-t8`, `hyper-h2-multi-t1`, `hyper-h2-multi-t2`, `hyper-h2-multi-t4`, `hyper-h2-multi-t8`
+rows-count@@@giving 26 matched-reference rows across both protocols plus the two loadgen ceiling rows (28 rows total)
+construction@@@`connections=workers`, `concurrency=8`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2, `max_connections=default`, workload `bodyless`, warmup `0.3` s, measure `1.0` s, rounds `1`
+no-pinning@@@no CPU pinning (`pinning=none`, `server_cpus=none`, `client_cpus=none`)
+server-construction@@@`anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=0`
+server-construction-h2@@@`anchor-hyper;runtime=multi;workers=32;declared_workers=auto;workload=bodyless;max_streams=8`
+failed-busy@@@All 28 rows completed with `failed=0` and `busy=0`.
+loadgen-not-serving@@@load-generator/anchor-server ceiling references, not the server-side h2load rows of `bench/scripts/run-serving-matrix.sh`
+role-separation@@@the `client-vs-anchor` rows here measure each client arm against the shared `anchor-hyper` server
+loadgen-role@@@`loadgen-anchor-server-ceiling` rows are the loadgen ceiling references
+diagnostic@@@Unmatched worker, thread, connection, concurrency, `m`, `max_connections`, workload, handshake, or non-distributed-client rows are classified `diagnostic-only` with `matched_against=none` and a reason, and are never matched-reference evidence.
+metric-wall@@@`wall_s` is the measured-window wall seconds; `client_cpu_s` equals `window_cpu_s` and is the measured-window process CPU seconds
+metric-pre@@@`pre_window_cpu_s` is process CPU from process start through warmup; `total_cpu_s` is process CPU at measure end; and `total_wall_s` is driver-entry-to-row wall seconds
+cpu-construction@@@`cpu_construction` is `client-window-self` (direct LeanIn and single-process anchor client window CPU), `client-window-child-sum` (Node cluster child window sum), `loadgen-window-proc-tree` (h2load measured-invocation proc-tree CPU), or `std-invocation-proc-tree` (delegated `std-standalone` backpressure external proc-tree CPU)
+server-cpu@@@`server_cpu_s` is the peer process-tree from before client start through the row, with `server_cpu_construction=peer-proc-tree-invocation`
+sidecar@@@`window_cpu_s`, `pre_window_cpu_s`, `total_cpu_s`, `total_wall_s`, and `measure_wall_s` through the opt-in `ANCHOR_METRICS_DIR` sidecar while their default 21-key `cperf-client` stdout row is unchanged
+histogram@@@bounded 514-bucket log histogram (`sampler_kind=bounded-log-histogram`, `sampler_buckets=514`) and expose `max_ns`, `task_count`, and `lane_loops`
+profile-parity@@@pinned profile mode distributes the request quota across the offered concurrency loops per worker lane the same way timing mode does (profile concurrency parity), with lane loop counts summing to `task_count`
+quota-accepted@@@`cpu_quota=unavailable` is accepted as an explicit token with `cpu_quota_source=none`
+strict-completed@@@strict `completed>0` is retained
+issue-225@@@the earlier `completed=0` observation under issue #225 came from warmup in-flight work consuming the measured window and is fixed by separating the warmup and measure phases
+table-p50@@@`p50_ns` and `p99_ns` are printed integer nanoseconds from the bounded 514-bucket log histogram and are quoted as printed without conversion
+limits-workstation@@@workstation development-loop rows on a shared 32-CPU host with desktop and host background load
+limits-not-canonical@@@not canonical reference-instance figures
+limits-no-claim@@@no release or canonical claim is made from them
+limits-never@@@No contract asserts these measured values
+limits-cadence@@@Re-measure this section when the host, topology, CPU quota, toolchain, LeanIn pin, or scaling driver/script/workload construction changes
+limits-replaced@@@a later leased-reference-instance run replaces this matrix as the canonical record only when canonical rows are recorded
+B17_FACTS
+}
+
+b17_check_heading() {
+  local path="$1" bad=0 count client_line prev_line next_heading next_line hist_line repro_line
+  count="$(grep -cxF -- "$b17_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-b17: matched-client section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  client_line="$(grep -nxF -- "$b17_heading" "$path" | cut -d: -f1 | head -n 1)"
+  prev_line="$(grep -nxF -- "$b17_prev_heading" "$path" | cut -d: -f1 | head -n 1)"
+  hist_line="$(grep -nxF -- "$b17_hist_heading" "$path" | cut -d: -f1 | head -n 1)"
+  repro_line="$(grep -nxF -- "$b17_repro_heading" "$path" | cut -d: -f1 | head -n 1)"
+  if [ -z "$client_line" ] || [ -z "$prev_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-b17: required headings missing for line order (matched-worker, matched-client, Historical benchmark naming, Reproducing)\n' >&2
+    return 1
+  fi
+  if [ "$client_line" -le "$prev_line" ] || [ "$client_line" -ge "$hist_line" ] || [ "$hist_line" -ge "$repro_line" ]; then
+    printf 'FAIL headings-b17: matched-client heading order invalid (matched-worker %s, matched-client %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$client_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  next_heading="$(awk -v n="$client_line" 'NR > n && /^## / {print; exit}' "$path")"
+  next_line="$(awk -v n="$client_line" 'NR > n && /^## / {print NR; exit}' "$path")"
+  if [ "$next_heading" != "$b17_next_heading" ]; then
+    printf 'FAIL headings-b17: matched-client section is not immediately before the v0.29.0 pin adoption section (next heading: %s)\n' "${next_heading:-none}" >&2
+    bad=1
+  fi
+  if [ -z "$next_line" ] || [ "$next_line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-b17: v0.29.0 pin adoption section is not before Historical benchmark naming\n' >&2
+    bad=1
+  fi
+  if [ -z "$(b17_section "$path")" ]; then
+    printf 'FAIL headings-b17: matched-client section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+b17_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(b17_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-b17: matched-client section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-b17: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(b17_section_flat_needles)"
+  return "$bad"
+}
+
+b17_check_table() {
+  local path="$1" rows_tsv row_count line_no expected_line bad=0
+  local -a expected=()
+  expected[0]='lean-client-n1|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[1]='lean-client-n1|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[2]='lean-client-n2|h1|2|2|8|1|client-vs-anchor/matched-reference'
+  expected[3]='lean-client-n2|h2|2|2|8|8|client-vs-anchor/matched-reference'
+  expected[4]='lean-client-n4|h1|4|4|8|1|client-vs-anchor/matched-reference'
+  expected[5]='lean-client-n4|h2|4|4|8|8|client-vs-anchor/matched-reference'
+  expected[6]='lean-client-n8|h1|8|8|8|1|client-vs-anchor/matched-reference'
+  expected[7]='lean-client-n8|h2|8|8|8|8|client-vs-anchor/matched-reference'
+  expected[8]='node-h1|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[9]='node-h2|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[10]='node-h1-cluster-c2|h1|2|2|8|1|client-vs-anchor/matched-reference'
+  expected[11]='node-h1-cluster-c4|h1|4|4|8|1|client-vs-anchor/matched-reference'
+  expected[12]='node-h1-cluster-c8|h1|8|8|8|1|client-vs-anchor/matched-reference'
+  expected[13]='node-h2-cluster-c2|h2|2|2|8|8|client-vs-anchor/matched-reference'
+  expected[14]='node-h2-cluster-c4|h2|4|4|8|8|client-vs-anchor/matched-reference'
+  expected[15]='node-h2-cluster-c8|h2|8|8|8|8|client-vs-anchor/matched-reference'
+  expected[16]='hyper-h1-single|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[17]='hyper-h1-multi-t1|h1|1|1|8|1|client-vs-anchor/matched-reference'
+  expected[18]='hyper-h1-multi-t2|h1|2|2|8|1|client-vs-anchor/matched-reference'
+  expected[19]='hyper-h1-multi-t4|h1|4|4|8|1|client-vs-anchor/matched-reference'
+  expected[20]='hyper-h1-multi-t8|h1|8|8|8|1|client-vs-anchor/matched-reference'
+  expected[21]='hyper-h2-single|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[22]='hyper-h2-multi-t1|h2|1|1|8|8|client-vs-anchor/matched-reference'
+  expected[23]='hyper-h2-multi-t2|h2|2|2|8|8|client-vs-anchor/matched-reference'
+  expected[24]='hyper-h2-multi-t4|h2|4|4|8|8|client-vs-anchor/matched-reference'
+  expected[25]='hyper-h2-multi-t8|h2|8|8|8|8|client-vs-anchor/matched-reference'
+  expected[26]='loadgen-anchor-h1|h1|1|1|1|1|loadgen-anchor-server-ceiling/ceiling-reference'
+  expected[27]='loadgen-anchor-h2|h2|1|1|8|8|loadgen-anchor-server-ceiling/ceiling-reference'
+  rows_tsv="$b17_tmp/matched-client-rows.tsv"
+  awk -v h="$b17_heading" -v hdr="$b17_table_header" -v sep="$b17_table_sep" '
+    $0 == h {insec=1; next}
+    insec && /^## / {exit}
+    insec && $0 == hdr {state=1; next}
+    state == 1 && $0 == sep {state=2; next}
+    state == 2 && /^\|/ {print; next}
+    state == 2 {exit}
+  ' "$path" >"$b17_tmp/matched-client-rows.raw"
+  awk -F'|' '
+    {
+      out = ""
+      for (i = 2; i < NF; i++) {
+        cell = $i
+        gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        out = (i == 2) ? cell : out "\t" cell
+      }
+      print out
+    }
+  ' "$b17_tmp/matched-client-rows.raw" >"$rows_tsv"
+  row_count="$(wc -l <"$rows_tsv" | tr -d ' ')"
+  if [ "$row_count" -ne 28 ]; then
+    printf 'FAIL table-b17: matched-client table has %s rows, expected exactly 28\n' "$row_count" >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b17_table_header" "$path"; then
+    printf 'FAIL table-b17: matched-client table header missing or altered\n' >&2
+    bad=1
+  fi
+  if ! grep -qxF -- "$b17_table_sep" "$path"; then
+    printf 'FAIL table-b17: matched-client table separator missing or altered\n' >&2
+    bad=1
+  fi
+  for ((line_no = 0; line_no < 28; line_no++)); do
+    expected_line="${expected[$line_no]}"
+    local row c1 c2 c3 c4 c5 c6 c13
+    row="$(sed -n "$((line_no + 1))p" "$rows_tsv")"
+    if [ -z "$row" ]; then
+      printf 'FAIL table-b17: missing row %s\n' "$((line_no + 1))" >&2
+      bad=1
+      continue
+    fi
+    local -a cells=()
+    IFS=$'\t' read -r -a cells <<<"$row"
+    if [ "${#cells[@]}" -ne 13 ]; then
+      printf 'FAIL table-b17: row %s has %s cells, expected 13\n' "$((line_no + 1))" "${#cells[@]}" >&2
+      bad=1
+      continue
+    fi
+    c1="${cells[0]#\`}"
+    c1="${c1%\`}"
+    c2="${cells[1]}"
+    c3="${cells[2]}"
+    c4="${cells[3]}"
+    c5="${cells[4]}"
+    c6="${cells[5]}"
+    c13="${cells[12]}"
+    if [ "$c1|$c2|$c3|$c4|$c5|$c6|$c13" != "$expected_line" ]; then
+      printf 'FAIL table-b17: row %s construction/classification is %s/%s/%s/%s/%s/%s/%s, expected %s\n' \
+        "$((line_no + 1))" "$c1" "$c2" "$c3" "$c4" "$c5" "$c6" "$c13" "$expected_line" >&2
+      bad=1
+    fi
+    if ! [[ ${cells[6]} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+      printf 'FAIL table-b17: row %s req/s shape invalid: %s\n' "$((line_no + 1))" "${cells[6]}" >&2
+      bad=1
+    fi
+    if ! [[ ${cells[7]} =~ ^[0-9]+$ && ${cells[8]} =~ ^[0-9]+$ ]]; then
+      printf 'FAIL table-b17: row %s latency shape invalid: %s/%s\n' "$((line_no + 1))" "${cells[7]}" "${cells[8]}" >&2
+      bad=1
+    fi
+    if ! [[ ${cells[9]} =~ ^[0-9]+\.[0-9]{3}$ && ${cells[10]} =~ ^[0-9]+\.[0-9]{3}$ && ${cells[11]} =~ ^[0-9]+\.[0-9]{3}$ ]]; then
+      printf 'FAIL table-b17: row %s CPU/wall shape invalid: %s/%s/%s\n' "$((line_no + 1))" "${cells[9]}" "${cells[10]}" "${cells[11]}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+
+b17_guard_process_vocab() {
+  b17_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+b17_guard_local_path() {
+  b17_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+b17_guard_escape() {
+  b17_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+b17_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(b17_section "$path")" ]; then
+    printf 'FAIL guards-b17: matched-client section missing or empty\n' >&2
+    return 1
+  fi
+  if b17_guard_process_vocab "$path"; then
+    printf 'FAIL guards-b17: process or plan vocabulary in matched-client section\n' >&2
+    bad=1
+  fi
+  if b17_guard_local_path "$path"; then
+    printf 'FAIL guards-b17: machine-local, scratch, or /tmp path in matched-client section\n' >&2
+    bad=1
+  fi
+  if b17_guard_escape "$path"; then
+    printf 'FAIL guards-b17: escape artifact in matched-client section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+# --- Streaming proxy fixture benchmark in Reproducing ---
+group_fail=0
+proxy_streaming_bullet_count="$(printf '%s\n' "$repro_section" | grep -cF -- '- Streaming proxy fixture benchmark (' || true)"
+if [ "${proxy_streaming_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-proxy-streaming: streaming proxy fixture bullet appears %s times in Reproducing, expected exactly 1\n' "${proxy_streaming_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+proxy_streaming_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-proxy-streaming.sh --out bench/results/proxy-streaming' || true)"
+if [ "${proxy_streaming_driver_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-proxy-streaming: streaming proxy fixture driver command appears %s times in Reproducing, expected exactly 1\n' "${proxy_streaming_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+proxy_streaming_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' || true)"
+if [ "${proxy_streaming_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-proxy-streaming: streaming proxy shape contract command appears %s times in Reproducing, expected exactly 1\n' "${proxy_streaming_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+repro_proxy_flat="$(printf '%s\n' "$repro_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_repro_proxy_fact() {
+  if ! printf '%s' "$repro_proxy_flat" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-proxy-streaming: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_repro_proxy_fact cell-h1h1 '`h1_to_h1`'
+require_repro_proxy_fact cell-h1h2 '`h1_to_h2`'
+require_repro_proxy_fact cell-h2h1 '`h2_to_h1`'
+require_repro_proxy_fact cell-h2h2 '`h2_to_h2`'
+require_repro_proxy_fact fixed-counts '8 streams per cell, concurrency 4, 4 tokens per stream'
+require_repro_proxy_fact output-shape 'asserting fixture/bench output shape only and never measured values'
+require_repro_proxy_fact no-reference-rows 'no reference rows are recorded here'
+require_repro_proxy_fact test-fixture 'The test-only consumer fixture under `tests/proxy` covers delayed-token head/no-lookahead ordering'
+require_repro_proxy_fact fixture-coverage 'headers/status/trailers, more than four concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/limits, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain'
+require_repro_proxy_fact h2-unsupported 'H2 request-body streaming/duplex is unsupported over the public primitives'
+require_repro_proxy_fact no-library-route 'no library proxy route, policy, or configuration is shipped'
+require_repro_proxy_fact parser-controls 'positive and negative parser self-controls'
+require_repro_proxy_fact bounded-runner 'a bounded runner, exact row/key/fixed-count and stdout/`--out` identity checks, and covers fixture/bench output only'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-proxy-streaming: streaming proxy fixture benchmark bullet, driver/shape commands, four cells, fixed counts, output-shape-only wording, no reference rows, fixture coverage, H2 limitation, and no library proxy route present\n'
+fi
+
+b17_tmp="$(mktemp -d)"
+b17_control_fail=0
+b17_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-b17: %s detector result unexpected\n' "$name" >&2
+    b17_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-b17: %s\n' "$name"
+}
+b17_clean="$b17_tmp/clean.md"
+cp -- "$doc" "$b17_clean"
+if grep -qF -- "$b17_heading" "$b17_clean"; then
+  b17_control_check clean-heading b17_check_heading "$b17_clean" "$b17_clean" clean-pass
+  b17_control_check clean-facts b17_check_facts "$b17_clean" "$b17_clean" clean-pass
+  b17_control_check clean-table b17_check_table "$b17_clean" "$b17_clean" clean-pass
+  b17_control_check clean-guards b17_check_guards "$b17_clean" "$b17_clean" clean-pass
+  awk -v h="$b17_heading" '$0 == h {next} {print}' "$b17_clean" >"$b17_tmp/dirty-missing-heading.md"
+  b17_control_check missing-heading b17_check_heading "$b17_tmp/dirty-missing-heading.md" "$b17_clean" dirty-fail
+  nv_remove_literal '--matrix matched --workloads bodyless' "$b17_clean" "$b17_tmp/dirty-fact.md"
+  b17_control_check missing-fact b17_check_facts "$b17_tmp/dirty-fact.md" "$b17_clean" dirty-fail
+  nv_remove_literal '| `hyper-h2-multi-t8` | h2 | 8 | 8 | 8 | 8 |' "$b17_clean" "$b17_tmp/dirty-table.md"
+  b17_control_check missing-table-row b17_check_table "$b17_tmp/dirty-table.md" "$b17_clean" dirty-fail
+  awk -v h="$b17_heading" '$0 == h {print; print "synthetic planner note"; next} {print}' "$b17_clean" >"$b17_tmp/dirty-vocab.md"
+  b17_control_check section-vocab b17_check_guards "$b17_tmp/dirty-vocab.md" "$b17_clean" dirty-fail
+  awk -v h="$b17_heading" '$0 == h {print; print "synthetic /home/maren/example"; next} {print}' "$b17_clean" >"$b17_tmp/dirty-path.md"
+  b17_control_check section-local-path b17_check_guards "$b17_tmp/dirty-path.md" "$b17_clean" dirty-fail
+  awk -v h="$b17_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$b17_clean" >"$b17_tmp/dirty-escape.md"
+  b17_control_check section-escape b17_check_guards "$b17_tmp/dirty-escape.md" "$b17_clean" dirty-fail
+fi
+if [ "$b17_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-b17: matched-client doc detector controls failed\n' >&2
+  fail=1
+fi
+
+group_fail=0
+b17_check_heading "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-b17: matched-client section heading appears once immediately after matched-worker and before v0.29.0 pin adoption\n'
+fi
+group_fail=0
+b17_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-b17: matched-client construction, metrics, roles, loadgen ceiling, #225 status, table notes, limits, and cadence facts present\n'
+fi
+group_fail=0
+b17_check_table "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS table-b17: 28 matched-client table rows in declared order with construction, classification, and numeric shapes\n'
+fi
+group_fail=0
+b17_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-b17: matched-client section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+rm -rf -- "$b17_tmp"
+
+# --- v0.27.0 recorded sections, scope rulings, and current-prose guards ---
+v027_h2a='## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)'
+v027_h1q='## Recorded H1Q queued placement and rehome (LeanIn v0.30.0)'
+v027_proxy='## Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)'
+v027_ws='## Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)'
+v027_client='## Recorded v0.27.0 client work (LeanIn v0.30.0)'
+v027_scope='## Scope rulings and open follow-ups'
+v027_hist='## Historical benchmark naming'
+v027_repro='## Reproducing'
+v027_section() {
+  awk -v h="$1" '$0 == h {on=1; next} on && /^## / {exit} on' "$2"
+}
+v027_section_flat() {
+  v027_section "$1" "$2" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+v027_guard_blanket_lockfree() {
+  grep -qiE 'strictly lock-free on every path|all routes are lock-free|every path is lock-free|no locks anywhere' "$1"
+}
+v027_guard_library_proxy() {
+  grep -qiE 'shipped library proxy route|provides a library proxy route|library proxy route is shipped|ships a library proxy (route|policy|config)|library proxy policy is (provided|shipped)' "$1"
+}
+v027_tmp="$(mktemp -d)"
+v027_control_fail=0
+printf '%s\n' 'no strict lock-free claim is made; the test-only fixture ships no library proxy route, policy, or configuration.' >"$v027_tmp/clean.md"
+printf '%s\n' 'every path is lock-free' >"$v027_tmp/dirty-lockfree.md"
+if ! v027_guard_blanket_lockfree "$v027_tmp/dirty-lockfree.md" || v027_guard_blanket_lockfree "$v027_tmp/clean.md"; then
+  printf 'FAIL self-control-v027: blanket-lockfree detector unexpected result\n' >&2
+  v027_control_fail=1
+else
+  printf 'PASS self-control-v027: blanket-lockfree detector rejects dirty and accepts clean\n'
+fi
+printf '%s\n' 'provides a library proxy route' >"$v027_tmp/dirty-proxy.md"
+if ! v027_guard_library_proxy "$v027_tmp/dirty-proxy.md" || v027_guard_library_proxy "$v027_tmp/clean.md"; then
+  printf 'FAIL self-control-v027: library-proxy detector unexpected result\n' >&2
+  v027_control_fail=1
+else
+  printf 'PASS self-control-v027: library-proxy detector rejects dirty and accepts clean\n'
+fi
+if [ "$v027_control_fail" -ne 0 ]; then
+  fail=1
+fi
+
+group_fail=0
+v027_headings_ok=1
+for v027_h in "$v027_h2a" "$v027_h1q" "$v027_proxy" "$v027_ws" "$v027_client" "$v027_scope"; do
+  v027_count="$(grep -cxF -- "$v027_h" "$doc" || true)"
+  if [ "${v027_count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-v027: heading %s appears %s times, expected exactly 1\n' "$v027_h" "${v027_count:-0}" >&2
+    fail=1
+    group_fail=1
+    v027_headings_ok=0
+  fi
+  if [ -z "$(v027_section "$v027_h" "$doc")" ]; then
+    printf 'FAIL headings-v027: section %s is empty or missing\n' "$v027_h" >&2
+    fail=1
+    group_fail=1
+    v027_headings_ok=0
+  fi
+done
+v027_lineno() {
+  awk -v h="$1" '$0 == h {print NR; exit}' "$doc"
+}
+v027_h2a_line="$(v027_lineno "$v027_h2a")"
+v027_h1q_line="$(v027_lineno "$v027_h1q")"
+v027_proxy_line="$(v027_lineno "$v027_proxy")"
+v027_ws_line="$(v027_lineno "$v027_ws")"
+v027_client_line="$(v027_lineno "$v027_client")"
+v027_scope_line="$(v027_lineno "$v027_scope")"
+v027_hist_line="$(v027_lineno "$v027_hist")"
+v027_repro_line="$(v027_lineno "$v027_repro")"
+if [ "$v027_h2a_line" -ge "$v027_h1q_line" ] || [ "$v027_h1q_line" -ge "$v027_proxy_line" ] ||
+  [ "$v027_proxy_line" -ge "$v027_ws_line" ] || [ "$v027_ws_line" -ge "$v027_client_line" ] ||
+  [ "$v027_client_line" -ge "$v027_scope_line" ] || [ "$v027_scope_line" -ge "$v027_hist_line" ] ||
+  [ "$v027_hist_line" -ge "$v027_repro_line" ]; then
+  printf 'FAIL headings-v027: section order invalid (H2A %s, H1Q %s, proxy %s, WebSocket %s, client %s, scope %s, Historical %s, Reproducing %s)\n' \
+    "$v027_h2a_line" "$v027_h1q_line" "$v027_proxy_line" "$v027_ws_line" "$v027_client_line" "$v027_scope_line" "$v027_hist_line" "$v027_repro_line" >&2
+  fail=1
+  group_fail=1
+elif [ "$v027_headings_ok" -eq 1 ]; then
+  printf 'PASS headings-v027: six new recorded/scope sections present once in order before Historical benchmark naming and Reproducing\n'
+fi
+
+v027_require_section_fact() {
+  local section="$1" label="$2" text="$3" flat bad
+  flat="$(v027_section_flat "$section" "$doc")"
+  if [[ $flat != *"$text"* ]]; then
+    printf 'FAIL facts-v027: missing %s (%s)\n' "$label" "$text" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+group_fail=0
+v027_require_section_fact "$v027_h2a" h2a-base 'Measured base: `c8f963d75af0aa9411fbfcefcef28805bddc6aa6`'
+v027_require_section_fact "$v027_h2a" h2a-final-h2 'Final rebased alignment commit `4802275183c4edbf85d0b936ad48b4e193873165`'
+v027_require_section_fact "$v027_h2a" h2a-final-h2-sha '`287a47645b5a66757eeee2b15fcf5c9d4375d2a91bebcc604221bb28bfca08cc`'
+v027_require_section_fact "$v027_h2a" h2a-measured-h2 '`b6e5f7928224baf87637868fe600d978d037f5d4e9a30c9848b8ae689d8c15a9`'
+v027_require_section_fact "$v027_h2a" h2a-final-contract '`dcaa15d548036d42df900215c218dfa911ff36784d7cea1b66bd1833716a17db`'
+v027_require_section_fact "$v027_h2a" h2a-measured-contract '`92668d2669dc80028abbfc00ccdb072450c69fd4f9b763664735d0b64dfa8632`'
+v027_require_section_fact "$v027_h2a" h2a-pin 'LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`'
+v027_require_section_fact "$v027_h2a" h2a-fp21 'H2FP21'
+v027_require_section_fact "$v027_h2a" h2a-fp22 'H2FP22'
+v027_require_section_fact "$v027_h2a" h2a-fp23 'H2FP23'
+v027_require_section_fact "$v027_h2a" h2a-stage-keys '`spawns`, `channel`, `outcome-awaits`, `locks`, `waits`, `wake-alls`, `owner-stops`, `targeted-wakes`, `ring`, `sync-handlers`, `deferred-handlers`'
+v027_require_section_fact "$v027_h2a" h2a-scope 'The approved eager/ready owner-lane fast path covers attested eager/fixed response sources'
+v027_require_section_fact "$v027_h2a" h2a-319 'residual `#319`'
+v027_require_section_fact "$v027_h2a" h2a-mutex-inc 'increment `0.381/req`'
+v027_require_section_fact "$v027_h2a" h2a-notepoll-inc 'increment `0.127/req` with floor `3`'
+v027_require_section_fact "$v027_h2a" h2a-basemutex 'basemutex approximately `5/req`'
+v027_require_section_fact "$v027_h2a" h2a-watch '`Leaf.watchCancel` observer locks `3/req`, `8` wrapper-inclusive'
+v027_require_section_fact "$v027_h2a" h2a-pinned 'pinned scheduling `pinnedTaken` `2/req`'
+v027_require_section_fact "$v027_h2a" h2a-cancel '`Task.Cancel.new` allocating `2` internal `Std.Mutex` cells/req'
+v027_require_section_fact "$v027_h2a" h2a-adverse-alloc 'inline allocator entry calls/req 1138.93 -> 1195.36'
+v027_require_section_fact "$v027_h2a" h2a-adverse-dispatch 'dispatch-inline 1151.93 -> 1195.05'
+v027_require_section_fact "$v027_h2a" h2a-ir 'Ir/req 196155.1 -> 141093.3 and 198503.8 -> 141050.6'
+v027_require_section_fact "$v027_h2a" h2a-mailbox 'Ir/req 225984.7 -> 239104.6 and allocator calls/req 1380.967 -> 1457.863'
+v027_require_section_fact "$v027_h2a" h2a-p2 'The P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes and their behavior are preserved'
+v027_require_section_fact "$v027_h2a" h2a-mailbox-deferred 'Mailbox route adoption and speedups remain deferred (#298 option 2+1 / scope ruling, #302/#316)'
+v027_require_section_fact "$v027_h2a" h2a-paired '55363.32 (56269.08, 52912.85, 55363.32)'
+v027_require_section_fact "$v027_h2a" h2a-scaling '216813.92 | 3.9162'
+v027_require_section_fact "$v027_h2a" h2a-cadence 'Re-measure this section whenever `H2.lean`, the LeanIn pin, `bench-serving`, or the H2 inline route changes'
+v027_require_section_fact "$v027_h1q" h1q-placement 'each accepted fresh connection is rehomed through public `Conn.rehome`'
+v027_require_section_fact "$v027_h1q" h1q-spawn-on 'placed on that target worker'"'"'s owner lane through `Spawn.spawnOn`'
+v027_require_section_fact "$v027_h1q" h1q-g1 'G1 (`queued-carrier-rehome-placement`'
+v027_require_section_fact "$v027_h1q" h1q-g1-red 'isolated base `14e6109` is red on the off-acceptor assertion'
+v027_require_section_fact "$v027_h1q" h1q-g1-green 'green `242 PASS / 0 FAIL` (G1 `78/0`)'
+v027_require_section_fact "$v027_h1q" h1q-direct-slot '`hits=0 fallbacks=0`'
+v027_require_section_fact "$v027_h1q" h1q-fixed-work '2000 | 41.692 | 47971'
+v027_require_section_fact "$v027_h1q" h1q-scaling '107214; 119686'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-single '61709.8 (-38.4%)'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-single4 '61710.2 (-39.7%)'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-adverse '68414.0 (+9.8%)'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-adverse4 '68601.9 (+9.6%)'
+v027_require_section_fact "$v027_h1q" h1q-strace-single '3811 | 415 | 405 | 835 | 1670'
+v027_require_section_fact "$v027_h1q" h1q-strace-single-final '53 | 415 | 405 | 851 | 1687'
+v027_require_section_fact "$v027_h1q" h1q-strace-group '43 | 415 | 405 | 848 | 873'
+v027_require_section_fact "$v027_h1q" h1q-strace-group-final '45 | 419 | 409 | 856 | 879'
+v027_require_section_fact "$v027_h1q" h1q-eof 'all return rc 0 within 1-3 ms of EOF'
+v027_require_section_fact "$v027_h1q" h1q-contract-counts '`242 PASS / 0 FAIL` shared-group and `215 PASS / 0 FAIL` single-queued'
+v027_require_section_fact "$v027_h1q" h1q-no-100ms 'no strict 100 ms-elimination claim is made'
+v027_require_section_fact "$v027_proxy" proxy-sink '`HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`)'
+v027_require_section_fact "$v027_proxy" proxy-h2sink '`HttpServerLeanin.H2ResponseSink`'
+v027_require_section_fact "$v027_proxy" proxy-plans '`PinnedResponsePlan`'
+v027_require_section_fact "$v027_proxy" proxy-h2plan '`H2ResponsePlan`'
+v027_require_section_fact "$v027_proxy" proxy-streamjob 'capacity-1 `StreamJob`'
+v027_require_section_fact "$v027_proxy" proxy-cs '`check/ClientStreamingContract.lean` prints one PASS line per row for CS1-CS5'
+v027_require_section_fact "$v027_proxy" proxy-policy '`packages/transport-leanin/check/ClientStreamPolicyContract.lean` pins 18 rows'
+v027_require_section_fact "$v027_proxy" proxy-fixture '`tests/proxy/ProxyStreamingFixtureCheck.lean`'
+v027_require_section_fact "$v027_proxy" proxy-cells 'cells `h1_to_h1`, `h1_to_h2`, `h2_to_h1` and `h2_to_h2`'
+v027_require_section_fact "$v027_proxy" proxy-shape '`bench/contracts/proxy-streaming-shape.sh`'
+v027_require_section_fact "$v027_proxy" proxy-no-library 'ship no library proxy route, policy, or configuration'
+v027_require_section_fact "$v027_proxy" proxy-235 'issue `#235` is deferred'
+v027_require_section_fact "$v027_proxy" proxy-h2-unsupported 'H2 request-body streaming/duplex is unsupported over the public primitives'
+v027_require_section_fact "$v027_ws" ws-w1 'W1 concurrent-writer admission, close-while-read, and close timeout'
+v027_require_section_fact "$v027_ws" ws-w2 'W2 canonical neutral session core and carrier seam'
+v027_require_section_fact "$v027_ws" ws-w3 'W3 additive long-lived and multiplexed surface'
+v027_require_section_fact "$v027_ws" ws-session '`Http.WebSocket.Session`'
+v027_require_section_fact "$v027_ws" ws-consolidation '`websocket-std` shares the same neutral session under `Policy.exclusive`'
+v027_require_section_fact "$v027_ws" ws-sendqueue '`Http.WebSocket.SendQueue`'
+v027_require_section_fact "$v027_ws" ws-pump '`startPump`/`Pump`'
+v027_require_section_fact "$v027_ws" ws-batch '`receiveBatch?`/`receiveBatchWith?`'
+v027_require_section_fact "$v027_ws" ws-retained '`Socket` view (`readView?`/`readWithView?`'
+v027_require_section_fact "$v027_ws" ws-fragment 'outbound fragmentation'
+v027_require_section_fact "$v027_ws" ws-eighteen 'Eighteen standalone contracts under `packages/websocket-leanin/check/`'
+v027_require_section_fact "$v027_ws" ws-nats '`packages/websocket-leanin/check/fixtures/nats-shape-peer.c`'
+v027_require_section_fact "$v027_ws" ws-client-shape '`bench/contracts/websocket-client-shape.sh`'
+v027_require_section_fact "$v027_ws" ws-no-nats 'Neither ships NATS protocol policy or a NATS server route'
+v027_require_section_fact "$v027_ws" ws-preserve 'All historical WebSocket echo, concurrent echo, and paired sections and rows remain preserved as history'
+v027_require_section_fact "$v027_client" client-c1 'C1 HTTP/2 client stream-handle table fix (`#222`)'
+v027_require_section_fact "$v027_client" client-c2 'C2 HTTP/1.1 single-pass response parser (`#223`)'
+v027_require_section_fact "$v027_client" client-c3 'C3 client owner-lane and runtime fast path'
+v027_require_section_fact "$v027_client" client-overhead '`packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`'
+v027_require_section_fact "$v027_client" client-paired '`558255.4` -> `502700.1`'
+v027_require_section_fact "$v027_client" client-paired-h1 '`357096.3` -> `351407.2`'
+v027_require_section_fact "$v027_client" client-302 'general zero-allocation `Pinned.liftIO`'
+v027_require_section_fact "$v027_client" client-cv 'CV1-CV12'
+v027_require_section_fact "$v027_client" client-policy '`check/ClientStreamPolicyContract.lean` pins 18 rows'
+v027_require_section_fact "$v027_client" client-cs 'CS1-CS5'
+v027_require_section_fact "$v027_client" client-tests '`tests/client/StreamContract.lean`, `tests/client/ClientCoreContract.lean` and `tests/client/SignerContract.lean`'
+v027_require_section_fact "$v027_client" client-sv 'SV1-SV5'
+v027_require_section_fact "$v027_client" client-preserve 'Historical client sections remain preserved'
+v027_require_section_fact "$v027_scope" scope-approved 'Strict lock-free scope ruling approved (2026-12-23)'
+v027_require_section_fact "$v027_scope" scope-319 '`#319`'
+v027_require_section_fact "$v027_scope" scope-mailbox 'Mailbox route adoption and speedups remain deferred (#298 option 2+1 / scope ruling, #302, #316)'
+v027_require_section_fact "$v027_scope" scope-e1h2r 'existing merged E1/H2R mailbox behavior and rows are preserved and not claimed lock-free or faster'
+v027_require_section_fact "$v027_scope" scope-mailbox-034 'LeanIn `v0.34.0` carries the bounded owner-wake fast path for `StreamJob`/`Mpsc` and bounded client and internal fast paths'
+v027_require_section_fact "$v027_scope" scope-unmatched 'unmatched-thread rows (including single-process `node-h1` rows) are diagnostic-only'
+v027_require_section_fact "$v027_scope" scope-matched 'Matched-thread rows are the only accepted Node and hyper comparison'
+v027_require_section_fact "$v027_scope" scope-235 '`#235` stays open/deferred'
+v027_require_section_fact "$v027_scope" scope-233 '`#233` and `#234` remain follow-up items for teardown workaround removal'
+v027_require_section_fact "$v027_scope" scope-leanin-follow 'adopts `Pinned.finally` while preserving the synchronous `pinnedCallback` bookkeeping'
+v027_require_section_fact "$v027_scope" scope-pin 'LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` is the current pin'
+v027_require_section_fact "$v027_scope" scope-v034 'LeanIn `v0.34.0` carries the `#315` `Pinned.finally` owner-stop teardown cleanup'
+v027_require_section_fact "$v027_scope" scope-issues '`#142`/`#143` are recommended to close once final acceptance holds and the matched-thread reference rows recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)** are in place'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-v027: H2A/H1Q/proxy/WebSocket/client recorded facts and scope rulings present\n'
+fi
+
+group_fail=0
+v027_opening_flat="$(awk '/^## Construction$/{exit} {print}' "$doc" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [[ $v027_opening_flat != *'**Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to H2A recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to H1Q recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to proxy recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to WebSocket recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded v0.27.0 client work (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to client work recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Scope rulings and open follow-ups**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to scope rulings section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to v0.27.0 matched-thread reference record missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+v027_guard_stale_reference_prose() {
+  grep -qF -e 'will be added after the reference run' -e 'no v0.27.0 reference rows are claimed' -e 'the focused client performance harness baseline is prepared but not yet recorded' "$1"
+}
+printf '%s\n' 'the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.' >"$v027_tmp/clean-reference.md"
+printf '%s\n' 'the v0.27.0 matched-thread reference record will be added after the reference run' >"$v027_tmp/dirty-reference.md"
+v027_stale_control_fail=0
+if ! v027_guard_stale_reference_prose "$v027_tmp/dirty-reference.md" || v027_guard_stale_reference_prose "$v027_tmp/clean-reference.md"; then
+  printf 'FAIL self-control-v027: stale-reference-prose detector unexpected result\n' >&2
+  fail=1
+  v027_stale_control_fail=1
+fi
+if v027_guard_stale_reference_prose "$doc"; then
+  printf 'FAIL stale-reference-v027: stale pending reference prose remains in current document\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$v027_stale_control_fail" -eq 0 ] && [ "$group_fail" -eq 0 ]; then
+  printf 'PASS self-control-v027: stale-reference-prose detector rejects dirty and accepts clean; current document clean\n'
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS opening-v027: opening points to new recorded sections and the recorded reference section\n'
+fi
+
+v027_tmp_guards="$v027_tmp/guards.md"
+{
+  for v027_h in "$v027_h2a" "$v027_h1q" "$v027_proxy" "$v027_ws" "$v027_client" "$v027_scope"; do
+    v027_section "$v027_h" "$doc"
+  done
+  awk '/^## Construction$/{exit} {print}' "$doc"
+} >"$v027_tmp_guards"
+group_fail=0
+if v027_guard_blanket_lockfree "$v027_tmp_guards"; then
+  printf 'FAIL guards-v027: blanket strict-lock-free claim in new current prose\n' >&2
+  fail=1
+  group_fail=1
+fi
+if v027_guard_library_proxy "$v027_tmp_guards"; then
+  printf 'FAIL guards-v027: positive library proxy route/policy/config claim in new current prose\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-v027: new current prose contains no blanket strict-lock-free or positive library-proxy claim\n'
+fi
+rm -rf -- "$v027_tmp"
+
+# --- Recorded v0.27.0 matched-thread reference instance section ---
+v027_ref='## Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)'
+v027_ref_tmp="$(mktemp -d)"
+v027_ref_ok=1
+v027_ref_count="$(grep -cxF -- "$v027_ref" "$doc" || true)"
+if [ "${v027_ref_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-v027-ref: reference section heading appears %s times, expected exactly 1\n' "${v027_ref_count:-0}" >&2
+  fail=1
+  v027_ref_ok=0
+fi
+v027_ref_line="$(v027_lineno "$v027_ref")"
+if [ -z "$v027_ref_line" ] || [ "$v027_ref_line" -le "$v027_scope_line" ] || [ "$v027_ref_line" -ge "$v027_hist_line" ]; then
+  printf 'FAIL headings-v027-ref: reference section not ordered after Scope rulings and before Historical benchmark naming\n' >&2
+  fail=1
+  v027_ref_ok=0
+fi
+v027_ref_section_flat="$(v027_section_flat "$v027_ref" "$doc")"
+v027_ref_needles() {
+  cat <<'V027_REF_FACTS'
+code-state@@@collector commit `834f2e3`
+leanin-pin@@@LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+docs-commits@@@documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, `c997329`, `58f3505`, and all subsequent documentation-only commits through the final documentation commit do not change code or bench binaries
+deleted-instance@@@The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned
+raw-external@@@raw outputs stay external and untracked
+host@@@leased spot `c4-highcpu-8` with 8 vCPU / 16 GB cloud shape (`ram_total_mb=15992`) in `europe-west9-a`
+kernel@@@NixOS Linux `6.18.64` x86_64
+nproc@@@`nproc=8`
+cpu@@@INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz
+kvm@@@under KVM
+load-start@@@0.77/1.00/0.57
+load-main@@@2.73/2.63/2.25
+load-resume@@@1.87/1.86/2.02
+threads-env@@@`LEAN_NUM_THREADS` and `OMP_NUM_THREADS` were unset
+offline@@@`CARGO_NET_OFFLINE=true`
+tool-valgrind@@@valgrind `3.27.1`
+tool-node@@@Node `v24.21.0`
+tool-hyper@@@hyper `1.13.1`
+tool-tokio@@@tokio `1.54.2`
+tool-nix@@@Nix `2.34.9`
+serving-command@@@bench/scripts/run-serving-matrix.sh --profile matched --rounds 3 --nrequests 10000
+shared-command@@@bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 10
+h1-cg-command@@@bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --requests 200
+h1-compat-cg-command@@@bench/scripts/run-h1-callgrind.sh --arm h1-compat --requests 200
+h2-cg-command@@@bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200
+h2-dispatch-cg-command@@@bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200
+h2-stage-command@@@bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-inline --workers 1 --passes 2 --requests 800
+h1-old-command@@@bench/scripts/run-h1-old-shape.sh --out
+client-scaling-command@@@bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 3 --warmup-seconds 2 --measure-seconds 5
+client-perf-command@@@bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --workloads
+proxy-command@@@bench/scripts/run-proxy-streaming.sh --out
+ws-client-command@@@bench/scripts/run-websocket-client-bench.sh --out
+ws-command@@@bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4
+split@@@The main series was split across a master invocation and two continuation invocations
+status-exit@@@all exited 0
+partial-bodyless@@@`client-perf-bodyless` produced 67 row files and `client-perf-small` produced 19 row files, each only a round-1 partial
+partial-small@@@`client-perf-small` produced 19 row files
+anchor-error@@@anchor-hyper client failure: h2 request: http2 error
+anchor-independent@@@independent of our client
+handshake-files@@@`handshake` produced 114 row files
+backpressure-files@@@`backpressure` produced 57 row files
+matched-rule@@@Matched-thread rows are the only accepted Node and hyper comparison
+diag-rule@@@any unmatched-thread row, including the `node-h1` old-shape rows below, is diagnostic-only
+matrix-78@@@The 78 measured runs (26 arms × 3 rounds)
+attestation@@@carry `matrix-server` `serve-server` attestation
+lean-4-connections@@@Lean arms use 4 client connections per arm
+carrier-zero@@@`queue_depth=0` and `pinned_depth=0`
+park-unpark@@@park counts 6, 2, and 3 with equal unpark counts
+shared-construction@@@three rounds in alternating order, 2 s warmup, 10 s measure, 4 clients, HTTP/2 rows at `m=8`
+callgrind-unit@@@Ir/request = Ir total / 200
+callgrind-alloc-unit@@@alloc Ir/request = alloc Ir / 200
+callgrind-categories@@@http 32.7%, runtime 37.7%, alloc 13.2%, system 5.2%, other 11.2%
+callgrind-no-claims@@@no strict sequential-lock-free, zero-allocation, or speedup claim is made
+callgrind-deterministic@@@Callgrind symbol counts are deterministic only under the fixed workload
+residual-319@@@Residual `#319` and the deferred `#298`/`#302`/`#316` mailbox work remain
+h1-single-pthread@@@`h1-single-pinned-buffered` | `pthread_mutex_lock` | 14.260
+h1-single-watch-absent@@@no symbol calls in window
+h1-compat-pthread@@@`h1-compat` | `pthread_mutex_lock` | 39.300
+h1-compat-watch@@@`Leaf_watchCancel_spec` atomically spec | 0.475
+h1-compat-watch-lams@@@`Leaf_watchCancel`, lam0, lam0_boxed, lam1, lam1_boxed symbols | 0.160 / 0.160 / 0.160 / 0.160 / 0.160
+h2-inline-ownerstop@@@`h2-carrier-group-pinned-streaming-inline` | `OwnerStop_firesOnRegisteredLane` | 1.000
+h2-dispatch-ownerstop@@@`h2-carrier-group-pinned-streaming-dispatch-inline` | `OwnerStop_firesOnRegisteredLane` | 1.000
+h2-inline-pthread@@@`h2-carrier-group-pinned-streaming-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030
+h2-dispatch-direct@@@`h2-carrier-group-pinned-streaming-dispatch-inline` | `direct_gate_enter` | 3.000
+stage-provenance@@@route-counter provenance for the route stage timestamps and crossing counts
+stage-route-level@@@These are route-level counters, not runtime lock counts
+stage-crossings@@@Both passes report crossing rows `spawns=0`, `channel=0`, and `outcome-awaits=0`
+stage-client@@@client p50/p99 is 32.000us/43.000us in pass 1 and 32.000us/40.000us in pass 2
+oldshape-meta-arms@@@oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta-nproc@@@oldshape-meta nproc=8
+oldshape-meta-cpu@@@oldshape-meta cpu_model=INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz
+oldshape-meta-caveat@@@values are recorded, never asserted
+oldshape-27@@@The 27 old-shape rows as printed
+oldshape-unit@@@req_s` is requests per second computed as `requests * 1000 / elapsed_ms`
+oldshape-node-diag@@@The `node-h1` single-process rows here are unmatched-thread diagnostic-only rows
+client-scaling-construction@@@concurrency=8`, `connections=workers`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2
+client-scaling-ceiling@@@ceiling-reference` loadgen rows (labelled ceiling references, not serving comparisons)
+client-scaling-failed@@@all 28 rows completed with `failed=0` and `busy=0`
+client-scaling-node-diag@@@unmatched construction rows are diagnostic-only
+client-perf-coverage@@@`client-perf-handshake` has 114 row files with full 3-round coverage, `client-perf-backpressure` has 57 row files with full 3-round coverage
+client-perf-partial@@@`bodyless` and `small` are not full 3-round results
+client-perf-anchor@@@`bodyless` failed at `hyper-h2-single` round 1 and `small` failed at `hyper-h2-multi` round 1
+proxy-fixture@@@Test-only fixture `proxy-streaming-fixture`: 8 streams per cell, 4 tokens per stream, concurrency 4
+proxy-summary@@@scenarios=4 ok=4 fail=0
+proxy-no-library@@@no library proxy route, policy, or configuration is shipped
+proxy-235@@@Issue `#235` remains deferred
+proxy-h2-unsupported@@@H2 downstream request-body streaming/duplex is unsupported over the public primitives
+ws-client-summary@@@scenarios=6 ok=6 fail=0
+ws-meta@@@timestamp=2026-12-23T19:16:05Z
+ws-rounds@@@rounds 3, messages 500, upgrades 100, warmup 20, connections 4, in-flight 4, workers 4
+ws-ceiling-ref@@@ceiling rows are reference-only raw TCP echo controls, not server route rows
+ws-32@@@The 32-arm table has 5 ceiling, 10 concurrent, 10 echo, 5 socket, and 2 upgrade rows
+final-root@@@Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and `http-suite`): 2238 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
+final-earlier@@@documentation-only commit `f86739c` on the identical collector code state `834f2e3`
+final-suite@@@1685 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0
+final-package@@@9919 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0
+final-c9b@@@the known pre-existing `C9b` `ECONNRESET` flake was observed once
+final-c9b-retry@@@the immediate retry passed
+final-h1-shape@@@49 `PASS` / 0 `FAIL` / 0 `GAP`, `H1_SHAPE_RC=0`
+final-cv@@@FAIL CV3: CV3 h2 await streamId? mismatch
+final-cv-rerun@@@an immediate rerun of the client verification contract printed `PASS CV3`
+final-downstream@@@the full downstream run printed 5345 `PASS` / 0 `FAIL` / 1 `GAP`, exit 0
+final-pumptrace@@@the two `http-pumptrace-contract` rows
+final-pumptrace-base@@@pre-existing and reproduced identically on the clean base `b9b5c17`
+final-pumptrace-omitted@@@`http-pumptrace-contract` was omitted
+final-pumptrace-ref@@@no reference-run status is claimed for it
+final-docs@@@`performance-doc-shape.sh` 453 `PASS` / 0 `FAIL`, `agents-inventory.sh` 187 `PASS` / 0 `FAIL`, and `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`, all exit 0, and scoped `treefmt --ci` reported 0 changed files
+limits-host@@@values are from one shared leased reference instance with host-load variance recorded above and target noise
+limits-route-counters@@@H2 stage rows are route-level counters, not runtime lock counts
+limits-open@@@`#319`, the deferred mailbox work (`#298`/`#302`/`#316`), and `#235` remain open
+limits-deleted@@@the leased instance was deleted after results
+limits-external@@@raw outputs stay external and untracked
+limits-no-threshold@@@no thresholds are asserted
+limits-preserved@@@every historical row, heading, command, meta block, and annotation remains preserved
+limits-cadence@@@Re-measure this section whenever the tested serving, client, H1, H2, proxy, WebSocket, bench driver, LeanIn pin, or host surface changes
+V027_REF_FACTS
+}
+v027_ref_facts_fail=0
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  label="${line%%@@@*}"
+  needle="${line#*@@@}"
+  if [[ $v027_ref_section_flat != *"$needle"* ]]; then
+    printf 'FAIL facts-v027-ref: missing %s (%s)\n' "$label" "$needle" >&2
+    fail=1
+    v027_ref_ok=0
+    v027_ref_facts_fail=1
+  fi
+done <<<"$(v027_ref_needles)"
+if [ "$v027_ref_facts_fail" -eq 0 ]; then
+  printf 'PASS facts-v027-ref: reference code state, host, commands, matched rule, matrix, callgrind, stage, H1, client, proxy, WebSocket, verification, and limits facts present\n'
+fi
+v027_ref_table_rows() {
+  awk -v hdr="$1" '$0 == hdr {on=1; next} on && /^\|/ {rows++; next} on {exit} END {print rows+0}' "$doc"
+}
+v027_ref_table_check() {
+  local label="$1" hdr="$2" expected_rows="$3" got
+  got="$(v027_ref_table_rows "$hdr")"
+  if [ "$got" -ne "$expected_rows" ]; then
+    printf 'FAIL tables-v027-ref: %s table has %s rows including separator, expected %s\n' "$label" "$got" "$expected_rows" >&2
+    fail=1
+    v027_ref_ok=0
+  elif ! grep -qxF -- "$hdr" "$doc"; then
+    printf 'FAIL tables-v027-ref: %s header missing or altered\n' "$label" >&2
+    fail=1
+    v027_ref_ok=0
+  fi
+}
+v027_ref_table_check serving '| Arm | workers/runtime | req/s median (min-max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |' 27
+v027_ref_table_check shared '| Arm | workers | req/s median (min-max) | p50 | p99 | server_connections |' 18
+v027_ref_table_check callgrind '| Arm | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Category shares | Ir/req unit and construction | alloc Ir/req unit and construction |' 5
+v027_ref_table_check oldshape '| arm | workload | connections | requests | elapsed_ms | req_s | errors | req_s unit and construction |' 28
+v027_ref_table_check client-scaling '| Arm | client | protocol | workload | m | match_class | req/s median (min-max) | p50 | p99 | connections |' 29
+v027_ref_table_check client-perf '| Arm | proto | workload | handshake | max_connections | connections | m | conc | req/s median (min-max) | p50 | p99 | completed | failed | busy | rows |' 144
+v027_ref_table_check proxy '| cell | downstream | upstream | token p50 | token p99 | ttfb | streams_per_sec | concurrent_streams | rss_kb | client_cpu_s | server_cpu_s |' 5
+v027_ref_table_check websocket '| kind | arm | size | msgs_s median (min-max) | p50 median | p99 median | rounds |' 33
+if [ "$v027_ref_ok" -eq 1 ]; then
+  printf 'PASS tables-v027-ref: serving 26, shared 17, callgrind 4, old-shape 27, client-scaling 28, client-perf 143 rows, proxy 4, WebSocket 32 rows present with headers\n'
+fi
+rm -rf -- "$v027_ref_tmp"
 
 exit "$fail"

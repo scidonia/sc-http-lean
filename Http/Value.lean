@@ -649,18 +649,82 @@ structure BodyReader where
   /-- The next observation from this cursor. -/
   next : IO BodyRead
 
+namespace BodySource
+
+/-! ### Attested eager bytes -/
+
+private structure EagerBytesImpl where
+  bytes : ByteArray
+
+/-- The opaque attestation that a `BodySource` carries fixed eager bytes supplied to
+`BodySource.ofBytes`. Its constructor and implementation are private, so no caller can construct
+an attestation or read through it; one is created only by `BodySource.ofBytes`, and its bytes are
+read only through `BodySource.eagerBytes?`.
+
+`BodySource` keeps its public record constructor, projections, and record updates for existing
+source compatibility. A caller that already holds an attestation can therefore move it to a source
+with a different `openReader` or `length` through those public eliminators; that reports the moved
+bytes as eager but does not create an attestation for other bytes. Only `BodySource.ofBytes`
+creates an attestation, and it sets the length, reader, and attested bytes together. -/
+structure EagerBytes where
+  private mk ::
+  private impl : EagerBytesImpl
+
+namespace EagerBytes
+
+private def ofBytes (bytes : ByteArray) : EagerBytes :=
+  ⟨⟨bytes⟩⟩
+
+private def bytes (e : EagerBytes) : ByteArray :=
+  e.impl.bytes
+
+end EagerBytes
+
+private def fixedBytesReader (bytes : ByteArray) : IO BodyReader := do
+  let delivered ← IO.mkRef bytes.isEmpty
+  pure { next := do
+    if ← delivered.get then
+      pure .end
+    else
+      delivered.set true
+      pure (.piece bytes) }
+
+end BodySource
+
 /-- A request body delivered piece by piece instead of as one array, so an upload need not be
 materialised as a whole. `openReader` starts a fresh cursor over the same pieces and is called once
 per exchange attempt; the adapter keeps only the piece it is writing. `length`, when present, is the
 exact total byte count the transport writes in `Content-Length` and validates against the pieces
 it pulls. When it is absent the transport frames the pieces with chunked transfer coding rather
 than inventing a count. `openReader` is an effect the adapter performs; this value only carries
-it. -/
+it.
+
+`BodySource.ofBytes` builds the fixed-bytes form, whose `eagerBytes?` reports exactly those bytes;
+a source built from a record literal has no eager attestation, so `eagerBytes?` is `none`. -/
 structure BodySource where
   /-- The exact total byte count, when the source knows it. -/
   length : Option Nat := none
   /-- Open a fresh cursor over the pieces. -/
   openReader : IO BodyReader
+  /-- The fixed-bytes attestation carried by a source constructed with `BodySource.ofBytes`. -/
+  private eager? : Option BodySource.EagerBytes := none
+
+namespace BodySource
+
+/-- Build a fixed-bytes source whose `length` is `bytes.size`, whose `openReader` starts a fresh
+cursor yielding `.piece bytes` once and then `.end` on every call (an empty array ends
+immediately), and whose `eagerBytes?` is `some bytes`. -/
+def ofBytes (bytes : ByteArray) : BodySource :=
+  { length := some bytes.size
+    openReader := fixedBytesReader bytes
+    eager? := some (EagerBytes.ofBytes bytes) }
+
+/-- The exact fixed bytes attested for a source built by `BodySource.ofBytes`, or `none` for an
+ordinary source literal. -/
+def eagerBytes? (source : BodySource) : Option ByteArray :=
+  source.eager?.map EagerBytes.bytes
+
+end BodySource
 
 /-- A request as a transport would send it. A request carries exactly one body form: the whole-body
 `body` array, or an incremental `bodySource`. `Request.bodyConflict?` reports a request that
@@ -679,6 +743,9 @@ structure Response where
   status : Status
   headers : Array Header := #[]
   body : ByteArray := .empty
+  /-- Trailing header fields the peer sent after the body, in wire order. Empty when the
+  response carried no trailers. -/
+  trailers : Array Header := #[]
 
 /-- The head of a response whose body is delivered incrementally. The body bytes and trailing
 fields follow as separate `StreamPiece` values, so the head is available before the body. -/

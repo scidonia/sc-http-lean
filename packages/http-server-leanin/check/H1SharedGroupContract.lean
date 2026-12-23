@@ -2,14 +2,20 @@
   H1 carrier-group shared-port contract: the public `HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` route serves
   buffered HTTP/1.1 on a carrier group with queued connection bodies.
 
-  Model: topology = carrier-group with p = workers = acceptors, one acceptor on each worker/carrier
-  (p worker threads, p carriers, p accept loops) sharing one group-bound listener and port;
-  placement = queued (each accepted connection's body runs on the shared work pool, not a pinned
-  lane and with no per-connection pinned delivery route installed); handler contract = buffered
+  Model: topology = carrier-group with p = workers = carriers = acceptors, one acceptor on each
+  worker/carrier (p worker threads, p carriers, p accept loops) sharing one group-bound listener
+  and port; placement = queued/rehomed (each accepted fresh `Conn` is rehomed to a target carrier
+  for p > 1 with a per-connection delivery route installed, and its buffered body and handler are
+  queued on the target owner carrier lane, while for p = 1 the connection stays on its carrier);
+  handler contract = buffered
   (`BufferedHandler Context`, complete request body before dispatch, response body drained before the
   head declares its size); protocol = h1. A p=2 row has two workers, two carriers and two
   acceptors (one per carrier); a p=1 row has one worker, one carrier and one acceptor (also in the
-  pool).
+  pool). `onAccepted?` observes the accepting carrier loop id read once via
+  `Conn.acceptedLoopId?` on the acceptor thread before any rehome, still a member of the
+  returned carrier thread ids; the p acceptors remain one per carrier. After a connection is
+  rehomed to its target owner carrier, its body and handler run on that target owner carrier for
+  p > 1.
 
   Actor: a consumer of `http-server-leanin` that creates a `LeanIn.Runtime.Executor`, calls the
   public `serveH1CarrierGroupQueuedBuffered` route over loopback with a check-owned `BufferedHandler Unit`, a required
@@ -18,8 +24,9 @@
   Boundary: the public `serveH1CarrierGroupQueuedBuffered` route entry, its announced loopback listener/port, raw
   HTTP/1.1 wire bytes on `127.0.0.1`, the handler/`onBodyFailure`/`onAccepted?` callbacks,
   `RequestLimits`, `count?`, and the returned `(Carriers × Except IO.Error Unit)` observed through
-  public `Carriers.count`/`Carriers.tids`/`Carriers.loopObservations`/`Carriers.stop`/
-  `Carriers.join`. Nothing inside the route body, connection machine, or runtime is reached.
+  public `Carriers.count`/`Carriers.tids`/`Carriers.loopObservations`/`Carriers.loopFor?`/
+  `Carriers.stop`/`Carriers.join` and public `CarrierLoop.directOpCounts` (as observed by row 7).
+  Nothing inside the route body, connection machine, or runtime is reached.
 
   No mock or fake exists: every row uses the real public route over loopback with check-owned
   clients and handler/callback values, and no assertion reads elapsed time or a clock.
@@ -52,6 +59,14 @@
        acceptors, one per carrier) observes exactly one accepting loop id per accepted connection,
        every value a member of the route's carrier thread ids, while a same-run control with
        `onAccepted? := none` serves the same scripted responses.
+    7. `queued-carrier-rehome-placement` — p=4 route (four workers = four carriers = four
+       acceptors, one per carrier) serves 12 ordered sequential `Connection: close` connections
+       with unique targets `/h1-group/rehome/<index>`; every observed accepted-loop id, observer
+       callback thread id, and handler thread id is a returned carrier thread id, the observer
+       callback and handler for each connection share a returned target carrier thread id that
+       differs from the observed accepting-loop id, the handler thread ids and accepted-loop ids
+       each span at least two distinct carrier threads, and direct-slot counts are recorded
+       best-effort (0 direct hits or unavailable).
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-shared-group-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h1-shared-group-contract'
@@ -1599,6 +1614,198 @@ def runAcceptedConnectionObservation : IO Bool := do
     observedEntriesOk && observedMembershipOk && controlRouteOk && controlTeardownOk &&
     controlFailuresOk && controlClientOk)
 
+/-! ## 7. Queued-carrier rehome placement (p = 4) -/
+
+def rehomeConnectionCount : Nat := 12
+
+def rehomeTarget (index : Nat) : String := s!"/h1-group/rehome/{index}"
+
+def rehomeBodyForTarget (target : String) : ByteArray :=
+  ("H1SharedGroup-rehome" ++ target).toUTF8
+
+def rehomeRequest (index : Nat) : ByteArray := h1CloseRequest (rehomeTarget index)
+
+def rehomeResponsesClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (Array ByteArray) := do
+  let mut wires : Array ByteArray := #[]
+  for index in List.range rehomeConnectionCount do
+    let wire ← withClient port fun client =>
+      sendCloseRequestReadAll client (rehomeRequest index)
+    wires := wires.push wire
+  pure wires
+
+def rehomeTidNow : IO Nat := do
+  pure (← IO.getTID).toNat
+
+def runCarrierRehomePlacement : IO Bool := do
+  let g1Label := "G1 queued-carrier-rehome-placement"
+  let observerEntries ← Std.Mutex.new (#[] : Array (Option Nat × Nat))
+  let handlerEntries ← Std.Mutex.new (#[] : Array (String × Nat))
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
+    fun () request => do
+      let target := request.head.target
+      let tid ← (monadLift rehomeTidNow : LeanIn.Task.EAsync IO.Error Nat)
+      monadLift (mutexPush handlerEntries (target, tid) : IO Unit)
+      pure { status := { code := 200 },
+             body := some (finiteSource (rehomeBodyForTarget target)) }
+  let observe : Option Nat → IO Unit := fun value => do
+    let observerTid ← rehomeTidNow
+    mutexPush observerEntries (value, observerTid)
+  let run ← withGroupRoute 4 rehomeConnectionCount handler rehomeResponsesClient
+    (observe? := some observe)
+  let routeOk ← checkRouteOkRecorded
+    s!"{g1Label}: the route returns .ok ()" run.routeOutcome?
+  let teardownOk ← checkCarrierTeardown
+    s!"{g1Label}: the returned carriers stop and join cleanly" run.carrierTeardown
+  let announceCountOk ← checkEq
+    s!"{g1Label}: the announce callback was invoked exactly once" 1 run.announceCount
+  let failuresOk ← checkNoFailures
+    s!"{g1Label}: no connection body failed on the route" run.failures
+  let clientOk ←
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{g1Label}: all 12 sequential client connections complete"
+          s!"the client failed: {errorTag error}"
+        pure false
+    | .ok wires => do
+        let countOk ← checkEq
+          s!"{g1Label}: the client completed 12 responses" rehomeConnectionCount wires.size
+        let mut ok := countOk
+        for index in List.range rehomeConnectionCount do
+          match wires[index]? with
+          | some wire =>
+              let target := rehomeTarget index
+              let responseOk ← checkWireResponse
+                s!"{g1Label} connection {index} target {target}" wire 200
+                (rehomeBodyForTarget target) (some false)
+              ok := responseOk && ok
+          | none => do
+              reportFailure s!"{g1Label} connection {index}" "no response was recorded"
+              ok := false
+        pure ok
+  let mut ok := routeOk && teardownOk && announceCountOk && failuresOk && clientOk
+  match run.carriers? with
+  | none => do
+      reportFailure s!"{g1Label}: the route returns its carrier capability"
+        "no carrier capability was recorded"
+      pure false
+  | some carriers => do
+      let countOk ← checkEq
+        s!"{g1Label}: the route returned four carriers" 4 (LeanIn.Runtime.Carriers.count carriers)
+      let tids ← LeanIn.Runtime.Carriers.tids carriers
+      let tidsCountOk ← checkEq
+        s!"{g1Label}: all four carrier threads recorded their ids" 4 tids.length
+      let tidsDistinctOk ← checkThat
+        s!"{g1Label}: the four carrier thread ids are distinct"
+        s!"observed {reprStr tids}" (listDistinct tids)
+      let loops ← LeanIn.Runtime.Carriers.loopObservations carriers
+      let loopsOk ← checkValueEq
+        s!"{g1Label}: carrier loop observations name worker indices [0, 1, 2, 3]"
+        ([0, 1, 2, 3] : List Nat) (loops.map (·.workerIndex))
+      let observedEntries ← mutexRead observerEntries
+      let observedCountOk ← checkEq
+        s!"{g1Label}: onAccepted? observed one entry per connection"
+        rehomeConnectionCount observedEntries.size
+      let observedValuesOk ← checkThat
+        s!"{g1Label}: every observed accepted-loop id is some returned carrier thread id"
+        s!"observed {reprStr observedEntries}, carrier tids {reprStr tids}"
+        (observedEntries.size == rehomeConnectionCount &&
+          observedEntries.all fun entry =>
+            match entry.1 with
+            | some id => tids.any fun tid => tid == UInt64.ofNat id
+            | none => false)
+      let observedLaneOk ← checkThat
+        s!"{g1Label}: every observer callback ran on a returned carrier thread id"
+        s!"observed {reprStr observedEntries}, carrier tids {reprStr tids}"
+        (observedEntries.size == rehomeConnectionCount &&
+          observedEntries.all fun entry =>
+            tids.any fun tid => tid == UInt64.ofNat entry.2)
+      let handlerRecords ← mutexRead handlerEntries
+      let expectedTargets := (List.range rehomeConnectionCount).map rehomeTarget
+      let handlerOrderOk ← checkValueEq
+        s!"{g1Label}: the handler served the 12 targets in connection order"
+        expectedTargets.toArray (handlerRecords.map (·.1))
+      let handlerTidsOk ← checkThat
+        s!"{g1Label}: every handler thread id is a returned carrier thread id"
+        s!"observed {reprStr handlerRecords}, carrier tids {reprStr tids}"
+        (handlerRecords.size == rehomeConnectionCount &&
+          handlerRecords.all fun record =>
+            tids.any fun tid => tid == UInt64.ofNat record.2)
+      let mut placementOk :=
+        observedEntries.size == rehomeConnectionCount &&
+        handlerRecords.size == rehomeConnectionCount
+      let mut placementDetail := ""
+      for index in List.range rehomeConnectionCount do
+        let target := rehomeTarget index
+        let watched := observedEntries[index]?
+        let recorded := handlerRecords[index]?
+        let pairOk :=
+          match watched, recorded with
+          | some (some id, observerTid), some (handlerTarget, handlerTid) =>
+              handlerTarget == target && handlerTid == observerTid && handlerTid != id &&
+                tids.any (fun tid => tid == UInt64.ofNat id) &&
+                tids.any (fun tid => tid == UInt64.ofNat observerTid) &&
+                tids.any (fun tid => tid == UInt64.ofNat handlerTid)
+          | _, _ => false
+        if !pairOk then
+          if placementDetail.isEmpty then
+            placementDetail :=
+              s!"connection {index} target {target}: observer {reprStr watched}, handler {reprStr recorded}"
+          placementOk := false
+      let placementCheckOk ← checkThat
+        s!"{g1Label}: for each connection the handler thread id equals the observer callback's returned carrier thread id, differs from the observed accepting-loop id, and matches its target, all returned carrier thread ids"
+        placementDetail placementOk
+      let acceptedIds := observedEntries.toList.filterMap (·.1)
+      let spanOk ← checkThat
+        s!"{g1Label}: the 12 accepted-loop ids span at least two distinct returned carrier thread ids"
+        s!"observed ids {reprStr acceptedIds}"
+        (acceptedIds.length == rehomeConnectionCount &&
+          acceptedIds.any fun id => acceptedIds.any fun other => other != id)
+      let handlerIds := handlerRecords.toList.map (·.2)
+      let handlerSpanOk ← checkThat
+        s!"{g1Label}: the 12 handler thread ids span at least two distinct returned carrier thread ids"
+        s!"observed ids {reprStr handlerIds}"
+        (handlerIds.length == rehomeConnectionCount &&
+          handlerIds.any fun id => handlerIds.any fun other => other != id)
+      let mut directHits : Option Nat := none
+      let mut directFallbacks := 0
+      let mut directUnavailable := false
+      for worker in List.range 4 do
+        match LeanIn.Runtime.Carriers.loopFor? carriers worker with
+        | none => directUnavailable := true
+        | some loop =>
+            let counts : Except IO.Error (Nat × Nat) ←
+              try
+                let pair ← LeanIn.Runtime.Io.CarrierLoop.directOpCounts loop
+                pure (.ok pair)
+              catch _error => pure (.error (.userError "directOpCounts unavailable"))
+            match counts with
+            | .error _ => directUnavailable := true
+            | .ok (hits, fallbacks) => do
+                directHits := some
+                  (match directHits with
+                    | some previous => previous + hits
+                    | none => hits)
+                directFallbacks := directFallbacks + fallbacks
+      let directOk ←
+        match directHits with
+        | some hits =>
+            if directUnavailable then do
+              IO.println s!"PASS {g1Label}: directOpCounts unavailable (carriers stopped/joined or partial: hits={hits}, fallbacks={directFallbacks}); direct hits not asserted"
+              pure true
+            else
+              checkEq
+                s!"{g1Label}: directOpCounts direct hits are 0 (hits={hits}, fallbacks={directFallbacks})"
+                0 hits
+        | none => do
+            IO.println s!"PASS {g1Label}: directOpCounts unavailable (carriers stopped/joined); direct hits not asserted"
+            pure true
+      let carriersOk :=
+        countOk && tidsCountOk && tidsDistinctOk && loopsOk && observedCountOk &&
+        observedValuesOk && observedLaneOk && handlerOrderOk && handlerTidsOk &&
+        placementCheckOk && spanOk && handlerSpanOk && directOk
+      pure (ok && carriersOk)
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -1618,6 +1825,8 @@ def main : IO UInt32 := do
   ok := (← runSafe "R5 queued-p1-single-carrier" runP1SingleCarrier) && ok
   ok := (← runSafe "R6 queued-accepted-connection-observation"
     runAcceptedConnectionObservation) && ok
+  ok := (← runSafe "G1 queued-carrier-rehome-placement"
+    runCarrierRehomePlacement) && ok
   LeanIn.Runtime.Io.stop
   if ok then do
     IO.println "H1 carrier-group shared-port contract: all assertions passed"

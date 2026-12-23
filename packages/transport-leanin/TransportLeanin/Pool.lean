@@ -22,7 +22,12 @@
   available before the body, each pull is one `Stream.read?`, and an abandoned stream calls
   `Stream.close` promptly so its carrier is released before the pool's own close. A switching
   response has no HTTP body: its carrier is released through `Stream.takeover?` and
-  `Takeover.close` before the head is returned.
+  `Takeover.close` before the head is returned. Each pull yields body bytes or the trailing
+  fields (`StreamPiece.trailers`) in wire order before `read?` reports `none`; the buffered
+  drain routes assemble only the body and leave `Response.trailers` empty. The adapter's
+  exchange is request-body write-first: the rendered request head and whole request body or
+  `bodySource` are written before the response head is read, so request-body and response
+  streaming do not interleave on this HTTP/1.1 carrier route.
 
   The owner route — `pooledCarrier`, and the `pooledPool` that installs it — submits every carrier
   operation's root on worker 0's pinned lane of the supplied executor and pins every resumed step
@@ -508,7 +513,7 @@ That wait is the route's precondition:
 * only the thread that owns `lp` and callers that own no carrier loop are supported. A LeanIn carrier task
   is not a supported caller and must not invoke this API;
 * this route addresses only worker 0: it takes no worker-selection argument, never self-services a call on the
-  caller's own root, and exposes no server-group or per-worker capability. It does not use the pinned LeanIn v0.28.1
+  caller's own root, and exposes no server-group or per-worker capability. It does not use the pinned LeanIn v0.34.0
   `Pinned.placeOn` placement or `Runtime.serveGroupCarriers` routes;
 * every in-flight call must finish before the loop and the executor are shut down, because the runtime
   exposes no timed wait and no shutdown admission that a reply wait could observe.
