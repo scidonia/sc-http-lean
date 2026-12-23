@@ -17,7 +17,8 @@
 
   `run` and `openStream` apply the destination's profile, signer, retry and redirect policy
   through the shared Async policy engine. `run` returns a bounded response; `openStream`
-  serves await-only HTTP/1.1 streams and await-only, duplex and subscription HTTP/2 streams.
+  serves await-only and streaming HTTP/1.1 streams (refusing `.duplex`/`.subscription` typed)
+  and await-only, duplex, subscription and streaming HTTP/2 streams.
 -/
 import Http.Client.Config
 import Http.Client.Profile
@@ -207,9 +208,11 @@ def run (s : Standalone) (request : Request) :
             Internal.runBuffered settings send request
 
 /-- Open a response stream on the standalone's backend. The returned handle is bound to the
-opening owner lane; HTTP/1.1 serves await-only streams and refuses other kinds typed before any
-pool work; HTTP/2 serves await-only, duplex and subscription streams. Profile defaults and
-signing apply at open and the body bound comes from `options` or the destination default. -/
+opening owner lane; HTTP/1.1 serves await-only and streaming streams and refuses `.duplex`/
+`.subscription` typed before any pool work (streaming writes the request head and whole body or
+`bodySource` before reading the response head); HTTP/2 serves await-only, duplex, subscription
+and streaming streams. Profile defaults and signing apply at open and the body bound comes from
+`options` or the destination default. -/
 def openStream (s : Standalone) (request : Request)
     (kind : Http.Session.StreamKind := .awaitOnly)
     (options : Http.Session.StreamOptions := {}) :

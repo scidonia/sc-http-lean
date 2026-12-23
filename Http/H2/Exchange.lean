@@ -6,8 +6,9 @@
   `Http.H2.Stream` and the pure connection core in `Http.H2.Multiplexer`; the caller's byte-level
   `Carrier`, its IO helpers, and the loops that drive a connection over it live in `Http.H2Driver`.
 
-  `Result` keeps the trailing header block as `trailers`, because `Http.Response` has no trailer
-  field. The one-shot exchange reads the response to `END_STREAM` on stream 1; it sends no
+  `Result` keeps the trailing header block as `trailers`; `Http.Response.trailers` is a
+  defaulted field that remains empty on routes which do not assemble it. The one-shot exchange
+  reads the response to `END_STREAM` on stream 1; it sends no
   `WINDOW_UPDATE` and makes no multiplexing or general flow-control promise. The connection-level
   multiplexer route is `Http.H2.Multiplexer`, which shares these result values.
 -/

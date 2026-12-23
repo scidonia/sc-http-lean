@@ -413,8 +413,9 @@ private def connectionLossOfError (error : Http.H2.StreamError) : Loss :=
 private def lostCauseLoss (cause : IO.Error) : Loss :=
   connectionLostLoss (causeText cause)
 
-/-- Assemble the whole response a handle reports from a completed HTTP/2 result.
-`Http.Response` has no trailer field, so `result.trailers` are not represented. -/
+/-- Assemble the whole response a handle reports from a completed HTTP/2 result. This std
+dispatcher path leaves the response's defaulted `trailers` field empty; the client facade's
+`.streaming` path preserves `result.trailers`. -/
 private def resultToResponse (result : Http.H2.Result) : Response :=
   { version := { major := 2, minor := none }
     status := result.status
