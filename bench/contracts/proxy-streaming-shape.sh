@@ -101,7 +101,7 @@ expect_rejection() {
       "$id" "$expected" >&2
     return 1
   fi
-  if [[ "$output" != *"$expected"* ]]; then
+  if [[ $output != *"$expected"* ]]; then
     printf 'FAIL self-control %s: rejection diagnostic %s did not name %s\n' \
       "$id" "$output" "$expected" >&2
     return 1
@@ -117,7 +117,7 @@ expect_pair_rejection() {
     printf 'FAIL self-control %s: mismatched --out log was accepted\n' "$id" >&2
     return 1
   fi
-  if [[ "$output" != *"$expected"* ]]; then
+  if [[ $output != *"$expected"* ]]; then
     printf 'FAIL self-control %s: rejection diagnostic %s did not name %s\n' \
       "$id" "$output" "$expected" >&2
     return 1
