@@ -4,9 +4,10 @@
   acceptor on the caller-owned carrier loop and `n` queued pool workers on the caller's executor.
 
   Model: topology = single with one dedicated acceptor on the caller-owned loop (the loop's owner
-  thread) and `n` queued pool workers on the caller's executor; placement = queued (each accepted
-  connection's body is queued on the pool executor's shared inject and its handler runs on a pool
-  carrier); handler contract = buffered (`BufferedHandler Context`, complete request body before
+  thread) and `n` queued pool workers on the caller's executor; placement = queued with rehome
+  (each accepted fresh connection is rehomed round-robin to a chosen pool carrier's loop and its
+  buffered body runs inline on that target carrier's owner lane with the delivery route installed
+  there); handler contract = buffered (`BufferedHandler Context`, complete request body before
   dispatch, response body drained before the head declares its size); protocol = h1. The acceptor
   is not one of the `n` pool workers: an accepted connection's handler thread id is a pool carrier
   thread id, never the caller loop thread id.
