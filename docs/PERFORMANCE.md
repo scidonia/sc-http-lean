@@ -3769,7 +3769,7 @@ the pool context appended, and a `.error (.refused refusal)` becomes an outer `I
 naming both the refusal and the shutdown failure), while with a successful shutdown the runtime's
 result returns unchanged. `h1-single-pinned-streaming-1` drives this route and is its single fixed arm. Its
 behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (346 PASS assertions
-across rows R1–R8, no measured values asserted). `h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly. The streaming-response-sink sibling routes `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and `HttpServerLeanin.serveH2SinglePinnedStreamingSink` are pinned by `http-server-leanin-proxy-streaming-sink-contract` (1316 assertions across PS1–PS10, no measured values asserted).
+across rows R1–R8, no measured values asserted). `h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly. The streaming-response-sink sibling routes `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and `HttpServerLeanin.serveH2SinglePinnedStreamingSink` are pinned by `http-server-leanin-proxy-streaming-sink-contract` (1316 assertions across PS1–PS10, no measured values asserted). The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.
 
 `HttpServerLeanin.serveH1SinglePinnedBuffered` is the single/pinned/buffered/h1 route: one caller-owned loop with
 1 acceptor and 1 worker, the acceptor being worker 0 on that loop, and the compiled connection
@@ -9489,4 +9489,33 @@ flake.
     --arm lean-standalone --protocol h1 --workload bodyless --requests 20 --warmup-requests 10 \
     --out bench/results/client-fastpath-ab/profile
   nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh
+  ```
+
+- Streaming proxy fixture benchmark (four cells `h1_to_h1`, `h1_to_h2`, `h2_to_h1`, `h2_to_h2`,
+  each one downstream HTTP/1.1 or h2c streaming-sink route and one upstream HTTP/1.1 or h2c
+  streaming client over loopback): `bench/scripts/run-proxy-streaming.sh` builds the `bench/proxy`
+  fixture and native `bench-proxy-streaming` driver, starts the Node loopback SSE upstream
+  `bench/scripts/proxy-upstream.mjs` over the shared `fixtures/proxy/sse-tokens.json` workload
+  (8 streams per cell, concurrency 4, 4 tokens per stream), and prints four keyed
+  `proxy-streaming-bench` rows in fixed cell order plus one summary row with measured token
+  p50/p99, TTFB, streams/sec, concurrent streams, RSS, source pulls, and driver/upstream CPU
+  values, asserting fixture/bench output shape only and never measured values; no reference rows
+  are recorded here. The shape contract `bench/contracts/proxy-streaming-shape.sh` runs positive
+  and negative parser self-controls, a bounded runner, exact row/key/fixed-count and
+  stdout/`--out` identity checks, and covers fixture/bench output only. The test-only consumer
+  fixture under `tests/proxy` covers delayed-token head/no-lookahead ordering,
+  headers/status/trailers, more than four concurrent streams, bounded backpressure and credit,
+  cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/limits, the H2 bodyful
+  deterministic finite 502 refusal with a bodyless control, and connection reuse/drain; H2
+  request-body streaming/duplex is unsupported over the public primitives, and no library proxy
+  route, policy, or configuration is shipped:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-proxy-streaming.sh --out bench/results/proxy-streaming
+  ```
+
+  Its shape contract command is:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh
   ```

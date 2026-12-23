@@ -1,0 +1,21 @@
+{
+  "format": "proxy-sse-tokens",
+  "version": 1,
+  "contentType": "text/event-stream",
+  "status": 200,
+  "headers": [
+    ["content-type", "text/event-stream"],
+    ["cache-control", "no-store"],
+    ["x-proxy-fixture", "sse-tokens"]
+  ],
+  "trailers": [
+    ["x-token-count", "4"],
+    ["x-stream-end", "complete"]
+  ],
+  "tokens": [
+    {"index": 0, "event": "token", "data": "alpha", "sse": "event: token\ndata: alpha\n\n"},
+    {"index": 1, "event": "token", "data": "bravo", "sse": "event: token\ndata: bravo\n\n"},
+    {"index": 2, "event": "token", "data": "charlie", "sse": "event: token\ndata: charlie\n\n"},
+    {"index": 3, "event": "token", "data": "delta", "sse": "event: token\ndata: delta\n\n"}
+  ]
+}
