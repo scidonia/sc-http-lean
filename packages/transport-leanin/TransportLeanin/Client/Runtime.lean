@@ -313,12 +313,11 @@ def checkOwner (binding : OwnerBinding) :
   | some (token, worker) =>
       if !LeanIn.Sched.Executor.OwnerToken.same token binding.execToken then
         pure (.error .wrongExecutor)
+      else if worker == binding.worker then
+        pure (.ok binding.token)
       else
         let actual := publicOwnerToken binding.instanceId worker
-        if worker == binding.worker && actual == binding.token then
-          pure (.ok binding.token)
-        else
-          pure (.error (.wrongWorker binding.token actual))
+        pure (.error (.wrongWorker binding.token actual))
 
 /-- Check an owner guard against the current owner lane for a stream handle, returning the
 policy refusal vocabulary the stream handle uses. -/
