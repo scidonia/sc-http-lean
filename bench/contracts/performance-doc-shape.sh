@@ -10703,7 +10703,7 @@ symbol-writev@@@strace `write` `0.01/req` and eager response `writev` `1.00/req`
 symbol-recv@@@receive `np_ctx_owner_read_buffered` `1.000` (`2.000`), `np_ctx_owner_read` `3.000` (`4.000`)
 symbol-stop@@@`onStopItem` family `3.000` (`9.000`), `commitStopItemCore` `3.000` (`9.000`)
 symbol-watch@@@`Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) `8.000` (`0.000`)
-symbol-basemutex@@@`std::mutex`/`lean_io_basemutex` lock `5.000` group streaming, `8.020` single streaming, `5.000` dispatch inline (base `6.000`/`12.020`/`31.000`)
+symbol-basemutex@@@`std::mutex`/`lean_io_basemutex` lock `5.000` group streaming, `8.015` single streaming, `5.000` dispatch inline (base `6.000`/`12.015`/`31.000`)
 symbol-mutexnew@@@`Std_Mutex_new` `0`/`0`/`2` (base `4`/`4`/`11`)
 symbol-inline-cancel@@@dispatch inline pipelined keeps `Task_Cancel_new` `1.000/req` and `Std_Mutex_new`/`basemutex_new` `2.000/req`
 strace@@@Strace (per request, all rows `requests=400` both sequential and pipelined): sequential total `10.07-10.24` syscalls/req (base `10.10-10.32`), `read` ~`1.03-1.04`, `epoll_pwait` ~`1.02`, `gettid` ~`1.06`, `write` `0.01`, eager response `writev` `1.00`
@@ -10715,13 +10715,13 @@ throughput-group@@@group pinned streaming `62223 -> 64857` (`1.042x`)
 throughput-single@@@single pinned streaming `57943 -> 60435` (`1.043x`)
 throughput-inline@@@dispatch inline `36728 -> 50182` (`1.366x`)
 throughput-mailbox@@@dispatch mailbox (deferred baseline) `24108 -> 29651` (`1.230x`)
-throughput-buffered@@@pinned buffered `29991 -> 58187` (`1.940x`)
+throughput-buffered@@@pinned buffered `29658 -> 58187` (`1.962x`)
 paired-params@@@h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1
 pipelined-client@@@Pipelined external Node client (`N=10000` one-write batches, 3 rounds
-pipelined-group@@@group pinned streaming `75028 -> 81685` (`+8.9%`)
+pipelined-group@@@group pinned streaming `75028 -> 81719` (`+8.9%`)
 pipelined-single@@@single pinned streaming `75424 -> 83466` (`+10.6%`)
 adverse-inline@@@dispatch inline `55785 -> 43009` (`-22.9%`, adverse row disclosed)
-residual-table-basemutex@@@| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.020/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.020`/`31.000` | `#319` fallback observation |
+residual-table-basemutex@@@| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.015/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.015`/`31.000` | `#319` fallback observation |
 residual-table-watch@@@| `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) | `8.000/req` wrapper-inclusive | `0.000/req` | `#319` fallback observation |
 residual-table-pinned@@@| `pinnedTaken` | `2/req` (`16` over `N=8`) | `40` single/group, `96` buffered, `80` inline | contract bound `16` |
 residual-table-cancel@@@| `Task.Cancel.new` (dispatch inline downstream) | `2.000/req` `Std_Mutex_new`/`lean_io_basemutex_new` cells, not locked on the fast path | `11`/`12` cells | `#319` downstream observation |

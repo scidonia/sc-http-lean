@@ -581,7 +581,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   dispatch inline selection fuses owner-lane bookkeeping; the dispatch mailbox selection remains
   the merged base implementation deferred on `#298`/`#302`/`#316`, not claimed lock-free or
   faster. Sequential empty-buffer keep-alive fallback remains documented residual `#319`:
-  `std::mutex`/`lean_io_basemutex` lock `5.000/req` group streaming and `8.020/req` single
+  `std::mutex`/`lean_io_basemutex` lock `5.000/req` group streaming and `8.015/req` single
   streaming (`5.000/req` dispatch inline), `Leaf.watchCancel` observer lock `8.000/req`
   wrapper-inclusive, `pinnedTaken` `2/req`, and dispatch inline `Task.Cancel.new` allocating
   `2.000/req` `Std.Mutex` cells downstream, with one stop-table registration/commit
@@ -589,7 +589,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `+11.5%`, pipelined single streaming Ir `+6.4%` and alloc `+11.6%`, and dispatch inline
   pipelined throughput `-22.9%`; sequential paired throughput ratios are `1.042x` group
   streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox
-  (deferred baseline) and `1.940x` pinned buffered, with callgrind sequential Ir
+  (deferred baseline) and `1.962x` pinned buffered, with callgrind sequential Ir
   `-26.9%`/`-27.5%`/`-49.1%`. The pinned
   P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes are preserved. The public contract
   `http-server-leanin-h1-fastpath-adoption-contract` records 412 assertions (`412 PASS / 0 FAIL`)

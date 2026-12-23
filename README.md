@@ -624,14 +624,14 @@ route/runtime mutex, condvar, global registry, stop-table lock or wake-all) for 
 eager/fixed response sources, already-buffered or parse-pending bodyless requests, and ready
 owner-lane send/receive, with bounded targeted handoff only for gated or off-owner sources.
 Sequential empty-buffer keep-alive fallback remains documented residual `#319`:
-`std::mutex`/`lean_io_basemutex` lock `5.000/req` group streaming and `8.020/req` single streaming
+`std::mutex`/`lean_io_basemutex` lock `5.000/req` group streaming and `8.015/req` single streaming
 (`5.000/req` dispatch inline), `Leaf.watchCancel` observer lock `8.000/req` wrapper-inclusive,
 `pinnedTaken` `2/req`, and dispatch inline `Task.Cancel.new` allocating `2.000/req` `Std.Mutex`
 cells downstream, with one stop-table registration/commit (`3.000/req`). Adverse rows disclosed:
 pipelined group streaming Ir `+6.3%` and alloc `+11.5%`, pipelined single streaming Ir `+6.4%`
 and alloc `+11.6%`, and dispatch inline pipelined throughput `-22.9%`. Sequential paired
 throughput ratios are `1.042x` group streaming, `1.043x` single streaming, `1.366x` dispatch
-inline, `1.230x` dispatch mailbox (deferred baseline) and `1.940x` pinned buffered, with
+inline, `1.230x` dispatch mailbox (deferred baseline) and `1.962x` pinned buffered, with
 callgrind sequential Ir
 `-26.9%`/`-27.5%`/`-49.1%`. The dispatch mailbox selection remains deferred on `#298`/`#302`/`#316`
 and is not claimed lock-free or faster. `http-server-leanin-h1-fastpath-adoption-contract` records

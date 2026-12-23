@@ -1861,7 +1861,7 @@ criterion@@@the owner-lane eager/ready fast path is lock-free (no per-request ro
 residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
 contract@@@records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
 adverse@@@pipelined group streaming Ir `+6.3%` and alloc `+11.5%`, pipelined single streaming Ir `+6.4%` and alloc `+11.6%`, and dispatch inline pipelined throughput `-22.9%`
-throughput@@@`1.042x` group streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox (deferred baseline) and `1.940x` pinned buffered
+throughput@@@`1.042x` group streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox (deferred baseline) and `1.962x` pinned buffered
 report-pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
 EOF
 while IFS= read -r line; do
@@ -1903,7 +1903,7 @@ mailbox-deferred@@@The dispatch mailbox selection is deferred baseline (`#298`/`
 residual-basemutex@@@`std::mutex`/`lean_io_basemutex` lock
 residual-watch@@@`Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`)
 throughput@@@`62223 -> 64857` (`1.042x`)
-pipelined-group@@@`75028 -> 81685` (`+8.9%`)
+pipelined-group@@@`75028 -> 81719` (`+8.9%`)
 pipelined-inline@@@dispatch inline `55785 -> 43009` (`-22.9%`
 preserved@@@The historical v0.30.0 pin section and earlier sections and rows remain preserved as history
 EOF

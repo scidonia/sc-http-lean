@@ -8867,13 +8867,14 @@ nix develop "path:$PWD" -c treefmt --ci
   `3.000` (`9.000`), `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) `8.000`
   (`0.000`); `carrierLoopForCtx`/`tryRegisterRawCtx`/`ProcessWaits.register`/
   `wakeOwnerLoops`/`uv_async_send` absent (`0`); `std::mutex`/`lean_io_basemutex` lock
-  `5.000` group streaming, `8.020` single streaming, `5.000` dispatch inline (base
-  `6.000`/`12.020`/`31.000`); pthread mutex lock `8.060`/`11.080`/`8.060` (base
-  `9.060`/`15.080`/`34.060`); `Std_Mutex_new` `0`/`0`/`2` (base `4`/`4`/`11`);
+  `5.000` group streaming, `8.015` single streaming, `5.000` dispatch inline (base
+  `6.000`/`12.015`/`31.000`); pthread mutex lock `8.045`/`11.060`/`8.045` (base
+  `9.045`/`15.060`/`34.045`); `Std_Mutex_new` `0`/`0`/`2` (base `4`/`4`/`11`);
   `lean_io_basemutex_new` `0`/`0`/`2` (base `4`/`4`/`12`). Pipelined final per `200`
   requests: streaming `np_ctx_owner_read_buffered` `0.005`, `np_ctx_owner_read` `0.015`,
   `onStopItem`/`commitStopItem` `0.015` (one connection-initial read), `Leaf_watchCancel`
-  `0.040` (8 calls/200), basemutex lock `0.025` (5/200), pthread mutex `0.085`,
+  `0.040` (8 calls/200), group pinned streaming basemutex lock `0.025` (5/200) and pthread
+  mutex `0.085` (single pinned streaming basemutex lock `0.055`, pthread mutex `0.115`),
   `Std_Mutex_new` and `Task_Cancel_new` `0`; dispatch inline pipelined keeps `Task_Cancel_new`
   `1.000/req` and `Std_Mutex_new`/`basemutex_new` `2.000/req` (two internal `Std.Mutex` cells
   from `Task.Cancel.new`, not locked) with `std::mutex` lock `0.025/req` and `awaitLeaf` `0`.
@@ -8890,10 +8891,10 @@ nix develop "path:$PWD" -c treefmt --ci
   host load; base -> final mean req/s): group pinned streaming `62223 -> 64857` (`1.042x`),
   single pinned streaming `57943 -> 60435` (`1.043x`), dispatch inline `36728 -> 50182`
   (`1.366x`), dispatch mailbox (deferred baseline) `24108 -> 29651` (`1.230x`), pinned buffered
-  `29991 -> 58187` (`1.940x`).
+  `29658 -> 58187` (`1.962x`).
 - Pipelined external Node client (`N=10000` one-write batches, 3 rounds, client wall including
   Node startup/connect; base -> final mean req/s): group pinned streaming
-  `75028 -> 81685` (`+8.9%`), single pinned streaming `75424 -> 83466` (`+10.6%`), dispatch
+  `75028 -> 81719` (`+8.9%`), single pinned streaming `75424 -> 83466` (`+10.6%`), dispatch
   inline `55785 -> 43009` (`-22.9%`, adverse row disclosed); pinned buffered pipelined not
   measured.
 
@@ -8903,7 +8904,7 @@ Residual `#319` (sequential empty-buffer fallback, not the eager/ready path):
 
 | Residual | Measured final observation | Base | Bound or scope |
 | --- | --- | --- | --- |
-| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.020/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.020`/`31.000` | `#319` fallback observation |
+| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.015/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.015`/`31.000` | `#319` fallback observation |
 | `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) | `8.000/req` wrapper-inclusive | `0.000/req` | `#319` fallback observation |
 | `pinnedTaken` | `2/req` (`16` over `N=8`) | `40` single/group, `96` buffered, `80` inline | contract bound `16` |
 | `Task.Cancel.new` (dispatch inline downstream) | `2.000/req` `Std_Mutex_new`/`lean_io_basemutex_new` cells, not locked on the fast path | `11`/`12` cells | `#319` downstream observation |
