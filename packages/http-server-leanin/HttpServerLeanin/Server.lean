@@ -284,31 +284,12 @@ private def netMessage : LeanIn.Net.Error → String
   | .closed => "the carrier is closed"
   | .io message => message
 
-/-- The foreign-safe owner-lane push a compiled pinned body uses as the operation context's source
-route. -/
+/-- The foreign-safe owner-lane push that routes scheduled items and operation contexts to the
+connection's owner-lane route. -/
 private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → BaseIO Unit :=
   fun item => do
     let _ ← (LeanIn.Runtime.PinnedConn.route pc).admissionPush item
     pure ()
-
-/-- Run one compiled pinned-body machine through the connection's owner-lane route: the machine's
-done and fail channels settle the route body, and a transport abort is left to the route's own
-closed settlement. -/
-private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
-    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
-      LeanIn.Async.AbortDestination → IO Unit) :
-    LeanIn.Runtime.Pinned (Except IO.Error α) := do
-  let route := LeanIn.Runtime.PinnedConn.route pc
-  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
-    fun pc' =>
-      ⟨fun k ctx => do
-        start pc'
-          ({ done := fun value => k (.ok value) ctx,
-             fail := fun error => k (.error error) ctx } :
-            LeanIn.Async.CompletionOf IO.Error α)
-          (fun _ => pure ())
-      ⟩
-  route.run body
 
 /-- Map one completed leaf registration back into the pinned effect. -/
 private def pinnedLeafResult {α : Type} (result : LeanIn.Runtime.PinnedConn.LeafResult α) :
