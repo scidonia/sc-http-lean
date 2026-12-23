@@ -27,8 +27,8 @@ require «transport-leanin» from "../../packages/transport-leanin"
 /-- The public HTTP/1.1 and HTTP/2 server streaming-sink routes. -/
 require «http-server-leanin» from "../../packages/http-server-leanin"
 
-/-- LeanIn, pinned to the v0.30.0 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.30.0"
+/-- LeanIn, pinned to the v0.34.0 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
 /-- The fixture modules the check executable imports. Each library's name is its root module,
 so a dependent target loads its precompiled shared library as a plugin. -/
