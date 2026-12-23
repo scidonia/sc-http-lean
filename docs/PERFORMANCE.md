@@ -9049,6 +9049,42 @@ The `stress.sh` and `test_idle_eof2.sh` commands are the preserved #217 probe sc
 outside the tracked repository, adapted only with the built binary path. Upstream LeanIn
 `v0.34.0` selector commands ran in a clean external checkout.
 
+### Final-bytes verification
+
+Final-bytes verification ran on the final code bytes at pin commit `6ef42e4` and teardown commit
+`b5e874f`; the final tracked bytes also include this documentation subsection, with no production
+code or manifest change after the verified code state. The standard full gate on those code bytes
+built root `lake build` (54 jobs, exit 0), ran all eight `tests/*/Check.lean` drivers (`engine`, `h2`,
+`policy`, `server`, `session`, `sse`, `time`, `wire`) with every assertion passing, built `tests/suite`
+(469 jobs) and ran `http-suite` with all rows passing: 2244 PASS, 0 FAIL, 0 GAP in total, including the
+6 root `Http` import-closure assertions (52 discovered modules; the 749-module transitive closure is
+free of `LeanIn`/`Std.Async`; 2147 `Http.H2`-family declarations are pure).
+
+Focused server contracts on the same bytes under the shared build lock ran ten executables, all
+exiting 0: `http-server-leanin-proxy-streaming-sink-contract` 1316 PASS/0 FAIL;
+`http-server-leanin-h1-single-pinned-streaming-contract` 346 PASS/0 FAIL;
+`http-server-leanin-h1-route-fastpath-contract` 1135 PASS/0 FAIL;
+`http-server-leanin-h1-fastpath-adoption-contract` 412 PASS; and the c6 streaming, c12 SSE,
+h2-credit, h2-reset-drain, h2-pinned-raw-op and h2-inline-fastpath contracts with all assertions
+passing. Combined focused run total: 6973 PASS, 0 FAIL. The package import closure reported 5 PASS
+with all assertions passing, and the nested route-matrix API contract reported 275 passed, 0 failed;
+all package check targets, including the c3-c11 and H2/H1 targets, built for the import closure.
+
+The preserved #217 probes on final bytes built `bench-serving` and `bench-h1-compat` (437 jobs,
+exit 0). The stress probe completed 10/10 iterations with `h2load_rc=0` and `server_rc=0`; every
+request succeeded (0 failed, 0 errored, 0 timed out) with request counts 148569, 141788, 146425,
+150397, 147839, 146506, 148578, 149560, 143213 and 142273 (total 1465148), followed by `DONE`. The
+idle-peer EOF probe exited 4/4 with rc=0 and no hang or core.
+
+Shape and format checks on the final document: `performance-doc-shape.sh` 444 PASS/0 FAIL
+(including the v0.34.0 block, its self-controls and the preserved v0.30.0/H1P checks);
+`route-matrix-shape.sh` 34 PASS/0 FAIL; `agents-inventory.sh` 183 PASS/0 FAIL; full
+`h1-verification-shape.sh` 49 PASS/0 FAIL including the oldshape, compat and callgrind recipe phases
+(710 PASS/0 FAIL in total); `treefmt --ci` on all 31 changed paths traversed 31 and formatted 12
+with 0 changed, exit 0. The final materialized read-back found all seven workspaces at HEAD
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, exact tag `v0.34.0`, clean, and `sc_tls` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2`.
+
 ### Limits, reference-instance status, and cadence
 
 These are workstation development-loop results on a shared host; values are recorded, never
