@@ -960,6 +960,76 @@ OLD_ROWS
   if [ "$doc_group_fail" -eq 0 ]; then
     printf 'PASS doc-guards: no forbidden vocabulary, local paths, or escape artifacts\n'
   fi
+
+  # H1P owner-lane adoption section in docs/PERFORMANCE.md, with clean/dirty
+  # self-controls for the required-fact detector.
+  perf_doc='docs/PERFORMANCE.md'
+  h1p_heading='## Recorded H1P owner-lane adoption (LeanIn v0.30.0)'
+  h1p_perf_section() {
+    awk -v h="$h1p_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+  }
+  h1p_perf_check() {
+    local path="$1" flat bad=0 needle
+    if [ "$(grep -cxF -- "$h1p_heading" "$path" || true)" -ne 1 ]; then
+      printf 'FAIL doc-h1p: recorded H1P owner-lane adoption heading missing or duplicated\n' >&2
+      bad=1
+    fi
+    flat="$(h1p_perf_section "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+    if [ -z "$flat" ]; then
+      printf 'FAIL doc-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+      return 1
+    fi
+    while IFS= read -r needle; do
+      [ -z "$needle" ] && continue
+      if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+        printf 'FAIL doc-h1p: missing required H1P fact: %s\n' "$needle" >&2
+        bad=1
+      fi
+    done <<'H1P_PERF_FACTS'
+Approved acceptance criterion (revision 11): the owner-lane eager/ready fast path is lock-free
+Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+Final state `412 PASS / 0 FAIL`; base `408 PASS / 4 FAIL`
+Adverse rows disclosed: pipelined group streaming Ir `+6.3%` and alloc `+11.5%`; pipelined single streaming Ir `+6.4%` and alloc `+11.6%`; dispatch inline pipelined throughput `-22.9%`
+dispatch mailbox selection is deferred baseline (`#298`/`#302`/`#316`), not claimed lock-free or faster
+h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1
+Pipelined external Node client (`N=10000` one-write batches, 3 rounds
+H1P_PERF_FACTS
+    return "$bad"
+  }
+  doc_group_fail=0
+  if [ ! -f "$perf_doc" ]; then
+    printf 'FAIL doc-h1p: missing %s\n' "$perf_doc" >&2
+    fail=$((fail + 1))
+    doc_group_fail=1
+  else
+    h1p_perf_clean="$tmp_dir/h1p-perf-clean.md"
+    h1p_perf_dirty="$tmp_dir/h1p-perf-dirty.md"
+    {
+      printf '%s\n' "$h1p_heading"
+      h1p_perf_section "$perf_doc"
+    } >"$h1p_perf_clean"
+    sed 's/Final state `412 PASS \/ 0 FAIL`/Final state MALFORMED/' "$h1p_perf_clean" >"$h1p_perf_dirty"
+    if ! h1p_perf_check "$h1p_perf_clean"; then
+      printf 'FAIL doc-self-control: H1P section detector rejected clean fixture\n' >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+    if h1p_perf_check "$h1p_perf_dirty" >/dev/null 2>&1; then
+      printf 'FAIL doc-self-control: H1P section detector accepted dirty fixture\n' >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+    if [ "$doc_group_fail" -eq 0 ]; then
+      printf 'PASS doc-self-control: H1P section detector accepts clean fixture and rejects dirty fixture\n'
+    fi
+    if ! h1p_perf_check "$perf_doc"; then
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+  fi
+  if [ "$doc_group_fail" -eq 0 ]; then
+    printf 'PASS doc-h1p: PERFORMANCE H1P owner-lane adoption section carries criterion, residual, adverse, contract, mailbox-deferred, and paired-parameter facts\n'
+  fi
 fi
 
 server_pid=""

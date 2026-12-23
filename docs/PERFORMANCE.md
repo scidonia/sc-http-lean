@@ -46,7 +46,7 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`. The earlier `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+The current LeanIn pin is `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`. A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history. The earlier `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 and `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` are preserved as history,
 and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
 response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
@@ -3656,12 +3656,12 @@ request-body read, handler computation, buffered response preparation/drain and 
 stay on that owner lane, with no queued placement, no shared inject, no cross-carrier migration
 and no route-owned blocking pool. The handler is the generic `BufferedHandler Context` alias
 (`Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response`), the
-compiled pinned-body connection machine runs through `PinnedConn.route.run`, reads through
-`PinnedConn.recvWith?` under the resolved `ReadControls`, writes response chunks with
-owner-lane machine-await `PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch, and
-steps the handler `EAsync` on the owner lane through `PinnedConn.route` operation context/owner
-push; unlike `serveH1SinglePinnedBuffered` it has no raw `Conn`/direct-view slot table and every write goes
-through the pinned async send verbs. Buffered semantics match `serveH1SinglePinnedBuffered`, including the
+connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync`
+machine): it reads through `PinnedConn.recvWithPinned` under the resolved `ReadControls` and
+per-call controls, writes response chunks through `PinnedConn.sendOnDeliverRoute` or one
+coalesced `PinnedConn.sendAllOnDeliverRoute` batch, keeps per-connection state in one unpublished
+`OwnerLaneCell` with `PinnedConn.liftIO` bookkeeping, and binds its handler owner context once
+per connection so the handler's `EAsync` steps on that owner lane; unlike `serveH1SinglePinnedBuffered` it has no raw `Conn`/direct-view slot table. Buffered semantics match `serveH1SinglePinnedBuffered`, including the
 head/trailer/framing/fixed-body/coding refusals before the handler, keep-alive reuse, at most one
 final response, informational `101` refusal before any response byte, no handover, and
 `204`/`205`/`HEAD`/no-body handling; `onBodyFailure` contains per-connection failures while the
@@ -3744,11 +3744,11 @@ stop-safe drain and listener close-once. No carrier group, carriers, queued plac
 `ServerContext` or caller client pool is created or exposed; the route starts no loop and stops no
 executor. Connection, request, body, handler, framing and send work stay on the owner lane: a
 bodyless request takes the lazy request-body cursor whose next observation is `.end` without
-allocating a cursor or owner-lane bookkeeping, an exact attested eager fixed response sends its
-head and body in one coalesced `PinnedConn.sendAll` batch on the owner lane without opening a
-reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or
-close-delimited response source runs its `openReader` and `next` pulls on the width-4 blocking
-pool.
+allocating a cursor or owner-lane bookkeeping, request reads use `PinnedConn.recvWithPinned` and writes use
+`PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`, an exact attested eager fixed response sends its
+head and body in one coalesced `PinnedConn.sendAllOnDeliverRoute` batch on the owner lane
+without opening a reader or using the blocking pool, and a generic, mismatched, unknown-length,
+chunked or close-delimited response source runs its `openReader` and `next` pulls on the width-4 blocking pool.
 Request limits, refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed
 body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer
 caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'s. `count?` bounds accepts on the runtime
@@ -8781,6 +8781,143 @@ threshold assertions are claimed. Remaining LeanIn #302 asks (general zero-alloc
 `Pinned.liftIO`, direct owner-lane client I/O without per-operation Join/Cancel/ticket/route/stop
 machinery, and cheaper OwnerToken/`mark_mt` cost) and the full evidence are recorded in
 `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`.
+
+## Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+
+This section records the H1P adoption of the LeanIn `v0.30.0` owner-lane primitives on the H1
+pinned streaming, upgrade ordinary-response, pinned buffered group and dispatch inline routes,
+with the dispatch mailbox selection preserved at its base implementation and deferred on `#298`,
+`#302` and `#316`. All figures are recorded as printed and never asserted in bench drivers;
+earlier sections and rows remain preserved as history.
+
+### Measured code state, pins, and construction
+
+Measured code state: base `c8f963d75af0aa9411fbfcefcef28805bddc6aa6` (LeanIn `v0.30.0` at commit
+`6d07ef3f43296b257f7798846d05a051069c976c` with the P2 streaming-response-sink routes) against
+commit `506fdb8e0b3a0558490bb4d545466cb192f9966f`, with identical `Server.lean` and
+`H1FastPathAdoptionContract.lean` blobs rebased as commits `28e625a` (pinned streaming),
+`695fdf5` (gated handoff), `829eff9` (pinned buffered group) and `82a2d19` (dispatch inline);
+the base revision `0558378ee35544ff2d3e3f7db27b8969e5d26137` carries the same LeanIn `v0.30.0`
+pin. The final callgrind, strace and throughput rows below were measured on the post-cleanup
+final bytes on base `0558378ee35544ff2d3e3f7db27b8969e5d26137`, code-equivalent to `c8f963d` for
+`Server.lean` and the contract. The contract bytes are sha256
+`dcc1ed129ec3ca80b8b33cfd18408a6a0817c372706ce268bf35d52ece782039` (4645 lines). Host
+`guanyin`, Linux `6.18.68` x86_64, `nproc=32`, a shared host; printed Lean 4.35.0 commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0` and h2load `nghttp2/1.70.0`. No
+wall-time, throughput, ratio, latency or timing threshold claim is made; callgrind, lock, stop,
+wake and syscall counts are deterministic symbol-count observations under the recorded workloads
+only.
+
+Adopted path: pinned streaming and upgrade ordinary responses read through
+`PinnedConn.recvWithPinned` (direct receive) and send through
+`PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`, with `PinnedConn.liftIO`
+bookkeeping and `OwnerLaneCell` state; the pinned buffered group runs a direct owner-lane `Pinned`
+loop (not a compiled `recvWith?`/`sendAsync` machine) with the owner context bound once per
+connection; dispatch inline uses fused owner-lane bookkeeping and `OwnerLaneCell` state. The
+dispatch mailbox selection remains the merged base implementation with restored base mailbox job
+code and shared cursor/read/send adoption only; it is deferred on `#298`/`#302`/`#316` and is not
+claimed lock-free or faster. The pinned P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes
+and their behavior remain unchanged.
+
+Approved acceptance criterion (revision 11): the owner-lane eager/ready fast path is lock-free
+with no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all -
+attested eager/fixed response sources, already-buffered or parse-pending bodyless requests, and
+ready owner-lane send/receive carry none of those per request, with bounded targeted handoff only
+for gated or off-owner sources. Sequential empty-buffer keep-alive fallback remains documented
+residual `#319` (see the residual table below).
+
+### Exact commands and observed results
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-fastpath-adoption-contract && timeout --kill-after=1s 120s lake exe http-server-leanin-h1-fastpath-adoption-contract'
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+```
+
+- Paired contract: same contract bytes in an isolated base `c8f963d` and the final measured
+  state. Final state `412 PASS / 0 FAIL`; base `408 PASS / 4 FAIL` on the scenarios' own
+  `pinnedTaken` assertions (pinned streaming single and group `40 > 16`, pinned buffered
+  `96 > 16`, dispatch inline `80 > 16`), controls green, `pinnedBroadcasts` delta `0`. Final
+  steady deltas: pinned streaming single and group `16/16` bound `16`, pinned buffered `16/16`,
+  dispatch inline `16/16`. The eager-receive pipelined observation records `pinnedTaken 0` bound
+  `0` on both sides because the route's parse-pending path serves later pipelined heads without
+  `recvWithPinned`; the sequential fallback control records `14` bound `64` final versus `35`
+  bound `64` base. The pipelined and EOF rows are preservation controls, not a direct
+  owner-buffered-read field assertion.
+- Paired callgrind (`200` requests, windowed instrumentation, per request; base -> final):
+  sequential empty-buffer keep-alive: group pinned streaming `125599.6 -> 91836.2` Ir/req
+  (`-26.9%`), alloc calls `1417.4 -> 1063.7`; single pinned streaming
+  `129037.1 -> 93568.4` (`-27.5%`), alloc `1429.8 -> 1071.2`; dispatch inline
+  `244797.8 -> 124553.4` (`-49.1%`), alloc `2959.8 -> 1713.1`; dispatch mailbox (deferred
+  baseline) `309981.0 -> 232841.5` (`-24.9%`) via shared cursor/read/send adoption only.
+  Pipelined (`N=200` bodyless requests in one write; parse-pending path): group pinned streaming
+  `55908.5 -> 59435.2` Ir/req (`+6.3%`, alloc `603.7 -> 673.0`, `+11.5%`), single pinned
+  streaming `55921.6 -> 59525.0` (`+6.4%`, alloc `603.6 -> 673.9`, `+11.6%`), dispatch inline
+  `175000.7 -> 93556.2` (`-46.5%`, alloc `2141.4 -> 1329.5`).
+- Symbol families, sequential final (base in parentheses): eager send
+  `np_ctx_owner_try_write(v)` family `1.000/req` (`1.000`), with
+  `sendAsyncCore`/withdrawable/join/condvar/wake absent on eager success, and strace `write`
+  `0.01/req` and eager response `writev` `1.00/req`; receive `np_ctx_owner_read_buffered`
+  `1.000` (`2.000`), `np_ctx_owner_read`
+  `3.000` (`4.000`), `np_ctx_owner_read_take` `1.000`, `np_uv_ctx_take_t` `1.000`,
+  `np_ticket_next` `1.000`; `onStopItem` family `3.000` (`9.000`), `commitStopItemCore`
+  `3.000` (`9.000`), `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) `8.000`
+  (`0.000`); `carrierLoopForCtx`/`tryRegisterRawCtx`/`ProcessWaits.register`/
+  `wakeOwnerLoops`/`uv_async_send` absent (`0`); `std::mutex`/`lean_io_basemutex` lock
+  `5.000` group streaming, `8.015` single streaming, `5.000` dispatch inline (base
+  `6.000`/`12.015`/`31.000`); pthread mutex lock `8.045`/`11.060`/`8.045` (base
+  `9.045`/`15.060`/`34.045`); `Std_Mutex_new` `0`/`0`/`2` (base `4`/`4`/`11`);
+  `lean_io_basemutex_new` `0`/`0`/`2` (base `4`/`4`/`12`). Pipelined final per `200`
+  requests: streaming `np_ctx_owner_read_buffered` `0.005`, `np_ctx_owner_read` `0.015`,
+  `onStopItem`/`commitStopItem` `0.015` (one connection-initial read), `Leaf_watchCancel`
+  `0.040` (8 calls/200), group pinned streaming basemutex lock `0.025` (5/200) and pthread
+  mutex `0.085` (single pinned streaming basemutex lock `0.055`, pthread mutex `0.115`),
+  `Std_Mutex_new` and `Task_Cancel_new` `0`; dispatch inline pipelined keeps `Task_Cancel_new`
+  `1.000/req` and `Std_Mutex_new`/`basemutex_new` `2.000/req` (two internal `Std.Mutex` cells
+  from `Task.Cancel.new`, not locked) with `std::mutex` lock `0.025/req` and `awaitLeaf` `0`.
+- Strace (per request, all rows `requests=400` both sequential and pipelined): sequential total
+  `10.07-10.24` syscalls/req (base `10.10-10.32`), `read` ~`1.03-1.04`, `epoll_pwait` ~`1.02`,
+  `gettid` ~`1.06`, `write` `0.01`, eager response `writev` `1.00`; final group/single/inline
+  sequential show no futex while base sequential single shows `48` futex (`0.12/req`). Pipelined
+  total `4.09-4.36` syscalls/req (base `4.14-4.28`), `read` ~`0.04`, `epoll` `0.02-0.03`, `gettid`
+  ~`0.06`, `write` `0.01`, eager response `writev` `1.00`; final pipelined group/inline and base
+  pipelined group/single/inline show no futex, while the recorded final pipelined single series
+  log shows `45` futex calls (`0.11/req`) and a repeat pipelined single run measured `4.12`
+  syscalls/req total with no futex.
+- Paired sequential throughput (h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1, current
+  host load; base -> final mean req/s): group pinned streaming `62223 -> 64857` (`1.042x`),
+  single pinned streaming `57943 -> 60435` (`1.043x`), dispatch inline `36728 -> 50182`
+  (`1.366x`), dispatch mailbox (deferred baseline) `24108 -> 29651` (`1.230x`), pinned buffered
+  `29658 -> 58187` (`1.962x`).
+- Pipelined external Node client (`N=10000` one-write batches, 3 rounds, client wall including
+  Node startup/connect; base -> final mean req/s): group pinned streaming
+  `75028 -> 81719` (`+8.9%`), single pinned streaming `75424 -> 83466` (`+10.6%`), dispatch
+  inline `55785 -> 43009` (`-22.9%`, adverse row disclosed); pinned buffered pipelined not
+  measured.
+
+### Residuals, adverse rows, limits, and cadence
+
+Residual `#319` (sequential empty-buffer fallback, not the eager/ready path):
+
+| Residual | Measured final observation | Base | Bound or scope |
+| --- | --- | --- | --- |
+| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.015/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.015`/`31.000` | `#319` fallback observation |
+| `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) | `8.000/req` wrapper-inclusive | `0.000/req` | `#319` fallback observation |
+| `pinnedTaken` | `2/req` (`16` over `N=8`) | `40` single/group, `96` buffered, `80` inline | contract bound `16` |
+| `Task.Cancel.new` (dispatch inline downstream) | `2.000/req` `Std_Mutex_new`/`lean_io_basemutex_new` cells, not locked on the fast path | `11`/`12` cells | `#319` downstream observation |
+| stop-table registration/commit | `onStopItem`/`commitStopItemCore` `3.000/req` | `9.000/req` | `#319` fallback observation |
+
+Adverse rows disclosed: pipelined group streaming Ir `+6.3%` and alloc `+11.5%`; pipelined
+single streaming Ir `+6.4%` and alloc `+11.6%`; dispatch inline pipelined throughput `-22.9%`. The dispatch mailbox
+selection is deferred baseline (`#298`/`#302`/`#316`), not claimed lock-free or faster. Limits:
+workstation development-loop observations on a shared host; values are recorded, never asserted;
+no release or canonical claim and no reference-instance rows. The historical v0.30.0 pin section
+and earlier sections and rows remain preserved as history and are not re-measured. Re-measure
+this section whenever the H1 pinned routes, `H1FastPathAdoptionContract`, the LeanIn pin or
+`bench-serving` changes.
 
 ## Historical benchmark naming
 
