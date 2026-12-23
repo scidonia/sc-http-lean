@@ -141,7 +141,7 @@ Ask: an allocation-free `Pinned.liftIO`/`Pinned` representation with inlined own
 
 ### 2. Direct owner-lane client I/O without per-operation Join/Cancel/ticket/route/stop machinery (LeanIn #302)
 
-`PinnedConn.recvWithPinned` still calls `generalControlledRecv`, which mints a fresh `Task.Cancel` arm token per receive whenever a caller stop is supplied (100 calls over 100 reads), registers stop cell/token observers, and uses a close registration/claim. H2 `waitRead` requires the caller stop to wake a parked read on new stream work.
+`PinnedConn.recvWithPinned` still calls `generalControlledRecv`, which mints a fresh `Task.Cancel` arm token per receive whenever a caller stop is supplied (101 calls over 100 measured requests, including the settings read), registers stop cell/token observers, and uses a close registration/claim. H2 `waitRead` requires the caller stop to wake a parked read on new stream work.
 
 Ask: an owner-lane waitable receive with a caller-provided stop that avoids per-call arm token, observer, and `Join` machinery (and a reusable wakeable receive), plus direct owner-lane send/receive primitives for client facades.
 
@@ -167,7 +167,7 @@ On the optimized tree:
 
 - `lake build TransportLeanin` in `packages/transport-leanin`: exit 0.
 - `transport-leanin-client-facade-contract`: 36 PASS / 0 FAIL (CF1-CF29, including CF29 fixed-count segmented long-run buffered/openStream CPU/RSS).
-- ClientVerificationContract: 12 PASS / 0 FAIL / 1 documented CV11 GAP.
+- ClientVerificationContract: 11 PASS / 0 FAIL / 1 documented CV11 GAP (12 rows).
 - ClientStreamingContract: 5 PASS / 0 FAIL (CS1-CS5).
 - ClientStreamPolicyContract: 18 PASS / 0 FAIL.
 - `tests/client/StreamContract.lean`: all assertions passed (exit 0).
