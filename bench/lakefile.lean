@@ -128,3 +128,18 @@ lean_exe «bench-h1-compat» where
   root := `H1CompatBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The bench-local proxy streaming consumer fixture module: the application pass-through
+composition over the public streaming-sink routes and streaming client handles, plus the
+four-cell benchmark driver entrypoint shared by the native executable and the driver template. -/
+lean_lib «bench-proxy-fixture» where
+  srcDir := "proxy"
+  roots := #[`ProxyFixtureBench]
+
+/-- The four-cell streaming proxy fixture benchmark executable: runs against the Node loopback
+SSE upstream over `h1`/`h2` downstream and `h1`/`h2` upstream cells. It links the same native
+libraries as the other serving targets. -/
+lean_exe «bench-proxy-streaming» where
+  root := `ProxyStreamingMain
+  srcDir := "proxy"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
