@@ -672,6 +672,11 @@ Node/hyper comparison; LeanIn `v0.34.0` is the current pin and carries the `#315
 teardown fixes and `#319`/`#298`/`#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin
 adoption and runtime verification**.
 
+The final v0.27.0 matched-thread reference instance and its partial-coverage limits are recorded in
+`docs/PERFORMANCE.md` under **Recorded v0.27.0 matched-thread reference instance (LeanIn
+v0.34.0)**, with the H1 reference verification in `bench/scripts/H1-VERIFICATION.md` under
+**Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)**.
+
 `serveH1CarrierGroupPinnedDispatch` serves HTTP/1.1 through a `DispatchSelection`: `.inline` gives the handler the
 connection's owner lane and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error
 behavior, while `.mailbox` buffers the request body on the owner lane and offers the handler

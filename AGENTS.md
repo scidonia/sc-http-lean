@@ -641,7 +641,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   are diagnostic-only and matched-thread rows are the only accepted Node/hyper comparison; LeanIn
   `v0.34.0` is the current pin and carries the `#315`/`#316` teardown fixes and `#319`/`#298`/
   `#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin adoption and runtime
-  verification**, while `#233`/`#234` remain follow-up items for teardown workaround removal.
+  verification**, while `#233`/`#234` remain follow-up items for teardown workaround removal. The
+  final v0.27.0 matched-thread reference instance is recorded under **Recorded v0.27.0
+  matched-thread reference instance (LeanIn v0.34.0)** in `docs/PERFORMANCE.md` and under
+  **Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)** in
+  `bench/scripts/H1-VERIFICATION.md`.
 - Pre-existing C9 check timing note: the C9b `(serve)` refusal-end row observes a race-dependent
   `ECONNRESET` on an over-field request head's follow-up on the same socket after a `431 Connection: close` response. It is not on the eager response path and is not masked or
   reclassified: the failure text is the same at base `842846a2` (6 failures in 38 runs) and at

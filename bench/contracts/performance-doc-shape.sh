@@ -3558,14 +3558,14 @@ require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh
 require_focused_client_fact fc-fastpath-schema 'The paired fast-path wrapper `bench/scripts/run-client-fastpath-ab.sh` accepts both the legacy 28/30-key `cperf` rows and the standardized 40/42-key rows and both the legacy 44-key and standardized 50-key `cinv-timing` rows, pairing mixed legacy-base/standardized-optimized runs.'
 require_focused_client_fact fc-anchor-contract-description '`anchor-workloads.sh` checks the `anchor-hyper` server workload modes and Node/hyper client anchors on loopback.'
 require_focused_client_fact fc-historical-preserved 'The historical `client-facade-bench.sh` smoke script and its `cfbench` rows are preserved unchanged and are not replaced by this harness.'
-require_focused_client_fact fc-pending-no-rows 'The focused harness is ready for the canonical pre-optimization reference baseline, and no reference-instance rows are recorded yet.'
-require_focused_client_fact fc-pending-owned 'The baseline run is owned outside this documentation change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the harness lands'
-require_focused_client_fact fc-pending-bounded 'its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
-require_focused_client_fact fc-pending-no-placeholders 'The canonical rows will follow in a later documentation commit; no rows or placeholders are recorded here.'
-require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for that baseline, and the full matrix has not been run or recorded here:'
-require_focused_client_fact fc-pending-stable-duplex 'The canonical reference baseline remains pending and outside-owned; the reference-instance run owner chooses the stable duplex arms for the baseline and records the issue #211 limitation with the baseline.'
-require_focused_client_fact fc-reference-needs '(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with materialized `leanin` `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node 24 and cargo/rustc from the dev shell with the hyper anchor release build offline-capable, a writable untracked `--out` path, and enough time for the bounded selection.'
-require_focused_client_fact fc-reference-records 'The run records its actual git HEAD, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path with the canonical baseline when recorded.'
+require_focused_client_fact fc-pending-no-rows 'The focused harness baseline is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.'
+require_focused_client_fact fc-pending-owned 'The leased spot `c4-highcpu-8` reference instance ran per-workload selections for `bodyless`, `small`, `handshake`, and `backpressure`'
+require_focused_client_fact fc-pending-bounded 'runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
+require_focused_client_fact fc-pending-no-placeholders 'The recorded rows, partial-coverage limit, and issue #211 duplex limitation are in the reference section; no rows or placeholders are recorded here.'
+require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for the recorded baseline, and the full matrix has not been run or recorded here:'
+require_focused_client_fact fc-pending-stable-duplex 'the representative `upload`, `streaming`, `duplex`, and `subscription` arms were not run'
+require_focused_client_fact fc-reference-needs 'spot `c4-highcpu-8` (8 vCPU and 15 GiB, `europe-west9-a`), NixOS Linux `6.18.64` with `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, no desktop session or background load, the Lean toolchain from a copied store closure (`lean-toolchain` 4.35.0), materialized `leanin` `v0.34.0` (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) and `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node `v24.21.0`, and cargo/rustc with the hyper anchor release build offline-capable.'
+require_focused_client_fact fc-reference-records 'The run recorded its actual git HEAD `834f2e3`, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path outside the tracked repository.'
 require_focused_client_fact fc-limits-loopback 'Rows are same-host loopback client-and-peer measurements, so they include peer and client CPU together and are not server-only attribution'
 require_focused_client_fact fc-limits-arms 'not every possible client configuration and no multi-process cluster or worker-process client variants'
 require_focused_client_fact fc-limits-concurrency 'H1 concurrency is bounded by the `maxConnections` sweep and H2 concurrency by `m=8` and the declared 1/8/32/64 sweep.'
@@ -3587,8 +3587,8 @@ if ! printf '%s' "$opening_flat" | grep -qF -- 'A focused client performance har
   fail=1
   group_fail=1
 fi
-if ! printf '%s' "$opening_flat" | grep -qF -- 'it records no reference-instance rows yet, its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain preserved as workstation development-loop smoke and history.'; then
-  printf 'FAIL focused-client-context: opening no-rows or historical preservation mention missing\n' >&2
+if ! printf '%s' "$opening_flat" | grep -qF -- 'its recorded reference-instance rows and partial-coverage limitation are under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain preserved as workstation development-loop smoke and history.'; then
+  printf 'FAIL focused-client-context: opening reference pointer or historical preservation mention missing\n' >&2
   fail=1
   group_fail=1
 fi
@@ -3597,13 +3597,13 @@ if ! printf '%s' "$construction_flat" | grep -qF -- '**Focused client harness ro
   fail=1
   group_fail=1
 fi
-if ! printf '%s' "$construction_flat" | grep -qF -- 'Its construction, arm and workload definitions, commands, limits, and pending canonical pre-optimization reference baseline are in **Focused client performance harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`.'; then
+if ! printf '%s' "$construction_flat" | grep -qF -- 'Its construction, arm and workload definitions, commands, limits, and recorded reference-instance baseline coverage are in **Focused client performance harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`.'; then
   printf 'FAIL focused-client-context: Construction focused client pointer or shape contract missing\n' >&2
   fail=1
   group_fail=1
 fi
-if ! printf '%s' "$construction_flat" | grep -qF -- 'No measured values are asserted and no reference-instance rows are recorded yet.'; then
-  printf 'FAIL focused-client-context: Construction no-rows statement missing\n' >&2
+if ! printf '%s' "$construction_flat" | grep -qF -- 'No measured values are asserted; the recorded reference-instance rows and partial-coverage limitation are under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.'; then
+  printf 'FAIL focused-client-context: Construction reference pointer statement missing\n' >&2
   fail=1
   group_fail=1
 fi
@@ -3644,9 +3644,9 @@ require_reference_focused_fact() {
     group_fail=1
   fi
 }
-require_reference_focused_fact rf-pending-baseline 'The focused client performance harness baseline is prepared but not yet recorded: no reference-instance rows exist yet.'
-require_reference_focused_fact rf-bounded-selection 'using the bounded selection of all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure'
-require_reference_focused_fact rf-remeasure 'For the focused client rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run replaces the pending baseline as the canonical client rows.'
+require_reference_focused_fact rf-pending-baseline 'The focused client performance harness baseline is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**'
+require_reference_focused_fact rf-bounded-selection 'The prepared bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure'
+require_reference_focused_fact rf-remeasure 'For the focused client rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run replaces these recorded rows as the canonical client rows.'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS focused-client-context: intro, Construction, Fairness, and Reference instance focused client prose present\n'
 fi
@@ -12891,7 +12891,7 @@ v027_require_section_fact "$v027_scope" scope-233 '`#233` and `#234` remain foll
 v027_require_section_fact "$v027_scope" scope-leanin-follow 'adopts `Pinned.finally` while preserving the synchronous `pinnedCallback` bookkeeping'
 v027_require_section_fact "$v027_scope" scope-pin 'LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` is the current pin'
 v027_require_section_fact "$v027_scope" scope-v034 'LeanIn `v0.34.0` carries the `#315` `Pinned.finally` owner-stop teardown cleanup'
-v027_require_section_fact "$v027_scope" scope-issues '`#142`/`#143` are recommended to close only after final acceptance and the matched-thread reference rows are recorded'
+v027_require_section_fact "$v027_scope" scope-issues '`#142`/`#143` are recommended to close once final acceptance holds and the matched-thread reference rows recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)** are in place'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS facts-v027: H2A/H1Q/proxy/WebSocket/client recorded facts and scope rulings present\n'
 fi
@@ -12928,18 +12928,32 @@ if [[ $v027_opening_flat != *'**Scope rulings and open follow-ups**'* ]]; then
   fail=1
   group_fail=1
 fi
-if [[ $v027_opening_flat != *'the v0.27.0 matched-thread reference record will be added under a new recorded section after the reference run'* ]]; then
-  printf 'FAIL opening-v027: opening note that v0.27.0 matched-thread reference record is added after the reference run missing\n' >&2
+if [[ $v027_opening_flat != *'the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to v0.27.0 matched-thread reference record missing\n' >&2
   fail=1
   group_fail=1
 fi
-if [[ $v027_opening_flat == *'v0.27.0 matched-thread reference matrix (2026'* ]]; then
-  printf 'FAIL opening-v027: premature v0.27.0 reference rows claimed\n' >&2
+v027_guard_stale_reference_prose() {
+  grep -qF -e 'will be added after the reference run' -e 'no v0.27.0 reference rows are claimed' -e 'the focused client performance harness baseline is prepared but not yet recorded' "$1"
+}
+printf '%s\n' 'the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.' >"$v027_tmp/clean-reference.md"
+printf '%s\n' 'the v0.27.0 matched-thread reference record will be added after the reference run' >"$v027_tmp/dirty-reference.md"
+v027_stale_control_fail=0
+if ! v027_guard_stale_reference_prose "$v027_tmp/dirty-reference.md" || v027_guard_stale_reference_prose "$v027_tmp/clean-reference.md"; then
+  printf 'FAIL self-control-v027: stale-reference-prose detector unexpected result\n' >&2
+  fail=1
+  v027_stale_control_fail=1
+fi
+if v027_guard_stale_reference_prose "$doc"; then
+  printf 'FAIL stale-reference-v027: stale pending reference prose remains in current document\n' >&2
   fail=1
   group_fail=1
+fi
+if [ "$v027_stale_control_fail" -eq 0 ] && [ "$group_fail" -eq 0 ]; then
+  printf 'PASS self-control-v027: stale-reference-prose detector rejects dirty and accepts clean; current document clean\n'
 fi
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS opening-v027: opening points to new recorded sections and scope rulings without claiming reference rows\n'
+  printf 'PASS opening-v027: opening points to new recorded sections and the recorded reference section\n'
 fi
 
 v027_tmp_guards="$v027_tmp/guards.md"
@@ -12964,5 +12978,182 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-v027: new current prose contains no blanket strict-lock-free or positive library-proxy claim\n'
 fi
 rm -rf -- "$v027_tmp"
+
+# --- Recorded v0.27.0 matched-thread reference instance section ---
+v027_ref='## Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)'
+v027_ref_tmp="$(mktemp -d)"
+v027_ref_ok=1
+v027_ref_count="$(grep -cxF -- "$v027_ref" "$doc" || true)"
+if [ "${v027_ref_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-v027-ref: reference section heading appears %s times, expected exactly 1\n' "${v027_ref_count:-0}" >&2
+  fail=1
+  v027_ref_ok=0
+fi
+v027_ref_line="$(v027_lineno "$v027_ref")"
+if [ -z "$v027_ref_line" ] || [ "$v027_ref_line" -le "$v027_scope_line" ] || [ "$v027_ref_line" -ge "$v027_hist_line" ]; then
+  printf 'FAIL headings-v027-ref: reference section not ordered after Scope rulings and before Historical benchmark naming\n' >&2
+  fail=1
+  v027_ref_ok=0
+fi
+v027_ref_section_flat="$(v027_section_flat "$v027_ref" "$doc")"
+v027_ref_needles() {
+  cat <<'V027_REF_FACTS'
+code-state@@@collector commit `834f2e3`
+leanin-pin@@@LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+docs-commits@@@documentation-only commits `f86739c` and the final documentation commit do not change code or bench binaries
+deleted-instance@@@The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned
+raw-external@@@raw outputs stay external and untracked
+host@@@leased spot `c4-highcpu-8` with 8 vCPU / 15 GiB in `europe-west9-a`
+kernel@@@NixOS Linux `6.18.64` x86_64
+nproc@@@`nproc=8`
+cpu@@@INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz
+kvm@@@under KVM
+load-start@@@0.77/1.00/0.57
+load-main@@@2.73/2.63/2.25
+load-resume@@@1.87/1.86/2.02
+threads-env@@@`LEAN_NUM_THREADS` and `OMP_NUM_THREADS` were unset
+offline@@@`CARGO_NET_OFFLINE=true`
+tool-valgrind@@@valgrind `3.27.1`
+tool-node@@@Node `v24.21.0`
+tool-hyper@@@hyper `1.13.1`
+tool-tokio@@@tokio `1.54.2`
+tool-nix@@@Nix `2.34.9`
+serving-command@@@bench/scripts/run-serving-matrix.sh --profile matched --rounds 3 --nrequests 10000
+shared-command@@@bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 10
+h1-cg-command@@@bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --requests 200
+h1-compat-cg-command@@@bench/scripts/run-h1-callgrind.sh --arm h1-compat --requests 200
+h2-cg-command@@@bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200
+h2-dispatch-cg-command@@@bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200
+h2-stage-command@@@bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-inline --workers 1 --passes 2 --requests 800
+h1-old-command@@@bench/scripts/run-h1-old-shape.sh --out
+client-scaling-command@@@bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 3 --warmup-seconds 2 --measure-seconds 5
+client-perf-command@@@bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --workloads
+proxy-command@@@bench/scripts/run-proxy-streaming.sh --out
+ws-client-command@@@bench/scripts/run-websocket-client-bench.sh --out
+ws-command@@@bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4
+split@@@The main series was split across a master invocation and two continuation invocations
+status-exit@@@all exited 0
+partial-bodyless@@@`client-perf-bodyless` produced 67 row files and `client-perf-small` produced 19 row files, each only a round-1 partial
+partial-small@@@`client-perf-small` produced 19 row files
+anchor-error@@@anchor-hyper client failure: h2 request: http2 error
+anchor-independent@@@independent of our client
+handshake-files@@@`handshake` produced 114 row files
+backpressure-files@@@`backpressure` produced 57 row files
+matched-rule@@@Matched-thread rows are the only accepted Node and hyper comparison
+diag-rule@@@any unmatched-thread row, including the `node-h1` old-shape rows below, is diagnostic-only
+matrix-78@@@The 78 measured runs (26 arms × 3 rounds)
+attestation@@@carry `matrix-server` `serve-server` attestation
+lean-4-connections@@@Lean arms use 4 client connections per arm
+carrier-zero@@@`queue_depth=0` and `pinned_depth=0`
+park-unpark@@@park counts 6, 2, and 3 with equal unpark counts
+shared-construction@@@three rounds in alternating order, 2 s warmup, 10 s measure, 4 clients, HTTP/2 rows at `m=8`
+callgrind-unit@@@Ir/request = Ir total / 200
+callgrind-alloc-unit@@@alloc Ir/request = alloc Ir / 200
+callgrind-categories@@@http 32.7%, runtime 37.7%, alloc 13.2%, system 5.2%, other 11.2%
+callgrind-no-claims@@@no strict sequential-lock-free, zero-allocation, or speedup claim is made
+callgrind-deterministic@@@Callgrind symbol counts are deterministic only under the fixed workload
+residual-319@@@Residual `#319` and the deferred `#298`/`#302`/`#316` mailbox work remain
+h1-single-pthread@@@`h1-single-pinned-buffered` | `pthread_mutex_lock` | 14.260
+h1-single-watch-absent@@@no symbol calls in window
+h1-compat-pthread@@@`h1-compat` | `pthread_mutex_lock` | 39.300
+h1-compat-watch@@@`Leaf_watchCancel` atomically spec | 0.475
+h2-inline-pthread@@@`h2-carrier-group-pinned-streaming-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030
+h2-dispatch-direct@@@`h2-carrier-group-pinned-streaming-dispatch-inline` | `direct_gate_enter` | 3.000
+stage-provenance@@@route-counter provenance for the route stage timestamps and crossing counts
+stage-route-level@@@These are route-level counters, not runtime lock counts
+stage-crossings@@@Both passes report crossing rows `spawns=0`, `channel=0`, and `outcome-awaits=0`
+stage-client@@@client p50/p99 is 32.000us/43.000us in pass 1 and 32.000us/40.000us in pass 2
+oldshape-meta-arms@@@oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta-nproc@@@oldshape-meta nproc=8
+oldshape-meta-cpu@@@oldshape-meta cpu_model=INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz
+oldshape-meta-caveat@@@values are recorded, never asserted
+oldshape-27@@@The 27 old-shape rows as printed
+oldshape-unit@@@req_s` is requests per second computed as `requests * 1000 / elapsed_ms`
+oldshape-node-diag@@@The `node-h1` single-process rows here are unmatched-thread diagnostic-only rows
+client-scaling-construction@@@concurrency=8`, `connections=workers`, `m=1` for HTTP/1.1 and `m=8` for HTTP/2
+client-scaling-ceiling@@@ceiling-reference` loadgen rows (labelled ceiling references, not serving comparisons)
+client-scaling-failed@@@all 28 rows completed with `failed=0` and `busy=0`
+client-scaling-node-diag@@@unmatched construction rows are diagnostic-only
+client-perf-coverage@@@`client-perf-handshake` has 114 row files with full 3-round coverage, `client-perf-backpressure` has 57 row files with full 3-round coverage
+client-perf-partial@@@`bodyless` and `small` are not full 3-round results
+client-perf-anchor@@@`bodyless` failed at `hyper-h2-single` round 1 and `small` failed at `hyper-h2-multi` round 1
+proxy-fixture@@@Test-only fixture `proxy-streaming-fixture`: 8 streams per cell, 4 tokens per stream, concurrency 4
+proxy-summary@@@scenarios=4 ok=4 fail=0
+proxy-no-library@@@no library proxy route, policy, or configuration is shipped
+proxy-235@@@Issue `#235` remains deferred
+proxy-h2-unsupported@@@H2 downstream request-body streaming/duplex is unsupported over the public primitives
+ws-client-summary@@@scenarios=6 ok=6 fail=0
+ws-meta@@@timestamp=2026-12-23T19:16:05Z
+ws-rounds@@@rounds 3, messages 500, upgrades 100, warmup 20, connections 4, in-flight 4, workers 4
+ws-ceiling-ref@@@ceiling rows are reference-only raw TCP echo controls, not server route rows
+ws-32@@@The 32-arm table has 5 ceiling, 10 concurrent, 10 echo, 5 socket, and 2 upgrade rows
+final-root@@@Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and `http-suite`): 2238 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
+final-suite@@@1685 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0
+final-package@@@9919 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0
+final-c9b@@@the known pre-existing `C9b` `ECONNRESET` flake was observed once
+final-c9b-retry@@@the immediate retry passed
+final-h1-shape@@@49 `PASS` / 0 `FAIL` / 0 `GAP`, `H1_SHAPE_RC=0`
+final-cv@@@FAIL CV3: CV3 h2 await streamId? mismatch
+final-cv-rerun@@@an immediate rerun of the client verification contract printed `PASS CV3`
+final-downstream@@@the full downstream run printed 5345 `PASS` / 0 `FAIL` / 1 `GAP`, exit 0
+final-pumptrace@@@the two `http-pumptrace-contract` rows
+final-pumptrace-base@@@pre-existing and reproduced identically on the clean base `b9b5c17`
+final-pumptrace-omitted@@@`http-pumptrace-contract` was omitted
+final-pumptrace-ref@@@no reference-run status is claimed for it
+final-docs@@@`performance-doc-shape.sh` 453 `PASS` / 0 `FAIL`, `agents-inventory.sh` 187 `PASS` / 0 `FAIL`, and `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`, all exit 0, and scoped `treefmt --ci` reported 0 changed files
+limits-host@@@values are from one shared leased reference instance with host-load variance recorded above and target noise
+limits-route-counters@@@H2 stage rows are route-level counters, not runtime lock counts
+limits-open@@@`#319`, the deferred mailbox work (`#298`/`#302`/`#316`), and `#235` remain open
+limits-deleted@@@the leased instance was deleted after results
+limits-external@@@raw outputs stay external and untracked
+limits-no-threshold@@@no thresholds are asserted
+limits-preserved@@@every historical row, heading, command, meta block, and annotation remains preserved
+limits-cadence@@@Re-measure this section whenever the tested serving, client, H1, H2, proxy, WebSocket, bench driver, LeanIn pin, or host surface changes
+V027_REF_FACTS
+}
+v027_ref_facts_fail=0
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  label="${line%%@@@*}"
+  needle="${line#*@@@}"
+  if [[ $v027_ref_section_flat != *"$needle"* ]]; then
+    printf 'FAIL facts-v027-ref: missing %s (%s)\n' "$label" "$needle" >&2
+    fail=1
+    v027_ref_ok=0
+    v027_ref_facts_fail=1
+  fi
+done <<<"$(v027_ref_needles)"
+if [ "$v027_ref_facts_fail" -eq 0 ]; then
+  printf 'PASS facts-v027-ref: reference code state, host, commands, matched rule, matrix, callgrind, stage, H1, client, proxy, WebSocket, verification, and limits facts present\n'
+fi
+v027_ref_table_rows() {
+  awk -v hdr="$1" '$0 == hdr {on=1; next} on && /^\|/ {rows++; next} on {exit} END {print rows+0}' "$doc"
+}
+v027_ref_table_check() {
+  local label="$1" hdr="$2" expected_rows="$3" got
+  got="$(v027_ref_table_rows "$hdr")"
+  if [ "$got" -ne "$expected_rows" ]; then
+    printf 'FAIL tables-v027-ref: %s table has %s rows including separator, expected %s\n' "$label" "$got" "$expected_rows" >&2
+    fail=1
+    v027_ref_ok=0
+  elif ! grep -qxF -- "$hdr" "$doc"; then
+    printf 'FAIL tables-v027-ref: %s header missing or altered\n' "$label" >&2
+    fail=1
+    v027_ref_ok=0
+  fi
+}
+v027_ref_table_check serving '| Arm | workers/runtime | req/s median (min-max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |' 27
+v027_ref_table_check shared '| Arm | workers | req/s median (min-max) | p50 | p99 | server_connections |' 18
+v027_ref_table_check callgrind '| Arm | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Category shares | Ir/req unit and construction | alloc Ir/req unit and construction |' 5
+v027_ref_table_check oldshape '| arm | workload | connections | requests | elapsed_ms | req_s | errors | req_s unit and construction |' 28
+v027_ref_table_check client-scaling '| Arm | client | protocol | workload | m | match_class | req/s median (min-max) | p50 | p99 | connections |' 29
+v027_ref_table_check client-perf '| Arm | proto | workload | handshake | max_connections | connections | m | conc | req/s median (min-max) | p50 | p99 | completed | failed | busy | rows |' 144
+v027_ref_table_check proxy '| cell | downstream | upstream | token p50 | token p99 | ttfb | streams_per_sec | concurrent_streams | rss_kb | client_cpu_s | server_cpu_s |' 5
+v027_ref_table_check websocket '| kind | arm | size | msgs_s median (min-max) | p50 median | p99 median | rounds |' 33
+if [ "$v027_ref_ok" -eq 1 ]; then
+  printf 'PASS tables-v027-ref: serving 26, shared 17, callgrind 4, old-shape 27, client-scaling 28, client-perf 143 rows, proxy 4, WebSocket 32 rows present with headers\n'
+fi
+rm -rf -- "$v027_ref_tmp"
 
 exit "$fail"

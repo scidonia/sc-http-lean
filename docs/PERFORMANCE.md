@@ -53,11 +53,11 @@ response fast-path sections below record their runs at that earlier `v0.26.0` pi
 workstation development-loop raw-op pin adoption run at LeanIn `v0.26.1`, comparing the raw-op
 pin adoption against the `v0.26.0` base pin, is recorded under **Recorded workstation
 development-loop raw-op pin adoption (LeanIn v0.26.1)**; earlier recorded rows below are history
-and are not re-measured by this pin move. A focused client performance harness for pre-optimization
-client measurement is documented under **Focused client performance harness**; it records no
-reference-instance rows yet, its focused shape contract is
-`bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain
-preserved as workstation development-loop smoke and history. A recorded workstation
+and are not re-measured by this pin move. A focused client performance harness for pre-optimization client measurement is documented under **Focused
+client performance harness**; its recorded reference-instance rows and partial-coverage
+limitation are under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**,
+its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client
+facade benchmark rows remain preserved as workstation development-loop smoke and history. A recorded workstation
 development-loop HTTP/2 inline connection overhead measurement at LeanIn `v0.26.1`, covering
 paired `h2-carrier-group-pinned-streaming-inline` and
 `h2-carrier-group-pinned-streaming-dispatch-inline` callgrind profiles, stage decomposition rows,
@@ -83,7 +83,7 @@ working-tree production state landed as commit
 commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-22T11:01:30Z`),
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
-matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record will be added under a new recorded section after the reference run, and no v0.27.0 reference rows are claimed yet.
+matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -359,10 +359,11 @@ What is measured, and what every row carries in common:
   against one fresh `anchor-hyper` peer per job on loopback `127.0.0.1`, with fixed-duration
   same-process warmup and measured windows, alternating round order, process-tree client and
   server CPU, load before and after, topology/pinning metadata, and `cperf-headroom` rows derived
-  from the hyper-multi rows. Its construction, arm and workload definitions, commands, limits,
-  and pending canonical pre-optimization reference baseline are in **Focused client performance
-  harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`. No measured
-  values are asserted and no reference-instance rows are recorded yet. The historical client
+  from the hyper-multi rows. Its construction, arm and workload definitions, commands, limits, and recorded
+  reference-instance baseline coverage are in **Focused client performance harness**; its
+  focused shape contract is `bench/contracts/client-perf-shape.sh`. No measured values are
+  asserted; the recorded reference-instance rows and partial-coverage limitation are under
+  **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**. The historical client
   facade rows above remain preserved as workstation development-loop smoke and history.
 
 ## Reference instance
@@ -402,20 +403,22 @@ Per headline row, the event that produces its re-measurement is whichever comes 
    connection-task/executor-worker/scheduling path; or
 1. the next run on the leased reference gcloud instance, whose figures replace these workstation
    baselines as the canonical rows (the workstation figures remain recorded here as the
-   development-loop baseline with this caveat). The v0.27.0 implementation-surface records are the sections listed at the opening of this document; the v0.27.0 matched-thread reference record will be added under a new recorded section after the reference run, and no v0.27.0 reference rows are claimed here. Matched-thread rows remain the only accepted Node and hyper comparison; any unmatched-thread row is diagnostic-only.
+   development-loop baseline with this caveat). The v0.27.0 implementation-surface records are the sections listed at the opening of this document; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison; any unmatched-thread row is diagnostic-only.
 
-The focused client performance harness baseline is prepared but not yet recorded: no
-reference-instance rows exist yet. The canonical pre-optimization reference baseline remains to
-be run on a leased spot `c4-highcpu-8` (8 vCPU, 16 GB, `europe-west9-a`) or a documented
-equivalent with no desktop or background load, using the bounded selection of all 13 arms for
-`bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`,
-`streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure; its
-canonical rows will follow in a later documentation commit. The historical client facade
-`cfbench` rows remain preserved as workstation development-loop smoke and history, not canonical
-figures. For the focused client rows, re-measure when the client facade, the LeanIn runtime or
-pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run
-replaces the pending baseline as the canonical client rows. Revisit the LeanIn H2 duplex
-bounded-contract exemption only after a verified production fix for issue #211.
+The focused client performance harness baseline is recorded under **Recorded v0.27.0
+matched-thread reference instance (LeanIn v0.34.0)**: `handshake` (114 row files) and
+`backpressure` (57 row files) completed all 3 rounds, while `bodyless` (67 row files) and
+`small` (19 row files) are round-1 partial only after the `anchor-hyper` H2 row failed
+(`anchor-hyper client failure: h2 request: http2 error`). The prepared bounded selection runs
+all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms
+for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s
+measure; the representative `upload`, `streaming`, `duplex`, and `subscription` arms were not
+run in this reference instance. The historical client facade `cfbench` rows remain preserved as
+workstation development-loop smoke and history, not canonical figures. For the focused client
+rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or
+`run-client-perf.sh` changes; a later reference-instance run replaces these recorded rows as
+the canonical client rows. Revisit the LeanIn H2 duplex bounded-contract exemption only after a
+verified production fix for issue #211.
 
 ### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)
 
@@ -4727,16 +4730,17 @@ and its `cfbench` rows are preserved unchanged and are not replaced by this harn
 
 ### Canonical pre-optimization reference baseline
 
-The focused harness is ready for the canonical pre-optimization reference baseline, and no
-reference-instance rows are recorded yet. The baseline run is owned outside this documentation
-change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the
-harness lands; its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and
-`backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`,
-with 3 rounds, 2 s warmup, and 5 s measure. The canonical reference baseline remains pending and
-outside-owned; the reference-instance run owner chooses the stable duplex arms for the baseline
-and records the issue #211 limitation with the baseline. The canonical rows will follow in a later
-documentation commit; no rows or placeholders are recorded here. The prepared full default
-matrix command is documented as an available run command, not a requirement for that baseline,
+The focused harness baseline is recorded under **Recorded v0.27.0 matched-thread reference
+instance (LeanIn v0.34.0)**. The leased spot `c4-highcpu-8` reference instance ran per-workload
+selections for `bodyless`, `small`, `handshake`, and `backpressure`; the prepared bounded
+selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus
+representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s
+warmup, and 5 s measure. `handshake` (114 row files) and `backpressure` (57 row files) completed
+all 3 rounds, while `bodyless` (67 row files) and `small` (19 row files) are round-1 partial
+only after the `anchor-hyper` H2 row failed (`anchor-hyper client failure: h2 request: http2 error`); the representative `upload`, `streaming`, `duplex`, and `subscription` arms were not
+run. The recorded rows, partial-coverage limit, and issue #211 duplex limitation are in the
+reference section; no rows or placeholders are recorded here. The prepared full default matrix
+command is documented as an available run command, not a requirement for the recorded baseline,
 and the full matrix has not been run or recorded here:
 
 ```bash
@@ -4745,15 +4749,14 @@ nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
   --out bench/results/client-perf-reference
 ```
 
-Reference-instance needs: a fixed machine shape equivalent to the existing reference instance
-(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or
-background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with
-materialized `leanin` `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` `v0.8.0`
-(`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node 24 and cargo/rustc from the
-dev shell with the hyper anchor release build offline-capable, a writable untracked `--out`
-path, and enough time for the bounded selection. The run records its actual git HEAD, LeanIn pin,
-host and topology metadata, load before and after, commands, and raw output path with the
-canonical baseline when recorded.
+Reference-instance construction facts for the recorded baseline: spot `c4-highcpu-8` (8 vCPU
+and 15 GiB, `europe-west9-a`), NixOS Linux `6.18.64` with `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, no desktop session or background load, the Lean toolchain from a
+copied store closure (`lean-toolchain` 4.35.0), materialized `leanin` `v0.34.0`
+(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) and `sc_tls` `v0.8.0`
+(`766d720d0cc55416b634772b192f807265c2e6c2`) git dependencies, Node `v24.21.0`, and cargo/rustc
+with the hyper anchor release build offline-capable. The run recorded its actual git HEAD
+`834f2e3`, LeanIn pin, host and topology metadata, load before and after, commands, and raw
+output path outside the tracked repository.
 
 ### Limits and cadence
 
@@ -6423,28 +6426,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6414`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6417`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6415`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6418`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6416`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6419`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6417`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6420`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6418`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6421`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6419`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6422`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6420`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6423`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6570,54 +6573,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6490-6570`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6493-6573`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6490`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6493`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6509`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6512`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6528`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6531`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6533`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6536`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6543`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6546`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6544`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6547`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6494`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6497`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6499`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6502`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6502`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6505`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6539`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6542`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6540`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6543`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6559`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6562`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6565`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6568`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6568`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6571`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6569`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6572`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -9770,10 +9773,12 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
 - **Matched-thread comparisons only.** Matched-thread rows are the only accepted Node and hyper
   comparison; unmatched-thread rows (including single-process `node-h1` rows) are
   diagnostic-only and are never headline or acceptance evidence. The v0.27.0 matched-thread
-  reference record will be added after the reference run; no v0.27.0 reference rows are claimed
-  yet.
-- **Issue disposition recommendations.** `#142`/`#143` are recommended to close only after final
-  acceptance and the matched-thread reference rows are recorded, with `#319` tracked as the
+  reference record is recorded under **Recorded v0.27.0 matched-thread reference instance
+  (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper
+  comparison.
+- **Issue disposition recommendations.** `#142`/`#143` are recommended to close once final
+  acceptance holds and the matched-thread reference rows recorded under **Recorded v0.27.0
+  matched-thread reference instance (LeanIn v0.34.0)** are in place, with `#319` tracked as the
   sequential/non-eager residual. `#233` and `#234` remain follow-up items for teardown workaround
   removal beyond the adopted P2 `Pinned.finally` fix, which removes the streaming-driver
   try/catch wrapper and adopts `Pinned.finally` while preserving the synchronous
@@ -9790,6 +9795,585 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   try/catch wrapper as recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime
   verification**, with the `#319` sequential empty-buffer fallback and deferred mailbox/client
   residuals disclosed above.
+
+## Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)
+
+This section records the canonical v0.27.0 matched-thread reference instance on collector commit
+`834f2e3` (LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, `sc_tls`
+`v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`). The documentation-only commits
+`f86739c` and the final documentation commit do not change code or bench binaries. The leased
+instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned; raw
+outputs stay external and untracked, and raw logs also include earlier `attempt1` and `sc_tls`
+miss attempts that are not used below. All values are recorded, never asserted.
+
+### Host and construction
+
+The host is a leased spot `c4-highcpu-8` with 8 vCPU / 15 GiB in `europe-west9-a`, NixOS Linux
+`6.18.64` x86_64, `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, under KVM. Host
+load (`/proc/loadavg`, first field) was `0.77/1.00/0.57` at start, `2.73/2.63/2.25` after the main
+series, and `1.87/1.86/2.02` after the follow-up client-perf rerun. `LEAN_NUM_THREADS` and
+`OMP_NUM_THREADS` were unset for the benchmark steps, `CARGO_NET_OFFLINE=true`, and the tool versions
+were Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Lake `5.0.0-src+eb6cafb`,
+cargo `1.98.0`, rustc `1.98.1`, gcc `16.2.0`, h2load `nghttp2/1.70.0`, valgrind `3.27.1`, Node
+`v24.21.0`, hyper `1.13.1`, tokio `1.54.2`, and Nix `2.34.9`. No CPU pinning is used except the H1
+old-shape and callgrind drivers' own task-pinning; the reference driver emits `matched_construction`
+for the serving matrix and each focused driver records its own metadata.
+
+Exact commands, with raw outputs directed to an external directory outside the tracked repository:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat bench-h2-stage bench-websocket bench-proxy-streaming'
+nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh --profile matched --rounds 3 --nrequests 10000 --out <external raw output directory>/serving-matrix-matched
+nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh --rounds 3 --warmup-seconds 2 --measure-seconds 10 --out <external raw output directory>/shared-scaling
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered --requests 200 --out <external raw output directory>/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat --requests 200 --out <external raw output directory>/h1-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --out <external raw output directory>/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh --arm h2-carrier-group-pinned-streaming-dispatch-inline --workers 1 --requests 200 --out <external raw output directory>/h2-callgrind
+nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh --mode h2-carrier-group-pinned-streaming-inline --workers 1 --passes 2 --requests 800 --out <external raw output directory>/h2-stage
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh --out <external raw output directory>/h1-old-shape
+nix develop "path:$PWD" -c bash bench/scripts/run-client-scaling.sh --matrix matched --workloads bodyless --rounds 3 --warmup-seconds 2 --measure-seconds 5 --out <external raw output directory>/client-scaling-matched
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --workloads handshake --out <external raw output directory>/client-perf-handshake
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --workloads backpressure --out <external raw output directory>/client-perf-backpressure
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --workloads bodyless --out <external raw output directory>/client-perf-bodyless
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --workloads small --out <external raw output directory>/client-perf-small
+nix develop "path:$PWD" -c bash bench/scripts/run-proxy-streaming.sh --out <external raw output directory>/proxy-streaming
+nix develop "path:$PWD" -c bash bench/scripts/run-websocket-client-bench.sh --out <external raw output directory>/websocket-client
+nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out <external raw output directory>/websocket
+```
+
+The main series was split across a master invocation and two continuation invocations (`resume`
+and `resume2`); the client-perf workloads were run as separate per-workload commands as shown.
+The build, serving-matrix-matched, shared-scaling, four callgrind runs, h2-stage, h1-old-shape,
+client-scaling-matched, client-perf-handshake, client-perf-backpressure, proxy-streaming,
+websocket-client, and websocket steps all exited 0. The two exceptions are recorded honestly:
+`client-perf-bodyless` produced 67 row files and `client-perf-small` produced 19 row files, each
+only a round-1 partial, after the `anchor-hyper` H2 row failed with the exact error
+`anchor-hyper client failure: h2 request: http2 error` (bodyless at `hyper-h2-single` round 1,
+small at `hyper-h2-multi` round 1), independent of our client; both remained exit 1 after the
+repeated attempts. `handshake` produced 114 row files and `backpressure` produced 57 row files,
+both with full 3-round coverage.
+
+### Matched-worker serving matrix (26 arms)
+
+Headline: median req/s across three rounds with min–max; p50, p99, and max are the per-column
+medians across the rounds. Construction: `h2load -n 10000 -c 4`, loopback `127.0.0.1`, one fresh
+server process per (arm, round), bodyless `GET /`, Node cluster workers, hyper single/multi
+runtimes, and LeanIn carrier-group workers at 1/2/4/8 for HTTP/1.1 and HTTP/2. The 78 measured runs
+(26 arms × 3 rounds) carry `matrix-server` `serve-server` attestation (`workers`, `declared_workers`,
+`runtime`), and Lean arms use 4 client connections per arm. Matched-thread rows are the only
+accepted Node and hyper comparison; any unmatched-thread row, including the `node-h1` old-shape
+rows below, is diagnostic-only.
+
+| Arm | workers/runtime | req/s median (min-max) | p50 | p99 | max | Lean connection distribution per round (loops descending) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `node-h1-cluster-1` | 1/cluster | 54382.41 (51332.86-54849.82) | 43.00us | 217.00us | 7.65ms | n/a / n/a / n/a |
+| `node-h1-cluster-2` | 2/cluster | 83226.53 (80350.97-83825.81) | 30.00us | 188.00us | 6.00ms | n/a / n/a / n/a |
+| `node-h1-cluster-4` | 4/cluster | 77881.62 (76628.94-79641.93) | 34.00us | 248.00us | 4.36ms | n/a / n/a / n/a |
+| `node-h1-cluster-8` | 8/cluster | 77345.50 (77019.05-77759.89) | 34.00us | 254.00us | 5.84ms | n/a / n/a / n/a |
+| `hyper-h1-single` | 1/single | 154583.40 (153301.34-155550.02) | 25.00us | 35.00us | 235.00us | n/a / n/a / n/a |
+| `hyper-h1-multi-1` | 1/multi | 153668.84 (149204.74-153803.56) | 25.00us | 38.00us | 155.00us | n/a / n/a / n/a |
+| `hyper-h1-multi-2` | 2/multi | 148062.60 (147625.44-148372.36) | 25.00us | 43.00us | 188.00us | n/a / n/a / n/a |
+| `hyper-h1-multi-4` | 4/multi | 140666.76 (135556.46-141526.79) | 26.00us | 47.00us | 193.00us | n/a / n/a / n/a |
+| `hyper-h1-multi-8` | 8/multi | 145321.38 (142051.51-146946.45) | 25.00us | 45.00us | 207.00us | n/a / n/a / n/a |
+| `h1-carrier-group-queued-buffered-w1` | 1/leanin | 71216.96 (70325.47-71433.16) | 55.00us | 66.00us | 379.00us | [4] / [4] / [4] |
+| `h1-carrier-group-queued-buffered-w2` | 2/leanin | 90469.90 (89414.25-115111.89) | 42.00us | 55.00us | 685.00us | [2,2] / [3,1] / [3,1] |
+| `h1-carrier-group-queued-buffered-w4` | 4/leanin | 90458.44 (89576.84-134832.67) | 41.00us | 55.00us | 415.00us | [2,1,1] / [2,2] / [2,1,1] |
+| `h1-carrier-group-queued-buffered-w8` | 8/leanin | 118151.64 (114339.29-131343.91) | 27.00us | 46.00us | 619.00us | [2,1,1] / [1,1,1,1] / [1,1,1,1] |
+| `node-h2-cluster-1` | 1/cluster | 54371.76 (52793.57-56801.08) | 430.00us | 2.11ms | 12.63ms | n/a / n/a / n/a |
+| `node-h2-cluster-2` | 2/cluster | 80971.00 (80356.14-82113.94) | 251.00us | 2.12ms | 8.31ms | n/a / n/a / n/a |
+| `node-h2-cluster-4` | 4/cluster | 85375.22 (85058.61-85631.10) | 251.00us | 1.89ms | 5.81ms | n/a / n/a / n/a |
+| `node-h2-cluster-8` | 8/cluster | 84883.16 (83181.53-86907.40) | 256.00us | 1.85ms | 8.12ms | n/a / n/a / n/a |
+| `hyper-h2-single` | 1/single | 248589.26 (248145.12-252200.45) | 114.00us | 140.00us | 273.00us | n/a / n/a / n/a |
+| `hyper-h2-multi-1` | 1/multi | 120940.92 (120668.02-121964.61) | 284.00us | 399.00us | 570.00us | n/a / n/a / n/a |
+| `hyper-h2-multi-2` | 2/multi | 211032.79 (209661.19-235560.16) | 140.00us | 285.00us | 329.00us | n/a / n/a / n/a |
+| `hyper-h2-multi-4` | 4/multi | 300996.30 (272687.61-304618.01) | 86.00us | 168.00us | 312.00us | n/a / n/a / n/a |
+| `hyper-h2-multi-8` | 8/multi | 253440.45 (251458.46-255128.07) | 96.00us | 272.00us | 810.00us | n/a / n/a / n/a |
+| `h2-carrier-group-pinned-streaming-inline-w1` | 1/leanin | 56947.93 (56479.62-56948.58) | 554.00us | 615.00us | 2.07ms | [4] / [4] / [4] |
+| `h2-carrier-group-pinned-streaming-inline-w2` | 2/leanin | 74987.81 (67067.73-75176.67) | 413.00us | 464.00us | 1.44ms | [3,1] / [3,1] / [3,1] |
+| `h2-carrier-group-pinned-streaming-inline-w4` | 4/leanin | 99879.15 (97252.61-111384.62) | 228.00us | 442.00us | 1.35ms | [2,1,1] / [2,1,1] / [2,1,1] |
+| `h2-carrier-group-pinned-streaming-inline-w8` | 8/leanin | 113076.12 (105179.01-159129.24) | 176.00us | 437.00us | 885.00us | [2,1,1] / [2,1,1] / [1,1,1,1] |
+
+Carrier snapshot rows across all 78 measured runs report `queue_depth=0` and `pinned_depth=0` for
+every arm and round. All arms report `park_count=0` and `unpark_count=0` except
+`h1-carrier-group-queued-buffered-w8`, whose park/unpark counts per round are 6/6, 2/2, and 3/3
+(park counts 6, 2, and 3 with equal unpark counts); all other Lean arms are 0.
+
+### Focused shared scaling (17 arms)
+
+Construction: three rounds in alternating order, 2 s warmup, 10 s measure, 4 clients, HTTP/2 rows
+at `m=8`, each arm on one fresh server per round, `server_connections=4`.
+
+| Arm | workers | req/s median (min-max) | p50 | p99 | server_connections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `h1-carrier-group-queued-buffered-1` | 1 | 72206.00 (71464.10-72235.90) | 55.00us | 65.00us | 4 |
+| `h1-carrier-group-queued-buffered-2` | 2 | 106775.00 (106049.30-120684.60) | 44.00us | 57.00us | 4 |
+| `h1-carrier-group-queued-buffered-4` | 4 | 120111.30 (118702.60-135193.50) | 32.00us | 44.00us | 4 |
+| `h1-carrier-group-queued-buffered-8` | 8 | 138333.40 (133655.80-138356.10) | 28.00us | 46.00us | 4 |
+| `h1-carrier-group-pinned-buffered-1` | 1 | 55192.50 (54515.50-57318.80) | 61.00us | 131.00us | 4 |
+| `h1-carrier-group-pinned-buffered-2` | 2 | 83128.40 (76419.50-84453.60) | 46.00us | 82.00us | 4 |
+| `h1-carrier-group-pinned-buffered-4` | 4 | 103869.40 (103796.50-107636.90) | 33.00us | 80.00us | 4 |
+| `h1-carrier-group-pinned-buffered-8` | 8 | 104097.00 (86926.10-120103.20) | 34.00us | 81.00us | 4 |
+| `h1-single-queued-buffered-1` | 1 | 85707.30 (85264.40-88374.70) | 46.00us | 57.00us | 4 |
+| `h1-single-queued-buffered-2` | 2 | 141496.70 (140258.30-144550.60) | 27.00us | 37.00us | 4 |
+| `h1-single-queued-buffered-4` | 4 | 140460.20 (138988.90-140647.50) | 27.00us | 41.00us | 4 |
+| `h1-single-queued-buffered-8` | 8 | 140752.70 (139845.90-141428.70) | 27.00us | 41.00us | 4 |
+| `h1-single-pinned-streaming-1` | 1 | 56681.50 (56285.50-57504.30) | 64.00us | 128.00us | 4 |
+| `h2-carrier-group-pinned-streaming-inline-1` | 1 | 57668.10 (56889.70-58850.30) | 552.00us | 593.00us | 4 |
+| `h2-carrier-group-pinned-streaming-inline-2` | 2 | 112094.80 (110706.70-114195.80) | 374.00us | 449.00us | 4 |
+| `h2-carrier-group-pinned-streaming-inline-4` | 4 | 166627.80 (111403.40-169285.60) | 145.00us | 440.00us | 4 |
+| `h2-carrier-group-pinned-streaming-inline-8` | 8 | 196506.70 (166875.00-205201.10) | 128.00us | 245.00us | 4 |
+
+### Lock/wake and stage evidence
+
+Four gated callgrind runs over 200 sequential keep-alive requests on one loopback connection
+with the fixed 200-byte body, `path=/bench`, `server_cpu=2`, `client_cpu=3`, disjoint
+`taskset -c 2`/`taskset -c 3`, window toggled on before GO and off after DONE validation while
+the connection is still open (setup and shutdown excluded). `Ir/request = Ir total / 200` and
+`alloc Ir/request = alloc Ir / 200`.
+
+| Arm | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Category shares | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |
+| `h1-single-pinned-buffered` | 11911028 | 59555.1 | 97622 | 1573876 | 7869.4 | http 32.7%, runtime 37.7%, alloc 13.2%, system 5.2%, other 11.2% | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | 19096187 | 95480.9 | 201347 | 3101961 | 15509.8 | http 14.8%, runtime 52.0%, alloc 16.2%, system 7.1%, other 9.8% | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-carrier-group-pinned-streaming-inline` | 23781144 | 118905.7 | 346812 | 4996780 | 24983.9 | http 23.0%, runtime 50.2%, alloc 21.0%, system 1.7%, other 4.0% | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | 23780907 | 118904.5 | 346811 | 4996768 | 24983.8 | http 23.0%, runtime 50.2%, alloc 21.0%, system 1.7%, other 4.0% | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+Selected call-symbol counts per request across the four windows:
+
+| Arm | Symbol | Calls/req | Note |
+| --- | --- | ---: | --- |
+| `h1-single-pinned-buffered` | `pthread_mutex_lock` | 14.260 | runtime lock entry |
+| `h1-single-pinned-buffered` | `std::__1::mutex::lock()` / `lean_io_basemutex_lock` | 6.065 | same 1213 calls/200 requests |
+| `h1-single-pinned-buffered` | `uv_mutex_lock` | 8.195 | event-loop lock |
+| `h1-single-pinned-buffered` | `direct_gate_enter` | 6.065 | direct-lane gate |
+| `h1-single-pinned-buffered` | `np_ctx_direct_writev` / `np_ctx_direct_read` | 1.000 / 1.000 | 200 calls each |
+| `h1-single-pinned-buffered` | `np_ctx_direct_take` | 2.000 | 400 calls |
+| `h1-single-pinned-buffered` | `np_ctx_direct_poll` | 2.065 | 413 calls |
+| `h1-single-pinned-buffered` | `lean_io_basemutex_new` / `Std_Mutex_new` | 1.000 / 1.000 | 200 calls each |
+| `h1-single-pinned-buffered` | `Leaf_watchCancel`, `onStopItem`, `commitStopItem`, `OwnerStop`, `Task_Cancel_new`, `Std_Condvar`, `StreamJob`, `Mpsc` | 0 | no symbol calls in window |
+| `h1-compat` | `pthread_mutex_lock` | 39.300 | runtime lock entry |
+| `h1-compat` | `lean_io_basemutex_lock` | 17.660 | basemutex lock |
+| `h1-compat` | `uv_mutex_lock` | 21.635 | event-loop lock |
+| `h1-compat` | `Leaf_watchCancel` atomically spec | 0.475 | 95 calls |
+| `h1-compat` | `Leaf_watchCancel` and lam0/lam1/boxed symbols | 0.160 / 0.160 / 0.160 / 0.160 | 32 calls each |
+| `h1-compat` | `lean_io_basemutex_new` / `Std_Mutex_new` | 0.160 / 0.160 | 32 calls each |
+| `h2-carrier-group-pinned-streaming-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030 | 606 calls each |
+| `h2-carrier-group-pinned-streaming-inline` | `direct_gate_enter` | 3.000 | 600 calls |
+| `h2-carrier-group-pinned-streaming-inline` | `np_ctx_owner_read`, `np_ctx_owner_try_writev`, `np_ctx_owner_read_buffered`, `np_ctx_owner_read_take` | 1.000 each | 200 calls each |
+| `h2-carrier-group-pinned-streaming-inline` | `OwnerStop` / `firesOnRegisteredLane` | 1.000 / 1.000 | 200 calls each |
+| `h2-carrier-group-pinned-streaming-inline` | `Leaf_watchCancel`, `Task_Cancel_new` | 0 | no symbol calls in window |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030 | 606 calls each |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | `direct_gate_enter` | 3.000 | 600 calls |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | `np_ctx_owner_read`, `np_ctx_owner_try_writev`, `np_ctx_owner_read_buffered`, `np_ctx_owner_read_take` | 1.000 each | 200 calls each |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | `OwnerStop` / `firesOnRegisteredLane` | 1.000 / 1.000 | 200 calls each |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | `Leaf_watchCancel`, `Task_Cancel_new` | 0 | no symbol calls in window |
+
+Callgrind symbol counts are deterministic only under the fixed workload; no strict
+sequential-lock-free, zero-allocation, or speedup claim is made. Residual `#319` and the deferred
+`#298`/`#302`/`#316` mailbox work remain as recorded under **Scope rulings and open follow-ups**.
+
+H2 stage decomposition, mode `h2-carrier-group-pinned-streaming-inline`, `workers=1`, `requests=800`,
+`passes=2`, `sample_rate=1`, `H2_STAGE_INSTRUMENT=<dump>|1`. The driver states `pinning=none` and
+route-counter provenance for the route stage timestamps and crossing counts, bench-side for the
+client-observed loopback row, and not-instrumented for the remainder. These are route-level
+counters, not runtime lock counts.
+
+| Stage | pass 1 min / p50 / p99 / max | pass 2 min / p50 / p99 / max |
+| --- | --- | --- |
+| `read-decode` | 3.902us / 4.106us / 4.909us / 96.077us | 3.913us / 4.108us / 4.670us / 125.019us |
+| `decode-stream-open` | 1.187us / 1.251us / 1.787us / 7.820us | 1.184us / 1.244us / 1.728us / 3.363us |
+| `stream-open-handler-start` | 1.604us / 1.728us / 2.147us / 9.878us | 1.624us / 1.726us / 2.009us / 9.814us |
+| `handler-start-handler-done` | 1.329us / 1.398us / 1.584us / 9.367us | 1.332us / 1.395us / 1.826us / 9.782us |
+| `handler-done-response-encode` | 623ns / 666ns / 784ns / 8.643us | 611ns / 670ns / 857ns / 3.881us |
+| `response-encode-write-complete` | 8.932us / 11.180us / 18.643us / 39.595us | 8.929us / 11.345us / 19.175us / 39.545us |
+| `route-span` | 17.970us / 20.339us / 29.364us / 157.419us | 18.115us / 20.510us / 28.511us / 185.732us |
+| `connection-setup` | 84.311us (samples=1) | 86.731us (samples=1) |
+
+Both passes report crossing rows `spawns=0`, `channel=0`, and `outcome-awaits=0` (samples=800, min=0,
+max=0); client p50/p99 is 32.000us/43.000us in pass 1 and 32.000us/40.000us in pass 2.
+
+### H1 old-shape reference rows
+
+Raw `oldshape-meta` block (15 lines):
+
+```text
+oldshape-meta timestamp=2026-12-23T18:14:43Z
+oldshape-meta uname=Linux 6.18.64
+oldshape-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+oldshape-meta node_version=v24.21.0
+oldshape-meta nproc=8
+oldshape-meta cpu_model=INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz
+oldshape-meta governor=unknown
+oldshape-meta server_cpu=2
+oldshape-meta client_cpu=3
+oldshape-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+oldshape-meta duration_ms=5000
+oldshape-meta arms=h1-single-pinned-buffered,h1-compat,node-h1
+oldshape-meta workloads=d1,p16,churn
+oldshape-meta connections=1,8,32
+oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+The 27 old-shape rows as printed; every row records `errors=0`, and `req_s` is requests per second
+computed as `requests * 1000 / elapsed_ms`. The `node-h1` single-process rows here are
+unmatched-thread diagnostic-only rows, never the accepted Node comparison.
+
+| arm | workload | connections | requests | elapsed_ms | req_s | errors | req_s unit and construction |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| h1-single-pinned-buffered | d1 | 1 | 164081 | 5001.0 | 32809.51 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | d1 | 8 | 434694 | 5001.7 | 86908.45 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | d1 | 32 | 485419 | 5005.2 | 96982.03 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 1 | 447844 | 5000.8 | 89555.05 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 8 | 567360 | 5004.5 | 113370.66 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | p16 | 32 | 596959 | 5021.1 | 118890.21 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 1 | 62658 | 5000.2 | 12531.16 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 8 | 115070 | 5000.7 | 23010.68 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-single-pinned-buffered | churn | 32 | 118869 | 5001.2 | 23767.99 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 1 | 148313 | 5001.1 | 29656.02 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 8 | 250339 | 5001.8 | 50049.70 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 32 | 270502 | 5005.0 | 54046.26 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 1 | 246648 | 5003.8 | 49292.12 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 8 | 301375 | 5004.9 | 60215.41 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 32 | 316586 | 5020.6 | 63057.95 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 1 | 486 | 5001.1 | 97.18 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 8 | 3768 | 5008.1 | 752.38 | 0 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 32 | 9275 | 5022.4 | 1846.73 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 1 | 160586 | 5000.5 | 32114.04 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 8 | 378801 | 5004.8 | 75687.08 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 32 | 391892 | 5005.7 | 78289.56 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 1 | 492924 | 5000.9 | 98567.15 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 8 | 472467 | 5003.5 | 94427.51 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 32 | 486151 | 5014.8 | 96943.25 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 1 | 71269 | 5000.2 | 14253.32 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 8 | 101222 | 5000.6 | 20242.00 | 0 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 32 | 109179 | 5001.1 | 21830.94 | 0 | req/s = requests * 1000 / elapsed_ms |
+
+The same 27 rows and meta block are recorded in `bench/scripts/H1-VERIFICATION.md` under
+**Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)**, together with the two
+callgrind metadata blocks; the callgrind summary rows are above.
+
+### Focused client scaling (28 rows)
+
+Construction: `--matrix matched --workloads bodyless --rounds 3 --warmup-seconds 2 --measure-seconds 5`, `concurrency=8`, `connections=workers`, `m=1` for HTTP/1.1 and `m=8` for
+HTTP/2, `max_connections=default`, server `anchor-hyper` shared across rows, no pinning. The 26
+`matched-reference` rows and the two `ceiling-reference` loadgen rows (labelled ceiling
+references, not serving comparisons) are recorded below; all 28 rows completed with `failed=0`
+and `busy=0`.
+
+| Arm | client | protocol | workload | m | match_class | req/s median (min-max) | p50 | p99 | connections |
+| --- | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `hyper-h1-multi-t1` | hyper | h1 | bodyless | 1 | matched-reference | 54495.0 (48051.6-56618.4) | 121.87us | 218.67us | 1 |
+| `hyper-h1-multi-t2` | hyper | h1 | bodyless | 1 | matched-reference | 119518.6 (118896.4-119923.4) | 66.55us | 148.13us | 2 |
+| `hyper-h1-multi-t4` | hyper | h1 | bodyless | 1 | matched-reference | 112711.2 (112263.6-112715.8) | 59.30us | 202.76us | 4 |
+| `hyper-h1-multi-t8` | hyper | h1 | bodyless | 1 | matched-reference | 169208.4 (168442.8-169266.6) | 43.33us | 132.09us | 8 |
+| `hyper-h1-single` | hyper | h1 | bodyless | 1 | matched-reference | 57174.2 (50233.2-57822.6) | 120.35us | 217.50us | 1 |
+| `lean-client-n1` | leanin | h1 | bodyless | 1 | matched-reference | 13794.8 (13290.0-13956.6) | 589.82us | 720.90us | 1 |
+| `lean-client-n2` | leanin | h1 | bodyless | 1 | matched-reference | 20755.4 (20628.4-20830.8) | 376.83us | 507.90us | 2 |
+| `lean-client-n4` | leanin | h1 | bodyless | 1 | matched-reference | 30085.0 (29613.0-30235.4) | 262.14us | 409.60us | 4 |
+| `lean-client-n8` | leanin | h1 | bodyless | 1 | matched-reference | 44393.0 (44108.2-44729.2) | 155.65us | 524.29us | 8 |
+| `loadgen-anchor-h1` | h2load | h1 | bodyless | 1 | ceiling-reference | 57229.0 (47367.8-61347.4) | 13.00us | 31.00us | 1 |
+| `node-h1` | node | h1 | bodyless | 1 | matched-reference | 23980.0 (23477.0-24138.4) | 336.76us | 459.73us | 1 |
+| `node-h1-cluster-c2` | node | h1 | bodyless | 1 | matched-reference | 47114.6 (46908.0-48185.2) | 162.05us | 282.11us | 2 |
+| `node-h1-cluster-c4` | node | h1 | bodyless | 1 | matched-reference | 75742.0 (74270.8-81478.0) | 99.06us | 210.29us | 4 |
+| `node-h1-cluster-c8` | node | h1 | bodyless | 1 | matched-reference | 80824.4 (79754.4-84896.0) | 89.87us | 245.07us | 8 |
+| `hyper-h2-multi-t1` | hyper | h2 | bodyless | 8 | matched-reference | 100319.8 (100255.0-103186.0) | 79.48us | 130.50us | 1 |
+| `hyper-h2-multi-t2` | hyper | h2 | bodyless | 8 | matched-reference | 128113.4 (127269.2-132694.8) | 59.06us | 117.49us | 2 |
+| `hyper-h2-multi-t4` | hyper | h2 | bodyless | 8 | matched-reference | 127992.8 (126723.6-128795.0) | 52.75us | 153.32us | 4 |
+| `hyper-h2-multi-t8` | hyper | h2 | bodyless | 8 | matched-reference | 114497.4 (113848.2-118114.4) | 64.79us | 150.90us | 8 |
+| `hyper-h2-single` | hyper | h2 | bodyless | 8 | matched-reference | 101235.6 (100102.6-102024.4) | 78.32us | 129.64us | 1 |
+| `lean-client-n1` | leanin | h2 | bodyless | 8 | matched-reference | 23396.0 (23301.6-23725.0) | 344.06us | 442.37us | 1 |
+| `lean-client-n2` | leanin | h2 | bodyless | 8 | matched-reference | 34578.6 (32112.0-34880.2) | 221.18us | 376.83us | 2 |
+| `lean-client-n4` | leanin | h2 | bodyless | 8 | matched-reference | 39794.8 (39590.6-40033.8) | 204.80us | 344.06us | 4 |
+| `lean-client-n8` | leanin | h2 | bodyless | 8 | matched-reference | 36274.0 (36257.6-36288.0) | 188.42us | 622.59us | 8 |
+| `loadgen-anchor-h2` | h2load | h2 | bodyless | 8 | ceiling-reference | 110261.8 (108594.6-112429.4) | 67.00us | 118.00us | 1 |
+| `node-h2` | node | h2 | bodyless | 8 | matched-reference | 57892.2 (57521.4-57922.2) | 126.31us | 220.71us | 1 |
+| `node-h2-cluster-c2` | node | h2 | bodyless | 8 | matched-reference | 85585.6 (83786.8-90303.0) | 79.95us | 147.46us | 2 |
+| `node-h2-cluster-c4` | node | h2 | bodyless | 8 | matched-reference | 104489.6 (101921.4-108426.8) | 61.54us | 207.50us | 4 |
+| `node-h2-cluster-c8` | node | h2 | bodyless | 8 | matched-reference | 76529.2 (76404.6-78609.2) | 88.29us | 241.68us | 8 |
+
+The `loadgen-anchor-h1` and `loadgen-anchor-h2` rows are loadgen-anchor-server ceiling references,
+not serving comparisons; unmatched construction rows are diagnostic-only.
+
+### Focused client performance rows and partial coverage
+
+Coverage is explicitly partial: `client-perf-handshake` has 114 row files with full 3-round
+coverage, `client-perf-backpressure` has 57 row files with full 3-round coverage,
+`client-perf-bodyless` has 67 row files and only a round-1 partial, and `client-perf-small` has 19
+row files and only a round-1 partial. `bodyless` failed at `hyper-h2-single` round 1 and `small`
+failed at `hyper-h2-multi` round 1 with the exact `anchor-hyper` client error
+`anchor-hyper client failure: h2 request: http2 error`, independent of our client; raw logs include
+earlier `attempt1` and `sc_tls` miss attempts. `bodyless` and `small` are not full 3-round results;
+only `handshake` and `backpressure` carry full 3-round rows. The table below is the recorded summary
+parsed from the raw `.row` files with the arm identity resolved from each file name, one row per
+arm, protocol, workload, handshake, `max_connections`, and `connections` configuration group. The
+`Arm` column names the measured arm, and the `max_connections` and `connections` columns record
+the configured and effective connection counts. The `rows` column counts recorded rounds/config
+rows: partial workload rows (`bodyless` and `small`) are round-1 only, while `handshake` and
+`backpressure` groups carry three recorded rounds per configuration.
+
+| Arm | proto | workload | handshake | max_connections | connections | m | conc | req/s median (min-max) | p50 | p99 | completed | failed | busy | rows |
+| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hyper-h1-multi` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 2779.4 (2759.6-2801.2) | 2.87ms | 3.17ms | 13897 | 0 | 0 | 3 |
+| `hyper-h1-single` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 4000.2 (3995.8-4000.8) | 1.99ms | 2.45ms | 20001 | 0 | 0 | 3 |
+| `lean-client-n1` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 11.6 (11.6-11.8) | 790.11ms | 790.11ms | 58 | 0 | 0 | 3 |
+| `lean-client-n2` | h1 | backpressure | none | 1 | 2 | 1 | 8 | 21.6 (21.6-22.2) | 402.65ms | 403.54ms | 108 | 0 | 0 | 3 |
+| `lean-client-n4` | h1 | backpressure | none | 1 | 4 | 1 | 8 | 41.6 (41.0-42.2) | 201.33ms | 209.72ms | 208 | 0 | 0 | 3 |
+| `lean-client-n8` | h1 | backpressure | none | 1 | 8 | 1 | 8 | 50.6 (50.2-50.8) | 167.77ms | 174.79ms | 253 | 0 | 0 | 3 |
+| `lean-originpool` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 11.8 (11.8-11.8) | 792.12ms | 792.12ms | 59 | 0 | 0 | 3 |
+| `lean-standalone` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 11.8 (11.8-12.0) | 792.10ms | 792.10ms | 59 | 0 | 0 | 3 |
+| `node-h1` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 1500.6 (1496.0-1546.4) | 4.84ms | 7.61ms | 7503 | 0 | 0 | 3 |
+| `std-standalone` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 111.0 (108.2-111.4) | 71.96ms | 77.20ms | 555 | 0 | 0 | 3 |
+| `hyper-h2-multi` | h2 | backpressure | none | default | 1 | 8 | 1 | 532.6 (529.2-536.6) | 1.85ms | 2.26ms | 2663 | 0 | 0 | 3 |
+| `hyper-h2-single` | h2 | backpressure | none | default | 1 | 8 | 1 | 537.2 (531.4-540.2) | 1.85ms | 2.17ms | 2686 | 0 | 0 | 3 |
+| `lean-client-n1` | h2 | backpressure | none | default | 1 | 8 | 1 | 1.8 (1.6-1.8) | 637.53ms | 641.23ms | 9 | 0 | 0 | 3 |
+| `lean-client-n2` | h2 | backpressure | none | default | 2 | 8 | 1 | 1.6 (1.6-1.6) | 637.53ms | 637.81ms | 8 | 0 | 0 | 3 |
+| `lean-client-n4` | h2 | backpressure | none | default | 4 | 8 | 1 | 1.8 (1.8-1.8) | 633.97ms | 633.97ms | 9 | 0 | 0 | 3 |
+| `lean-client-n8` | h2 | backpressure | none | default | 8 | 8 | 1 | 1.6 (1.6-1.8) | 637.53ms | 640.26ms | 8 | 0 | 0 | 3 |
+| `lean-originpool` | h2 | backpressure | none | default | 1 | 8 | 1 | 1.6 (1.6-1.8) | 637.53ms | 638.41ms | 8 | 0 | 0 | 3 |
+| `lean-standalone` | h2 | backpressure | none | default | 1 | 8 | 1 | 1.8 (1.6-1.8) | 627.86ms | 627.86ms | 9 | 0 | 0 | 3 |
+| `node-h2` | h2 | backpressure | none | default | 1 | 8 | 1 | 520.0 (511.6-527.4) | 1.86ms | 2.44ms | 2600 | 0 | 0 | 3 |
+| `hyper-h1-multi` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 57815.6 (57815.6-57815.6) | 109.01us | 217.15us | 289078 | 0 | 0 | 1 |
+| `hyper-h1-multi` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 127019.6 (127019.6-127019.6) | 61.99us | 146.60us | 635098 | 0 | 0 | 1 |
+| `hyper-h1-multi` | h1 | bodyless | none | 4 | 4 | 1 | 8 | 119181.2 (119181.2-119181.2) | 56.85us | 190.19us | 595906 | 0 | 0 | 1 |
+| `hyper-h1-multi` | h1 | bodyless | none | default | 1 | 1 | 8 | 57424.4 (57424.4-57424.4) | 110.05us | 218.90us | 287122 | 0 | 0 | 1 |
+| `hyper-h1-single` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 63784.8 (63784.8-63784.8) | 103.36us | 215.56us | 318924 | 0 | 0 | 1 |
+| `hyper-h1-single` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 130842.0 (130842.0-130842.0) | 58.93us | 163.73us | 654210 | 0 | 0 | 1 |
+| `hyper-h1-single` | h1 | bodyless | none | 4 | 4 | 1 | 8 | 147957.2 (147957.2-147957.2) | 44.02us | 147.40us | 739786 | 0 | 0 | 1 |
+| `hyper-h1-single` | h1 | bodyless | none | default | 1 | 1 | 8 | 53707.2 (53707.2-53707.2) | 123.33us | 220.67us | 268536 | 0 | 0 | 1 |
+| `lean-client-n1` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 1083.2 (1083.2-1083.2) | 7.60ms | 7.60ms | 5416 | 0 | 0 | 1 |
+| `lean-client-n1` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 1057.6 (1057.6-1057.6) | 7.86ms | 8.39ms | 5288 | 0 | 0 | 1 |
+| `lean-client-n1` | h1 | bodyless | none | 4 | 4 | 1 | 8 | 1107.4 (1107.4-1107.4) | 7.34ms | 9.44ms | 5537 | 0 | 0 | 1 |
+| `lean-client-n1` | h1 | bodyless | none | default | 1 | 1 | 8 | 1064.2 (1064.2-1064.2) | 7.60ms | 9.44ms | 5321 | 0 | 0 | 1 |
+| `lean-client-n2` | h1 | bodyless | none | 1 | 2 | 1 | 8 | 1750.6 (1750.6-1750.6) | 5.51ms | 6.03ms | 8753 | 0 | 0 | 1 |
+| `lean-client-n2` | h1 | bodyless | none | 2 | 4 | 1 | 8 | 1769.2 (1769.2-1769.2) | 4.72ms | 5.51ms | 8846 | 0 | 0 | 1 |
+| `lean-client-n2` | h1 | bodyless | none | 4 | 8 | 1 | 8 | 2244.2 (2244.2-2244.2) | 3.54ms | 4.46ms | 11221 | 0 | 0 | 1 |
+| `lean-client-n2` | h1 | bodyless | none | default | 2 | 1 | 8 | 1727.4 (1727.4-1727.4) | 4.72ms | 5.24ms | 8637 | 0 | 0 | 1 |
+| `lean-client-n4` | h1 | bodyless | none | 1 | 4 | 1 | 8 | 1951.8 (1951.8-1951.8) | 4.06ms | 4.72ms | 9759 | 0 | 0 | 1 |
+| `lean-client-n4` | h1 | bodyless | none | 2 | 8 | 1 | 8 | 2497.2 (2497.2-2497.2) | 3.28ms | 3.80ms | 12486 | 0 | 0 | 1 |
+| `lean-client-n4` | h1 | bodyless | none | 4 | 16 | 1 | 8 | 2579.0 (2579.0-2579.0) | 3.15ms | 3.67ms | 12895 | 0 | 0 | 1 |
+| `lean-client-n4` | h1 | bodyless | none | default | 4 | 1 | 8 | 2090.4 (2090.4-2090.4) | 3.80ms | 4.46ms | 10452 | 0 | 0 | 1 |
+| `lean-client-n8` | h1 | bodyless | none | 1 | 8 | 1 | 8 | 2451.2 (2451.2-2451.2) | 3.28ms | 5.24ms | 12256 | 0 | 0 | 1 |
+| `lean-client-n8` | h1 | bodyless | none | 2 | 16 | 1 | 8 | 2380.4 (2380.4-2380.4) | 3.41ms | 5.24ms | 11902 | 0 | 0 | 1 |
+| `lean-client-n8` | h1 | bodyless | none | 4 | 32 | 1 | 8 | 2527.4 (2527.4-2527.4) | 3.15ms | 4.98ms | 12637 | 0 | 0 | 1 |
+| `lean-client-n8` | h1 | bodyless | none | default | 8 | 1 | 8 | 2273.0 (2273.0-2273.0) | 3.54ms | 5.51ms | 11365 | 0 | 0 | 1 |
+| `lean-originpool` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 1018.0 (1018.0-1018.0) | 7.86ms | 9.44ms | 5090 | 0 | 0 | 1 |
+| `lean-originpool` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 1059.0 (1059.0-1059.0) | 7.60ms | 8.91ms | 5295 | 0 | 0 | 1 |
+| `lean-originpool` | h1 | bodyless | none | 4 | 4 | 1 | 8 | 1106.0 (1106.0-1106.0) | 7.34ms | 8.91ms | 5530 | 0 | 0 | 1 |
+| `lean-originpool` | h1 | bodyless | none | default | 1 | 1 | 8 | 1066.6 (1066.6-1066.6) | 7.60ms | 8.91ms | 5333 | 0 | 0 | 1 |
+| `lean-standalone` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 1119.6 (1119.6-1119.6) | 7.08ms | 8.91ms | 5598 | 0 | 0 | 1 |
+| `lean-standalone` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 1126.6 (1126.6-1126.6) | 7.08ms | 8.88ms | 5633 | 0 | 0 | 1 |
+| `lean-standalone` | h1 | bodyless | none | 4 | 4 | 1 | 8 | 1162.6 (1162.6-1162.6) | 6.82ms | 7.86ms | 5813 | 0 | 0 | 1 |
+| `lean-standalone` | h1 | bodyless | none | default | 1 | 1 | 8 | 1091.6 (1091.6-1091.6) | 7.34ms | 8.91ms | 5458 | 0 | 0 | 1 |
+| `node-h1` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 27860.8 (27860.8-27860.8) | 305.71us | 401.79us | 139304 | 0 | 0 | 1 |
+| `node-h1` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 40862.0 (40862.0-40862.0) | 190.42us | 385.05us | 204310 | 0 | 0 | 1 |
+| `node-h1` | h1 | bodyless | none | 4 | 4 | 1 | 8 | 45473.2 (45473.2-45473.2) | 159.86us | 418.82us | 227366 | 0 | 0 | 1 |
+| `node-h1` | h1 | bodyless | none | default | 1 | 1 | 8 | 27572.6 (27572.6-27572.6) | 308.18us | 403.82us | 137863 | 0 | 0 | 1 |
+| `std-standalone` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 2603.6 (2603.6-2603.6) | 3.05ms | 3.54ms | 13018 | 0 | 0 | 1 |
+| `hyper-h2-single` | h2 | bodyless | none | default | 1 | 8 | 1 | 39523.6 (39523.6-39523.6) | 25.65us | 39.67us | 197618 | 0 | 0 | 1 |
+| `hyper-h2-single` | h2 | bodyless | none | default | 1 | 8 | 8 | 108894.6 (108894.6-108894.6) | 72.83us | 122.69us | 544473 | 1 | 0 | 1 |
+| `lean-client-n1` | h2 | bodyless | none | default | 1 | 8 | 1 | 2.4 (2.4-2.4) | 447.06ms | 447.06ms | 12 | 0 | 0 | 1 |
+| `lean-client-n1` | h2 | bodyless | none | default | 1 | 8 | 32 | 8.6 (8.6-8.6) | 14342.99ms | 14342.99ms | 43 | 0 | 0 | 1 |
+| `lean-client-n1` | h2 | bodyless | none | default | 1 | 8 | 64 | 15.0 (15.0-15.0) | 28609.16ms | 28609.16ms | 75 | 0 | 0 | 1 |
+| `lean-client-n1` | h2 | bodyless | none | default | 1 | 8 | 8 | 3.8 (3.8-3.8) | 3549.22ms | 3549.22ms | 19 | 0 | 0 | 1 |
+| `lean-client-n2` | h2 | bodyless | none | default | 2 | 8 | 1 | 2.4 (2.4-2.4) | 452.98ms | 463.08ms | 12 | 0 | 0 | 1 |
+| `lean-client-n2` | h2 | bodyless | none | default | 2 | 8 | 32 | 10.4 (10.4-10.4) | 7359.41ms | 7359.41ms | 52 | 0 | 0 | 1 |
+| `lean-client-n2` | h2 | bodyless | none | default | 2 | 8 | 64 | 17.0 (17.0-17.0) | 14521.82ms | 14521.82ms | 85 | 0 | 0 | 1 |
+| `lean-client-n2` | h2 | bodyless | none | default | 2 | 8 | 8 | 6.0 (6.0-6.0) | 1811.94ms | 1822.42ms | 30 | 0 | 0 | 1 |
+| `lean-client-n4` | h2 | bodyless | none | default | 4 | 8 | 1 | 2.4 (2.4-2.4) | 463.81ms | 463.81ms | 12 | 0 | 0 | 1 |
+| `lean-client-n4` | h2 | bodyless | none | default | 4 | 8 | 32 | 15.2 (15.2-15.2) | 3221.23ms | 4075.28ms | 76 | 0 | 0 | 1 |
+| `lean-client-n4` | h2 | bodyless | none | default | 4 | 8 | 64 | 21.4 (21.4-21.4) | 8586.41ms | 8586.41ms | 107 | 0 | 0 | 1 |
+| `lean-client-n4` | h2 | bodyless | none | default | 4 | 8 | 8 | 9.6 (9.6-9.6) | 973.08ms | 1497.06ms | 48 | 0 | 0 | 1 |
+| `lean-client-n8` | h2 | bodyless | none | default | 8 | 8 | 1 | 2.4 (2.4-2.4) | 452.98ms | 458.87ms | 12 | 0 | 0 | 1 |
+| `lean-client-n8` | h2 | bodyless | none | default | 8 | 8 | 32 | 15.6 (15.6-15.6) | 3355.44ms | 4159.70ms | 78 | 0 | 0 | 1 |
+| `lean-client-n8` | h2 | bodyless | none | default | 8 | 8 | 64 | 22.4 (22.4-22.4) | 7307.89ms | 7307.89ms | 112 | 0 | 0 | 1 |
+| `lean-client-n8` | h2 | bodyless | none | default | 8 | 8 | 8 | 11.2 (11.2-11.2) | 838.86ms | 839.23ms | 56 | 0 | 0 | 1 |
+| `lean-originpool` | h2 | bodyless | none | default | 1 | 8 | 1 | 2.4 (2.4-2.4) | 452.98ms | 455.25ms | 12 | 0 | 0 | 1 |
+| `lean-originpool` | h2 | bodyless | none | default | 1 | 8 | 32 | 8.6 (8.6-8.6) | 14406.27ms | 14406.27ms | 43 | 0 | 0 | 1 |
+| `lean-originpool` | h2 | bodyless | none | default | 1 | 8 | 64 | 15.0 (15.0-15.0) | 28565.40ms | 28565.40ms | 75 | 0 | 0 | 1 |
+| `lean-originpool` | h2 | bodyless | none | default | 1 | 8 | 8 | 3.6 (3.6-3.6) | 3671.35ms | 3671.35ms | 18 | 0 | 0 | 1 |
+| `lean-standalone` | h2 | bodyless | none | default | 1 | 8 | 1 | 2.4 (2.4-2.4) | 452.98ms | 459.90ms | 12 | 0 | 0 | 1 |
+| `lean-standalone` | h2 | bodyless | none | default | 1 | 8 | 32 | 8.4 (8.4-8.4) | 15052.33ms | 15052.33ms | 42 | 0 | 0 | 1 |
+| `lean-standalone` | h2 | bodyless | none | default | 1 | 8 | 64 | 14.8 (14.8-14.8) | 29941.52ms | 29941.52ms | 74 | 0 | 0 | 1 |
+| `lean-standalone` | h2 | bodyless | none | default | 1 | 8 | 8 | 3.8 (3.8-3.8) | 3600.84ms | 3600.84ms | 19 | 0 | 0 | 1 |
+| `node-h2` | h2 | bodyless | none | default | 1 | 8 | 1 | 30457.6 (30457.6-30457.6) | 29.18us | 45.71us | 152288 | 0 | 0 | 1 |
+| `node-h2` | h2 | bodyless | none | default | 1 | 8 | 32 | 63184.8 (63184.8-63184.8) | 457.75us | 2.73ms | 315924 | 0 | 0 | 1 |
+| `node-h2` | h2 | bodyless | none | default | 1 | 8 | 64 | 61805.2 (61805.2-61805.2) | 949.24us | 5.16ms | 309026 | 0 | 0 | 1 |
+| `node-h2` | h2 | bodyless | none | default | 1 | 8 | 8 | 67167.4 (67167.4-67167.4) | 108.92us | 185.32us | 335837 | 0 | 0 | 1 |
+| `hyper-h1-multi` | h1 | handshake | cold | default | 1 | 1 | 4 | 55155.2 (15964.6-55904.4) | 67.36us | 139.34us | 275776 | 0 | 0 | 3 |
+| `hyper-h1-multi` | h1 | handshake | reuse | default | 1 | 1 | 4 | 54219.4 (46661.8-64400.2) | 60.15us | 115.78us | 271097 | 0 | 0 | 3 |
+| `hyper-h1-single` | h1 | handshake | cold | default | 1 | 1 | 1 | 14247.4 (14239.2-16323.4) | 56.93us | 1.15ms | 71237 | 0 | 0 | 3 |
+| `hyper-h1-single` | h1 | handshake | reuse | default | 1 | 1 | 1 | 57265.6 (49075.0-61312.2) | 12.34us | 33.13us | 286328 | 0 | 0 | 3 |
+| `lean-client-n1` | h1 | handshake | cold | default | 1 | 1 | 1 | 543.2 (540.6-549.8) | 1.84ms | 2.23ms | 2716 | 0 | 0 | 3 |
+| `lean-client-n1` | h1 | handshake | reuse | default | 1 | 1 | 1 | 1256.8 (1243.6-1287.2) | 786.43us | 950.27us | 6284 | 0 | 0 | 3 |
+| `lean-client-n2` | h1 | handshake | cold | default | 2 | 1 | 2 | 898.0 (892.8-907.2) | 2.23ms | 2.62ms | 4490 | 0 | 0 | 3 |
+| `lean-client-n2` | h1 | handshake | reuse | default | 2 | 1 | 2 | 2061.6 (2027.4-2066.0) | 950.27us | 1.18ms | 10308 | 0 | 0 | 3 |
+| `lean-client-n4` | h1 | handshake | cold | default | 4 | 1 | 4 | 1064.8 (1041.6-1158.8) | 3.80ms | 4.46ms | 5324 | 0 | 0 | 3 |
+| `lean-client-n4` | h1 | handshake | reuse | default | 4 | 1 | 4 | 2354.0 (2251.4-2434.8) | 1.70ms | 2.03ms | 11770 | 0 | 0 | 3 |
+| `lean-client-n8` | h1 | handshake | cold | default | 8 | 1 | 8 | 1089.6 (1046.4-1111.6) | 7.34ms | 9.96ms | 5448 | 0 | 0 | 3 |
+| `lean-client-n8` | h1 | handshake | reuse | default | 8 | 1 | 8 | 2404.4 (2281.8-2406.8) | 3.28ms | 5.24ms | 12022 | 0 | 0 | 3 |
+| `lean-originpool` | h1 | handshake | cold | default | 1 | 1 | 1 | 527.0 (524.8-540.4) | 1.84ms | 2.23ms | 2635 | 0 | 0 | 3 |
+| `lean-originpool` | h1 | handshake | reuse | default | 1 | 1 | 1 | 1220.2 (1196.0-1262.6) | 819.20us | 983.04us | 6101 | 0 | 0 | 3 |
+| `lean-standalone` | h1 | handshake | cold | default | 1 | 1 | 1 | 525.6 (522.6-550.4) | 1.84ms | 2.23ms | 2628 | 0 | 0 | 3 |
+| `lean-standalone` | h1 | handshake | reuse | default | 1 | 1 | 1 | 1320.0 (1318.0-1370.2) | 753.66us | 884.74us | 6600 | 0 | 0 | 3 |
+| `node-h1` | h1 | handshake | cold | default | 1 | 1 | 1 | 12402.0 (12291.4-12888.2) | 78.01us | 122.63us | 62010 | 0 | 0 | 3 |
+| `node-h1` | h1 | handshake | reuse | default | 1 | 1 | 1 | 28761.8 (28304.2-28894.4) | 34.02us | 51.57us | 143809 | 0 | 0 | 3 |
+| `std-standalone` | h1 | handshake | cold | 1 | 1 | 1 | 1 | 1368.2 (1344.8-1392.6) | 721.16us | 903.52us | 6841 | 0 | 0 | 3 |
+| `std-standalone` | h1 | handshake | reuse | 1 | 1 | 1 | 1 | 2504.8 (2418.6-2555.8) | 390.01us | 529.03us | 12524 | 0 | 0 | 3 |
+| `hyper-h2-multi` | h2 | handshake | cold | default | 1 | 8 | 4 | 34326.0 (27779.6-34594.0) | 107.21us | 221.28us | 171630 | 0 | 0 | 3 |
+| `hyper-h2-multi` | h2 | handshake | reuse | default | 1 | 8 | 4 | 71152.2 (70629.4-71249.8) | 53.65us | 98.07us | 355761 | 0 | 0 | 3 |
+| `hyper-h2-single` | h2 | handshake | cold | default | 1 | 8 | 1 | 12253.0 (12049.4-12283.4) | 80.63us | 119.56us | 61265 | 0 | 0 | 3 |
+| `hyper-h2-single` | h2 | handshake | reuse | default | 1 | 8 | 1 | 41572.0 (39590.0-43173.6) | 19.86us | 38.60us | 207860 | 0 | 0 | 3 |
+| `lean-client-n1` | h2 | handshake | cold | default | 1 | 8 | 1 | 2.2 (2.2-2.4) | 465.06ms | 465.08ms | 11 | 0 | 0 | 3 |
+| `lean-client-n1` | h2 | handshake | reuse | default | 1 | 8 | 1 | 2.2 (2.2-2.4) | 462.09ms | 462.09ms | 11 | 0 | 0 | 3 |
+| `lean-client-n2` | h2 | handshake | cold | default | 2 | 8 | 2 | 4.4 (4.4-4.6) | 469.76ms | 486.55ms | 22 | 0 | 0 | 3 |
+| `lean-client-n2` | h2 | handshake | reuse | default | 2 | 8 | 2 | 4.4 (4.4-4.8) | 469.56ms | 469.56ms | 22 | 0 | 0 | 3 |
+| `lean-client-n4` | h2 | handshake | cold | default | 4 | 8 | 4 | 8.8 (8.8-9.0) | 486.54ms | 500.71ms | 44 | 0 | 0 | 3 |
+| `lean-client-n4` | h2 | handshake | reuse | default | 4 | 8 | 4 | 8.8 (8.8-8.8) | 486.54ms | 499.97ms | 44 | 0 | 0 | 3 |
+| `lean-client-n8` | h2 | handshake | cold | default | 8 | 8 | 8 | 10.2 (9.6-11.2) | 838.86ms | 865.68ms | 51 | 0 | 0 | 3 |
+| `lean-client-n8` | h2 | handshake | reuse | default | 8 | 8 | 8 | 9.6 (9.6-11.2) | 872.42ms | 882.97ms | 48 | 0 | 0 | 3 |
+| `lean-originpool` | h2 | handshake | cold | default | 1 | 8 | 1 | 2.2 (2.2-2.2) | 469.76ms | 481.30ms | 11 | 0 | 0 | 3 |
+| `lean-originpool` | h2 | handshake | reuse | default | 1 | 8 | 1 | 2.2 (2.2-2.4) | 469.76ms | 479.50ms | 11 | 0 | 0 | 3 |
+| `lean-standalone` | h2 | handshake | cold | default | 1 | 8 | 1 | 2.2 (2.2-2.4) | 469.76ms | 477.49ms | 11 | 0 | 0 | 3 |
+| `lean-standalone` | h2 | handshake | reuse | default | 1 | 8 | 1 | 2.2 (2.2-2.2) | 469.76ms | 485.16ms | 11 | 0 | 0 | 3 |
+| `node-h2` | h2 | handshake | cold | default | 1 | 8 | 1 | 8212.4 (7780.4-8570.4) | 108.78us | 179.46us | 41062 | 0 | 0 | 3 |
+| `node-h2` | h2 | handshake | reuse | default | 1 | 8 | 1 | 26827.2 (25981.2-28917.0) | 36.22us | 50.24us | 134136 | 0 | 0 | 3 |
+| `hyper-h1-multi` | h1 | small | none | default | 1 | 1 | 8 | 40619.6 (40619.6-40619.6) | 210.29us | 269.57us | 203098 | 0 | 0 | 1 |
+| `hyper-h1-single` | h1 | small | none | default | 1 | 1 | 8 | 52464.4 (52464.4-52464.4) | 125.11us | 226.48us | 262322 | 0 | 0 | 1 |
+| `lean-client-n1` | h1 | small | none | default | 1 | 1 | 8 | 969.4 (969.4-969.4) | 8.39ms | 9.88ms | 4847 | 0 | 0 | 1 |
+| `lean-client-n2` | h1 | small | none | default | 2 | 1 | 8 | 1642.0 (1642.0-1642.0) | 4.46ms | 7.08ms | 8210 | 0 | 0 | 1 |
+| `lean-client-n4` | h1 | small | none | default | 4 | 1 | 8 | 1884.2 (1884.2-1884.2) | 4.19ms | 4.98ms | 9421 | 0 | 0 | 1 |
+| `lean-client-n8` | h1 | small | none | default | 8 | 1 | 8 | 2390.4 (2390.4-2390.4) | 3.28ms | 5.24ms | 11952 | 0 | 0 | 1 |
+| `lean-originpool` | h1 | small | none | default | 1 | 1 | 8 | 964.8 (964.8-964.8) | 8.13ms | 9.94ms | 4824 | 0 | 0 | 1 |
+| `lean-standalone` | h1 | small | none | default | 1 | 1 | 8 | 945.2 (945.2-945.2) | 8.91ms | 9.30ms | 4726 | 0 | 0 | 1 |
+| `node-h1` | h1 | small | none | default | 1 | 1 | 8 | 25258.0 (25258.0-25258.0) | 324.00us | 434.58us | 126290 | 0 | 0 | 1 |
+| `std-standalone` | h1 | small | none | 1 | 1 | 1 | 8 | 2419.6 (2419.6-2419.6) | 3.26ms | 3.93ms | 12098 | 0 | 0 | 1 |
+| `hyper-h2-multi` | h2 | small | none | default | 1 | 8 | 8 | 78290.6 (78290.6-78290.6) | 99.32us | 174.34us | 391453 | 2 | 0 | 1 |
+| `hyper-h2-single` | h2 | small | none | default | 1 | 8 | 8 | 98027.8 (98027.8-98027.8) | 80.59us | 137.71us | 490139 | 0 | 0 | 1 |
+| `lean-client-n1` | h2 | small | none | default | 1 | 8 | 8 | 3.6 (3.6-3.6) | 3758.10ms | 3798.91ms | 18 | 0 | 0 | 1 |
+| `lean-client-n2` | h2 | small | none | default | 2 | 8 | 8 | 5.8 (5.8-5.8) | 1860.12ms | 1860.12ms | 29 | 0 | 0 | 1 |
+| `lean-client-n4` | h2 | small | none | default | 4 | 8 | 8 | 9.6 (9.6-9.6) | 973.08ms | 1021.59ms | 48 | 0 | 0 | 1 |
+| `lean-client-n8` | h2 | small | none | default | 8 | 8 | 8 | 9.6 (9.6-9.6) | 905.97ms | 924.88ms | 48 | 0 | 0 | 1 |
+| `lean-originpool` | h2 | small | none | default | 1 | 8 | 8 | 3.6 (3.6-3.6) | 3833.04ms | 3833.04ms | 18 | 0 | 0 | 1 |
+| `lean-standalone` | h2 | small | none | default | 1 | 8 | 8 | 3.6 (3.6-3.6) | 3892.31ms | 3928.65ms | 18 | 0 | 0 | 1 |
+| `node-h2` | h2 | small | none | default | 1 | 8 | 8 | 57950.2 (57950.2-57950.2) | 127.44us | 222.91us | 289751 | 0 | 0 | 1 |
+
+### Focused proxy fixture four cells
+
+Test-only fixture `proxy-streaming-fixture`: 8 streams per cell, 4 tokens per stream, concurrency 4,
+`status=ok` for all four cells, `source_pulls=32`.
+
+| cell | downstream | upstream | token p50 | token p99 | ttfb | streams_per_sec | concurrent_streams | rss_kb | client_cpu_s | server_cpu_s |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `h1_to_h1` | h1 | h1 | 8.461ms | 13.271ms | 1.934ms | 229.333 | 4 | 87172 | 0.080 | 0.020 |
+| `h1_to_h2` | h1 | h2 | 6.710ms | 12.195ms | 1.588ms | 241.975 | 4 | 109240 | 0.090 | 0.010 |
+| `h2_to_h1` | h2 | h1 | 6.972ms | 11.517ms | 1.038ms | 208.577 | 4 | 136196 | 0.120 | 0.010 |
+| `h2_to_h2` | h2 | h2 | 6.749ms | 10.535ms | 1.686ms | 257.173 | 4 | 138572 | 0.090 | 0.000 |
+
+Summary: `scenarios=4 ok=4 fail=0`. This is a test-only consumer fixture; no library proxy route,
+policy, or configuration is shipped. Issue `#235` remains deferred: H2 downstream request-body
+streaming/duplex is unsupported over the public primitives.
+
+### WebSocket client and serving rows
+
+WebSocket client six-scenario summary (all six `status=ok`, summary `scenarios=6 ok=6 fail=0`):
+
+```text
+wsclient-bench scenario=nats-shape status=ok subscriptions=16 messages=128 writers=4 frames=128 batches=32 max_batch=4 backpressure_full=18 offers_parked=18 flush_ordering=ok slice_batch=ok closed=ok
+wsclient-bench scenario=coalesced-batch-slice status=ok batch_messages=48 batches=6 cap_leftover=ok slice_view=ok ping_pong=ok closed=ok
+wsclient-bench scenario=keepalive-pump status=ok ping_pong=ok pump_closed=ok
+wsclient-bench scenario=peer-close-full status=ok peer_close_full=ok buffered_drain=ok peer_close_code=1008
+wsclient-bench scenario=stop-before-close status=ok stop_before_close=ok pump_closed=ok
+wsclient-bench scenario=close-timeout status=ok close_timeout=ok
+```
+
+WebSocket serving matrix: metadata `timestamp=2026-12-23T19:16:05Z`, `git_head=834f2e3`, Linux
+`6.18.64`, `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, `governor=unknown`,
+peer `bench-serving --mode h1-carrier-group-pinned-streaming-upgrade`, ceiling peer raw TCP octet
+echo on `127.0.0.1`, rounds 3, messages 500, upgrades 100, warmup 20, connections 4, in-flight 4,
+workers 4. The 32-arm table has 5 ceiling, 10 concurrent, 10 echo, 5 socket, and 2 upgrade rows;
+ceiling rows are reference-only raw TCP echo controls, not server route rows.
+
+| kind | arm | size | msgs_s median (min-max) | p50 median | p99 median | rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| ceiling | `ceiling-16` | 16 | 23525.82 (23398.31-23572.15) | 41.94us | 50.62us | 3 |
+| ceiling | `ceiling-256` | 256 | 22277.87 (22018.41-22648.65) | 43.94us | 52.30us | 3 |
+| ceiling | `ceiling-512` | 512 | 21741.39 (21557.08-22955.38) | 45.30us | 53.63us | 3 |
+| ceiling | `ceiling-64` | 64 | 24072.38 (23277.84-24579.01) | 42.11us | 51.61us | 3 |
+| ceiling | `ceiling-65536` | 65536 | 2417.37 (2385.81-2424.08) | 414.75us | 483.20us | 3 |
+| concurrent | `concurrent-ordinary-16` | 16 | 40582.42 (30438.53-43305.39) | 218.22us | 378.48us | 3 |
+| concurrent | `concurrent-ordinary-256` | 256 | 37840.70 (33861.74-41401.61) | 248.44us | 381.20us | 3 |
+| concurrent | `concurrent-ordinary-512` | 512 | 36777.49 (34632.81-39157.16) | 259.91us | 427.71us | 3 |
+| concurrent | `concurrent-ordinary-64` | 64 | 40141.85 (33942.91-40537.34) | 228.38us | 407.04us | 3 |
+| concurrent | `concurrent-ordinary-65536` | 65536 | 2396.38 (2383.68-2565.07) | 3.51ms | 8.92ms | 3 |
+| concurrent | `concurrent-pinned-16` | 16 | 73801.07 (68198.47-96857.91) | 189.62us | 241.62us | 3 |
+| concurrent | `concurrent-pinned-256` | 256 | 67048.35 (60841.09-73445.40) | 186.03us | 352.90us | 3 |
+| concurrent | `concurrent-pinned-512` | 512 | 60987.50 (60564.14-69456.37) | 210.09us | 369.78us | 3 |
+| concurrent | `concurrent-pinned-64` | 64 | 70323.49 (54473.62-86473.36) | 195.42us | 343.43us | 3 |
+| concurrent | `concurrent-pinned-65536` | 65536 | 2426.08 (2378.02-2444.20) | 3.57ms | 8.76ms | 3 |
+| echo | `ordinary-16` | 16 | 21342.00 (21175.07-21611.20) | 46.12us | 55.24us | 3 |
+| echo | `ordinary-256` | 256 | 20496.03 (16238.41-20686.24) | 47.78us | 61.59us | 3 |
+| echo | `ordinary-512` | 512 | 19968.89 (16054.23-20157.57) | 49.05us | 61.07us | 3 |
+| echo | `ordinary-64` | 64 | 21303.68 (21092.77-21579.27) | 46.23us | 55.40us | 3 |
+| echo | `ordinary-65536` | 65536 | 1159.95 (1157.02-1166.31) | 860.07us | 937.54us | 3 |
+| echo | `pinned-16` | 16 | 25853.93 (24290.97-26203.43) | 37.49us | 52.99us | 3 |
+| echo | `pinned-256` | 256 | 24761.88 (21228.53-24856.66) | 39.28us | 52.86us | 3 |
+| echo | `pinned-512` | 512 | 23486.12 (19080.47-23728.68) | 41.40us | 54.84us | 3 |
+| echo | `pinned-64` | 64 | 25924.37 (25906.15-26341.32) | 37.78us | 46.76us | 3 |
+| echo | `pinned-65536` | 65536 | 1170.14 (1165.46-1181.75) | 848.33us | 932.82us | 3 |
+| socket | `socket-16` | 16 | 21482.91 (18600.41-23988.77) | 41.50us | 63.87us | 3 |
+| socket | `socket-256` | 256 | 22969.58 (20825.72-23210.37) | 42.40us | 56.39us | 3 |
+| socket | `socket-512` | 512 | 22559.77 (22536.98-22825.19) | 43.24us | 55.98us | 3 |
+| socket | `socket-64` | 64 | 21467.61 (18065.31-23838.52) | 41.25us | 64.10us | 3 |
+| socket | `socket-65536` | 65536 | 1170.45 (1167.88-1173.58) | 849.82us | 1.11ms | 3 |
+| upgrade | `upgrade-ordinary` | - | - | 211.38us | 242.93us | 3 |
+| upgrade | `upgrade-pinned` | - | - | 214.32us | 269.45us | 3 |
+
+### Final local verification bytes and limits
+
+Measured code state is collector commit `834f2e3` with LeanIn `v0.34.0` and `sc_tls` `v0.8.0`;
+documentation-only commits `f86739c` and the final documentation commit do not change code or bench
+binaries. The final-bytes local verification recorded on these documentation bytes on collector
+`834f2e3` is:
+
+- Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and
+  `http-suite`): 2238 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
+- Suite entrypoints, root import closure, `tests/client` checks, and WebSocket handshake/frame
+  checks: 1685 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
+- `http-server-leanin` route, H2, dispatch, pinned-recv, and import-closure contracts: 9919 `PASS`
+  / 0 `FAIL` / 0 `GAP`, exit 0 (including route-matrix API `275 passed, 0 failed` and import
+  closure `all assertions passed`). On the first C9 run the known pre-existing `C9b` `ECONNRESET`
+  flake was observed once (the over-field head refusal follow-up read failed with `ECONNRESET`),
+  and the immediate retry passed.
+- H1 verification fixture shape contract on the rebased tree: 49 `PASS` / 0 `FAIL` / 0 `GAP`,
+  `H1_SHAPE_RC=0`.
+- Proxy fixture, transport client, and WebSocket contracts: the full downstream run printed 5345
+  `PASS` / 0 `FAIL` / 1 `GAP`, exit 0, with only the expected `GAP CV11` (known limitations). An
+  earlier pre-final run had one transient `FAIL CV3: CV3 h2 await streamId? mismatch`, and an
+  immediate rerun of the client verification contract printed `PASS CV3` with `PASS CV1`-`PASS CV10` and `PASS CV12`, only `GAP CV11`.
+- Controlled trace contracts: the two `http-pumptrace-contract` rows
+  `FAIL h2-pump-lookahead-gated-pull-pairs: the case completes: the lookahead-gated-pull route failed: the second DATA frame was "efgh" last=false`
+  and
+  `FAIL h2-pump-reset-during-pull-pairs: the case completes: the reset-during-pull route failed: the reset stream observed 1 stream-1 DATA frames`
+  are pre-existing and reproduced identically on the clean base `b9b5c17`, so the trace loop was
+  run over the passing trace contracts and `http-pumptrace-contract` was omitted. The reference
+  run did not include `http-pumptrace-contract`, so no reference-run status is claimed for it.
+- Owned document-shape and inventory contracts on the final documentation bytes:
+  `performance-doc-shape.sh` 453 `PASS` / 0 `FAIL`, `agents-inventory.sh` 187 `PASS` / 0
+  `FAIL`, and `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`, all exit 0, and scoped
+  `treefmt --ci` reported 0 changed files.
+
+Limits and cadence: values are from one shared leased reference instance with host-load variance
+recorded above and target noise; matched-thread rows are the only accepted Node and hyper
+comparison, and unmatched rows such as `node-h1` old-shape rows are diagnostic-only; the
+`anchor-hyper` H2 failure leaves `bodyless` and `small` round-1 partial only, with `handshake` and
+`backpressure` full 3-round; H2 stage rows are route-level counters, not runtime lock counts;
+callgrind symbol counts are deterministic only under the fixed workload and no strict
+sequential-lock-free, zero-allocation, or speedup claim is made; `#319`, the deferred mailbox work
+(`#298`/`#302`/`#316`), and `#235` remain open; the leased instance was deleted after results; raw
+outputs stay external and untracked; no thresholds are asserted; and every historical row, heading,
+command, meta block, and annotation remains preserved. Re-measure this section whenever the tested
+serving, client, H1, H2, proxy, WebSocket, bench driver, LeanIn pin, or host surface changes, or on
+the next run on the leased reference instance.
 
 ## Historical benchmark naming
 

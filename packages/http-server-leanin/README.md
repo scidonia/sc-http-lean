@@ -278,6 +278,13 @@ diagnostic-only and matched-thread rows are the only accepted Node and hyper com
 `#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin adoption and runtime
 verification**.
 
+The final v0.27.0 matched-thread reference instance, including the 26-arm matched-worker serving
+matrix, the focused 17-arm shared scaling, lock/wake and stage evidence, and the focused H1,
+client, proxy, and WebSocket rows, is recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0
+matched-thread reference instance (LeanIn v0.34.0)**; the H1 reference verification is in
+`bench/scripts/H1-VERIFICATION.md` under **Recorded v0.27.0 reference-instance H1 verification
+(LeanIn v0.34.0)**.
+
 ## Routes
 
 `import HttpServerLeanin` brings in the context, all fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points, the

@@ -2704,13 +2704,15 @@ for ai_v027_path in "${ai_v027_docs[@]}"; do
   fi
 done
 ai_v027_perf_doc="$ai_v027_repo_root/docs/PERFORMANCE.md"
+ai_v027_h1_doc="$ai_v027_repo_root/bench/scripts/H1-VERIFICATION.md"
 for ai_v027_h in \
   '## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)' \
   '## Recorded H1Q queued placement and rehome (LeanIn v0.30.0)' \
   '## Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)' \
   '## Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)' \
   '## Recorded v0.27.0 client work (LeanIn v0.30.0)' \
-  '## Scope rulings and open follow-ups'; do
+  '## Scope rulings and open follow-ups' \
+  '## Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)'; do
   if ! grep -qxF -- "$ai_v027_h" "$ai_v027_perf_doc"; then
     printf 'FAIL v027-sections: missing heading %s\n' "$ai_v027_h" >&2
     fail=1
@@ -2719,6 +2721,43 @@ for ai_v027_h in \
 done
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-v027: new recorded-section headings present and no blanket-lockfree or positive library-proxy claim in active documents\n'
+fi
+group_fail=0
+ai_v027_ref_heading='Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)'
+for ai_v027_ref_doc in "${ai_v027_docs[@]}" "$ai_v027_h1_doc"; do
+  ai_v027_ref_flat="$(s4_flat "$ai_v027_ref_doc")"
+  if [[ $ai_v027_ref_flat != *"$ai_v027_ref_heading"* ]]; then
+    printf 'FAIL v027-reference: missing reference-instance heading pointer in %s\n' "$ai_v027_ref_doc" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if ! grep -qxF -- '## Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)' "$ai_v027_h1_doc"; then
+  printf 'FAIL v027-reference: missing H1 reference-instance verification heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+ai_v027_guard_stale_reference_prose() {
+  grep -qF -e 'will be added after the reference run' -e 'no v0.27.0 reference rows are claimed' -e 'the focused client performance harness baseline is prepared but not yet recorded' "$1"
+}
+ai_v027_stale_tmp="$(mktemp -d)"
+printf '%s\n' 'recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.' >"$ai_v027_stale_tmp/clean.md"
+printf '%s\n' 'the v0.27.0 matched-thread reference record will be added after the reference run' >"$ai_v027_stale_tmp/dirty.md"
+if ! ai_v027_guard_stale_reference_prose "$ai_v027_stale_tmp/dirty.md" || ai_v027_guard_stale_reference_prose "$ai_v027_stale_tmp/clean.md"; then
+  printf 'FAIL self-control-v027-reference: stale-reference-prose detector unexpected result\n' >&2
+  fail=1
+  group_fail=1
+fi
+for ai_v027_ref_doc in "${ai_v027_docs[@]}"; do
+  if ai_v027_guard_stale_reference_prose "$ai_v027_ref_doc"; then
+    printf 'FAIL v027-reference: stale pending reference prose in %s\n' "$ai_v027_ref_doc" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+rm -rf -- "$ai_v027_stale_tmp"
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS v027-reference: active documents carry the reference-instance heading and pointer, H1 verification heading present, and stale pending reference prose absent with clean detector control\n'
 fi
 
 # --- Active-document per-invocation loader and old-dynlib guards ---

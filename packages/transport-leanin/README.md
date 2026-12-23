@@ -369,6 +369,10 @@ matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.
 current pin with the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302` bounded fast paths
 recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
 
+The final v0.27.0 matched-thread reference instance client rows, including the partial
+`bodyless`/`small` coverage and the `anchor-hyper` H2 failure, are recorded in `docs/PERFORMANCE.md`
+under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.
+
 ## Requirements
 
 The package depends on the root `http` package and two pinned runtime dependencies:
