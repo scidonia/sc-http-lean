@@ -668,7 +668,9 @@ deferred (`#298` option 2+1 / scope ruling, `#302`/`#316`) with existing merged 
 preserved and not claimed lock-free or faster; `#319` remains the sequential/non-eager residual;
 `#235` remains deferred (H2 downstream request-body streaming/duplex public-primitive composition
 gap); unmatched-thread rows are diagnostic-only and matched-thread rows are the only accepted
-Node/hyper comparison; LeanIn `v0.31.0` (`#315`) is a non-gating post-`v0.27.0` follow-up.
+Node/hyper comparison; LeanIn `v0.34.0` is the current pin and carries the `#315`/`#316`
+teardown fixes and `#319`/`#298`/`#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin
+adoption and runtime verification**.
 
 `serveH1CarrierGroupPinnedDispatch` serves HTTP/1.1 through a `DispatchSelection`: `.inline` gives the handler the
 connection's owner lane and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error

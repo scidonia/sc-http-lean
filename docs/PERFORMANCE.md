@@ -9764,6 +9764,9 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   (#298 option 2+1 / scope ruling, #302, #316); the existing merged E1/H2R mailbox behavior and
   rows are preserved and not claimed lock-free or faster. The dispatch mailbox selection keeps
   the merged base implementation; P2 keeps its per-stream capacity-1 `StreamJob` sink queue.
+  LeanIn `v0.34.0` carries the bounded owner-wake fast path for `StreamJob`/`Mpsc` and bounded
+  client and internal fast paths, while `StreamMailbox` list bookkeeping and broader #302 asks
+  remain deferred.
 - **Matched-thread comparisons only.** Matched-thread rows are the only accepted Node and hyper
   comparison; unmatched-thread rows (including single-process `node-h1` rows) are
   diagnostic-only and are never headline or acceptance evidence. The v0.27.0 matched-thread
@@ -9771,18 +9774,22 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   yet.
 - **Issue disposition recommendations.** `#142`/`#143` are recommended to close only after final
   acceptance and the matched-thread reference rows are recorded, with `#319` tracked as the
-  sequential/non-eager residual. `#233` and `#234` stay open: the P2 caller-cancelable teardown and
-  inline `PinnedConn.awaitLeaf` workarounds remain in place, with removal following LeanIn `#316`
-  adoption for `#233` and LeanIn `#315` for `#234`. `#235` stays open/deferred: the P4 fixture is
-  test-only and covers H1 request streaming/limits plus the H2 bodyful deterministic finite 502
-  refusal with a bodyless control, while H2 downstream request-body streaming/duplex remains a
-  public-primitive composition gap for a follow-up. Mailbox adoption remains deferred as above.
-- **Pins and post-release follow-up.** LeanIn `v0.30.0` at commit
-  `6d07ef3f43296b257f7798846d05a051069c976c` is the current pin and `sc_tls` `v0.8.0` at commit
-  `766d720d0cc55416b634772b192f807265c2e6c2` is unchanged. LeanIn `v0.31.0` (`#315`) is a
-  non-gating post-`v0.27.0` follow-up: when adopted, pin the LeanIn release containing `#315`,
-  adopt the fix, remove the P2 workaround, and re-run the stop-drain/closed-cause contracts,
-  documentation and shape contracts.
+  sequential/non-eager residual. `#233` and `#234` remain follow-up items for teardown workaround
+  removal beyond the adopted P2 `Pinned.finally` fix, which removes the streaming-driver
+  try/catch wrapper and adopts `Pinned.finally` while preserving the synchronous
+  `pinnedCallback` bookkeeping and unrelated mailbox/`PinnedConn.awaitLeaf` uses. `#235` stays
+  open/deferred: the P4 fixture is test-only and covers H1 request streaming/limits plus the H2
+  bodyful deterministic finite 502 refusal with a bodyless control, while H2 downstream
+  request-body streaming/duplex remains a public-primitive composition gap for a follow-up.
+  Mailbox adoption remains deferred as above.
+- **Pins.** LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` is the current
+  pin and `sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` is unchanged.
+  LeanIn `v0.34.0` carries the `#315` `Pinned.finally` owner-stop teardown cleanup, `#316`
+  teardown-safe delivery, `#319` `FastRecvState` allocation trim, and the `#298`/`#302` bounded
+  fast paths; the P2 streaming teardown adopts `Pinned.finally` and removes the inline
+  try/catch wrapper as recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime
+  verification**, with the `#319` sequential empty-buffer fallback and deferred mailbox/client
+  residuals disclosed above.
 
 ## Historical benchmark naming
 

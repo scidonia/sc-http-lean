@@ -639,8 +639,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   scope ruling, `#302`/`#316`) with existing merged mailbox rows preserved and not claimed
   lock-free or faster; `#319` remains the sequential/non-eager residual; unmatched-thread rows
   are diagnostic-only and matched-thread rows are the only accepted Node/hyper comparison; LeanIn
-  `v0.31.0` (`#315`) is a non-gating post-`v0.27.0` follow-up (`#233`/`#234` stay open for
-  LeanIn `#316`/`#315` workaround removal).
+  `v0.34.0` is the current pin and carries the `#315`/`#316` teardown fixes and `#319`/`#298`/
+  `#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin adoption and runtime
+  verification**, while `#233`/`#234` remain follow-up items for teardown workaround removal.
 - Pre-existing C9 check timing note: the C9b `(serve)` refusal-end row observes a race-dependent
   `ECONNRESET` on an over-field request head's follow-up on the same socket after a `431 Connection: close` response. It is not on the eager response path and is not masked or
   reclassified: the failure text is the same at base `842846a2` (6 failures in 38 runs) and at

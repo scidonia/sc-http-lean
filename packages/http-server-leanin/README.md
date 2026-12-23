@@ -274,7 +274,9 @@ adoption and speedups remain deferred (`#298` option 2+1 / scope ruling, `#302`/
 existing merged mailbox rows preserved and not claimed lock-free or faster; sequential
 empty-buffer keep-alive fallback remains documented residual `#319`; unmatched-thread rows are
 diagnostic-only and matched-thread rows are the only accepted Node and hyper comparison; LeanIn
-`v0.31.0` (`#315`) is a non-gating post-`v0.27.0` follow-up.
+`v0.34.0` is the current pin and carries the `#315`/`#316` teardown fixes and `#319`/`#298`/
+`#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin adoption and runtime
+verification**.
 
 ## Routes
 

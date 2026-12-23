@@ -365,8 +365,9 @@ recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v
 the P3 client streaming surface is recorded under **Recorded v0.27.0 streaming proxy primitives
 and fixture (LeanIn v0.30.0)**; mailbox route adoption and speedups remain deferred (`#298`
 option 2+1 / scope ruling, `#302`/`#316`), unmatched-thread rows are diagnostic-only and
-matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.31.0` (`#315`)
-is a non-gating post-`v0.27.0` follow-up.
+matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.34.0` is the
+current pin with the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302` bounded fast paths
+recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
 
 ## Requirements
 
