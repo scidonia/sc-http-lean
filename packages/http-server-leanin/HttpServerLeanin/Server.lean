@@ -3355,17 +3355,6 @@ def serveShared {cap : Nat} (context : ServerContext cap)
   serveH1SinglePinnedBuffered context address count? announce handler requestLimits
     onBodyFailure
 
-/-- Observe the accepting loop of one accepted connection: read public `Conn.acceptedLoopId?`
-once and hand its result to the caller's observer. A failure of either action travels as the
-connection body's error. -/
-private async def observeAcceptedConnection (client : LeanIn.Runtime.Conn)
-    (observe : Option Nat → IO Unit) : Unit := do
-  let loop? : Option Nat :=
-    await (liftIOCell.run () (Option Nat) (LeanIn.Runtime.Conn.acceptedLoopId? client))
-  let _observed : Unit :=
-    await (liftIOCell.run () Unit (observe loop?))
-  return ()
-
 /-! ### The carrier-group queued-buffered route's shared state and helpers
 
   The route keeps `p` workers = `p` carriers = `p` acceptors, one acceptor on each carrier, all joined
@@ -4188,11 +4177,13 @@ def serveSharedGroup {cap : Nat} {Context : Type}
   `serveH1SingleQueuedBuffered` serves buffered HTTP/1 with one dedicated acceptor on the
   caller-owned loop and `n` queued pool workers on the caller's executor. The acceptor is not one
   of the `n` pool workers: the caller's loop owner drives the accept loop and must remain free to
-  service the loop while a pool worker runs a handler. Each accepted connection's body is queued
-  on the pool executor's shared inject through `Runtime.spawnShared` and `Conn.serveBody`, which
-  publishes the pool executor's shared route on the connection before the body's first step and
-  closes the connection on exit. The buffered request and response semantics are
-  `serveH1SinglePinnedBuffered`'s own `serveSharedConnectionMachine`/`handleConnectionBuffered` machine. -/
+  service the loop while a pool worker runs a handler. Each accepted fresh connection is observed
+  for its accepting loop id on the acceptor thread before any move, rehomed to a chosen pool
+  carrier loop, and its body runs inline on that target carrier's owner lane with the delivery
+  route published on its home lane; completion and refusal deliveries target the acceptor
+  executor's worker-0 lane and fall back to its owner-poll session. The buffered request and
+  response semantics are `serveH1SinglePinnedBuffered`'s own
+  `serveSharedConnectionMachine`/`handleConnectionBuffered` machine. -/
 
 /-- The refusal for a route request with no queued pool worker. -/
 private def singleQueuedZeroWorkersMessage : String :=
@@ -4234,119 +4225,353 @@ private def combineSingleQueuedErrors (entries : List (String × Option IO.Error
   | [failure] => some failure
   | _ => some (.userError (joinSingleQueuedCleanupContexts labelled))
 
-/-- The route's shared serving state: the bound listener, the acceptor executor's shared push used
-to wake its parked accept when a pool body fails, the first recorded terminal failure, and the
-first refused accept abort. -/
-private structure SingleQueuedServingState where
+/-- The route's shared serving state: the pool executor and started carriers, the bound listener,
+the targeted push that wakes the acceptor executor's worker-0 lane, the route-level round-robin
+ordinal, the first recorded terminal failure, and the first refused accept abort. -/
+private structure SingleQueuedServingState (cap : Nat) where
+  /-- The caller's pool executor. -/
+  executor : LeanIn.Runtime.Executor cap
   /-- The listener this route bound and accepts on. -/
   listener : LeanIn.Runtime.Listener
-  /-- The acceptor executor's shared route, the wake for a parked accept. -/
+  /-- The started pool carriers whose loops receive rehomed connections. -/
+  carriers : LeanIn.Runtime.Carriers cap
+  /-- The number of queued pool workers `n` the route serves on. -/
+  poolWorkers : Nat
+  /-- The targeted acceptor-lane push, the wake for a parked accept and body completion. -/
   acceptPush : LeanIn.Task.Item → BaseIO Unit
+  /-- The shared round-robin target-worker ordinal. -/
+  ordinal : Std.Mutex Nat
   /-- The first accept, launch or body terminal failure, when one was recorded. -/
   terminalError : Std.Mutex (Option IO.Error)
   /-- The first refused accept abort, when one was observed. -/
   abortError : Std.Mutex (Option IO.Error)
 
-/-- Create the serving state for one bound listener. -/
-private def SingleQueuedServingState.new (listener : LeanIn.Runtime.Listener)
-    (acceptPush : LeanIn.Task.Item → BaseIO Unit) : IO SingleQueuedServingState := do
+/-- Create the serving state for one bound listener and its started pool carriers. -/
+private def SingleQueuedServingState.new {cap : Nat}
+    (executor : LeanIn.Runtime.Executor cap) (listener : LeanIn.Runtime.Listener)
+    (carriers : LeanIn.Runtime.Carriers cap) (poolWorkers : Nat)
+    (acceptPush : LeanIn.Task.Item → BaseIO Unit) :
+    IO (SingleQueuedServingState cap) := do
+  let ordinal ← Std.Mutex.new (0 : Nat)
   let terminalError ← Std.Mutex.new (none : Option IO.Error)
   let abortError ← Std.Mutex.new (none : Option IO.Error)
-  pure { listener := listener, acceptPush := acceptPush,
+  pure { executor := executor, listener := listener, carriers := carriers,
+         poolWorkers := poolWorkers, acceptPush := acceptPush, ordinal := ordinal,
          terminalError := terminalError, abortError := abortError }
 
+/-- Take the next admitted connection's round-robin ordinal. -/
+private def SingleQueuedServingState.nextOrdinal {cap : Nat}
+    (state : SingleQueuedServingState cap) : IO Nat :=
+  state.ordinal.atomically do
+    let n ← get
+    set (n + 1)
+    return n
+
 /-- Record the first terminal failure only; a later failure never replaces it. -/
-private def SingleQueuedServingState.recordTerminal (state : SingleQueuedServingState)
-    (error : IO.Error) : IO Unit :=
+private def SingleQueuedServingState.recordTerminal {cap : Nat}
+    (state : SingleQueuedServingState cap) (error : IO.Error) : IO Unit :=
   state.terminalError.atomically do
     let current ← get
     if current.isNone then
       set (some error)
 
 /-- Read the first recorded terminal failure. -/
-private def SingleQueuedServingState.terminalError? (state : SingleQueuedServingState) :
-    IO (Option IO.Error) :=
+private def SingleQueuedServingState.terminalError? {cap : Nat}
+    (state : SingleQueuedServingState cap) : IO (Option IO.Error) :=
   state.terminalError.atomically do return (← get)
 
 /-- Record the first refused accept abort only. -/
-private def SingleQueuedServingState.recordAbort (state : SingleQueuedServingState)
-    (error : IO.Error) : IO Unit :=
+private def SingleQueuedServingState.recordAbort {cap : Nat}
+    (state : SingleQueuedServingState cap) (error : IO.Error) : IO Unit :=
   state.abortError.atomically do
     let current ← get
     if current.isNone then
       set (some error)
 
 /-- Read the first refused accept abort. -/
-private def SingleQueuedServingState.abortError? (state : SingleQueuedServingState) :
-    IO (Option IO.Error) :=
+private def SingleQueuedServingState.abortError? {cap : Nat}
+    (state : SingleQueuedServingState cap) : IO (Option IO.Error) :=
   state.abortError.atomically do return (← get)
 
+/-- The refused-delivery fallback for a pool worker's targeted push: register the item under that
+worker's owner-stop capability and commit it to that owner lane, falling back to the pinned-owner
+push when the close has already taken the registration. -/
+private def singleQueuedPinnedFallback {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (worker : Nat) (item : LeanIn.Task.Item) : BaseIO Unit := do
+  let stopCap := LeanIn.Sched.Executor.ownerStop executor
+    (LeanIn.Sched.Executor.workerId executor worker)
+  match ← LeanIn.Sched.Executor.OwnerStop.register stopCap item with
+  | some id =>
+      let _ ← LeanIn.Sched.Executor.OwnerStop.commit stopCap id item
+      pure ()
+  | none =>
+      LeanIn.Sched.Executor.pushPinnedOwnerRaw executor worker (LeanIn.Task.Item.sendable item).val
+
+/-- The targeted home-lane push for one pool worker, with the owner-stop/pinned-owner route as the
+refused-delivery fallback. -/
+private def singleQueuedHomePush {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (worker : Nat) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    match ← LeanIn.Sched.Executor.tryPushHomeRaw executor worker
+        (LeanIn.Task.Item.sendable item).val with
+    | .accepted => pure ()
+    | .refused => singleQueuedPinnedFallback executor worker item
+
+/-- Rehome a fresh connection to its target carrier loop, retrying the pre-admission refusal while
+the carrier is still binding and registering its loop. A refusal before admission leaves the
+original connection intact. -/
+private partial def singleQueuedRehome (conn : LeanIn.Runtime.Conn)
+    (targetLoop : LeanIn.Runtime.Io.CarrierLoop) (remaining : Nat) :
+    LeanIn.Task.EAsync IO.Error (Except IO.Error LeanIn.Runtime.Conn) := do
+  let attempt : Except IO.Error LeanIn.Runtime.Conn ←
+    try pure (.ok (← LeanIn.Runtime.Conn.rehome conn targetLoop))
+    catch rehomeError => pure (.error rehomeError)
+  match attempt with
+  | .error error =>
+      let notReady := match error with
+        | .userError message =>
+            message == "Io.rehome: the target carrier loop has no bound owner"
+        | _ => false
+      if notReady && remaining > 0 then
+        monadLift (IO.sleep 0)
+        singleQueuedRehome conn targetLoop (remaining - 1)
+      else pure (.error error)
+  | .ok moved => pure (.ok moved)
+
+/-- Queue a best-effort close pump on one target worker's home lane after a close submission on
+its loop: the action runs on that owner thread and applies the queued close with two non-blocking
+loop pumps, and a refused push is ignored because the pump is auxiliary and best-effort. -/
+private def scheduleSingleQueuedClosePump {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (worker : Nat) : IO Unit := do
+  let item := LeanIn.Task.Item.ofAction do
+    try
+      let _ ← LeanIn.Runtime.npUvRunNowait
+      let _ ← LeanIn.Runtime.npUvRunNowait
+      pure ()
+    catch _ => pure ()
+  let _ ← LeanIn.Sched.Executor.tryPushHomeRaw executor worker
+    (LeanIn.Task.Item.sendable item).val
+  pure ()
+
+/-- The targeted push to the acceptor executor's worker-0 lane: the installed home wake releases a
+parked caller loop, and a refused push is offered to that executor's live owner-poll session. -/
+private def singleQueuedAcceptorPush (acceptorExecutor : LeanIn.Runtime.Executor 256)
+    (session : Nat) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    match ← LeanIn.Sched.Executor.tryPushHomeRaw acceptorExecutor 0
+        (LeanIn.Task.Item.sendable item).val with
+    | .accepted => pure ()
+    | .refused =>
+        LeanIn.Sched.Executor.offerOwnerItem acceptorExecutor session
+          (LeanIn.Task.Item.sendable item).val
+
 /-- Stop accepting through the listener's abort side when it is still accepting. The abort is
-resolved through the acceptor executor's shared route, and a refusal is recorded rather than
-thrown so the failing body still settles its handle. -/
-private def SingleQueuedServingState.stopAccepting (state : SingleQueuedServingState) :
-    IO Unit := do
+resolved through the targeted acceptor push, and a refusal is recorded rather than thrown so the
+failing body still settles its handle. -/
+private def SingleQueuedServingState.stopAccepting {cap : Nat}
+    (state : SingleQueuedServingState cap) : IO Unit := do
   unless ← LeanIn.Runtime.Io.Listener.acceptWasStopped state.listener do
     try
       LeanIn.Runtime.Listener.abortAcceptForeign state.listener state.acceptPush
     catch error =>
       state.recordAbort error
 
-/-- Wrap one queued connection body so its terminal task error records the route's first terminal
-failure and stops a parked accept on an unbounded route before the handle settles. -/
-private def observeSingleQueuedBody (state : SingleQueuedServingState)
-    (body : LeanIn.Task.EAsync IO.Error Unit) :
-    LeanIn.Task.EAsync IO.Error Unit :=
-  ⟨fun k ctx => do
-    body.step (fun outcome ctx' => do
-      match outcome with
+/-- Close one connection and report a close failure as context after the original refusal. -/
+private def singleQueuedCloseFailure (conn : LeanIn.Runtime.Conn)
+    (failure : IO.Error) : IO IO.Error := do
+  let closeFailure? : Option IO.Error ←
+    try
+      LeanIn.Runtime.Io.close conn
+      pure none
+    catch closeError => pure (some closeError)
+  match closeFailure? with
+  | none => pure failure
+  | some closeError =>
+      pure (.userError s!"{failure}; closing the accepted connection also failed: {closeError}")
+
+/-- Finish one target-lane body: close the connection once, with a close failure taking precedence
+over the body outcome, then record the first terminal failure and stop a parked accept before the
+completion resolves. -/
+private def singleQueuedFinishConnection {cap : Nat}
+    (state : SingleQueuedServingState cap) (conn : LeanIn.Runtime.Conn)
+    (outcome : Except IO.Error Unit) : IO (Except IO.Error Unit) := do
+  let finalOutcome : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.Io.close conn
+      pure outcome
+    catch closeError => pure (.error closeError)
+  match finalOutcome with
+  | .error error =>
+      state.recordTerminal error
+      state.stopAccepting
+  | .ok () => pure ()
+  pure finalOutcome
+
+/-- Fire every drained owner-poll item in order with its owning worker index, recording the first
+firing failure. -/
+private partial def singleQueuedFireItems (worker : Nat)
+    (items : List LeanIn.Task.Item) (record : IO.Error → IO Unit) : IO Unit := do
+  match items with
+  | [] => pure ()
+  | item :: rest =>
+      let failed? : Except IO.Error Unit ←
+        try
+          item.fireWith worker
+          pure (.ok ())
+        catch error => pure (.error error)
+      match failed? with
       | .ok () => pure ()
-      | .error error => do
-          state.recordTerminal error
-          state.stopAccepting
-      k outcome ctx') ctx⟩
+      | .error error => record error
+      singleQueuedFireItems worker rest record
 
-/-- One queued connection body: the optional accepted-loop observation and then the existing
-compiled buffered connection machine, with the pool executor's shared push. -/
-private def serveSingleQueuedConnectionMachine {Context : Type}
-    (client : LeanIn.Runtime.Conn) (handlerContext : Context)
-    (handler : BufferedHandler Context) (requestLimits : RequestLimits)
-    (onBodyFailure : IO.Error → IO Unit)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let _observed : Unit ←
-    match onAccepted? with
-    | none => pure ()
-    | some observe => observeAcceptedConnection client observe
-  serveSharedConnectionMachine client Context handlerContext handler requestLimits onBodyFailure push
+/-- Retire the acceptor owner-poll session once, firing any item it still holds with the owning
+worker index and reporting the first error. -/
+private def retireSingleQueuedOwnerPoll (acceptorExecutor : LeanIn.Runtime.Executor 256)
+    (session : Nat) (retired : IO.Ref Bool) : IO (Option IO.Error) := do
+  let already ← retired.modifyGet fun seen =>
+    if seen then (true, true) else (false, true)
+  if already then
+    pure none
+  else
+    let drained? : Except IO.Error (List LeanIn.Task.Item) ←
+      try
+        let drained ← (LeanIn.Sched.Executor.endOwnerPoll acceptorExecutor session :
+          BaseIO (List LeanIn.Task.Item))
+        pure (.ok drained)
+      catch error => pure (.error error)
+    match drained? with
+    | .error error => pure (some error)
+    | .ok items =>
+        let firstError ← IO.mkRef (none : Option IO.Error)
+        singleQueuedFireItems 0 items fun error => do
+          let current ← firstError.get
+          if current.isNone then
+            firstError.set (some error)
+        firstError.get
 
-/-- The queued body task's error channel: a raw throw before the compiled machine reaches its
-terminal becomes the task's `.error` value, a typed machine failure stays `.error`, and a raw
-throw after the terminal rethrows unchanged. -/
-private def serveSingleQueuedConnectionE {Context : Type}
-    (client : LeanIn.Runtime.Conn) (handlerContext : Context)
-    (handler : BufferedHandler Context) (requestLimits : RequestLimits)
-    (onBodyFailure : IO.Error → IO Unit)
-    (push : LeanIn.Task.Item → BaseIO Unit)
+/-- The target-owner-lane body task: forward the cached accepting-loop observation once, install
+the delivery route on the direct view when one qualifies (with the general fallback otherwise),
+drive the existing buffered connection machine inline, close the connection once, and settle the
+acceptor's completion through the targeted push. -/
+private def singleQueuedTargetBodyTask {cap : Nat} {Context : Type}
+    (state : SingleQueuedServingState cap) (targetWorker : Nat)
+    (moved : LeanIn.Runtime.Conn)
+    (acceptedLoop : Except IO.Error (Option Nat))
+    (cell : LeanIn.Task.Join (Except IO.Error Unit))
+    (completionPush bodyPush : LeanIn.Task.Item → BaseIO Unit)
+    (handlerContext : Context) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit)) :
-    LeanIn.Task.EAsync IO.Error Unit :=
+    LeanIn.Task.Async Unit :=
   ⟨fun k ctx => do
     let delivered ← IO.mkRef (false : Bool)
-    let machine :=
-      serveSingleQueuedConnectionMachine client handlerContext handler requestLimits
-        onBodyFailure push onAccepted?
-    let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+    let settle (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
       delivered.set true
-      k outcome ctx'
-    try
-      machine.step finish ctx
-    catch error =>
-      if ← delivered.get then
-        throw error
-      else do
-        delivered.set true
-        k (.error error) ctx⟩
+      let finalOutcome ← singleQueuedFinishConnection state moved outcome
+      scheduleSingleQueuedClosePump state.executor targetWorker
+      let _ ← LeanIn.Task.Join.resolveFirst? cell completionPush finalOutcome
+      k () ctx'
+    let observed : Except IO.Error Unit ←
+      match acceptedLoop, onAccepted? with
+      | .error error, _ => pure (.error error)
+      | .ok _, none => pure (.ok ())
+      | .ok loop?, some observe =>
+          try
+            observe loop?
+            pure (.ok ())
+          catch error => pure (.error error)
+    match observed with
+    | .error error => settle (.error error) ctx
+    | .ok () =>
+        let plan := LeanIn.Runtime.Io.directViewPlan moved (fun error => throw error)
+        let planned : Except IO.Error (Option LeanIn.Runtime.Conn) ←
+          try pure (.ok (← plan.run)) catch error => pure (.error error)
+        match planned with
+        | .error error => settle (.error error) ctx
+        | .ok view? =>
+            let published : Except IO.Error Unit ←
+              try
+                LeanIn.Runtime.Conn.setDelivery moved bodyPush bodyPush
+                pure (.ok ())
+              catch error => pure (.error error)
+            match published with
+            | .error error => settle (.error error) ctx
+            | .ok () =>
+                let conn : LeanIn.Runtime.Conn :=
+                  match view? with
+                  | some direct => direct
+                  | none => moved
+                let bodyCtx : LeanIn.Task.Ctx :=
+                  { ctx with resumeShared := bodyPush, routeAt := fun _ => bodyPush }
+                let machine :=
+                  serveSharedConnectionMachine conn Context handlerContext handler requestLimits
+                    onBodyFailure bodyPush
+                let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit :=
+                  settle outcome ctx'
+                try
+                  machine.step finish bodyCtx
+                catch error =>
+                  if ← delivered.get then
+                    throw error
+                  else
+                    settle (.error error) ctx⟩
+
+/-- Read the fresh connection's accepting loop id once on the acceptor thread, choose the next
+round-robin pool worker, rehome the fresh connection to that worker's carrier loop before any
+I/O, and launch the buffered body task on that target worker. -/
+private def singleQueuedLaunch {cap : Nat} {Context : Type}
+    (state : SingleQueuedServingState cap)
+    (conn : LeanIn.Runtime.Conn)
+    (handlerContext : Context) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.EAsync IO.Error
+      (Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit))) := do
+  let ordinal ← monadLift (state.nextOrdinal)
+  let targetWorker : Nat := ordinal % state.poolWorkers
+  let acceptedLoop : Except IO.Error (Option Nat) ←
+    match onAccepted? with
+    | none => pure (.ok none)
+    | some _ =>
+        monadLift (show IO (Except IO.Error (Option Nat)) from
+          try pure (.ok (← LeanIn.Runtime.Conn.acceptedLoopId? conn))
+          catch error => pure (.error error))
+  let movedResult : Except IO.Error LeanIn.Runtime.Conn ←
+    match state.carriers.loopFor? targetWorker with
+    | none =>
+        pure (.error (.userError
+          s!"serveH1SingleQueuedBuffered: no carrier loop found for target worker {targetWorker}"))
+    | some targetLoop =>
+        singleQueuedRehome conn targetLoop 100000
+  match movedResult with
+  | .error error =>
+      let failure ← monadLift (singleQueuedCloseFailure conn error)
+      monadLift (state.recordTerminal failure)
+      pure (.error failure)
+  | .ok moved =>
+      let cell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
+      let cancel ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+      let bodyPush := singleQueuedHomePush state.executor targetWorker
+      let task :=
+        singleQueuedTargetBodyTask state targetWorker moved acceptedLoop cell state.acceptPush
+          bodyPush handlerContext handler requestLimits onBodyFailure onAccepted?
+      let spawned : Except IO.Error (LeanIn.Task.Task Unit) ←
+        monadLift (show IO (Except IO.Error (LeanIn.Task.Task Unit)) from
+          try
+            match ← LeanIn.Runtime.Spawn.spawnOn state.executor targetWorker task with
+            | .ok handle => pure (.ok handle)
+            | .error reason =>
+                pure (.error (.userError
+                  s!"serveH1SingleQueuedBuffered: target worker {targetWorker} refused the body launch: {reprStr reason}"))
+          catch error => pure (.error error))
+      match spawned with
+      | .ok _ =>
+          pure (.ok (⟨cell, cancel⟩ : LeanIn.Task.Task (Except IO.Error Unit)))
+      | .error launchError =>
+          let failure ← monadLift (singleQueuedCloseFailure moved launchError)
+          monadLift (scheduleSingleQueuedClosePump state.executor targetWorker)
+          monadLift (state.recordTerminal failure)
+          pure (.error failure)
 
 /-- Await every admitted queued body handle to its terminal and report the first body error in
 list order. Every handle is awaited even after a failure. -/
@@ -4381,10 +4606,8 @@ private def pumpSingleQueuedLoopTwice : IO (Option IO.Error) := do
 /-- Accept queued connections until the count is reached, the accept loop is deliberately stopped,
 or an accept or launch failure ends admission. Every admitted handle is kept for the drain. -/
 private partial def serveSingleQueuedAcceptLoop {cap : Nat} {Context : Type}
-    (executor : LeanIn.Runtime.Executor cap)
-    (push : LeanIn.Task.Item → BaseIO Unit)
     (hooks : LeanIn.Runtime.Hooks)
-    (state : SingleQueuedServingState)
+    (state : SingleQueuedServingState cap)
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
@@ -4412,51 +4635,28 @@ private partial def serveSingleQueuedAcceptLoop {cap : Nat} {Context : Type}
           monadLift (state.recordTerminal acceptError)
           pure handles
     | .ok client =>
-        let body : LeanIn.Task.EAsync IO.Error Unit :=
-          LeanIn.Runtime.Conn.serveBody
-            (fun acceptedClient =>
-              serveSingleQueuedConnectionE acceptedClient handlerContext handler requestLimits
-                onBodyFailure push onAccepted?)
-            client
-        let observed := observeSingleQueuedBody state body
-        let spawned : Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit)) ←
-          monadLift (show IO (Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit))) from do
-            try
-              let handle ← LeanIn.Runtime.spawnShared executor observed
-              pure (.ok handle)
-            catch launchError => pure (.error launchError))
-        match spawned with
+        let launched ← singleQueuedLaunch state client handlerContext handler requestLimits
+          onBodyFailure onAccepted?
+        match launched with
+        | .error _ => pure handles
         | .ok handle =>
-            serveSingleQueuedAcceptLoop executor push hooks state handlerContext handler
-              requestLimits onBodyFailure onAccepted? count? (served + 1) (handle :: handles)
-        | .error launchError =>
-            let closeFailure? : Option IO.Error ←
-              monadLift (show IO (Option IO.Error) from
-                try
-                  LeanIn.Runtime.Io.close client
-                  pure none
-                catch closeError => pure (some closeError))
-            let recorded : IO.Error :=
-              match closeFailure? with
-              | none => launchError
-              | some closeError =>
-                  .userError s!"{launchError}; closing the accepted connection also failed: {closeError}"
-            monadLift (state.recordTerminal recorded)
-            pure handles
+            serveSingleQueuedAcceptLoop hooks state handlerContext handler requestLimits
+              onBodyFailure onAccepted? count? (served + 1) (handle :: handles)
 
 /-- The route's serving program on the acceptor executor: accept, close the listener once,
-drain every admitted body, and select the result with the recorded terminal first, a drained body
-error next, and a listener-close failure appended to a serving failure or reported alone. -/
+drain every admitted body, retire the acceptor owner-poll session, and select the result with the
+recorded terminal first, a drained body error next, and a listener-close failure appended to a
+serving failure or reported alone. -/
 private def serveSingleQueuedProgram {cap : Nat} {Context : Type}
-    (executor : LeanIn.Runtime.Executor cap)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (hooks : LeanIn.Runtime.Hooks) (state : SingleQueuedServingState)
+    (hooks : LeanIn.Runtime.Hooks) (state : SingleQueuedServingState cap)
+    (acceptorExecutor : LeanIn.Runtime.Executor 256) (session : Nat)
+    (pollRetired : IO.Ref Bool)
     (closeAttempt : IO.Ref Bool) (handlerContext : Context)
     (handler : BufferedHandler Context) (requestLimits : RequestLimits)
     (count? : Option Nat) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit)) :
     LeanIn.Task.EAsync IO.Error Unit := do
-  let handles ← serveSingleQueuedAcceptLoop executor push hooks state handlerContext handler
+  let handles ← serveSingleQueuedAcceptLoop hooks state handlerContext handler
     requestLimits onBodyFailure onAccepted? count? 0 []
   let closeFailure? : Option IO.Error ←
     monadLift (show IO (Option IO.Error) from
@@ -4465,6 +4665,10 @@ private def serveSingleQueuedProgram {cap : Nat} {Context : Type}
         pure none
       catch closeError => pure (some closeError))
   let bodyError? ← drainSingleQueuedHandles handles
+  let pollFailure? ← monadLift (retireSingleQueuedOwnerPoll acceptorExecutor session pollRetired)
+  match pollFailure? with
+  | some error => monadLift (state.recordTerminal error)
+  | none => pure ()
   let terminalError? ← monadLift state.terminalError?
   let abortError? ← monadLift state.abortError?
   let recordedError? : Option IO.Error :=
@@ -4526,18 +4730,23 @@ outer `IO.userError`s before binding or starting anything, binds `address` on `l
 `Runtime.Listener.bind`, announces the bound address and listener route once, and starts `n`
 carriers on workers `0..n-1` of `executor`. The acceptor is a route-owned single-worker executor
 whose worker `0` drives the accept program on the caller thread through `Runtime.runOn`; it is not
-one of the `n` pool workers. Each accepted connection's body is queued on `executor` through
-`Runtime.spawnShared` and `Conn.serveBody`, which publishes `executor`'s shared route on the
-connection before the body's first step and closes the connection on exit, so the buffered
-machine and the handler run on the `n` pool workers while the caller thread keeps servicing the
-loop and accepts.
+one of the `n` pool workers. Each accepted fresh connection is assigned round-robin to a pool
+worker `w` in `0..n-1`, rehomed to that worker's carrier loop before any I/O, and its body task is
+placed on that target worker's owner lane through `Spawn.spawnOn`. The task publishes the
+target's home-lane delivery route on the connection, installs a direct view when one qualifies,
+and drives the existing buffered connection machine inline; the handler and the buffered machine
+therefore run on one of the `n` pool carriers while the caller thread keeps servicing the loop
+and accepts. Body completion and refusal deliveries target the acceptor executor's worker-0 lane
+through its installed home wake, falling back to its live owner-poll session, and the route
+drains admitted bodies and retires that session before teardown.
 
 Request parsing, refusals, keep-alive reuse and response policy are `serveH1SinglePinnedBuffered`'s buffered
 semantics, with at most one final response per exchange and no handover. `RequestLimits` applies
 to each request, `count?` bounds admissions, and `announce` reports the bound address and route
 once before serving. When `onAccepted?` is `some observe`, each accepted connection calls public
-`Conn.acceptedLoopId?` once on its pool body worker before serving and passes the result;
-`none` performs no observation call.
+`Conn.acceptedLoopId?` once on the acceptor thread before any rehome and invokes `observe` with
+that cached value once on its pool body worker before serving; `none` performs no observation
+call.
 
 A connection-scoped failure is contained to that connection: the connection closes, the exact
 error is reported once to the required `onBodyFailure`, and the route keeps serving with result
@@ -4549,9 +4758,10 @@ primary; otherwise a drained body error; a listener-close failure is appended to
 failure or is the error when serving otherwise succeeded. All attempted rollback/teardown
 cleanup failures are preserved in order as context to a serving failure or as the inner error
 when serving otherwise succeeded: the startup rollback preserves listener close, loop pump, and
-acceptor stop; the driver failure preserves listener close, loop pump, carrier stop/join, and
-acceptor stop; and the final teardown preserves carrier stop/join then acceptor stop. A
-bind-failure acceptor stop failure is appended as context to the bind error. The route closes its listener
+acceptor stop; the driver failure preserves listener close, loop pump, carrier stop/join,
+acceptor stop, and acceptor owner-poll retirement; and the final teardown preserves carrier
+stop/join then acceptor stop. A bind-failure acceptor stop failure is appended as context to the
+bind error. The route closes its listener
 once, drains every admitted body
 before returning, stops and joins its pool carriers, stops its acceptor executor, and returns
 the stopped `Carriers cap` capability with the serving outcome. No `ServerContext` or caller
@@ -4625,11 +4835,12 @@ def serveH1SingleQueuedBuffered {cap : Nat} {Context : Type}
           throw (.userError
             s!"{startupError}; the post-bind listener rollback also failed: {cleanupError}")
   | .ok carriers =>
-      let acceptorPush := LeanIn.Runtime.sharedPush acceptorExecutor
-      let push := LeanIn.Runtime.sharedPush executor
-      let state ← SingleQueuedServingState.new listener acceptorPush
-      let program := serveSingleQueuedProgram executor push hooks state closeAttempt
-        handlerContext handler requestLimits count? onBodyFailure onAccepted?
+      let session ← BaseIO.toIO (LeanIn.Sched.Executor.beginOwnerPoll acceptorExecutor)
+      let acceptorPush := singleQueuedAcceptorPush acceptorExecutor session
+      let state ← SingleQueuedServingState.new executor listener carriers n acceptorPush
+      let pollRetired ← IO.mkRef (false : Bool)
+      let program := serveSingleQueuedProgram hooks state acceptorExecutor session pollRetired
+        closeAttempt handlerContext handler requestLimits count? onBodyFailure onAccepted?
       let servingResult : Except IO.Error (Except IO.Error Unit) ←
         try
           let outcome ← LeanIn.Runtime.runOn loop acceptorExecutor program
@@ -4645,9 +4856,11 @@ def serveH1SingleQueuedBuffered {cap : Nat} {Context : Type}
           let pumpFailure? ← pumpSingleQueuedLoopTwice
           let carrierFailure? ← stopAndJoinSingleQueuedCarriers carriers
           let acceptorFailure? ← stopSingleQueuedAcceptor acceptorExecutor
+          let pollFailure? ← retireSingleQueuedOwnerPoll acceptorExecutor session pollRetired
           match combineSingleQueuedErrors
               [("listener close", closeFailure?), ("loop pump", pumpFailure?),
-                ("carrier stop/join", carrierFailure?), ("acceptor stop", acceptorFailure?)] with
+                ("carrier stop/join", carrierFailure?), ("acceptor stop", acceptorFailure?),
+                ("acceptor owner poll", pollFailure?)] with
           | none => throw driverError
           | some cleanupError =>
               throw (.userError s!"{driverError}; the route teardown also failed: {cleanupError}")
