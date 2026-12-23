@@ -13,10 +13,12 @@
 # Outcome: one fresh FIFO-held bench-serving process per row serves 10 sequential
 # requests cleanly (h2load exits 0 with 10 succeeded, 0 failed, 10 2xx, and zero
 # 3xx/4xx/5xx), exits 0 within a bounded wait after stdin EOF, and writes a
-# non-empty dump of complete `h2-stage` request records (h2-stage, request,
-# connection, stream, accept, read, decode, stream-open, handler-start,
-# handler-done, response-encode, write-complete, spawns, channel,
-# outcome-awaits). For the inline-direct-read-crossings rows (`--mode
+# non-empty dump of complete 23-field `h2-stage` request records (h2-stage,
+# request, connection, stream, accept, read, decode, stream-open,
+# handler-start, handler-done, response-encode, write-complete, spawns,
+# channel, outcome-awaits, locks, waits, wake-alls, owner-stops,
+# targeted-wakes, ring, sync-handlers, deferred-handlers). For the
+# inline-direct-read-crossings rows (`--mode
 # h2-carrier-group-pinned-streaming-inline` and `--mode
 # h2-carrier-group-pinned-streaming-dispatch-inline`, default workers) every
 # parsed request record reports spawns=0 and channel=0. For the
@@ -109,11 +111,13 @@ wait_for_exit() {
 expected_keys=(
   request connection stream accept read decode stream-open handler-start
   handler-done response-encode write-complete spawns channel outcome-awaits
+  locks waits wake-alls owner-stops targeted-wakes ring sync-handlers
+  deferred-handlers
 )
 
 parse_dump() {
   # $1 = dump path, $2 = parsed output path, $3 = scenario, $4 = mode.
-  # Rejects a dump whose records are not complete 15-token `h2-stage` lines
+  # Rejects a dump whose records are not complete 23-token `h2-stage` lines
   # with every named field in order and a natural-number value. Writes one
   # line per record: request connection stream spawns channel outcome-awaits.
   local dump="$1" parsed="$2" scenario="$3" mode="$4"
@@ -130,8 +134,8 @@ parse_dump() {
       return 1
     fi
     read -r -a tokens <<<"$line"
-    if [ "${#tokens[@]}" -ne 15 ]; then
-      printf 'FAIL %s %s: h2-stage record has %d tokens, expected 15: %s\n' \
+    if [ "${#tokens[@]}" -ne 23 ]; then
+      printf 'FAIL %s %s: h2-stage record has %d tokens, expected 23: %s\n' \
         "$scenario" "$mode" "${#tokens[@]}" "$line" >&2
       return 1
     fi
