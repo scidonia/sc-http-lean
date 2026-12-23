@@ -9816,8 +9816,10 @@ series, and `1.87/1.86/2.02` after the follow-up client-perf rerun. `LEAN_NUM_TH
 were Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Lake `5.0.0-src+eb6cafb`,
 cargo `1.98.0`, rustc `1.98.1`, gcc `16.2.0`, h2load `nghttp2/1.70.0`, valgrind `3.27.1`, Node
 `v24.21.0`, hyper `1.13.1`, tokio `1.54.2`, and Nix `2.34.9`. No CPU pinning is used except the H1
-old-shape and callgrind drivers' own task-pinning; the reference driver emits `matched_construction`
-for the serving matrix and each focused driver records its own metadata.
+old-shape and callgrind drivers' own task-pinning; the serving matrix emits `matrix-meta construction=...` and `matrix-meta matched_concurrency=matched -m 1 beside -m 8 ...`; the
+client-scaling matched profile emits
+`matched_construction=concurrency=8;connections=workers;workload=bodyless;server=anchor-hyper;roles=client-vs-anchor+loadgen-anchor-server-ceiling`;
+and focused client-perf rows carry `match_class=diagnostic-only` in driver output.
 
 Exact commands, with raw outputs directed to an external directory outside the tracked repository:
 
@@ -9954,18 +9956,18 @@ Selected call-symbol counts per request across the four windows:
 | `h1-compat` | `pthread_mutex_lock` | 39.300 | runtime lock entry |
 | `h1-compat` | `lean_io_basemutex_lock` | 17.660 | basemutex lock |
 | `h1-compat` | `uv_mutex_lock` | 21.635 | event-loop lock |
-| `h1-compat` | `Leaf_watchCancel` atomically spec | 0.475 | 95 calls |
-| `h1-compat` | `Leaf_watchCancel` and lam0/lam1/boxed symbols | 0.160 / 0.160 / 0.160 / 0.160 | 32 calls each |
+| `h1-compat` | `Leaf_watchCancel_spec` atomically spec | 0.475 | 95 calls |
+| `h1-compat` | `Leaf_watchCancel`, lam0, lam0_boxed, lam1, lam1_boxed symbols | 0.160 / 0.160 / 0.160 / 0.160 / 0.160 | 32 calls each |
 | `h1-compat` | `lean_io_basemutex_new` / `Std_Mutex_new` | 0.160 / 0.160 | 32 calls each |
 | `h2-carrier-group-pinned-streaming-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030 | 606 calls each |
 | `h2-carrier-group-pinned-streaming-inline` | `direct_gate_enter` | 3.000 | 600 calls |
 | `h2-carrier-group-pinned-streaming-inline` | `np_ctx_owner_read`, `np_ctx_owner_try_writev`, `np_ctx_owner_read_buffered`, `np_ctx_owner_read_take` | 1.000 each | 200 calls each |
-| `h2-carrier-group-pinned-streaming-inline` | `OwnerStop` / `firesOnRegisteredLane` | 1.000 / 1.000 | 200 calls each |
+| `h2-carrier-group-pinned-streaming-inline` | `OwnerStop_firesOnRegisteredLane` | 1.000 | 200 calls |
 | `h2-carrier-group-pinned-streaming-inline` | `Leaf_watchCancel`, `Task_Cancel_new` | 0 | no symbol calls in window |
 | `h2-carrier-group-pinned-streaming-dispatch-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030 | 606 calls each |
 | `h2-carrier-group-pinned-streaming-dispatch-inline` | `direct_gate_enter` | 3.000 | 600 calls |
 | `h2-carrier-group-pinned-streaming-dispatch-inline` | `np_ctx_owner_read`, `np_ctx_owner_try_writev`, `np_ctx_owner_read_buffered`, `np_ctx_owner_read_take` | 1.000 each | 200 calls each |
-| `h2-carrier-group-pinned-streaming-dispatch-inline` | `OwnerStop` / `firesOnRegisteredLane` | 1.000 / 1.000 | 200 calls each |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | `OwnerStop_firesOnRegisteredLane` | 1.000 | 200 calls |
 | `h2-carrier-group-pinned-streaming-dispatch-inline` | `Leaf_watchCancel`, `Task_Cancel_new` | 0 | no symbol calls in window |
 
 Callgrind symbol counts are deterministic only under the fixed workload; no strict
@@ -10092,7 +10094,9 @@ and `busy=0`.
 | `node-h2-cluster-c8` | node | h2 | bodyless | 8 | matched-reference | 76529.2 (76404.6-78609.2) | 88.29us | 241.68us | 8 |
 
 The `loadgen-anchor-h1` and `loadgen-anchor-h2` rows are loadgen-anchor-server ceiling references,
-not serving comparisons; unmatched construction rows are diagnostic-only.
+not serving comparisons; unmatched construction rows are diagnostic-only. The construction's
+`concurrency=8` applies to the matched-reference rows; in the raw rows,
+`loadgen-anchor-h1` records `concurrency=1` while `loadgen-anchor-h2` records `concurrency=8`.
 
 ### Focused client performance rows and partial coverage
 
@@ -10125,12 +10129,12 @@ rows: partial workload rows (`bodyless` and `small`) are round-1 only, while `ha
 | `std-standalone` | h1 | backpressure | none | 1 | 1 | 1 | 8 | 111.0 (108.2-111.4) | 71.96ms | 77.20ms | 555 | 0 | 0 | 3 |
 | `hyper-h2-multi` | h2 | backpressure | none | default | 1 | 8 | 1 | 532.6 (529.2-536.6) | 1.85ms | 2.26ms | 2663 | 0 | 0 | 3 |
 | `hyper-h2-single` | h2 | backpressure | none | default | 1 | 8 | 1 | 537.2 (531.4-540.2) | 1.85ms | 2.17ms | 2686 | 0 | 0 | 3 |
-| `lean-client-n1` | h2 | backpressure | none | default | 1 | 8 | 1 | 1.8 (1.6-1.8) | 637.53ms | 641.23ms | 9 | 0 | 0 | 3 |
-| `lean-client-n2` | h2 | backpressure | none | default | 2 | 8 | 1 | 1.6 (1.6-1.6) | 637.53ms | 637.81ms | 8 | 0 | 0 | 3 |
-| `lean-client-n4` | h2 | backpressure | none | default | 4 | 8 | 1 | 1.8 (1.8-1.8) | 633.97ms | 633.97ms | 9 | 0 | 0 | 3 |
-| `lean-client-n8` | h2 | backpressure | none | default | 8 | 8 | 1 | 1.6 (1.6-1.8) | 637.53ms | 640.26ms | 8 | 0 | 0 | 3 |
-| `lean-originpool` | h2 | backpressure | none | default | 1 | 8 | 1 | 1.6 (1.6-1.8) | 637.53ms | 638.41ms | 8 | 0 | 0 | 3 |
-| `lean-standalone` | h2 | backpressure | none | default | 1 | 8 | 1 | 1.8 (1.6-1.8) | 627.86ms | 627.86ms | 9 | 0 | 0 | 3 |
+| `lean-client-n1` | h2 | backpressure | cold | default | 1 | 8 | 1 | 1.8 (1.6-1.8) | 637.53ms | 641.23ms | 9 | 0 | 0 | 3 |
+| `lean-client-n2` | h2 | backpressure | cold | default | 2 | 8 | 1 | 1.6 (1.6-1.6) | 637.53ms | 637.81ms | 8 | 0 | 0 | 3 |
+| `lean-client-n4` | h2 | backpressure | cold | default | 4 | 8 | 1 | 1.8 (1.8-1.8) | 633.97ms | 633.97ms | 9 | 0 | 0 | 3 |
+| `lean-client-n8` | h2 | backpressure | cold | default | 8 | 8 | 1 | 1.6 (1.6-1.8) | 637.53ms | 640.26ms | 8 | 0 | 0 | 3 |
+| `lean-originpool` | h2 | backpressure | cold | default | 1 | 8 | 1 | 1.6 (1.6-1.8) | 637.53ms | 638.41ms | 8 | 0 | 0 | 3 |
+| `lean-standalone` | h2 | backpressure | cold | default | 1 | 8 | 1 | 1.8 (1.6-1.8) | 627.86ms | 627.86ms | 9 | 0 | 0 | 3 |
 | `node-h2` | h2 | backpressure | none | default | 1 | 8 | 1 | 520.0 (511.6-527.4) | 1.86ms | 2.44ms | 2600 | 0 | 0 | 3 |
 | `hyper-h1-multi` | h1 | bodyless | none | 1 | 1 | 1 | 8 | 57815.6 (57815.6-57815.6) | 109.01us | 217.15us | 289078 | 0 | 0 | 1 |
 | `hyper-h1-multi` | h1 | bodyless | none | 2 | 2 | 1 | 8 | 127019.6 (127019.6-127019.6) | 61.99us | 146.60us | 635098 | 0 | 0 | 1 |
@@ -10256,6 +10260,11 @@ rows: partial workload rows (`bodyless` and `small`) are round-1 only, while `ha
 | `lean-originpool` | h2 | small | none | default | 1 | 8 | 8 | 3.6 (3.6-3.6) | 3833.04ms | 3833.04ms | 18 | 0 | 0 | 1 |
 | `lean-standalone` | h2 | small | none | default | 1 | 8 | 8 | 3.6 (3.6-3.6) | 3892.31ms | 3928.65ms | 18 | 0 | 0 | 1 |
 | `node-h2` | h2 | small | none | default | 1 | 8 | 8 | 57950.2 (57950.2-57950.2) | 127.44us | 222.91us | 289751 | 0 | 0 | 1 |
+
+Every focused client-perf row in this table is `match_class=diagnostic-only`
+(`matched_against=none`, `diagnostic_reason=focused-client-harness`) as emitted by
+`run-client-perf.sh`; none is a matched-reference or accepted Node/hyper comparison, and the
+single-process `node-h1` and `node-h2` rows here are diagnostic-only.
 
 ### Focused proxy fixture four cells
 

@@ -13057,7 +13057,10 @@ residual-319@@@Residual `#319` and the deferred `#298`/`#302`/`#316` mailbox wor
 h1-single-pthread@@@`h1-single-pinned-buffered` | `pthread_mutex_lock` | 14.260
 h1-single-watch-absent@@@no symbol calls in window
 h1-compat-pthread@@@`h1-compat` | `pthread_mutex_lock` | 39.300
-h1-compat-watch@@@`Leaf_watchCancel` atomically spec | 0.475
+h1-compat-watch@@@`Leaf_watchCancel_spec` atomically spec | 0.475
+h1-compat-watch-lams@@@`Leaf_watchCancel`, lam0, lam0_boxed, lam1, lam1_boxed symbols | 0.160 / 0.160 / 0.160 / 0.160 / 0.160
+h2-inline-ownerstop@@@`h2-carrier-group-pinned-streaming-inline` | `OwnerStop_firesOnRegisteredLane` | 1.000
+h2-dispatch-ownerstop@@@`h2-carrier-group-pinned-streaming-dispatch-inline` | `OwnerStop_firesOnRegisteredLane` | 1.000
 h2-inline-pthread@@@`h2-carrier-group-pinned-streaming-inline` | `pthread_mutex_lock` / `uv_mutex_lock` | 3.030 / 3.030
 h2-dispatch-direct@@@`h2-carrier-group-pinned-streaming-dispatch-inline` | `direct_gate_enter` | 3.000
 stage-provenance@@@route-counter provenance for the route stage timestamps and crossing counts
