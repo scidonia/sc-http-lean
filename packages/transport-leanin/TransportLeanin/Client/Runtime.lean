@@ -159,7 +159,6 @@ def runLaneIO {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap) (worker 
       if current.isNone then
         set (some outcome)
     cv.notifyAll
-  let resolvePush : LeanIn.Task.Item → BaseIO Unit := LeanIn.Runtime.sharedPush e
   let complete (outcome : Except IO.Error α) : IO Unit := publish outcome
   let guardItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
     { item with act := fun firing => do
@@ -313,12 +312,11 @@ def checkOwner (binding : OwnerBinding) :
   | some (token, worker) =>
       if !LeanIn.Sched.Executor.OwnerToken.same token binding.execToken then
         pure (.error .wrongExecutor)
+      else if worker == binding.worker then
+        pure (.ok binding.token)
       else
         let actual := publicOwnerToken binding.instanceId worker
-        if worker == binding.worker && actual == binding.token then
-          pure (.ok binding.token)
-        else
-          pure (.error (.wrongWorker binding.token actual))
+        pure (.error (.wrongWorker binding.token actual))
 
 /-- Check an owner guard against the current owner lane for a stream handle, returning the
 policy refusal vocabulary the stream handle uses. -/
@@ -365,6 +363,12 @@ def exceptBind {ε α β : Type} (a : LeanIn.Task.Async (Except ε α))
 def pinnedIO {α : Type} (act : IO α) : LeanIn.Runtime.Pinned α :=
   LeanIn.Runtime.Pinned.awaitShared (LeanIn.Runtime.Shared.ofEAsync
     (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)))
+
+/-- Run one short non-blocking `IO` action inline on the owner lane. The action cannot be
+preempted while it runs, so callers use this only for short state updates and never for an
+action that may block or schedules a timer. -/
+def pinnedLift {α : Type} (act : IO α) : LeanIn.Runtime.Pinned α :=
+  LeanIn.Runtime.Pinned.liftIO act
 
 /-- Run one `Async` computation inside the pinned monad. -/
 def pinnedAsync {α : Type} (a : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α :=
@@ -496,5 +500,16 @@ def newStopTask : IO (LeanIn.Task.Task Unit) := do
   let cell ← LeanIn.Task.Join.new (α := Unit)
   let token ← LeanIn.Task.Cancel.new
   pure ⟨cell, token⟩
+
+/-- Whether a stop task can be handed to another exchange: its cancellation token is unset and
+its join cell is unresolved. A set or cancelled stop must be replaced with a fresh task. -/
+def stopTaskReusable (t : LeanIn.Task.Task Unit) : IO Bool := do
+  let set ← BaseIO.toIO (LeanIn.Task.Cancel.isSet t.token)
+  if set then
+    pure false
+  else
+    match ← LeanIn.Task.Join.value? t.cell with
+    | some _ => pure false
+    | none => pure true
 
 end TransportLeanin.Client.Internal

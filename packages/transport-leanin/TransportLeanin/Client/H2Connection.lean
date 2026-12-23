@@ -338,19 +338,6 @@ private def H2Connection.shared (conn : H2Connection) : H2Shared :=
 private instance : Inhabited (LeanIn.Runtime.Pinned α) :=
   ⟨LeanIn.Runtime.Pinned.fail default⟩
 
-private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α) :
-    LeanIn.Runtime.Pinned α := do
-  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
-    let outcome : Except IO.Error α ←
-      try pure (.ok (← action)) catch error => pure (.error error)
-    resume (match outcome with
-      | .ok value => .value value
-      | .error error => .error error)
-  match result with
-  | .value value => pure value
-  | .error error => throw error
-  | .abort error => throw error
-
 private def pinnedSend (pc : LeanIn.Runtime.PinnedConn) (bytes : ByteArray) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
   LeanIn.Runtime.Pinned.handle
@@ -367,50 +354,11 @@ private def pinnedShutdown (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pin
     (show LeanIn.Runtime.Pinned Unit from LeanIn.Runtime.PinnedConn.shutdown pc)
     (fun _ => pure ())
 
-private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → BaseIO Unit :=
-  fun item => do
-    let _ ← (LeanIn.Runtime.PinnedConn.route pc).admissionPush item
-    pure ()
-
-private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
-    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
-      LeanIn.Async.AbortDestination → IO Unit) :
-    LeanIn.Runtime.Pinned (Except IO.Error α) := do
-  let route := LeanIn.Runtime.PinnedConn.route pc
-  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
-    fun pc' =>
-      ⟨fun k ctx => do
-        start pc'
-          ({ done := fun value => k (.ok value) ctx,
-             fail := fun error => k (.error error) ctx } :
-            LeanIn.Async.CompletionOf IO.Error α)
-          (fun _ => pure ())
-      ⟩
-  route.run body
-
-private async def recvWithMachine (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (clock : LeanIn.Runtime.Clock)
-    (controls : LeanIn.Runtime.PinnedRecvControls) :
-    Except LeanIn.Net.Error (Option (Option ByteArray)) := do
-  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
-    await (LeanIn.Async.awaitOp push
-      (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
-  return outcome
-
 private def pinnedRecvWith? (pc : LeanIn.Runtime.PinnedConn)
     (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls) :
-    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) := do
-  match ← runPinnedMachine pc (fun pc' done abort =>
-      recvWithMachine.runWithAbort pc' (ownerPush pc') clock controls done abort) with
-  | .ok outcome => pure outcome
-  | .error routeError =>
-      if toString routeError ==
-          toString (LeanIn.Runtime.PinnedConn.route pc).closedError then
-        pure (.error .closed)
-      else
-        pure (.error (.io (toString routeError)))
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) :=
+  LeanIn.Runtime.PinnedConn.recvWithPinned pc clock controls
 
 private def causeText (error : IO.Error) : String := toString error
 
@@ -439,6 +387,7 @@ private structure LaneState where
   drainDeadlineAt : Option Nat := none
   timerCancel? : Option LeanIn.Task.Cancel := none
   suppressed : Array UInt32 := #[]
+  readStopTask? : Option (LeanIn.Task.Task Unit) := none
 
 /-- Append to a buffered response-frame queue, restarting the storage once the queue is drained so
 a long-lived stream never retains consumed frames. -/
@@ -855,7 +804,7 @@ private partial def performActionsListFrom (pc : LeanIn.Runtime.PinnedConn) (sha
 private def performActionsList (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (maxFrameSize : Nat)
     (actions : Array Http.H2.Multiplexer.Action) : Pinned (Except Error Unit) := do
-  let suppressed ← pinnedIO do pure (← laneRef.get).suppressed
+  let suppressed ← pinnedLift do pure (← laneRef.get).suppressed
   performActionsListFrom pc shared laneRef suppressed maxFrameSize actions 0
     ByteArray.empty #[]
 
@@ -891,7 +840,7 @@ private def applyEvent (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     Pinned (Except Error Unit) := do
   let stepped : Except Http.H2.StreamError
       (Nat × Array Http.H2.Multiplexer.Action × Array Http.H2.Multiplexer.Observation) ←
-    pinnedIO do
+    pinnedLift do
       let lane ← laneRef.get
       match Http.H2.Multiplexer.stepObserved lane.core event with
       | .error error => pure (Except.error error)
@@ -961,7 +910,7 @@ private partial def bodyWorker (shared : H2Shared) (gate : BodyGate) (handle : H
 
 private partial def submitOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (req : OpenReq) : Pinned (Except Error Unit) := do
-  let lane ← pinnedIO laneRef.get
+  let lane ← pinnedLift laneRef.get
   let core := lane.core
   let streamId := UInt32.ofNat (Http.H2.Multiplexer.State.nextClientStreamId core)
   match Http.H2.Multiplexer.submitRefusal? core req.block with
@@ -980,7 +929,7 @@ private partial def submitOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shar
           stateCell? := req.stateCell?
           autoConsume := req.autoConsume
           gate? := gate? }
-      pinnedIO (laneRef.modify fun l => { l with active := l.active.push active })
+      pinnedLift (laneRef.modify fun l => { l with active := l.active.push active })
       match ← applyEvent pc shared laneRef
           (.submit req.block req.endStream req.body req.declared) with
       | .error error =>
@@ -1020,7 +969,7 @@ private partial def pullNext (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
     (laneRef : IO.Ref LaneState) (handle : H2HandleToken)
     (latch : Latch (Option ByteArray)) :
     Pinned (Except Error Unit) := do
-  let found : PullFound ← pinnedIO do
+  let found : PullFound ← pinnedLift do
     let lane ← laneRef.get
     match findActiveByHandle lane.active handle with
     | none => pure .missing
@@ -1062,7 +1011,7 @@ private partial def pullNext (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
 private def feedBufferedForHandle (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (handle : H2HandleToken) :
     Pinned (Except Error Unit) := do
-  let frames ← pinnedIO do
+  let frames ← pinnedLift do
     let lane ← laneRef.get
     match findActiveByHandle lane.active handle with
     | none => pure (#[] : Array Http.H2.Codec.Frame)
@@ -1103,7 +1052,7 @@ private def processAwaitWake (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
 private def processSignal (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (handle : H2HandleToken) (latch : Latch Unit)
     (isDeadline : Bool) : Pinned (Except Error Unit) := do
-  let streamId? ← pinnedIO do
+  let streamId? ← pinnedLift do
     let lane ← laneRef.get
     pure (match findActiveByHandle lane.active handle with
       | some (_, item) => some item.streamId
@@ -1152,7 +1101,7 @@ private def processComplete (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
 private def processBodyCommand (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (handle : H2HandleToken)
     (eventFor : UInt32 → Http.H2.Multiplexer.Event) : Pinned (Except Error Unit) := do
-  let streamId? ← pinnedIO do
+  let streamId? ← pinnedLift do
     let lane ← laneRef.get
     pure (match findActiveByHandle lane.active handle with
       | some (_, item) =>
@@ -1191,12 +1140,12 @@ private partial def processCommandsAt (pc : LeanIn.Runtime.PinnedConn) (shared :
 
 private def processOpen (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (req : OpenReq) : Pinned (Except Error Unit) := do
-  let lane ← pinnedIO laneRef.get
+  let lane ← pinnedLift laneRef.get
   if lane.closing then
     pinnedIO (rejectOpen shared req .closing)
     pure (.ok ())
   else if lane.draining then
-    let accepted ← pinnedIO (deferOpen shared req)
+    let accepted ← pinnedLift (deferOpen shared req)
     if !accepted then
       pinnedIO (rejectOpen shared req (.busy "the pending queue is full"))
     pure (.ok ())
@@ -1288,7 +1237,7 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
   | none =>
       pure (.error (.connectionLost "the HTTP/2 peer sent a malformed GOAWAY frame"))
   | some lastStreamId =>
-      let lane ← pinnedIO laneRef.get
+      let lane ← pinnedLift laneRef.get
       if lane.draining || lane.closing then
         pure (.ok ())
       else
@@ -1314,7 +1263,7 @@ private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
               (.failure (.goAwayUnprocessed lastStreamId))
           pure failed
         let ids := failedIds.map fun entry => entry.2
-        pinnedIO do
+        pinnedLift do
           laneRef.modify fun l =>
             { l with
                 draining := true
@@ -1342,7 +1291,7 @@ private inductive DataEntry where
 
 private def handleDataFrame (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (laneRef : IO.Ref LaneState) (frame : Http.H2.Codec.Frame) : Pinned (Except Error Unit) := do
-  let entry : DataEntry ← pinnedIO do
+  let entry : DataEntry ← pinnedLift do
     let lane ← laneRef.get
     match findActiveByStream lane.active frame.streamId with
     | none => pure .foreign
@@ -1427,13 +1376,13 @@ private partial def decodeBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared 
 private def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error Unit) := do
-  let (buffer, offset) ← pinnedIO do
+  let (buffer, offset) ← pinnedLift do
     let lane ← laneRef.get
     pure (lane.buffer, lane.bufferOffset)
   if buffer.size == 0 && offset == 0 then
     pure (.ok ())
   else if offset >= buffer.size then do
-    pinnedIO <| laneRef.modify fun l =>
+    pinnedLift <| laneRef.modify fun l =>
       { l with buffer := ByteArray.empty, bufferOffset := 0 }
     pure (.ok ())
   else
@@ -1443,11 +1392,11 @@ private def processBufferFrames (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sha
         if remaining == offset then
           pure (.ok ())
         else if remaining >= buffer.size then do
-          pinnedIO <| laneRef.modify fun l =>
+          pinnedLift <| laneRef.modify fun l =>
             { l with buffer := ByteArray.empty, bufferOffset := 0 }
           pure (.ok ())
         else do
-          pinnedIO <| laneRef.modify fun l =>
+          pinnedLift <| laneRef.modify fun l =>
             { l with buffer := buffer, bufferOffset := remaining }
           pure (.ok ())
 
@@ -1493,49 +1442,61 @@ private def computeWaitBound (ctrl : TransportLeanin.Controls) (lane : LaneState
 private partial def waitRead (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error (Option ByteArray)) := do
-  let bound ← pinnedIO do
-    let lane ← laneRef.get
-    computeWaitBound ctrl lane
+  let lane ← pinnedLift laneRef.get
+  let bound ← pinnedIO (computeWaitBound ctrl lane)
   match bound with
   | .failure error => pure (.error error)
   | .skip => do
-      pinnedIO (shared.state.atomically do
+      pinnedLift (shared.state.atomically do
         let st ← get
         set { st with drainExpired := true })
       pure (.ok none)
   | .block deadline =>
-      let armed ← pinnedIO do
+      let laneTask? ← pinnedLift do
+        pure (← laneRef.get).readStopTask?
+      let stopTask ← pinnedLift do
+        match laneTask? with
+        | some task =>
+            let reusable ← stopTaskReusable task
+            if reusable then pure task else newStopTask
+        | none => newStopTask
+      let armed ← pinnedLift (α := Option (LeanIn.Task.Task Unit)) do
         shared.state.atomically do
           let st ← get
           if st.wakePending then
             set { st with wakePending := false }
             pure (none)
           else
-            let cell ← LeanIn.Task.Join.new (α := Unit)
-            let token ← LeanIn.Task.Cancel.new
-            set { st with readStop? := some token }
-            pure (some (LeanIn.Task.Task.mk cell token))
+            set { st with readStop? := some stopTask.token }
+            pure (some stopTask)
       match armed with
-      | none => pure (.ok none)
+      | none =>
+          pinnedLift (laneRef.modify fun l => { l with readStopTask? := some stopTask })
+          pure (.ok none)
       | some stopTask => do
+          pinnedLift do
+            laneRef.modify fun l => { l with readStopTask? := none }
           let result ← pinnedRecvWith? pc ctrl.clock
             { size := 65536, deadline := deadline, stop := some stopTask }
-          pinnedIO do
+          pinnedLift do
             shared.state.atomically do
               let st ← get
               set { st with readStop? := none }
+          let reusable ← pinnedLift (stopTaskReusable stopTask)
+          if reusable then
+            pinnedLift (laneRef.modify fun l => { l with readStopTask? := some stopTask })
           match result with
           | .ok (some (some bytes)) => pure (.ok (some bytes))
           | .ok (some none) =>
               pure (.error (.connectionLost "the HTTP/2 peer closed the connection"))
           | .ok none => do
               -- A read deadline or drain read bound expired.
-              let lane ← pinnedIO laneRef.get
+              let lane ← pinnedLift laneRef.get
               let now ← pinnedIO ctrl.clock.now
               match lane.drainDeadlineAt with
               | some inst =>
                   if now >= inst then
-                    pinnedIO do
+                    pinnedLift do
                       shared.state.atomically do
                         let st ← get
                         set { st with drainExpired := true }
@@ -1550,7 +1511,7 @@ private partial def waitRead (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
           | .error .closed =>
               pure (.error (.connectionLost "the HTTP/2 connection closed"))
           | .error .deadline => do
-              let lane ← pinnedIO laneRef.get
+              let lane ← pinnedLift laneRef.get
               let now ← pinnedIO ctrl.clock.now
               match lane.drainDeadlineAt with
               | some inst =>
@@ -1686,13 +1647,13 @@ private def handshake (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
 
 private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) : Pinned (Except Error Unit) := do
-  let already ← pinnedIO do
+  let already ← pinnedLift do
     let lane ← laneRef.get
     pure lane.closing
   if already then
     pure (.ok ())
   else do
-    pinnedIO (laneRef.modify fun l => { l with closing := true })
+    pinnedLift (laneRef.modify fun l => { l with closing := true })
     -- Reject pending opens and queued submissions; active admitted streams drain to completion.
     pinnedIO do
       let st ← shared.state.atomically do
@@ -1735,11 +1696,11 @@ private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Share
 private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error Unit) := do
-  let (opens, commands, closeReq, drainExp) ← pinnedIO (takeLaneInputs shared)
+  let (opens, commands, closeReq, drainExp) ← pinnedLift (takeLaneInputs shared)
   -- Close request handling.
   let closeOutcome ←
     if closeReq then
-      let already ← pinnedIO do let lane ← laneRef.get; pure lane.closing
+      let already ← pinnedLift do let lane ← laneRef.get; pure lane.closing
       if !already then
         handleCloseInLane pc shared ctrl laneRef
       else pure (.ok ())
@@ -1772,10 +1733,10 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
             cancelDrainTimer laneRef
             pure (.error error)
         | .ok () => do
-            let lane ← pinnedIO laneRef.get
+            let lane ← pinnedLift laneRef.get
             if lane.closing || lane.draining then
               -- Refresh the expired flag from shared state.
-              let expired ← pinnedIO do
+              let expired ← pinnedLift do
                 shared.state.atomically do
                   let st ← get
                   pure (st.drainExpired || drainExp)
@@ -1795,7 +1756,7 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                     pure (.error error)
                 | .ok none => laneLoopWork pc shared ctrl laneRef
                 | .ok (some bytes) => do
-                    pinnedIO (laneRef.modify fun l => appendLaneBuffer l bytes)
+                    pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
                     laneLoopWork pc shared ctrl laneRef
             else
               let readOutcome ← waitRead pc shared ctrl laneRef
@@ -1806,7 +1767,7 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                   pure (.error error)
               | .ok none => laneLoopWork pc shared ctrl laneRef
               | .ok (some bytes) => do
-                  pinnedIO (laneRef.modify fun l => appendLaneBuffer l bytes)
+                  pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
                   laneLoopWork pc shared ctrl laneRef
 
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
@@ -1814,7 +1775,7 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
     Pinned (Except Error Unit) := do
   let firstErr : Option Error ←
     if first then
-      let deferred ← pinnedIO (takeDeferredOpens shared)
+      let deferred ← pinnedLift (takeDeferredOpens shared)
       match ← processOpensAt pc shared laneRef deferred 0 with
       | .error error => pure (some error)
       | .ok () => pure none
@@ -1923,7 +1884,7 @@ private def finishClose (shared : H2Shared) (error? : Option Error) : IO Unit :=
     set { st with handles := handles, freeSlots := free }
 
 private def managerWait (shared : H2Shared) : Pinned Unit := do
-  let cell? ← pinnedIO do
+  let cell? ← pinnedLift do
     shared.state.atomically do
       let st ← get
       if st.managerPending || !st.newOpens.isEmpty || !st.deferredOpens.isEmpty ||
@@ -1955,7 +1916,7 @@ private def timeoutMillis (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
 private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (shared : H2Shared) : Pinned Unit := do
   -- Close with no active episode is handled here.
-  let closeNow ← pinnedIO do
+  let closeNow ← pinnedLift do
     shared.state.atomically do
       let st ← get
       pure (st.closeRequested && !st.closed)
@@ -1966,12 +1927,12 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       finishClose shared none
     pure ()
   else do
-    let closed ← pinnedIO do
+    let closed ← pinnedLift do
       shared.state.atomically do pure (← get).closed
     if closed then
       pure ()
     else do
-      let hasWork ← pinnedIO do
+      let hasWork ← pinnedLift do
         shared.state.atomically do
           let st ← get
           if st.commands.isEmpty then
@@ -2014,7 +1975,7 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                 | address :: rest =>
                     remaining := rest
                     attempted := true
-                    pinnedIO do
+                    pinnedLift do
                       shared.state.atomically do
                         let st ← get
                         set { st with
@@ -2029,9 +1990,9 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                       LeanIn.Runtime.connectPinned (α := Unit) e address.address
                         shared.connectTimeoutMs body
                     let outcome ← pinnedAsync (Internal.runPinnedOn e shared.worker program)
-                    let epEstablished ← pinnedIO do
+                    let epEstablished ← pinnedLift do
                       shared.state.atomically do pure (← get).episodeEstablished
-                    let epError? ← pinnedIO do
+                    let epError? ← pinnedLift do
                       shared.state.atomically do pure (← get).episodeError?
                     match outcome with
                     | .error failure =>
@@ -2054,7 +2015,7 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                           established := true
                           stop := true
               -- Re-check whether a close arrived during connect.
-              let closeReq ← pinnedIO do
+              let closeReq ← pinnedLift do
                 shared.state.atomically do
                   let st ← get
                   pure (st.closeRequested && !st.closed)
@@ -2066,7 +2027,7 @@ private partial def managerLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
                 pure ()
               else if !established then do
                 -- Connect or handshake failed: fail waiting opens with the typed failed-open error.
-                let error ← pinnedIO do
+                let error ← pinnedLift do
                   shared.state.atomically do
                     let st ← get
                     pure (st.episodeError?.getD (lastError.getD

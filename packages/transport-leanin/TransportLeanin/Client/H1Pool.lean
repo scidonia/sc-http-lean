@@ -46,6 +46,15 @@ private structure SlotState where
   busy : Bool := false
   stop? : Option (LeanIn.Task.Task Unit) := none
 
+/-- Reuse an existing slot's stop task when its cancellation token is unset and its join cell is
+unresolved; otherwise mint a fresh one. -/
+private def reuseOrNewStop (slot : SlotState) : IO (LeanIn.Task.Task Unit) :=
+  match slot.stop? with
+  | some task => do
+      let reusable ← stopTaskReusable task
+      if reusable then pure task else newStopTask
+  | none => newStopTask
+
 private structure Waiter where
   cancel : LeanIn.Task.Cancel
   latch : Latch Lease
@@ -155,7 +164,7 @@ private def recordCloseError (shared : PoolShared) (err : Option Error) : IO Uni
     | _, _ => pure ()
 
 private def forceCloseCommand (shared : PoolShared) : LeanIn.Runtime.Pinned Unit := do
-  let stops ← pinnedIO (α := Array (LeanIn.Task.Task Unit))
+  let stops ← pinnedLift (α := Array (LeanIn.Task.Task Unit))
     (shared.state.atomically do
       let st ← get
       if st.closed || !st.closing then
@@ -325,10 +334,10 @@ private def installWake (shared : PoolShared) : IO (Option (LeanIn.Task.Join Uni
 partial def H1Pool.actorLoop (pool : H1Pool) : LeanIn.Runtime.Pinned Unit := do
   let shared := pool.shared
   let finishCommand : LeanIn.Runtime.Pinned Unit := do
-    let ready ← pinnedIO (clearActorBusyAndTakeWaiters shared)
+    let ready ← pinnedLift (clearActorBusyAndTakeWaiters shared)
     pinnedIO (resolveReadyCloseWaiters shared ready)
     pinnedIO (armDrainTimerIfNeeded shared)
-  match ← pinnedIO (takeNext shared) with
+  match ← pinnedLift (takeNext shared) with
   | some cmd =>
       let body : LeanIn.Runtime.Pinned Unit := do
         cmd
@@ -339,7 +348,7 @@ partial def H1Pool.actorLoop (pool : H1Pool) : LeanIn.Runtime.Pinned Unit := do
           throw error)
       H1Pool.actorLoop pool
   | none =>
-      match ← pinnedIO (installWake shared) with
+      match ← pinnedLift (installWake shared) with
       | none => H1Pool.actorLoop pool
       | some cell =>
           pinnedAsync (awaitJoin cell)
@@ -425,7 +434,7 @@ private inductive ServiceDecision where
   | openFor (waiter : Waiter) (stop : LeanIn.Task.Task Unit)
 
 private partial def serviceWaiters (shared : PoolShared) : LeanIn.Runtime.Pinned Unit := do
-  let decision ← pinnedIO (α := ServiceDecision) (shared.state.atomically do
+  let decision ← pinnedLift (α := ServiceDecision) (shared.state.atomically do
     let st ← get
     let waiters ← liveWaiters st.waiters
     if st.closed || st.closing then
@@ -444,7 +453,7 @@ private partial def serviceWaiters (shared : PoolShared) : LeanIn.Runtime.Pinned
       | some (idx, slot) =>
           match waiters.pop? with
           | some (waiter, rest) =>
-              let stop ← newStopTask
+              let stop ← reuseOrNewStop slot
               let updated := { slot with busy := true, stop? := some stop }
               set { st with
                 slots := st.slots.modify idx (fun _ => updated)
@@ -488,7 +497,7 @@ private inductive AcquireDecision where
 
 private def acquireCommand (shared : PoolShared) (cancel : LeanIn.Task.Cancel)
     (latch : Latch Lease) : LeanIn.Runtime.Pinned Unit := do
-  let decision ← pinnedIO (α := AcquireDecision) (shared.state.atomically do
+  let decision ← pinnedLift (α := AcquireDecision) (shared.state.atomically do
     let st0 ← get
     let waiters ← liveWaiters st0.waiters
     let st := { st0 with waiters := waiters }
@@ -499,7 +508,7 @@ private def acquireCommand (shared : PoolShared) (cancel : LeanIn.Task.Cancel)
     else
       match findIdleSlot st.slots with
       | some (idx, slot) =>
-          let stop ← newStopTask
+          let stop ← reuseOrNewStop slot
           let updated := { slot with busy := true, stop? := some stop }
           set { st with slots := st.slots.modify idx (fun _ => updated) }
           pure (AcquireDecision.assign (leaseOf shared slot stop))
@@ -536,7 +545,7 @@ private inductive ReleaseDecision where
 
 private def releaseCommand (shared : PoolShared) (slotId : Nat) (keep : Bool)
     (latch : Latch Unit) : LeanIn.Runtime.Pinned Unit := do
-  let outcome ← pinnedIO (α := ReleaseDecision) (shared.state.atomically do
+  let outcome ← pinnedLift (α := ReleaseDecision) (shared.state.atomically do
     let st0 ← get
     let waiters ← liveWaiters st0.waiters
     let st := { st0 with waiters := waiters }
@@ -548,14 +557,14 @@ private def releaseCommand (shared : PoolShared) (slotId : Nat) (keep : Bool)
         if keep && !st.closing && !st.closed then
           match waiters.pop? with
           | some (waiter, rest) =>
-              let stop ← newStopTask
+              let stop ← reuseOrNewStop slot
               let updated := { slot with busy := true, stop? := some stop }
               set { st with
                 slots := st.slots.modify idx (fun _ => updated)
                 waiters := rest }
               pure (ReleaseDecision.assign waiter (leaseOf shared slot stop))
           | none =>
-              let updated := { slot with busy := false, stop? := none }
+              let updated := { slot with busy := false }
               set { st with slots := st.slots.modify idx (fun _ => updated) }
               pure ReleaseDecision.ignore
         else
@@ -580,11 +589,11 @@ private def releaseCommand (shared : PoolShared) (slotId : Nat) (keep : Bool)
       match conn? with
       | some conn =>
           let err? ← closeConnection shared conn
-          pinnedIO (recordCloseError shared err?)
+          pinnedLift (recordCloseError shared err?)
       | none => pure ()
       pinnedIO (Latch.resolve latch shared.push (.ok ()))
       pinnedIO (resolveCloseWaiters shared closeWaiters)
-      let (closing, closed) ← pinnedIO (shared.state.atomically do
+      let (closing, closed) ← pinnedLift (shared.state.atomically do
         let st ← get
         pure (st.closing, st.closed))
       if closed then pinnedIO (cancelDrainTimer shared)
@@ -608,7 +617,7 @@ private inductive CloseDecision where
 
 private def closeCommand (shared : PoolShared) (latch : Latch (Option Error)) :
     LeanIn.Runtime.Pinned Unit := do
-  let decision ← pinnedIO (α := CloseDecision) (shared.state.atomically do
+  let decision ← pinnedLift (α := CloseDecision) (shared.state.atomically do
     let st ← get
     if st.closed then
       if st.closeWaiters.isEmpty then
@@ -651,13 +660,13 @@ private def closeCommand (shared : PoolShared) (latch : Latch (Option Error)) :
       pinnedIO (resolveWaiters shared pending .closing)
       for slot in idle.toList do
         let err? ← closeConnection shared slot.conn
-        pinnedIO (recordCloseError shared err?)
+        pinnedLift (recordCloseError shared err?)
   | .waiting idle pending =>
       pinnedIO (resolveWaiters shared pending .closing)
       for slot in idle.toList do
         let err? ← closeConnection shared slot.conn
-        pinnedIO (recordCloseError shared err?)
-      let ready ← pinnedIO (clearClosePreparingAndTakeWaiters shared)
+        pinnedLift (recordCloseError shared err?)
+      let ready ← pinnedLift (clearClosePreparingAndTakeWaiters shared)
       pinnedIO (resolveReadyCloseWaiters shared ready)
       pinnedIO (armDrainTimerIfNeeded shared)
 
@@ -720,7 +729,7 @@ def H1Pool.acquire (pool : H1Pool) :
     else
       match findIdleSlot st.slots with
       | some (idx, slot) =>
-          let stop ← newStopTask
+          let stop ← reuseOrNewStop slot
           let updated := { slot with busy := true, stop? := some stop }
           set { st with slots := st.slots.modify idx (fun _ => updated) }
           pure (AcquireFast.assign (leaseOf shared slot stop))
@@ -769,18 +778,18 @@ def H1Pool.release (pool : H1Pool) (lease : Lease) (keep : Bool) :
               let waiters ← liveWaiters st0.waiters
               match waiters.pop? with
               | some (waiter, rest) =>
-                  let newStop ← newStopTask
+                  let newStop ← reuseOrNewStop slot
                   let updated := { slot with busy := true, stop? := some newStop }
                   set { st0 with
                     slots := st0.slots.modify idx (fun _ => updated)
                     waiters := rest }
                   pure (some (ReleaseFast.assign waiter (leaseOf shared slot newStop)))
               | none =>
-                  let updated := { slot with busy := false, stop? := none }
+                  let updated := { slot with busy := false }
                   set { st0 with
                     slots := st0.slots.modify idx (fun _ => updated)
                     waiters := waiters }
-                  pure (some ReleaseFast.done))
+                  pure (some (ReleaseFast.done)))
     else
       pure none
   match fast? with

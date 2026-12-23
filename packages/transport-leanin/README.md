@@ -358,7 +358,9 @@ no-`lake_exe` verification suite `check/ClientVerificationContract.lean` and the
 contract `check/ClientStreamingContract.lean` (with the pure streaming vocabulary contract
 `tests/client/StreamContract.lean` at the repository root); the client
 facade benchmark is `bench/contracts/client-facade-bench.sh`. All are described under
-Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`.
+Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`. Paired client
+runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks are recorded in
+`check/ClientRuntimeOverheadEvidence.md`.
 
 ## Requirements
 
@@ -419,7 +421,8 @@ lossless-cancelable receive promise. Retained #298 residuals are stop registrati
 scheduling `pinnedTaken`, mailbox basemutex/pthread costs, the metered executor `fireMetered` lock,
 and remaining owner-read fast-path costs. The package's WebSocket and carrier reads go through
 `LeanIn.Net.Tcp.PinnedClient.recv?`/`Tcp.recv?`, outside the five `PinnedConn` surfaces and
-unchanged at `v0.29.2`; no production source adaptation is needed and no HTTP feature is adopted.
+unchanged at `v0.29.2`; the client runtime later adopts the v0.29.3+ `PinnedConn` receive and
+`Pinned.liftIO` fast paths as recorded below, and no HTTP feature or route is adopted.
 
 The `v0.29.3` patch release from `v0.29.2` carries #300: a no-controls owner-lane eager
 receive/settlement fast path on the direct `PinnedConn.recvOnDeliverRoute`, `recv?`,
@@ -441,11 +444,11 @@ mailbox/`Task.Join`/`Drain`, native `sub_lock` (+2 `uv_mutex_lock`/read), owner-
 admission/direct-gate atomics, per-entry atomic spin bit, `np_ticket_next`, foreign withdrawal
 context-registry lock, generic `Pinned.placeOn`/`route.run` wrapper floors and the metered
 executor `fireMetered` lock; no lossless-cancelable receive promise and no general weak-memory
-proof are claimed. The package's carried `PinnedConn.recvWith?` routes (HTTP/2 client connection
-and outbound reader machines) gain the eager path without source change when route controls are
-the default empty controls; deadline- or stop-controlled routes use the typed fallback. Carried
-v0.29.2 fixes are unchanged; no production source adaptation is needed and no HTTP feature is
-adopted.
+proof are claimed. The HTTP/2 outbound reader machine remains on `PinnedConn.recvWith?`, gaining
+the eager path when route controls are the default empty controls, with deadline- or
+stop-controlled routes using the typed fallback; the HTTP/2 client connection read path now uses
+`PinnedConn.recvWithPinned` with per-lane read-stop reuse. Carried v0.29.2 fixes are unchanged;
+no HTTP feature is adopted.
 
 The `v0.30.0` release from `v0.29.3` carries #303, #304, #305 and #298, with carried v0.29.3
 #300 unchanged. #303 adds owner-lane non-blocking readiness and select: `PinnedConn.readEvent`
@@ -471,9 +474,15 @@ cooperative cancellation remains a later general candidate; #309/#310/#312/#313 
 no separate LeanIn work requested; the carried #300 eager no-controls receive/settlement
 fast path and its documented fallback and retained costs are unchanged. Existing
 `PinnedConn.shutdown` call sites in `Client/H2Connection.lean` record the sticky
-`writeShutdown` flag on success without source change, and no new API has a downstream
-production call site. No production source adaptation is needed and no HTTP route or
-feature is adopted; the standard full gate, focused contracts, upstream v0.30.0
+`writeShutdown` flag on success without source change. The client runtime adopts
+`Pinned.liftIO` (internal `pinnedLift` in `Client/Runtime.lean`) for short owner-lane state
+operations and `PinnedConn.recvWithPinned` for HTTP/2 connection reads, with per-call
+owner-check/pool-resolution caching and reusable H1/H2 stop tasks; paired client profile/timing
+rows, per-request counts and remaining LeanIn #302 asks (general zero-allocation `Pinned.liftIO`,
+direct owner-lane client I/O without per-op Join/Cancel/ticket/route/stop machinery, cheaper
+OwnerToken/mark_mt) are recorded in
+`packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`; no HTTP route or feature is
+adopted. The standard full gate, focused contracts, upstream v0.30.0
 readiness/streaming/queue/ownership contracts, and #217 probes are recorded in
 `docs/PERFORMANCE.md` under **Recorded LeanIn v0.30.0 pin adoption and runtime
 verification**.

@@ -196,11 +196,15 @@ def run (s : Standalone) (request : Request) :
       else
         match checkRequestDestination impl.config request with
         | .error err => pure (.error (.transport err))
-        | .ok _ =>
+        | .ok actualOrigin =>
             let settings := standalonePolicy impl.config
+            let initialUrl := request.url
             let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
               fun req limit =>
-                match checkRequestDestination impl.config req with
+                let destination :=
+                  if req.url == initialUrl then .ok actualOrigin
+                  else checkRequestDestination impl.config req
+                match destination with
                 | .error err => pure (.error err)
                 | .ok _ =>
                     Internal.Backend.runBuffered impl.binding impl.backend impl.controls
@@ -227,14 +231,18 @@ def openStream (s : Standalone) (request : Request)
       else
         match checkRequestDestination impl.config request with
         | .error err => pure (.error (.stream (.transport err)))
-        | .ok _ =>
+        | .ok actualOrigin =>
             let settings := standalonePolicy impl.config
+            let initialUrl := request.url
             let openRaw : Request → Http.Session.StreamKind → Nat →
                 LeanIn.Task.Async
                   (Except (Http.Session.StreamPolicyFailure Error)
                     Internal.RawHandleBackend) :=
               fun req kind limit =>
-                match checkRequestDestination impl.config req with
+                let destination :=
+                  if req.url == initialUrl then .ok actualOrigin
+                  else checkRequestDestination impl.config req
+                match destination with
                 | .error err => pure (.error (.stream (.transport err)))
                 | .ok _ =>
                     Internal.Backend.openStreamRaw impl.binding impl.backend impl.controls
