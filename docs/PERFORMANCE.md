@@ -9801,8 +9801,9 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
 This section records the canonical v0.27.0 matched-thread reference instance on collector commit
 `834f2e3` (LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, `sc_tls`
 `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`). The documentation-only commits
-`b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final documentation commit do not
-change code or bench binaries.
+`b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, `c997329`, `58f3505`, and all subsequent
+documentation-only commits through the final documentation commit do not change code or bench
+binaries.
 The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned;
 raw outputs stay external and untracked, and raw logs also include earlier `attempt1` and `sc_tls`
 miss attempts that are not used below. All values are recorded, never asserted.
@@ -10344,8 +10345,9 @@ ceiling rows are reference-only raw TCP echo controls, not server route rows.
 ### Final local verification bytes and limits
 
 Measured code state is collector commit `834f2e3` with LeanIn `v0.34.0` and `sc_tls` `v0.8.0`;
-documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final
-documentation commit do not change code or bench binaries. The final-documentation-byte local
+documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, `c997329`,
+`58f3505`, and all subsequent documentation-only commits through the final documentation commit
+do not change code or bench binaries. The final-documentation-byte local
 verification recorded on these documentation bytes on collector `834f2e3` is:
 
 - Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and

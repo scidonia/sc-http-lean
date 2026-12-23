@@ -883,8 +883,9 @@ attribution.
 This section records the canonical v0.27.0 reference-instance H1 verification on collector commit
 `834f2e3` with LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and `sc_tls`
 `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`; documentation-only commits
-`b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final documentation commit do not
-change the bench binaries. Earlier
+`b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, `c997329`, `58f3505`, and all subsequent
+documentation-only commits through the final documentation commit do not change the bench
+binaries. Earlier
 sections, including their historical reference-instance-pending wording, remain preserved as recorded.
 
 Host: leased spot `c4-highcpu-8`, 8 vCPU / 16 GB cloud shape (`ram_total_mb=15992`), `europe-west9-a`,

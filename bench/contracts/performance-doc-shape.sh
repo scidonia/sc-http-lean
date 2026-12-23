@@ -13001,7 +13001,7 @@ v027_ref_needles() {
 code-state@@@collector commit `834f2e3`
 leanin-pin@@@LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
 sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
-docs-commits@@@documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, and the final documentation commit do not change code or bench binaries
+docs-commits@@@documentation-only commits `b541ddd`, `44c5d6a`, `f86739c`, `8d162f4`, `7164a64`, `c997329`, `58f3505`, and all subsequent documentation-only commits through the final documentation commit do not change code or bench binaries
 deleted-instance@@@The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned
 raw-external@@@raw outputs stay external and untracked
 host@@@leased spot `c4-highcpu-8` with 8 vCPU / 16 GB cloud shape (`ram_total_mb=15992`) in `europe-west9-a`
