@@ -1305,6 +1305,1433 @@ def runPx4 (workload : TokenWorkload) : IO Bool := do
     ok := cellOk && ok
   pure ok
 
+/-! ## Slice 2 shared observations -/
+
+def originPeerCloses (peer : OriginPeer) : IO Nat :=
+  match peer with
+  | .h1 p => p.closesCount
+  | .h2 p => p.closesCount
+
+def originPeerBodies (peer : OriginPeer) : IO (Array OriginBodyPiece) :=
+  match peer with
+  | .h1 p => p.bodiesSnapshot
+  | .h2 p => p.bodiesSnapshot
+
+def describeOriginFailure : OriginFailure → String
+  | .reset code => s!"reset({code})"
+  | .closeConnection => "closeConnection"
+  | .goAway code last? => s!"goAway({code},{reprStr last?})"
+  | .withhold => "withhold"
+
+partial def collectAllEvents (client : ClientKind) (acc : Array DownstreamEvent) :
+    LeanIn.Task.EAsync IO.Error (Array DownstreamEvent) := do
+  match ← client.nextEvent with
+  | none => pure acc
+  | some event => collectAllEvents client (acc.push event)
+
+def readAllEvents (client : ClientKind) :
+    LeanIn.Task.EAsync IO.Error (Array DownstreamEvent) :=
+  collectAllEvents client #[]
+
+partial def collectUntilTerminated (client : ClientKind) :
+    LeanIn.Task.EAsync IO.Error (Array DownstreamEvent × Option String) := do
+  let rec go (acc : Array DownstreamEvent) :
+      LeanIn.Task.EAsync IO.Error (Array DownstreamEvent × Option String) := do
+    let outcome : Except IO.Error (Option DownstreamEvent) ←
+      try pure (.ok (← client.nextEvent)) catch error => pure (.error error)
+    match outcome with
+    | .error error => pure (acc, some (toString error))
+    | .ok none => pure (acc, none)
+    | .ok (some event) =>
+        match event with
+        | .end => pure (acc.push event, none)
+        | _ => go (acc.push event)
+  go #[]
+
+def finiteHeadStatus (events : Array DownstreamEvent) : Option Nat :=
+  match events.toList with
+  | (.head head) :: _ => some head.statusCode
+  | _ => none
+
+def lastEvent? (events : Array DownstreamEvent) : Option DownstreamEvent :=
+  if events.size == 0 then none else some events[events.size - 1]!
+
+def isEndEvent : Option DownstreamEvent → Bool
+  | some .end => true
+  | _ => false
+
+def checkFiniteStatusEvents (tag : String) (events : Array DownstreamEvent)
+    (expectedStatus : Nat) : IO Bool := do
+  let okHead ← checkEq s!"{tag}: finite head status"
+    (some expectedStatus) (finiteHeadStatus events)
+  let okNoTrailers ← checkTrue s!"{tag}: finite response has no trailers"
+    (events.toList.all fun event =>
+      match event with
+      | .trailers _ => false
+      | _ => true)
+  let okEnd ← checkTrue s!"{tag}: finite response ends"
+    (isEndEvent (lastEvent? events))
+  let bodyText := bytesToText (concatData events)
+  let okNoTokens ← checkTrue s!"{tag}: finite response carries no workload token bytes"
+    ((bodyText.splitOn "event: token").length == 1)
+  pure (okHead && okNoTrailers && okEnd && okNoTokens)
+
+partial def advanceHarnessFuel (server : ProxyServer) (deadline fuel : Nat) : IO Bool := do
+  let now ← server.clockNow
+  if now >= deadline then pure true
+  else if fuel == 0 then pure false
+  else do
+    let _ ← server.advanceClock
+    advanceHarnessFuel server deadline (fuel - 1)
+
+def advanceHarnessPast (server : ProxyServer) (deadline : Nat) : IO Bool :=
+  advanceHarnessFuel server deadline 100000
+
+partial def awaitOriginRequestCount (peer : OriginPeer) (count : Nat) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let requests ← ProxyPeers.ioAsync (originPeerRequests peer)
+  if requests.size >= count then pure ()
+  else awaitOriginRequestCount peer count
+
+partial def awaitOriginCancelPropagation (peer : OriginPeer)
+    (upstream : UpstreamProtocol) : LeanIn.Task.EAsync IO.Error Unit := do
+  match upstream with
+  | .h1 =>
+      let closes ← ProxyPeers.ioAsync (originPeerCloses peer)
+      if closes >= 1 then pure ()
+      else awaitOriginCancelPropagation peer upstream
+  | .h2 =>
+      let frames ← ProxyPeers.ioAsync (originPeerFrames peer)
+      if frames.any (fun frame =>
+          frame.direction == "client" && frame.kind == "RST_STREAM") then
+        pure ()
+      else awaitOriginCancelPropagation peer upstream
+
+def h2ClientStreamForPath (frames : Array OriginFrame) (path : String) :
+    Option UInt32 :=
+  match frames.find? (fun frame =>
+      frame.direction == "client" && frame.kind == "HEADERS"
+        && frame.path? == some path) with
+  | some frame => some frame.streamId
+  | none => none
+
+def originServerEndingFrames (frames : Array OriginFrame) (streamId : UInt32) :
+    Array OriginFrame :=
+  frames.filter fun frame =>
+    frame.direction == "server" && frame.streamId == streamId && frame.endStream
+
+def originServerFailureFrames (frames : Array OriginFrame) (kind : String)
+    (streamId? : Option UInt32 := none) : Array OriginFrame :=
+  frames.filter fun frame =>
+    frame.direction == "server" && frame.kind == kind
+      && match streamId? with
+         | some streamId => frame.streamId == streamId
+         | none => true
+
+def expectedCancelScript (workload : TokenWorkload) (gates : Array Latch) : OriginScript :=
+  { status := workload.status, reason := "OK", headers := workload.headers,
+    trailers := workload.trailers,
+    tokens := workload.tokens.mapIdx fun index token =>
+      { bytes := token.sse.toUTF8,
+        gate := if index == 0 then none else gates[index - 1]? } }
+
+def checkControlStream (tag : String) (downstream : DownstreamProtocol)
+    (events : Array DownstreamEvent) (workload : TokenWorkload) : IO Bool := do
+  let headEvent? : Option DownstreamEvent :=
+    if events.size == 0 then none else some events[0]!
+  let okHead ← checkHeadEvent s!"{tag} control" downstream headEvent? 200
+    (expectedMajor downstream) workload.headers
+  let rest := events.extract 1 events.size
+  let okBody ← checkBytes s!"{tag} control: body bytes exact"
+    (expectedBody workload.tokens) (concatData rest)
+  let okTail ← checkEventTail s!"{tag} control" rest workload.trailers
+  pure (okHead && okBody && okTail)
+
+/-! ## Post-head upstream failure exact outcomes -/
+
+def expectedPostHeadDetail (upstream : UpstreamProtocol) (failure : OriginFailure) : String :=
+  let clientError : TransportLeanin.Client.Error :=
+    match upstream, failure with
+    | .h1, .reset _ =>
+        TransportLeanin.Client.Error.transport
+          (TransportLeanin.Error.protocolFailed (Http.Engine.Failure.wire Http.Wire.WireError.chunkIncomplete))
+    | .h1, .closeConnection =>
+        TransportLeanin.Client.Error.transport
+          (TransportLeanin.Error.protocolFailed (Http.Engine.Failure.wire Http.Wire.WireError.chunkIncomplete))
+    | .h1, .goAway _ _ =>
+        TransportLeanin.Client.Error.transport
+          (TransportLeanin.Error.protocolFailed (Http.Engine.Failure.wire Http.Wire.WireError.chunkIncomplete))
+    | .h1, .withhold =>
+        TransportLeanin.Client.Error.transport
+          (TransportLeanin.Error.protocolFailed Http.Engine.Failure.deadlineExpired)
+    | .h2, .reset _ =>
+        TransportLeanin.Client.Error.transport
+          (TransportLeanin.Error.receiveFailed
+            "HTTP/2 protocol refusal: Http.H2.ProtocolError.reset 8")
+    | .h2, .closeConnection =>
+        TransportLeanin.Client.Error.connectionLost "the HTTP/2 peer closed the connection"
+    | .h2, .goAway _ _ =>
+        TransportLeanin.Client.Error.connectionLost "the HTTP/2 peer closed the connection"
+    | .h2, .withhold =>
+        TransportLeanin.Client.Error.connectionLost
+          "the HTTP/2 connection read reached its deadline"
+  reprStr (Http.Session.StreamPolicyFailure.stream
+    (Http.Session.StreamFailure.transport clientError))
+
+def expectedH2StreamFailureText (streamId : UInt32) (detail : String) : String :=
+  reprStr (HttpServerLeanin.H2Failure.stream streamId
+    (reprStr (Http.H2.Server.ServerError.invalidEvent detail)))
+
+def expectedH2ConnectionFailureText (detail : String) : String :=
+  reprStr (HttpServerLeanin.H2Failure.connection
+    (reprStr (Http.H2.Server.ServerError.invalidEvent detail)))
+
+def finishPostHeadFailure (tag : String) (downstream : DownstreamProtocol)
+    (upstream : UpstreamProtocol) (failure : OriginFailure)
+    (server : ProxyServer) (peer : OriginPeer)
+    (preTeardownFailures : Array String) (bodyOk : Bool) : IO Bool := do
+  let detail := expectedPostHeadDetail upstream failure
+  let streamId : UInt32 := 1
+  let streamFailureText := expectedH2StreamFailureText streamId detail
+  let connectionFailureText := expectedH2ConnectionFailureText detail
+  let expectedH2Pre := #[streamFailureText, connectionFailureText]
+  let expectedH2PostWithDisconnect := expectedH2Pre.push allowedH2DisconnectFailure
+  let stopError? ← stopServerSafe server
+  let peerStopError? ← stopOriginPeerSafe peer
+  let postFailures ← server.failureTexts
+  let originFailures ← originPeerFailures peer
+  let okPeerStop ← match peerStopError? with
+    | none => pass s!"{tag}: origin peer stop clean"
+    | some detail => fail s!"{tag}: origin peer stop clean" detail
+  let okOriginFail ← checkEq s!"{tag}: origin peer failure snapshot empty"
+    (#[] : Array String) originFailures
+  let okDownstream ← match downstream with
+    | .h1 => do
+        let okPre ← checkEq s!"{tag}: pre-teardown proxy server failure texts empty"
+          (#[] : Array String) preTeardownFailures
+        let expectedStop := s!"the proxy fixture server route failed: {detail}"
+        let okStop ← match stopError? with
+          | some actual => checkEq s!"{tag}: proxy server stop reports the exact P3 route failure" expectedStop actual
+          | none => fail s!"{tag}: proxy server stop reports the exact P3 route failure" "stop returned clean"
+        let okPost ← checkEq s!"{tag}: post-teardown proxy server failure texts equal the exact P3 route failure"
+          #[detail] postFailures
+        pure (okPre && okStop && okPost)
+    | .h2 => do
+        let okPre ← checkEq s!"{tag}: pre-teardown proxy server failure texts equal exact stream then connection failure literals"
+          expectedH2Pre preTeardownFailures
+        let okStop ← match stopError? with
+          | none => pass s!"{tag}: proxy server stop clean"
+          | some detail => fail s!"{tag}: proxy server stop clean" detail
+        let okPost ←
+          if postFailures == expectedH2Pre then
+            pass s!"{tag}: post-teardown failure texts equal exact stream then connection failure literals"
+          else if postFailures == expectedH2PostWithDisconnect then
+            pass s!"{tag}: post-teardown failure texts equal exact stream then connection failure literals plus the allowed disconnect record"
+          else
+            fail s!"{tag}: post-teardown failure texts equal exact stream then connection failure literals (optionally plus allowed disconnect)" s!"expected {reprStr expectedH2Pre} or {reprStr expectedH2PostWithDisconnect}, got {reprStr postFailures}"
+        pure (okPre && okStop && okPost)
+  pure (bodyOk && okPeerStop && okOriginFail && okDownstream)
+
+def px6FreshValidControl (workload : TokenWorkload) (cell : Cell)
+    (tag : String) : IO Bool := do
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer cell.upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"fresh server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error (Array DownstreamEvent × Array String) := do
+        let client ← openDownstream cell.downstream server.port "/control"
+        let events ← readAllEvents client
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← client.close catch _ => pure ())
+        pure (events, preFailures)
+      let result ← runClient action
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: fresh control interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okControl ← checkControlStream s!"{tag}: fresh-server valid control"
+              cell.downstream observation.1 workload
+            pure (okControl, observation.2)
+      finishScenario s!"{tag}: fresh-server valid control" cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+/-! ## PX5: downstream cancel and upstream early close -/
+
+structure Px5CancelObs where
+  headEvent : Option DownstreamEvent
+  token0Event : Option DownstreamEvent
+  sentAfterCancel : Array OriginTokenSent
+  originCloses : Nat
+  originFrames : Array OriginFrame
+  downstreamFrames : Array Http.H2.Codec.Frame
+  controlEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px5DownstreamCancelCell (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX5 [{cellLabel cell}] downstream cancel"
+  let g1 ← Latch.new
+  let g2 ← Latch.new
+  let g3 ← Latch.new
+  let gates : Array Latch := #[g1, g2, g3]
+  let cancelScript := expectedCancelScript workload gates
+  let controlScript := OriginScript.forWorkload workload #[]
+  let routes : Array OriginRoute := #[
+    { path := "/cancel", script := cancelScript },
+    { path := "/control", script := controlScript }]
+  let peer ← startOriginPeer cell.upstream controlScript routes
+  let connections := match cell.downstream with
+    | .h1 => some 2
+    | .h2 => some 1
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := connections }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px5CancelObs := do
+        let client ← openDownstream cell.downstream server.port "/cancel"
+        let headEvent ← client.nextEvent
+        let token0Event ← client.nextEvent
+        match client with
+        | .h1 h1 => H1Client.close h1
+        | .h2 h2 streamId =>
+            H2Client.rstStream h2 streamId 8
+            H2Client.pingBarrier h2
+        awaitOriginCancelPropagation peer cell.upstream
+        releaseGate gates 0
+        let sentAfterCancel ← ProxyPeers.ioAsync (originPeerSent peer)
+        let originFrames ← ProxyPeers.ioAsync (originPeerFrames peer)
+        let originCloses ← ProxyPeers.ioAsync (originPeerCloses peer)
+        let downstreamFrames ← match client with
+          | .h1 _ => pure #[]
+          | .h2 h2 _ => H2Client.framesSnapshot h2
+        let controlEvents ← match client with
+          | .h1 _ => do
+              let control ← H1Client.connect server.port
+              H1Client.sendGet control "/control"
+              let events ← readAllEvents (.h1 control)
+              (try let _ ← H1Client.close control catch _ => pure ())
+              pure events
+          | .h2 h2 _ => do
+              H2Client.sendRequest h2 3 "/control"
+              readAllEvents (.h2 h2 3)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try match client with
+          | .h1 h1 => H1Client.close h1
+          | .h2 h2 _ => H2Client.close h2
+         catch _ => pure ())
+        pure { headEvent := headEvent, token0Event := token0Event,
+               sentAfterCancel := sentAfterCancel, originCloses := originCloses,
+               originFrames := originFrames, downstreamFrames := downstreamFrames,
+               controlEvents := controlEvents, preFailures := preFailures }
+      let result ← runClient action
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := ← checkHeadEvent tag cell.downstream observation.headEvent
+              200 (expectedMajor cell.downstream) workload.headers
+            let okToken0 ← checkDataEvent s!"{tag}: token 0 delivered before cancel"
+              observation.token0Event workload.tokens[0]!.sse.toUTF8
+            ok := okToken0 && ok
+            let okSent ← checkEq s!"{tag}: origin sent only token 0 after cancel (token 1 gate released)"
+              ([0] : List Nat) (sentIndicesFor observation.sentAfterCancel "/cancel")
+            ok := okSent && ok
+            let okCancelSig ← match cell.upstream with
+              | .h1 => do
+                  checkTrue s!"{tag}: origin observed upstream connection close on cancel" (observation.originCloses >= 1)
+              | .h2 => do
+                  let cancelStream? := h2ClientStreamForPath observation.originFrames "/cancel"
+                  match cancelStream? with
+                    | some streamId => do
+                        let cancelRstCount := (observation.originFrames.filter fun frame =>
+                            frame.direction == "client" && frame.kind == "RST_STREAM"
+                              && frame.streamId == streamId).size
+                        let okClientRst ← checkTrue s!"{tag}: origin observed the fixture's RST_STREAM for the cancelled stream"
+                          (cancelRstCount >= 1)
+                        let okNoEnd ← checkEq s!"{tag}: origin sent no stream-ending frame after cancel"
+                          0 (originServerEndingFrames observation.originFrames streamId).size
+                        pure (okClientRst && okNoEnd)
+                    | none => do
+                        fail s!"{tag}: origin observed upstream RST_STREAM for the cancelled stream" "no HEADERS frame was recorded for /cancel"
+            ok := okCancelSig && ok
+            let okNoTerminal ← match cell.upstream with
+              | .h1 => do
+                  let terminalCount := (observation.originFrames.filter fun frame =>
+                    frame.direction == "server" && frame.kind == "TERMINAL").size
+                  checkEq s!"{tag}: origin sent no terminal chunk before or after cancel" 0 terminalCount
+              | .h2 => pure true
+            ok := okNoTerminal && ok
+            let okNoDownstreamEnd ← match cell.downstream with
+              | .h1 => pass s!"{tag}: HTTP/1.1 downstream cancelled by socket close"
+              | .h2 => do
+                  let endFrameCount := (endingFrames observation.downstreamFrames 1).size
+                  checkEq s!"{tag}: downstream received no trailers or end after cancel" 0 endFrameCount
+            ok := okNoDownstreamEnd && ok
+            let okControl ← checkControlStream s!"{tag} /control" cell.downstream
+              observation.controlEvents workload
+            ok := okControl && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+structure Px5AbortObs where
+  headEvent : Option DownstreamEvent
+  token0Event : Option DownstreamEvent
+  terminationEvents : Array DownstreamEvent
+  terminationError : Option String
+  originFrames : Array OriginFrame
+  originCloses : Nat
+  preFailures : Array String
+
+def px5UpstreamAbortCell (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX5 [{cellLabel cell}] upstream abort"
+  let failure : OriginFailure := match cell.upstream with
+    | .h1 => .closeConnection
+    | .h2 => .reset 8
+  let tokens := workload.tokens.map fun token =>
+    { bytes := token.sse.toUTF8, gate := none }
+  let earlyScript : OriginScript := {
+    status := workload.status, reason := "OK", headers := workload.headers,
+    trailers := workload.trailers, tokens := tokens,
+    failAfterTokens := some (1, failure) }
+  let peer ← startOriginPeer cell.upstream earlyScript
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px5AbortObs := do
+        let client ← openDownstream cell.downstream server.port "/early"
+        let headEvent ← client.nextEvent
+        let token0Event ← client.nextEvent
+        let (terminationEvents, terminationError) ← collectUntilTerminated client
+        let originFrames ← ProxyPeers.ioAsync (originPeerFrames peer)
+        let originCloses ← ProxyPeers.ioAsync (originPeerCloses peer)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← client.close catch _ => pure ())
+        pure { headEvent := headEvent, token0Event := token0Event,
+               terminationEvents := terminationEvents,
+               terminationError := terminationError,
+               originFrames := originFrames, originCloses := originCloses,
+               preFailures := preFailures }
+      let result ← runClient action
+      let teardownOk ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            let _ ← stopServerSafe server
+            let _ ← stopOriginPeerSafe peer
+            pure false
+        | .ok observation => do
+            let mut ok := ← checkHeadEvent tag cell.downstream observation.headEvent
+              200 (expectedMajor cell.downstream) workload.headers
+            let okToken0 ← checkDataEvent s!"{tag}: token 0 delivered before upstream abort"
+              observation.token0Event workload.tokens[0]!.sse.toUTF8
+            ok := okToken0 && ok
+            let okAborted ← checkTrue s!"{tag}: downstream stream aborted with an error"
+              observation.terminationError.isSome
+            ok := okAborted && ok
+            let okNoSynthetic ← checkTrue s!"{tag}: no synthetic trailers or clean end after upstream abort"
+              (observation.terminationEvents.toList.all fun event =>
+                match event with
+                | .trailers _ => false
+                | .end => false
+                | _ => true)
+            ok := okNoSynthetic && ok
+            let okNoMoreData ← checkBytes s!"{tag}: no extra token bytes after token 0"
+              ByteArray.empty (concatData observation.terminationEvents)
+            ok := okNoMoreData && ok
+            let okUpstreamSig ← match cell.upstream with
+              | .h1 => do
+                  checkTrue s!"{tag}: upstream peer closed the connection" (observation.originCloses >= 1)
+              | .h2 => do
+                  match h2ClientStreamForPath observation.originFrames "/early" with
+                    | some streamId => do
+                        checkTrue s!"{tag}: upstream peer sent RST_STREAM for the aborted stream" ((originServerFailureFrames observation.originFrames "RST_STREAM" (some streamId)).size >= 1)
+                    | none => do
+                        fail s!"{tag}: upstream peer sent RST_STREAM for the aborted stream" "no HEADERS frame was recorded for /early"
+            ok := okUpstreamSig && ok
+            finishPostHeadFailure tag cell.downstream cell.upstream failure
+              server peer observation.preFailures ok
+      let controlOk ← px6FreshValidControl workload cell tag
+      pure (teardownOk && controlOk)
+
+def runPx5 (workload : TokenWorkload) : IO Bool := do
+  let mut ok := true
+  for cell in allCells do
+    let cancelOk ← px5DownstreamCancelCell workload cell
+    let abortOk ← px5UpstreamAbortCell workload cell
+    ok := cancelOk && abortOk && ok
+  pure ok
+
+/-! ## PX6: upstream reset, close, timeout and GOAWAY mapping -/
+
+def firstRequestMatches (requests : Array OriginRequest) (method path : String) : Bool :=
+  match requests[0]? with
+  | some request => request.method == method && request.path == path
+  | none => false
+
+def checkFailureSignature (tag : String) (upstream : UpstreamProtocol)
+    (failure : OriginFailure) (frames : Array OriginFrame) (closes : Nat)
+    (clockReached : Bool := false) : IO Bool := do
+  match failure with
+  | .withhold => do
+      checkTrue s!"{tag}: harness clock reached the injected deadline" clockReached
+  | .reset _ => do
+      match upstream with
+      | .h2 => do
+          checkTrue s!"{tag}: upstream peer sent RST_STREAM for the reset"
+            ((originServerFailureFrames frames "RST_STREAM").size >= 1)
+      | .h1 => do
+          checkTrue s!"{tag}: upstream peer closed the connection on reset" (closes >= 1)
+  | .closeConnection => do
+      checkTrue s!"{tag}: upstream peer closed the connection" (closes >= 1)
+  | .goAway _ _ => do
+      match upstream with
+      | .h2 => do
+          checkTrue s!"{tag}: upstream peer sent GOAWAY"
+            ((originServerFailureFrames frames "GOAWAY").size >= 1)
+      | .h1 => do
+          checkTrue s!"{tag}: upstream peer closed the connection on GOAWAY-equivalent close"
+            (closes >= 1)
+
+structure Px6PreHeadObs where
+  events : Array DownstreamEvent
+  advanced : Bool
+  clockNow : Nat
+  preFailures : Array String
+
+def px6PreHeadFailure (workload : TokenWorkload) (cell : Cell)
+    (failure : OriginFailure) (deadline? : Option Nat := none) : IO Bool := do
+  let tag := s!"PX6 [{cellLabel cell}] pre-head {describeOriginFailure failure}"
+  let script : OriginScript :=
+    { OriginScript.forWorkload workload #[] with failBeforeHead := some failure }
+  let peer ← startOriginPeer cell.upstream script
+  let connectionCount := some 1
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := connectionCount
+        upstreamDeadlineAt := deadline? }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px6PreHeadObs := do
+        let client ← openDownstream cell.downstream server.port "/tokens"
+        let mut advanced := true
+        match deadline? with
+          | some deadline => do
+              awaitOriginRequestCount peer 1
+              let result ← ProxyPeers.ioAsync (advanceHarnessPast server deadline)
+              advanced := result
+          | none => pure ()
+        let events ← readAllEvents client
+        let clockNow ← ProxyPeers.ioAsync server.clockNow
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← client.close catch _ => pure ())
+        pure { events := events, advanced := advanced, clockNow := clockNow,
+               preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let originFrames ← originPeerFrames peer
+      let originCloses ← originPeerCloses peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := ← checkFiniteStatusEvents tag observation.events 502
+            let okAttempted ← checkTrue s!"{tag}: upstream request was attempted before the failure"
+              (firstRequestMatches originRequests "GET" "/tokens")
+            ok := okAttempted && ok
+            let clockReached := match deadline? with
+              | some deadline => observation.advanced && observation.clockNow >= deadline
+              | none => false
+            let okSig ← checkFailureSignature tag cell.upstream failure originFrames
+              originCloses clockReached
+            ok := okSig && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+structure Px6PostHeadObs where
+  headEvent : Option DownstreamEvent
+  token0Event : Option DownstreamEvent
+  terminationEvents : Array DownstreamEvent
+  terminationError : Option String
+  advanced : Bool
+  clockNow : Nat
+  preFailures : Array String
+
+def px6PostHeadFailure (workload : TokenWorkload) (cell : Cell)
+    (failure : OriginFailure) (deadline? : Option Nat := none) : IO Bool := do
+  let tag := s!"PX6 [{cellLabel cell}] post-head {describeOriginFailure failure}"
+  let tokens := workload.tokens.map fun token =>
+    { bytes := token.sse.toUTF8, gate := none }
+  let script : OriginScript := {
+    status := workload.status, reason := "OK", headers := workload.headers,
+    trailers := workload.trailers, tokens := tokens,
+    failAfterTokens := some (1, failure) }
+  let peer ← startOriginPeer cell.upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1
+        upstreamDeadlineAt := deadline? }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px6PostHeadObs := do
+        let client ← openDownstream cell.downstream server.port "/tokens"
+        let headEvent ← client.nextEvent
+        let token0Event ← client.nextEvent
+        let mut advanced := true
+        match deadline? with
+          | some deadline => do
+              awaitOriginSentIndices peer "/tokens" [0]
+              let result ← ProxyPeers.ioAsync (advanceHarnessPast server deadline)
+              advanced := result
+          | none => pure ()
+        let (terminationEvents, terminationError) ← collectUntilTerminated client
+        let clockNow ← ProxyPeers.ioAsync server.clockNow
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← client.close catch _ => pure ())
+        pure { headEvent := headEvent, token0Event := token0Event,
+               terminationEvents := terminationEvents,
+               terminationError := terminationError,
+               advanced := advanced, clockNow := clockNow,
+               preFailures := preFailures }
+      let result ← runClient action
+      let originFrames ← originPeerFrames peer
+      let originCloses ← originPeerCloses peer
+      let originRequests ← originPeerRequests peer
+      let originAccepts ← originPeerAccepts peer
+      let teardownOk ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            let _ ← stopServerSafe server
+            let _ ← stopOriginPeerSafe peer
+            pure false
+        | .ok observation => do
+            let mut ok := ← checkHeadEvent tag cell.downstream observation.headEvent
+              200 (expectedMajor cell.downstream) workload.headers
+            let okToken0 ← checkDataEvent s!"{tag}: token 0 delivered before the failure"
+              observation.token0Event workload.tokens[0]!.sse.toUTF8
+            ok := okToken0 && ok
+            let okAborted ← checkTrue s!"{tag}: downstream stream aborted with an error"
+              observation.terminationError.isSome
+            ok := okAborted && ok
+            let okNoSynthetic ← checkTrue s!"{tag}: no synthetic trailers or clean end after the failure"
+              (observation.terminationEvents.toList.all fun event =>
+                match event with
+                | .trailers _ => false
+                | .end => false
+                | _ => true)
+            ok := okNoSynthetic && ok
+            let okNoMoreData ← checkBytes s!"{tag}: no extra token bytes after token 0"
+              ByteArray.empty (concatData observation.terminationEvents)
+            ok := okNoMoreData && ok
+            let clockReached := match deadline? with
+              | some deadline => observation.advanced && observation.clockNow >= deadline
+              | none => false
+            let okSig ← checkFailureSignature tag cell.upstream failure originFrames
+              originCloses clockReached
+            ok := okSig && ok
+            let okSingleRequest ← checkEq s!"{tag}: no reuse action after the terminal failure (single upstream request)"
+              1 originRequests.size
+            ok := okSingleRequest && ok
+            let okSingleAccept ← checkEq s!"{tag}: no reuse action after the terminal failure (single upstream accept)"
+              1 originAccepts
+            ok := okSingleAccept && ok
+            finishPostHeadFailure tag cell.downstream cell.upstream failure
+              server peer observation.preFailures ok
+      let controlOk ← px6FreshValidControl workload cell tag
+      pure (teardownOk && controlOk)
+
+structure Px6ReuseObs where
+  failEvents : Array DownstreamEvent
+  okEvents : Array DownstreamEvent
+  acceptsAfterFail : Nat
+  acceptsAfterOk : Nat
+  preFailures : Array String
+
+def px6PreHeadReuseDrop (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX6 [{cellLabel cell}] pre-head reuse drop"
+  let failScript : OriginScript := {
+    OriginScript.forWorkload workload #[] with
+      failBeforeHead := some (.reset 8) }
+  let okScript := OriginScript.forWorkload workload #[]
+  let routes : Array OriginRoute := #[
+    { path := "/fail", script := failScript },
+    { path := "/ok", script := okScript }]
+  let peer ← startOriginPeer cell.upstream okScript routes
+  let connections := match cell.downstream with
+    | .h1 => some 2
+    | .h2 => some 1
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := connections
+        upstreamReuse := true
+        upstreamMaxConnections := 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px6ReuseObs := do
+        let events ← match cell.downstream with
+          | .h1 => do
+              let first ← H1Client.connect server.port
+              H1Client.sendGet first "/fail"
+              let failEvents ← readAllEvents (.h1 first)
+              (try let _ ← H1Client.close first catch _ => pure ())
+              let acceptsAfterFail ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              let second ← H1Client.connect server.port
+              H1Client.sendGet second "/ok"
+              let okEvents ← readAllEvents (.h1 second)
+              let acceptsAfterOk ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+              (try let _ ← H1Client.close second catch _ => pure ())
+              pure (failEvents, okEvents, acceptsAfterFail, acceptsAfterOk, preFailures)
+          | .h2 => do
+              let client ← H2Client.connect server.port
+              H2Client.sendRequest client 1 "/fail"
+              let failEvents ← readAllEvents (.h2 client 1)
+              let acceptsAfterFail ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              H2Client.sendRequest client 3 "/ok"
+              let okEvents ← readAllEvents (.h2 client 3)
+              let acceptsAfterOk ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+              (try let _ ← H2Client.close client catch _ => pure ())
+              pure (failEvents, okEvents, acceptsAfterFail, acceptsAfterOk, preFailures)
+        let (failEvents, okEvents, acceptsAfterFail, acceptsAfterOk, preFailures) := events
+        pure { failEvents := failEvents, okEvents := okEvents,
+               acceptsAfterFail := acceptsAfterFail, acceptsAfterOk := acceptsAfterOk,
+               preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := ← checkFiniteStatusEvents s!"{tag} /fail" observation.failEvents 502
+            let okFirstAccept ← checkEq s!"{tag}: first upstream connection accepted once"
+              1 observation.acceptsAfterFail
+            ok := okFirstAccept && ok
+            let okControl ← checkControlStream s!"{tag} /ok" cell.downstream
+              observation.okEvents workload
+            ok := okControl && ok
+            let okSecondAccept ← checkEq s!"{tag}: terminal failure drops the shared client so the next request opens a new connection"
+              2 observation.acceptsAfterOk
+            ok := okSecondAccept && ok
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: upstream requests methods and paths exact"
+              (#[("GET", "/fail"), ("GET", "/ok")] : Array (String × String)) methodsPaths
+            ok := okRequests && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+def runPx6 (workload : TokenWorkload) : IO Bool := do
+  let mut ok := true
+  let deadline := 1_000_000_000
+  let failures : Array OriginFailure := #[
+    .reset 8, .closeConnection, .goAway 0 none, .withhold]
+  for cell in allCells do
+    for failure in failures do
+      let deadline? := match failure with
+        | .withhold => some deadline
+        | _ => none
+      let preOk ← px6PreHeadFailure workload cell failure deadline?
+      let postOk ← px6PostHeadFailure workload cell failure deadline?
+      let reuseOk ← px6PreHeadReuseDrop workload cell
+      ok := preOk && postOk && reuseOk && ok
+  pure ok
+
+/-! ## PX7: request streaming, H1 limits and H2 bodyful gap -/
+
+def bodyBytesForPath (bodies : Array OriginBodyPiece) (path : String) : ByteArray :=
+  (bodies.filter fun piece => piece.path == path).foldl
+    (fun acc piece => acc ++ piece.bytes) ByteArray.empty
+
+structure Px7BodyObs where
+  postEvents : Array DownstreamEvent
+  chunkEvents : Array DownstreamEvent
+  controlEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px7RequestBodyCell (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX7 [{cellLabel cell}] request body"
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer cell.upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 3 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let fixedBody : ByteArray := "fixed-request-body-bytes".toUTF8
+      let chunkA : ByteArray := "chunk-one|".toUTF8
+      let chunkB : ByteArray := "chunk-two|".toUTF8
+      let chunkC : ByteArray := "chunk-three".toUTF8
+      let expectedChunkBody : ByteArray := chunkA ++ chunkB ++ chunkC
+      let action : LeanIn.Task.EAsync IO.Error Px7BodyObs := do
+        let postClient ← H1Client.connect server.port
+        H1Client.sendPost postClient "/post" fixedBody #[("x-request-body", "post")]
+        let postEvents ← readAllEvents (.h1 postClient)
+        (try let _ ← H1Client.close postClient catch _ => pure ())
+        let chunkClient ← H1Client.connect server.port
+        H1Client.sendChunkedHead chunkClient .post "/chunked" #[("x-request-body", "chunked")]
+        H1Client.sendChunk chunkClient chunkA
+        H1Client.sendChunk chunkClient chunkB
+        H1Client.sendChunk chunkClient chunkC
+        H1Client.sendChunkedEnd chunkClient
+        let chunkEvents ← readAllEvents (.h1 chunkClient)
+        (try let _ ← H1Client.close chunkClient catch _ => pure ())
+        let controlClient ← H1Client.connect server.port
+        H1Client.sendGet controlClient "/control" #[("x-request-body", "control")]
+        let controlEvents ← readAllEvents (.h1 controlClient)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H1Client.close controlClient catch _ => pure ())
+        pure { postEvents := postEvents, chunkEvents := chunkEvents,
+               controlEvents := controlEvents, preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let originBodies ← originPeerBodies peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let postHead? : Option DownstreamEvent :=
+              if observation.postEvents.size == 0 then none
+              else some observation.postEvents[0]!
+            let mut ok := ← checkHeadEvent s!"{tag} POST" cell.downstream
+              postHead? 200 (expectedMajor cell.downstream) workload.headers
+            let okPostBody ← checkBytes s!"{tag} POST: downstream body exact"
+              (expectedBody workload.tokens) (concatData observation.postEvents)
+            let okPostTail ← checkEventTail s!"{tag} POST"
+              (observation.postEvents.extract 1 observation.postEvents.size) workload.trailers
+            ok := okPostBody && ok
+            ok := okPostTail && ok
+            let chunkHead? : Option DownstreamEvent :=
+              if observation.chunkEvents.size == 0 then none
+              else some observation.chunkEvents[0]!
+            let okChunkHead ← checkHeadEvent s!"{tag} chunked" cell.downstream
+              chunkHead? 200 (expectedMajor cell.downstream) workload.headers
+            let okChunkBody ← checkBytes s!"{tag} chunked: downstream body exact"
+              (expectedBody workload.tokens) (concatData observation.chunkEvents)
+            let okChunkTail ← checkEventTail s!"{tag} chunked"
+              (observation.chunkEvents.extract 1 observation.chunkEvents.size) workload.trailers
+            ok := okChunkHead && ok
+            ok := okChunkBody && ok
+            ok := okChunkTail && ok
+            let okControl ← checkControlStream s!"{tag} /control" cell.downstream
+              observation.controlEvents workload
+            ok := okControl && ok
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: upstream methods and paths exact order"
+              (#[("POST", "/post"), ("POST", "/chunked"), ("GET", "/control")]
+                : Array (String × String)) methodsPaths
+            ok := okRequests && ok
+            let okPostBytes ← checkBytes s!"{tag}: origin recorded the exact POST body bytes"
+              fixedBody (bodyBytesForPath originBodies "/post")
+            ok := okPostBytes && ok
+            let okChunkBytes ← checkBytes s!"{tag}: origin recorded the exact chunked request body in order"
+              expectedChunkBody (bodyBytesForPath originBodies "/chunked")
+            ok := okChunkBytes && ok
+            let okControlBytes ← checkBytes s!"{tag}: bodyless control recorded no request body"
+              ByteArray.empty (bodyBytesForPath originBodies "/control")
+            ok := okControlBytes && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag cell.downstream 0 server peer teardown.2 teardown.1
+
+def px7RequestLimitsCell (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX7 [{cellLabel cell}] H1 RequestLimits"
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer cell.upstream script
+  let limits : HttpServerLeanin.RequestLimits := { maxBodyBytes := some 4 }
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 2
+        requestLimits := limits }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let overBody : ByteArray := "12345".toUTF8
+      let underBody : ByteArray := "1234".toUTF8
+      let action : LeanIn.Task.EAsync IO.Error Px7BodyObs := do
+        let overClient ← H1Client.connect server.port
+        H1Client.sendPost overClient "/over" overBody
+        let postEvents ← readAllEvents (.h1 overClient)
+        (try let _ ← H1Client.close overClient catch _ => pure ())
+        let underClient ← H1Client.connect server.port
+        H1Client.sendPost underClient "/under" underBody
+        let chunkEvents ← readAllEvents (.h1 underClient)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H1Client.close underClient catch _ => pure ())
+        pure { postEvents := postEvents, chunkEvents := chunkEvents,
+               controlEvents := #[], preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let originBodies ← originPeerBodies peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okOver ← checkFiniteStatusEvents s!"{tag} over-cap" observation.postEvents 413
+            let okOverEmpty ← checkBytes s!"{tag} over-cap: refusal body empty"
+              ByteArray.empty (concatData observation.postEvents)
+            let underHead? : Option DownstreamEvent :=
+              if observation.chunkEvents.size == 0 then none
+              else some observation.chunkEvents[0]!
+            let okUnderHead ← checkHeadEvent s!"{tag} under-cap" cell.downstream
+              underHead? 200 (expectedMajor cell.downstream) workload.headers
+            let okUnderBody ← checkBytes s!"{tag} under-cap: downstream body exact"
+              (expectedBody workload.tokens) (concatData observation.chunkEvents)
+            let okUnderTail ← checkEventTail s!"{tag} under-cap"
+              (observation.chunkEvents.extract 1 observation.chunkEvents.size) workload.trailers
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: over-cap request never reached the origin; under-cap did"
+              (#[("POST", "/under")] : Array (String × String)) methodsPaths
+            let okUnderBytes ← checkBytes s!"{tag}: under-cap exact body bytes forwarded"
+              underBody (bodyBytesForPath originBodies "/under")
+            let okNoOverBytes ← checkBytes s!"{tag}: over-cap recorded no origin body"
+              ByteArray.empty (bodyBytesForPath originBodies "/over")
+            pure (okOver && okOverEmpty && okUnderHead && okUnderBody && okUnderTail
+              && okRequests && okUnderBytes && okNoOverBytes, observation.preFailures)
+      finishScenario tag cell.downstream 0 server peer teardown.2 teardown.1
+
+def px7H2BodyfulCell (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX7 [{cellLabel cell}] H2 bodyful request"
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer cell.upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let requestBody : ByteArray := "h2-request-body-bytes".toUTF8
+      let action : LeanIn.Task.EAsync IO.Error Px7BodyObs := do
+        let client ← H2Client.connect server.port
+        H2Client.sendRequestWithBody client 1 "POST" "/body" requestBody
+        let bodyEvents ← readAllEvents (.h2 client 1)
+        H2Client.sendRequest client 3 "/control"
+        let controlEvents ← readAllEvents (.h2 client 3)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H2Client.close client catch _ => pure ())
+        pure { postEvents := bodyEvents, chunkEvents := #[],
+               controlEvents := controlEvents, preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okBodyful ← checkFiniteStatusEvents s!"{tag} bodyful" observation.postEvents 502
+            let okNoUpstream ← checkEq s!"{tag}: only the bodyless control made an upstream request"
+              1 originRequests.size
+            let okControl ← checkControlStream s!"{tag} /control" cell.downstream
+              observation.controlEvents workload
+            let okControlRequest ← checkTrue s!"{tag}: bodyless H2 control reaches the origin"
+              (firstRequestMatches originRequests "GET" "/control")
+            pure (okBodyful && okNoUpstream && okControl && okControlRequest,
+              observation.preFailures)
+      finishScenario tag cell.downstream 1 server peer teardown.2 teardown.1
+
+def runPx7 (workload : TokenWorkload) : IO Bool := do
+  let mut ok := true
+  for cell in allCells do
+    match cell.downstream with
+    | .h1 => do
+        let bodyOk ← px7RequestBodyCell workload cell
+        let limitsOk ← px7RequestLimitsCell workload cell
+        ok := bodyOk && limitsOk && ok
+    | .h2 => do
+        let bodyfulOk ← px7H2BodyfulCell workload cell
+        ok := bodyfulOk && ok
+  pure ok
+
+/-! ## PX8: connection reuse and drain on all four cells -/
+
+structure Px8PairObs where
+  firstEvents : Array DownstreamEvent
+  secondEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px8DownstreamKeepAlive (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX8 [{cellLabel cell}] downstream keep-alive"
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer cell.upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px8PairObs := do
+        let (firstEvents, secondEvents, preFailures) ← match cell.downstream with
+          | .h1 => do
+              let client ← H1Client.connect server.port
+              H1Client.sendGet client "/first"
+              let firstEvents ← readAllEvents (.h1 client)
+              H1Client.sendGet client "/second"
+              let secondEvents ← readAllEvents (.h1 client)
+              let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+              (try let _ ← H1Client.close client catch _ => pure ())
+              pure (firstEvents, secondEvents, preFailures)
+          | .h2 => do
+              let client ← H2Client.connect server.port
+              H2Client.sendRequest client 1 "/first"
+              let firstEvents ← readAllEvents (.h2 client 1)
+              H2Client.sendRequest client 3 "/second"
+              let secondEvents ← readAllEvents (.h2 client 3)
+              let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+              (try let _ ← H2Client.close client catch _ => pure ())
+              pure (firstEvents, secondEvents, preFailures)
+        pure { firstEvents := firstEvents, secondEvents := secondEvents,
+               preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okFirst ← checkControlStream s!"{tag} first" cell.downstream
+              observation.firstEvents workload
+            let okSecond ← checkControlStream s!"{tag} second" cell.downstream
+              observation.secondEvents workload
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: two upstream requests in order"
+              (#[("GET", "/first"), ("GET", "/second")] : Array (String × String)) methodsPaths
+            pure (okFirst && okSecond && okRequests, observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+structure Px8ReuseObs where
+  firstEvents : Array DownstreamEvent
+  secondEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px8UpstreamReuse (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX8 [{cellLabel cell}] upstream reuse"
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer cell.upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1
+        upstreamReuse := true
+        upstreamMaxConnections := 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px8ReuseObs := do
+        let (firstEvents, secondEvents, preFailures) ← match cell.downstream with
+          | .h1 => do
+              let client ← H1Client.connect server.port
+              H1Client.sendGet client "/first"
+              let firstEvents ← readAllEvents (.h1 client)
+              H1Client.sendGet client "/second"
+              let secondEvents ← readAllEvents (.h1 client)
+              let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+              (try let _ ← H1Client.close client catch _ => pure ())
+              pure (firstEvents, secondEvents, preFailures)
+          | .h2 => do
+              let client ← H2Client.connect server.port
+              H2Client.sendRequest client 1 "/first"
+              let firstEvents ← readAllEvents (.h2 client 1)
+              H2Client.sendRequest client 3 "/second"
+              let secondEvents ← readAllEvents (.h2 client 3)
+              let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+              (try let _ ← H2Client.close client catch _ => pure ())
+              pure (firstEvents, secondEvents, preFailures)
+        pure { firstEvents := firstEvents, secondEvents := secondEvents,
+               preFailures := preFailures }
+      let result ← runClient action
+      let accepts ← originPeerAccepts peer
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okFirst ← checkControlStream s!"{tag} first" cell.downstream
+              observation.firstEvents workload
+            let okSecond ← checkControlStream s!"{tag} second" cell.downstream
+              observation.secondEvents workload
+            let okAccepts ← checkEq s!"{tag}: one upstream connection serves both requests"
+              1 accepts
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: two upstream requests in order"
+              (#[("GET", "/first"), ("GET", "/second")] : Array (String × String)) methodsPaths
+            pure (okFirst && okSecond && okAccepts && okRequests, observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+structure Px8CancelReuseObs where
+  headEvent : Option DownstreamEvent
+  token0Event : Option DownstreamEvent
+  tokensAfterCancel : Array OriginTokenSent
+  originFrames : Array OriginFrame
+  originCloses : Nat
+  downstreamFrames : Array Http.H2.Codec.Frame
+  nextEvents : Array DownstreamEvent
+  acceptsAfterCancel : Nat
+  acceptsAfterNext : Nat
+  preFailures : Array String
+
+def px8CancelReuse (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX8 [{cellLabel cell}] cancel with upstream reuse"
+  let g1 ← Latch.new
+  let g2 ← Latch.new
+  let g3 ← Latch.new
+  let gates : Array Latch := #[g1, g2, g3]
+  let cancelScript := expectedCancelScript workload gates
+  let nextScript := OriginScript.forWorkload workload #[]
+  let routes : Array OriginRoute := #[
+    { path := "/cancel", script := cancelScript },
+    { path := "/next", script := nextScript }]
+  let peer ← startOriginPeer cell.upstream nextScript routes
+  let connections := match cell.downstream with
+    | .h1 => some 2
+    | .h2 => some 1
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := connections
+        upstreamReuse := true
+        upstreamMaxConnections := 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px8CancelReuseObs := do
+        let client ← openDownstream cell.downstream server.port "/cancel"
+        let headEvent ← client.nextEvent
+        let token0Event ← client.nextEvent
+        match client with
+        | .h1 h1 => H1Client.close h1
+        | .h2 h2 streamId =>
+            H2Client.rstStream h2 streamId 8
+            H2Client.pingBarrier h2
+        awaitOriginCancelPropagation peer cell.upstream
+        releaseGate gates 0
+        let tokensAfterCancel ← ProxyPeers.ioAsync (originPeerSent peer)
+        let originFrames ← ProxyPeers.ioAsync (originPeerFrames peer)
+        let originCloses ← ProxyPeers.ioAsync (originPeerCloses peer)
+        let acceptsAfterCancel ← ProxyPeers.ioAsync (originPeerAccepts peer)
+        let downstreamFrames ← match client with
+          | .h1 _ => pure #[]
+          | .h2 h2 _ => H2Client.framesSnapshot h2
+        let (nextEvents, acceptsAfterNext) ← match cell.downstream, client with
+          | .h1, _ => do
+              let nextClient ← H1Client.connect server.port
+              H1Client.sendGet nextClient "/next"
+              let events ← readAllEvents (.h1 nextClient)
+              let accepts ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              (try let _ ← H1Client.close nextClient catch _ => pure ())
+              pure (events, accepts)
+          | .h2, .h2 h2 _ => do
+              H2Client.sendRequest h2 3 "/next"
+              let events ← readAllEvents (.h2 h2 3)
+              let accepts ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              pure (events, accepts)
+          | .h2, _ => throw (.userError "the downstream client was not HTTP/2")
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try match client with
+          | .h1 h1 => H1Client.close h1
+          | .h2 h2 _ => H2Client.close h2
+         catch _ => pure ())
+        pure { headEvent := headEvent, token0Event := token0Event,
+               tokensAfterCancel := tokensAfterCancel, originFrames := originFrames,
+               originCloses := originCloses, downstreamFrames := downstreamFrames,
+               nextEvents := nextEvents, acceptsAfterCancel := acceptsAfterCancel,
+               acceptsAfterNext := acceptsAfterNext, preFailures := preFailures }
+      let result ← runClient action
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := ← checkHeadEvent tag cell.downstream observation.headEvent
+              200 (expectedMajor cell.downstream) workload.headers
+            let okToken0 ← checkDataEvent s!"{tag}: token 0 delivered before cancel"
+              observation.token0Event workload.tokens[0]!.sse.toUTF8
+            ok := okToken0 && ok
+            let okTokens ← checkEq s!"{tag}: origin sent only token 0 after cancel"
+              ([0] : List Nat) (sentIndicesFor observation.tokensAfterCancel "/cancel")
+            ok := okTokens && ok
+            let okNext ← checkControlStream s!"{tag} /next" cell.downstream
+              observation.nextEvents workload
+            ok := okNext && ok
+            let okCancelSig ← match cell.upstream with
+              | .h1 => do
+                  let okClose ← checkTrue s!"{tag}: H1 abandon closed the upstream connection"
+                    (observation.originCloses >= 1)
+                  let okNew ← checkEq s!"{tag}: H1 abandon drops the upstream connection so the next request opens a new one"
+                    2 observation.acceptsAfterNext
+                  pure (okClose && okNew)
+              | .h2 => do
+                  let cancelStream? := h2ClientStreamForPath observation.originFrames "/cancel"
+                  let okStream ← match cancelStream? with
+                    | some streamId => do
+                        let rstCount := (observation.originFrames.filter fun frame =>
+                            frame.direction == "client" && frame.kind == "RST_STREAM"
+                              && frame.streamId == streamId).size
+                        let okRst ← checkTrue s!"{tag}: H2 cancel is stream-scoped with RST_STREAM"
+                          (rstCount >= 1)
+                        let okNoEnd ← checkEq s!"{tag}: origin sent no stream-ending frame for the cancelled stream"
+                          0 (originServerEndingFrames observation.originFrames streamId).size
+                        pure (okRst && okNoEnd)
+                    | none => do
+                        fail s!"{tag}: H2 cancel is stream-scoped with RST_STREAM" "no HEADERS frame was recorded for /cancel"
+                  let okSame ← checkEq s!"{tag}: H2 cancel retains the upstream connection for the next stream"
+                    1 observation.acceptsAfterNext
+                  let okAcceptStable ← checkEq s!"{tag}: H2 cancel leaves the upstream accept count unchanged"
+                    observation.acceptsAfterCancel observation.acceptsAfterNext
+                  pure (okStream && okSame && okAcceptStable)
+            ok := okCancelSig && ok
+            let okDownstream ← match cell.downstream with
+              | .h1 => pass s!"{tag}: HTTP/1.1 downstream abandoned by socket close"
+              | .h2 => do
+                  let endCount := (endingFrames observation.downstreamFrames 1).size
+                  checkEq s!"{tag}: downstream received no trailers or end after cancel" 0 endCount
+            ok := okDownstream && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+structure Px8DrainObs where
+  firstEvents : Array DownstreamEvent
+  dropEvents : Array DownstreamEvent
+  nextEvents : Array DownstreamEvent
+  acceptsAtFirst : Nat
+  acceptsAtDrop : Nat
+  acceptsAtNext : Nat
+  originFrames : Array OriginFrame
+  originCloses : Nat
+  tokensDrop : Array OriginTokenSent
+  preFailures : Array String
+
+def px8GoAwayDrain (workload : TokenWorkload) (cell : Cell) : IO Bool := do
+  let tag := s!"PX8 [{cellLabel cell}] GOAWAY/close drain"
+  let okScript := OriginScript.forWorkload workload #[]
+  let dropScript : OriginScript := {
+    OriginScript.forWorkload workload #[] with
+      failBeforeHead := some (.goAway 0 none) }
+  let nextScript := OriginScript.forWorkload workload #[]
+  let routes : Array OriginRoute := #[
+    { path := "/drop", script := dropScript },
+    { path := "/next", script := nextScript }]
+  let peer ← startOriginPeer cell.upstream okScript routes
+  let connections := match cell.downstream with
+    | .h1 => some 3
+    | .h2 => some 1
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := cell.downstream
+        upstream := cell.upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := connections
+        upstreamReuse := true
+        upstreamMaxConnections := 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let action : LeanIn.Task.EAsync IO.Error Px8DrainObs := do
+        let (firstEvents, dropEvents, nextEvents, a1, a2, a3) ← match cell.downstream with
+          | .h1 => do
+              let c1 ← H1Client.connect server.port
+              H1Client.sendGet c1 "/first"
+              let firstEvents ← readAllEvents (.h1 c1)
+              (try let _ ← H1Client.close c1 catch _ => pure ())
+              let a1 ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              let c2 ← H1Client.connect server.port
+              H1Client.sendGet c2 "/drop"
+              let dropEvents ← readAllEvents (.h1 c2)
+              (try let _ ← H1Client.close c2 catch _ => pure ())
+              let a2 ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              let c3 ← H1Client.connect server.port
+              H1Client.sendGet c3 "/next"
+              let nextEvents ← readAllEvents (.h1 c3)
+              let a3 ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              (try let _ ← H1Client.close c3 catch _ => pure ())
+              pure (firstEvents, dropEvents, nextEvents, a1, a2, a3)
+          | .h2 => do
+              let client ← H2Client.connect server.port
+              H2Client.sendRequest client 1 "/first"
+              let firstEvents ← readAllEvents (.h2 client 1)
+              let a1 ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              H2Client.sendRequest client 3 "/drop"
+              let dropEvents ← readAllEvents (.h2 client 3)
+              let a2 ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              H2Client.sendRequest client 5 "/next"
+              let nextEvents ← readAllEvents (.h2 client 5)
+              let a3 ← ProxyPeers.ioAsync (originPeerAccepts peer)
+              (try let _ ← H2Client.close client catch _ => pure ())
+              pure (firstEvents, dropEvents, nextEvents, a1, a2, a3)
+        let originFrames ← ProxyPeers.ioAsync (originPeerFrames peer)
+        let originCloses ← ProxyPeers.ioAsync (originPeerCloses peer)
+        let tokensDrop ← ProxyPeers.ioAsync (originPeerSent peer)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        pure { firstEvents := firstEvents, dropEvents := dropEvents,
+               nextEvents := nextEvents, acceptsAtFirst := a1, acceptsAtDrop := a2,
+               acceptsAtNext := a3, originFrames := originFrames,
+               originCloses := originCloses, tokensDrop := tokensDrop,
+               preFailures := preFailures }
+      let result ← runClient action
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okFirst ← checkControlStream s!"{tag} /first" cell.downstream
+              observation.firstEvents workload
+            let okDrop ← checkFiniteStatusEvents s!"{tag} /drop" observation.dropEvents 502
+            let okNext ← checkControlStream s!"{tag} /next" cell.downstream
+              observation.nextEvents workload
+            let okAccepts ← checkEq s!"{tag}: completed stream uses one upstream connection; drop drains it; next opens a second"
+              (#[1, 1, 2] : Array Nat)
+              #[observation.acceptsAtFirst, observation.acceptsAtDrop, observation.acceptsAtNext]
+            let okTokens ← checkEq s!"{tag}: no tokens were sent for the pre-head GOAWAY/close request"
+              ([] : List Nat) (sentIndicesFor observation.tokensDrop "/drop")
+            let okSig ← checkFailureSignature s!"{tag} /drop" cell.upstream
+              (.goAway 0 none) observation.originFrames observation.originCloses
+            pure (okFirst && okDrop && okNext && okAccepts && okTokens && okSig,
+              observation.preFailures)
+      finishScenario tag cell.downstream
+        (match cell.downstream with | .h2 => 1 | .h1 => 0)
+        server peer teardown.2 teardown.1
+
+def runPx8 (workload : TokenWorkload) : IO Bool := do
+  let mut ok := true
+  for cell in allCells do
+    let keepAliveOk ← px8DownstreamKeepAlive workload cell
+    let reuseOk ← px8UpstreamReuse workload cell
+    let cancelOk ← px8CancelReuse workload cell
+    let drainOk ← px8GoAwayDrain workload cell
+    ok := keepAliveOk && reuseOk && cancelOk && drainOk && ok
+  pure ok
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -1327,7 +2754,11 @@ def runAll : IO UInt32 := do
     let px2 ← runSafe "PX2 headers-status-trailers-exact" (runPx2 workload)
     let px3 ← runSafe "PX3 more-than-four-concurrent-long-lived-streams" (runPx3 workload)
     let px4 ← runSafe "PX4 bounded-backpressure-credit-and-ordering" (runPx4 workload)
-    if px1 && px2 && px3 && px4 then do
+    let px5 ← runSafe "PX5 downstream-cancel-upstream-cancel-four-cells" (runPx5 workload)
+    let px6 ← runSafe "PX6 upstream-reset-timeout-goaway-mapping" (runPx6 workload)
+    let px7 ← runSafe "PX7 request-streaming-h1-limits-h2-bodyful-gap" (runPx7 workload)
+    let px8 ← runSafe "PX8 connection-reuse-drain-four-cells" (runPx8 workload)
+    if px1 && px2 && px3 && px4 && px5 && px6 && px7 && px8 then do
       IO.println "Proxy streaming fixture check: all rows passed"
       pure 0
     else do

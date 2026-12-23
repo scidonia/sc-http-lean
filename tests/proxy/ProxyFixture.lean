@@ -22,6 +22,13 @@
   `UpstreamProtocol.h1` selects the public client's `.http1` preference and `.h2` selects
   cleartext `.http2` (h2c prior knowledge). No library code, route or policy is added: the
   mapping, framing filter, cell selection and error response are fixture application code.
+
+  HTTP/1.1 downstream request bodies are forwarded as whole-body request bytes, which the
+  public HTTP/1.1 client writes before reading the response head. HTTP/2 downstream request-body
+  forwarding or duplex streaming is unsupported over the public P2/P3 primitives: a bodyful
+  `.mailbox` H2 handler runs without an owner-lane context for the owner-bound P3 client (its
+  refusal maps to a finite 502 before any upstream request), while `.inline` buffers the whole
+  request body before the handler starts.
 -/
 import Http
 import Http.Value
@@ -43,6 +50,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Error
+import LeanIn.Task.Sync
 import Std.Sync.Mutex
 
 open Http
@@ -78,6 +86,10 @@ def allCells : Array Cell := #[
 abbrev ProxyExecutor := LeanIn.Runtime.Executor 256
 
 /-! ## Header and request mapping helpers -/
+
+def ioAsync {α : Type} (action : IO α) :
+    LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
 
 def isHopByHop (name : String) : Bool :=
   let lower := name.toLower
@@ -183,6 +195,14 @@ def describeStreamEvent : Http.Session.StreamEvent → String
 
 /-! ## Fixture context and upstream request construction -/
 
+structure UpstreamClientSlot where
+  lock : LeanIn.Task.Sync.Mutex
+  state : Std.Mutex (Option Standalone)
+
+def UpstreamClientSlot.new : IO UpstreamClientSlot := do
+  pure { lock := ← LeanIn.Task.Sync.Mutex.new,
+         state := ← Std.Mutex.new (none : Option Standalone) }
+
 structure FixtureContext where
   executor : ProxyExecutor
   upstream : UpstreamProtocol
@@ -191,13 +211,22 @@ structure FixtureContext where
   trailers : Array Header
   controls : IO TransportLeanin.Controls
   maxBodyBytes : Nat
+  upstreamReuse : Bool := false
+  upstreamMaxConnections : Nat := 1
+  clientSlot : UpstreamClientSlot
 
-def freshControls (executor : ProxyExecutor) : IO (IO TransportLeanin.Controls) := do
+def freshControlsWithDeadline (executor : ProxyExecutor) (deadlineAt : Option Nat) :
+    IO (LeanIn.Runtime.HarnessClock × IO TransportLeanin.Controls) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let harnessClock ← LeanIn.Runtime.HarnessClock.new
   let clock := LeanIn.Runtime.HarnessClock.clockWithWake harnessClock
     (LeanIn.Runtime.sharedPush executor)
-  pure (TransportLeanin.Controls.withoutStop hooks clock)
+  let base ← TransportLeanin.Controls.withoutStop hooks clock
+  pure (harnessClock, pure { base with deadlineAt := deadlineAt })
+
+def freshControls (executor : ProxyExecutor) : IO (IO TransportLeanin.Controls) := do
+  let (_clock, controls) ← freshControlsWithDeadline executor none
+  pure controls
 
 def upstreamRequest (context : FixtureContext) (method : Http.Method)
     (path : String) (query : Query) (headers : Array Header) : Request :=
@@ -215,116 +244,361 @@ def standaloneConfig (context : FixtureContext) (url : Url) :
     match context.upstream with
     | .h1 => .http1
     | .h2 => .http2
+  let retry : Http.Policy.Retry.Policy Nat := { maxAttempts := 1 }
   pure {
     destination := {
       origin := origin
       protocol := protocol
+      retry := retry
       maxBodyBytes := context.maxBodyBytes }
-    maxConnections := 1
+    maxConnections := context.upstreamMaxConnections
     pendingLimit := 64 }
 
-/-! ## Pass-through pumps -/
+/-! ## Shared upstream client and request-body bridge -/
 
-def closeUpstreamPinned (handle : StreamHandle) (standalone : Standalone) :
-    LeanIn.Runtime.Pinned Unit := do
-  let _ ← LeanIn.Runtime.Pinned.awaitTask
-    (mapPolicyErrorAsync (StreamHandle.cancel handle))
+def acquireStandalonePinned (context : FixtureContext)
+    (config : TransportLeanin.Client.Standalone.Config) :
+    LeanIn.Runtime.Pinned (Except IO.Error Standalone) := do
+  if !context.upstreamReuse then
+    LeanIn.Runtime.Pinned.awaitTask
+      (mapClientErrorAsync (Standalone.new context.executor config context.controls))
+  else do
+    let _ ← LeanIn.Runtime.Pinned.awaitTask
+      (LeanIn.Task.Sync.Mutex.lock context.clientSlot.lock)
+    let existing? ← LeanIn.Runtime.Pinned.liftIO
+      (context.clientSlot.state.atomically do pure (← get))
+    let outcome ← match existing? with
+      | some standalone => pure (.ok standalone)
+      | none => do
+          let made ← LeanIn.Runtime.Pinned.awaitTask
+            (mapClientErrorAsync (Standalone.new context.executor config context.controls))
+          match made with
+          | .ok standalone => do
+              LeanIn.Runtime.Pinned.liftIO
+                (context.clientSlot.state.atomically do set (some standalone))
+              pure (.ok standalone)
+          | .error error => pure (.error error)
+    LeanIn.Runtime.Pinned.liftIO
+      (LeanIn.Task.Sync.Mutex.unlock context.clientSlot.lock
+        (LeanIn.Runtime.sharedPush context.executor))
+    pure outcome
+
+def acquireStandaloneE (context : FixtureContext)
+    (config : TransportLeanin.Client.Standalone.Config) :
+    LeanIn.Task.EAsync IO.Error (Except IO.Error Standalone) := do
+  if !context.upstreamReuse then
+    captureE (liftClientE (Standalone.new context.executor config context.controls))
+  else do
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Mutex.lock context.clientSlot.lock)
+    let existing? ← ioAsync (context.clientSlot.state.atomically do pure (← get))
+    let outcome ← match existing? with
+      | some standalone => pure (.ok standalone)
+      | none => do
+          let made ← captureE (liftClientE
+            (Standalone.new context.executor config context.controls))
+          match made with
+          | .ok standalone => do
+              ioAsync (context.clientSlot.state.atomically do set (some standalone))
+              pure (.ok standalone)
+          | .error error => pure (.error error)
+    ioAsync (LeanIn.Task.Sync.Mutex.unlock context.clientSlot.lock
+      (LeanIn.Runtime.sharedPush context.executor))
+    pure outcome
+
+def dropSharedStandalonePinned (context : FixtureContext) : LeanIn.Runtime.Pinned Unit := do
+  let old? ← LeanIn.Runtime.Pinned.liftIO
+    (context.clientSlot.state.atomically do
+      let current ← get
+      set (none : Option Standalone)
+      pure current)
+  match old? with
+  | some standalone => do
+      let _ ← LeanIn.Runtime.Pinned.awaitTask
+        (mapClientErrorAsync (Standalone.close standalone))
+      pure ()
+  | none => pure ()
+
+def dropSharedStandaloneE (context : FixtureContext) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let old? ← ioAsync (context.clientSlot.state.atomically do
+    let current ← get
+    set (none : Option Standalone)
+    pure current)
+  match old? with
+  | some standalone => do
+      let _ ← captureE (liftClientE (Standalone.close standalone))
+      pure ()
+  | none => pure ()
+
+def cancelHandlePinned (handle : StreamHandle) : LeanIn.Runtime.Pinned Unit := do
+  try
+    let _ ← awaitPolicyPinned (StreamHandle.cancel handle)
+    pure ()
+  catch _ => pure ()
+
+def cancelHandleE (handle : StreamHandle) : LeanIn.Task.EAsync IO.Error Unit := do
+  let _ ← captureE (liftPolicyE (StreamHandle.cancel handle))
+  pure ()
+
+def closeStandalonePinned (standalone : Standalone) : LeanIn.Runtime.Pinned Unit := do
   let _ ← LeanIn.Runtime.Pinned.awaitTask
     (mapClientErrorAsync (Standalone.close standalone))
   pure ()
 
-def closeUpstreamE (handle : StreamHandle) (standalone : Standalone) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let _ ← captureE (liftPolicyE (StreamHandle.cancel handle))
+def closeStandaloneE (standalone : Standalone) : LeanIn.Task.EAsync IO.Error Unit := do
   let _ ← captureE (liftClientE (Standalone.close standalone))
   pure ()
 
-partial def pumpH1 (sink : HttpServerLeanin.ResponseSink) (handle : StreamHandle)
+def cleanupUpstreamFailurePinned (context : FixtureContext)
+    (handle? : Option StreamHandle) (standalone : Standalone) :
+    LeanIn.Runtime.Pinned Unit := do
+  match handle? with
+  | some handle => cancelHandlePinned handle
+  | none => pure ()
+  if context.upstreamReuse then dropSharedStandalonePinned context
+  else closeStandalonePinned standalone
+
+def cleanupUpstreamFailureE (context : FixtureContext)
+    (handle? : Option StreamHandle) (standalone : Standalone) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match handle? with
+  | some handle => cancelHandleE handle
+  | none => pure ()
+  if context.upstreamReuse then dropSharedStandaloneE context
+  else closeStandaloneE standalone
+
+def cancelDownstreamUpstreamPinned (context : FixtureContext)
+    (handle : StreamHandle) (standalone : Standalone) :
+    LeanIn.Runtime.Pinned Unit := do
+  cancelHandlePinned handle
+  if context.upstreamReuse then pure () else closeStandalonePinned standalone
+
+def cancelDownstreamUpstreamE (context : FixtureContext)
+    (handle : StreamHandle) (standalone : Standalone) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  cancelHandleE handle
+  if context.upstreamReuse then pure () else closeStandaloneE standalone
+
+partial def readH1RequestBody (reader : HttpServerLeanin.PinnedStreamingBodyReader)
+    (acc : ByteArray) : LeanIn.Runtime.Pinned (Except IO.Error ByteArray) := do
+  match ← reader.next with
+  | .piece bytes => readH1RequestBody reader (acc ++ bytes)
+  | .trailers _ => readH1RequestBody reader acc
+  | .end => pure (.ok acc)
+  | .error detail => pure (.error (.userError
+      s!"the downstream request body failed: {detail}"))
+
+/-! ## Pass-through pumps -/
+
+def h1SinkWatcher (sink : HttpServerLeanin.ResponseSink) (handle : StreamHandle)
+    (downstreamClosed : IO.Ref Bool) (done : IO.Ref Bool) :
+    LeanIn.Runtime.Pinned Unit := do
+  let _ ← HttpServerLeanin.ResponseSink.waitClosed sink
+  let finished ← LeanIn.Runtime.Pinned.liftIO done.get
+  if finished then pure ()
+  else do
+    LeanIn.Runtime.Pinned.liftIO (downstreamClosed.set true)
+    cancelHandlePinned handle
+
+def handlePumpErrorPinned (context : FixtureContext)
+    (sink : HttpServerLeanin.ResponseSink) (handle : StreamHandle)
+    (standalone : Standalone) (done downstreamClosed : IO.Ref Bool) (error : IO.Error) :
+    LeanIn.Runtime.Pinned Unit := do
+  let closed ← LeanIn.Runtime.Pinned.liftIO downstreamClosed.get
+  let status? ← try
+      let status ← HttpServerLeanin.ResponseSink.status sink
+      pure (some status)
+    catch _ => pure none
+  let sinkClosed := closed ||
+    (match status? with
+     | some .closed => true
+     | _ => false)
+  LeanIn.Runtime.Pinned.liftIO (done.set true)
+  if sinkClosed then do
+    cancelDownstreamUpstreamPinned context handle standalone
+    pure ()
+  else do
+    cleanupUpstreamFailurePinned context (some handle) standalone
+    throw error
+
+partial def pumpH1Loop (context : FixtureContext)
+    (sink : HttpServerLeanin.ResponseSink) (handle : StreamHandle)
     (standalone : Standalone) (expectedTrailers : Array Header)
-    (seenTrailers : Option (Array Header)) : LeanIn.Runtime.Pinned Unit := do
-  let event ← awaitPolicyPinned (StreamHandle.next? handle)
-  match event with
-  | some (.data bytes) => do
+    (seenTrailers : Option (Array Header))
+    (done downstreamClosed : IO.Ref Bool) : LeanIn.Runtime.Pinned Unit := do
+  let outcome : Except IO.Error (Option Http.Session.StreamEvent) ←
+    try
+      pure (.ok (← awaitPolicyPinned (StreamHandle.next? handle)))
+    catch error => pure (.error error)
+  match outcome with
+  | .error error => handlePumpErrorPinned context sink handle standalone done downstreamClosed error
+  | .ok (some (.data bytes)) => do
       match ← HttpServerLeanin.ResponseSink.write sink bytes with
-      | .ok => pumpH1 sink handle standalone expectedTrailers seenTrailers
-      | .closed => closeUpstreamPinned handle standalone
-  | some (.trailers fields) =>
+      | .ok => pumpH1Loop context sink handle standalone expectedTrailers seenTrailers done downstreamClosed
+      | .closed => do
+          LeanIn.Runtime.Pinned.liftIO (done.set true)
+          cancelDownstreamUpstreamPinned context handle standalone
+  | .ok (some (.trailers fields)) =>
       if fields != expectedTrailers then
-        throw (.userError
-          s!"the upstream trailers {reprStr fields} differ from the declared downstream trailers {reprStr expectedTrailers}")
+        handlePumpErrorPinned context sink handle standalone done downstreamClosed
+          (.userError s!"the upstream trailers {reprStr fields} differ from the declared downstream trailers {reprStr expectedTrailers}")
       else
-        pumpH1 sink handle standalone expectedTrailers (some fields)
-  | some .end => do
+        pumpH1Loop context sink handle standalone expectedTrailers (some fields) done downstreamClosed
+  | .ok (some .end) => do
       let trailersOk :=
         match seenTrailers, expectedTrailers with
         | none, expected => expected.isEmpty
         | some fields, expected => fields == expected
       if !trailersOk then
-        throw (.userError
-          s!"the upstream response ended without the declared trailers {reprStr expectedTrailers}")
+        handlePumpErrorPinned context sink handle standalone done downstreamClosed
+          (.userError s!"the upstream response ended without the declared trailers {reprStr expectedTrailers}")
       else do
-        let closeOutcome ← awaitClientPinned (Standalone.close standalone)
-        match closeOutcome with
-        | some note =>
-            throw (.userError s!"closing the upstream client reported {note.toString}")
-        | none =>
-            let status ← HttpServerLeanin.ResponseSink.«end» sink
-            match status with
-            | .ok => pure ()
-            | .closed => pure ()
-  | some (.head response) =>
-      throw (.userError
-        s!"the upstream stream delivered a second response head with status {response.status.code}")
-  | some (.piece _) =>
-      throw (.userError "the upstream streaming handle delivered a raw .piece event")
-  | some (.message _) =>
-      throw (.userError "the upstream streaming handle delivered a .message event")
-  | none =>
-      throw (.userError "the upstream streaming handle completed without an .end event")
+        LeanIn.Runtime.Pinned.liftIO (done.set true)
+        if !context.upstreamReuse then do
+          let closeOutcome ← awaitClientPinned (Standalone.close standalone)
+          match closeOutcome with
+          | some note =>
+              throw (.userError s!"closing the upstream client reported {note.toString}")
+          | none => pure ()
+        let status ← HttpServerLeanin.ResponseSink.«end» sink
+        match status with
+        | .ok => pure ()
+        | .closed => pure ()
+  | .ok (some (.head response)) =>
+      handlePumpErrorPinned context sink handle standalone done downstreamClosed
+        (.userError s!"the upstream stream delivered a second response head with status {response.status.code}")
+  | .ok (some (.piece _)) =>
+      handlePumpErrorPinned context sink handle standalone done downstreamClosed
+        (.userError "the upstream streaming handle delivered a raw .piece event")
+  | .ok (some (.message _)) =>
+      handlePumpErrorPinned context sink handle standalone done downstreamClosed
+        (.userError "the upstream streaming handle delivered a .message event")
+  | .ok none =>
+      handlePumpErrorPinned context sink handle standalone done downstreamClosed
+        (.userError "the upstream streaming handle completed without an .end event")
 
-partial def pumpH2 (sink : HttpServerLeanin.H2ResponseSink) (handle : StreamHandle)
+def pumpH1 (context : FixtureContext) (sink : HttpServerLeanin.ResponseSink)
+    (handle : StreamHandle) (standalone : Standalone) (expectedTrailers : Array Header)
+    (seenTrailers : Option (Array Header)) : LeanIn.Runtime.Pinned Unit := do
+  let done ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+  let downstreamClosed ← LeanIn.Runtime.Pinned.liftIO (IO.mkRef false)
+  let _ ← LeanIn.Runtime.Pinned.spawn
+    (h1SinkWatcher sink handle downstreamClosed done)
+  let cleanup : LeanIn.Runtime.Pinned Unit := do
+    let finished ← LeanIn.Runtime.Pinned.liftIO done.get
+    if finished then pure ()
+    else do
+      LeanIn.Runtime.Pinned.liftIO (done.set true)
+      cancelDownstreamUpstreamPinned context handle standalone
+  LeanIn.Runtime.Pinned.finally
+    (pumpH1Loop context sink handle standalone expectedTrailers seenTrailers
+      done downstreamClosed)
+    cleanup
+
+def handlePumpErrorE (context : FixtureContext)
+    (sink : HttpServerLeanin.H2ResponseSink) (handle : StreamHandle)
+    (standalone : Standalone) (done : IO.Ref Bool) (error : IO.Error) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let status? ← try
+      let status ← HttpServerLeanin.H2ResponseSink.status sink
+      pure (some status)
+    catch _ => pure none
+  let sinkClosed :=
+    match status? with
+    | some .closed => true
+    | _ => false
+  ioAsync (done.set true)
+  if sinkClosed then do
+    let _ ← HttpServerLeanin.H2ResponseSink.waitClosed sink
+    cancelDownstreamUpstreamE context handle standalone
+    pure ()
+  else do
+    cleanupUpstreamFailureE context (some handle) standalone
+    throw error
+
+partial def pumpH2Loop (context : FixtureContext)
+    (sink : HttpServerLeanin.H2ResponseSink) (handle : StreamHandle)
     (standalone : Standalone) (expectedTrailers : Array Header)
-    (seenTrailers : Option (Array Header)) : LeanIn.Task.EAsync IO.Error Unit := do
-  let event ← liftPolicyE (StreamHandle.next? handle)
-  match event with
-  | some (.data bytes) => do
+    (seenTrailers : Option (Array Header))
+    (done : IO.Ref Bool) : LeanIn.Task.EAsync IO.Error Unit := do
+  let outcome : Except IO.Error (Option Http.Session.StreamEvent) ←
+    try
+      pure (.ok (← liftPolicyE (StreamHandle.next? handle)))
+    catch error => pure (.error error)
+  match outcome with
+  | .error error => handlePumpErrorE context sink handle standalone done error
+  | .ok (some (.data bytes)) => do
       let status ← HttpServerLeanin.H2ResponseSink.write sink bytes
       match status with
-      | .ok => pumpH2 sink handle standalone expectedTrailers seenTrailers
-      | .closed => closeUpstreamE handle standalone
-  | some (.trailers fields) =>
+      | .ok => pumpH2Loop context sink handle standalone expectedTrailers seenTrailers done
+      | .closed => do
+          ioAsync (done.set true)
+          cancelDownstreamUpstreamE context handle standalone
+  | .ok (some (.trailers fields)) =>
       if fields != expectedTrailers then
-        throw (.userError
-          s!"the upstream trailers {reprStr fields} differ from the declared downstream trailers {reprStr expectedTrailers}")
+        handlePumpErrorE context sink handle standalone done
+          (.userError s!"the upstream trailers {reprStr fields} differ from the declared downstream trailers {reprStr expectedTrailers}")
       else
-        pumpH2 sink handle standalone expectedTrailers (some fields)
-  | some .end => do
+        pumpH2Loop context sink handle standalone expectedTrailers (some fields) done
+  | .ok (some .end) => do
       let trailersOk :=
         match seenTrailers, expectedTrailers with
         | none, expected => expected.isEmpty
         | some fields, expected => fields == expected
       if !trailersOk then
-        throw (.userError
-          s!"the upstream response ended without the declared trailers {reprStr expectedTrailers}")
+        handlePumpErrorE context sink handle standalone done
+          (.userError s!"the upstream response ended without the declared trailers {reprStr expectedTrailers}")
       else do
-        let closeOutcome ← liftClientE (Standalone.close standalone)
-        match closeOutcome with
-        | some note =>
-            throw (.userError s!"closing the upstream client reported {note.toString}")
-        | none =>
-            let status ← HttpServerLeanin.H2ResponseSink.«end» sink
-            match status with
-            | .ok => pure ()
-            | .closed => pure ()
-  | some (.head response) =>
-      throw (.userError
-        s!"the upstream stream delivered a second response head with status {response.status.code}")
-  | some (.piece _) =>
-      throw (.userError "the upstream streaming handle delivered a raw .piece event")
-  | some (.message _) =>
-      throw (.userError "the upstream streaming handle delivered a .message event")
-  | none =>
-      throw (.userError "the upstream streaming handle completed without an .end event")
+        ioAsync (done.set true)
+        if !context.upstreamReuse then do
+          let closeOutcome ← liftClientE (Standalone.close standalone)
+          match closeOutcome with
+          | some note =>
+              throw (.userError s!"closing the upstream client reported {note.toString}")
+          | none => pure ()
+        let status ← HttpServerLeanin.H2ResponseSink.«end» sink
+        match status with
+        | .ok => pure ()
+        | .closed => pure ()
+  | .ok (some (.head response)) =>
+      handlePumpErrorE context sink handle standalone done
+        (.userError s!"the upstream stream delivered a second response head with status {response.status.code}")
+  | .ok (some (.piece _)) =>
+      handlePumpErrorE context sink handle standalone done
+        (.userError "the upstream streaming handle delivered a raw .piece event")
+  | .ok (some (.message _)) =>
+      handlePumpErrorE context sink handle standalone done
+        (.userError "the upstream streaming handle delivered a .message event")
+  | .ok none =>
+      handlePumpErrorE context sink handle standalone done
+        (.userError "the upstream streaming handle completed without an .end event")
+
+def ignoreErrorsAsync (action : LeanIn.Task.EAsync IO.Error Unit) :
+    LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => action.step (fun _ ctx' => k () ctx') ctx⟩
+
+def pumpH2 (context : FixtureContext) (sink : HttpServerLeanin.H2ResponseSink)
+    (handle : StreamHandle) (standalone : Standalone) (expectedTrailers : Array Header)
+    (seenTrailers : Option (Array Header)) : LeanIn.Task.EAsync IO.Error Unit := do
+  let done ← ioAsync (IO.mkRef false)
+  let cleanup : LeanIn.Task.EAsync IO.Error Unit := do
+    let finished ← ioAsync done.get
+    if finished then pure ()
+    else do
+      ioAsync (done.set true)
+      let status? ← try
+          let status ← HttpServerLeanin.H2ResponseSink.status sink
+          pure (some status)
+        catch _ => pure none
+      match status? with
+      | some .closed =>
+          let _ ← HttpServerLeanin.H2ResponseSink.waitClosed sink
+          pure ()
+      | _ => pure ()
+      cancelDownstreamUpstreamE context handle standalone
+  LeanIn.Task.Async.finally
+    (pumpH2Loop context sink handle standalone expectedTrailers seenTrailers done)
+    (ignoreErrorsAsync cleanup)
 
 /-! ## P2 H1 route handler -/
 
@@ -332,66 +606,71 @@ def h1Handler (context : FixtureContext) :
     HttpServerLeanin.PinnedResponsePlanHandler FixtureContext :=
   fun ctx request => do
     let (path, query) := splitTarget request.head.target
-    let upstreamRequest := upstreamRequest ctx request.head.method path query request.head.headers
-    match standaloneConfig ctx upstreamRequest.url with
-    | .error detail =>
-        pure (.finite (failureResponse 502 detail))
-    | .ok config =>
-        let newOutcome : Except IO.Error Standalone ←
-          LeanIn.Runtime.Pinned.awaitTask
-            (mapClientErrorAsync (Standalone.new ctx.executor config ctx.controls))
-        match newOutcome with
-        | .error error =>
-            pure (.finite (failureResponse 502 (toString error)))
-        | .ok standalone => do
-            let openOutcome : Except IO.Error StreamHandle ←
-              LeanIn.Runtime.Pinned.awaitTask
-                (mapPolicyErrorAsync (Standalone.openStream standalone upstreamRequest .streaming))
-            match openOutcome with
-            | .error error => do
-                let _ ← LeanIn.Runtime.Pinned.awaitTask
-                  (mapClientErrorAsync (Standalone.close standalone))
+    let baseRequest := upstreamRequest ctx request.head.method path query request.head.headers
+    match ← readH1RequestBody request.body ByteArray.empty with
+    | .error error =>
+        pure (.finite (failureResponse 400 (toString error)))
+    | .ok body => do
+        let upstreamReq := { baseRequest with body := body }
+        match standaloneConfig ctx upstreamReq.url with
+        | .error detail =>
+            pure (.finite (failureResponse 502 detail))
+        | .ok config => do
+            let newOutcome ← acquireStandalonePinned ctx config
+            match newOutcome with
+            | .error error =>
                 pure (.finite (failureResponse 502 (toString error)))
-            | .ok handle => do
-                let headOutcome : Except IO.Error (Option Http.Session.StreamEvent) ←
+            | .ok standalone => do
+                let openOutcome : Except IO.Error StreamHandle ←
                   LeanIn.Runtime.Pinned.awaitTask
-                    (mapPolicyErrorAsync (StreamHandle.next? handle))
-                match headOutcome with
-                | .ok (some (.head response)) =>
-                    pure (.streaming (responseHeadOf response) {
-                      trailers := ctx.trailers
-                      produce := fun sink =>
-                        pumpH1 sink handle standalone ctx.trailers none })
-                | outcome => do
-                    closeUpstreamPinned handle standalone
-                    let detail :=
-                      match outcome with
-                      | .error error => error.toString
-                      | .ok (some event) => s!"the upstream stream delivered {describeStreamEvent event} before a head"
-                      | .ok none => "the upstream stream completed before a head"
-                    pure (.finite (failureResponse 502 detail))
+                    (mapPolicyErrorAsync
+                      (Standalone.openStream standalone upstreamReq .streaming))
+                match openOutcome with
+                | .error error => do
+                    cleanupUpstreamFailurePinned ctx none standalone
+                    pure (.finite (failureResponse 502 (toString error)))
+                | .ok handle => do
+                    let headOutcome : Except IO.Error (Option Http.Session.StreamEvent) ←
+                      LeanIn.Runtime.Pinned.awaitTask
+                        (mapPolicyErrorAsync (StreamHandle.next? handle))
+                    match headOutcome with
+                    | .ok (some (.head response)) =>
+                        pure (.streaming (responseHeadOf response) {
+                          trailers := ctx.trailers
+                          produce := fun sink =>
+                            pumpH1 ctx sink handle standalone ctx.trailers none })
+                    | outcome => do
+                        cleanupUpstreamFailurePinned ctx (some handle) standalone
+                        let detail :=
+                          match outcome with
+                          | .error error => error.toString
+                          | .ok (some event) => s!"the upstream stream delivered {describeStreamEvent event} before a head"
+                          | .ok none => "the upstream stream completed before a head"
+                        pure (.finite (failureResponse 502 detail))
 
 /-! ## P2 H2 route handler -/
 
+/-- H2 pass-through maps an owner-unbound P3 refusal in a bodyful handler to a finite 502
+before any upstream request; H2 request-body forwarding/duplex is unsupported here. -/
 def h2Handler (context : FixtureContext) :
     HttpServerLeanin.H2ResponsePlanHandler FixtureContext :=
   fun ctx request => do
     let (path, query) := splitTarget request.head.path
-    let upstreamRequest := upstreamRequest ctx request.head.method path query request.head.headers
-    match standaloneConfig ctx upstreamRequest.url with
+    let upstreamReq := upstreamRequest ctx request.head.method path query request.head.headers
+    match standaloneConfig ctx upstreamReq.url with
     | .error detail =>
         pure (h2FailureResult 502 detail)
     | .ok config => do
-        let newOutcome ← captureE (liftClientE (Standalone.new ctx.executor config ctx.controls))
+        let newOutcome ← acquireStandaloneE ctx config
         match newOutcome with
         | .error error =>
             pure (h2FailureResult 502 (toString error))
         | .ok standalone => do
             let openOutcome ← captureE
-              (liftPolicyE (Standalone.openStream standalone upstreamRequest .streaming))
+              (liftPolicyE (Standalone.openStream standalone upstreamReq .streaming))
             match openOutcome with
             | .error error => do
-                let _ ← captureE (liftClientE (Standalone.close standalone))
+                cleanupUpstreamFailureE ctx none standalone
                 pure (h2FailureResult 502 (toString error))
             | .ok handle => do
                 let headOutcome ← captureE (liftPolicyE (StreamHandle.next? handle))
@@ -400,9 +679,9 @@ def h2Handler (context : FixtureContext) :
                     pure (.streaming (responseHeadOf response) {
                       trailers := ctx.trailers
                       produce := fun sink =>
-                        pumpH2 sink handle standalone ctx.trailers none })
+                        pumpH2 ctx sink handle standalone ctx.trailers none })
                 | outcome => do
-                    closeUpstreamE handle standalone
+                    cleanupUpstreamFailureE ctx (some handle) standalone
                     let detail :=
                       match outcome with
                       | .error error => error.toString
@@ -424,6 +703,17 @@ structure ProxyServerConfig where
   carriers : Nat := 1
   h2Options : HttpServerLeanin.H2Options := {}
   maxBodyBytes : Nat := 1 <<< 20
+  /-- The serving H1 route's request limits; H1 over-limit requests are refused by the route
+  before the handler is entered. -/
+  requestLimits : HttpServerLeanin.RequestLimits := {}
+  /-- Share one upstream standalone client across requests so completed H1 carriers and the
+  HTTP/2 connection are reused until a terminal upstream failure drops the client. -/
+  upstreamReuse : Bool := false
+  /-- The HTTP/1.1 carrier count the shared upstream client may grow to. -/
+  upstreamMaxConnections : Nat := 1
+  /-- Absolute deadline on the server's injected harness clock for upstream exchange reads;
+  advance the clock with `ProxyServer.advanceClock` to make a withheld upstream fail. -/
+  upstreamDeadlineAt : Option Nat := none
 
 structure ProxyServer where
   port : Nat
@@ -431,6 +721,7 @@ structure ProxyServer where
   task : _root_.Task (Except IO.Error Unit)
   /-- The configured accept bound; `some n` is a bounded route and `none` is unbounded. -/
   connections : Option Nat
+  harnessClock : LeanIn.Runtime.HarnessClock
   failures : Std.Mutex (Array String)
   stopped : Std.Mutex Bool
 
@@ -484,7 +775,9 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
     | .ok trailers => pure trailers
     | .error detail => throw (IO.userError detail)
   let executor : ProxyExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let controls ← freshControls executor
+  let (harnessClock, controls) ←
+    freshControlsWithDeadline executor config.upstreamDeadlineAt
+  let clientSlot ← UpstreamClientSlot.new
   let context : FixtureContext := {
     executor := executor
     upstream := config.upstream
@@ -492,7 +785,10 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
     upstreamPort := config.upstreamPort
     trailers := trailers
     controls := controls
-    maxBodyBytes := config.maxBodyBytes }
+    maxBodyBytes := config.maxBodyBytes
+    upstreamReuse := config.upstreamReuse
+    upstreamMaxConnections := config.upstreamMaxConnections
+    clientSlot := clientSlot }
   let announce ← Announce.new
   let failures ← Std.Mutex.new (#[] : Array String)
   let task : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
@@ -503,6 +799,7 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
               HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink
                 executor context config.carriers (LeanIn.Runtime.loopback 0)
                 (h1Handler context)
+                (requestLimits := config.requestLimits)
                 (count? := config.connections)
                 (announce := fun address _ => Announce.publish announce address)
             match outcome with
@@ -536,11 +833,20 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
         executor := executor
         task := task
         connections := config.connections
+        harnessClock := harnessClock
         failures := failures
         stopped := ← Std.Mutex.new (false : Bool) }
 
 def ProxyServer.failureTexts (server : ProxyServer) : IO (Array String) :=
   server.failures.atomically do pure (← get)
+
+/-- Advance the server's injected harness clock to its next scheduled timer or deadline. -/
+def ProxyServer.advanceClock (server : ProxyServer) : IO Bool :=
+  LeanIn.Runtime.HarnessClock.advance server.harnessClock
+
+/-- The server's injected harness clock instant, in monotone nanoseconds. -/
+def ProxyServer.clockNow (server : ProxyServer) : IO Nat :=
+  LeanIn.Runtime.HarnessClock.now server.harnessClock
 
 def ProxyServer.stop (server : ProxyServer) : IO Unit := do
   let first ← server.stopped.atomically do
