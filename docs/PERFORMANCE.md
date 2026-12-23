@@ -83,7 +83,7 @@ working-tree production state landed as commit
 commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-22T11:01:30Z`),
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
-matched-client reference matrix (2026-12-22)**.
+matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record will be added under a new recorded section after the reference run, and no v0.27.0 reference rows are claimed yet.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -402,7 +402,7 @@ Per headline row, the event that produces its re-measurement is whichever comes 
    connection-task/executor-worker/scheduling path; or
 1. the next run on the leased reference gcloud instance, whose figures replace these workstation
    baselines as the canonical rows (the workstation figures remain recorded here as the
-   development-loop baseline with this caveat).
+   development-loop baseline with this caveat). The v0.27.0 implementation-surface records are the sections listed at the opening of this document; the v0.27.0 matched-thread reference record will be added under a new recorded section after the reference run, and no v0.27.0 reference rows are claimed here. Matched-thread rows remain the only accepted Node and hyper comparison; any unmatched-thread row is diagnostic-only.
 
 The focused client performance harness baseline is prepared but not yet recorded: no
 reference-instance rows exist yet. The canonical pre-optimization reference baseline remains to
@@ -9092,6 +9092,697 @@ asserted. They make no release or canonical claim, and no reference-instance row
 claimed. The recorded `v0.30.0` section and earlier sections and rows remain preserved as history
 and are not re-measured by this pin move. Re-measure this section whenever the LeanIn pin, loader
 commands, or bench-serving changes.
+
+## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)
+
+This section records the H2A adoption of the LeanIn `v0.30.0` eager/ready owner-lane fast path
+on the HTTP/2 inline serving shapes, together with paired workstation measurements, callgrind,
+strace, stage-counter diagnostics, contract results, and retained residuals. All figures are
+recorded as printed and never asserted in bench drivers; no threshold, speedup, strict sequential
+lock-free, or zero-allocation claim is made, and earlier sections and rows remain preserved as
+history.
+
+### Measured code state, pins, and construction
+
+Measured base: `c8f963d75af0aa9411fbfcefcef28805bddc6aa6` (`c8f963d`, LeanIn `v0.30.0` at commit
+`6d07ef3f43296b257f7798846d05a051069c976c` with the P2 streaming-response-sink routes and `sc_tls`
+`v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`). Measured final:
+`d53e885c81cd14ce998f46a303aaef6cc998fab1` (`d53e885`), with `H2.lean` sha256
+`b6e5f7928224baf87637868fe600d978d037f5d4e9a30c9848b8ae689d8c15a9` and
+`H2InlineFastPathContract.lean` sha256
+`92668d2669dc80028abbfc00ccdb072450c69fd4f9b763664735d0b64dfa8632`. Final rebased alignment commit
+`4802275183c4edbf85d0b936ad48b4e193873165` (`4802275`) carries `H2.lean` sha256
+`287a47645b5a66757eeee2b15fcf5c9d4375d2a91bebcc604221bb28bfca08cc` and contract sha256
+`dcaa15d548036d42df900215c218dfa911ff36784d7cea1b66bd1833716a17db`; the delta after `d53e885` is
+comment/header-only and the normalized non-comment source is identical to measured `H2.lean`
+`b6e5f792...` and contract `92668d26...`. The paired throughput and callgrind rows below stay tied
+to `c8f963d` versus `d53e885`; no new measurements are claimed on `4802275`.
+
+Host `guanyin`, Linux `6.18.68` x86_64, `nproc=32`, `AMD Ryzen 9 7950X3D 16-Core Processor`,
+governor `performance`, shared host; load average at capture `4.35 3.50 2.47 3/2488 1631853`.
+Tools: Lean 4.35.0, h2load `nghttp2/1.70.0`, valgrind 3.27.1, strace 7.3, Node `v24.22.3`, Python
+3.13.18, Nix 2.35.6. Paired throughput and CPU rows are same-session base/final; raw measurement
+artifacts stay outside the tracked repository. Binaries were rebuilt after removing
+`bench/.lake/build` and `packages/http-server-leanin/.lake/build` in each tree. Workloads: paired
+`h2load -n 4000 -p h2c -m 8 -c 4` (one discard warmup `-n 1000` per arm, 3 measured rounds,
+alternating base then final, fresh FIFO-held-stdin `bench-serving --mode <mode> --workers <w>`
+per arm/run); callgrind c1 m8 `h2load -n 300 -c 1 -m 8 -p h2c` under `taskset` server pinning
+and `valgrind --tool=callgrind --instr-atstart=no` with `callgrind_control -i on`/`off`;
+callgrind floor `h2load -n 1 -c 1 -m 8 -p h2c`; strace attach after a 20-request sequential
+warmup over a 200-request window; stage counters through `H2_STAGE_INSTRUMENT=<dump>|1` on 20
+sequential GET `/bench`. Server CPU ticks are `/proc/<server_pid>/stat` fields 14+15 (`utime` +
+`stime`, 100 Hz scheduler ticks) read immediately before and after `h2load`; `ticks/1000 req` is
+ticks * 1000 / completed per measured run.
+
+Scope: the strict per-request route/runtime lock-free acceptance applies to the H2 inline and
+dispatch-inline routes only. Mailbox adoption is explicitly deferred (#298/#302/#316) and the
+mailbox route is measured as a behavior-preservation control. The approved eager/ready
+owner-lane fast path covers attested eager/fixed response sources, already-buffered or
+parse-pending bodyless requests, and ready owner-lane send/receive; sequential empty-buffer
+receive fallback remains documented residual `#319`. The H2FP21-H2FP23 inline owner-lane rows and
+23-field `h2-stage` keys belong to `http-server-leanin-h2-inline-fastpath-contract`: `request`,
+`connection`, `stream`, `accept`, `read`, `decode`, `stream-open`, `handler-start`, `handler-done`,
+`response-encode`, `write-complete`, `spawns`, `channel`, `outcome-awaits`, `locks`, `waits`,
+`wake-alls`, `owner-stops`, `targeted-wakes`, `ring`, `sync-handlers`, `deferred-handlers`. The
+P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes and their behavior are preserved; the
+final contract log records 5922 PASS / 0 FAIL including 1316 PS rows.
+
+### Paired throughput, server ticks, and p-scaling
+
+Base -> final paired rows; `ratio` is a recorded final/base quotient of medians, not a threshold
+or speedup claim. All measured rows completed 4000 requests with 0 failed/errored/timeout.
+
+| mode | workers | base median req/s (raw) | final median req/s (raw) | final/base req/s | base/final ticks per 1000 req | load before->after |
+| --- | ---: | --- | --- | ---: | --- | --- |
+| inline | 1 | 31988.48 (30578.94, 31991.81, 31988.48) | 55363.32 (56269.08, 52912.85, 55363.32) | 1.7307 | 3.25 / 1.75 | 1.40->1.40 |
+| inline | 2 | 27951.89 (27951.89, 25782.67, 31676.64) | 106886.14 (113597.64, 106886.14, 102291.33) | 3.8239 | 4.75 / 1.75 | 1.27->1.27 |
+| inline | 4 | 31604.06 (31604.06, 34148.34, 29167.70) | 95957.78 (114754.57, 95957.78, 69619.70) | 3.0362 | 6.50 / 1.50 | 1.14->1.14; 1.24->1.24 |
+| inline | 8 | 35004.51 (35004.51, 51111.03, 33450.97) | 216813.92 (219780.22, 216813.92, 113055.03) | 6.1939 | 6.25 / 1.50 | 1.21->1.21 |
+| inline-dispatch | 1 | 29236.56 (28069.19, 30938.20, 29236.56) | 56732.76 (51116.90, 56850.48, 56732.76) | 1.9405 | 3.25 / 1.50 | 1.29->1.29 |
+| inline-dispatch | 2 | 30423.80 (24156.05, 30423.80, 35354.74) | 70613.99 (52820.62, 93600.09, 70613.99) | 2.3210 | 5.25 / 1.50 | 1.24->1.24 |
+| inline-dispatch | 4 | 34064.59 (30228.83, 38755.56, 34064.59) | 102092.90 (92351.03, 102092.90, 177951.78) | 2.9970 | 4.50 / 2.00 | 1.14->1.14; 1.14->1.21; 1.21->1.21 |
+| inline-dispatch | 8 | 38835.71 (38835.71, 48179.42, 37330.84) | 99681.02 (178898.88, 99681.02, 75196.45) | 2.5667 | 5.50 / 1.75 | 1.36->1.36 |
+| mailbox | 1 | 29321.64 (29558.03, 29321.64, 28958.02) | 28154.54 (28077.07, 29488.96, 28154.54) | 0.9602 | 3.25 / 3.25 | 1.29->1.29 |
+| mailbox | 2 | 34082.87 (34082.87, 37876.28, 33940.30) | 36990.11 (36990.11, 27089.63, 37631.12) | 1.0853 | 4.00 / 4.75 | 1.24->1.24; 1.27->1.27 |
+| mailbox | 4 | 37402.40 (30139.09, 38457.84, 37402.40) | 36611.93 (27063.60, 38990.92, 36611.93) | 0.9789 | 5.50 / 4.75 | 1.14->1.14 |
+| mailbox | 8 | 45996.04 (45996.04, 46922.47, 38910.88) | 40788.86 (41544.20, 29967.04, 40788.86) | 0.8868 | 6.75 / 7.50 | 1.21->1.21; 1.21->1.36; 1.36->1.36 |
+
+Paired latency rows (base/final raw three rounds, h2load p50/p99):
+
+| mode | workers | base p50 | final p50 | base p99 | final p99 |
+| --- | ---: | --- | --- | --- | --- |
+| inline | 1 | 1.00ms; 982us; 961us | 554us; 552us; 559us | 1.51ms; 1.11ms; 1.35ms | 788us; 1.02ms; 831us |
+| inline | 2 | 801us; 1.37ms; 791us | 266us; 284us; 293us | 2.05ms; 1.58ms; 1.92ms | 411us; 451us; 437us |
+| inline | 4 | 704us; 776us; 916us | 265us; 256us; 438us | 2.06ms; 1.20ms; 1.96ms | 365us; 507us; 584us |
+| inline | 8 | 768us; 612us; 677us | 128us; 129us; 230us | 1.17ms; 713us; 1.81ms | 225us; 216us; 363us |
+| inline-dispatch | 1 | 1.10ms; 997us; 1.02ms | 593us; 548us; 552us | 1.96ms; 1.41ms; 2.14ms | 1.04ms; 739us; 587us |
+| inline-dispatch | 2 | 942us; 920us; 888us | 590us; 314us; 438us | 2.37ms; 1.30ms; 1.03ms | 747us; 683us; 494us |
+| inline-dispatch | 4 | 794us; 590us; 779us | 324us; 255us; 149us | 1.96ms; 1.04ms; 1.20ms | 521us; 429us; 372us |
+| inline-dispatch | 8 | 592us; 634us; 592us | 144us; 269us; 410us | 1.02ms; 850us; 1.64ms | 380us; 544us; 459us |
+| mailbox | 1 | 1.07ms; 1.08ms; 1.09ms | 1.09ms; 1.07ms; 1.08ms | 1.15ms; 1.18ms; 1.37ms | 1.59ms; 1.20ms; 1.96ms |
+| mailbox | 2 | 798us; 815us; 792us | 841us; 841us; 817us | 1.27ms; 1.02ms; 1.25ms | 1.03ms; 2.29ms; 1.03ms |
+| mailbox | 4 | 931us; 579us; 577us | 895us; 785us; 848us | 1.76ms; 1.31ms; 1.35ms | 2.93ms; 977us; 1.10ms |
+| mailbox | 8 | 616us; 622us; 673us | 660us; 906us; 672us | 1.25ms; 1.24ms; 1.50ms | 1.37ms; 1.75ms; 1.83ms |
+
+Scaling factor per row is the recorded median req/s at worker count `w` divided by the recorded
+median req/s at `w=1` for the same arm and mode; values are recorded, not asserted.
+
+| mode | workers | base median req/s | base p/w=p1 | final median req/s | final p/w=p1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| inline | 1 | 31988.48 | 1.0000 | 55363.32 | 1.0000 |
+| inline | 2 | 27951.89 | 0.8738 | 106886.14 | 1.9306 |
+| inline | 4 | 31604.06 | 0.9880 | 95957.78 | 1.7332 |
+| inline | 8 | 35004.51 | 1.0943 | 216813.92 | 3.9162 |
+| inline-dispatch | 1 | 29236.56 | 1.0000 | 56732.76 | 1.0000 |
+| inline-dispatch | 2 | 30423.80 | 1.0406 | 70613.99 | 1.2447 |
+| inline-dispatch | 4 | 34064.59 | 1.1651 | 102092.90 | 1.7995 |
+| inline-dispatch | 8 | 38835.71 | 1.3283 | 99681.02 | 1.7570 |
+| mailbox | 1 | 29321.64 | 1.0000 | 28154.54 | 1.0000 |
+| mailbox | 2 | 34082.87 | 1.1624 | 36990.11 | 1.3138 |
+| mailbox | 4 | 37402.40 | 1.2756 | 36611.93 | 1.3004 |
+| mailbox | 8 | 45996.04 | 1.5687 | 40788.86 | 1.4487 |
+
+### Callgrind c1 m8 window, floor increments, and residuals
+
+Callgrind c1 m8 workload: one fresh `bench-serving --mode <mode> --workers 1` per arm under
+`taskset -c 2 valgrind --tool=callgrind --instr-atstart=no`, `h2load -n 300 -c 1 -m 8 -p h2c` on
+`taskset -c 3` loopback, `callgrind_control -i on`/`off` around h2load, stdin closed so the
+server exits cleanly and writes the profile. Every run completed 300 succeeded / 0 failed / 0
+errored / 0 timeout. Self Ir is parsed skipping callee-inclusive records after `calls=` lines and
+matches the single `totals:` footer in every profile; calls/req are symbol call counts.
+
+| metric | inline base | inline final | inline-dispatch base | inline-dispatch final | mailbox base | mailbox final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ir/req | 196155.1 | 141093.3 | 198503.8 | 141050.6 | 225984.7 | 239104.6 |
+| allocator entry calls/req | 1138.930 (341679) | 1195.363 (358609) | 1151.930 (345579) | 1195.047 (358514) | 1380.967 (414290) | 1457.863 (437359) |
+| Std_Mutex\* symbol calls/req | 29.370 (8811) | 0.093 (28) | 29.460 (8838) | 0.090 (27) | 36.647 (10994) | 37.197 (11159) |
+| Std_Condvar\* symbol calls/req | 2.007 (602) | 0.000 (0) | 2.007 (602) | 0.000 (0) | 2.007 (602) | 2.013 (604) |
+| pthread_mutex_lock calls/req | 36.683 (11005) | 0.477 (143) | 36.960 (11088) | 0.473 (142) | 41.527 (12458) | 43.083 (12925) |
+| pthread_cond_broadcast calls/req | 3.013 (904) | 0.000 (0) | 3.013 (904) | 0.000 (0) | 3.013 (904) | 3.020 (906) |
+| Task.Join.new calls/req | 0.007 (2) | 0.007 (2) | 0.007 (2) | 0.007 (2) | 1.007 (302) | 1.007 (302) |
+| OwnerStop\* symbol calls/req | 11.867 (3560) | 0.020 (6) | 12.107 (3632) | 0.020 (6) | 10.573 (3172) | 11.840 (3552) |
+| StopHook/onStopItem symbol calls/req | 33.680 (10104) | 0.013 (4) | 34.067 (10220) | 0.013 (4) | 27.367 (8210) | 29.817 (8945) |
+| Leaf.watchCancel\* calls/req | 12.063 (3619) | 0.000 (0) | 12.063 (3619) | 0.000 (0) | 12.063 (3619) | 12.080 (3624) |
+| raw/direct registry calls/req | 2.013 (604) | 0.000 (0) | 2.013 (604) | 0.000 (0) | 2.013 (604) | 2.013 (604) |
+| Io_ownerWritePlan calls/req | 0.000 (0) | 3.020 (906) | 0.000 (0) | 3.020 (906) | 0.000 (0) | 0.000 (0) |
+| np_ctx_owner_try_writev calls/req | 0.000 (0) | 1.003 (301) | 0.000 (0) | 1.003 (301) | 0.000 (0) | 0.000 (0) |
+| np_ctx_owner_read_buffered calls/req | 1.093 (328) | 0.130 (39) | 1.193 (358) | 0.130 (39) | 1.380 (414) | 1.900 (570) |
+| CarrierLoop.notePoll calls/req | 1.020 (306) | 0.137 (41) | 1.017 (305) | 0.137 (41) | 1.020 (306) | 1.020 (306) |
+| PinnedConn.recvOnDeliverRoute calls/req | 0.000 (0) | 0.780 (234) | 0.000 (0) | 0.780 (234) | 0.000 (0) | 0.000 (0) |
+| PinnedConn.recvWithPinned family calls/req | 1.003 (301) | 0.000 (0) | 1.003 (301) | 0.000 (0) | 1.003 (301) | 1.007 (302) |
+
+Allocator public entrypoint breakdown (calls/req, raw counts in parentheses): `mi_malloc`
+237.803/409.140 inline, 240.770/409.013 inline-dispatch, 292.447/310.177 mailbox; `mi_free`
+813.700/763.473, 822.953/763.283, 974.107/1029.510; `malloc` 40.753/11.413, 41.143/11.413,
+54.247/56.140; `free` 42.643/11.320, 43.033/11.320, 56.137/58.000.
+
+The `n=1` setup floor (`h2load -n 1 -c 1 -m 8 -p h2c`) isolates request-scaling increments:
+allocator entry 1130.746 -> 1187.873 inline (base -> final), 1144.281 -> 1187.853
+inline-dispatch, 1370.358 -> 1446.649 mailbox; `pthread_mutex_lock` increment 36.351 -> 0.381
+inline, 36.642 -> 0.381 inline-dispatch, 41.040 -> 42.639 mailbox; `Leaf.watchCancel` increment
+12.023 -> 0.000 inline and inline-dispatch, 11.983 -> 12.000 mailbox; `CarrierLoop.notePoll`
+increment 1.007 floor 5 -> 0.127 floor 3 inline, 1.003 floor 5 -> 0.127 floor 3 inline-dispatch,
+1.000 floor 7 -> 1.000 floor 7 mailbox; `OwnerStop` increment 11.722 -> 0.000 inline, 11.973 ->
+0.000 inline-dispatch, 10.391 -> 11.699 mailbox; `Std_Mutex` increment 29.130 -> 0.000 inline,
+29.231 -> 0.000 inline-dispatch, 36.314 -> 36.880 mailbox; `Task.Join.new` increment 0.000
+inline/inline-dispatch and 1.000 mailbox unchanged.
+
+Residual `#319` sequential/non-eager rows (documented, not hidden): `pthread_mutex_lock` increment
+`0.381/req` and `CarrierLoop.notePoll` increment `0.127/req` with floor `3`; stop-registration/
+commit basemutex approximately `5/req`; global `Leaf.watchCancel` observer locks `3/req`, `8`
+wrapper-inclusive; pinned scheduling `pinnedTaken` `2/req`; downstream inline `Task.Cancel.new`
+allocating `2` internal `Std.Mutex` cells/req (not locked on the fast path). Eager send and eager
+receive call-arc analysis records zero eager C allocation, payload copy, sync, join/stop, registry
+or wake calls on the final inline and dispatch-inline arms (eager source symbols 10, recv source
+symbols 3, Lean result allocation 1812 eager / 195 recv); mailbox final remains behavior
+preservation (eager source 3, recv source 3, Lean result allocation 2850 recv). No claim is made
+that all inlined/runtime work, Lean result allocation, or remaining `TableRef`/`ProcessWaits`/
+carrier-loop/raw-registry calls are zero.
+
+Adverse allocator rows disclosed: inline allocator entry calls/req 1138.93 -> 1195.36 and
+dispatch-inline 1151.93 -> 1195.05, with Ir/req 196155.1 -> 141093.3 and 198503.8 -> 141050.6;
+mailbox route behavior-preservation control Ir/req 225984.7 -> 239104.6 and allocator calls/req
+1380.967 -> 1457.863. Mailbox route adoption and speedups remain deferred (#298 option 2+1 /
+scope ruling, #302/#316) and are not claimed lock-free or faster.
+
+### strace and stage-counter rows
+
+strace attach (`strace -f -c -p`, after a 20-request sequential warmup, 200 sequential GET
+`/bench`, server pinned `taskset -c 2`, idle row 0 requests for 1s): inline and dispatch-inline
+window total syscalls 824 -> 621 (`4.120` -> `3.105/req`), `epoll_pwait` 415 -> 213, `read`
+203 -> 202, `write` 203 -> 2, `writev` 0 -> 201, `futex` 0 -> 0, `close` 1 -> 1, client/server
+rc 0/0; idle 18 syscalls both sides. Mailbox window is unchanged at 824 syscalls (`4.120/req`,
+`epoll_pwait` 415, `read` 203, `write` 203, `writev` 0, `futex` 0) and idle 18.
+
+Stage-counter rows (`H2_STAGE_INSTRUMENT` request=1 records; route-level counters, not a runtime
+profiler). Base dumps lack the appended fields (`locks`, `waits`, `wake-alls`, `owner-stops`,
+`targeted-wakes`, `ring`, `sync-handlers`, `deferred-handlers`), recorded as absent, not zero;
+base external rows record `spawns=0 channel=0 outcome-awaits=1` inline/inline-dispatch and
+`spawns=1 channel=1 outcome-awaits=1` mailbox. Contract rows (H2FP21-H2FP23) and final external
+rows:
+
+| source | arm | appended fields |
+| --- | --- | --- |
+| H2FP21 Arm A | inline owner-lane fast path, synchronous | `spawns=0 channel=0 outcome-awaits=0 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=0 ring=0 sync-handlers=1 deferred-handlers=0` |
+| H2FP21 Arm B | inline deferred handler | `spawns=0 channel=0 outcome-awaits=1 locks=0 waits=0 wake-alls=0 owner-stops=1 targeted-wakes=1 ring=1 sync-handlers=0 deferred-handlers=1` |
+| H2FP22 Arm A | inline gated fallback, synchronous control | `spawns=0 channel=0 outcome-awaits=0 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=0 ring=0 sync-handlers=1 deferred-handlers=0` |
+| H2FP22 Arm B | inline opt-in prefetch gated fallback | `spawns=0 channel=0 outcome-awaits=1 locks=0 waits=0 wake-alls=0 owner-stops=1 targeted-wakes=1 ring=1 sync-handlers=1 deferred-handlers=0` |
+| H2FP22 Arm C | inline default generic gated fallback | `spawns=0 channel=0 outcome-awaits=3 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=3 ring=3 sync-handlers=1 deferred-handlers=0` |
+| H2FP23 Arm A | v0.30 eager fast path, synchronous attested | `spawns=0 channel=0 outcome-awaits=0 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=0 ring=0 sync-handlers=1 deferred-handlers=0` |
+| H2FP23 Arm B | v0.30 eager fast path, deferred handler | `spawns=0 channel=0 outcome-awaits=1 locks=0 waits=0 wake-alls=0 owner-stops=1 targeted-wakes=1 ring=1 sync-handlers=0 deferred-handlers=1` |
+| external final `/bench` 20 GET | inline | `spawns=0 channel=0 outcome-awaits=0 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=0 ring=0 sync-handlers=1 deferred-handlers=0` |
+| external final `/bench` 20 GET | inline-dispatch | `spawns=0 channel=0 outcome-awaits=0 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=0 ring=0 sync-handlers=1 deferred-handlers=0` |
+| external final `/bench` 20 GET | mailbox | `spawns=1 channel=1 outcome-awaits=1 locks=0 waits=0 wake-alls=0 owner-stops=0 targeted-wakes=0 ring=0 sync-handlers=0 deferred-handlers=0` |
+
+H2FP21-H2FP23 are green in the final contract log (`PASS=5922`, `FAIL=0`; PS rows `PASS=1316`,
+`FAIL=0`), which also records the P2 inline sink/trailer/credit/reset/failure/dispatch/body-order
+and pinned-recv contracts on final bytes. Upstream LeanIn v0.30.0 `pinnedOwnerLane` selector
+records OWN9/OWN10/OWN13/OWN14 and the P300 record schema validated, but the 46-run P300 callgrind
+campaign was not rerun; no upstream timing result is claimed here.
+
+### Exact commands and observed results
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-inline-fastpath-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-proxy-streaming-sink-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-proxy-streaming-sink-contract'
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/route-matrix-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+```
+
+- Final inline contract log (measured final `H2.lean` sha256 `b6e5f792...`): 5922 PASS / 0 FAIL,
+  PS 1316 PASS / 0 FAIL, exit 0; H2FP21-H2FP23 rows green.
+- P2 sink/streaming rows are summarized from that final contract log, not re-run separately by
+  the measurement series; the final gate contract run covered pinned-recv and the five sink
+  routes.
+- Shape and formatting commands above are the repository's doc-shape checks; values are recorded,
+  never asserted.
+
+### Limits, reference-instance status, and cadence
+
+These are shared-workstation development-loop rows on a shared host; paired rows are
+same-session base/final and prior v0.29.1 rows are cross-session reference values only. No
+threshold, speedup, zero-allocation, or strict sequential-lock-free claim is made; callgrind
+counts are windowed compiled-symbol call/arc counts under the recorded workloads and inlined
+calls and kernel work are invisible; `n=1` floor subtraction isolates request scaling but keeps
+keepalive/read-batching differences; strace windows attach after warmup and detach before
+teardown; stage counters are route-emitted request=1 instrumentation, not a runtime-wide
+profiler. P2 sink rows are summarized from the existing final gate log. Upstream selectors not
+rerun are recorded prerequisite residuals, not inferred passes. No release or canonical claim is
+made and no reference-instance rows are recorded in this section. Re-measure this section
+whenever `H2.lean`, the LeanIn pin, `bench-serving`, or the H2 inline route changes; append an
+addendum if only committed comments change, tying the measured executable hash to the final hash
+without claiming new measurements.
+
+## Recorded H1Q queued placement and rehome (LeanIn v0.30.0)
+
+This section records the H1Q true lane placement and rehome for the carrier-group queued-buffered
+and single-queued-buffered routes on LeanIn `v0.30.0`, including fixed-work latency and
+throughput rows, connection distribution, the G1 placement contract, paired h2load scaling,
+callgrind, strace, clean stdin-EOF exit, and tests. All figures are recorded as printed and never
+asserted in bench drivers; no strict 100 ms-elimination claim is made.
+
+Measured base: `14e6109874976d2881326160ff729c79bbfbb6af` (`14e6109`), an isolated base tree with
+LeanIn `v0.30.0` (commit `6d07ef3f43296b257f7798846d05a051069c976c`) and `sc_tls` `v0.8.0`
+(commit `766d720d0cc55416b634772b192f807265c2e6c2`). Measured final: code tip
+`84f5b7144f95e46121636850aa29dfa0fcd77f26` (`84f5b71`, commits `e7636cf` carrier-group rehome,
+`2745982` single-queued rehome, `84f5b71` carrier-group carrier-exit acceptor completion), with
+subsequent doc-prose-only commit `0aa3139` leaving the measured `bench-serving` binary sha
+unchanged and `Server.lean` code identical. Measured `Server.lean` sha256
+`cfffa8450a0b565aa413b5ed76555f6c56761f3d1924da9663f840c7870e5005` (final doc-prose-only commit
+`0aa3139` sha `46ee6a16...`, same binary sha); final `bench-serving` sha256
+`ef4ced3dea6c83006ef598b910266d121d0a7b2708a3a89de8469014986ddac3`; base `bench-serving`
+sha256 `8d84ee970fac63ef4611aa0a616544698c3379dd2270b66d1026521c58a89b9c`. Host: `AMD Ryzen 9 7950X3D 16-Core Processor`, 32 CPUs, Linux `6.18.68`, Lean 4.35.0, h2load `nghttp2/1.70.0`
+(workstation development loop; no reference-cloud rows claimed here).
+
+Placement: `serveH1CarrierGroupQueuedBuffered` remains carrier-group/queued/buffered/h1 with `p`
+workers = `p` carriers = `p` acceptors sharing one group-bound listener/port; for `p > 1`, each
+accepted fresh connection is rehomed through public `Conn.rehome` to a target carrier's loop
+chosen round-robin from the other carriers, and its buffered body and handler run inline on that
+target carrier's owner lane with a per-connection delivery route installed (`Conn.setDelivery`,
+direct view when qualified and the general fallback otherwise); `p = 1` runs the body on its own
+carrier's owner lane without rehome. `onAccepted?` reads the accepting-loop id once on the
+acceptor thread before any rehome and invokes `observe` with that cached value on the target body
+lane. The v0.30.0 group-listener accepted connections are `pinned := true`, so
+`Io.directViewPlan` returns `none` on the pinned group-listener path: direct-slot counts record
+`hits=0` and `fallbacks=0` (limitation, contract G1 records the observed counts). `serveH1SingleQueuedBuffered`
+remains single/queued/buffered/h1 with one dedicated acceptor on the caller-owned loop and `n`
+pool workers on the caller's executor (acceptor not one of the `n` pool workers): each accepted
+fresh connection is assigned round-robin to a pool worker `w` in `0..n-1`, rehomed to that
+worker's carrier loop before any I/O, and its body task is placed on that target worker's owner
+lane through `Spawn.spawnOn`; the task publishes the target's home-lane delivery route on the
+connection, installs a direct view when one qualifies, and drives the existing buffered
+connection machine inline. Body completion and refusal deliveries target the acceptor executor's
+worker-0 lane through its installed home wake, falling back to its live owner-poll session.
+`onAccepted?` reads `Conn.acceptedLoopId?` once on the acceptor thread before any rehome and
+invokes `observe` with that cached value on its pool body worker.
+
+### Fixed-work latency, throughput, and connection distribution
+
+Client: `fixed-work-client.mjs` (C = n sequential keep-alive connections share exactly 2000
+completed requests, 200-byte fixed responses, wall time from first send to last response; no
+100 ms outliers observed on any arm). Throughput is a short fixed-work window and noisy; paired
+h2load rows below carry the longer window. All 12 fixed-work arms recorded `exited=1`.
+
+| arm (workers) | side | completed | elapsed ms | req/s | p50 ms | p99 ms | max ms | >50 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| carrier-group-queued-buffered-2 | base | 2000 | 30.693 | 65160 | 0.022 | 0.133 | 0.793 | 0 |
+| carrier-group-queued-buffered-2 | final | 2000 | 41.692 | 47971 | 0.028 | 0.303 | 1.186 | 0 |
+| carrier-group-queued-buffered-4 | base | 2000 | 70.559 | 28345 | 0.066 | 0.951 | 1.811 | 0 |
+| carrier-group-queued-buffered-4 | final | 2000 | 36.342 | 55033 | 0.039 | 0.412 | 3.423 | 0 |
+| carrier-group-queued-buffered-8 | base | 2000 | 37.252 | 53689 | 0.090 | 0.681 | 1.408 | 0 |
+| carrier-group-queued-buffered-8 | final | 2000 | 37.052 | 53978 | 0.101 | 0.773 | 1.388 | 0 |
+| single-queued-buffered-2 | base | 2000 | 60.806 | 32892 | 0.044 | 0.212 | 3.591 | 0 |
+| single-queued-buffered-2 | final | 2000 | 53.497 | 37385 | 0.039 | 0.255 | 1.580 | 0 |
+| single-queued-buffered-4 | base | 2000 | 57.600 | 34722 | 0.082 | 0.829 | 1.623 | 0 |
+| single-queued-buffered-4 | final | 2000 | 35.745 | 55951 | 0.044 | 0.382 | 1.389 | 0 |
+| single-queued-buffered-8 | base | 2000 | 56.820 | 35199 | 0.180 | 1.000 | 1.476 | 0 |
+| single-queued-buffered-8 | final | 2000 | 34.859 | 57374 | 0.084 | 0.622 | 1.402 | 0 |
+
+Connection distribution (`serve-connection`, accepted-loop ids observed per connection; 4/2/8
+connections):
+
+| arm | side | distinct accepted-loop carrier ids | per-loop counts |
+| --- | --- | ---: | --- |
+| carrier-group-2 | base / final | 2 / 2 | [1,1] / [1,1] |
+| carrier-group-4 | base / final | 4 / 2 | [1,1,1,1] / [2,2] |
+| carrier-group-8 | base / final | 5 / 6 | base [2,1,1,3,1], final [2,1,2,1,1,1] |
+| single-queued-2/4/8 | base / final | 1 / 1 | all connections observed at the caller loop id (contract R1/R7 preserved) |
+
+### Placement contract, paired h2load scaling, and max-latency probe
+
+Carrier-group handler target placement is pinned by public contract G1
+(`queued-carrier-rehome-placement`, p=4, 12 ordered connections): every handler TID equals its
+target-lane observer TID, differs from the observed accepting-loop ID, is a returned carrier TID,
+and handler TIDs span at least two returned carrier TIDs; isolated base `14e6109` is red on the
+off-acceptor assertion (handler TID equals accepting-loop ID `131701` on connection 0), final is
+green `242 PASS / 0 FAIL` (G1 `78/0`), and `directOpCounts` records `hits=0 fallbacks=0` on the
+pinned group-listener path. Base contract log records exit 1, `241 PASS / 1 FAIL`; final exit 0,
+`242 PASS / 0 FAIL`. The single-queued contract records `215 PASS / 0 FAIL`.
+
+Paired h2load scaling (`paired A=base / B=final`, 2 alternating rounds per arm, 2 s warmup + 3 s
+measured window, 4 h2load clients, H1 keep-alive; 165k-450k successful requests per side-run and
+0 failed/errored/timeout in every run; two individual run values shown, round 1; round 2; max is
+the h2load request-latency max field):
+
+| arm | side | req/s (r1; r2) | p50 (r1; r2) | p99 (r1; r2) | max (r1; r2) |
+| --- | --- | --- | --- | --- | --- |
+| carrier-group-2 | base | 117312; 149872 | 32us; 26us | 57us; 37us | 3.00ms; 2.03ms |
+| carrier-group-2 | final | 129242; 144387 | 30us; 27us | 54us; 37us | 2.64ms; 937us |
+| carrier-group-4 | base | 129654; 149361 | 27us; 26us | 55us; 36us | 3.25ms; 3.04ms |
+| carrier-group-4 | final | 136287; 144332 | 27us; 26us | 47us; 41us | 1.96ms; 2.29ms |
+| carrier-group-8 | base | 118815; 142673 | 33us; 27us | 50us; 41us | 3.01ms; 2.86ms |
+| carrier-group-8 | final | 139275; 139328 | 27us; 27us | 46us; 44us | 3.70ms; 1.36ms |
+| single-queued-2 | base | 100115; 97827 | 37us; 38us | 76us; 72us | 3.08ms; 2.05ms |
+| single-queued-2 | final | 105977; 142493 | 27us; 27us | 128us; 42us | 5.82ms; 2.06ms |
+| single-queued-4 | base | 63322; 81585 | 58us; 46us | 119us; 93us | 2.80ms; 1.28ms |
+| single-queued-4 | final | 118963; 127749 | 32us; 28us | 54us; 55us | 3.71ms; 3.32ms |
+| single-queued-8 | base | 55048; 77229 | 68us; 49us | 133us; 91us | 3.18ms; 2.26ms |
+| single-queued-8 | final | 107214; 119686 | 34us; 31us | 69us; 55us | 2.97ms; 2.46ms |
+
+Shared host load was 6-7 during this series; the two rounds differ materially and rows are
+observed pairs, not a threshold/ratio claim. Single-queued p50 drops by roughly 1.4-2.1x and
+throughput roughly 1.1-2.0x in these rounds; carrier-group rows are mixed (n2/n8 round-1 gain,
+n4/round-2 parity) and the callgrind Ir row below is adverse, disclosed rather than hidden.
+
+Max-latency probe and ~100 ms stall check: base sequential keep-alive (500 requests, n=2) max
+2.304 ms, n=4 max 0.61 ms; 20 ms / 120 ms idle-gap workloads (100 requests) max 1.148 ms / 0.864
+ms; 2/4 concurrent connections (100 each) max 2.643 ms / 1.97 ms; carrier-group n=2 max 0.609 ms.
+Paired h2load max on final bytes: carrier-group 0.94-3.70 ms, single-queued 2.06-5.82 ms. The
+hidden ~100 ms poll/wake stall was not reproduced on this host in the sequential, idle-gap, or
+concurrent workloads on either base or final; the deterministic wake/syscall reduction below is
+the primary evidence. No "no longer 100 ms" threshold claim is made beyond this observation.
+
+### Callgrind, selected symbols, and strace
+
+Callgrind (200 sequential keep-alive requests, windowed server instrumentation):
+
+| mode (workers) | side | Ir/req | alloc Ir/req | alloc calls (200 req) |
+| --- | --- | ---: | ---: | ---: |
+| carrier-group-queued (2) | base | 62306.9 | 9028.4 | 112830 |
+| carrier-group-queued (2) | final | 68414.0 (+9.8%) | 9562.3 (+5.9%) | 119517 |
+| carrier-group-queued (4) | base | 62600.6 | 9080.0 | 113444 |
+| carrier-group-queued (4) | final | 68601.9 (+9.6%) | 9597.8 (+5.7%) | 119940 |
+| single-queued (2) | base | 100173.2 | 14431.5 | 179252 |
+| single-queued (2) | final | 61709.8 (-38.4%) | 8530.9 (-40.9%) | 105788 |
+| single-queued (4) | base | 102284.5 | 14417.7 | 179061 |
+| single-queued (4) | final | 61710.2 (-39.7%) | 8530.9 (-40.8%) | 105789 |
+
+Selected symbols: single-queued n=2 `pthread_mutex_lock` calls 8969 -> 2467 (44.8 -> 12.3 per
+request), `lean_io_basemutex_lock` 3062 -> absent from top-40 (below threshold); direct-slot
+native symbols `np_ctx_direct_writev`, `np_ctx_direct_take`, `np_ctx_direct_poll`,
+`np_ctx_direct_read`, `direct_gate_enter` are present in the final single-queued profile and
+absent in base; final single-queued contains `CarrierLoop_admitDirectRead` and
+`directWriteAttempt`. Carrier-group direct-slot symbols are absent in both base and final
+profiles because v0.30.0 group-listener accepted connections are `pinned := true` and
+`Io.directViewPlan` returns `none` (general-fallback narrowing; contract G1 records `hits=0 fallbacks=0`); the carrier-group Ir increase is the rehome plus target-lane spawn/general-path
+cost disclosed above.
+
+strace syscall counts (400 sequential requests, server under `strace -f -c`):
+
+| mode (workers) | side | futex | read | write | epoll_pwait | gettid |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| single-queued (2) | base | 3811 | 415 | 405 | 835 | 1670 |
+| single-queued (2) | final | 53 | 415 | 405 | 851 | 1687 |
+| carrier-group (2) | base | 43 | 415 | 405 | 848 | 873 |
+| carrier-group (2) | final | 45 | 419 | 409 | 856 | 879 |
+
+Single-queued futex calls drop from 3811 (9.5/request, including 648 errors) to 53 (0.13/request,
+3 errors) with unchanged read/write counts: the shared-inject/acceptor-poll double-hop wake is
+removed. Carrier-group futex/read/write stay at the same order; the rehome path adds a few
+read/write calls.
+
+### Tests, clean exit, commands, and results
+
+Delta and final gates on the measured final bytes: owned contracts output `242 PASS / 0 FAIL`
+shared-group and `215 PASS / 0 FAIL` single-queued; root standard full gate `2238 PASS / 0 FAIL / 0 GAP`; root import closure `6 PASS / 0 FAIL`; package import closure `5 PASS / 0 FAIL`;
+`http-server-leanin` package contract targets records `9134 PASS / 0 FAIL` across the remaining
+target pass and `314 PASS / 0 FAIL` in the nested contracts package. Bench-serving stdin-EOF
+shutdown reproduction after the carrier-exit acceptor completion fix: carrier-group p=2, p=1 and
+single-queued n=2 all return rc 0 within 1-3 ms of EOF, and all 12 fixed-work arms recorded
+`exited=1`. No docs/bench/shape files changed by H1Q; no new route or proxy product was added.
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-shared-group-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h1-shared-group-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-single-queued-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h1-single-queued-contract'
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/route-matrix-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+```
+
+Limits, non-claims, and cadence: workstation development-loop observations on a shared host;
+values are recorded, never asserted; fixed-work windows are short and noisy; paired rounds differ
+materially; no release or canonical claim and no reference-instance rows are recorded in this
+section. The hidden ~100 ms poll/wake stall was not reproduced, so no strict 100 ms-elimination
+claim is made. Re-measure this section whenever the H1 queued routes, `Conn.rehome`,
+`Spawn.spawnOn`, the group-listener direct-slot policy, the LeanIn pin, or `bench-serving`
+changes.
+
+## Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)
+
+This section records the P2 server streaming response-sink primitives, the P3 client streaming
+surface, and the P4 test-only proxy fixture and four-cell benchmark on LeanIn `v0.30.0`
+(commit `6d07ef3f43296b257f7798846d05a051069c976c`) with `sc_tls` `v0.8.0` (commit
+`766d720d0cc55416b634772b192f807265c2e6c2`) unchanged. No new measured rows are claimed here;
+the P2/P3 contract results are the recorded evidence and historical rows remain preserved.
+
+P2 server owner-lane streaming response sink primitives: the runtime-neutral
+`Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus` types; opaque
+`HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) with
+`PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`,
+`PinnedBodyRead` and `PinnedStreamingBodyReader`; and opaque `HttpServerLeanin.H2ResponseSink`
+(`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) with `H2ResponsePlan`,
+`H2ResponsePlanResult` and `H2ResponsePlanHandler`. The five streaming-response-sink sibling
+routes are `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`,
+`serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and
+`serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells, add no
+canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. Streaming
+plans commit and flush a response head before their producer, provide backpressured ready/write
+pieces, end/trailers and `waitClosed`/cancel observation; H1 producers run on the owner lane and
+expose chunked request trailers before `.end`; H2 producers run off-owner through capacity-1
+`StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or
+gated stream; `.finite` plans keep the existing eager, attested, prefetch, mailbox, credit and
+trailer-aware fast paths unchanged. `http-server-leanin-proxy-streaming-sink-contract` records
+1316 PASS assertions across rows PS1-PS10 (head-flush/no-lookahead/pieces/trailers/cancel/finite
+parity, N=20 concurrency/no-pool, bounded backpressure/credit/reset across both dispatch
+selections). The H1 route fast-path contract's 1135 assertions include R6 finite
+streaming-response-sink route parity; H2K6/H2K7 cover streaming-sink zero-window credit-bound
+write-slice/resume and reset-during-credit-wait rows, and H2R3/H2R4 cover streaming-sink
+reset/GOAWAY cancellation on both dispatch selections.
+
+P3 client early head and incremental streaming: `.streaming` delivers `StreamEvent.head` before
+body DATA, incremental non-empty `.data` pieces, optional non-empty `.trailers` and `.end`; HTTP/1.1
+incremental response streaming carries the write-first limit for non-streaming request bodies
+(head and whole body or `bodySource` written before reading the response head, with interleaved
+duplex request-body streaming HTTP/2-only). `packages/transport-leanin/check/ClientStreamPolicyContract.lean`
+pins 18 rows of the unified stream policy; `check/ClientStreamingContract.lean` prints one PASS
+line per row for CS1-CS5 covering HTTP/2 early head/trailers, HTTP/1.1 incremental responses and
+reuse/close-on-abandon, generic pool carrier streams, delayed-token SSE lifecycle rows, and
+cancel/deadline outcomes; `tests/client/StreamContract.lean` pins the pure streaming vocabulary and
+HTTP/2 early-head observation.
+
+P4 test-only proxy fixture and four-cell fixture benchmark: `tests/proxy/ProxyStreamingFixtureCheck.lean`
+alongside `tests/proxy/ProxyFixture.lean` and `tests/proxy/ProxyPeers.lean` is a test-only consumer
+fixture composing the public streaming-sink routes and streaming client in application-shaped
+code; it covers delayed-token head/no-lookahead ordering, headers/status/trailers, more than four
+concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY
+mapping, H1 request streaming and `RequestLimits`, the H2 bodyful deterministic finite 502 refusal
+with a bodyless control, and connection reuse/drain. The matched four-cell fixture benchmark under
+`bench/proxy` (`ProxyStreamingMain.lean`, `ProxyFixtureBench.lean`) driven by
+`bench/scripts/run-proxy-streaming.sh` with `bench/scripts/proxy-upstream.mjs` records cells
+`h1_to_h1`, `h1_to_h2`, `h2_to_h1` and `h2_to_h2` with 8 streams per cell, concurrency 4, and 4
+tokens per stream; `bench/contracts/proxy-streaming-shape.sh` asserts output shape only (with
+positive and negative parser self-controls) and never asserts measured values. The fixture and
+bench ship no library proxy route, policy, or configuration, and no library bridge route is
+added. H2 request-body streaming/duplex is unsupported over the public primitives: issue `#235`
+is deferred, and this section makes no H2 request-body duplex claim and no H2 downstream
+request-body streaming composition claim; the H2 bodyful deterministic finite 502 refusal is a
+fixture-level effective policy refusal, not a library proxy route.
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-proxy-streaming-sink-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-proxy-streaming-sink-contract'
+nix develop "path:$PWD" -c bash -c 'cd tests/proxy && lake build proxy-streaming-fixture-check && timeout --kill-after=1s 180s lake exe proxy-streaming-fixture-check'
+nix develop "path:$PWD" -c bash bench/scripts/run-proxy-streaming.sh --out bench/results/proxy-streaming
+nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
+nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
+```
+
+Limits and cadence: the fixture check uses loopback sockets and bounded timeouts; the four-cell
+benchmark asserts output shape and construction only and records no measured values in this
+section; no reference-instance proxy rows are claimed and raw fixture benchmark output stays
+untracked under `bench/results/proxy-streaming/`. Re-measure or re-run the fixture and shape
+contract whenever a streaming-sink route, a sink/handler type, the streaming client, the fixture,
+the benchmark, the LeanIn pin or `proxy-streaming-shape.sh` changes; #235 remains a deferred
+follow-up for H2 downstream request-body streaming/duplex composition.
+
+## Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)
+
+This section records the W1/W2/W3 WebSocket client surface on LeanIn `v0.30.0` (commit
+`6d07ef3f43296b257f7798846d05a051069c976c`) with `sc_tls` `v0.8.0` unchanged. All historical
+WebSocket echo, concurrent echo, and paired sections and rows remain preserved as history and
+are not rewritten. No new measured rows are claimed here.
+
+W1 concurrent-writer admission, close-while-read, and close timeout: every carrier write
+(`sendText`, `sendBinary`, pongs, close frames, peer-close echoes, batch sends, mailbox flushes,
+pings) passes one ordered serialized write admission; `close` admission is atomic, returning
+`.busy` without mutation while a receive or application write is active or close has committed,
+with the documented stop-then-close contract for a parked receive; a deferred pong is flushed
+once before the local close frame; `Config.closeTimeout : Option Std.Time.Millisecond.Offset := none`
+defaults to unbounded and, when set, measures one total budget at close entry on the carrier's
+captured clock, covering awaiting the peer close frame and pong/read processing, with a spent or
+sub-millisecond remainder as the typed `.transport (.protocolFailed .deadlineExpired)`. The
+additive `Config.closeTimeout` field is defaulted, preserving existing `Config` record literals.
+
+W2 canonical neutral session core and carrier seam: `Http.WebSocket.Session` in the root `http`
+package owns session state and transitions with no I/O, carrier, or runtime types, keeping the
+`Http` import closure free of `LeanIn`, `TransportLeanin`, and `Std.Async`; `WebSocketLeanin.Client`
+holds a `Http.WebSocket.Session.State` plus its own waiter cells behind `Policy.ordered`, and
+`websocket-std` shares the same neutral session under `Policy.exclusive`; both packages keep their
+public APIs and existing behavior, with carrier I/O, timing, synchronization, error construction,
+and the socket view retained by each adapter. The session module's `CarrierOp` and outcome types
+name carrier read, write, release, and turn operations as pure data and the adapter calls session
+transitions directly rather than executing an operation interpreter.
+
+W3 additive long-lived and multiplexed surface: `Http.WebSocket.SendQueue` owns the bounded
+application mailbox, control priority, close fencing, batch selection, write accounting, and
+outbound fragmentation (`SendQueueConfig` with defaults `maxQueuedMessages := 256`,
+`maxQueuedBytes := 1048576`, `maxBatchMessages := 32`, `maxBatchBytes := 1048576`,
+`coalesce := true`); `Http.WebSocket.ByteView` owns borrowing views and `RetainedBuffer`;
+`Frame.encodeBatch` encodes caller-supplied masked frames into one array. Four defaulted `Config`
+fields extend the client without changing existing fields or defaults: `writeQueue`,
+`outboundFragmentBytes := 0`, `maxOutboundMessageBytes := none`, and
+`socketWriteChunkBytes := 1048576`. `openMailbox`, `SendMailbox` (`tryEnqueue`, parking `offer`,
+`pending`, `queuedBytes`, `nextSeq`, `flush`), `flushMailbox`, `sendBatch`, `sendPing` (at most
+125 octets, priority over unflushed mailbox frames), `receiveBatch?`/`receiveBatchWith?`,
+`receiveView?`/`receiveViewWith?`, the retained-offset `Socket` view (`readView?`/`readWithView?`,
+defaulted `retained` field, `read?`/`readWith?` mirror semantics), and the background
+`startPump`/`Pump` with `PumpConfig` (`capacity := 64`, `pingInterval := none`, `pingPayload := "keepalive".toUTF8`, `maxBatch := 16`, no pong-deadline field), `PumpTerminal`, `next?`,
+`nextBatch?`, `stop`, `close`, and `pumpActive?` form the additive surface. While a pump is
+active it owns read admission so direct receives, `Socket` reads, and `Client.close` return
+`.busy`; its bounded delivery mailbox pauses reads when full while still answering pings and
+observing peer close and `Pump.stop`. The fragmentation, owner-lane, and mailbox surface
+preserves `.messageLimit` and `.protocol` refusal semantics and the existing public
+`WebSocketLeanin` API compatibility.
+
+Eighteen standalone contracts under `packages/websocket-leanin/check/` pin the package's
+behavior: `CloseAdmissionContract`, `CloseTimeoutContract`, `CloseWhileReadContract`,
+`ConcurrentWritersContract`, `SocketCloseCodeContract`, `SocketConnectContract`,
+`SocketDeferredPongContract`, `SocketEmptyMessageContract`, `SocketEofNoCloseContract`,
+`SocketMixedUseContract`, `SocketParkedCloseContract`, `SocketStreamRecvContract`,
+`SocketWriteAfterPeerCloseContract`, `StreamErrorMappingContract`, `SendQueueViewContract`,
+`ClientReceiveConfigContract`, `SendMailboxContract`, and `PumpContract`. The pure session core
+is pinned by `packages/websocket-std/check/SessionCoreContract.lean` and
+`SessionPolicyParityContract.lean`. The nats-shape fixture and bench are the loopback
+`packages/websocket-leanin/check/fixtures/nats-shape-peer.c` and
+`bench/scripts/websocket-client-fixture.lean` driven by `bench/scripts/run-websocket-client-bench.sh`
+in six fixed scenarios (16-subscription/128-message/4-writer mailbox backpressure and coalescing;
+coalesced batch and slice views; keepalive pump; peer close while the mailbox is full;
+stop-before-close; and bounded close timeout); `bench/contracts/websocket-client-shape.sh` is its
+shape contract and `bench/contracts/websocket-shape.sh` covers the existing WebSocket bench
+driver and 32 declared arms. Neither ships NATS protocol policy or a NATS server route; the
+fixture is a test-only loopback consumer shape.
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/websocket-leanin && lake build WebSocketLeanin && lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/CloseTimeoutContract.lean'
+nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
+nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packages/websocket-std/check/SessionCoreContract.lean && lake env lean --run packages/websocket-std/check/SessionPolicyParityContract.lean'
+```
+
+Limits and cadence: the loopback fixture peers bind `127.0.0.1` only, use bounded timeouts, and
+assert output shape only with measured values never asserted; no reference-instance WebSocket
+client rows are recorded here. Re-run the eighteen standalone contracts, the session-core pair,
+`websocket-leanin-check`, and both WebSocket shape contracts whenever the WebSocket client,
+session core, fixture, bench driver, LeanIn pin or shape contract changes.
+
+## Recorded v0.27.0 client work (LeanIn v0.30.0)
+
+This section records the C1/C2/C3 client work on LeanIn `v0.30.0` (commit
+`6d07ef3f43296b257f7798846d05a051069c976c`) with `sc_tls` `v0.8.0` unchanged. Historical client
+sections remain preserved, and the existing `Current client runtime overhead note (LeanIn v0.30.0)`
+under the v0.30.0 pin-adoption section remains preserved as recorded.
+
+C1 HTTP/2 client stream-handle table fix (`#222`): the client HTTP/2 stream-handle table bounds
+handle reuse and isolates stale tokens; `ClientFacadeContract` rows CF26-CF28 cover bounded
+handle-table reuse and stale-token isolation, cancel/deadline, GOAWAY/connection-loss and close
+lifecycle, and open-failure/policy retry/redirect supersession and upload/duplex/subscription
+release controls.
+
+C2 HTTP/1.1 single-pass response parser (`#223`): the H1 response parser consumes the response in
+a single pass at the keep-list sites, preserving the existing `Http.H1` framing and refusal
+semantics; the client core and signer contracts pin the pure parser and signer surfaces.
+
+C3 client owner-lane and runtime fast path: the downstream client runtime adopts
+`Pinned.liftIO` through the internal `pinnedLift` helper in
+`packages/transport-leanin/TransportLeanin/Client/Runtime.lean` for short owner-lane state
+operations and `PinnedConn.recvWithPinned` in
+`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` for HTTP/2 connection reads,
+with per-call owner-check and pool-resolution caching and reusable H1/H2 stop tasks. Paired
+same-host loopback development-loop rows on base `2992c0af62245f98508cd56d87dab438233283e0`
+against optimized code revision `7f0778d8617959e1b785a6ca8ff82c556007eebf` record H2
+`lean-client-n1` bodyless c1 req100/warm100 Ir/req `558255.4` -> `502700.1` and timing req_s
+`13270.6` -> `13808.0`, and H1 `lean-standalone` bodyless c1 req100/warm100 Ir/req `357096.3` ->
+`351407.2` and timing req_s `15940.8` -> `16206.0`; no final reference-instance rows or threshold
+assertions are claimed. Remaining LeanIn `#302` asks recorded in
+`packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md` are general zero-allocation
+`Pinned.liftIO`, direct owner-lane client I/O without per-operation Join/Cancel/ticket/route/stop
+machinery, and cheaper `OwnerToken`/`mark_mt` cost; `#302` remains next-minor work after
+remeasurement.
+
+Contracts: `packages/transport-leanin/check/ClientVerificationContract.lean` runs CV1-CV12
+(printing one PASS/FAIL/GAP line per row; GAP CV11 records known limitations and never counts as
+a pass); `check/ClientStreamPolicyContract.lean` pins 18 rows of the unified stream policy;
+`check/ClientStreamingContract.lean` prints one PASS line per row for CS1-CS5;
+`tests/client/StreamContract.lean`, `tests/client/ClientCoreContract.lean` and
+`tests/client/SignerContract.lean` pin the pure streaming vocabulary and early-head observation,
+the pure client core, and the request signer and session signing; and
+`packages/transport-std/check/ClientStandaloneVerification.lean` pins SV1-SV5 over the std
+transport. `transport-leanin-client-facade-contract` pins the 36-row ClientFacadeContract
+including CF1-CF29 and the preserved `Pool`/`H2` surfaces and root `Http` import closure;
+`bench/contracts/client-facade-bench.sh` is the client facade benchmark.
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-facade-contract && lake exe transport-leanin-client-facade-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamPolicyContract.lean'
+nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
+nix develop "path:$PWD" -c lake env lean --run tests/client/ClientCoreContract.lean
+nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
+nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
+```
+
+Limits and cadence: workstation development-loop paired rows on a shared host; values are
+recorded and never asserted; no zero-allocation, threshold or speedup claim is made; no
+reference-instance client rows are recorded in this section. Re-run the client contracts and
+paired remeasurement whenever the client facade, client runtime, streaming policy, transport
+adapters, LeanIn pin, or benchmark driver changes.
+
+## Scope rulings and open follow-ups
+
+This current-prose section records the approved scope rulings, issue dispositions, and open
+follow-ups for the `v0.27.0` release; historical sections and rows remain preserved as recorded.
+
+- **Strict lock-free scope ruling (approved phase-0).** The owner-lane eager/ready fast path is
+  lock-free: attested eager/fixed response sources, already-buffered or parse-pending bodyless
+  requests, and ready owner-lane send/receive carry no per-request route/runtime mutex, condvar,
+  global registry, stop-table lock or wake-all, with bounded targeted handoff only for gated or
+  off-owner sources. Sequential empty-buffer keep-alive fallback remains documented residual
+  `#319` (pthread mutex increment `0.381/req`, `CarrierLoop.notePoll` increment `0.127/req` floor
+  `3`, basemutex approximately `5/req`, `Leaf.watchCancel` `3/req`/`8` wrapper-inclusive,
+  `pinnedTaken` `2/req`, downstream inline `Task.Cancel.new` `2` `Std.Mutex` allocs/req), with
+  adverse rows disclosed. No blanket strict sequential lock-free, zero-allocation, or speedup
+  claim is made.
+- **Mailbox route adoption deferred.** Mailbox route adoption and speedups remain deferred
+  (#298 option 2+1 / scope ruling, #302, #316); the existing merged E1/H2R mailbox behavior and
+  rows are preserved and not claimed lock-free or faster. The dispatch mailbox selection keeps
+  the merged base implementation; P2 keeps its per-stream capacity-1 `StreamJob` sink queue.
+- **Matched-thread comparisons only.** Matched-thread rows are the only accepted Node and hyper
+  comparison; unmatched-thread rows (including single-process `node-h1` rows) are
+  diagnostic-only and are never headline or acceptance evidence. The v0.27.0 matched-thread
+  reference record will be added after the reference run; no v0.27.0 reference rows are claimed
+  yet.
+- **Issue disposition recommendations.** `#142`/`#143` are recommended to close only after final
+  acceptance and the matched-thread reference rows are recorded, with `#319` tracked as the
+  sequential/non-eager residual. `#233` and `#234` stay open: the P2 caller-cancelable teardown and
+  inline `PinnedConn.awaitLeaf` workarounds remain in place, with removal following LeanIn `#316`
+  adoption for `#233` and LeanIn `#315` for `#234`. `#235` stays open/deferred: the P4 fixture is
+  test-only and covers H1 request streaming/limits plus the H2 bodyful deterministic finite 502
+  refusal with a bodyless control, while H2 downstream request-body streaming/duplex remains a
+  public-primitive composition gap for a follow-up. Mailbox adoption remains deferred as above.
+- **Pins and post-release follow-up.** LeanIn `v0.30.0` at commit
+  `6d07ef3f43296b257f7798846d05a051069c976c` is the current pin and `sc_tls` `v0.8.0` at commit
+  `766d720d0cc55416b634772b192f807265c2e6c2` is unchanged. LeanIn `v0.31.0` (`#315`) is a
+  non-gating post-`v0.27.0` follow-up: when adopted, pin the LeanIn release containing `#315`,
+  adopt the fix, remove the P2 workaround, and re-run the stop-drain/closed-cause contracts,
+  documentation and shape contracts.
 
 ## Historical benchmark naming
 

@@ -12699,4 +12699,269 @@ if [ "$group_fail" -eq 0 ]; then
 fi
 rm -rf -- "$b17_tmp"
 
+# --- v0.27.0 recorded sections, scope rulings, and current-prose guards ---
+v027_h2a='## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)'
+v027_h1q='## Recorded H1Q queued placement and rehome (LeanIn v0.30.0)'
+v027_proxy='## Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)'
+v027_ws='## Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)'
+v027_client='## Recorded v0.27.0 client work (LeanIn v0.30.0)'
+v027_scope='## Scope rulings and open follow-ups'
+v027_hist='## Historical benchmark naming'
+v027_repro='## Reproducing'
+v027_section() {
+  awk -v h="$1" '$0 == h {on=1; next} on && /^## / {exit} on' "$2"
+}
+v027_section_flat() {
+  v027_section "$1" "$2" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+v027_guard_blanket_lockfree() {
+  grep -qiE 'strictly lock-free on every path|all routes are lock-free|every path is lock-free|no locks anywhere' "$1"
+}
+v027_guard_library_proxy() {
+  grep -qiE 'shipped library proxy route|provides a library proxy route|library proxy route is shipped|ships a library proxy (route|policy|config)|library proxy policy is (provided|shipped)' "$1"
+}
+v027_tmp="$(mktemp -d)"
+v027_control_fail=0
+printf '%s\n' 'no strict lock-free claim is made; the test-only fixture ships no library proxy route, policy, or configuration.' >"$v027_tmp/clean.md"
+printf '%s\n' 'every path is lock-free' >"$v027_tmp/dirty-lockfree.md"
+if ! v027_guard_blanket_lockfree "$v027_tmp/dirty-lockfree.md" || v027_guard_blanket_lockfree "$v027_tmp/clean.md"; then
+  printf 'FAIL self-control-v027: blanket-lockfree detector unexpected result\n' >&2
+  v027_control_fail=1
+else
+  printf 'PASS self-control-v027: blanket-lockfree detector rejects dirty and accepts clean\n'
+fi
+printf '%s\n' 'provides a library proxy route' >"$v027_tmp/dirty-proxy.md"
+if ! v027_guard_library_proxy "$v027_tmp/dirty-proxy.md" || v027_guard_library_proxy "$v027_tmp/clean.md"; then
+  printf 'FAIL self-control-v027: library-proxy detector unexpected result\n' >&2
+  v027_control_fail=1
+else
+  printf 'PASS self-control-v027: library-proxy detector rejects dirty and accepts clean\n'
+fi
+if [ "$v027_control_fail" -ne 0 ]; then
+  fail=1
+fi
+
+group_fail=0
+v027_headings_ok=1
+for v027_h in "$v027_h2a" "$v027_h1q" "$v027_proxy" "$v027_ws" "$v027_client" "$v027_scope"; do
+  v027_count="$(grep -cxF -- "$v027_h" "$doc" || true)"
+  if [ "${v027_count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-v027: heading %s appears %s times, expected exactly 1\n' "$v027_h" "${v027_count:-0}" >&2
+    fail=1
+    group_fail=1
+    v027_headings_ok=0
+  fi
+  if [ -z "$(v027_section "$v027_h" "$doc")" ]; then
+    printf 'FAIL headings-v027: section %s is empty or missing\n' "$v027_h" >&2
+    fail=1
+    group_fail=1
+    v027_headings_ok=0
+  fi
+done
+v027_lineno() {
+  awk -v h="$1" '$0 == h {print NR; exit}' "$doc"
+}
+v027_h2a_line="$(v027_lineno "$v027_h2a")"
+v027_h1q_line="$(v027_lineno "$v027_h1q")"
+v027_proxy_line="$(v027_lineno "$v027_proxy")"
+v027_ws_line="$(v027_lineno "$v027_ws")"
+v027_client_line="$(v027_lineno "$v027_client")"
+v027_scope_line="$(v027_lineno "$v027_scope")"
+v027_hist_line="$(v027_lineno "$v027_hist")"
+v027_repro_line="$(v027_lineno "$v027_repro")"
+if [ "$v027_h2a_line" -ge "$v027_h1q_line" ] || [ "$v027_h1q_line" -ge "$v027_proxy_line" ] ||
+  [ "$v027_proxy_line" -ge "$v027_ws_line" ] || [ "$v027_ws_line" -ge "$v027_client_line" ] ||
+  [ "$v027_client_line" -ge "$v027_scope_line" ] || [ "$v027_scope_line" -ge "$v027_hist_line" ] ||
+  [ "$v027_hist_line" -ge "$v027_repro_line" ]; then
+  printf 'FAIL headings-v027: section order invalid (H2A %s, H1Q %s, proxy %s, WebSocket %s, client %s, scope %s, Historical %s, Reproducing %s)\n' \
+    "$v027_h2a_line" "$v027_h1q_line" "$v027_proxy_line" "$v027_ws_line" "$v027_client_line" "$v027_scope_line" "$v027_hist_line" "$v027_repro_line" >&2
+  fail=1
+  group_fail=1
+elif [ "$v027_headings_ok" -eq 1 ]; then
+  printf 'PASS headings-v027: six new recorded/scope sections present once in order before Historical benchmark naming and Reproducing\n'
+fi
+
+v027_require_section_fact() {
+  local section="$1" label="$2" text="$3" flat bad
+  flat="$(v027_section_flat "$section" "$doc")"
+  if [[ $flat != *"$text"* ]]; then
+    printf 'FAIL facts-v027: missing %s (%s)\n' "$label" "$text" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+group_fail=0
+v027_require_section_fact "$v027_h2a" h2a-base 'Measured base: `c8f963d75af0aa9411fbfcefcef28805bddc6aa6`'
+v027_require_section_fact "$v027_h2a" h2a-final-h2 'Final rebased alignment commit `4802275183c4edbf85d0b936ad48b4e193873165`'
+v027_require_section_fact "$v027_h2a" h2a-final-h2-sha '`287a47645b5a66757eeee2b15fcf5c9d4375d2a91bebcc604221bb28bfca08cc`'
+v027_require_section_fact "$v027_h2a" h2a-measured-h2 '`b6e5f7928224baf87637868fe600d978d037f5d4e9a30c9848b8ae689d8c15a9`'
+v027_require_section_fact "$v027_h2a" h2a-final-contract '`dcaa15d548036d42df900215c218dfa911ff36784d7cea1b66bd1833716a17db`'
+v027_require_section_fact "$v027_h2a" h2a-measured-contract '`92668d2669dc80028abbfc00ccdb072450c69fd4f9b763664735d0b64dfa8632`'
+v027_require_section_fact "$v027_h2a" h2a-pin 'LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c`'
+v027_require_section_fact "$v027_h2a" h2a-fp21 'H2FP21'
+v027_require_section_fact "$v027_h2a" h2a-fp22 'H2FP22'
+v027_require_section_fact "$v027_h2a" h2a-fp23 'H2FP23'
+v027_require_section_fact "$v027_h2a" h2a-stage-keys '`spawns`, `channel`, `outcome-awaits`, `locks`, `waits`, `wake-alls`, `owner-stops`, `targeted-wakes`, `ring`, `sync-handlers`, `deferred-handlers`'
+v027_require_section_fact "$v027_h2a" h2a-scope 'The approved eager/ready owner-lane fast path covers attested eager/fixed response sources'
+v027_require_section_fact "$v027_h2a" h2a-319 'residual `#319`'
+v027_require_section_fact "$v027_h2a" h2a-mutex-inc 'increment `0.381/req`'
+v027_require_section_fact "$v027_h2a" h2a-notepoll-inc 'increment `0.127/req` with floor `3`'
+v027_require_section_fact "$v027_h2a" h2a-basemutex 'basemutex approximately `5/req`'
+v027_require_section_fact "$v027_h2a" h2a-watch '`Leaf.watchCancel` observer locks `3/req`, `8` wrapper-inclusive'
+v027_require_section_fact "$v027_h2a" h2a-pinned 'pinned scheduling `pinnedTaken` `2/req`'
+v027_require_section_fact "$v027_h2a" h2a-cancel '`Task.Cancel.new` allocating `2` internal `Std.Mutex` cells/req'
+v027_require_section_fact "$v027_h2a" h2a-adverse-alloc 'inline allocator entry calls/req 1138.93 -> 1195.36'
+v027_require_section_fact "$v027_h2a" h2a-adverse-dispatch 'dispatch-inline 1151.93 -> 1195.05'
+v027_require_section_fact "$v027_h2a" h2a-ir 'Ir/req 196155.1 -> 141093.3 and 198503.8 -> 141050.6'
+v027_require_section_fact "$v027_h2a" h2a-mailbox 'Ir/req 225984.7 -> 239104.6 and allocator calls/req 1380.967 -> 1457.863'
+v027_require_section_fact "$v027_h2a" h2a-p2 'The P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes and their behavior are preserved'
+v027_require_section_fact "$v027_h2a" h2a-mailbox-deferred 'Mailbox route adoption and speedups remain deferred (#298 option 2+1 / scope ruling, #302/#316)'
+v027_require_section_fact "$v027_h2a" h2a-paired '55363.32 (56269.08, 52912.85, 55363.32)'
+v027_require_section_fact "$v027_h2a" h2a-scaling '216813.92 | 3.9162'
+v027_require_section_fact "$v027_h2a" h2a-cadence 'Re-measure this section whenever `H2.lean`, the LeanIn pin, `bench-serving`, or the H2 inline route changes'
+v027_require_section_fact "$v027_h1q" h1q-placement 'each accepted fresh connection is rehomed through public `Conn.rehome`'
+v027_require_section_fact "$v027_h1q" h1q-spawn-on 'placed on that target worker'"'"'s owner lane through `Spawn.spawnOn`'
+v027_require_section_fact "$v027_h1q" h1q-g1 'G1 (`queued-carrier-rehome-placement`'
+v027_require_section_fact "$v027_h1q" h1q-g1-red 'isolated base `14e6109` is red on the off-acceptor assertion'
+v027_require_section_fact "$v027_h1q" h1q-g1-green 'green `242 PASS / 0 FAIL` (G1 `78/0`)'
+v027_require_section_fact "$v027_h1q" h1q-direct-slot '`hits=0 fallbacks=0`'
+v027_require_section_fact "$v027_h1q" h1q-fixed-work '2000 | 41.692 | 47971'
+v027_require_section_fact "$v027_h1q" h1q-scaling '107214; 119686'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-single '61709.8 (-38.4%)'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-single4 '61710.2 (-39.7%)'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-adverse '68414.0 (+9.8%)'
+v027_require_section_fact "$v027_h1q" h1q-callgrind-adverse4 '68601.9 (+9.6%)'
+v027_require_section_fact "$v027_h1q" h1q-strace-single '3811 | 415 | 405 | 835 | 1670'
+v027_require_section_fact "$v027_h1q" h1q-strace-single-final '53 | 415 | 405 | 851 | 1687'
+v027_require_section_fact "$v027_h1q" h1q-strace-group '43 | 415 | 405 | 848 | 873'
+v027_require_section_fact "$v027_h1q" h1q-strace-group-final '45 | 419 | 409 | 856 | 879'
+v027_require_section_fact "$v027_h1q" h1q-eof 'all return rc 0 within 1-3 ms of EOF'
+v027_require_section_fact "$v027_h1q" h1q-contract-counts '`242 PASS / 0 FAIL` shared-group and `215 PASS / 0 FAIL` single-queued'
+v027_require_section_fact "$v027_h1q" h1q-no-100ms 'no strict 100 ms-elimination claim is made'
+v027_require_section_fact "$v027_proxy" proxy-sink '`HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`)'
+v027_require_section_fact "$v027_proxy" proxy-h2sink '`HttpServerLeanin.H2ResponseSink`'
+v027_require_section_fact "$v027_proxy" proxy-plans '`PinnedResponsePlan`'
+v027_require_section_fact "$v027_proxy" proxy-h2plan '`H2ResponsePlan`'
+v027_require_section_fact "$v027_proxy" proxy-streamjob 'capacity-1 `StreamJob`'
+v027_require_section_fact "$v027_proxy" proxy-cs '`check/ClientStreamingContract.lean` prints one PASS line per row for CS1-CS5'
+v027_require_section_fact "$v027_proxy" proxy-policy '`packages/transport-leanin/check/ClientStreamPolicyContract.lean` pins 18 rows'
+v027_require_section_fact "$v027_proxy" proxy-fixture '`tests/proxy/ProxyStreamingFixtureCheck.lean`'
+v027_require_section_fact "$v027_proxy" proxy-cells 'cells `h1_to_h1`, `h1_to_h2`, `h2_to_h1` and `h2_to_h2`'
+v027_require_section_fact "$v027_proxy" proxy-shape '`bench/contracts/proxy-streaming-shape.sh`'
+v027_require_section_fact "$v027_proxy" proxy-no-library 'ship no library proxy route, policy, or configuration'
+v027_require_section_fact "$v027_proxy" proxy-235 'issue `#235` is deferred'
+v027_require_section_fact "$v027_proxy" proxy-h2-unsupported 'H2 request-body streaming/duplex is unsupported over the public primitives'
+v027_require_section_fact "$v027_ws" ws-w1 'W1 concurrent-writer admission, close-while-read, and close timeout'
+v027_require_section_fact "$v027_ws" ws-w2 'W2 canonical neutral session core and carrier seam'
+v027_require_section_fact "$v027_ws" ws-w3 'W3 additive long-lived and multiplexed surface'
+v027_require_section_fact "$v027_ws" ws-session '`Http.WebSocket.Session`'
+v027_require_section_fact "$v027_ws" ws-consolidation '`websocket-std` shares the same neutral session under `Policy.exclusive`'
+v027_require_section_fact "$v027_ws" ws-sendqueue '`Http.WebSocket.SendQueue`'
+v027_require_section_fact "$v027_ws" ws-pump '`startPump`/`Pump`'
+v027_require_section_fact "$v027_ws" ws-batch '`receiveBatch?`/`receiveBatchWith?`'
+v027_require_section_fact "$v027_ws" ws-retained '`Socket` view (`readView?`/`readWithView?`'
+v027_require_section_fact "$v027_ws" ws-fragment 'outbound fragmentation'
+v027_require_section_fact "$v027_ws" ws-eighteen 'Eighteen standalone contracts under `packages/websocket-leanin/check/`'
+v027_require_section_fact "$v027_ws" ws-nats '`packages/websocket-leanin/check/fixtures/nats-shape-peer.c`'
+v027_require_section_fact "$v027_ws" ws-client-shape '`bench/contracts/websocket-client-shape.sh`'
+v027_require_section_fact "$v027_ws" ws-no-nats 'Neither ships NATS protocol policy or a NATS server route'
+v027_require_section_fact "$v027_ws" ws-preserve 'All historical WebSocket echo, concurrent echo, and paired sections and rows remain preserved as history'
+v027_require_section_fact "$v027_client" client-c1 'C1 HTTP/2 client stream-handle table fix (`#222`)'
+v027_require_section_fact "$v027_client" client-c2 'C2 HTTP/1.1 single-pass response parser (`#223`)'
+v027_require_section_fact "$v027_client" client-c3 'C3 client owner-lane and runtime fast path'
+v027_require_section_fact "$v027_client" client-overhead '`packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`'
+v027_require_section_fact "$v027_client" client-paired '`558255.4` -> `502700.1`'
+v027_require_section_fact "$v027_client" client-paired-h1 '`357096.3` -> `351407.2`'
+v027_require_section_fact "$v027_client" client-302 'general zero-allocation `Pinned.liftIO`'
+v027_require_section_fact "$v027_client" client-cv 'CV1-CV12'
+v027_require_section_fact "$v027_client" client-policy '`check/ClientStreamPolicyContract.lean` pins 18 rows'
+v027_require_section_fact "$v027_client" client-cs 'CS1-CS5'
+v027_require_section_fact "$v027_client" client-tests '`tests/client/StreamContract.lean`, `tests/client/ClientCoreContract.lean` and `tests/client/SignerContract.lean`'
+v027_require_section_fact "$v027_client" client-sv 'SV1-SV5'
+v027_require_section_fact "$v027_client" client-preserve 'Historical client sections remain preserved'
+v027_require_section_fact "$v027_scope" scope-approved 'Strict lock-free scope ruling (approved phase-0)'
+v027_require_section_fact "$v027_scope" scope-319 '`#319`'
+v027_require_section_fact "$v027_scope" scope-mailbox 'Mailbox route adoption and speedups remain deferred (#298 option 2+1 / scope ruling, #302, #316)'
+v027_require_section_fact "$v027_scope" scope-e1h2r 'existing merged E1/H2R mailbox behavior and rows are preserved and not claimed lock-free or faster'
+v027_require_section_fact "$v027_scope" scope-unmatched 'unmatched-thread rows (including single-process `node-h1` rows) are diagnostic-only'
+v027_require_section_fact "$v027_scope" scope-matched 'Matched-thread rows are the only accepted Node and hyper comparison'
+v027_require_section_fact "$v027_scope" scope-235 '`#235` stays open/deferred'
+v027_require_section_fact "$v027_scope" scope-233 '`#233` and `#234` stay open'
+v027_require_section_fact "$v027_scope" scope-leanin-follow 'LeanIn `#316` adoption for `#233` and LeanIn `#315` for `#234`'
+v027_require_section_fact "$v027_scope" scope-pin 'LeanIn `v0.30.0` at commit `6d07ef3f43296b257f7798846d05a051069c976c` is the current pin'
+v027_require_section_fact "$v027_scope" scope-v031 'LeanIn `v0.31.0` (`#315`) is a non-gating post-`v0.27.0` follow-up'
+v027_require_section_fact "$v027_scope" scope-issues '`#142`/`#143` are recommended to close only after final acceptance and the matched-thread reference rows are recorded'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-v027: H2A/H1Q/proxy/WebSocket/client recorded facts and scope rulings present\n'
+fi
+
+group_fail=0
+v027_opening_flat="$(awk '/^## Construction$/{exit} {print}' "$doc" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [[ $v027_opening_flat != *'**Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to H2A recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to H1Q recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to proxy recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to WebSocket recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Recorded v0.27.0 client work (LeanIn v0.30.0)**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to client work recorded section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'**Scope rulings and open follow-ups**'* ]]; then
+  printf 'FAIL opening-v027: opening pointer to scope rulings section missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat != *'the v0.27.0 matched-thread reference record will be added under a new recorded section after the reference run'* ]]; then
+  printf 'FAIL opening-v027: opening note that v0.27.0 matched-thread reference record is added after the reference run missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [[ $v027_opening_flat == *'v0.27.0 matched-thread reference matrix (2026'* ]]; then
+  printf 'FAIL opening-v027: premature v0.27.0 reference rows claimed\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS opening-v027: opening points to new recorded sections and scope rulings without claiming reference rows\n'
+fi
+
+v027_tmp_guards="$v027_tmp/guards.md"
+{
+  for v027_h in "$v027_h2a" "$v027_h1q" "$v027_proxy" "$v027_ws" "$v027_client" "$v027_scope"; do
+    v027_section "$v027_h" "$doc"
+  done
+  awk '/^## Construction$/{exit} {print}' "$doc"
+} >"$v027_tmp_guards"
+group_fail=0
+if v027_guard_blanket_lockfree "$v027_tmp_guards"; then
+  printf 'FAIL guards-v027: blanket strict-lock-free claim in new current prose\n' >&2
+  fail=1
+  group_fail=1
+fi
+if v027_guard_library_proxy "$v027_tmp_guards"; then
+  printf 'FAIL guards-v027: positive library proxy route/policy/config claim in new current prose\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-v027: new current prose contains no blanket strict-lock-free or positive library-proxy claim\n'
+fi
+rm -rf -- "$v027_tmp"
+
 exit "$fail"

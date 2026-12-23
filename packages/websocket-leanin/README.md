@@ -229,6 +229,11 @@ ordinary client close, and `Pump.stop` alone writes no close frame and releases 
 
 ## Behavior contracts
 
+The W1/W2/W3 WebSocket client surface, its eighteen standalone contracts, and the nats-shape
+fixture/bench are recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 WebSocket client
+surface (LeanIn v0.30.0)**; the fixture is test-only and no NATS protocol policy or server route is
+shipped.
+
 Eighteen standalone contracts under `check/` pin the package's behavior:
 `CloseAdmissionContract`, `CloseTimeoutContract`, `CloseWhileReadContract`,
 `ConcurrentWritersContract`, `SocketCloseCodeContract`, `SocketConnectContract`,

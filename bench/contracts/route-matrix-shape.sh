@@ -803,6 +803,8 @@ require_file_fact "$package_readme" matrix-glossary topology-carrier-group '`car
 require_file_fact "$package_readme" matrix-glossary placement-axis 'placement'
 require_file_fact "$package_readme" matrix-glossary placement-pinned '`pinned`'
 require_file_fact "$package_readme" matrix-glossary placement-queued '`queued`'
+require_file_fact "$package_readme" matrix-glossary placement-queued-rehome 'rehomes the accepted connection body to a'
+require_file_fact "$package_readme" matrix-glossary placement-queued-target 'chosen target carrier'"'"'s owner lane'
 require_file_fact "$package_readme" matrix-glossary handler-contract-axis 'handler contract'
 require_file_fact "$package_readme" matrix-glossary handler-streaming '`streaming`'
 require_file_fact "$package_readme" matrix-glossary handler-buffered '`buffered`'
@@ -1543,7 +1545,10 @@ group_fail=0
 for fact in \
   'Runtime.serveGroupCarriers' \
   'serveGroupCarriersWithReport' \
-  'serveGroupCarriersShared' \
+  'startCarriersFromOnExit' \
+  'Conn.rehome' \
+  'Spawn.spawnOn' \
+  'Conn.setDelivery' \
   'Runtime.serveSingleOwner' \
   'Runtime.servePinned' \
   'serveUntilStopped' \
@@ -1581,7 +1586,7 @@ else
     'serveH1CarrierGroupPinnedDispatchWithReport|serveGroupCarriersWithReport'
     'serveH2CarrierGroupPinnedStreaming|Runtime.serveGroupCarriers'
     'serveH2CarrierGroupPinnedStreamingInline|Runtime.serveGroupCarriers'
-    'serveH1CarrierGroupQueuedBuffered|serveGroupCarriersShared'
+    'serveH1CarrierGroupQueuedBuffered|Conn.rehome'
     'StdHandler|Runtime.serveUntilStopped'
     'Compat|Runtime.serveUntilStopped'
   )
@@ -1591,8 +1596,12 @@ else
     require_table_cell_ident "$leanin_table" matrix-leanin \
       "leanin-map-$route" 1 "$route" 2 "$primitive"
   done
+  for h1q_extra in 'Spawn.spawnOn' 'Conn.setDelivery' 'Io.directViewPlan'; do
+    require_table_cell_ident "$leanin_table" matrix-leanin \
+      "leanin-map-serveH1CarrierGroupQueuedBuffered-$h1q_extra" 1 'serveH1CarrierGroupQueuedBuffered' 2 "$h1q_extra"
+  done
   queued_single_route='serveH1SingleQueuedBuffered'
-  for primitive in 'Listener.bind' 'startCarriersFrom' 'spawnShared' 'Conn.serveBody'; do
+  for primitive in 'Listener.bind' 'startCarriersFrom' 'Conn.rehome' 'Spawn.spawnOn'; do
     require_table_cell_ident "$leanin_table" matrix-leanin \
       "leanin-map-$queued_single_route-$primitive" 1 "$queued_single_route" 2 "$primitive"
   done
@@ -1615,6 +1624,11 @@ for fact in \
   require_file_fact "$package_readme" matrix-history "policy-$fact" "$fact"
 done
 require_file_fact "$package_readme" matrix-history performance-doc 'docs/PERFORMANCE.md'
+require_file_fact "$package_readme" matrix-h1q rehome-placement '`queued-carrier-rehome-placement`'
+require_file_fact "$package_readme" matrix-h1q direct-slot '`hits=0 fallbacks=0`'
+require_file_fact "$package_readme" matrix-h1q shared-group-count '242 PASS across rows'
+require_file_fact "$package_readme" matrix-h1q rehome-spawn '`Conn.rehome`'
+require_file_fact "$package_readme" matrix-h1q spawn-on '`Spawn.spawnOn`'
 require_file_fact "$package_readme" matrix-history h1-doc 'bench/scripts/H1-VERIFICATION.md'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-history: historical-row annotation policy present\n'

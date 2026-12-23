@@ -406,17 +406,26 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   to the handler type, not a placement), `RequestLimits`, `count?`/`forceHandoff`/`announce`,
   the required `onBodyFailure` callback, and an optional `onAccepted?` observer. Topology is
   `carrier-group` with `p` workers = `p` carriers = `p` acceptors, one acceptor per
-  carrier/worker sharing one group-bound listener/port; placement is `queued` on the runtime's
-  shared work pool with no per-connection pinned delivery route installed; handler contract is
-  `buffered` (complete request body before dispatch, response body drained before the head
-  declares its size); protocol is `h1`. A per-connection failure is contained to that connection
-  and reported once to `onBodyFailure` while the route keeps serving and its result stays
-  `.ok ()`; a callback error, or a startup, accept, or close failure, surfaces in the route
-  result. When `onAccepted?` is `some observe`, each accepted connection calls public
-  `Conn.acceptedLoopId?` once and passes the result to `observe`; `none` performs no observation
-  call. `p = 1` is one worker = one carrier = one acceptor, the same route's single-carrier
-  instance. Existing `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1: one caller-owned loop with
-  1 acceptor and 1 worker, the acceptor being worker 0 on that loop, preserved unchanged.
+  carrier/worker sharing one group-bound listener/port; placement is `queued` with rehome: for
+  `p > 1`, each accepted fresh connection is rehomed through public `Conn.rehome` to a target
+  carrier's loop chosen round-robin from the other carriers and its buffered body and handler run
+  inline on that target carrier's owner lane with per-connection delivery installed
+  (`Conn.setDelivery`, direct view when qualified and general fallback otherwise); `p = 1` stays
+  on its own carrier's owner lane without rehome; on the v0.30.0 pinned group-listener path
+  `Io.directViewPlan` returns `none` and direct-slot counts record `hits=0 fallbacks=0`. Handler
+  contract is `buffered` (complete request body before dispatch, response body drained before the
+  head declares its size); protocol is `h1`. A per-connection failure is contained to that
+  connection and reported once to `onBodyFailure` while the route keeps serving and its result
+  stays `.ok ()`; a callback error, or a startup, accept, or close failure, surfaces in the route
+  result. When `onAccepted?` is `some observe`, the accepting carrier reads public
+  `Conn.acceptedLoopId?` once before any rehome and passes that accepting-loop value to `observe`
+  on the target body lane; `none` performs no observation call. `p = 1` is one worker = one
+  carrier = one acceptor, the same route's single-carrier instance. Existing
+  `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1: one caller-owned loop with 1
+  acceptor and 1 worker, the acceptor being worker 0 on that loop, preserved unchanged. The
+  contract `http-server-leanin-h1-shared-group-contract` records 242 PASS assertions across rows
+  R1–R6 and G1, with G1 `queued-carrier-rehome-placement` pinning target-lane placement (handler
+  TID equals target-lane observer TID and differs from the accepting-loop ID).
 - `serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn's pinned carrier-group route. The
   caller supplies the executor, its own generic handler context, `p` carriers, the address, a
   `BufferedHandler Context` (the buffered handler alias), `RequestLimits`, `count?`/`forceHandoff`/
@@ -472,9 +481,13 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   its listener on the caller-owned loop with `Listener.bind`, announces once, runs one accept loop
   on a route-owned single-worker acceptor executor through `Runtime.runOn`, starts `n` pool
   carriers at worker indices `0..n-1` on the caller's executor through
-  `Runtime.startCarriersFrom`, and queues each accepted connection with
-  `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the pool executor's shared
-  route on the connection before the body's first step and closes it on exit. Request and
+  `Runtime.startCarriersFrom`, assigns each accepted fresh connection round-robin to a pool
+  worker `w` in `0..n-1`, rehomes it to that worker's carrier loop before any I/O through
+  `Conn.rehome`, and places its body task on that target worker's owner lane through
+  `Spawn.spawnOn`; the task publishes the target's home-lane delivery route on the connection,
+  installs a direct view when one qualifies, and drives the existing buffered connection machine
+  inline; body completion and refusal deliveries target the acceptor executor's worker-0 lane
+  through its installed home wake, falling back to its live owner-poll session. Request and
   response semantics reuse `serveH1SinglePinnedBuffered`'s `serveSharedConnectionMachine`/
   `handleConnectionBuffered` machine: refusals (`431` head/trailer, `400` malformed/duplicate
   framing, `413` fixed body over cap, `501` unsupported final coding) close before the handler
@@ -487,7 +500,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with
   result `.ok ()`; a failure raised by `onBodyFailure` becomes the route's exact error and stops
   accepting, and startup, accept or close failures surface in the route result. When `onAccepted?`
-  is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once on its pool
+  is `some observe`, the accepting carrier calls public `Conn.acceptedLoopId?` once on the
+  acceptor thread before any rehome and invokes `observe` with that cached value once on its pool
   body worker; `none` performs no observation call and changes no serving semantics. `count?`
   bounds admits, `announce` reports the bound address and listener route once, and `n = 0`, `n`
   greater than the executor's worker count, an absent carrier loop, or a loop owned by another
@@ -599,6 +613,34 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `pinnedBroadcasts` delta `0`); paired parameters are h2load `-n 2000 -c 4`, 3 rounds, warmup
   500, workers=1, and the pipelined external Node client `N=10000`. Evidence, units and limits
   are recorded in `docs/PERFORMANCE.md` under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**.
+- H1Q queued placement and rehome on LeanIn `v0.30.0`. `serveH1CarrierGroupQueuedBuffered` rehomes
+  fresh connections through `Conn.rehome` to a chosen target carrier's owner lane round-robin for
+  `p > 1` (buffered body and handler inline there with `Conn.setDelivery`; `p = 1` stays on its own
+  carrier) with `Io.directViewPlan` returning `none` and direct-slot counts `hits=0 fallbacks=0`
+  on the pinned group-listener path; `serveH1SingleQueuedBuffered` assigns accepted connections
+  round-robin, rehomes them to the target carrier loop through `Conn.rehome`, and places the body
+  through `Spawn.spawnOn`. The H1 shared-group contract records 242 PASS assertions across rows
+  R1–R6 and G1 (G1 `queued-carrier-rehome-placement` pins target-lane placement against base
+  `14e6109` red `241 PASS / 1 FAIL` and final `242 PASS / 0 FAIL`); the H1 single-queued contract
+  records 215 PASS assertions across rows R1–R7. The rows are recorded in `docs/PERFORMANCE.md`
+  under **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**.
+- v0.27.0 streaming proxy primitives and WebSocket/client surface. The P2 streaming-response-sink
+  routes (`ResponseSink`, `H2ResponseSink`, `PinnedResponsePlan`, `H2ResponsePlan`, capacity-1
+  `StreamJob`), P3 client streaming surface, and P4 test-only fixture/benchmark are recorded under
+  **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**; the fixture and
+  bench ship no library proxy route, policy, or configuration and `#235` remains deferred for H2
+  downstream request-body streaming/duplex. The W1/W2/W3 WebSocket client surface, eighteen
+  standalone contracts, canonical `Http.WebSocket.Session`, and nats-shape fixture/bench (no NATS
+  policy or server route) are recorded under **Recorded v0.27.0 WebSocket client surface (LeanIn
+  v0.30.0)**. The C1/C2/C3 client work, `ClientRuntimeOverheadEvidence.md` paired rows, and
+  remaining LeanIn `#302` asks are recorded under **Recorded v0.27.0 client work (LeanIn
+  v0.30.0)**. Current scope rulings and open follow-ups are recorded under **Scope rulings and
+  open follow-ups**: mailbox route adoption and speedups remain deferred (`#298` option 2+1 /
+  scope ruling, `#302`/`#316`) with existing merged mailbox rows preserved and not claimed
+  lock-free or faster; `#319` remains the sequential/non-eager residual; unmatched-thread rows
+  are diagnostic-only and matched-thread rows are the only accepted Node/hyper comparison; LeanIn
+  `v0.31.0` (`#315`) is a non-gating post-`v0.27.0` follow-up (`#233`/`#234` stay open for
+  LeanIn `#316`/`#315` workaround removal).
 - Pre-existing C9 check timing note: the C9b `(serve)` refusal-end row observes a race-dependent
   `ECONNRESET` on an over-field request head's follow-up on the same socket after a `431 Connection: close` response. It is not on the eager response path and is not masked or
   reclassified: the failure text is the same at base `842846a2` (6 failures in 38 runs) and at
@@ -1319,7 +1361,9 @@ Run every command through the flake from the repository root.
   with refusals, informational refusal and same-run controls, per-connection containment through
   `onBodyFailure` with callback-error propagation, accepted-connection observation through
   `onAccepted?`, and the `p = 1` one-worker = one-carrier = one-acceptor instance; it prints one
-  `PASS`/`FAIL` line per assertion (164 PASS across rows R1–R6) and asserts no measured values.
+  `PASS`/`FAIL` line per assertion (242 PASS across rows R1–R6 and G1, with G1
+  `queued-carrier-rehome-placement` pinning target-lane placement and `hits=0 fallbacks=0`
+  direct-slot counts) and asserts no measured values.
   The H1 pinned-buffered group contract drives the public
   `HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` route over check-owned loopback for
   carrier-group/pinned/buffered/h1: with `p = 2` carriers one announce on IPv4 loopback and both
@@ -1338,16 +1382,18 @@ Run every command through the flake from the repository root.
   single/queued/buffered/h1: with `n = 2` pool workers the announce is once on IPv4 loopback and
   the returned carriers are two distinct pool threads with worker-loop observations `[0,1]`;
   accepted loop ids equal the caller loop owner thread id and never a pool carrier thread id,
-  while handler entry thread ids are pool carrier thread ids and never the caller thread id; two
-  connections whose handlers enter a mutex barrier distribute across two distinct pool worker
-  thread ids while one handler blocks synchronously; buffered keep-alive exchanges (bodyless,
-  fixed, chunked-with-trailer, second bodyless and close) bound to scripted responses and a
-  same-run 101/200 control; refusal paths and `RequestLimits` with a same-run valid control;
-  per-connection containment through `onBodyFailure` with the exact error once and zero bytes,
-  callback-error propagation with the handler error registered once; the `n = 1` one-acceptor
-  plus one-pool-worker control; `count?` admission, `onAccepted?` some-vs-none observation, exact
-  validation user errors for `n = 0` and excessive `n`, and idempotent stop/join; it prints one
-  `PASS`/`FAIL` line per assertion (215 PASS across rows R1–R7) and asserts no measured values.
+  while handler entry thread ids are pool carrier thread ids and never the caller thread id; each
+  accepted fresh connection is rehomed to its assigned pool worker's carrier loop before any I/O
+  and its body task is placed through `Spawn.spawnOn`; two connections whose handlers enter a
+  mutex barrier distribute across two distinct pool worker thread ids while one handler blocks
+  synchronously; buffered keep-alive exchanges (bodyless, fixed, chunked-with-trailer, second
+  bodyless and close) bound to scripted responses and a same-run 101/200 control; refusal paths
+  and `RequestLimits` with a same-run valid control; per-connection containment through
+  `onBodyFailure` with the exact error once and zero bytes, callback-error propagation with the
+  handler error registered once; the `n = 1` one-acceptor plus one-pool-worker control; `count?`
+  admission, `onAccepted?` some-vs-none observation, exact validation user errors for `n = 0` and
+  excessive `n`, and idempotent stop/join; it prints one `PASS`/`FAIL` line per assertion (215
+  PASS across rows R1–R7) and asserts no measured values.
   The H1 single-pinned streaming contract drives the public
   `HttpServerLeanin.serveH1SinglePinnedStreaming` route over check-owned loopback for
   single/pinned/streaming/h1: a `count? := some 2` route announces IPv4 loopback once, the route
