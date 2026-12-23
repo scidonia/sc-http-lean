@@ -1946,6 +1946,9 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
   ```
 
+  Paired client runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks
+  are recorded in `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`.
+
 - `transport-leanin` pinned-receive contract. Runs from the package directory through
   `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build TransportLeanin`; its check-owned loopback h2c peer `check/contracts/OutboundPinnedRecvPeer.c`
   is compiled into a temporary directory outside the repository with `-pthread` and no TLS
@@ -3570,7 +3573,10 @@ package appears in the ordinary build graph.
   and no C/weak-memory/linearizability/zero-copy/async-borrowed-write proof claim; accepted
   concurrent native operations are non-recallable; the `StreamMailbox` per-job
   ticket/waiter-list path and its targeted-wake residual remain the unchanged explicit
-  fallback on #298; #302 remains next-minor work after remeasurement; generic pollable
+  fallback on #298; the client runtime remeasurement of #302, paired profile/timing rows,
+  per-request counts and exact asks are recorded in
+  `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`; #302 remains next-minor
+  work with those exact asks; generic pollable
   fd/IoSource #308 and FUSE primitives remain separate future/0.31.0 work (FUSE
   adapter-side); #311 BlockingPool cooperative cancellation remains a later general
   candidate; #309/#310/#312/#313 closed with no separate LeanIn work requested; carried
@@ -3579,8 +3585,12 @@ package appears in the ordinary build graph.
   lakefiles, including `bench/lakefile.lean` and `tests/suite/lakefile.lean`, declare LeanIn
   directly at `v0.30.0`, and all six manifests resolve inherited `«leanin-core»`
   package-relatively at `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»`
-  entry. No production source behavior changes, no downstream production Lean source
-  adaptation is needed, and no new HTTP route or feature is adopted. The standard full gate,
+  entry. The client runtime adopts `Pinned.liftIO` (internal `pinnedLift` in
+  `Client/Runtime.lean`) for short owner-lane state operations and `PinnedConn.recvWithPinned`
+  for HTTP/2 connection reads, alongside per-call owner-check/pool-resolution caching and
+  reusable H1/H2 stop tasks; the paired rows, counts and remaining LeanIn #302 asks are
+  recorded in `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`; no new HTTP
+  route or feature is adopted. The standard full gate,
   focused contracts, upstream v0.30.0 readiness/streaming/queue/ownership contracts, and
   bounded #217 stress and idle-peer EOF verification are recorded in `docs/PERFORMANCE.md`
   under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; upstream CW7 fails

@@ -8764,6 +8764,24 @@ claimed. Historical v0.29.3 and earlier sections and rows remain preserved as hi
 re-measured by this pin move. Re-measure this section whenever the LeanIn pin, loader commands, or
 bench-serving changes.
 
+### Current client runtime overhead note (LeanIn v0.30.0)
+
+The historical pin-time audit above is preserved as recorded. The current downstream client
+runtime adopts `Pinned.liftIO` through the internal `pinnedLift` helper in
+`packages/transport-leanin/TransportLeanin/Client/Runtime.lean` for short owner-lane state
+operations and `PinnedConn.recvWithPinned` in
+`packages/transport-leanin/TransportLeanin/Client/H2Connection.lean` for HTTP/2 connection reads,
+with per-call owner-check and pool-resolution caching and reusable H1/H2 stop tasks. Paired
+same-host loopback development-loop rows on base `2992c0af62245f98508cd56d87dab438233283e0`
+against optimized code revision `7f0778d8617959e1b785a6ca8ff82c556007eebf` record H2
+`lean-client-n1` bodyless c1 req100/warm100 Ir/req `558255.4` -> `502700.1` and timing req_s
+`13270.6` -> `13808.0`, and H1 `lean-standalone` bodyless c1 req100/warm100 Ir/req `357096.3`
+-> `351407.2` and timing req_s `15940.8` -> `16206.0`; no final reference-instance rows or
+threshold assertions are claimed. Remaining LeanIn #302 asks (general zero-allocation
+`Pinned.liftIO`, direct owner-lane client I/O without per-operation Join/Cancel/ticket/route/stop
+machinery, and cheaper OwnerToken/`mark_mt` cost) and the full evidence are recorded in
+`packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`.
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
