@@ -36,7 +36,15 @@ counts.
   H1P/H2A acceptance uses this wording and discloses adverse rows (H1P pipelined streaming
   +6.3/+6.4% Ir; H2A allocator-call increase etc.); mailbox speedups remain deferred.
   LeanIn v0.32.1 only trims #319 allocations; a larger native lock-free wait primitive remains
-  a future follow-up (L315 optional superset pin).
+  a future follow-up.
+- **LeanIn v0.34.0 release and pre-release bump (2026-12-23).** Maren asked to bump LeanIn before
+  releasing. LeanIn v0.34.0 is tagged (`v0.34.0` on merge `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`,
+  PR #324 merged, release `cdde2d77`, commit date 2026-12-23T17:22:21+01:00), carrying the
+  v0.31-v0.34 line (#316/#317/#298/#302/#311/#315/#322/#323). `L315` is now the required
+  pre-release pin/adoption gate (V depends on L315): pin v0.34.0 across all LeanIn surfaces,
+  adopt the #315 `Pinned.finally` teardown fix and remove P2's inline `awaitLeaf` workaround, and
+  audit the landed API/docs impacts. Reference results collected on v0.30.0 stay comparison data;
+  V's final reference rows must be on the final bumped bytes.
 - **No stale benchmark comparisons; matched worker/thread count is a release requirement.** `B1`
   fixes the serving matrix to record server worker/thread counts, maximum latency, and queued
   connection distribution; adds Node cluster/worker-thread server anchors and hyper server
@@ -624,6 +632,33 @@ counts.
             "H2 inline/dispatch-inline bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
             "owner-lane eager/ready fast-path contract/measurement shows no per-request route/runtime mutex/condvar/global-registry/stop-table lock or wake-all; sequential empty-buffer fallback residual measured and documented (#319) with adverse rows (allocator-call increase etc.) disclosed; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
             "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged H2R mailbox behavior preserved and not claimed lock-free"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 12,
+      "source": "#steering",
+      "reason": "Maren asked to bump LeanIn before releasing; LeanIn v0.34.0 tagged (49e73fd5); L315 becomes the pre-release pin/#315 workaround-removal gate and V depends on L315",
+      "changes": [
+        {
+          "item": "L315",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "After v0.27.0/V, pin LeanIn v0.31.0 (tag v0.31.0 on merge 3eac1a15a77ece901ddb66cbfc07e9f195114cba, release b155f95; carries #315 Pinned.finally owner-stop teardown fix plus #308 generic pollable fd/IoSource) across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopt the upstream #315 fix in P2's streaming teardown and remove the inline PinnedConn.awaitLeaf workaround; re-run stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; update current-pin docs/comments/shapes preserving historical rows. Non-gating follow-up: V does not depend on L315; if v0.31.0 adoption stays cheap after P2, conductor may pull L315 into V scope by amendment.",
+          "to": "Before v0.27.0/V, pin LeanIn v0.34.0 (tag v0.34.0 on merge 49e73fd50da0d53ab2f9dbf07b659b24ef84397d, PR #324 merged, release cdde2d77, commit date 2026-12-23T17:22:21+01:00) across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopt the upstream #315 Pinned.finally owner-stop teardown fix in P2's streaming teardown and remove the inline PinnedConn.awaitLeaf workaround; audit the v0.31-v0.34 landed contents (#316/#317/#298/#302/#311/#322/#323) for compatibility and record docs/shape impacts; re-run stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; update current-pin docs/comments/shapes preserving historical rows. Required release gate before V: V depends on L315."
+        },
+        {
+          "item": "L315",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "LeanIn v0.31.0 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix (#315, SC7 red-base/green-fix)",
+            "standard full gate, #217/idle-EOF, pin/shape/doc/treefmt checks green on final bytes"
+          ],
+          "to": [
+            "LeanIn v0.34.0 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix (#315, SC7 red-base/green-fix); v0.31-v0.34 API/docs audit recorded",
+            "standard full gate, #217/idle-EOF, pin/shape/doc/treefmt checks green on final bytes"
           ]
         }
       ]
@@ -1577,7 +1612,8 @@ counts.
         "P4",
         "W1",
         "W2",
-        "W3"
+        "W3",
+        "L315"
       ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
@@ -1605,14 +1641,16 @@ counts.
     },
     {
       "id": "L315",
-      "title": "Follow-up: pin LeanIn release containing #315 and remove P2 Pinned.finally teardown workaround",
-      "outcome": "After v0.27.0/V, pin LeanIn v0.31.0 (tag v0.31.0 on merge 3eac1a15a77ece901ddb66cbfc07e9f195114cba, release b155f95; carries #315 Pinned.finally owner-stop teardown fix plus #308 generic pollable fd/IoSource) across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopt the upstream #315 fix in P2's streaming teardown and remove the inline PinnedConn.awaitLeaf workaround; re-run stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; update current-pin docs/comments/shapes preserving historical rows. Non-gating follow-up: V does not depend on L315; if v0.31.0 adoption stays cheap after P2, conductor may pull L315 into V scope by amendment.",
+      "title": "Pre-release pin and audit of LeanIn v0.34.0 and removal of P2 Pinned.finally teardown workaround",
+      "outcome": "Before v0.27.0/V, pin LeanIn v0.34.0 (tag v0.34.0 on merge 49e73fd50da0d53ab2f9dbf07b659b24ef84397d, PR #324 merged, release cdde2d77, commit date 2026-12-23T17:22:21+01:00) across all LeanIn surfaces with tag/rev read-back and unchanged sc_tls; adopt the upstream #315 Pinned.finally owner-stop teardown fix in P2's streaming teardown and remove the inline PinnedConn.awaitLeaf workaround; audit the v0.31-v0.34 landed contents (#316/#317/#298/#302/#311/#322/#323) for compatibility and record docs/shape impacts; re-run stop-drain/closed-cause and streaming sink/route contracts, standard full gate, #217/idle-EOF, and pin/shape/doc/treefmt checks; update current-pin docs/comments/shapes preserving historical rows. Required release gate before V: V depends on L315.",
       "dependsOn": [
         "P2",
-        "V"
+        "H1Q",
+        "L306"
       ],
       "ownedPaths": [
         "bench/lake-manifest.json",
+        "bench/lakefile.lean",
         "packages/http-server-leanin/check/contracts/lakefile.lean",
         "packages/http-server-leanin/check/contracts/lake-manifest.json",
         "packages/http-server-leanin/lakefile.lean",
@@ -1624,7 +1662,12 @@ counts.
         "tests/suite/lakefile.lean",
         "tests/suite/lake-manifest.json",
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
         "packages/http-server-leanin/check/ProxyStreamingSinkContract.lean",
+        "packages/http-server-leanin/check/H1FastPathAdoptionContract.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
         "AGENTS.md",
         "README.md",
         "THIRD_PARTY.md",
@@ -1632,18 +1675,22 @@ counts.
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",
         "bench/contracts/route-matrix-shape.sh",
+        "bench/contracts/h1-verification-shape.sh",
         "docs/PERFORMANCE.md",
-        "packages/http-server-leanin/README.md"
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
+        "packages/websocket-leanin/README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "overlap": "advisory",
-      "overlapNote": "After P2 and V; not a V dependency. v0.31.0 is published (tag 3eac1a15, release b155f95); conductor may amend V to pull L315 in before V if adoption stays cheap, otherwise dispatch after V; preserve historical docs/shapes and remove only the P2 workaround once upstream #315 is verified.",
+      "overlapNote": "Pre-release gate before V (V depends on L315): after P2/H1Q/L306; v0.34.0 is published at 49e73fd5; preserve historical docs/shapes and remove only the P2 workaround once upstream #315 is verified; V must re-verify/reference on the bumped collector.",
       "evidence": [
-        "LeanIn v0.31.0 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix (#315, SC7 red-base/green-fix)",
+        "LeanIn v0.34.0 pinned with tag/rev read-back and sc_tls unchanged; P2 inline awaitLeaf workaround removed and stop-drain/closed-cause contracts green against upstream Pinned.finally fix (#315, SC7 red-base/green-fix); v0.31-v0.34 API/docs audit recorded",
         "standard full gate, #217/idle-EOF, pin/shape/doc/treefmt checks green on final bytes"
       ],
-      "commit": "deps: pin LeanIn release with #315 and remove P2 Pinned.finally workaround"
+      "commit": "deps: pin LeanIn v0.34.0, adopt #315 teardown fix, and audit v0.31-v0.34"
     }
   ]
 }
