@@ -1833,6 +1833,84 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS docs-transport: transport-leanin README canonical client-facade modes present\n'
 fi
 
+# --- H1P owner-lane adoption and revision-11 criterion facts ---
+group_fail=0
+require_h1p_flat_fact() {
+  local file="$1" name="$2" text="$3"
+  local flat
+  flat="$(tr '\n' ' ' <"$file" | tr -s '[:space:]' ' ')"
+  if [[ $flat != *"$text"* ]]; then
+    printf 'FAIL docs-h1p: missing %s in %s\n' "$name" "$file" >&2
+    fail=$((fail + 1))
+    group_fail=1
+  fi
+}
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$package_readme" "pkg-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+adoption-pointer@@@H1P owner-lane adoption on this pin
+recv-send@@@Pinned streaming reads through `PinnedConn.recvWithPinned` (direct receive) and writes through `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`
+buffered-direct-loop@@@the pinned buffered group runs a direct owner-lane `Pinned` loop (not a compiled `recvWith?`/`sendAsync` machine) with the owner context bound once per connection
+buffered-owner-context@@@binds its handler owner context once per connection
+buffered-table-loop@@@The connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine): it reads through `PinnedConn.recvWithPinned`
+inline-fused@@@dispatch inline uses fused owner-lane bookkeeping
+mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation deferred on `#298`/`#302`/`#316`
+p2-preserved@@@The P2 streaming-response-sink routes (`ResponseSink`, `StreamJob`, `PinnedResponsePlan`) are preserved unchanged.
+criterion@@@the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all)
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+adverse@@@pipelined group streaming Ir `+6.3%` and alloc `+11.5%`, pipelined single streaming Ir `+6.4%` and alloc `+11.6%`, and dispatch inline pipelined throughput `-22.9%`
+throughput@@@`1.042x` group streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox (deferred baseline) and `1.940x` pinned buffered
+report-pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+EOF
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$root_readme" "root-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+criterion@@@The H1P owner-lane adoption on LeanIn `v0.30.0` satisfies the approved revision-11 acceptance criterion
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+buffered-direct-loop@@@The connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine)
+mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation
+send-helper@@@PinnedConn.sendAllOnDeliverRoute
+EOF
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$agents" "agents-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+adoption-bullet@@@H1P owner-lane adoption on LeanIn `v0.30.0`
+criterion@@@the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all)
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation deferred on `#298`/`#302`/`#316`
+p2-preserved@@@P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes are preserved
+send-helper@@@PinnedConn.sendAllOnDeliverRoute
+EOF
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  require_h1p_flat_fact "$performance" "performance-${line%%@@@*}" "${line#*@@@}"
+done <<'EOF'
+heading@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+criterion@@@the owner-lane eager/ready fast path is lock-free with no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract@@@Final state `412 PASS / 0 FAIL`; base `408 PASS / 4 FAIL` on the scenarios' own `pinnedTaken` assertions
+adverse@@@Adverse rows disclosed: pipelined group streaming Ir `+6.3%` and alloc `+11.5%`; pipelined single streaming Ir `+6.4%` and alloc `+11.6%`; dispatch inline pipelined throughput `-22.9%`.
+paired-params@@@h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1
+pipelined-client@@@Pipelined external Node client (`N=10000` one-write batches, 3 rounds
+mailbox-deferred@@@The dispatch mailbox selection is deferred baseline (`#298`/`#302`/`#316`), not claimed lock-free or faster.
+residual-basemutex@@@`std::mutex`/`lean_io_basemutex` lock
+residual-watch@@@`Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`)
+throughput@@@`62223 -> 64857` (`1.042x`)
+pipelined-group@@@`75028 -> 81685` (`+8.9%`)
+pipelined-inline@@@dispatch inline `55785 -> 43009` (`-22.9%`
+preserved@@@The historical v0.30.0 pin section and earlier sections and rows remain preserved as history
+EOF
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS docs-h1p: H1P owner-lane adoption descriptions, revision-11 criterion, residual #319, adverse rows, contract results, and preserved history present across the documents\n'
+fi
+
 # --- Whole-document guards ---
 group_fail=0
 for checked_doc in \

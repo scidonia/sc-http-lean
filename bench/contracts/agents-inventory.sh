@@ -1369,8 +1369,11 @@ require_package_route_fact serve-pinned-buffered-bullet '`serveH1CarrierGroupPin
 require_package_route_fact serve-pinned-buffered-axes 'On the five axes it is carrier-group/pinned/buffered/h1'
 require_package_route_fact serve-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
 require_package_route_fact serve-pinned-buffered-pinned-placement 'no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
-require_package_route_fact serve-pinned-buffered-compiled '`PinnedConn.route.run`'
-require_package_route_fact serve-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_package_route_fact serve-pinned-buffered-compiled 'The connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine)'
+require_package_route_fact serve-pinned-buffered-recv 'reads through `PinnedConn.recvWithPinned` under the resolved `ReadControls` and per-call controls'
+require_package_route_fact serve-pinned-buffered-send 'writes response chunks through `PinnedConn.sendOnDeliverRoute` or one coalesced `PinnedConn.sendAllOnDeliverRoute` batch'
+require_package_route_fact serve-pinned-buffered-owner-context 'binds its handler owner context once per connection'
+require_package_route_fact serve-pinned-buffered-cell 'keeps per-connection state in one unpublished `OwnerLaneCell` with `PinnedConn.liftIO` bookkeeping'
 require_package_route_fact serve-pinned-buffered-no-direct 'has no raw `Conn`/direct-view slot table'
 require_package_route_fact serve-pinned-buffered-containment 'the exact `IO.Error` is reported once to the required `onBodyFailure`'
 require_package_route_fact serve-pinned-buffered-postsettlement 'becomes the route'"'"'s exact `.error` without calling `onBodyFailure`'
@@ -1398,7 +1401,7 @@ require_package_route_fact serve-single-pinned-bullet '`serveH1SinglePinnedStrea
 require_package_route_fact serve-single-pinned-axes 'On the five axes it is single/pinned/streaming/h1: topology is `single` with one acceptor on the caller-owned loop and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and incremental `PinnedBodyReader` cursor plus an optional streamed response body source, and protocol is `h1`.'
 require_package_route_fact serve-single-pinned-runtime 'The route adopts LeanIn'"'"'s public `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is bound and announced on that loop, each accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`'"'"'s owner lane, and the runtime owns typed pre-start refusals (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`), stop-safe drain and listener close-once.'
 require_package_route_fact serve-single-pinned-no-group 'No carrier group, carriers, queued placement (`Runtime.spawnShared`, `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), `ServerContext` or caller client pool is created or exposed; the route starts no loop and stops no executor.'
-require_package_route_fact serve-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane: a bodyless request takes the lazy `.empty afterHead` cursor whose next observation is `.end` without allocating a body cursor or owner-lane bookkeeping, an exact attested eager fixed response sends its head and body in one coalesced `PinnedConn.sendAll` batch on the owner lane without opening a reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or close-delimited response source runs its `openReader` and `next` pulls on the route-owned width-4 blocking pool.'
+require_package_route_fact serve-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane: request reads use `PinnedConn.recvWithPinned` and writes use `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`. A bodyless request takes the lazy `.empty afterHead` cursor whose next observation is `.end` without allocating a body cursor or owner-lane bookkeeping, an exact attested eager fixed response sends its head and body in one coalesced `PinnedConn.sendAllOnDeliverRoute` batch on the owner lane without opening a reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or close-delimited response source runs its `openReader` and `next` pulls on the route-owned width-4 blocking pool.'
 require_package_route_fact serve-single-pinned-refusals 'Request limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer caps), keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'"'"'s.'
 require_package_route_fact serve-single-pinned-containment 'A connection-scoped failure is contained to its connection: it writes no response byte before commitment, closes the connection through `PinnedConn.serve`'"'"'s close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the owner lane, and the route keeps serving with result `.ok ()`; a throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a throw from `onAccepted?` returns `.error (.failed observeError)`.'
 require_package_route_fact serve-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
@@ -1421,6 +1424,31 @@ require_package_route_fact streaming-sink-semantics 'commit/flush a response hea
 require_package_route_fact streaming-sink-no-pool 'capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream'
 require_package_route_fact streaming-sink-p4-fixture 'The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.'
 require_package_route_fact h1-fastpath-1135 '1135 assertions including R6 finite streaming-response-sink route parity'
+require_package_route_fact h1p-adoption-heading 'H1P owner-lane adoption on LeanIn `v0.30.0`'
+require_package_route_fact h1p-criterion 'the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all)'
+require_package_route_fact h1p-targets 'attested eager/fixed response sources, already-buffered or parse-pending bodyless requests, and ready owner-lane send/receive'
+require_package_route_fact h1p-handoff 'bounded targeted handoff only for gated or off-owner sources'
+require_package_route_fact h1p-recv-send 'Pinned streaming reads via `PinnedConn.recvWithPinned` and sends via `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`'
+require_package_route_fact h1p-buffered-loop 'uses a direct owner-lane `Pinned` loop with the owner context bound once per connection'
+require_package_route_fact h1p-inline-fused 'dispatch inline selection fuses owner-lane bookkeeping'
+require_package_route_fact h1p-mailbox-deferred 'dispatch mailbox selection remains the merged base implementation deferred on `#298`/`#302`/`#316`, not claimed lock-free or faster'
+require_package_route_fact h1p-p2-preserved 'P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes are preserved'
+require_package_route_fact h1p-residual 'Sequential empty-buffer keep-alive fallback remains documented residual `#319`'
+require_package_route_fact h1p-basemutex '`std::mutex`/`lean_io_basemutex` lock `5.000/req` group streaming and `8.020/req` single streaming (`5.000/req` dispatch inline)'
+require_package_route_fact h1p-watch '`Leaf.watchCancel` observer lock `8.000/req` wrapper-inclusive'
+require_package_route_fact h1p-pinned '`pinnedTaken` `2/req`'
+require_package_route_fact h1p-cancel 'dispatch inline `Task.Cancel.new` allocating `2.000/req` `Std.Mutex` cells downstream'
+require_package_route_fact h1p-stop-table 'one stop-table registration/commit (`3.000/req`)'
+require_package_route_fact h1p-adverse 'pipelined group streaming Ir `+6.3%` and alloc `+11.5%`, pipelined single streaming Ir `+6.4%` and alloc `+11.6%`, and dispatch inline pipelined throughput `-22.9%`'
+require_package_route_fact h1p-ratios '`1.042x` group streaming, `1.043x` single streaming, `1.366x` dispatch inline, `1.230x` dispatch mailbox (deferred baseline) and `1.940x` pinned buffered'
+require_package_route_fact h1p-callgrind 'callgrind sequential Ir `-26.9%`/`-27.5%`/`-49.1%`'
+require_package_route_fact h1p-contract 'records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions'
+require_package_route_fact h1p-deltas 'final steady deltas `16/16` bound `16` for single/group streaming, `16/16` pinned buffered and `16/16` dispatch inline'
+require_package_route_fact h1p-broadcast '`pinnedBroadcasts` delta `0`'
+require_package_route_fact h1p-paired-params 'h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1'
+require_package_route_fact h1p-pipelined-client 'pipelined external Node client `N=10000`'
+require_package_route_fact h1p-performance-pointer 'Recorded H1P owner-lane adoption (LeanIn v0.30.0)'
+require_package_route_fact h1p-adoption-contract-check 'records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions, prints one `PASS`/`FAIL` line per assertion'
 require_package_route_fact h2-credit-h2k6 'H2K6 adds streaming-sink zero-window credit-bound write-slice/resume rows and H2K7 streaming-sink reset-during-credit-wait rows on both `.inline` and `.mailbox` dispatch'
 require_package_route_fact h2-credit-198 '198 PASS assertions across rows H2K1–H2K7'
 require_package_route_fact h2-reset-h2r3 'H2R3/H2R4 cover streaming-sink reset/GOAWAY cancellation, `.closed` operations, no late frames and sibling completion on both dispatch selections'
@@ -2132,6 +2160,13 @@ EOF
     ;;
   readme-final)
     cat <<'EOF'
+h1p-criterion@@@The H1P owner-lane adoption on LeanIn `v0.30.0` satisfies the approved revision-11 acceptance criterion
+h1p-residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+h1p-contract@@@412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+h1p-pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+h1p-buffered-loop@@@The connection loop runs directly in `Pinned` on the owner lane
+h1p-mailbox-deferred@@@dispatch mailbox selection remains the merged base implementation
+h1p-send@@@PinnedConn.sendAllOnDeliverRoute
 historical-eight-arm@@@The recorded reference-instance baseline rows cover only the historical eight-arm run.
 partial-round-one@@@partial round-1 rows for all four `h1-carrier-group-queued-buffered-n`, all four `h1-carrier-group-pinned-buffered-n`, and `h1-single-queued-buffered-1` arms
 incomplete-issue-217@@@incomplete under issue #217
@@ -2159,6 +2194,14 @@ EOF
     ;;
   httpserver-final)
     cat <<'EOF'
+h1p-adoption@@@H1P owner-lane adoption on this pin
+h1p-criterion@@@the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all)
+h1p-residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+h1p-contract@@@records 412 assertions (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions
+h1p-pointer@@@Recorded H1P owner-lane adoption (LeanIn v0.30.0)
+h1p-buffered-loop@@@connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine)
+h1p-send@@@PinnedConn.sendAllOnDeliverRoute
+h1p-p2@@@The P2 streaming-response-sink routes (`ResponseSink`, `StreamJob`, `PinnedResponsePlan`) are preserved unchanged.
 final-verification@@@The final v0.26.0 workstation development-loop verification at LeanIn `v0.26.1`
 incomplete-shared-scaling@@@incomplete shared-scaling rows under issue #217
 recorded-h1-pointer@@@Recorded v0.26.0 final verification (LeanIn v0.26.1)

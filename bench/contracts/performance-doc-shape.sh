@@ -3231,9 +3231,11 @@ require_harness_fact harness-sixteen-arms 'The driver runs only these seventeen 
 require_harness_fact harness-pinned-buffered-route '`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` is the carrier-group/pinned/buffered/h1 route'
 require_harness_fact harness-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
 require_harness_fact harness-pinned-buffered-pinned-placement 'with no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
-require_harness_fact harness-pinned-buffered-compiled 'compiled pinned-body connection machine runs through `PinnedConn.route.run`'
-require_harness_fact harness-pinned-buffered-recv 'reads through `PinnedConn.recvWith?` under the resolved `ReadControls`'
-require_harness_fact harness-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_harness_fact harness-pinned-buffered-compiled 'connection loop runs directly in `Pinned` on the owner lane (not a compiled `recvWith?`/`sendAsync` machine)'
+require_harness_fact harness-pinned-buffered-recv 'reads through `PinnedConn.recvWithPinned` under the resolved `ReadControls` and per-call controls'
+require_harness_fact harness-pinned-buffered-send 'writes response chunks through `PinnedConn.sendOnDeliverRoute` or one coalesced `PinnedConn.sendAllOnDeliverRoute` batch'
+require_harness_fact harness-pinned-buffered-owner-context 'binds its handler owner context once per connection'
+require_harness_fact harness-pinned-buffered-cell 'keeps per-connection state in one unpublished `OwnerLaneCell` with `PinnedConn.liftIO` bookkeeping'
 require_harness_fact harness-pinned-buffered-no-direct 'no raw `Conn`/direct-view slot table'
 require_harness_fact harness-pinned-buffered-observe '`onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane'
 require_harness_fact harness-pinned-buffered-all-n '`h1-carrier-group-pinned-buffered-n` for every `n` including `1` drives this route'
@@ -3261,7 +3263,7 @@ require_harness_fact harness-single-queued-names '`h1-single-queued-buffered-n` 
 require_harness_fact harness-single-pinned-count 'For the `h1-single-pinned-streaming-1` arm the count convention is 1 acceptor on the caller-owned loop and worker 0 on that loop.'
 require_harness_fact harness-single-pinned-route '`HttpServerLeanin.serveH1SinglePinnedStreaming` is the single/pinned/streaming/h1 route: topology is `single` with one acceptor on the caller-owned `CarrierLoop` and worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is `streaming` over `PinnedStreamingHandler Context` with a live `PinnedRequest` and a lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) plus an optional response body source that takes the exact attested eager fixed fast path or streams over the route-owned width-4 blocking pool, and protocol is `h1`.'
 require_harness_fact harness-single-pinned-runtime 'The route adopts LeanIn'"'"'s public `Runtime.servePinned`: the caller loop and executor are checked before any bind, the listener is bound and announced on that loop, every accepted connection launches non-blockingly as a `PinnedConn` body on worker `0`'"'"'s owner lane, and the runtime owns typed pre-start refusals, stop-safe drain and listener close-once.'
-require_harness_fact harness-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane: a bodyless request takes the lazy request-body cursor whose next observation is `.end` without allocating a cursor or owner-lane bookkeeping, an exact attested eager fixed response sends its head and body in one coalesced `PinnedConn.sendAll` batch on the owner lane without opening a reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or close-delimited response source runs its `openReader` and `next` pulls on the width-4 blocking pool.'
+require_harness_fact harness-single-pinned-lanes 'Connection, request, body, handler, framing and send work stay on the owner lane: a bodyless request takes the lazy request-body cursor whose next observation is `.end` without allocating a cursor or owner-lane bookkeeping, request reads use `PinnedConn.recvWithPinned` and writes use `PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`, an exact attested eager fixed response sends its head and body in one coalesced `PinnedConn.sendAllOnDeliverRoute` batch on the owner lane without opening a reader or using the blocking pool, and a generic, mismatched, unknown-length, chunked or close-delimited response source runs its `openReader` and `next` pulls on the width-4 blocking pool.'
 require_harness_fact harness-single-pinned-containment 'A connection-scoped failure is contained: it writes no response byte before commitment, closes the connection through `PinnedConn.serve`'"'"'s close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the owner lane, and leaves the route serving with result `.ok ()`; a throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a throw from `onAccepted?` returns `.error (.failed observeError)`.'
 require_harness_fact harness-single-pinned-stop 'When an executor stop closes an awaited operation in flight, that closed-settlement error is contained like any other connection-scoped failure and reported once to `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was recorded.'
 require_harness_fact harness-single-pinned-pool 'After `Runtime.servePinned` returns or throws the route attempts its blocking pool'"'"'s `shutdownAndWait` once; a shutdown failure is never swallowed'
@@ -10652,6 +10654,202 @@ c298_check_guards() {
   return "$bad"
 }
 
+# --- Recorded H1P owner-lane adoption (LeanIn v0.30.0) ---
+h1p_heading='## Recorded H1P owner-lane adoption (LeanIn v0.30.0)'
+h1p_prev_heading="$c298_heading"
+h1p_hist_heading="$nv_hist_heading"
+h1p_repro_heading="$nv_repro_heading"
+h1p_section() {
+  awk -v h="$h1p_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+h1p_flat_section() {
+  h1p_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+h1p_fact_needles() {
+  cat <<'H1P_FACTS'
+measured-base@@@base `c8f963d75af0aa9411fbfcefcef28805bddc6aa6`
+measured-final@@@commit `506fdb8e0b3a0558490bb4d545466cb192f9966f`
+measured-blobs@@@identical `Server.lean` and `H1FastPathAdoptionContract.lean` blobs
+measured-commits@@@rebased as commits `28e625a` (pinned streaming), `695fdf5` (gated handoff), `829eff9` (pinned buffered group) and `82a2d19` (dispatch inline)
+base-revision@@@base revision `0558378ee35544ff2d3e3f7db27b8969e5d26137`
+final-bytes@@@The final callgrind, strace and throughput rows below were measured on the post-cleanup final bytes on base `0558378ee35544ff2d3e3f7db27b8969e5d26137`
+contract-sha@@@`dcc1ed129ec3ca80b8b33cfd18408a6a0817c372706ce268bf35d52ece782039`
+host@@@Host `guanyin`, Linux `6.18.68` x86_64, `nproc=32`, a shared host
+tool-versions@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Node `v24.21.0` and h2load `nghttp2/1.70.0`
+no-threshold@@@No wall-time, throughput, ratio, latency or timing threshold claim
+adopted-recv@@@`PinnedConn.recvWithPinned` (direct receive)
+adopted-send@@@`PinnedConn.sendOnDeliverRoute`/`PinnedConn.sendAllOnDeliverRoute`
+adopted-liftio@@@`PinnedConn.liftIO` bookkeeping and `OwnerLaneCell` state
+buffered-direct-loop@@@the pinned buffered group runs a direct owner-lane `Pinned` loop (not a compiled `recvWith?`/`sendAsync` machine) with the owner context bound once per connection
+inline-fused@@@dispatch inline uses fused owner-lane bookkeeping and `OwnerLaneCell` state
+mailbox-deferred@@@The dispatch mailbox selection remains the merged base implementation
+mailbox-issues@@@deferred on `#298`/`#302`/`#316` and is not claimed lock-free or faster
+p2-preserved@@@The pinned P2 `ResponseSink`/`StreamJob`/`PinnedResponsePlan` routes and their behavior remain unchanged
+criterion@@@Approved acceptance criterion (revision 11): the owner-lane eager/ready fast path is lock-free with no per-request route/runtime mutex, condvar, global registry, stop-table lock or wake-all
+criterion-path@@@attested eager/fixed response sources, already-buffered or parse-pending bodyless requests, and ready owner-lane send/receive carry none of those per request, with bounded targeted handoff only for gated or off-owner sources
+residual@@@Sequential empty-buffer keep-alive fallback remains documented residual `#319`
+contract-result@@@Final state `412 PASS / 0 FAIL`; base `408 PASS / 4 FAIL` on the scenarios' own `pinnedTaken` assertions
+contract-rows@@@pinned streaming single and group `40 > 16`, pinned buffered `96 > 16`, dispatch inline `80 > 16`
+contract-deltas@@@Final steady deltas: pinned streaming single and group `16/16` bound `16`, pinned buffered `16/16`, dispatch inline `16/16`
+contract-broadcast@@@`pinnedBroadcasts` delta `0`
+contract-fallback@@@sequential fallback control records `14` bound `64` final versus `35` bound `64` base
+callgrind-sequential@@@group pinned streaming `125599.6 -> 91836.2` Ir/req (`-26.9%`)
+callgrind-single@@@single pinned streaming `129037.1 -> 93568.4` (`-27.5%`)
+callgrind-inline@@@dispatch inline `244797.8 -> 124553.4` (`-49.1%`)
+callgrind-pipelined@@@group pinned streaming `55908.5 -> 59435.2` Ir/req (`+6.3%`, alloc `603.7 -> 673.0`, `+11.5%`)
+callgrind-pipelined-single@@@single pinned streaming `55921.6 -> 59525.0` (`+6.4%`, alloc `603.6 -> 673.9`, `+11.6%`)
+callgrind-pipelined-inline@@@dispatch inline `175000.7 -> 93556.2` (`-46.5%`, alloc `2141.4 -> 1329.5`)
+symbol-writev@@@strace `write` `0.01/req` and eager response `writev` `1.00/req`
+symbol-recv@@@receive `np_ctx_owner_read_buffered` `1.000` (`2.000`), `np_ctx_owner_read` `3.000` (`4.000`)
+symbol-stop@@@`onStopItem` family `3.000` (`9.000`), `commitStopItemCore` `3.000` (`9.000`)
+symbol-watch@@@`Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) `8.000` (`0.000`)
+symbol-basemutex@@@`std::mutex`/`lean_io_basemutex` lock `5.000` group streaming, `8.020` single streaming, `5.000` dispatch inline (base `6.000`/`12.020`/`31.000`)
+symbol-mutexnew@@@`Std_Mutex_new` `0`/`0`/`2` (base `4`/`4`/`11`)
+symbol-inline-cancel@@@dispatch inline pipelined keeps `Task_Cancel_new` `1.000/req` and `Std_Mutex_new`/`basemutex_new` `2.000/req`
+strace@@@Strace (per request, all rows `requests=400` both sequential and pipelined): sequential total `10.07-10.24` syscalls/req (base `10.10-10.32`), `read` ~`1.03-1.04`, `epoll_pwait` ~`1.02`, `gettid` ~`1.06`, `write` `0.01`, eager response `writev` `1.00`
+strace-futex-seq@@@final group/single/inline sequential show no futex while base sequential single shows `48` futex (`0.12/req`)
+strace-pipelined@@@Pipelined total `4.09-4.36` syscalls/req (base `4.14-4.28`)
+strace-futex-pipe@@@final pipelined group/inline and base pipelined group/single/inline show no futex
+strace-futex-pipe-single@@@recorded final pipelined single series log shows `45` futex calls (`0.11/req`) and a repeat pipelined single run measured `4.12` syscalls/req total with no futex
+throughput-group@@@group pinned streaming `62223 -> 64857` (`1.042x`)
+throughput-single@@@single pinned streaming `57943 -> 60435` (`1.043x`)
+throughput-inline@@@dispatch inline `36728 -> 50182` (`1.366x`)
+throughput-mailbox@@@dispatch mailbox (deferred baseline) `24108 -> 29651` (`1.230x`)
+throughput-buffered@@@pinned buffered `29991 -> 58187` (`1.940x`)
+paired-params@@@h2load `-n 2000 -c 4`, 3 rounds, warmup 500, workers=1
+pipelined-client@@@Pipelined external Node client (`N=10000` one-write batches, 3 rounds
+pipelined-group@@@group pinned streaming `75028 -> 81685` (`+8.9%`)
+pipelined-single@@@single pinned streaming `75424 -> 83466` (`+10.6%`)
+adverse-inline@@@dispatch inline `55785 -> 43009` (`-22.9%`, adverse row disclosed)
+residual-table-basemutex@@@| `std::mutex`/`lean_io_basemutex` lock | `5.000/req` group streaming, `8.020/req` single streaming, `5.000/req` dispatch inline | `6.000`/`12.020`/`31.000` | `#319` fallback observation |
+residual-table-watch@@@| `Leaf.watchCancel` observer lock (symbol `Leaf_watchCancel`) | `8.000/req` wrapper-inclusive | `0.000/req` | `#319` fallback observation |
+residual-table-pinned@@@| `pinnedTaken` | `2/req` (`16` over `N=8`) | `40` single/group, `96` buffered, `80` inline | contract bound `16` |
+residual-table-cancel@@@| `Task.Cancel.new` (dispatch inline downstream) | `2.000/req` `Std_Mutex_new`/`lean_io_basemutex_new` cells, not locked on the fast path | `11`/`12` cells | `#319` downstream observation |
+adverse-disclosed@@@Adverse rows disclosed: pipelined group streaming Ir `+6.3%` and alloc `+11.5%`; pipelined single streaming Ir `+6.4%` and alloc `+11.6%`; dispatch inline pipelined throughput `-22.9%`.
+limits@@@workstation development-loop observations on a shared host; values are recorded, never asserted; no release or canonical claim and no reference-instance rows
+preserved@@@The historical v0.30.0 pin section and earlier sections and rows remain preserved as history and are not re-measured
+cadence@@@Re-measure this section whenever the H1 pinned routes, `H1FastPathAdoptionContract`, the LeanIn pin or `bench-serving` changes.
+H1P_FACTS
+}
+h1p_command_needles() {
+  cat <<'H1P_COMMANDS'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-fastpath-adoption-contract && timeout --kill-after=1s 120s lake exe http-server-leanin-h1-fastpath-adoption-contract'
+bash bench/contracts/performance-doc-shape.sh
+bash bench/contracts/route-matrix-shape.sh
+bash bench/contracts/agents-inventory.sh
+bash bench/contracts/h1-verification-shape.sh
+nix develop "path:$PWD" -c treefmt --ci
+H1P_COMMANDS
+}
+h1p_check_opening() {
+  local path="$1" flat
+  flat="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $flat != *'A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history.'* ]]; then
+    printf 'FAIL opening-h1p: recorded H1P owner-lane adoption pointer missing or altered in PERFORMANCE opening\n' >&2
+    return 1
+  fi
+  return 0
+}
+h1p_check_headings() {
+  local path="$1" bad=0 count prev_line new_line hist_line repro_line
+  count="$(grep -cxF -- "$h1p_heading" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-h1p: recorded H1P owner-lane adoption heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    bad=1
+  fi
+  prev_line="$(awk -v h="$h1p_prev_heading" '$0 == h {print NR; exit}' "$path")"
+  new_line="$(awk -v h="$h1p_heading" '$0 == h {print NR; exit}' "$path")"
+  hist_line="$(awk -v h="$h1p_hist_heading" '$0 == h {print NR; exit}' "$path")"
+  repro_line="$(awk -v h="$h1p_repro_heading" '$0 == h {print NR; exit}' "$path")"
+  if [ -z "$prev_line" ] || [ -z "$new_line" ] || [ -z "$hist_line" ] || [ -z "$repro_line" ]; then
+    printf 'FAIL headings-h1p: required headings missing for line order (v0.30.0 pin adoption, H1P owner-lane adoption, Historical benchmark naming, Reproducing)\n' >&2
+    bad=1
+  elif ! { [ "$prev_line" -lt "$new_line" ] && [ "$new_line" -lt "$hist_line" ] && [ "$hist_line" -lt "$repro_line" ]; }; then
+    printf 'FAIL headings-h1p: heading line order invalid (v0.30.0 pin adoption %s, H1P owner-lane adoption %s, Historical benchmark naming %s, Reproducing %s)\n' \
+      "$prev_line" "$new_line" "$hist_line" "$repro_line" >&2
+    bad=1
+  fi
+  if [ -z "$(h1p_section "$path")" ]; then
+    printf 'FAIL headings-h1p: recorded H1P owner-lane adoption section is empty or missing\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+h1p_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(h1p_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qF -- "$needle"; then
+      printf 'FAIL facts-h1p: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<<"$(h1p_fact_needles)"
+  if [[ $flat == *'compiled pinned-body connection machine runs through `PinnedConn.route.run`'* ]]; then
+    printf 'FAIL facts-h1p: stale compiled pinned-body machine description remains in H1P section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+h1p_check_commands() {
+  local path="$1" section bad=0 needle
+  section="$(h1p_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL commands-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if ! printf '%s\n' "$section" | grep -qF -- "$needle"; then
+      printf 'FAIL commands-h1p: missing recorded command: %s\n' "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(h1p_command_needles)"
+  return "$bad"
+}
+h1p_guard_process_vocab() {
+  h1p_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+h1p_guard_local_path() {
+  h1p_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'
+}
+h1p_guard_escape() {
+  h1p_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+h1p_guard_tmp_path() {
+  h1p_section "$1" | grep -qF -- '/tmp/'
+}
+h1p_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(h1p_section "$path")" ]; then
+    printf 'FAIL guards-h1p: recorded H1P owner-lane adoption section missing or empty\n' >&2
+    return 1
+  fi
+  if h1p_guard_process_vocab "$path"; then
+    printf 'FAIL guards-h1p: process or plan vocabulary in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  if h1p_guard_local_path "$path"; then
+    printf 'FAIL guards-h1p: machine-local or scratch path in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  if h1p_guard_escape "$path"; then
+    printf 'FAIL guards-h1p: escape artifact in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  if h1p_guard_tmp_path "$path"; then
+    printf 'FAIL guards-h1p: /tmp/ literal in recorded H1P owner-lane adoption section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
 nv_emit_clean_fixture() {
   printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s, %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c297" "$nv_open_preserved_pointer_c296" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
   printf '## Construction\n\nConstruction text.\n\n'
@@ -11030,6 +11228,59 @@ awk -v h="$c298_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}'
 c298_control_check new-section-escape c298_check_guards "$nv_control_tmp/c298-dirty-escape.md" "$c298_control_clean" dirty-fail
 awk -v h="$c298_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$c298_control_clean" >"$nv_control_tmp/c298-dirty-tmp.md"
 c298_control_check new-section-tmp-path c298_check_guards "$nv_control_tmp/c298-dirty-tmp.md" "$c298_control_clean" dirty-fail
+h1p_control_clean="$nv_control_tmp/h1p-clean.md"
+{
+  printf '# Performance fixture\n\n%s A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history.\n\n' "$nv_open_pin"
+  printf '## Construction\n\nConstruction text.\n\n'
+  printf '%s\n\nPrevious section text.\n\n' "$c298_heading"
+  printf '%s\n' "$h1p_heading"
+  h1p_section "$doc"
+  printf '## Historical benchmark naming\n\nHistorical text.\n\n## Reproducing\n\nReproduce.\n'
+} >"$h1p_control_clean"
+h1p_control_fail=0
+h1p_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then
+      ok=0
+    fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then
+      ok=0
+    fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-h1p: %s detector result unexpected\n' "$name" >&2
+    h1p_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-h1p: %s\n' "$name"
+}
+h1p_control_check clean-opening h1p_check_opening "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-headings h1p_check_headings "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-facts h1p_check_facts "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-commands h1p_check_commands "$h1p_control_clean" "$h1p_control_clean" clean-pass
+h1p_control_check clean-guards h1p_check_guards "$h1p_control_clean" "$h1p_control_clean" clean-pass
+nv_remove_literal 'A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded' "$h1p_control_clean" "$nv_control_tmp/h1p-dirty-opening.md"
+h1p_control_check missing-opening-pointer h1p_check_opening "$nv_control_tmp/h1p-dirty-opening.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-missing-heading.md"
+h1p_control_check missing-heading h1p_check_headings "$nv_control_tmp/h1p-dirty-missing-heading.md" "$h1p_control_clean" dirty-fail
+awk -v prev="$h1p_prev_heading" -v new="$h1p_heading" '$0 == prev {print new; next} $0 == new {print prev; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-order-heading.md"
+h1p_control_check wrong-heading-order h1p_check_headings "$nv_control_tmp/h1p-dirty-order-heading.md" "$h1p_control_clean" dirty-fail
+nv_remove_literal 'Final state `412 PASS / 0 FAIL`' "$h1p_control_clean" "$nv_control_tmp/h1p-dirty-fact.md"
+h1p_control_check missing-contract-fact h1p_check_facts "$nv_control_tmp/h1p-dirty-fact.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "compiled pinned-body connection machine runs through `PinnedConn.route.run`"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-stale.md"
+h1p_control_check stale-compiled-description h1p_check_facts "$nv_control_tmp/h1p-dirty-stale.md" "$h1p_control_clean" dirty-fail
+nv_remove_literal 'bash bench/contracts/performance-doc-shape.sh' "$h1p_control_clean" "$nv_control_tmp/h1p-dirty-command.md"
+h1p_control_check missing-command h1p_check_commands "$nv_control_tmp/h1p-dirty-command.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "planner"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-vocab.md"
+h1p_control_check new-section-vocab h1p_check_guards "$nv_control_tmp/h1p-dirty-vocab.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-path.md"
+h1p_control_check new-section-local-path h1p_check_guards "$nv_control_tmp/h1p-dirty-path.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-escape.md"
+h1p_control_check new-section-escape h1p_check_guards "$nv_control_tmp/h1p-dirty-escape.md" "$h1p_control_clean" dirty-fail
+awk -v h="$h1p_heading" '$0 == h {print; print "/tmp/example"; next} {print}' "$h1p_control_clean" >"$nv_control_tmp/h1p-dirty-tmp.md"
+h1p_control_check new-section-tmp-path h1p_check_guards "$nv_control_tmp/h1p-dirty-tmp.md" "$h1p_control_clean" dirty-fail
 rm -rf -- "$nv_control_tmp"
 if [ "$nv_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-nv: recorded v0.28.1 pin adoption detector controls failed\n' >&2
@@ -11053,6 +11304,10 @@ if [ "$c297_control_fail" -ne 0 ]; then
 fi
 if [ "$c298_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-c298: recorded v0.30.0 pin adoption detector controls failed\n' >&2
+  fail=1
+fi
+if [ "$h1p_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-h1p: recorded H1P owner-lane adoption detector controls failed\n' >&2
   fail=1
 fi
 
@@ -11255,6 +11510,46 @@ c298_check_guards "$doc" || {
 }
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-c298: recorded v0.30.0 pin adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
+fi
+group_fail=0
+h1p_check_opening "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS opening-h1p: PERFORMANCE opening carries the recorded H1P owner-lane adoption pointer\n'
+fi
+group_fail=0
+h1p_check_headings "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-h1p: recorded H1P owner-lane adoption heading appears once after v0.30.0 pin adoption and before Historical benchmark naming\n'
+fi
+group_fail=0
+h1p_check_facts "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-h1p: measured state, adopted paths, revision-11 criterion, residual #319, adverse rows, contract results, paired parameters, limits, and cadence facts present\n'
+fi
+group_fail=0
+h1p_check_commands "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS commands-h1p: contract, shape and treefmt commands recorded in the H1P owner-lane adoption section\n'
+fi
+group_fail=0
+h1p_check_guards "$doc" || {
+  fail=1
+  group_fail=1
+}
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h1p: recorded H1P owner-lane adoption section clean of process vocabulary, local paths, /tmp literals, and escape artifacts\n'
 fi
 # --- Historical benchmark naming annotations and canonical current prose ---
 group_fail=0
