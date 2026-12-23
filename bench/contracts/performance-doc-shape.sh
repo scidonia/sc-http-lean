@@ -125,6 +125,11 @@
 # ceiling and role separation, standardized metric definitions, sidecar,
 # 514-bucket histogram/profile parity, #225 status, exact command, 28-row
 # shape/classification table, limits/cadence facts, and section-scoped guards.
+# It also carries the Focused carrier-group scaling harness section's approved
+# fixture/bench sink sentence, and Reproducing carries the streaming proxy
+# fixture benchmark bullet with driver and shape commands, four cells, fixed
+# counts, output-shape-only/no-measured-values wording, no reference rows
+# recorded here, and no library proxy route/policy/config.
 # Run from the repository root.
 set -u
 
@@ -3263,6 +3268,7 @@ require_harness_fact harness-single-pinned-pool 'After `Runtime.servePinned` ret
 require_harness_fact harness-single-pinned-drives '`h1-single-pinned-streaming-1` drives this route and is its single fixed arm.'
 require_harness_fact harness-single-pinned-contract 'Its behavior is pinned by `http-server-leanin-h1-single-pinned-streaming-contract` (346 PASS assertions across rows R1–R8, no measured values asserted).'
 require_harness_fact harness-streaming-sink-siblings 'The streaming-response-sink sibling routes `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and `HttpServerLeanin.serveH2SinglePinnedStreamingSink` are pinned by `http-server-leanin-proxy-streaming-sink-contract` (1316 assertions across PS1–PS10, no measured values asserted).'
+require_harness_fact harness-proxy-fixture 'The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.'
 require_harness_fact harness-single-pinned-names '`h1-single-pinned-streaming-1` and `serveH1SinglePinnedStreaming` name the single-topology pinned-streaming arm and route directly'
 require_harness_fact harness-default-rounds '--rounds 5'
 require_harness_fact harness-default-warmup '--warmup-seconds 2'
@@ -11981,6 +11987,51 @@ b17_check_guards() {
   fi
   return "$bad"
 }
+
+# --- Streaming proxy fixture benchmark in Reproducing ---
+group_fail=0
+proxy_streaming_bullet_count="$(printf '%s\n' "$repro_section" | grep -cF -- '- Streaming proxy fixture benchmark (' || true)"
+if [ "${proxy_streaming_bullet_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-proxy-streaming: streaming proxy fixture bullet appears %s times in Reproducing, expected exactly 1\n' "${proxy_streaming_bullet_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+proxy_streaming_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-proxy-streaming.sh --out bench/results/proxy-streaming' || true)"
+if [ "${proxy_streaming_driver_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-proxy-streaming: streaming proxy fixture driver command appears %s times in Reproducing, expected exactly 1\n' "${proxy_streaming_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+proxy_streaming_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' || true)"
+if [ "${proxy_streaming_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-proxy-streaming: streaming proxy shape contract command appears %s times in Reproducing, expected exactly 1\n' "${proxy_streaming_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+repro_proxy_flat="$(printf '%s\n' "$repro_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_repro_proxy_fact() {
+  if ! printf '%s' "$repro_proxy_flat" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-proxy-streaming: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_repro_proxy_fact cell-h1h1 '`h1_to_h1`'
+require_repro_proxy_fact cell-h1h2 '`h1_to_h2`'
+require_repro_proxy_fact cell-h2h1 '`h2_to_h1`'
+require_repro_proxy_fact cell-h2h2 '`h2_to_h2`'
+require_repro_proxy_fact fixed-counts '8 streams per cell, concurrency 4, 4 tokens per stream'
+require_repro_proxy_fact output-shape 'asserting fixture/bench output shape only and never measured values'
+require_repro_proxy_fact no-reference-rows 'no reference rows are recorded here'
+require_repro_proxy_fact test-fixture 'The test-only consumer fixture under `tests/proxy` covers delayed-token head/no-lookahead ordering'
+require_repro_proxy_fact fixture-coverage 'headers/status/trailers, more than four concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/limits, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain'
+require_repro_proxy_fact h2-unsupported 'H2 request-body streaming/duplex is unsupported over the public primitives'
+require_repro_proxy_fact no-library-route 'no library proxy route, policy, or configuration is shipped'
+require_repro_proxy_fact parser-controls 'positive and negative parser self-controls'
+require_repro_proxy_fact bounded-runner 'a bounded runner, exact row/key/fixed-count and stdout/`--out` identity checks, and covers fixture/bench output only'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-proxy-streaming: streaming proxy fixture benchmark bullet, driver/shape commands, four cells, fixed counts, output-shape-only wording, no reference rows, fixture coverage, H2 limitation, and no library proxy route present\n'
+fi
 
 b17_tmp="$(mktemp -d)"
 b17_control_fail=0

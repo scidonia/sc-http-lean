@@ -7,7 +7,7 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twenty-four benchmark contract commands (including the h1
+# Outcome: each of the twenty-five benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the WebSocket client
 # shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
@@ -15,7 +15,8 @@
 # client performance harness shape command, the inline HTTP/2 connection
 # overhead shape command, the client facade performance investigation shape
 # command, the client scaling and cluster anchors shape command, the client
-# fast-path paired harness shape command, the route-matrix shape command, and
+# fast-path paired harness shape command, the route-matrix shape command, the
+# streaming proxy fixture shape command, and
 # the inventory shape command)
 # appears
 # exactly once; the focused scaling shape command appears exactly once in the
@@ -77,7 +78,13 @@
 # pre-existing check command) are intact; the advisory block carries the
 # inventory shape bullet, its scope facts, and its command exactly once; and
 # the document carries no process or plan vocabulary, local paths, escape
-# artifacts, or follow-on item names.
+# artifacts, or follow-on item names. The advisory block also carries the
+# streaming proxy fixture shape entry (fixture/check/shape scope, four cells,
+# no library proxy route/policy/config, H1 request streaming/limits, H2 bodyful
+# deterministic finite 502/bodyless control, H2 request-body streaming/duplex
+# unsupported, output shape only, measured values never asserted, command once);
+# AGENTS Checks carries the fixture check command once; AGENTS/README/PERFORMANCE
+# carry the approved fixture/sink sentences.
 # The inventory also requires the final v0.26.0 verification pointers in
 # AGENTS.md, README.md, and the package READMEs, and guards those documents
 # against stale current-prose phrases and the transport-std benchmark passage,
@@ -450,6 +457,7 @@ for cmd in \
   'nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh' \
   bench/contracts/client-fastpath-shape.sh \
   bench/contracts/route-matrix-shape.sh \
+  'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' \
   bench/contracts/agents-inventory.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
@@ -486,6 +494,18 @@ fi
 ws_client_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh' "$doc" || true)"
 if [ "${ws_client_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: websocket-client-shape contract command appears %d times in the document, expected exactly 1\n' "${ws_client_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+proxy_streaming_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' || true)"
+if [ "${proxy_streaming_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: proxy-streaming-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${proxy_streaming_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+proxy_streaming_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' "$doc" || true)"
+if [ "${proxy_streaming_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: proxy-streaming-shape contract command appears %d times in the document, expected exactly 1\n' "${proxy_streaming_doc_command_count:-0}" >&2
   fail=1
 fi
 # shellcheck disable=SC2016
@@ -571,7 +591,7 @@ if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twenty-four bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-five bench contract commands listed exactly once\n'
 fi
 
 route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
@@ -652,8 +672,36 @@ require_block_fact ws-client-peer '`packages/websocket-leanin/check/fixtures/nat
 require_block_fact ws-client-loopback 'loopback `127.0.0.1` with `--out` writing a byte-identical `websocket-client.log`'
 require_block_fact ws-client-rows 'the six declared `wsclient-bench scenario=...` rows'
 require_block_fact ws-client-summary '`wsclient-bench summary scenarios=6 ok=6 fail=0` row, asserting output shape only and never measured values'
+require_block_fact proxy-streaming-bullet '- Streaming proxy fixture shape: asserts'
+require_block_fact proxy-streaming-check '`tests/proxy/ProxyStreamingFixtureCheck.lean`'
+require_block_fact proxy-streaming-runner '`bench/scripts/run-proxy-streaming.sh`'
+require_block_fact proxy-streaming-upstream '`bench/scripts/proxy-upstream.mjs`'
+require_block_fact proxy-streaming-shape '`bench/contracts/proxy-streaming-shape.sh`'
+require_block_fact proxy-streaming-cell-h1h1 '`h1_to_h1`'
+require_block_fact proxy-streaming-cell-h1h2 '`h1_to_h2`'
+require_block_fact proxy-streaming-cell-h2h1 '`h2_to_h1`'
+require_block_fact proxy-streaming-cell-h2h2 '`h2_to_h2`'
+require_block_fact proxy-streaming-no-library-route 'no library proxy route, policy, or configuration'
+require_block_fact proxy-streaming-h1-request 'H1 request streaming/'
+require_block_fact proxy-streaming-h2-bodyful 'H2 bodyful deterministic finite 502'
+require_block_fact proxy-streaming-bodyless-control 'bodyless control'
+require_block_fact proxy-streaming-h2-unsupported 'H2 request-body streaming/duplex as unsupported'
+require_block_fact proxy-streaming-parser-controls 'parser self-controls'
+require_block_fact proxy-streaming-bounded-runner 'bounded 180s runner'
+require_block_fact proxy-streaming-stdout-out-identity 'stdout/`--out` identity'
+require_block_fact proxy-streaming-output-shape 'output shape only with measured values never asserted'
+require_block_fact proxy-streaming-command 'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
+fi
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS proxy-streaming-advisory: streaming proxy fixture shape bullet, four-cell and shape-contract facts, and command present\n'
+fi
+proxy_streaming_fixture_cmd="nix develop \"path:\$PWD\" -c bash -c 'cd tests/proxy && lake build proxy-streaming-fixture-check && timeout --kill-after=1s 180s lake exe proxy-streaming-fixture-check'"
+proxy_streaming_fixture_doc_command_count="$(grep -cF -- "$proxy_streaming_fixture_cmd" "$doc" || true)"
+if [ "${proxy_streaming_fixture_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: streaming proxy fixture check command appears %d times in the document, expected exactly 1\n' "${proxy_streaming_fixture_doc_command_count:-0}" >&2
+  fail=1
 fi
 
 require_fact() {
@@ -1371,6 +1419,7 @@ require_package_route_fact streaming-sink-h1-types '`HttpServerLeanin.ResponseSi
 require_package_route_fact streaming-sink-h2-types '`HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`'
 require_package_route_fact streaming-sink-semantics 'commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation'
 require_package_route_fact streaming-sink-no-pool 'capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream'
+require_package_route_fact streaming-sink-p4-fixture 'The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.'
 require_package_route_fact h1-fastpath-1135 '1135 assertions including R6 finite streaming-response-sink route parity'
 require_package_route_fact h2-credit-h2k6 'H2K6 adds streaming-sink zero-window credit-bound write-slice/resume rows and H2K7 streaming-sink reset-during-credit-wait rows on both `.inline` and `.mailbox` dispatch'
 require_package_route_fact h2-credit-198 '198 PASS assertions across rows H2K1–H2K7'
@@ -2203,6 +2252,30 @@ s4_check_agents_inventory() {
 s4_check_readme() {
   s4_check_flat_needles "$1" s4-readme readme-final
 }
+s4_check_readme_p4() {
+  local path="$1" flat bad=0 cmd cmd_count shape_count
+  flat="$(s4_flat "$path")"
+  cmd="nix develop \"path:\$PWD\" -c bash -c 'cd tests/proxy && lake build proxy-streaming-fixture-check && timeout --kill-after=1s 180s lake exe proxy-streaming-fixture-check'"
+  cmd_count="$(grep -cF -- "$cmd" "$path" || true)"
+  if [ "${cmd_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-readme: streaming proxy fixture check command appears %s times in README, expected exactly 1\n' "${cmd_count:-0}" >&2
+    bad=1
+  fi
+  if ! printf '%s' "$flat" | grep -qF -- 'The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.'; then
+    printf 'FAIL s4-readme: missing approved streaming-sink fixture sentence\n' >&2
+    bad=1
+  fi
+  if ! printf '%s' "$flat" | grep -qF -- 'reports H2 request-body streaming/duplex as unsupported over the public primitives'; then
+    printf 'FAIL s4-readme: missing fixture check H2 request-body streaming/duplex unsupported statement\n' >&2
+    bad=1
+  fi
+  shape_count="$(printf '%s' "$flat" | grep -oF -- 'bench/contracts/proxy-streaming-shape.sh' | wc -l | tr -d '[:space:]')"
+  if [ "${shape_count:-0}" -ne 1 ]; then
+    printf 'FAIL s4-readme: streaming proxy shape contract reference appears %s times in README, expected exactly 1\n' "${shape_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
 s4_check_httpserver() {
   local path="$1" bad=0 heading heading_count
   if ! s4_check_flat_needles "$path" s4-httpserver httpserver-final; then
@@ -2439,6 +2512,13 @@ if [ ! -f "$s4_readme" ]; then
 else
   if s4_check_readme "$s4_readme"; then
     printf 'PASS s4-readme: final README current-prose pointers and facts present\n'
+  else
+    fail=1
+    group_fail=1
+    s4_real_ok=0
+  fi
+  if s4_check_readme_p4 "$s4_readme"; then
+    printf 'PASS s4-readme-p4: streaming proxy fixture pointer, sink sentence, and command counts present\n'
   else
     fail=1
     group_fail=1

@@ -26,6 +26,21 @@
   - PX4 `bounded-backpressure-credit-and-ordering`: zero-window downstream credit for
     HTTP/2 cells delivers one token per exact `WINDOW_UPDATE`; every cell observes
     held-gate and held-credit ordering with no lookahead and exact total bodies.
+  - PX5 `downstream-cancel-upstream-cancel-four-cells`: downstream close/reset after the
+    committed head and token 0 cancels the upstream handle and drops the connection on every
+    cell, with upstream early close aborting the downstream stream and a valid control.
+  - PX6 `upstream-reset-timeout-goaway-mapping`: scripted upstream reset, close, harness-clock
+    timeout and GOAWAY map to a finite 502 before the head or premature termination without
+    synthetic trailers or a clean end after the head on every applicable cell, with exact typed
+    failure records, no reuse after failure, and a fresh-server valid control.
+  - PX7 `request-streaming-h1-limits-h2-bodyful-gap`: H1 fixed and chunked request bodies are
+    forwarded write-first with exact origin body bytes and H1 `RequestLimits` refusal beside a
+    valid control; H2 bodyful requests under the default mailbox dispatch return the
+    deterministic finite 502 gap refusal before any upstream request beside a bodyless control
+    (H2 request-body streaming/duplex is unsupported over the public primitives).
+  - PX8 `connection-reuse-drain-four-cells`: downstream keep-alive and upstream pooled reuse
+    share their connections, H1 abandon closes and drops while H2 cancel is stream-scoped, and
+    GOAWAY/close drain drops the connection for the next request.
 
   Run from `tests/proxy`: `lake build proxy-streaming-fixture-check && lake exe
   proxy-streaming-fixture-check`. Every assertion prints a `PASS`/`FAIL` row and the

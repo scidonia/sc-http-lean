@@ -543,7 +543,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
 - H1/H2 streaming-response-sink sibling routes. The package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points); the five streaming-response-sink sibling entry points are
   `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`,
   `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and
-  `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset.
+  `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.
 - H1 route fast-path behavior. On the pinned H1 streaming, upgrade, dispatch inline/mailbox and
   buffered routes, a response body source is eligible for the eager fixed path only when
   `BodySource.eagerBytes?` returns bytes whose size equals the source's declared `length` and the
@@ -1035,6 +1035,21 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
+  ```
+
+- Streaming proxy consumer fixture (`tests/proxy/ProxyStreamingFixtureCheck.lean`). Builds the
+  `tests/proxy` package and drives application-shaped pass-through fixture code over check-owned
+  loopback HTTP/1.1 and h2c downstream/upstream cells against scripted origin peers with in-process
+  gates and the injected harness clock; it covers delayed-token head/no-lookahead ordering,
+  headers/status/trailers, more than four concurrent streams, bounded backpressure and credit,
+  cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/`RequestLimits`, the
+  H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain,
+  with no wall-clock sleep or elapsed-time assertion, and reports H2 request-body streaming/duplex
+  as unsupported over the public primitives. Each assertion prints `PASS` or `FAIL` and the
+  executable exits nonzero on any failure:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/proxy && lake build proxy-streaming-fixture-check && timeout --kill-after=1s 180s lake exe proxy-streaming-fixture-check'
   ```
 
 - UTC date and time formatting:
@@ -2848,6 +2863,12 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh
+  ```
+
+- Streaming proxy fixture shape: asserts the streaming proxy fixture check `tests/proxy/ProxyStreamingFixtureCheck.lean` and the four-cell benchmark `bench/scripts/run-proxy-streaming.sh` with its Node loopback SSE upstream `bench/scripts/proxy-upstream.mjs` and shape contract `bench/contracts/proxy-streaming-shape.sh`; the test-only fixture composes the public streaming-sink routes and streaming client in application-shaped code with no library proxy route, policy, or configuration, covering delayed-token head/no-lookahead ordering, headers/status/trailers, more than four concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/`RequestLimits`, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain, and reports H2 request-body streaming/duplex as unsupported over the public primitives; the shape contract runs positive and negative parser self-controls before a bounded 180s runner, requires the four fixed cell rows `h1_to_h1`, `h1_to_h2`, `h2_to_h1`, `h2_to_h2` plus the summary in exact key order with fixed counts and stdout/`--out` identity, and asserts fixture/bench output shape only with measured values never asserted:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh
   ```
 
 - Client facade benchmark: asserts `bench/contracts/client-facade-bench.sh` runs from the
