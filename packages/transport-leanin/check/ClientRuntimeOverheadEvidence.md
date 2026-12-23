@@ -2,7 +2,7 @@
 
 ## Scope and environment
 
-- LeanIn pin: `v0.34.0` in `packages/transport-leanin/lakefile.lean`.
+- Current LeanIn pin: `v0.34.0` in `packages/transport-leanin/lakefile.lean`. These measurements were taken against the LeanIn `v0.30.0` baseline at the revisions below; the current pin carries the bounded `#302` fast paths, while the larger representation/compiler changes below remain open.
 - Measurements are same-host loopback development-loop figures, not canonical reference-instance figures.
 - Base revision: `2992c0af62245f98508cd56d87dab438233283e0`.
 - Optimized revision: `7f0778d8617959e1b785a6ca8ff82c556007eebf`.
@@ -67,7 +67,7 @@ Values are base -> optimized, ratio optimized/base. Per 100 requests.
 | h1-pool-queue ir | 142,000 | 150,800 | 1.0620 |
 | category runtime ir | 26,201,978 | 25,863,622 | 0.9871 |
 
-The H2 allocation count increases by 8.6% while total Ir decreases by 10.0%, consistent with LeanIn v0.30 `Pinned.liftIO` still allocating closures/checks per call (see remaining asks). H1 `h1-pool-queue` increases slightly (6.2%) from reuse checks on the single-connection fast path.
+The H2 allocation count increases by 8.6% while total Ir decreases by 10.0%, consistent with the measured LeanIn v0.30.0 `Pinned.liftIO` still allocating closures/checks per call (see remaining asks). H1 `h1-pool-queue` increases slightly (6.2%) from reuse checks on the single-connection fast path.
 
 ## Per-request runtime call counts
 
@@ -131,7 +131,7 @@ Values are base -> optimized, ratio optimized/base.
 
 ## Remaining overhead classification and LeanIn API asks
 
-All remaining overheads are anchored to LeanIn v0.30 or to client facade code outside the optimized LeanIn APIs.
+All remaining overheads below are anchored to the measured LeanIn v0.30.0 baseline or to client facade code outside the optimized LeanIn APIs; the current pin is `v0.34.0`, which carries the bounded `#302` fast paths while the representation/compiler changes remain open.
 
 ### 1. General zero-allocation `Pinned.liftIO` and `Pinned` representation (LeanIn #302)
 
