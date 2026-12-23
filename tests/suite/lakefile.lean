@@ -40,9 +40,9 @@ require «websocket-std» from "../../packages/websocket-std"
 require «http-server-leanin» from "../../packages/http-server-leanin"
 
 /-- LeanIn is the concurrency runtime the adapter packages carry their exchange over, pinned to
-the `v0.30.0` release tag. This package declares it directly so its manifest resolves the
+the `v0.34.0` release tag. This package declares it directly so its manifest resolves the
 inherited `leanin-core` package from its own LeanIn checkout in a clean tree. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.30.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
 /-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
 the root imports are registered here as a library; without this the executable cannot resolve

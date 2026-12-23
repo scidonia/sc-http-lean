@@ -1404,9 +1404,9 @@ suite trace contracts, the package seam contracts, and the `websocket-leanin` ch
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.8.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin`,
-`http-server-leanin`, the nested `http-server-leanin/check/contracts` package, `bench` and
-`tests/suite` pin LeanIn at `v0.30.0`
-(`6d07ef3f43296b257f7798846d05a051069c976c`). The
+`http-server-leanin`, the nested `http-server-leanin/check/contracts` package, `bench`,
+`tests/suite` and `tests/proxy` pin LeanIn at `v0.34.0`
+(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` records 412 assertions for
 the H1 pinned streaming, pinned buffered group and dispatch inline owner-lane fast-path rows,
 their fallback and eager-receive controls, the public `Runtime.Pinned.start`/`startOn`/`PinnedEntry`

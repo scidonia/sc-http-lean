@@ -2,7 +2,7 @@
 
 ## Scope and environment
 
-- LeanIn pin: `v0.30.0` in `packages/transport-leanin/lakefile.lean`.
+- LeanIn pin: `v0.34.0` in `packages/transport-leanin/lakefile.lean`.
 - Measurements are same-host loopback development-loop figures, not canonical reference-instance figures.
 - Base revision: `2992c0af62245f98508cd56d87dab438233283e0`.
 - Optimized revision: `7f0778d8617959e1b785a6ca8ff82c556007eebf`.

@@ -309,10 +309,11 @@ private def pinnedLiftIO {α : Type} (_pc : LeanIn.Runtime.PinnedConn) (action :
   LeanIn.Runtime.PinnedConn.liftIO action
 
 /-- Run one caller-supplied callback on the connection's owner lane and resume the pinned step
-there. A callback still runs while the route drains after its executor stopped, so it keeps the
-leaf registration: a close that already took registrations delivers the completion in place,
-where `PinnedConn.liftIO` would refuse the stopped route before running the callback. Its
-`IO.Error` becomes the pinned failure, and the callback must not block the owner carrier. -/
+there. A callback still runs while the route drains after its executor stopped, including the
+streaming response teardown finalizer's synchronous owner-lane bookkeeping, so it keeps the leaf
+registration: a close that already took registrations delivers the completion in place, where
+`PinnedConn.liftIO` would refuse the stopped route before running the callback. Its `IO.Error`
+becomes the pinned failure, and the callback must not block the owner carrier. -/
 private def pinnedCallback {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α) :
     LeanIn.Runtime.Pinned α := do
   let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
@@ -2802,11 +2803,12 @@ private def streamingProducerChild (pc : LeanIn.Runtime.PinnedConn)
   LeanIn.Runtime.Pinned.liftIO
     (LeanIn.Task.Join.resolveFirst doneJoin (ownerPush pc) result)
 
-/-- The streaming response teardown: close the sink and resolve any waiting `waitClosed`, cancel
-the producer child if it is not finished, cancel the job queue, and close the owner wake
-registration. Its bookkeeping runs through `PinnedConn.awaitLeaf` on the owner lane, which still
-runs inline when an executor stop has already taken the connection's stop registrations, so a
-stopped route closes its job and registration without refusing its finalizer. -/
+/-- The streaming response teardown finalizer, registered through `Pinned.finally`: close the
+sink and resolve any waiting `waitClosed`, cancel the producer child if it is not finished, cancel
+the job queue, and close the owner wake registration. Its synchronous owner-lane bookkeeping runs
+through `PinnedConn.awaitLeaf` because `Pinned.liftIO` and `PinnedConn.liftIO` refuse once
+`env.routeLive` is false, while `awaitLeaf` is the public owner-lane `IO` escape. The finalizer's
+first step runs inline on the registered owner lane during stop drain under upstream #315. -/
 private def teardownStreamingDriver (pc : LeanIn.Runtime.PinnedConn)
     (rt : StreamingDriverRuntime) : LeanIn.Runtime.Pinned Unit := do
   pinnedCallback pc (markSinkClosedIO rt)
@@ -2833,21 +2835,6 @@ private def teardownStreamingDriver (pc : LeanIn.Runtime.PinnedConn)
     | none => pure ()
   pinnedCallback pc (LeanIn.Runtime.StreamJob.cancel rt.job)
   pinnedCallback pc (LeanIn.Runtime.WakeRegistration.close rt.registration)
-
-/-- Run the streaming driver with its teardown on every exit, preserving the driver's own
-outcome or failure after the sink, job, producer and wake registration are closed. -/
-private def runStreamingDriverWithTeardown (pc : LeanIn.Runtime.PinnedConn)
-    (rt : StreamingDriverRuntime) (driver : LeanIn.Runtime.Pinned (Option ByteArray)) :
-    LeanIn.Runtime.Pinned (Option ByteArray) := do
-  let outcome : Except IO.Error (Option ByteArray) ←
-    try
-      pure (.ok (← driver))
-    catch error =>
-      pure (.error error)
-  teardownStreamingDriver pc rt
-  match outcome with
-  | .ok result => pure result
-  | .error error => throw error
 
 /-- Finish one streaming response plan: drain the request body first so the connection policy and
 byte-cap/trailer-cap suppression match the existing writer, validate and commit the head, then run
@@ -2921,7 +2908,7 @@ private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
               (streamingProducerChild pc plan sink doneJoin)
             LeanIn.Runtime.Pinned.liftIO (childRef.set (some child))
             streamingDriverLoop pc rt prepared plan.trailers retained requestLimits 0
-          runStreamingDriverWithTeardown pc rt driver
+          LeanIn.Runtime.Pinned.finally driver (teardownStreamingDriver pc rt)
 
 /-- Finish one response plan: a finite plan delegates to the existing response writer unchanged,
 while a streaming plan commits the head and drives its producer through the owner-lane sink. -/
