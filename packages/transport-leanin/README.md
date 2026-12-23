@@ -360,7 +360,18 @@ contract `check/ClientStreamingContract.lean` (with the pure streaming vocabular
 facade benchmark is `bench/contracts/client-facade-bench.sh`. All are described under
 Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`. Paired client
 runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks are recorded in
-`check/ClientRuntimeOverheadEvidence.md`.
+`check/ClientRuntimeOverheadEvidence.md`. The C1/C2/C3 client work and paired overhead rows are
+recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v0.30.0)**, and
+the P3 client streaming surface is recorded under **Recorded v0.27.0 streaming proxy primitives
+and fixture (LeanIn v0.30.0)**; mailbox route adoption and speedups remain deferred (`#298`
+option 2+1 / scope ruling, `#302`/`#316`), unmatched-thread rows are diagnostic-only and
+matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.34.0` is the
+current pin with the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302` bounded fast paths
+recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
+
+The final v0.27.0 matched-thread reference instance client rows, including the partial
+`bodyless`/`small` coverage and the `anchor-hyper` H2 failure, are recorded in `docs/PERFORMANCE.md`
+under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.
 
 ## Requirements
 

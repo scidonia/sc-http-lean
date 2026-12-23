@@ -1364,7 +1364,11 @@ require_package_route_fact serve-shared-group-p1 '`p = 1` is one worker = one ca
 require_package_route_fact serve-shared-preserved 'Existing `serveH1SinglePinnedBuffered` remains single/pinned/buffered/h1'
 require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` route over check-owned loopback'
 require_package_route_fact serve-shared-group-p1-instance '`p = 1` one-worker = one-carrier = one-acceptor instance'
-require_package_route_fact serve-shared-group-pass-rows '164 PASS across rows R1–R6'
+require_package_route_fact serve-shared-group-pass-rows '242 PASS across rows R1–R6 and G1'
+require_package_route_fact serve-shared-group-rehome 'placement is `queued` with rehome'
+require_package_route_fact serve-shared-group-rehome-conn 'rehomed through public `Conn.rehome` to a target'
+require_package_route_fact serve-shared-group-direct-slot 'direct-slot counts record `hits=0 fallbacks=0`'
+require_package_route_fact serve-shared-group-g1 'G1 `queued-carrier-rehome-placement` pins target-lane placement'
 require_package_route_fact serve-pinned-buffered-bullet '`serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn'"'"'s pinned carrier-group route'
 require_package_route_fact serve-pinned-buffered-axes 'On the five axes it is carrier-group/pinned/buffered/h1'
 require_package_route_fact serve-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
@@ -1385,12 +1389,13 @@ require_package_route_fact serve-single-queued-bullet '`serveH1SingleQueuedBuffe
 require_package_route_fact serve-single-queued-axes 'On the five axes it is single/queued/buffered/h1: topology is `single` with one dedicated acceptor on the caller-owned loop, placement is `queued`, handler contract is `buffered` (complete request body before dispatch, response body drained before the head declares its size), protocol is `h1`, and the count is `n` queued pool workers.'
 require_package_route_fact serve-single-queued-acceptor 'The acceptor is dedicated rather than one of the `n` pool workers because the caller-owned loop owner must keep driving the loop; running handler callbacks on the acceptor thread or parking the loop would stall it.'
 require_package_route_fact serve-single-queued-bind 'The route binds its listener on the caller-owned loop with `Listener.bind`, announces once, runs one accept loop on a route-owned single-worker acceptor executor through `Runtime.runOn`, starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor through `Runtime.startCarriersFrom`'
-require_package_route_fact serve-single-queued-spawn 'queues each accepted connection with `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the pool executor'"'"'s shared route on the connection before the body'"'"'s first step and closes it on exit'
+require_package_route_fact serve-single-queued-spawn 'rehomes it to that worker'"'"'s carrier loop before any I/O through `Conn.rehome`, and places its body task on that target worker'"'"'s owner lane through `Spawn.spawnOn`'
+require_package_route_fact serve-single-queued-direct-view 'installs a direct view when one qualifies, and drives the existing buffered connection machine inline'
 require_package_route_fact serve-single-queued-machine 'Request and response semantics reuse `serveH1SinglePinnedBuffered`'"'"'s `serveSharedConnectionMachine`/ `handleConnectionBuffered` machine'
 require_package_route_fact serve-single-queued-refusals 'machine: refusals (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding) close before the handler runs'
 require_package_route_fact serve-single-queued-101 'informational `101` refused before any response byte as a contained connection error reported once to `onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes'
 require_package_route_fact serve-single-queued-containment 'A per-connection failure (handler throw, response preparation failure, malformed body, transport failure) is contained to that connection: it closes with zero bytes when before a response, the exact `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by `onBodyFailure` becomes the route'"'"'s exact error and stops accepting'
-require_package_route_fact serve-single-queued-controls 'When `onAccepted?` is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once on its pool body worker; `none` performs no observation call and changes no serving semantics. `count?` bounds admits, `announce` reports the bound address and listener route once, and `n = 0`, `n` greater than the executor'"'"'s worker count, an absent carrier loop, or a loop owned by another thread are rejected with named `IO.userError`s before bind, announce or carrier start.'
+require_package_route_fact serve-single-queued-controls 'When `onAccepted?` is `some observe`, the accepting carrier calls public `Conn.acceptedLoopId?` once on the acceptor thread before any rehome and invokes `observe` with that cached value once on its pool body worker; `none` performs no observation call and changes no serving semantics. `count?` bounds admits, `announce` reports the bound address and listener route once, and `n = 0`, `n` greater than the executor'"'"'s worker count, an absent carrier loop, or a loop owned by another thread are rejected with named `IO.userError`s before bind, announce or carrier start.'
 require_package_route_fact serve-single-queued-lifecycle 'The route stops and joins its pool carriers, stops the acceptor executor, drains every admitted body, closes its listener once, and returns the stopped `Carriers cap` capability with the serving outcome.'
 require_package_route_fact serve-single-queued-no-server-context 'No `ServerContext` or client pool is exposed: the handler uses the caller'"'"'s generic `Context` and may run on any pool worker, so a blocking handler occupies one pool worker rather than the acceptor (`n = 1` is one dedicated acceptor plus one pool worker; `n >= 2` distributes accepted connection bodies across the pool workers).'
 require_package_route_fact serve-single-queued-post-terminal 'Post-terminal raw throws are not separately claimed beyond the existing machine behavior.'
@@ -2644,6 +2649,115 @@ else
 fi
 if [ "$s4_real_ok" -eq 1 ] && [ "$group_fail" -eq 0 ]; then
   printf 'PASS s4-inventory: final v0.26.0 inventory, README/package pointers, stale-prose and transport-std guards pass\n'
+fi
+
+# --- v0.27.0 recorded-section pointers, scope rulings, and blanket-claim guards ---
+ai_v027_repo_root="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
+ai_v027_guard_blanket_lockfree() {
+  grep -qiE 'strictly lock-free on every path|all routes are lock-free|every path is lock-free|no locks anywhere|strict sequential lock-free (is )?(guaranteed|claimed as achieved)' "$1"
+}
+ai_v027_guard_library_proxy() {
+  grep -qiE 'shipped library proxy route|provides a library proxy route|library proxy route is shipped|ships a library proxy (route|policy|config)|library proxy policy is (provided|shipped)' "$1"
+}
+ai_v027_docs=(
+  "$ai_v027_repo_root/docs/PERFORMANCE.md"
+  "$ai_v027_repo_root/README.md"
+  "$ai_v027_repo_root/AGENTS.md"
+  "$ai_v027_repo_root/packages/http-server-leanin/README.md"
+  "$ai_v027_repo_root/packages/transport-leanin/README.md"
+  "$ai_v027_repo_root/packages/transport-std/README.md"
+  "$ai_v027_repo_root/packages/websocket-leanin/README.md"
+)
+ai_v027_guard_fail=0
+ai_v027_control_tmp="$(mktemp -d)"
+ai_v027_control_clean="$ai_v027_control_tmp/clean.md"
+printf '%s\n' 'no strict lock-free claim is made; the test-only fixture ships no library proxy route, policy, or configuration.' >"$ai_v027_control_clean"
+printf '%s\n' 'every path is lock-free' >"$ai_v027_control_tmp/dirty-lockfree.md"
+if ! ai_v027_guard_blanket_lockfree "$ai_v027_control_tmp/dirty-lockfree.md" || ai_v027_guard_blanket_lockfree "$ai_v027_control_clean"; then
+  printf 'FAIL self-control-v027: blanket-lockfree detector unexpected result\n' >&2
+  ai_v027_guard_fail=1
+else
+  printf 'PASS self-control-v027: blanket-lockfree detector rejects dirty and accepts clean\n'
+fi
+printf '%s\n' 'provides a library proxy route' >"$ai_v027_control_tmp/dirty-proxy.md"
+if ! ai_v027_guard_library_proxy "$ai_v027_control_tmp/dirty-proxy.md" || ai_v027_guard_library_proxy "$ai_v027_control_clean"; then
+  printf 'FAIL self-control-v027: library-proxy detector unexpected result\n' >&2
+  ai_v027_guard_fail=1
+else
+  printf 'PASS self-control-v027: library-proxy detector rejects dirty and accepts clean\n'
+fi
+rm -rf -- "$ai_v027_control_tmp"
+if [ "$ai_v027_guard_fail" -ne 0 ]; then
+  fail=1
+fi
+group_fail=0
+for ai_v027_path in "${ai_v027_docs[@]}"; do
+  if ai_v027_guard_blanket_lockfree "$ai_v027_path"; then
+    printf 'FAIL guards-v027: blanket strict-lock-free claim in %s\n' "$ai_v027_path" >&2
+    fail=1
+    group_fail=1
+  fi
+  if ai_v027_guard_library_proxy "$ai_v027_path"; then
+    printf 'FAIL guards-v027: positive library proxy route/policy/config claim in %s\n' "$ai_v027_path" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+ai_v027_perf_doc="$ai_v027_repo_root/docs/PERFORMANCE.md"
+ai_v027_h1_doc="$ai_v027_repo_root/bench/scripts/H1-VERIFICATION.md"
+for ai_v027_h in \
+  '## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)' \
+  '## Recorded H1Q queued placement and rehome (LeanIn v0.30.0)' \
+  '## Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)' \
+  '## Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)' \
+  '## Recorded v0.27.0 client work (LeanIn v0.30.0)' \
+  '## Scope rulings and open follow-ups' \
+  '## Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)'; do
+  if ! grep -qxF -- "$ai_v027_h" "$ai_v027_perf_doc"; then
+    printf 'FAIL v027-sections: missing heading %s\n' "$ai_v027_h" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-v027: new recorded-section headings present and no blanket-lockfree or positive library-proxy claim in active documents\n'
+fi
+group_fail=0
+ai_v027_ref_heading='Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)'
+for ai_v027_ref_doc in "${ai_v027_docs[@]}" "$ai_v027_h1_doc"; do
+  ai_v027_ref_flat="$(s4_flat "$ai_v027_ref_doc")"
+  if [[ $ai_v027_ref_flat != *"$ai_v027_ref_heading"* ]]; then
+    printf 'FAIL v027-reference: missing reference-instance heading pointer in %s\n' "$ai_v027_ref_doc" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if ! grep -qxF -- '## Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)' "$ai_v027_h1_doc"; then
+  printf 'FAIL v027-reference: missing H1 reference-instance verification heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+ai_v027_guard_stale_reference_prose() {
+  grep -qF -e 'will be added after the reference run' -e 'no v0.27.0 reference rows are claimed' -e 'the focused client performance harness baseline is prepared but not yet recorded' "$1"
+}
+ai_v027_stale_tmp="$(mktemp -d)"
+printf '%s\n' 'recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**.' >"$ai_v027_stale_tmp/clean.md"
+printf '%s\n' 'the v0.27.0 matched-thread reference record will be added after the reference run' >"$ai_v027_stale_tmp/dirty.md"
+if ! ai_v027_guard_stale_reference_prose "$ai_v027_stale_tmp/dirty.md" || ai_v027_guard_stale_reference_prose "$ai_v027_stale_tmp/clean.md"; then
+  printf 'FAIL self-control-v027-reference: stale-reference-prose detector unexpected result\n' >&2
+  fail=1
+  group_fail=1
+fi
+for ai_v027_ref_doc in "${ai_v027_docs[@]}"; do
+  if ai_v027_guard_stale_reference_prose "$ai_v027_ref_doc"; then
+    printf 'FAIL v027-reference: stale pending reference prose in %s\n' "$ai_v027_ref_doc" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+rm -rf -- "$ai_v027_stale_tmp"
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS v027-reference: active documents carry the reference-instance heading and pointer, H1 verification heading present, and stale pending reference prose absent with clean detector control\n'
 fi
 
 # --- Active-document per-invocation loader and old-dynlib guards ---

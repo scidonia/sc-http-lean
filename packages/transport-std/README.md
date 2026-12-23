@@ -430,7 +430,12 @@ cross-origin redirect refused before any foreign connection or write; CL5–CL6 
 reuse/serialization, close idempotence, later-run `.closed` refusal, and the body bound with no
 unbounded fallback; CL7–CL9 cover signer refusal before any write, per-worker acquisition typed
 unsupported with no socket, and unresolved/foreign initial destinations refused before any socket;
-CL10–CL11 cover retry/replay gated by signer `allowRetry` and lazy first-run connection opening. It
+CL10–CL11 cover retry/replay gated by signer `allowRetry` and lazy first-run connection opening.
+The client streaming vocabulary and client work are recorded in `docs/PERFORMANCE.md` under
+**Recorded v0.27.0 client work (LeanIn v0.30.0)**; its SV1–SV5 contract rows are the recorded
+transport-std verification. The final v0.27.0 matched-thread reference instance client rows are
+recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 matched-thread reference instance
+(LeanIn v0.34.0)**. It
 compiles the tracked `peer/peer.c` into a fresh temporary directory under
 `packages/transport-std/.lake/build/client-standalone-contract/` with `cc` on `PATH`, uses
 check-owned loopback listeners beside it, uses no public network or TLS, and removes its temporary
