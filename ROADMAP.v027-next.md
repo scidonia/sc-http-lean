@@ -44,7 +44,10 @@ counts.
   pre-release pin/adoption gate (V depends on L315): pin v0.34.0 across all LeanIn surfaces,
   adopt the #315 `Pinned.finally` teardown fix and remove P2's inline `awaitLeaf` workaround, and
   audit the landed API/docs impacts. Reference results collected on v0.30.0 stay comparison data;
-  V's final reference rows must be on the final bumped bytes.
+  V's final reference rows must be on the final bumped bytes. L315 ownership also covers the
+  seventh LeanIn-bearing workspace `tests/proxy/lakefile.lean`/`tests/proxy/lake-manifest.json`
+  (added by P4) and the C3 current-pin evidence line in
+  `packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md`.
 - **No stale benchmark comparisons; matched worker/thread count is a release requirement.** `B1`
   fixes the serving matrix to record server worker/thread counts, maximum latency, and queued
   connection distribution; adds Node cluster/worker-thread server anchors and hyper server
@@ -1661,10 +1664,13 @@ counts.
         "packages/websocket-leanin/lake-manifest.json",
         "tests/suite/lakefile.lean",
         "tests/suite/lake-manifest.json",
+        "tests/proxy/lakefile.lean",
+        "tests/proxy/lake-manifest.json",
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
         "packages/http-server-leanin/HttpServerLeanin/H2.lean",
         "packages/http-server-leanin/check/ProxyStreamingSinkContract.lean",
         "packages/http-server-leanin/check/H1FastPathAdoptionContract.lean",
+        "packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md",
         "packages/transport-leanin/TransportLeanin/Exchange.lean",
         "packages/transport-leanin/TransportLeanin/Pool.lean",
         "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
