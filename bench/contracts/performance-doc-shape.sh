@@ -13160,4 +13160,81 @@ if [ "$v027_ref_ok" -eq 1 ]; then
 fi
 rm -rf -- "$v027_ref_tmp"
 
+# --- Recorded v0.27.0 default-profile and streaming-scaling supplement section ---
+v027_supp='## Recorded v0.27.0 default-profile and streaming-scaling supplement (LeanIn v0.34.0)'
+v027_supp_ok=1
+v027_supp_count="$(grep -cxF -- "$v027_supp" "$doc" || true)"
+if [ "${v027_supp_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-v027-supp: supplement section heading appears %s times, expected exactly 1\n' "${v027_supp_count:-0}" >&2
+  fail=1
+  v027_supp_ok=0
+fi
+v027_supp_line="$(v027_lineno "$v027_supp")"
+if [ -z "$v027_supp_line" ] || [ "$v027_supp_line" -le "$v027_ref_line" ] || [ "$v027_supp_line" -ge "$v027_hist_line" ]; then
+  printf 'FAIL headings-v027-supp: supplement section not ordered after the matched reference section and before Historical benchmark naming\n' >&2
+  fail=1
+  v027_supp_ok=0
+fi
+v027_supp_section_flat="$(v027_section_flat "$v027_supp" "$doc")"
+v027_supp_needles() {
+  cat <<'V027_SUPP_FACTS'
+code-state@@@same code state `834f2e3`
+leanin-pin@@@LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
+sctls-pin@@@`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
+host@@@two leased spot `c4-highcpu-8` instances (8 vCPU / 16 GB cloud shape, `ram_total_mb=15992`, `europe-west9-a`, NixOS Linux `6.18.64` x86_64, `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, under KVM)
+threads-env@@@`LEAN_NUM_THREADS` and `OMP_NUM_THREADS` unset and `CARGO_NET_OFFLINE=true`
+deleted-workers@@@`v027-v034-default-ref-01a275e6` and `v027-streaming-ref-01a275e6` were deleted
+raw-external@@@raw outputs stay external and untracked
+diag-rule@@@default-profile diagnostic rows and are not a matched-worker comparison
+default-meta@@@`matrix-meta timestamp=2026-12-23T22:06:36Z`, `profile=default`, 20 arms, 3 rounds, 10000 requests, 4 clients, 1000-request warmup on `h1-carrier-group-pinned-streaming`
+default-command@@@bench/scripts/run-serving-matrix.sh --profile default --rounds 3 --nrequests 10000
+h1-default@@@`h1-carrier-group-pinned-streaming` | 1/leanin | 62,529.31 (59,487.34-64,018.44) | 52us | 122us | 434us
+h2-m1@@@`h2-carrier-group-pinned-streaming-inline-m1` | 1/leanin | 43,395.43 (40,485.17-44,156.74) | 68us | 150us | 777us
+h2-inline@@@`h2-carrier-group-pinned-streaming-inline` | 1/leanin | 63,710.09 (60,965.94-63,765.34) | 479us | 589us | 1.92ms
+no-h2-buffered@@@H2 has no buffered-handler route; its response path is the streaming handler with the attested eager response fast path and bounded internal pending-response and inline-prefetch buffers.
+scaling-meta@@@`matrix-meta timestamp=2026-12-23T22:20:17Z`, `profile=default`, eight `-wN` arms, 3 rounds, 10000 requests, 4 clients, 1000-request warmup on `h1-carrier-group-pinned-streaming`
+h1-w4@@@`h1-carrier-group-pinned-streaming-w4` | 4 | 117,962.09 (97,743.11-123,386.72) | 31us | 48us | 371us
+h1-w8@@@`h1-carrier-group-pinned-streaming-w8` | 8 | 106,229.29 (101,441.48-129,612.59) | 29us | 66us | 270us
+h2-w8@@@`h2-carrier-group-pinned-streaming-inline-w8` | 8 | 120,412.29 (111,482.72-133,091.99) | 159us | 391us | 786us
+consistency@@@62,529 req/s in the default-profile run and 63,664 req/s in the focused scaling run
+in-flight-h2@@@32 in-flight requests across four connections
+in-flight-h1@@@4 in-flight requests across four connections
+no-threshold@@@no thresholds are asserted
+cadence@@@re-measure when the H1 or H2 streaming routes, `bench-serving`, the LeanIn pin, or the host surface changes
+V027_SUPP_FACTS
+}
+v027_supp_facts_fail=0
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  label="${line%%@@@*}"
+  needle="${line#*@@@}"
+  if [[ $v027_supp_section_flat != *"$needle"* ]]; then
+    printf 'FAIL facts-v027-supp: missing %s (%s)\n' "$label" "$needle" >&2
+    fail=1
+    v027_supp_ok=0
+    v027_supp_facts_fail=1
+  fi
+done <<<"$(v027_supp_needles)"
+if [ "$v027_supp_facts_fail" -eq 0 ]; then
+  printf 'PASS facts-v027-supp: supplement code state, hosts, commands, tables, streaming comparison, and limits facts present\n'
+fi
+v027_supp_table_check() {
+  local label="$1" hdr="$2" expected_rows="$3" got
+  got="$(v027_ref_table_rows "$hdr")"
+  if [ "$got" -ne "$expected_rows" ]; then
+    printf 'FAIL tables-v027-supp: %s table has %s rows including separator, expected %s\n' "$label" "$got" "$expected_rows" >&2
+    fail=1
+    v027_supp_ok=0
+  elif ! grep -qxF -- "$hdr" "$doc"; then
+    printf 'FAIL tables-v027-supp: %s header missing or altered\n' "$label" >&2
+    fail=1
+    v027_supp_ok=0
+  fi
+}
+v027_supp_table_check default '| Arm | workers/runtime | req/s median (min-max) | p50 | p99 | max |' 21
+v027_supp_table_check scaling '| Protocol | Arm | workers | req/s median (min-max) | p50 | p99 | max |' 9
+if [ "$v027_supp_ok" -eq 1 ]; then
+  printf 'PASS tables-v027-supp: default-profile 20 rows and focused streaming-scaling 8 rows present with headers\n'
+fi
+
 exit "$fail"

@@ -1028,6 +1028,60 @@ reference instance (LeanIn v0.34.0)** are the only accepted Node and hyper compa
 H1 serving path, H1-compat fixture, LeanIn pin, or bench-serving changes, or on the next run on
 the leased reference instance.
 
+## Recorded v0.27.0 default-profile and streaming-scaling supplement (LeanIn v0.34.0)
+
+This supplement records `h1-carrier-group-pinned-streaming` on the same code state
+`834f2e3` with LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and
+`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`. Two leased spot
+`c4-highcpu-8` instances were used (8 vCPU / 16 GB cloud shape, `ram_total_mb=15992`,
+`europe-west9-a`, NixOS Linux `6.18.64` x86_64, `nproc=8`, CPU
+`INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, under KVM), with `LEAN_NUM_THREADS` and
+`OMP_NUM_THREADS` unset and `CARGO_NET_OFFLINE=true`; host load at start and after was not
+recorded. Raw outputs stay external and untracked. The instances
+`v027-v034-default-ref-01a275e6` and `v027-streaming-ref-01a275e6` were deleted after the
+results returned. Values are recorded, never asserted; matched-thread rows in
+`docs/PERFORMANCE.md` under **Recorded v0.27.0 matched-thread reference instance
+(LeanIn v0.34.0)** are the only accepted Node and hyper comparison, while the default-profile
+`node-h1` and `hyper-h1` rows below are diagnostic-only and not a matched-worker comparison.
+
+Default-profile run (`matrix-meta timestamp=2026-12-23T22:06:36Z`, 3 rounds, 10000 requests,
+4 h2load clients, 1000-request warmup, one fresh server process per arm and round):
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh --profile default --rounds 3 --nrequests 10000 --out <external raw output directory>/default-ref
+```
+
+| Arm | workers/runtime | req/s median (min-max) | p50 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `h1-carrier-group-pinned-dispatch-inline-1` | 1/leanin | 53,479.37 (50,176.87-53,527.75) | 60us | 129us | 543us |
+| `h1-carrier-group-pinned-dispatch-inline-4` | 4/leanin | 80,206.61 (77,724.84-80,378.10) | 48us | 85us | 457us |
+| `h1-carrier-group-pinned-dispatch-mailbox` | 1/leanin | 27,189.50 (26,757.36-28,300.39) | 109us | 251us | 816us |
+| `h1-carrier-group-pinned-streaming` | 1/leanin | 62,529.31 (59,487.34-64,018.44) | 52us | 122us | 434us |
+| `h1-single-pinned-buffered` | 1/leanin | 91,848.45 (90,260.04-92,601.17) | 43us | 58us | 401us |
+| `hyper-h1` | 8/multi | 144,500.32 (139,118.82-157,368.79) | 26us | 49us | 164us |
+| `node-h1` | 1/single | 58,286.27 (57,987.49-59,111.44) | 44us | 208us | 5.35ms |
+
+Focused `h1-carrier-group-pinned-streaming` worker scaling (`matrix-meta timestamp=2026-12-23T22:20:17Z`,
+3 rounds, 10000 requests, 4 clients, 1000-request warmup, H1 `--h1`, `--workers N` emitting N
+carrier rows, one fresh server process per arm and round):
+
+| Arm | workers | req/s median (min-max) | p50 | p99 | max |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `h1-carrier-group-pinned-streaming-w1` | 1 | 63,664.26 (62,130.32-64,590.72) | 48us | 121us | 380us |
+| `h1-carrier-group-pinned-streaming-w2` | 2 | 73,090.33 (57,756.06-73,636.62) | 39us | 100us | 295us |
+| `h1-carrier-group-pinned-streaming-w4` | 4 | 117,962.09 (97,743.11-123,386.72) | 31us | 48us | 371us |
+| `h1-carrier-group-pinned-streaming-w8` | 8 | 106,229.29 (101,441.48-129,612.59) | 29us | 66us | 270us |
+
+The same one-worker H1 arm measured 62,529 req/s in the default-profile run and 63,664 req/s
+in the focused scaling run (1.8% difference in median throughput). The H2 inline streaming
+comparison and the full default-profile 20-arm table are recorded in `docs/PERFORMANCE.md`
+under **Recorded v0.27.0 default-profile and streaming-scaling supplement (LeanIn v0.34.0)**.
+Limits and cadence: single-instance supplemental rows on leased spot `c4-highcpu-8` with
+host-load variance not recorded and visible run-to-run spread; w8 runs eight server workers
+alongside four h2load client processes on eight vCPUs; no thresholds are asserted; the
+instances were deleted after results; raw outputs stay external and untracked; re-measure when
+the H1 streaming path, `bench-serving`, the LeanIn pin, or the host surface changes.
+
 ## Historical old LeanIn reference
 
 `ROADMAP.v025-now.md` records the project's historical A/B context: the old-codec H1-compat route

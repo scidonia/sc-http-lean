@@ -10394,6 +10394,103 @@ command, meta block, and annotation remains preserved. Re-measure this section w
 serving, client, H1, H2, proxy, WebSocket, bench driver, LeanIn pin, or host surface changes, or on
 the next run on the leased reference instance.
 
+## Recorded v0.27.0 default-profile and streaming-scaling supplement (LeanIn v0.34.0)
+
+These supplemental rows were measured after the v0.27.0 tag on the same code state
+`834f2e3` with LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and
+`sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`. They add the
+default-profile serving arms, including `h1-carrier-group-pinned-streaming`, and a focused
+H1 carrier-group pinned streaming versus H2 inline streaming worker-scaling comparison.
+The earlier matched-thread rows above remain unchanged.
+
+Host and construction: two leased spot `c4-highcpu-8` instances (8 vCPU / 16 GB cloud
+shape, `ram_total_mb=15992`, `europe-west9-a`, NixOS Linux `6.18.64` x86_64, `nproc=8`,
+CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, under KVM), using the repository
+dev-shell toolchain (Lean `4.35.0`, h2load `nghttp2/1.70.0`, Node `v24.21.0`, hyper
+`1.13.1`, tokio `1.54.2`, cargo `1.98.0`, rustc `1.98.1`), with `LEAN_NUM_THREADS` and
+`OMP_NUM_THREADS` unset and `CARGO_NET_OFFLINE=true`. Host load at start and after the
+supplemental runs was not recorded. The instances `v027-v034-default-ref-01a275e6` and
+`v027-streaming-ref-01a275e6` were deleted after the raw outputs returned; raw outputs stay
+external and untracked. Values are recorded, never asserted. Matched-thread rows are the
+only accepted Node and hyper comparison; the `node-*` and `hyper-*` rows below are
+default-profile diagnostic rows and are not a matched-worker comparison.
+
+Default-profile serving matrix (`matrix-meta timestamp=2026-12-23T22:06:36Z`,
+`profile=default`, 20 arms, 3 rounds, 10000 requests, 4 clients, 1000-request warmup on
+`h1-carrier-group-pinned-streaming`, one fresh server process per arm and round):
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh --profile default --rounds 3 --nrequests 10000 --out <external raw output directory>/default-ref
+```
+
+| Arm | workers/runtime | req/s median (min-max) | p50 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `h1-carrier-group-pinned-dispatch-inline-1` | 1/leanin | 53,479.37 (50,176.87-53,527.75) | 60us | 129us | 543us |
+| `h1-carrier-group-pinned-dispatch-inline-4` | 4/leanin | 80,206.61 (77,724.84-80,378.10) | 48us | 85us | 457us |
+| `h1-carrier-group-pinned-dispatch-mailbox` | 1/leanin | 27,189.50 (26,757.36-28,300.39) | 109us | 251us | 816us |
+| `h1-carrier-group-pinned-streaming` | 1/leanin | 62,529.31 (59,487.34-64,018.44) | 52us | 122us | 434us |
+| `h1-single-pinned-buffered` | 1/leanin | 91,848.45 (90,260.04-92,601.17) | 43us | 58us | 401us |
+| `h2-carrier-group-pinned-streaming` | 1/leanin | 22,602.80 (21,590.11-22,741.59) | 1.41ms | 1.74ms | 2.61ms |
+| `h2-carrier-group-pinned-streaming-4` | 4/leanin | 22,150.26 (21,809.58-22,730.89) | 1.38ms | 1.91ms | 2.47ms |
+| `h2-carrier-group-pinned-streaming-dispatch-inline` | 1/leanin | 59,926.89 (59,788.59-65,803.76) | 547us | 594us | 1.71ms |
+| `h2-carrier-group-pinned-streaming-dispatch-inline-4` | 4/leanin | 119,665.89 (61,859.75-170,966.47) | 161us | 383us | 775us |
+| `h2-carrier-group-pinned-streaming-dispatch-inline-m1` | 1/leanin | 43,731.71 (40,683.98-44,675.17) | 66us | 152us | 690us |
+| `h2-carrier-group-pinned-streaming-inline` | 1/leanin | 63,710.09 (60,965.94-63,765.34) | 479us | 589us | 1.92ms |
+| `h2-carrier-group-pinned-streaming-inline-4` | 4/leanin | 102,090.82 (73,070.57-122,061.37) | 275us | 446us | 968us |
+| `h2-carrier-group-pinned-streaming-inline-m1` | 1/leanin | 43,395.43 (40,485.17-44,156.74) | 68us | 150us | 777us |
+| `h2-carrier-group-pinned-streaming-m1` | 1/leanin | 15,231.32 (14,744.00-15,581.59) | 265us | 301us | 1.23ms |
+| `hyper-h1` | 8/multi | 144,500.32 (139,118.82-157,368.79) | 26us | 49us | 164us |
+| `hyper-h2` | 8/multi | 278,745.64 (260,756.19-290,267.34) | 88us | 215us | 852us |
+| `hyper-h2-m1` | 8/multi | 123,057.23 (119,934.28-127,888.69) | 23us | 46us | 149us |
+| `node-h1` | 1/single | 58,286.27 (57,987.49-59,111.44) | 44us | 208us | 5.35ms |
+| `node-h2` | 1/single | 58,219.08 (56,486.01-58,528.13) | 436us | 1.87ms | 10.11ms |
+| `node-h2-m1` | 1/single | 40,247.28 (35,805.46-40,399.14) | 66us | 346us | 5.14ms |
+
+The default-profile `h1-carrier-group-pinned-streaming` row at one worker is 62,529
+req/s with p50 52us, p99 122us, and max 434us. H2 inline with `-m 1` at one worker (the
+same four client connections and one stream per connection) is 43,395 req/s with p50 68us,
+p99 150us, and max 777us; H2 inline with `-m 8` (four connections times eight streams) is
+63,710 req/s with p50 479us, p99 589us, and max 1.92ms. H2 has no buffered-handler route;
+its response path is the streaming handler with the attested eager response fast path and
+bounded internal pending-response and inline-prefetch buffers.
+
+Focused streaming scaling (`matrix-meta timestamp=2026-12-23T22:20:17Z`, `profile=default`,
+eight `-wN` arms, 3 rounds, 10000 requests, 4 clients, 1000-request warmup on
+`h1-carrier-group-pinned-streaming`, one fresh server process per arm and round; H1 uses
+`--h1`, H2 uses `-p h2c -m 8`; `h1-carrier-group-pinned-streaming` honors `--workers N` and
+emits N carrier rows, and `h2-carrier-group-pinned-streaming-inline` uses N carriers and
+workers):
+
+| Protocol | Arm | workers | req/s median (min-max) | p50 | p99 | max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| H1 | `h1-carrier-group-pinned-streaming-w1` | 1 | 63,664.26 (62,130.32-64,590.72) | 48us | 121us | 380us |
+| H1 | `h1-carrier-group-pinned-streaming-w2` | 2 | 73,090.33 (57,756.06-73,636.62) | 39us | 100us | 295us |
+| H1 | `h1-carrier-group-pinned-streaming-w4` | 4 | 117,962.09 (97,743.11-123,386.72) | 31us | 48us | 371us |
+| H1 | `h1-carrier-group-pinned-streaming-w8` | 8 | 106,229.29 (101,441.48-129,612.59) | 29us | 66us | 270us |
+| H2 | `h2-carrier-group-pinned-streaming-inline-w1` | 1 | 64,809.23 (64,569.87-67,792.93) | 473us | 564us | 1.72ms |
+| H2 | `h2-carrier-group-pinned-streaming-inline-w2` | 2 | 88,680.00 (81,561.41-119,856.65) | 348us | 400us | 903us |
+| H2 | `h2-carrier-group-pinned-streaming-inline-w4` | 4 | 88,546.51 (75,484.80-97,352.02) | 346us | 447us | 1.30ms |
+| H2 | `h2-carrier-group-pinned-streaming-inline-w8` | 8 | 120,412.29 (111,482.72-133,091.99) | 159us | 391us | 786us |
+
+The same one-worker H1 carrier-group pinned streaming arm measured 62,529 req/s in the
+default-profile run and 63,664 req/s in the focused scaling run, a 1.8% difference in
+median throughput between independent runs. The scaling run's H2 inline `-m 8` rows hold
+eight streams per connection (32 in-flight requests across four connections), whereas the
+H1 rows hold one request per connection (4 in-flight requests across four connections);
+the H1 w1 and H2 w1 medians are within 1.8% of each other while their p50 latency reflects
+that in-flight concurrency difference.
+
+Limits and cadence: these are supplemental single-instance reference rows on leased spot
+`c4-highcpu-8` instances with host-load variance not recorded and visible run-to-run spread;
+w8 runs eight server workers alongside four h2load client processes on eight vCPUs; no
+thresholds are asserted; the instances were deleted after results; raw outputs stay external
+and untracked; re-measure when the H1 or H2 streaming routes, `bench-serving`, the LeanIn
+pin, or the host surface changes. Supplemental documentation-byte verification on this
+supplement's final bytes: `performance-doc-shape.sh` 455 `PASS` / 0 `FAIL`,
+`agents-inventory.sh` 187 `PASS` / 0 `FAIL`, `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`,
+and scoped `treefmt --ci` reported 0 changed files; no benchmark executable was rebuilt for
+this documentation-only supplement.
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
