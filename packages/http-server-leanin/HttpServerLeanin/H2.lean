@@ -5787,7 +5787,8 @@ serialization, credit bound and failure policy is that of
 sent through the owner event path after the body completes (or after the head for a bodyless
 response) and framed by the pure core as a trailing HEADERS block with `END_STREAM`, after
 buffered body DATA drains under flow control. A trailer-bearing response skips the attested and
-prefetch fast paths and uses the generic off-owner streaming pump or bodyless-head path; a
+prefetch fast paths and uses the owner-lane streaming pump (`BlockingPool.spawnBlockingDirect`
+continuations returning to the owner) or bodyless-head path; a
 head-only response with nonempty trailers is a pre-byte stream-local failure; a trailer-free
 `H2Response` behaves exactly like `serveH2CarrierGroupPinnedStreamingInline`. -/
 def serveH2CarrierGroupPinnedStreamingInlineTrailers {cap : Nat} {Context : Type}
@@ -5886,8 +5887,9 @@ response fast-path rule and failure result is that of `serveH2SinglePinnedStream
 handler's `H2Response.trailers`, when nonempty, are sent through the owner event path after the
 body completes (or after the head for a bodyless response) and framed by the pure core as a
 trailing HEADERS block with `END_STREAM`, after buffered body DATA drains under flow control. A
-trailer-bearing response skips the attested and prefetch fast paths and uses the generic off-owner
-streaming pump or bodyless-head path; a head-only response with nonempty trailers is a pre-byte
+trailer-bearing response skips the attested and prefetch fast paths and uses the owner-lane
+streaming pump (`BlockingPool.spawnBlockingDirect` continuations returning to the owner) or
+bodyless-head path; a head-only response with nonempty trailers is a pre-byte
 stream-local failure; a trailer-free `H2Response` behaves exactly like
 `serveH2SinglePinnedStreaming`. -/
 def serveH2SinglePinnedStreamingTrailers {cap : Nat} {Context : Type}
