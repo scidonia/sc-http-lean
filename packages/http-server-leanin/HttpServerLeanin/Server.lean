@@ -3366,6 +3366,690 @@ private async def observeAcceptedConnection (client : LeanIn.Runtime.Conn)
     await (liftIOCell.run () Unit (observe loop?))
   return ()
 
+/-! ### The carrier-group queued-buffered route's shared state and helpers
+
+  The route keeps `p` workers = `p` carriers = `p` acceptors, one acceptor on each carrier, all joined
+  to one group-bound listener. Each acceptor runs on its carrier's home lane, reads the fresh
+  connection's accepted loop id there before any move, chooses a target carrier for each admitted
+  connection, rehomes the fresh connection to that target loop before any I/O, and runs the existing
+  buffered connection machine on the target owner lane through a targeted home-lane wake. The target
+  owner lane's completion is delivered back to the accepting lane through the same targeted wake, with
+  the owner-stop/pinned-owner route as the refused-delivery fallback. -/
+
+/-- The group's admission state: the finite reservation left (if any) and how many accepted connections
+were refused. One lock guards both. -/
+private structure QueuedGroupAdmissionState where
+  remaining : Option Nat
+  refusals : Nat := 0
+
+private inductive QueuedGroupAdmitResult where
+  | admitted (exhausted : Bool)
+  | refused
+
+/-- The group's startup hand-off: one bind on worker `0`, joins on every sibling, a join barrier, one
+arming step and an arming barrier that releases every acceptor only when the group is whole. -/
+private structure QueuedGroupStartState where
+  config : Option (Except IO.Error (Std.Net.SocketAddress × LeanIn.Runtime.Listener)) := none
+  attempts : Nat := 0
+  bindError : Option IO.Error := none
+  armed : Option (Except IO.Error Unit) := none
+
+private structure QueuedGroupStart where
+  state : Std.Mutex QueuedGroupStartState
+  cv : Std.Condvar
+
+private def QueuedGroupStart.new : IO QueuedGroupStart :=
+  return ⟨← Std.Mutex.new {}, ← Std.Condvar.new⟩
+
+private def QueuedGroupStart.publish (s : QueuedGroupStart)
+    (r : Except IO.Error (Std.Net.SocketAddress × LeanIn.Runtime.Listener)) : IO Unit := do
+  s.state.atomically do
+    set { (← get) with config := some r }
+    s.cv.notifyAll
+
+private def QueuedGroupStart.waitConfig (s : QueuedGroupStart) :
+    IO (Except IO.Error (Std.Net.SocketAddress × LeanIn.Runtime.Listener)) :=
+  s.state.atomicallyOnce s.cv
+    (pred := do return (← get).config.isSome)
+    (k := do
+      match (← get).config with
+      | some r => return r
+      | none => throw (IO.userError "queued group startup woke without a configuration"))
+
+private def QueuedGroupStart.attempt (s : QueuedGroupStart) (err : Option IO.Error) : IO Unit := do
+  s.state.atomically do
+    let st ← get
+    let firstError := match st.bindError with
+      | some e => some e
+      | none   => err
+    set { st with attempts := st.attempts + 1, bindError := firstError }
+    s.cv.notifyAll
+
+private def QueuedGroupStart.waitBound (s : QueuedGroupStart) (p : Nat) : IO (Option IO.Error) :=
+  s.state.atomicallyOnce s.cv
+    (pred := do
+      let st ← get
+      return st.attempts >= p || st.armed.isSome)
+    (k := do return (← get).bindError)
+
+private def QueuedGroupStart.publishArmed (s : QueuedGroupStart)
+    (r : Except IO.Error Unit) : IO Unit := do
+  s.state.atomically do
+    set { (← get) with armed := some r }
+    s.cv.notifyAll
+
+private def QueuedGroupStart.waitArmed (s : QueuedGroupStart) : IO (Except IO.Error Unit) :=
+  s.state.atomicallyOnce s.cv
+    (pred := do return (← get).armed.isSome)
+    (k := do
+      match (← get).armed with
+      | some r => return r
+      | none => throw (IO.userError "queued group startup woke without an arming result"))
+
+/-- The shared state coordinating the route's `p` acceptor roots. -/
+private structure QueuedGroupState (cap : Nat) where
+  executor : LeanIn.Runtime.Executor cap
+  p : Nat
+  carriers : LeanIn.Runtime.Carriers cap
+  hooks : LeanIn.Runtime.Hooks
+  start : QueuedGroupStart
+  admission : Std.Mutex QueuedGroupAdmissionState
+  ordinal : Std.Mutex Nat
+  members : Std.Mutex (List (Nat × LeanIn.Runtime.Listener))
+  terminalError : Std.Mutex (Option IO.Error)
+  abortError : Std.Mutex (Option IO.Error)
+  closeError : Std.Mutex (Option IO.Error)
+  startupFailed : Std.Mutex Bool
+  exitClosed : Std.Mutex (List Nat)
+  remainingAcceptors : Std.Mutex Nat
+  doneCv : Std.Condvar
+
+private def QueuedGroupState.new {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (p : Nat) (carriers : LeanIn.Runtime.Carriers cap) (hooks : LeanIn.Runtime.Hooks)
+    (count? : Option Nat) : IO (QueuedGroupState cap) := do
+  pure {
+    executor := executor, p := p, carriers := carriers, hooks := hooks
+    start := ← QueuedGroupStart.new
+    admission := ← Std.Mutex.new { remaining := count?, refusals := 0 }
+    ordinal := ← Std.Mutex.new (0 : Nat)
+    members := ← Std.Mutex.new ([] : List (Nat × LeanIn.Runtime.Listener))
+    terminalError := ← Std.Mutex.new (none : Option IO.Error)
+    abortError := ← Std.Mutex.new (none : Option IO.Error)
+    closeError := ← Std.Mutex.new (none : Option IO.Error)
+    startupFailed := ← Std.Mutex.new (false : Bool)
+    exitClosed := ← Std.Mutex.new ([] : List Nat)
+    remainingAcceptors := ← Std.Mutex.new p
+    doneCv := ← Std.Condvar.new }
+
+private def QueuedGroupState.recordTerminal {cap : Nat} (state : QueuedGroupState cap)
+    (error : IO.Error) : IO Unit :=
+  state.terminalError.atomically do
+    if (← get).isNone then set (some error)
+
+private def QueuedGroupState.terminalError? {cap : Nat} (state : QueuedGroupState cap) :
+    IO (Option IO.Error) :=
+  state.terminalError.atomically do return (← get)
+
+private def QueuedGroupState.recordAbort {cap : Nat} (state : QueuedGroupState cap)
+    (error : IO.Error) : IO Unit :=
+  state.abortError.atomically do
+    if (← get).isNone then set (some error)
+
+private def QueuedGroupState.abortError? {cap : Nat} (state : QueuedGroupState cap) :
+    IO (Option IO.Error) :=
+  state.abortError.atomically do return (← get)
+
+private def QueuedGroupState.recordClose {cap : Nat} (state : QueuedGroupState cap)
+    (error : IO.Error) : IO Unit :=
+  state.closeError.atomically do
+    if (← get).isNone then set (some error)
+
+private def QueuedGroupState.closeError? {cap : Nat} (state : QueuedGroupState cap) :
+    IO (Option IO.Error) :=
+  state.closeError.atomically do return (← get)
+
+private def QueuedGroupState.recordStartupFailed {cap : Nat}
+    (state : QueuedGroupState cap) : IO Unit :=
+  state.startupFailed.atomically do set true
+
+private def QueuedGroupState.startupFailed? {cap : Nat}
+    (state : QueuedGroupState cap) : IO Bool :=
+  state.startupFailed.atomically do return (← get)
+
+private def QueuedGroupState.addListener {cap : Nat} (state : QueuedGroupState cap)
+    (worker : Nat) (l : LeanIn.Runtime.Listener) : IO Unit :=
+  state.members.atomically do
+    modify fun members => (worker, l) :: members
+
+private def QueuedGroupState.membersSnapshot {cap : Nat}
+    (state : QueuedGroupState cap) : IO (List (Nat × LeanIn.Runtime.Listener)) :=
+  state.members.atomically do return (← get)
+
+private def QueuedGroupState.nextOrdinal {cap : Nat} (state : QueuedGroupState cap) : IO Nat :=
+  state.ordinal.atomically do
+    let n ← get
+    set (n + 1)
+    return n
+
+private def QueuedGroupState.isExhausted {cap : Nat} (state : QueuedGroupState cap) : IO Bool :=
+  state.admission.atomically do
+    match (← get).remaining with
+    | some 0 => return true
+    | _ => return false
+
+private def QueuedGroupState.admit {cap : Nat} (state : QueuedGroupState cap) :
+    IO QueuedGroupAdmitResult :=
+  state.admission.atomically do
+    let st ← get
+    match st.remaining with
+    | some 0 =>
+        set { st with refusals := st.refusals + 1 }
+        return .refused
+    | none => return .admitted false
+    | some n =>
+        let n' := n - 1
+        set { st with remaining := some n' }
+        return .admitted (n' == 0)
+
+/-- Close every registered listener, best effort, for a startup rollback. -/
+private def QueuedGroupState.closeAllListeners {cap : Nat}
+    (state : QueuedGroupState cap) : IO Unit := do
+  let ls ← state.membersSnapshot
+  for (_, l) in ls do
+    try LeanIn.Runtime.Listener.close l catch _ => pure ()
+
+/-- Close every registered listener on carrier exit, recording which workers' listeners this teardown
+already closed so the acceptor's own close does not double-close them. -/
+private def QueuedGroupState.closeAllListenersOnExit {cap : Nat}
+    (state : QueuedGroupState cap) : IO Unit := do
+  let ls ← state.membersSnapshot
+  for (worker, l) in ls do
+    state.exitClosed.atomically do
+      modify fun ws => if ws.contains worker then ws else worker :: ws
+    try LeanIn.Runtime.Listener.close l catch _ => pure ()
+
+/-- The refused-delivery fallback for a worker's targeted push: register the item under that worker's
+owner-stop capability and commit it to that owner lane, falling back to the owner-only pinned push when the
+close has already taken the registration. -/
+private def queuedGroupPinnedFallback {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (worker : Nat) (item : LeanIn.Task.Item) : BaseIO Unit := do
+  let cap := LeanIn.Sched.Executor.ownerStop executor
+    (LeanIn.Sched.Executor.workerId executor worker)
+  match ← LeanIn.Sched.Executor.OwnerStop.register cap item with
+  | some id =>
+      let _ ← LeanIn.Sched.Executor.OwnerStop.commit cap id item
+      pure ()
+  | none =>
+      LeanIn.Sched.Executor.pushPinnedOwnerRaw executor worker (LeanIn.Task.Item.sendable item).val
+
+/-- The targeted home-lane push for one worker, with the owner-stop/pinned-owner route as the refused
+delivery fallback. -/
+private def queuedGroupHomePush {cap : Nat} (state : QueuedGroupState cap)
+    (worker : Nat) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    match ← LeanIn.Sched.Executor.tryPushHomeRaw state.executor worker
+        (LeanIn.Task.Item.sendable item).val with
+    | .accepted => pure ()
+    | .refused => queuedGroupPinnedFallback state.executor worker item
+
+/-- Stop every member's accept side, recording the first refused stop. The aborting carrier's own listener
+takes the owner verb; a sibling takes the foreign verb through its home lane, falling back to the owner
+stop/pinned owner route when that lane refuses. -/
+private def QueuedGroupState.abortAccepts {cap : Nat} (state : QueuedGroupState cap)
+    (callerWorker? : Option Nat) : IO Unit := do
+  let ls ← state.membersSnapshot
+  for (worker, l) in ls do
+    try
+      let owns := match callerWorker? with
+        | some w => w == worker
+        | none => false
+      if owns then
+        LeanIn.Runtime.Listener.abortAccept l
+      else if ← LeanIn.Sched.Executor.isStopping state.executor then
+        LeanIn.Runtime.Listener.abortAccept l
+      else
+        LeanIn.Runtime.Listener.abortAcceptForeign l
+          (queuedGroupHomePush state worker)
+    catch error =>
+      state.recordAbort error
+
+/-- The carrier-exit teardown hook: stop accepting, abort every listener and close every listener. -/
+private def QueuedGroupState.carrierExitTeardown {cap : Nat}
+    (state : QueuedGroupState cap) (worker : Nat) : IO Unit := do
+  state.abortAccepts (some worker)
+  state.closeAllListenersOnExit
+
+private def QueuedGroupState.acceptorFinished {cap : Nat} (state : QueuedGroupState cap) : IO Unit := do
+  state.remainingAcceptors.atomically do
+    let n ← get
+    let n' := if n > 0 then n - 1 else 0
+    set n'
+    if n' == 0 then state.doneCv.notifyAll
+
+private def QueuedGroupState.waitAcceptorsDone {cap : Nat} (state : QueuedGroupState cap) : IO Unit :=
+  state.remainingAcceptors.atomicallyOnce state.doneCv
+    (pred := do return (← get) == 0)
+    (k := pure ())
+
+private def queuedGroupCloseRefusal {cap : Nat} (_state : QueuedGroupState cap)
+    (conn : LeanIn.Runtime.Conn) (failure : IO.Error) : IO IO.Error := do
+  try
+    LeanIn.Runtime.Io.close conn
+    pure failure
+  catch closeError =>
+    pure (.userError s!"{failure}; closing the connection also failed: {closeError}")
+
+private def queuedGroupCloseListener {cap : Nat} (state : QueuedGroupState cap)
+    (worker : Nat) (l : LeanIn.Runtime.Listener) : IO Unit := do
+  let alreadyClosed ← state.exitClosed.atomically do return (← get).contains worker
+  unless alreadyClosed do
+    try
+      LeanIn.Runtime.Listener.close l
+    catch error =>
+      state.recordClose error
+
+/-- Fire every drained owner-poll item in order with its owning worker index, recording the first firing
+failure. -/
+private partial def queuedGroupFireItems (worker : Nat) (items : List LeanIn.Task.Item)
+    (record : IO.Error → IO Unit) : IO Unit := do
+  match items with
+  | [] => pure ()
+  | item :: rest =>
+      let failed? : Except IO.Error Unit ←
+        try
+          item.fireWith worker
+          pure (.ok ())
+        catch error => pure (.error error)
+      match failed? with
+      | .ok () => pure ()
+      | .error error => record error
+      queuedGroupFireItems worker rest record
+
+/-- Retire one owner-poll session, firing what it still holds with its owning worker index and recording
+any failure. -/
+private def queuedGroupDrainOwnerPoll {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (worker session : Nat) (record : IO.Error → IO Unit) : IO Unit := do
+  let drained? : Except IO.Error (List LeanIn.Task.Item) ←
+    try
+      let drained ← (LeanIn.Sched.Executor.endOwnerPoll executor session :
+        BaseIO (List LeanIn.Task.Item))
+      pure (.ok drained)
+    catch error => pure (.error error)
+  match drained? with
+  | .error error => record error
+  | .ok drained => queuedGroupFireItems worker drained record
+
+/-- Retire one acceptor's owner-poll session, firing what it still holds and recording the first firing
+failure, then mark that acceptor finished for the route's wait. -/
+private def queuedGroupRetireAcceptor {cap : Nat} (state : QueuedGroupState cap)
+    (worker session : Nat) : IO Unit := do
+  queuedGroupDrainOwnerPoll state.executor worker session (fun error => state.recordClose error)
+  state.acceptorFinished
+
+/-- Bind on worker `0` and join on every sibling through the public group-listener APIs, preserving the
+one-bind/join-barrier/arm-barrier startup and rolling back a partial group on any failure. -/
+private def queuedGroupAcquire {cap : Nat} (state : QueuedGroupState cap)
+    (worker p : Nat) (addr : Std.Net.SocketAddress) (forceHandoff : Bool) :
+    IO (Except IO.Error (LeanIn.Runtime.Listener × Option Std.Net.SocketAddress)) := do
+  if worker == 0 then
+    let mut bound? : Option LeanIn.Runtime.Listener := none
+    let mut attempted := false
+    let mut published := false
+    try
+      let l ← LeanIn.Runtime.startGroupListener addr forceHandoff 0
+      bound? := some l
+      let boundAddr ← LeanIn.Runtime.Listener.sockName l
+      state.addListener 0 l
+      state.start.attempt none
+      attempted := true
+      state.start.publish (.ok (boundAddr, l))
+      published := true
+      match ← state.start.waitBound p with
+      | some joinError =>
+          state.abortAccepts (some 0)
+          state.closeAllListeners
+          state.start.publishArmed (.error joinError)
+          pure (.error joinError)
+      | none =>
+          let route ← LeanIn.Runtime.Listener.routeOf l
+          let armed : Except IO.Error Unit ←
+            if route == .handoff then
+              try
+                LeanIn.Runtime.Io.Listener.armAccept l
+                pure (.ok ())
+              catch armError => pure (.error armError)
+            else pure (.ok ())
+          match armed with
+          | .ok () =>
+              state.start.publishArmed (.ok ())
+              pure (.ok (l, some boundAddr))
+          | .error armError =>
+              state.abortAccepts (some 0)
+              state.closeAllListeners
+              state.start.publishArmed (.error armError)
+              pure (.error armError)
+    catch bindError =>
+      if !attempted then
+        attempted := true
+        state.start.attempt (some bindError)
+      unless published do
+        state.start.publish (.error bindError)
+      state.start.publishArmed (.error bindError)
+      state.abortAccepts (some 0)
+      state.closeAllListeners
+      match bound? with
+      | some l => (try LeanIn.Runtime.Listener.close l catch _ => pure ())
+      | none => pure ()
+      pure (.error bindError)
+  else
+    match ← state.start.waitConfig with
+    | .error e => pure (.error e)
+    | .ok (_, source) =>
+        let mut joined? : Option LeanIn.Runtime.Listener := none
+        try
+          let l ← LeanIn.Runtime.Listener.joinGroup source worker
+          joined? := some l
+          state.addListener worker l
+          state.start.attempt none
+          match ← state.start.waitBound p with
+          | some e =>
+              match joined? with
+              | some l => (try LeanIn.Runtime.Listener.close l catch _ => pure ())
+              | none => pure ()
+              pure (.error e)
+          | none =>
+              match ← state.start.waitArmed with
+              | .error e =>
+                  match joined? with
+                  | some l => (try LeanIn.Runtime.Listener.close l catch _ => pure ())
+                  | none => pure ()
+                  pure (.error e)
+              | .ok () => pure (.ok (l, none))
+        catch joinError =>
+          state.start.attempt (some joinError)
+          let _ ← state.start.waitBound p
+          match joined? with
+          | some l => (try LeanIn.Runtime.Listener.close l catch _ => pure ())
+          | none => pure ()
+          pure (.error joinError)
+
+/-- Await every admitted body's completion handle to its terminal and report the first error in list
+order. Every handle is awaited even after a failure. -/
+private def queuedGroupDrainHandles
+    (handles : List (LeanIn.Task.Task (Except IO.Error Unit))) :
+    LeanIn.Task.EAsync IO.Error (Option IO.Error) :=
+  handles.foldlM (fun first handle => do
+    let outcome ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await handle)
+    match outcome with
+    | .ok () => pure first
+    | .error bodyError => pure (if first.isNone then some bodyError else first))
+    (none : Option IO.Error)
+
+/-- Finish one target-lane body exactly once: a failing body records the group's first terminal error and
+stops every acceptor before the connection close (the group failure report's order), then the connection is
+closed and any close failure becomes the body outcome, matching `Conn.serve`. -/
+private def queuedGroupFinishConnection {cap : Nat} (state : QueuedGroupState cap)
+    (callerWorker : Nat) (conn : LeanIn.Runtime.Conn)
+    (outcome : Except IO.Error Unit) : IO (Except IO.Error Unit) := do
+  let preFailed := match outcome with
+    | .error _ => true
+    | .ok () => false
+  match outcome with
+  | .error error =>
+      state.recordTerminal error
+      state.abortAccepts (some callerWorker)
+  | .ok () => pure ()
+  let finalOutcome : Except IO.Error Unit ←
+    try
+      LeanIn.Runtime.Io.close conn
+      pure outcome
+    catch closeError => pure (.error closeError)
+  match finalOutcome with
+  | .error error =>
+      if !preFailed then
+        state.recordTerminal error
+        state.abortAccepts (some callerWorker)
+  | .ok () => pure ()
+  pure finalOutcome
+
+/-- The target-owner-lane body task: forward the cached accepting-loop observation, install the delivery
+route on the direct view when one qualifies (with the general fallback otherwise), drive the existing
+buffered connection machine inline, close the connection once, and settle the accepting acceptor's
+completion handle through the targeted home-lane push. -/
+private def queuedGroupTargetBodyTask {cap : Nat} {Context : Type}
+    (state : QueuedGroupState cap) (targetWorker : Nat)
+    (moved : LeanIn.Runtime.Conn)
+    (acceptedLoop : Except IO.Error (Option Nat))
+    (cell : LeanIn.Task.Join (Except IO.Error Unit))
+    (completionPush bodyPush : LeanIn.Task.Item → BaseIO Unit)
+    (handlerContext : Context) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    let delivered ← IO.mkRef (false : Bool)
+    let settle (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+      delivered.set true
+      let finalOutcome ← queuedGroupFinishConnection state targetWorker moved outcome
+      let _ ← LeanIn.Task.Join.resolveFirst? cell completionPush finalOutcome
+      k () ctx'
+    let observed : Except IO.Error Unit ←
+      match acceptedLoop, onAccepted? with
+      | .error error, _ => pure (.error error)
+      | .ok _, none => pure (.ok ())
+      | .ok loop?, some observe =>
+          try
+            observe loop?
+            pure (.ok ())
+          catch error => pure (.error error)
+    match observed with
+    | .error error => settle (.error error) ctx
+    | .ok () =>
+        let plan := LeanIn.Runtime.Io.directViewPlan moved (fun error => throw error)
+        let planned : Except IO.Error (Option LeanIn.Runtime.Conn) ←
+          try pure (.ok (← plan.run)) catch error => pure (.error error)
+        match planned with
+        | .error error => settle (.error error) ctx
+        | .ok view? =>
+            let published : Except IO.Error Unit ←
+              try
+                LeanIn.Runtime.Conn.setDelivery moved bodyPush bodyPush
+                pure (.ok ())
+              catch error => pure (.error error)
+            match published with
+            | .error error => settle (.error error) ctx
+            | .ok () =>
+                let conn : LeanIn.Runtime.Conn :=
+                  match view? with
+                  | some direct => direct
+                  | none => moved
+                let bodyCtx : LeanIn.Task.Ctx :=
+                  { ctx with resumeShared := bodyPush, routeAt := fun _ => bodyPush }
+                let machine :=
+                  serveSharedConnectionMachine conn Context handlerContext handler requestLimits
+                    onBodyFailure bodyPush
+                let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit :=
+                  settle outcome ctx'
+                try
+                  machine.step finish bodyCtx
+                catch error =>
+                  if ← delivered.get then
+                    throw error
+                  else
+                    settle (.error error) ctx⟩
+
+/-- Rehome one admitted fresh connection to its chosen target carrier and launch its body task on that
+target's owner lane. -/
+private def queuedGroupLaunch {cap : Nat} {Context : Type}
+    (state : QueuedGroupState cap) (worker : Nat)
+    (conn : LeanIn.Runtime.Conn)
+    (handlerContext : Context) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.EAsync IO.Error
+      (Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit))) := do
+  let n ← monadLift (state.nextOrdinal)
+  let p := state.p
+  let targetWorker : Nat :=
+    if p == 1 then worker
+    else (worker + 1 + n % (p - 1)) % p
+  let acceptedLoop : Except IO.Error (Option Nat) ←
+    match onAccepted? with
+    | none => pure (.ok none)
+    | some _ =>
+        monadLift (show IO (Except IO.Error (Option Nat)) from
+          try pure (.ok (← LeanIn.Runtime.Conn.acceptedLoopId? conn))
+          catch error => pure (.error error))
+  let movedResult : Except IO.Error LeanIn.Runtime.Conn ←
+    if p == 1 then
+      pure (.ok conn)
+    else
+      match state.carriers.loopFor? targetWorker with
+      | none =>
+          pure (.error (.userError
+            s!"serveH1CarrierGroupQueuedBuffered: no carrier loop found for target worker {targetWorker}"))
+      | some targetLoop =>
+          try pure (.ok (← LeanIn.Runtime.Conn.rehome conn targetLoop))
+          catch rehomeError => pure (.error rehomeError)
+  match movedResult with
+  | .error error =>
+      let failure ← monadLift (queuedGroupCloseRefusal state conn error)
+      monadLift (state.recordTerminal failure)
+      monadLift (state.abortAccepts (some worker))
+      pure (.error failure)
+  | .ok moved =>
+      let cell ← monadLift (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
+      let cancel ← monadLift (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+      let completionPush := queuedGroupHomePush state worker
+      let bodyPush := queuedGroupHomePush state targetWorker
+      let task :=
+        queuedGroupTargetBodyTask state targetWorker moved acceptedLoop cell completionPush bodyPush
+          handlerContext handler requestLimits onBodyFailure onAccepted?
+      let spawned : Except IO.Error (LeanIn.Task.Task Unit) ←
+        monadLift (show IO (Except IO.Error (LeanIn.Task.Task Unit)) from
+          try
+            match ← LeanIn.Runtime.Spawn.spawnOn state.executor targetWorker task with
+            | .ok handle => pure (.ok handle)
+            | .error reason =>
+                pure (.error (.userError
+                  s!"serveH1CarrierGroupQueuedBuffered: target worker {targetWorker} refused the body launch: {reprStr reason}"))
+          catch error => pure (.error error))
+      match spawned with
+      | .ok _ =>
+          pure (.ok (⟨cell, cancel⟩ : LeanIn.Task.Task (Except IO.Error Unit)))
+      | .error launchError =>
+          let failure ← monadLift (queuedGroupCloseRefusal state moved launchError)
+          monadLift (state.recordTerminal failure)
+          monadLift (state.abortAccepts (some worker))
+          pure (.error failure)
+
+/-- One acceptor's accept loop: accept on its own listener, admit against the shared count, launch the
+chosen placement, and end when the group is exhausted or stopped, keeping every admitted handle for the
+caller's drain. -/
+private partial def queuedGroupAcceptLoop {cap : Nat} {Context : Type}
+    (state : QueuedGroupState cap) (worker : Nat)
+    (listener : LeanIn.Runtime.Listener)
+    (handlerContext : Context) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (handles : List (LeanIn.Task.Task (Except IO.Error Unit))) :
+    LeanIn.Task.EAsync IO.Error (List (LeanIn.Task.Task (Except IO.Error Unit))) := do
+  let exhausted ← monadLift (state.isExhausted)
+  if exhausted then
+    monadLift (state.abortAccepts (some worker))
+    pure handles
+  else
+    let accepted : Except IO.Error LeanIn.Runtime.Conn ←
+      try pure (.ok (← LeanIn.Runtime.Listener.accept listener state.hooks))
+      catch acceptError => pure (.error acceptError)
+    match accepted with
+    | .error acceptError =>
+        let stopped ← monadLift (show IO Bool from
+          try LeanIn.Runtime.Io.Listener.acceptWasStopped listener catch _ => pure false)
+        if stopped then
+          monadLift (state.abortAccepts (some worker))
+          pure handles
+        else
+          monadLift (state.recordTerminal acceptError)
+          monadLift (state.abortAccepts (some worker))
+          pure handles
+    | .ok conn =>
+        let admitted ← monadLift state.admit
+        match admitted with
+        | .refused =>
+            let closeFailure? ← monadLift (show IO (Option IO.Error) from
+              try
+                LeanIn.Runtime.Io.close conn
+                pure none
+              catch error => pure (some error))
+            match closeFailure? with
+            | some error => monadLift (state.recordTerminal error)
+            | none => pure ()
+            monadLift (state.abortAccepts (some worker))
+            pure handles
+        | .admitted exhaustedNow =>
+            let launched ← queuedGroupLaunch state worker conn handlerContext handler
+              requestLimits onBodyFailure onAccepted?
+            match launched with
+            | .error _ => pure handles
+            | .ok handle =>
+                let handles' := handle :: handles
+                if exhaustedNow then
+                  monadLift (state.abortAccepts (some worker))
+                  pure handles'
+                else
+                  queuedGroupAcceptLoop state worker listener handlerContext handler
+                    requestLimits onBodyFailure onAccepted? handles'
+
+/-- One acceptor root on its carrier home lane: start the owner-poll session, acquire the group listener,
+announce once on worker `0`, serve, close the listener, drain admitted bodies and retire the session. -/
+private def queuedGroupAcceptorProgram {cap : Nat} {Context : Type}
+    (state : QueuedGroupState cap) (worker : Nat)
+    (address : Std.Net.SocketAddress) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+    (handlerContext : Context) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let session ← monadLift (LeanIn.Sched.Executor.beginOwnerPoll state.executor : BaseIO Nat)
+  let acquired ← monadLift (queuedGroupAcquire state worker state.p address forceHandoff)
+  match acquired with
+  | .error error =>
+      monadLift (state.recordTerminal error)
+      monadLift state.recordStartupFailed
+      monadLift (queuedGroupRetireAcceptor state worker session)
+      pure ()
+  | .ok (listener, boundAddr?) =>
+      let announceFailure? ← monadLift (show IO (Option IO.Error) from
+        if worker == 0 then
+          match boundAddr? with
+          | some boundAddr =>
+              try
+                let route ← LeanIn.Runtime.Listener.routeOf listener
+                announce boundAddr route
+                pure none
+              catch error => pure (some error)
+          | none => pure none
+        else pure none)
+      match announceFailure? with
+      | some error =>
+          monadLift (state.recordTerminal error)
+          monadLift state.recordStartupFailed
+          monadLift (state.abortAccepts (some worker))
+          monadLift (queuedGroupCloseListener state worker listener)
+          monadLift (queuedGroupRetireAcceptor state worker session)
+          pure ()
+      | none =>
+          let handles ← queuedGroupAcceptLoop state worker listener
+            handlerContext handler requestLimits onBodyFailure onAccepted? []
+          monadLift (queuedGroupCloseListener state worker listener)
+          let bodyError? ← queuedGroupDrainHandles handles
+          match bodyError? with
+          | some bodyError => monadLift (state.recordTerminal bodyError)
+          | none => pure ()
+          monadLift (queuedGroupRetireAcceptor state worker session)
+          pure ()
+
 /-- Serve buffered HTTP/1 on LeanIn's carrier-group route with queued connection placement.
 Protocol is `h1`, topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors:
 one acceptor runs on each worker/carrier, and the acceptors share one group-bound listener and
@@ -3382,9 +4066,10 @@ A failure while serving one admitted connection is contained to that connection:
 closes, `onBodyFailure` receives the error once, and the route keeps serving while its result stays
 `.ok ()`. A failure raised by `onBodyFailure` itself fails that connection's body and propagates as
 the route's result error; startup, accept and close failures surface in the route result as well.
-When `onAccepted?` is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?`
-once and passes the result to `observe`; `none` performs no observation call. `p = 1` is one
-worker = one carrier = one acceptor, the same route's single-acceptor instance. -/
+When `onAccepted?` is `some observe`, the accepting carrier reads public `Conn.acceptedLoopId?` once
+before any rehome and passes that accepting-loop value to `observe` on the target body lane before
+serving; `none` performs no observation call. `p = 1` is one worker = one carrier = one acceptor, the
+same route's single-acceptor instance. -/
 def serveH1CarrierGroupQueuedBuffered {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
@@ -3395,27 +4080,93 @@ def serveH1CarrierGroupQueuedBuffered {cap : Nat} {Context : Type}
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  if p == 0 then
+    throw (.userError LeanIn.Runtime.serveGroupZeroCarriersMessage)
+  if p > executor.workerCount then
+    throw (.userError (LeanIn.Runtime.serveGroupCarriersExceedWorkersMessage p executor.workerCount))
   let hooks ← LeanIn.Runtime.Hooks.new
-  let push := LeanIn.Runtime.sharedPush executor
-  let serveConnection (client : LeanIn.Runtime.Conn) :
-      LeanIn.Runtime.Shared (Except IO.Error Unit) :=
-    LeanIn.Runtime.Shared.ofEAsync
-      (serveSharedConnectionMachine client Context handlerContext handler requestLimits
-        onBodyFailure push)
-  let body : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
-    fun client =>
-      match onAccepted? with
-      | none => serveConnection client
-      | some observe =>
-          let withObservation :
-              LeanIn.Runtime.Shared (Except IO.Error Unit) := do
-            let observed ← LeanIn.Runtime.Shared.ofEAsync
-              (observeAcceptedConnection client observe)
-            match observed with
-            | .error error => pure (.error error)
-            | .ok () => serveConnection client
-          withObservation
-  LeanIn.Runtime.serveGroupCarriersShared executor hooks p address count? forceHandoff announce body
+  let stateRef ← IO.mkRef (none : Option (QueuedGroupState cap))
+  let carriers ← LeanIn.Runtime.startCarriersFromOnExit executor 0 p (fun worker => do
+    match ← stateRef.get with
+    | some state => state.carrierExitTeardown worker
+    | none => pure ())
+  let state ← QueuedGroupState.new executor p carriers hooks count?
+  stateRef.set (some state)
+  let mut spawnFailure? : Option IO.Error := none
+  let mut spawnedCount : Nat := 0
+  for worker in List.range p do
+    if spawnFailure?.isNone then
+      let program : LeanIn.Task.Async Unit :=
+        ⟨fun k ctx =>
+          (queuedGroupAcceptorProgram state worker address forceHandoff announce handlerContext
+            handler requestLimits onBodyFailure onAccepted?).step
+            (fun _ ctx' => k () ctx') ctx⟩
+      let spawned : Except IO.Error Unit ←
+        try
+          match ← LeanIn.Runtime.Spawn.spawnOn executor worker program with
+          | .ok _ => pure (.ok ())
+          | .error reason =>
+              pure (.error (.userError
+                s!"serveH1CarrierGroupQueuedBuffered: worker {worker} refused the acceptor launch: {reprStr reason}"))
+        catch error => pure (.error error)
+      match spawned with
+      | .ok () => spawnedCount := spawnedCount + 1
+      | .error error => spawnFailure? := some error
+  match spawnFailure? with
+  | some error =>
+      state.recordTerminal error
+      state.recordStartupFailed
+      state.start.publish (.error error)
+      state.start.publishArmed (.error error)
+      state.start.attempt (some error)
+      for _ in List.range (p - spawnedCount) do
+        state.acceptorFinished
+  | none => pure ()
+  state.waitAcceptorsDone
+  let stop? ←
+    try
+      LeanIn.Runtime.Carriers.stop carriers
+      pure none
+    catch error => pure (some error)
+  let join? ←
+    try
+      LeanIn.Runtime.Carriers.join carriers
+      pure none
+    catch error => pure (some error)
+  let stopCleanupError? : Option IO.Error :=
+    match stop?, join? with
+    | some stopError, some joinError =>
+        some (.userError s!"{stopError}; joining the carriers also failed: {joinError}")
+    | some stopError, none => some stopError
+    | none, some joinError => some joinError
+    | none, none => none
+  let terminal? ← state.terminalError?
+  let abort? ← state.abortError?
+  let close? ← state.closeError?
+  let recorded? : Option IO.Error :=
+    match terminal?, abort? with
+    | some terminalError, some abortError =>
+        some (.userError s!"{terminalError}; stopping the listeners also failed: {abortError}")
+    | some terminalError, none => some terminalError
+    | none, some abortError => some abortError
+    | none, none => none
+  let servingError? : Option IO.Error :=
+    match recorded?, close? with
+    | some servingError, some closeError =>
+        some (.userError s!"{servingError}; the listener close also failed: {closeError}")
+    | some servingError, none => some servingError
+    | none, some closeError => some closeError
+    | none, none => none
+  let outcome? : Option IO.Error :=
+    match servingError?, stopCleanupError? with
+    | some error, some cleanupError =>
+        some (.userError s!"{error}; stopping the carriers also failed: {cleanupError}")
+    | some error, none => some error
+    | none, some cleanupError => some cleanupError
+    | none, none => none
+  match outcome? with
+  | some error => pure (carriers, .error error)
+  | none => pure (carriers, .ok ())
 
 /-- Deprecated alias of `serveH1CarrierGroupQueuedBuffered`. -/
 @[deprecated "use HttpServerLeanin.serveH1CarrierGroupQueuedBuffered" (since := "2026-12-20")]
