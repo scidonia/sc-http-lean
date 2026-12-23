@@ -883,12 +883,12 @@ attribution.
 This section records the canonical v0.27.0 reference-instance H1 verification on collector commit
 `834f2e3` with LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` and `sc_tls`
 `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`; documentation-only commits
-`f86739c` and the final documentation commit do not change the bench binaries. Earlier sections,
-including their historical reference-instance-pending wording, remain preserved as recorded.
+`f86739c`, `8d162f4`, and the final documentation commit do not change the bench binaries. Earlier
+sections, including their historical reference-instance-pending wording, remain preserved as recorded.
 
-Host: leased spot `c4-highcpu-8`, 8 vCPU / 15 GiB, `europe-west9-a`, NixOS Linux `6.18.64`
-x86_64, `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, KVM, host load
-`0.77/1.00/0.57` at start, `2.73/2.63/2.25` after the main series, and `1.87/1.86/2.02` after the
+Host: leased spot `c4-highcpu-8`, 8 vCPU / 16 GB cloud shape (`ram_total_mb=15992`), `europe-west9-a`,
+NixOS Linux `6.18.64` x86_64, `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, KVM,
+host load `0.77/1.00/0.57` at start, `2.73/2.63/2.25` after the main series, and `1.87/1.86/2.02` after the
 follow-up. `LEAN_NUM_THREADS` and `OMP_NUM_THREADS` were unset, `CARGO_NET_OFFLINE=true`, and tool
 versions were Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Lake
 `5.0.0-src+eb6cafb`, cargo `1.98.0`, rustc `1.98.1`, gcc `16.2.0`, h2load `nghttp2/1.70.0`,

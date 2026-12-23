@@ -9801,16 +9801,17 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
 This section records the canonical v0.27.0 matched-thread reference instance on collector commit
 `834f2e3` (LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, `sc_tls`
 `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`). The documentation-only commits
-`f86739c` and the final documentation commit do not change code or bench binaries. The leased
-instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned; raw
-outputs stay external and untracked, and raw logs also include earlier `attempt1` and `sc_tls`
+`f86739c`, `8d162f4`, and the final documentation commit do not change code or bench binaries.
+The leased instance `v027-final-reference-v034-01a275e6` was deleted after the results were returned;
+raw outputs stay external and untracked, and raw logs also include earlier `attempt1` and `sc_tls`
 miss attempts that are not used below. All values are recorded, never asserted.
 
 ### Host and construction
 
-The host is a leased spot `c4-highcpu-8` with 8 vCPU / 15 GiB in `europe-west9-a`, NixOS Linux
-`6.18.64` x86_64, `nproc=8`, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, under KVM. Host
-load (`/proc/loadavg`, first field) was `0.77/1.00/0.57` at start, `2.73/2.63/2.25` after the main
+The host is a leased spot `c4-highcpu-8` with 8 vCPU / 16 GB cloud shape (`ram_total_mb=15992`) in
+`europe-west9-a`, NixOS Linux `6.18.64` x86_64, `nproc=8`, CPU
+`INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, under KVM. Host load (`/proc/loadavg`, first field)
+was `0.77/1.00/0.57` at start, `2.73/2.63/2.25` after the main
 series, and `1.87/1.86/2.02` after the follow-up client-perf rerun. `LEAN_NUM_THREADS` and
 `OMP_NUM_THREADS` were unset for the benchmark steps, `CARGO_NET_OFFLINE=true`, and the tool versions
 were Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, Lake `5.0.0-src+eb6cafb`,
@@ -10057,7 +10058,9 @@ callgrind metadata blocks; the callgrind summary rows are above.
 ### Focused client scaling (28 rows)
 
 Construction: `--matrix matched --workloads bodyless --rounds 3 --warmup-seconds 2 --measure-seconds 5`, `concurrency=8`, `connections=workers`, `m=1` for HTTP/1.1 and `m=8` for
-HTTP/2, `max_connections=default`, server `anchor-hyper` shared across rows, no pinning. The 26
+HTTP/2, `max_connections=default`, one fresh `anchor-hyper` loopback server peer per row, no
+pinning; `concurrency=8` applies to matched-reference rows, while `loadgen-anchor-h1` records
+`concurrency=1` and `loadgen-anchor-h2` records `concurrency=8`. The 26
 `matched-reference` rows and the two `ceiling-reference` loadgen rows (labelled ceiling
 references, not serving comparisons) are recorded below; all 28 rows completed with `failed=0`
 and `busy=0`.
@@ -10340,9 +10343,9 @@ ceiling rows are reference-only raw TCP echo controls, not server route rows.
 ### Final local verification bytes and limits
 
 Measured code state is collector commit `834f2e3` with LeanIn `v0.34.0` and `sc_tls` `v0.8.0`;
-documentation-only commits `f86739c` and the final documentation commit do not change code or bench
-binaries. The final-bytes local verification recorded on these documentation bytes on collector
-`834f2e3` is:
+documentation-only commits `f86739c`, `8d162f4`, and the final documentation commit do not change
+code or bench binaries. The final-bytes local verification recorded on these documentation bytes on
+collector `834f2e3` is:
 
 - Root standard gate (`lake build`, every `tests/*/Check.lean`, `tests/suite` build and
   `http-suite`): 2238 `PASS` / 0 `FAIL` / 0 `GAP`, exit 0.
