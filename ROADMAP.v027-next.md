@@ -23,6 +23,20 @@ counts.
   unknown, cross-worker) keep a correct streaming fallback through a bounded, owner-targeted
   handoff. Evidence must record per-request lock/wake/stop counts and the gated/fallback
   contracts; removing locks only from the benchmark path is not acceptance.
+- **Strict lock-free scope ruling approved (2026-12-23).** The user approved LeanIn #319's
+  recommendation: the pinned owner-lane fast path is lock-free on the **eager/ready path** -
+  attested eager/fixed sources, already-buffered/bodyless requests, and ready owner-lane
+  send/receive carry no per-request route/runtime mutex, condvar, global registry/stop-table
+  lock, or wake-all. **Sequential empty-buffer fallback is the documented residual:** where an
+  operation must park because no bytes are buffered, LeanIn stop-registration/commit
+  (`basemutex` ~5/req), global `Leaf.watchCancel` observer locks (3/req, 8 wrapper-inclusive),
+  `pinnedTaken` (2/req), H1 inline `Task.Cancel.new` (2 `Std.Mutex` allocs/req, downstream),
+  and H2 non-eager `pthread_mutex`/`notePoll` costs remain; they must be measured, reported,
+  and tracked (#319; related #302/#298/#316), never hidden behind a blanket lock-free claim.
+  H1P/H2A acceptance uses this wording and discloses adverse rows (H1P pipelined streaming
+  +6.3/+6.4% Ir; H2A allocator-call increase etc.); mailbox speedups remain deferred.
+  LeanIn v0.32.1 only trims #319 allocations; a larger native lock-free wait primitive remains
+  a future follow-up (L315 optional superset pin).
 - **No stale benchmark comparisons; matched worker/thread count is a release requirement.** `B1`
   fixes the serving matrix to record server worker/thread counts, maximum latency, and queued
   connection distribution; adds Node cluster/worker-thread server anchors and hyper server
@@ -114,6 +128,7 @@ counts.
 - **W1 documentation amendment.** W1 adds `AGENTS.md`, `README.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the 14 `websocket-leanin` standalone contract files (10 existing plus `ConcurrentWritersContract`, `CloseAdmissionContract`, `CloseWhileReadContract`, `CloseTimeoutContract`; `ConcurrentWritersContract` takes the compiled `check/fixtures/concurrent-peer.c` path), root README client behavior (serialized write admission, close admission `.busy`/stop-then-close, deferred-pong flush, additive `Config.closeTimeout` over the captured carrier clock), and owned `Error.lean` doc comments/`Error.toString` busy wording for close/send refusals. Historical `docs/PERFORMANCE.md` rows stay preserved and final W1 measurements remain with V.
 - **LeanIn v0.30.0 release (L306).** Tag `v0.30.0` on merge `6d07ef3f43296b257f7798846d05a051069c976c` (PR #306 merged, release `7f0d949`) includes v0.29.3 #300 plus #303 owner-lane readiness/select (`PinnedConn.readEvent`/`state`, `PinnedConnState.writeShutdown`), #304 public Pinned owner-lane client streaming exchange (`Pinned.liftIO`/`Pinned.awaitTask`, PinnedClient stream/session/body sources), #305 per-carrier client actor/session ownership + chosen-worker stream jobs, and #298 bounded native `LeanIn.Runtime.StreamJob` queue. No timing/weak-memory claims; mailbox targeted-wake/StreamMailbox residual deferred; #302 general client gap remains next; FUSE #308 is separate 0.31.0 work. `L306` is the pin/audit/adoption item after `L300`; `P2`/`P3`/`C3`/`V` depend on it so proxy/client primitives use the v0.30.0 owner-lane readiness, client streaming exchange, per-carrier ownership, and StreamJob surface.
 - **P4 documentation amendment.** P4 adds `README.md`, `AGENTS.md`, `docs/PERFORMANCE.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the test-only proxy streaming fixture/check/benchmark shape contract, fixture/bench inventory and reproducing command, alongside owned source-comment remediation (PX5-PX8 rows); historical PERFORMANCE rows and final reference rows remain with V, and no proxy library API/route/policy is added.
+- **H1P documentation amendment.** H1P adds `README.md`, `AGENTS.md`, `packages/http-server-leanin/README.md`, `docs/PERFORMANCE.md`, `bench/contracts/agents-inventory.sh`, `bench/contracts/performance-doc-shape.sh`, `bench/contracts/route-matrix-shape.sh`, and `bench/contracts/h1-verification-shape.sh` for minimal current-contract reconciliation of the v0.30 owner-lane H1 scope/fallback, H1PC lock-free eager/ready claims and sequential residual documentation (#319), adverse rows disclosure, and owned route-contract/docs updates; historical PERFORMANCE rows stay preserved and final H1P measurements remain with V.
 - **C3 documentation amendment.** C3 adds `packages/transport-leanin/README.md`, `AGENTS.md`, `docs/PERFORMANCE.md`, `bench/contracts/agents-inventory.sh`, and `bench/contracts/performance-doc-shape.sh` for minimal current-contract reconciliation of the client runtime fast-path source adaptation, `ClientRuntimeOverheadEvidence.md` and #302 remeasurement links, stale "no production source adaptation"/`recvWith?` claims, and coupled shape facts; historical PERFORMANCE rows/anchors stay preserved, final reference rows remain with V, and no machine-local paths/process vocabulary are added.
 - **H2A documentation amendment.** H2A adds `README.md`, `AGENTS.md`, `packages/http-server-leanin/README.md`, `docs/PERFORMANCE.md`, `bench/contracts/agents-inventory.sh`, `bench/contracts/performance-doc-shape.sh`, `bench/contracts/route-matrix-shape.sh`, and `bench/contracts/h2-inline-overhead.sh` for minimal current-contract reconciliation of the v0.30 inline owner-lane scope/fallback, H2FP21-H2FP23 and 23-field h2-stage keys (#300/#303/#298/#319 residuals, mailbox deferred), owned H2.lean trailer-route comments, and stale historical annotations; historical PERFORMANCE rows stay preserved, final H2A measurements remain with V, and no machine-local measurement path is added.
 - **P3 documentation amendment.** P3 adds `README.md`, `AGENTS.md`, `packages/transport-leanin/README.md`, `docs/PERFORMANCE.md`, `bench/contracts/agents-inventory.sh`, `bench/contracts/performance-doc-shape.sh`, and `Http/H2/Exchange.lean` (comment-only) for minimal current-contract reconciliation of StreamKind.streaming/StreamEvent head/data/trailers/end and pool admission, the 18-row ClientStreamPolicyContract (new csp-unified-streaming-policy), new ClientStreamingContract/StreamContract checks, and stale "Http.Response has no trailer field" comments; owned Standalone.lean/H2 Outbound/Pool source comments also to be corrected. Historical docs/PERFORMANCE.md rows stay preserved and final P3 measurements remain with V.
@@ -561,6 +576,58 @@ counts.
         }
       ]
     }
+    ,
+    {
+      "revision": 11,
+      "source": "#steering",
+      "reason": "User approved strict-lock-free scope ruling: eager/ready paths lock-free, sequential empty-buffer fallback documented residual (#319) with adverse rows disclosed",
+      "changes": [
+        {
+          "item": "H1P",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "H1 pinned buffered/streaming and dispatch-inline routes (mailbox route adoption and speedups deferred; mailbox behavior remains at merged E1/H2R levels) use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch-inline bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
+          "to": "H1 pinned buffered/streaming and dispatch-inline routes (mailbox route adoption and speedups deferred; mailbox behavior remains at merged E1/H2R levels) use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager/ready streaming fast path is single-writer lock-free (no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all) with bounded targeted handoff only for gated/off-owner sources, while sequential empty-buffer fallback retains documented LeanIn stop-registration/observer-watch/settlement residual (#319) with adverse rows disclosed; dispatch-inline bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded."
+        },
+        {
+          "item": "H1P",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "owner-lane fixed/eager streaming fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; gated/off-owner fallback contracts green",
+            "H1 streaming/pinned-buffered/dispatch-inline contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green",
+            "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged mailbox behavior preserved and not claimed lock-free"
+          ],
+          "to": [
+            "owner-lane fixed/eager/ready streaming fast-path contract/measurement shows no per-request route/runtime mutex/condvar/global-registry/stop-table lock or wake-all; sequential empty-buffer fallback residual (basemutex/Leaf.watchCancel/pinnedTaken) measured and documented (#319) with adverse rows disclosed; gated/off-owner fallback contracts green",
+            "H1 streaming/pinned-buffered/dispatch-inline contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green",
+            "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged mailbox behavior preserved and not claimed lock-free"
+          ]
+        },
+        {
+          "item": "H2A",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "H2 inline and dispatch-inline routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving inline/dispatch-inline semantics, flow control, backpressure, reset/GOAWAY and failure contracts (mailbox route adoption and speedups deferred; existing merged mailbox behavior preserved); the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; inline per-stream await/spawn overhead is reduced; mailbox stream-job/mailbox adoption is deferred; lock/wake/Ir/throughput and p-scaling evidence recorded.",
+          "to": "H2 inline and dispatch-inline routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving inline/dispatch-inline semantics, flow control, backpressure, reset/GOAWAY and failure contracts (mailbox route adoption and speedups deferred; existing merged mailbox behavior preserved); the inline owner-lane eager/ready fast path is single-writer lock-free (no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all), using bounded targeted handoff only for gated/off-owner work, while sequential empty-buffer fallback retains documented LeanIn stop-registration/observer-watch/settlement residual (#319) and non-eager pthread/notePoll residual with adverse rows disclosed; inline per-stream await/spawn overhead is reduced; mailbox stream-job/mailbox adoption is deferred; lock/wake/Ir/throughput and p-scaling evidence recorded."
+        },
+        {
+          "item": "H2A",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "H2 inline/dispatch-inline bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
+            "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
+            "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged H2R mailbox behavior preserved and not claimed lock-free"
+          ],
+          "to": [
+            "H2 inline/dispatch-inline bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
+            "owner-lane eager/ready fast-path contract/measurement shows no per-request route/runtime mutex/condvar/global-registry/stop-table lock or wake-all; sequential empty-buffer fallback residual measured and documented (#319) with adverse rows (allocator-call increase etc.) disclosed; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
+            "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged H2R mailbox behavior preserved and not claimed lock-free"
+          ]
+        }
+      ]
+    }
   ],
   "collector": "dag/v027-next",
   "base": "c0bc4a1693b22f3f020a51041179775111b5f444",
@@ -815,12 +882,14 @@ counts.
     {
       "id": "H1P",
       "title": "Adopt LeanIn v0.29 owner-lane primitives in H1 pinned/streaming/dispatch routes (lock-free fast path)",
-      "outcome": "H1 pinned buffered/streaming and dispatch-inline routes (mailbox route adoption and speedups deferred; mailbox behavior remains at merged E1/H2R levels) use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager streaming fast path is single-writer bind-free of per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, with bounded targeted handoff only for gated/off-owner sources; dispatch-inline bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
+      "outcome": "H1 pinned buffered/streaming and dispatch-inline routes (mailbox route adoption and speedups deferred; mailbox behavior remains at merged E1/H2R levels) use released LeanIn v0.29 owner-lane primitives (liftIO, direct recvWithPinned/no-controls receive, raw owner-lane send/recv with settlement, owner-origin commit/targeted wake, owner-lane non-MT cells, Pinned representation/inlining, blocking-pool continuation/coalescing where gated); the owner-lane fixed/eager/ready streaming fast path is single-writer lock-free (no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all) with bounded targeted handoff only for gated/off-owner sources, while sequential empty-buffer fallback retains documented LeanIn stop-registration/observer-watch/settlement residual (#319) with adverse rows disclosed; dispatch-inline bookkeeping leaves are fused and streaming/backpressure/error/reset/stop/close/fallback contracts remain green; per-request lock/wake/stop counts and Ir/throughput rows recorded.",
       "dependsOn": [
         "L29",
         "L295",
         "L297",
         "L300",
+        "L306",
+        "P2",
         "E1"
       ],
       "ownedPaths": [
@@ -837,14 +906,22 @@ counts.
         "packages/http-server-leanin/check/contracts/C3MailboxDispatchContract.lean",
         "packages/http-server-leanin/check/contracts/D1DispatchDrainContract.lean",
         "packages/http-server-leanin/check/contracts/MailboxLaneHandoffContract.lean",
-        "packages/http-server-leanin/check/contracts/ServerPinnedRecvContract.lean"
+        "packages/http-server-leanin/check/contracts/ServerPinnedRecvContract.lean",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md",
+        "docs/PERFORMANCE.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/contracts/route-matrix-shape.sh",
+        "bench/contracts/h1-verification-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "overlap": "advisory",
       "overlapNote": "Depends L29/E1; edits Server.lean and H1/dispatch contracts after E1 and before H1Q; contract files are H1-only, no H2/Http.H2 import.",
       "evidence": [
-        "owner-lane fixed/eager streaming fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; gated/off-owner fallback contracts green",
+        "owner-lane fixed/eager/ready streaming fast-path contract/measurement shows no per-request route/runtime mutex/condvar/global-registry/stop-table lock or wake-all; sequential empty-buffer fallback residual (basemutex/Leaf.watchCancel/pinnedTaken) measured and documented (#319) with adverse rows disclosed; gated/off-owner fallback contracts green",
         "H1 streaming/pinned-buffered/dispatch-inline contracts, lock/wake/stop counts and paired Ir/throughput rows recorded; full gate green",
         "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged mailbox behavior preserved and not claimed lock-free"
       ],
@@ -920,12 +997,14 @@ counts.
     {
       "id": "H2A",
       "title": "Adopt LeanIn v0.29 owner-lane/async primitives in H2 inline and mailbox routes",
-      "outcome": "H2 inline and dispatch-inline routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving inline/dispatch-inline semantics, flow control, backpressure, reset/GOAWAY and failure contracts (mailbox route adoption and speedups deferred; existing merged mailbox behavior preserved); the inline owner-lane fast path is single-writer lock-free with no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all, using bounded targeted handoff only for gated/off-owner work; inline per-stream await/spawn overhead is reduced; mailbox stream-job/mailbox adoption is deferred; lock/wake/Ir/throughput and p-scaling evidence recorded.",
+      "outcome": "H2 inline and dispatch-inline routes adopt released LeanIn v0.29 owner-lane/async primitives (owner-lane await/op slot, no-controls receive, direct owner send/recv, owner-lane non-MT cells, blocking-pool continuation, owner-targeted wake, O(1) drain/ticket, Pinned/combinator representation where applicable) while preserving inline/dispatch-inline semantics, flow control, backpressure, reset/GOAWAY and failure contracts (mailbox route adoption and speedups deferred; existing merged mailbox behavior preserved); the inline owner-lane eager/ready fast path is single-writer lock-free (no per-request route/runtime mutex, condvar, global registry/stop-table lock, or wake-all), using bounded targeted handoff only for gated/off-owner work, while sequential empty-buffer fallback retains documented LeanIn stop-registration/observer-watch/settlement residual (#319) and non-eager pthread/notePoll residual with adverse rows disclosed; inline per-stream await/spawn overhead is reduced; mailbox stream-job/mailbox adoption is deferred; lock/wake/Ir/throughput and p-scaling evidence recorded.",
       "dependsOn": [
         "L29",
         "L295",
         "L297",
         "L300",
+        "L306",
+        "P2",
         "H2R",
         "H2C"
       ],
@@ -960,7 +1039,7 @@ counts.
       "overlapNote": "Depends L29/H2R/H2C; edits H2.lean and H2 route contracts after H2R; overlaps H2R on these paths by dependency order.",
       "evidence": [
         "H2 inline/dispatch-inline bodyless and bodyful contracts, flow-control/credit/reset/GOAWAY/failure parity green; gated/off-owner fallback covered",
-        "owner-lane fast-path contract/measurement shows no per-request mutex/condvar/global-registry/stop-table lock or wake-all; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
+        "owner-lane eager/ready fast-path contract/measurement shows no per-request route/runtime mutex/condvar/global-registry/stop-table lock or wake-all; sequential empty-buffer fallback residual measured and documented (#319) with adverse rows (allocator-call increase etc.) disclosed; lock/wake/Ir/throughput and p-scaling rows recorded; full gate green",
         "mailbox route adoption/speedups deferred (#298 option 2+1 / scope ruling); existing merged H2R mailbox behavior preserved and not claimed lock-free"
       ],
       "commit": "http-server-leanin: adopt LeanIn async/owner-lane primitives in H2 routes"
