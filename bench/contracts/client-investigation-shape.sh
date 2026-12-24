@@ -3490,7 +3490,7 @@ std_native_root="bench/results/client-investigation/native-build/std"
 std_native_bin="$std_native_root/.lake/build/bin/cinv_driver"
 std_sc_tls_cache="$std_native_root/.lake/packages/sc_tls"
 std_sc_tls_src="packages/transport-std/.lake/packages/sc_tls"
-expected_sc_tls_rev="766d720d0cc55416b634772b192f807265c2e6c2"
+expected_sc_tls_rev="d6496a88f9a08288b9fb418a40144095175deb86"
 if [ -x "$std_native_bin" ] && [ -d "$std_sc_tls_cache" ] && [ -d "$std_sc_tls_src" ]; then
   cache_ok=1
   src_head="$(rev_parse_head "$std_sc_tls_src")"
