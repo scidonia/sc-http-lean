@@ -766,8 +766,7 @@ preface or request byte, with no HTTP/1.1 fallback and no second connection; exp
 keeps the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; HTTPS `.negotiate` performs one
 verified TLS handshake offering `["h2", "http/1.1"]` and selects the HTTP/2 actor on `h2` or the
 bounded HTTP/1.1 TLS pool seeded with that connection on `http/1.1` or no ALPN, with later pool
-connections offering ALPN `["http/1.1"]` only, the selection cached per `(worker, origin,
-PoolKey)`, a failed first negotiation not cached, and no post-selection protocol fallback (an
+connections offering ALPN `["http/1.1"]` only, the selection cached per `(worker, origin, PoolKey)`, a failed first negotiation not cached, and no post-selection protocol fallback (an
 unoffered selection fails the handshake as `tlsFailed .handshake`, and an H2 replacement offers
 ALPN `["h2"]` only); cleartext `.negotiate`/`.http2` stay plaintext h2c prior knowledge with no
 TLS or ALPN. A zero
