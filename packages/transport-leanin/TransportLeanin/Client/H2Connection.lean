@@ -651,6 +651,7 @@ private def takeLaneInputs (shared : H2Shared) : IO LaneIntake :=
       commands := #[]
       wakePending := false
       managerPending := false
+      drainExpired := false
       readOutcome? := none }
     pure { opens := st.newOpens
            commands := st.commands
@@ -1623,7 +1624,7 @@ private def waitLane (shared : H2Shared) (ctrl : TransportLeanin.Controls)
     shared.state.atomically do
       let st ← get
       if st.wakePending || st.managerPending || !st.newOpens.isEmpty ||
-          !st.deferredOpens.isEmpty || st.closeRequested || st.drainExpired ||
+          st.drainExpired ||
           !st.commands.isEmpty || st.readOutcome?.isSome then
         pure (none : Option (LeanIn.Task.Join Unit))
       else
@@ -1900,8 +1901,8 @@ private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Sh
                     shared.state.atomically do
                       let st ← get
                       pure (st.wakePending || st.managerPending ||
-                        !st.newOpens.isEmpty || !st.deferredOpens.isEmpty ||
-                        st.closeRequested || !st.commands.isEmpty ||
+                        !st.newOpens.isEmpty ||
+                        !st.commands.isEmpty ||
                         st.drainExpired || st.readOutcome?.isSome)
                   if pending then
                     laneLoopWork pc shared ctrl laneRef
