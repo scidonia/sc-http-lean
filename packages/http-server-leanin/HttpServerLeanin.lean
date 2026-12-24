@@ -5,6 +5,7 @@
   buffered `Compat` route for stock `Std.Http.Server.Handler` values.
 -/
 import HttpServerLeanin.Context
+import HttpServerLeanin.Tls
 import HttpServerLeanin.Upgrade
 import HttpServerLeanin.Server
 import HttpServerLeanin.H2

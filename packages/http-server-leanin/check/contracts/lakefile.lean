@@ -30,6 +30,10 @@ require «transport-leanin» from "../../../transport-leanin"
 /-- LeanIn, pinned to the same v0.34.0 release tag as the outer package. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
+/-- The shared TLS session, pinned to the same v0.9.0 release tag as the outer package. Contract
+modules that name `Tls.Server` types carry this pin directly. -/
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
+
 /-- The C1 mailbox contract: a package consumer offers gated, queued, withheld and repeated jobs
 to the bounded mailbox and observes the named construction refusals. It is not a default target
 and links the same native libraries as the outer package's route checks. -/

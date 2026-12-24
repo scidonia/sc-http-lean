@@ -1,4 +1,5 @@
 import HttpServerLeanin.Context
+import HttpServerLeanin.Tls
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Upgrade
 import Http.H1
@@ -327,56 +328,39 @@ private def pinnedCallback {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action 
       | .error error => .error error)
   pinnedLeafResult result
 
-/-- Whether the caller-supplied per-call stop arm of `controls` has fired, reading its token
-flag and its completion cell without blocking. -/
-private def stopArmReady (controls : LeanIn.Runtime.PinnedRecvControls) : IO Bool :=
-  match controls.stop with
-  | none => pure false
-  | some stop => do
-      if ← LeanIn.Task.Cancel.isSet stop.token then
-        pure true
-      else
-        pure ((← LeanIn.Task.Join.value? stop.cell).isSome)
-
-/-- Receive under the route's per-call controls directly on the connection's owner lane through
-`PinnedConn.recvWithPinned`, returning the typed outcome unchanged except for one distinction:
-`recvWithPinned` observes the calling step's operation-context cancellation (including the owner
-executor stopping) as `.error .cancelled`, while the route's earlier controlled receive settled an
-owner stop as `.error .closed` and reported `.error .cancelled` only for a fired caller stop arm.
-A `.cancelled` outcome whose caller stop arm has not fired is therefore reported as `.closed`. -/
+/-- Receive under the route's per-call controls on the connection's owner lane through the
+connection's byte seam. A raw connection's seam keeps the reachable outcome and the closed-versus-
+stop distinction unchanged; a typed TLS failure on a raw connection is unreachable. -/
 private def recvControlledPinned (pc : LeanIn.Runtime.PinnedConn)
     (clock : LeanIn.Runtime.Clock) (controls : LeanIn.Runtime.PinnedRecvControls) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) := do
-  match ← LeanIn.Runtime.PinnedConn.recvWithPinned pc clock controls with
-  | .error .cancelled =>
-      match controls.stop with
-      | none => pure (.error .closed)
-      | some _ =>
-          let stopFired : Bool ←
-            try
-              LeanIn.Runtime.PinnedConn.liftIO (stopArmReady controls)
-            catch _error =>
-              pure false
-          pure (.error (if stopFired then .cancelled else .closed))
-  | other => pure other
+  match ← ConnectionIo.recv (ConnectionIo.raw pc) clock controls with
+  | .data bytes => pure (.ok (some (some bytes)))
+  | .endOfStream => pure (.ok (some none))
+  | .expired => pure (.ok none)
+  | .failed (.transport error) => pure (.error error)
+  | .failed (.tls failure) =>
+      pure (.error (.io s!"TLS failure on a raw connection: {reprStr failure}"))
 
-/-- Send one buffer directly in the pinned step on the connection's owner lane through
-`PinnedConn.sendOnDeliverRoute`, mapping a typed transport failure to the route's `userError`
-text. An empty payload is the primitive's explicit no-op. -/
+/-- Send one buffer on the connection's owner lane through the connection's byte seam. A raw
+connection's seam delegates to `PinnedConn.sendOnDeliverRoute` and maps a typed transport failure to
+the route's `userError` text; an empty payload remains the primitive's explicit no-op. -/
 private def pinnedSend (pc : LeanIn.Runtime.PinnedConn) (data : ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
-  match ← LeanIn.Runtime.PinnedConn.sendOnDeliverRoute pc data with
-  | .ok () => pure ()
-  | .error error => throw (.userError (netMessage error))
+  match ← ConnectionIo.send (ConnectionIo.raw pc) data with
+  | .sent => pure ()
+  | .failed (.transport error) => throw (.userError (netMessage error))
+  | .failed (.tls failure) => throw (.userError s!"TLS failure on a raw connection: {reprStr failure}")
 
-/-- Send several buffers as one write directly in the pinned step on the connection's owner lane
-through `PinnedConn.sendAllOnDeliverRoute`, mapping a typed transport failure to the route's
-`userError` text. -/
+/-- Send several buffers as one write on the connection's owner lane through the connection's byte
+seam. A raw connection's seam delegates to `PinnedConn.sendAllOnDeliverRoute` and maps a typed
+transport failure to the route's `userError` text. -/
 private def pinnedSendAll (pc : LeanIn.Runtime.PinnedConn) (chunks : Array ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
-  match ← LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute pc chunks with
-  | .ok () => pure ()
-  | .error error => throw (.userError (netMessage error))
+  match ← ConnectionIo.sendAll (ConnectionIo.raw pc) chunks with
+  | .sent => pure ()
+  | .failed (.transport error) => throw (.userError (netMessage error))
+  | .failed (.tls failure) => throw (.userError s!"TLS failure on a raw connection: {reprStr failure}")
 
 /-- Map one raw-primitive error prefix to the connection-operation text the observable route
 reports, leaving every other error unchanged. -/
