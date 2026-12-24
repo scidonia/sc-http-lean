@@ -9,8 +9,9 @@
   refusal vocabulary before touching the adapter.
 
   Construction plans the destination protocol through `Negotiation.plan` before any socket:
-  cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor, `.http1`
-  and `https` negotiate select the bounded HTTP/1.1 pool, and explicit `.http2` on `https`,
+  cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor, `https`
+  `.negotiate` and `.http1` select the bounded HTTP/1.1 TLS pool, explicit `.http2` on `https`
+  selects one verified TLS HTTP/2 connection actor with ALPN `h2` and no silent fallback, and
   `.http3` and unsupported schemes return typed `protocolRefused`. The selection belongs to
   this standalone instance only, never to a global cache, and two standalones of one origin
   keep independent connections. `Standalone` never touches an `OriginPool`.
@@ -245,8 +246,16 @@ def openStream (s : Standalone) (request : Request)
                 match destination with
                 | .error err => pure (.error (.stream (.transport err)))
                 | .ok _ =>
-                    Internal.Backend.openStreamRaw impl.binding impl.backend impl.controls
-                      req kind limit
+                    match impl.backend with
+                    | .h2 _ _ =>
+                        if !options.retainBody && kind == .streaming then
+                          pure (.error (.refusal (.unsupportedKind .streaming)))
+                        else
+                          Internal.Backend.openStreamRaw impl.binding impl.backend
+                            impl.controls req kind limit
+                    | .h1 _ _ =>
+                        Internal.Backend.openStreamRaw impl.binding impl.backend impl.controls
+                          req kind limit
             Internal.openPolicyStream impl.binding settings openRaw request kind options
               impl.config.destination.maxBodyBytes
 

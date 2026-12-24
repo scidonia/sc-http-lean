@@ -297,3 +297,38 @@ lean_exe «transport-leanin-client-facade-contract» where
   root := `ClientFacadeContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned client HTTP/2 duplex receive-cancellation behavior contract: one public
+`Standalone` connection carrying concurrent `.duplex` POST streams whose gated request
+`BodySource` offers one non-empty piece per peer response burst, the caller consuming
+`StreamHandle.next?`/`await` on the owner lane, and a same-run intact-burst bodyless control on a
+fresh connection against the check-owned in-process loopback peer on `127.0.0.1`. Its root
+module arrives with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-duplex-receive-contract» where
+  root := `ClientH2DuplexReceiveContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned non-retaining HTTP/1.1 client streaming behavior contract: the public
+`TransportLeanin.Client` `Standalone`/`Client`/`OriginPool` routes drive `.streaming` responses
+with `retainBody := false` and the default `{}` control against the check-owned in-process
+loopback HTTP/1.1 peer on `127.0.0.1`, covering event order, empty-body await semantics,
+`maxBodyBytes`, carrier reuse and close-on-abandon, multi-worker `OriginPool` sharing and typed
+refusals. Its root module arrives with the check source, and the executable links the same
+system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-non-retaining-stream-contract» where
+  root := `ClientNonRetainingStreamContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned verified-TLS HTTP/2 client behavior contract: public `Standalone`, `Client` and
+`OriginPool` rows against the strict OpenSSL loopback peer on `127.0.0.1`, the pure
+`Negotiation` plan values, the ALPN/certificate/geometry refusals, multiplex reuse, reset and
+GOAWAY scoping, zero-window upload credit, cancel/deadline scoping, truncation, and the
+preserved HTTP/1.1 and cleartext h2c routes. Its root module arrives with the check source, and
+the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-tls-h2-client-contract» where
+  root := `TlsH2ClientContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

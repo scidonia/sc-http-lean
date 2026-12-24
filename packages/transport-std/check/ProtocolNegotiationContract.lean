@@ -827,6 +827,8 @@ def checkPN7 (failures : Failures) : IO Bool := do
   let upgradePlan := planValue .http2 .cleartext #[] (some .upgrade) (some .http1)
   let http1TlsPlan := planValue .http1 .tls #["http/1.1"] none none
   let http1ClearPlan := planValue .http1 .cleartext #[] none none
+  let http2TlsPlan := planValue .http2 .tls #["h2"] none none
+  let negotiateTlsPlan := planValue .http2 .tls #["h2", "http/1.1"] none (some .http1)
   let configuredH2c :=
     TransportLeanin.Negotiation.configure leaninConfiguredConfig priorKnowledgePlan
   let configuredDefault :=
@@ -850,7 +852,7 @@ def checkPN7 (failures : Failures) : IO Bool := do
     checkEq failures "leanin default tlsClientKeyFile"
       (none : Option String) defaultLeanin.tlsClientKeyFile,
     checkEq failures "leanin capabilities"
-      (caps true false false true) TransportLeanin.Negotiation.capabilities,
+      (caps true true false true) TransportLeanin.Negotiation.capabilities,
     checkEq failures "leanin http1Capabilities"
       (caps true false false false) TransportLeanin.Negotiation.http1Capabilities,
     checkEq failures "leanin h2cCapabilities"
@@ -865,10 +867,10 @@ def checkPN7 (failures : Failures) : IO Bool := do
       (.ok http1ClearPlan)
       (TransportLeanin.Negotiation.plan (leaninConfigWithProtocol .http1) httpRequest),
     checkPlanEq failures "plan negotiate https"
-      (.ok http1TlsPlan)
+      (.ok negotiateTlsPlan)
       (TransportLeanin.Negotiation.plan defaultLeanin httpsRequest),
     checkPlanEq failures "plan http2 https"
-      (.error (.unsupported .http2 .tls))
+      (.ok http2TlsPlan)
       (TransportLeanin.Negotiation.plan (leaninConfigWithProtocol .http2) httpsRequest),
     checkPlanEq failures "plan http3 http"
       (.error (.reserved .http3))
@@ -971,10 +973,16 @@ def checkPN7 (failures : Failures) : IO Bool := do
         ok := (← checkEq failures "prepare default http: protocol"
           Http.Protocol.Preference.negotiate configured.protocol) && ok
         pure ok,
-    checkPrepareRefusal failures "prepare http2 https"
-      (.unsupported .http2 .tls)
+    checkPreparePlan failures "prepare http2 https" http2TlsPlan
       (TransportLeanin.Negotiation.prepare
-        (leaninConfigWithProtocol .http2) httpsRequest),
+        (leaninConfigWithProtocol .http2) httpsRequest)
+      fun configured => do
+        let mut ok := true
+        ok := (← checkEq failures "prepare http2 https: tlsAlpn"
+          (#["h2"] : Array String) configured.tlsAlpn) && ok
+        ok := (← checkEq failures "prepare http2 https: protocol"
+          Http.Protocol.Preference.http2 configured.protocol) && ok
+        pure ok,
     checkPrepareRefusal failures "prepare http3 http"
       (.reserved .http3)
       (TransportLeanin.Negotiation.prepare

@@ -64,9 +64,10 @@
     refusals, drainDeadline expiry, and worker stop settling active/queued work held across it
     typed `laneStopped` with no hang.
   * CV8 per-worker protocol negotiation: pure `Negotiation.plan` and `Http.Protocol.decide`
-    ALPN/h2c/h1/http3 evidence; cleartext live h2c and h1 peers on one origin; Standalone and
-    Client first-run/openStream refusals for explicit `.http2` over https and `.http3` before
-    any socket with same-peer `.http1` control; cross-worker divergence with separate
+    ALPN/h2c/h1/http3 evidence; cleartext live h2c and h1 peers on one origin; Standalone
+    socketless https `.http2` construction, Client first-run/openStream connectionLost under an
+    empty resolver for explicit `.http2` over https, and `.http3` refusals before any socket
+    with same-peer `.http1` control; cross-worker divergence with separate
     standalone/client instances on different lanes; independent per-worker Client connections;
     replacement connection re-negotiation.
   * CV9 defaults merge and cross-origin redirect stripping: profile defaults/auth/overrides and
@@ -87,9 +88,11 @@
     replay gates over GOAWAY.
   * CV11 honest gaps and limitations: h2 maxBodyBytes typed outcome (enforced after await);
     repeated lower-lastStreamId GOAWAY observed (recorded in CV5); h1 cancel/deadline terminal
-    await synthetic head response (known h1 stream-policy limitation); H2 config
-    limits/recvChunkSize application is an inspection limitation (known HTTP/2 config
-    limitation); idle retention/no reconnection observed in CV1.
+    await synthetic head response (known h1 stream-policy limitation); H2 ConnectionConfig
+    `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are
+    inspection limitations (known HTTP/2 config limitations; the verified-TLS HTTP/2 route
+    applies `recvChunkSize` as its TLS plaintext read bound and refuses zero before connect);
+    idle retention/no reconnection observed in CV1.
   * CV12 preservation/no production changes: compile-time public export/type bindings for
     `TransportLeanin.Client` and existing `TransportLeanin` Pool/H2 surfaces; the public module
     headers state no `Subclient` declaration (inspection note, not a CV12 compile-time
@@ -112,9 +115,10 @@
     terminal failure; CV11 checks the observed `ok status 200 body ""` shape for both cancel
     and deadline and reports `GAP CV11` for the known h1 stream-policy limitation (no
     production fix).
-  * H2 ConnectionConfig `limits` and `recvChunkSize` application is an inspection limitation
-    (known HTTP/2 config limitation, not exercised by CV11); CV2 verifies only that they are
-    part of `PoolKey`.
+  * H2 ConnectionConfig `limits` application (not applied), and `recvChunkSize` on the
+    cleartext HTTP/2 route, are inspection limitations (known HTTP/2 config limitations; the
+    verified-TLS HTTP/2 route applies `recvChunkSize` as its TLS plaintext read bound and
+    refuses zero before connect); CV2 verifies only that they are part of `PoolKey`.
   * No h2 idle TTL, eviction, or background reconnect exists by design; CV1 observes idle
     retention and no background reconnect with peer accept counts.
   * Client has no `openExchange` method; CV8 uses `Client.run` and `Client.openStream` for the
@@ -5117,16 +5121,22 @@ def runCV8 : IO Bool := do
           url := { scheme := "http", host := "127.0.0.1", port := some 80, path := "/" } }
         let mkPlanCfg (pref : Http.Protocol.Preference) : TransportLeanin.Config :=
           { protocol := pref }
+        let http2TlsPlan : Http.Protocol.Plan :=
+          { selected := .http2, security := .tls, alpn := #["h2"] }
+        let negotiateTlsPlan : Http.Protocol.Plan :=
+          { selected := .http2, security := .tls, alpn := #["h2", "http/1.1"],
+            fallback := some .http1 }
         let planChecks : List String :=
           (match TransportLeanin.Negotiation.plan (mkPlanCfg .negotiate) httpsReq with
            | .ok plan =>
-               (if plan.selected == .http1 && plan.security == .tls && plan.alpn == #["http/1.1"] then []
+               (if plan == negotiateTlsPlan then []
                 else [s!"CV8 https negotiate plan unexpected: {reprStr plan}"])
            | .error r => [s!"CV8 https negotiate refused: {reprStr r}"])
           ++ (match TransportLeanin.Negotiation.plan (mkPlanCfg .http2) httpsReq with
-              | .error (.unsupported .http2 .tls) => []
-              | .error r => [s!"CV8 https http2 expected unsupported http2 tls, got {reprStr r}"]
-              | .ok plan => [s!"CV8 https http2 unexpectedly planned {reprStr plan}"])
+              | .ok plan =>
+                  (if plan == http2TlsPlan then []
+                   else [s!"CV8 https http2 plan unexpected: {reprStr plan}"])
+              | .error r => [s!"CV8 https http2 refused: {reprStr r}"])
           ++ (match TransportLeanin.Negotiation.plan (mkPlanCfg .negotiate) httpReq with
               | .ok plan =>
                   if plan.selected == .http2 && plan.security == .cleartext
@@ -5169,9 +5179,12 @@ def runCV8 : IO Bool := do
         let cfgHttp3 ← mkSA .http3 (httpUrl portDual)
         let cfgNeg ← makeStandaloneConfigFor "http" portDual (.negotiate)
         let cfgH1 ← makeStandaloneConfigFor "http" portDual (.http1)
+        let emptyResolver : LeanIn.Net.Resolver :=
+          { resolve := fun _ _ =>
+              ⟨fun k ctx => k (.ok (#[] : Array LeanIn.Net.Resolved)) ctx⟩ }
         let cfgClientH2 := { makeClientConfig (.http2) (pendingLimit := 16) with
           connection := { (makeClientConfig (.http2) (pendingLimit := 16)).connection with
-            protocol := .http2 } }
+            protocol := .http2, resolver := emptyResolver } }
         let cfgClientH3 := { makeClientConfig (.http3) (pendingLimit := 16) with
           connection := { (makeClientConfig (.http3) (pendingLimit := 16)).connection with
             protocol := .http3 } }
@@ -5191,22 +5204,46 @@ def runCV8 : IO Bool := do
               let accepts0 ← LeanIn.Task.Async.ofIO (peerDual.acceptsCount)
               let _ ← noteFailures failRef
                 (if accepts0 == 0 then [] else [s!"CV8 construction opened {accepts0} sockets"])
-              -- Standalone refusals before socket.
+              -- Standalone construction is socketless for https .http2 and http3 refusal stays typed.
               let sRefH2 ← TransportLeanin.Client.Standalone.new e cfgHttp2Tls controls
-              let _ ← noteFailures failRef (expectProtocolRefusedError "CV8 standalone https http2" sRefH2)
+              let _ ← noteFailures failRef
+                (match sRefH2 with
+                 | .error err => [s!"CV8 standalone https http2 failed construction: {reprStr err}"]
+                 | .ok _ => [])
+              match sRefH2 with
+              | .ok standalone => do
+                  let closeOut ← TransportLeanin.Client.Standalone.close standalone
+                  let _ ← noteFailures failRef
+                    (match closeOut with
+                     | .ok none => []
+                     | .ok (some err) => [s!"CV8 standalone https http2 close returned {reprStr err}"]
+                     | .error err => [s!"CV8 standalone https http2 close failed: {reprStr err}"])
+              | .error _ => pure ()
               let sRefH3 ← TransportLeanin.Client.Standalone.new e cfgHttp3 controls
               let _ ← noteFailures failRef (expectProtocolRefusedError "CV8 standalone http3" sRefH3)
-              -- Client refusals before socket on first run/openStream.
+              -- Client https .http2 now reaches connection setup instead of refusing the plan:
+              -- the empty resolver refuses before any socket with typed connectionLost.
+              let isHttpsH2ConnectionLost (failure :
+                  Http.Session.Failure TransportLeanin.Client.Error) : Bool :=
+                match failure with
+                | .transport (.connectionLost _) => true
+                | _ => false
+              let isHttpsH2StreamConnectionLost (failure :
+                  Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) : Bool :=
+                match failure with
+                | .stream (.transport (.connectionLost _)) => true
+                | _ => false
               let cH2Run ← TransportLeanin.Client.Client.run clientH2
                 { method := .get, url := httpsUrl portDual }
               let _ ← noteFailures failRef
-                (expectRunFailure "CV8 client https http2 run" isProtocolRefusedTransportFailure
-                  "Failure.transport (.protocolRefused _)" cH2Run)
+                (expectRunFailure "CV8 client https http2 run" isHttpsH2ConnectionLost
+                  "Failure.transport (.connectionLost _)" cH2Run)
               let cH2Open ← TransportLeanin.Client.Client.openStream clientH2
                 { method := .get, url := httpsUrl portDual } .awaitOnly
               let _ ← noteFailures failRef
-                (expectStreamFailure "CV8 client https http2 openStream" isProtocolRefusedStreamFailure
-                  ".stream (.transport (.protocolRefused _))" cH2Open)
+                (expectStreamFailure "CV8 client https http2 openStream"
+                  isHttpsH2StreamConnectionLost
+                  ".stream (.transport (.connectionLost _))" cH2Open)
               let cH3Run ← TransportLeanin.Client.Client.run clientH3
                 { method := .get, url := httpUrl portDual }
               let _ ← noteFailures failRef
@@ -6388,7 +6425,7 @@ def runCV11 : IO Bool := do
             else if cancelSynthetic && deadlineSynthetic then do
               -- Observed synthetic-head shapes match the documented limitation; report GAP, never PASS.
               let gapDetail :=
-                s!"h1 cancel/deadline terminal await returns synthetic head response (cancel={cancelDesc}, deadline={deadlineDesc}, known h1 stream-policy limitation); h2 maxBodyBytes typed outcome observed at await ({bigDesc}, known HTTP/2 body-bound limitation: enforced after await); H2 config limits/recvChunkSize application is an inspection limitation (known HTTP/2 config limitation); idle retention/no background reconnect verified in CV1"
+                s!"h1 cancel/deadline terminal await returns synthetic head response (cancel={cancelDesc}, deadline={deadlineDesc}, known h1 stream-policy limitation); h2 maxBodyBytes typed outcome observed at await ({bigDesc}, known HTTP/2 body-bound limitation: enforced after await); H2 ConnectionConfig `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are inspection limitations (known HTTP/2 config limitations; the verified-TLS HTTP/2 route applies `recvChunkSize` as its TLS plaintext read bound and refuses zero before connect); idle retention/no background reconnect verified in CV1"
               IO.println s!"GAP CV11: {gapDetail}"
               (← IO.getStdout).flush
               pure true
