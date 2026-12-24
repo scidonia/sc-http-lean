@@ -27,7 +27,10 @@ This wave picks up the six open `next` issues after v0.27.0:
   directories, benchmark scripts, and reader documentation are advisory-overlap: edits are
   independent, merged as textual glue, and re-gated. `N236` and `N237` split TLS/protocol work from
   H1 stream-retention work but both may touch `Client` configuration/facade and package checks;
-  these are advisory-overlap and re-gated after merge.
+  these are advisory-overlap and re-gated after merge. N236 additionally owns
+  `Client/Backend.lean` and `Client/H2Connection.lean` to pass endpoint TLS/ALPN settings into the
+  H2 backend and wrap the pinned socket handshake/send/recv with `sc_tls`; N211 and N237 are merged,
+  so no active item shares those two paths.
 - **H1 remains the production HTTPS blob route.** `N237` delivers non-retaining H1 streaming for
   multi-worker `Client`/`OriginPool`; `N236` adds TLS H2 multiplexing as an independently
   benchmarked route. `N236` follows `N237` because the shared client configuration/facade and
@@ -56,6 +59,59 @@ This wave picks up the six open `next` issues after v0.27.0:
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "N236 must edit Client/Backend.lean and Client/H2Connection.lean to pass endpoint TLS/ALPN settings into the H2 backend and wrap the pinned socket send/recv/handshake with sc_tls; N211 and N237 are merged, so no active item owns those paths",
+      "changes": [
+        {
+          "item": "N236",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Negotiation.lean",
+            "packages/transport-leanin/TransportLeanin/Client/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Client/Facade.lean",
+            "packages/transport-leanin/check/TlsH2ClientContract.lean",
+            "packages/transport-leanin/check/TlsH2Peer.c",
+            "packages/transport-leanin/lakefile.lean",
+            "bench/scripts",
+            "bench/contracts/performance-doc-shape.sh",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Negotiation.lean",
+            "packages/transport-leanin/TransportLeanin/Client/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Client/Facade.lean",
+            "packages/transport-leanin/TransportLeanin/Client/Backend.lean",
+            "packages/transport-leanin/TransportLeanin/Client/H2Connection.lean",
+            "packages/transport-leanin/check/TlsH2ClientContract.lean",
+            "packages/transport-leanin/check/TlsH2Peer.c",
+            "packages/transport-leanin/lakefile.lean",
+            "bench/scripts",
+            "bench/contracts/performance-doc-shape.sh",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/PERFORMANCE.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/v028-next",
   "base": "554ac34037c550d48f80c7bdd0ed18c1717562ed",
   "merge": "merge",
@@ -190,10 +246,12 @@ This wave picks up the six open `next` issues after v0.27.0:
         "packages/transport-leanin/TransportLeanin/Negotiation.lean",
         "packages/transport-leanin/TransportLeanin/Client/Config.lean",
         "packages/transport-leanin/TransportLeanin/Client/Facade.lean",
+        "packages/transport-leanin/TransportLeanin/Client/Backend.lean",
+        "packages/transport-leanin/TransportLeanin/Client/H2Connection.lean",
         "packages/transport-leanin/check/TlsH2ClientContract.lean",
         "packages/transport-leanin/check/TlsH2Peer.c",
         "packages/transport-leanin/lakefile.lean",
-        "bench/scripts/",
+        "bench/scripts",
         "bench/contracts/performance-doc-shape.sh",
         "packages/transport-leanin/README.md",
         "README.md",
@@ -248,5 +306,4 @@ This wave picks up the six open `next` issues after v0.27.0:
     }
   ]
 }
-
 ```
