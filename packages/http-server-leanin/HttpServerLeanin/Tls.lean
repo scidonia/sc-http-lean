@@ -760,6 +760,24 @@ def sendAll (io : ConnectionIo) (chunks : Array ByteArray) :
           rememberFailure pump failure
           pure (.failed failure)
 
+/-- Internal: write an upgrade handover response head. A raw connection keeps the existing
+`PinnedConn.send` call and its exact error; a TLS connection writes the head through its session
+and records a typed failure for the route to report. -/
+def sendHandoverHead (io : ConnectionIo) (data : ByteArray) :
+    LeanIn.Runtime.Pinned Unit := do
+  match toImpl io with
+  | .raw pc => LeanIn.Runtime.PinnedConn.send pc data
+  | .rawInline pc _ => LeanIn.Runtime.PinnedConn.send pc data
+  | .tls pump =>
+      match ← writePlaintext pump data 0 with
+      | .ok () => pure ()
+      | .error failure =>
+          rememberFailure pump failure
+          match failure with
+          | .tls failure => throw (.userError s!"server TLS write failed: {reprStr failure}")
+          | .transport error =>
+              throw (.userError s!"server TLS transport send failed: {netErrorText error}")
+
 /-- Internal: shut down the connection's write half on the owner lane. A raw connection delegates
 to `PinnedConn.shutdown`; a TLS connection runs the session's write-half shutdown and drains the
 queued `close_notify` before returning. -/

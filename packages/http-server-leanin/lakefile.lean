@@ -448,3 +448,18 @@ lean_exe «http-server-leanin-server-tls-h2-contract» where
   root := `ServerTlsH2Contract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The WebSocket upgrade and unified ALPN server TLS route check: drives the public
+`HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreamingUpgrade` and
+`HttpServerLeanin.serveTlsCarrierGroupPinned` routes with an independent OpenSSL client peer built
+from `check/contracts/server-tls-ws-peer.c`, covering WSS handshake and frame echo over TLS, clean
+close and truncation isolation, raw plaintext injection and ciphertext wire observation, refused
+handover isolation, ALPN selection and pre-bind refusals, unified listener branch mapping, shared
+context concurrency, repeated connections with explicit free, and cleartext raw upgrade and h2c
+route controls. It generates its certificate, key, and CA material at run time with the local
+`openssl` CLI under a private temporary directory and removes it on exit. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-server-tls-upgrade-contract» where
+  root := `ServerTlsUpgradeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

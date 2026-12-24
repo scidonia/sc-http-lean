@@ -3600,6 +3600,23 @@ private def progressAllSinkAsync (pc : LeanIn.Runtime.PinnedConn)
   let runtimes ← h2SinkIO connection.sinkStreamsRef.get
   progressAllSinkFrom pc connection runtimes 0 state
 
+/-- Spawn a child on this connection's owner lane and wait until its first step has started
+there before returning. A spawned child's first step is enqueued on the worker's local queue, so
+spawning a second child before the first starts would displace the first into the worker's
+work-stealing ring; another carrier could then take and fire that step under its own worker
+identity, where the owner-lane check refuses it and the child never runs. Waiting for each child
+to start keeps every child's first step in the non-stealable LIFO slot, and once started its later
+resumptions return through the owner's pinned lane. -/
+private def spawnStarted {α : Type} (body : LeanIn.Runtime.Pinned α) :
+    LeanIn.Runtime.Pinned (LeanIn.Runtime.PinnedTask α) := do
+  let started : LeanIn.Task.Slot Unit ← LeanIn.Runtime.Pinned.liftIO LeanIn.Task.Slot.new
+  let task ← LeanIn.Runtime.Pinned.spawn
+    (show LeanIn.Runtime.Pinned α from do
+      let _ ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Task.Slot.complete started ())
+      body)
+  let _ ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await started)
+  pure task
+
 /-- Create the connection's bounded targeted event handoff ring (`LaneHandoff.Mpsc`) on first
 off-owner need and spawn its owner-lane reader child. A connection whose inline handlers and
 responses complete on the owner lane never creates a ring or reader child. The ring carries
@@ -3626,7 +3643,7 @@ private def ensureInlineEventsPinned (pc : LeanIn.Runtime.PinnedConn)
       LeanIn.Runtime.PinnedConn.liftIO do
         let current ← LeanIn.Runtime.OwnerLaneCell.get cell
         LeanIn.Runtime.OwnerLaneCell.set cell { current with eventsRing := some ring }
-      let _ ← LeanIn.Runtime.Pinned.spawn (inlineReaderLoopPinned pc connection ring)
+      let _ ← spawnStarted (inlineReaderLoopPinned pc connection ring)
       pure ring
 
 /-- Save or clear one inline stream's owner-lane response pump state. -/
@@ -5625,6 +5642,39 @@ private def serveConnectionWithHandlers {cap : Nat} {Context : Type}
   | .ok () => pure ()
   | .error error => throw error
 
+/-- Serve one already-handshaken HTTP/2-over-TLS connection's inline protocol core on its owner
+lane: run the shared H2 connection runtime over the TLS seam, send the write-half shutdown on
+normal completion, and return the typed seam failure for the caller to report. -/
+private def serveEstablishedTlsH2 {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (context : Context)
+    (handler : H2TrailerStreamingHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options)
+    (pc : LeanIn.Runtime.PinnedConn)
+    (hooks : LeanIn.Runtime.Hooks)
+    (stage? : Option StageConnection)
+    (io : ConnectionIo)
+    (clock : LeanIn.Runtime.Clock)
+    (readControls : LeanIn.Runtime.PinnedRecvControls) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Option ServerTlsFailure)) := do
+  match ← serveConnectionRuntime executor pool context (some handler) none onFailure
+      options false pc hooks stage? io clock readControls with
+  | .ok () =>
+      match ← ConnectionIo.shutdown io with
+      | .ok () => pure (.ok (← ConnectionIo.takeFailure? io))
+      | .error failure =>
+          let recorded? ← ConnectionIo.takeFailure? io
+          pure (.ok (some (recorded?.getD
+            (match failure with
+              | .transport error => .transport error
+              | .tls failure => failure))))
+  | .error error =>
+      let recorded? ← ConnectionIo.takeFailure? io
+      match recorded? with
+      | some failure => pure (.ok (some failure))
+      | none => pure (.error error)
+
 /-- Serve one accepted HTTP/2-over-TLS connection on its owner lane: create the per-connection
 server session through the byte seam, run the handshake under `handshakeDeadline?` and the route's
 read controls, require the selected ALPN protocol to be `h2`, run the same inline H2 protocol core
@@ -5674,22 +5724,8 @@ private def serveTlsConnection {cap : Nat} {Context : Type}
               if selected != some "h2" then
                 pure (.ok (some (.unsupportedAlpn selected)))
               else
-                match ← serveConnectionRuntime executor pool context (some handler) none onFailure
-                    options false pc hooks stage? io clock readControls with
-                | .ok () =>
-                    match ← ConnectionIo.shutdown io with
-                    | .ok () => pure (.ok (← ConnectionIo.takeFailure? io))
-                    | .error failure =>
-                        let recorded? ← ConnectionIo.takeFailure? io
-                        pure (.ok (some (recorded?.getD
-                          (match failure with
-                            | .transport error => .transport error
-                            | .tls failure => failure))))
-                | .error error =>
-                    let recorded? ← ConnectionIo.takeFailure? io
-                    match recorded? with
-                    | some failure => pure (.ok (some failure))
-                    | none => pure (.error error)
+                serveEstablishedTlsH2 executor pool context handler onFailure options pc hooks
+                  stage? io clock readControls
         catch error =>
           pure (.error error)
       ConnectionIo.free io
@@ -6083,6 +6119,156 @@ def serveTlsH2CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
             (fun pool pc =>
               H2Internal.serveTlsConnectionWithHandler executor pool handlerContext
                 (adaptH2StreamingHandler handler) onFailure onTlsFailure tlsContext routeOptions
+                instrument pc)
+        catch error =>
+          H2Internal.StageInstrument.dump instrument
+          throw error
+      H2Internal.StageInstrument.dump instrument
+      pure (.ok result)
+
+/-- Serve one accepted connection of the unified TLS listener on its owner lane: create the
+per-connection `Tls.Server.Session` through the byte seam, run the handshake under the context's
+deadline and the route's controls, map the selected ALPN protocol to its branch — `h2` runs the
+inline H2 core, `http/1.1` or no protocol under `.allowNone` runs the upgrade-capable H1 core —
+report any other selection as `.unsupportedAlpn`, free the session on every path, and report one
+typed failure once through `onTlsFailure`. A failure stays connection-local, so sibling
+connections and accept serving continue. -/
+private def serveTlsUnifiedConnection {cap : Nat} {H1Context H2Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (h1Context : H1Context) (h2Context : H2Context)
+    (h1Handler : PinnedStreamingUpgradeHandler H1Context (UpgradeChannel cap))
+    (onRefusal : HandoverRefusal → IO Unit)
+    (h2Handler : H2StreamingHandler H2Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions)
+    (requestLimits : RequestLimits)
+    (tlsContext : ServerTlsContext)
+    (onTlsFailure : ServerTlsFailure → IO Unit)
+    (routeReadControls : ReadControls)
+    (instrument? : Option H2Internal.StageInstrument)
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  let hooks ← LeanIn.Runtime.PinnedConn.liftIO LeanIn.Runtime.Hooks.new
+  let clock := routeReadControls.clock?.getD (LeanIn.Runtime.Clock.live hooks)
+  let readControls : LeanIn.Runtime.PinnedRecvControls :=
+    { size := 65536
+      deadline := routeReadControls.readDeadline?
+      stop := routeReadControls.stop? }
+  let h2RouteOptions : H2Options :=
+    { serverSettings := options.serverSettings, dispatch := .inline,
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
+  let serveH1 : ConnectionIo → LeanIn.Runtime.Pinned (Option ServerTlsFailure) :=
+    fun io => TlsInternal.serveTlsH1UpgradeSelected pool clock readControls requestLimits
+      h1Context h1Handler onRefusal io
+  match ← ConnectionIo.acceptTls tlsContext pc clock readControls with
+  | .error failure =>
+      LeanIn.Runtime.PinnedConn.liftIO (onTlsFailure failure)
+  | .ok io =>
+      let outcome : Except IO.Error (Option ServerTlsFailure) ←
+        try
+          match ← ConnectionIo.handshake io clock readControls
+              (ServerTlsContext.handshakeDeadline? tlsContext) with
+          | .error failure => pure (.ok (some failure))
+          | .ok () =>
+              let selected ← ConnectionIo.selectedAlpn io
+              match selected with
+              | some "h2" =>
+                  let (h2Hooks, h2Stage?) ← LeanIn.Runtime.PinnedConn.liftIO do
+                    let hooks ← LeanIn.Runtime.Hooks.new
+                    match instrument? with
+                    | none => pure (hooks, (none : Option H2Internal.StageConnection))
+                    | some instrument =>
+                        let stage ← instrument.beginConnection
+                        pure (hooks, some stage)
+                  let h2Clock := options.readControls.clock?.getD
+                    (LeanIn.Runtime.Clock.live h2Hooks)
+                  let h2ReadControls : LeanIn.Runtime.PinnedRecvControls :=
+                    { size := 65536
+                      deadline := options.readControls.readDeadline?
+                      stop := options.readControls.stop? }
+                  let result ←
+                    try
+                      H2Internal.serveEstablishedTlsH2 executor pool h2Context
+                        (adaptH2StreamingHandler h2Handler) onFailure h2RouteOptions pc h2Hooks
+                        h2Stage? io h2Clock h2ReadControls
+                    catch error => do
+                      match h2Stage? with
+                      | some stage =>
+                          LeanIn.Runtime.PinnedConn.liftIO
+                            (LeanIn.Runtime.OwnerLaneCell.destroy stage.readNs)
+                      | none => pure ()
+                      throw error
+                  match h2Stage? with
+                  | some stage =>
+                      LeanIn.Runtime.PinnedConn.liftIO
+                        (LeanIn.Runtime.OwnerLaneCell.destroy stage.readNs)
+                  | none => pure ()
+                  pure result
+              | some "http/1.1" => pure (.ok (← serveH1 io))
+              | none =>
+                  if ServerTlsContext.alpnPolicy tlsContext == .allowNone then
+                    pure (.ok (← serveH1 io))
+                  else
+                    pure (.ok (some (.unsupportedAlpn none)))
+              | some other =>
+                  pure (.ok (some (.unsupportedAlpn (some other))))
+        catch error =>
+          pure (.error error)
+      ConnectionIo.free io
+      match outcome with
+      | .ok none => pure ()
+      | .ok (some failure) =>
+          LeanIn.Runtime.PinnedConn.liftIO (onTlsFailure failure)
+      | .error error => throw error
+
+/-- Serve HTTP/1 with upgrade handover and HTTP/2 over one shared server-side TLS context on
+LeanIn's pinned group-carrier route, choosing the branch by the handshake's selected ALPN
+protocol. Before any bind the route refuses a released context and a configured ALPN list that is
+empty or contains an entry outside `["h2", "http/1.1"]` with `.refused .setup none`, without
+mutating the context. Each accepted connection creates its own `Tls.Server.Session` on that
+connection's owner lane and runs the handshake under `handshakeDeadline?` and `readControls`; a
+selected `h2` runs the inline HTTP/2 protocol core with `h2Handler` and `onFailure` (using
+`options` including its `readControls`), a selected `http/1.1` or no protocol under `.allowNone`
+runs the upgrade-capable HTTP/1 core with `h1Handler`, `onRefusal` and `requestLimits`, and any
+other selection reports `ServerTlsFailure.unsupportedAlpn` and closes only that connection.
+Normal completion sends the TLS write-half shutdown and drains `close_notify`; every
+handshake, ALPN, read, write and transport failure is reported once through the required
+`onTlsFailure`, frees the session, and leaves the route and its siblings serving. `h1Context`
+and `h2Context` are the caller's own values for the two handlers; the route takes no
+`ServerContext`. -/
+def serveTlsCarrierGroupPinned {cap : Nat} {H1Context : Type} {H2Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (h1Context : H1Context) (h2Context : H2Context)
+    (p : Nat) (address : Std.Net.SocketAddress)
+    (tlsContext : ServerTlsContext)
+    (onTlsFailure : ServerTlsFailure → IO Unit)
+    (h1Handler : PinnedStreamingUpgradeHandler H1Context (UpgradeChannel cap))
+    (onRefusal : HandoverRefusal → IO Unit)
+    (h2Handler : H2StreamingHandler H2Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (Except Tls.Server.Error (LeanIn.Runtime.Carriers cap × Except IO.Error Unit)) := do
+  if ← ServerTlsContext.isReleased tlsContext then
+    pure (.error (.refused .setup none))
+  else
+    let alpn := ServerTlsContext.alpn tlsContext
+    let compatible :=
+      !alpn.isEmpty && alpn.all (fun entry => entry == "h2" || entry == "http/1.1")
+    if !compatible then
+      pure (.error (.refused .setup none))
+    else do
+      let instrument ← H2Internal.StageInstrument.start
+      let result ←
+        try
+          serveH2GroupCarriersPinned executor p address count? forceHandoff announce
+            (fun pool pc =>
+              serveTlsUnifiedConnection executor pool h1Context h2Context h1Handler onRefusal
+                h2Handler onFailure options requestLimits tlsContext onTlsFailure readControls
                 instrument pc)
         catch error =>
           H2Internal.StageInstrument.dump instrument
