@@ -161,6 +161,15 @@
 # 13-row h2bench table with row-local unit and construction cells, throughput/RSS/CPU
 # observations, limits and cadence, section-scoped process-vocabulary/local-path/escape guards,
 # and clean/dirty self-controls; it asserts no measured values.
+# It also carries the Recorded adaptive ALPN HTTPS client benchmark (LeanIn v0.34.0)
+# section ordered after the TLS benchmark section and before the non-retaining HTTP/2
+# section, with its introductory scope paragraph, construction (host/toolchain/load,
+# run-time certificates, peer modes, four adaptive `.negotiate` arms, workload, warmup and
+# measured round), exact command, script/driver/peer sha256 provenance and the unchanged-peer
+# cross-section relation, 4-row table with row-local unit/construction cells,
+# throughput/connections observations, limits and cadence, no-measured-assertion wording,
+# section-scoped process-vocabulary/local-path/escape guards, and clean/dirty self-controls;
+# it asserts no measured values.
 # Run from the repository root.
 set -u
 
@@ -14051,6 +14060,281 @@ if ! h2nr_check_guards "$doc"; then
 fi
 if [ "$h2nr_group_fail" -eq 0 ]; then
   printf 'PASS section-h2nr: HTTP/2 non-retaining benchmark heading, opening pointer, construction/host/command/provenance/limits/cadence facts, 13-row h2bench table with row-local unit/construction cells, h2bmeta keys, and section guards present\n'
+fi
+
+# --- Recorded adaptive ALPN HTTPS client benchmark section ---
+ad_h='## Recorded adaptive ALPN HTTPS client benchmark (LeanIn v0.34.0)'
+ad_table_header='| arm | route | protocol | workload | concurrency | workers | connections | requests | completed | failed | wall_s (s) | req_per_s | req/s unit and construction | p50_us (us) | p99_us (us) | latency unit and construction | client_cpu_s (s) | execution |'
+ad_section() {
+  awk -v h="$ad_h" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+ad_section_flat() {
+  ad_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+ad_line_of() {
+  awk -v h="$1" '$0 == h {print NR; exit}' "$2"
+}
+ad_required_facts() {
+  cat <<'AD_FACTS'
+intro@@@This section records a workstation loopback run of the adaptive `.negotiate` HTTPS route through the public `TransportLeanin.Client`: one verified TLS handshake offers ALPN `["h2", "http/1.1"]` and the loopback peer selects `h2` or `http/1.1` according to its mode, so the adaptive H2-selected rows and adaptive H1-selected rows run the same bodyless GET workload and concurrency with the same driver and peer.
+diagnostics@@@The rows are workstation development-loop diagnostics, not canonical reference-instance figures; raw `tlsmeta` and `tlsbench` rows stay external and untracked.
+construction-script@@@Construction: the run used `bench/scripts/run-client-adaptive-alpn-bench.sh` with `bench/scripts/client-adaptive-alpn-driver.lean` and the unchanged loopback peer `bench/scripts/tls-client-peer.c` from the repository root in one dev-shell invocation
+timestamp@@@2026-12-24T18:57:09Z
+git-head@@@at git head `1c363174e7694d98b6b7dabdd218147fd17aa76f`
+pins@@@LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`
+host@@@on host `guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`)
+load@@@`/proc/loadavg` first field `10.08` before and `9.98` after the measured rows
+certs@@@The loopback CA and `DNS:localhost` leaf certificate were generated at run time with `openssl` in a temporary directory outside the repository (no certificate is written into the repository)
+endpoints@@@requests used `https://localhost:<port>` with that CA trusted through `caFile` and the peer bound `127.0.0.1:<port>`
+peer-modes@@@The peer `bench/scripts/tls-client-peer.c` selects ALPN `h2` from the offered list in `h2` mode and answers each HTTP/2 HEADERS with a bodyless 200 response, or selects ALPN `http/1.1` in `http1` mode and answers keep-alive requests with `HTTP/1.1 200 OK`.
+arms-common@@@Each arm ran one worker, one `Client`, one shared owner worker lane, protocol `.negotiate`, `maxConnections := concurrency`, bodyless GET `/bench` requests, `warmup=1` discard pass and one measured round (`--requests 1000 --rounds 1 --warmup 1`) against a fresh peer
+h2-arms@@@`adaptive-h2-tls-c1` and `adaptive-h2-tls-c8` use the peer `h2` mode at concurrency 1 and 8 and the driver expects response version major 2
+h1-arms@@@`adaptive-h1-tls-c1` and `adaptive-h1-tls-c8` use the peer `http1` mode at concurrency 1 and 8 and the driver expects response version major 1.
+completed@@@Every row completed with `failed=0` and `execution=interpreted`
+connections-def@@@`connections` is the peer-observed accept count during the measured pass, and `p50_us`/`p99_us` are nearest-rank percentiles over per-request durations from just before `Client.run` until it returned.
+command@@@nix develop "path:$PWD" -c bash bench/scripts/run-client-adaptive-alpn-bench.sh --requests 1000 --rounds 1 --warmup 1 --out <external raw output directory>/adaptive-alpn-final
+script-provenance@@@script `bench/scripts/run-client-adaptive-alpn-bench.sh` sha256 `f22bbef8262caf1390dafa546ede01166ed2d74a3f0fd574314973d5221f8172`
+driver-provenance@@@driver template `bench/scripts/client-adaptive-alpn-driver.lean` sha256 `3046b09f66b6c5f0f05bfc86014876753dfbeda10570948fa91af212c4b39387`
+peer-provenance@@@loopback peer `bench/scripts/tls-client-peer.c` sha256 `734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83` (unchanged from the explicit HTTPS/TLS benchmark section)
+provenance-scope@@@The cited git head names the implementation source state the rows exercise; the harness script, driver template and loopback peer are the bytes under `bench/scripts` identified by the sha256 values above.
+raw-files@@@Raw outputs were one `round1-<arm>.{row,err,peer.out,peer.err}` file set per arm beside the metadata file.
+shape-no-measured@@@The shape contract `bench/contracts/performance-doc-shape.sh` checks this section's structure, commands and provenance only and asserts no measured values.
+table-intro@@@Recorded rows (each cell records the row-local unit and construction):
+observed-throughput@@@Throughput and connections:
+observed-limits@@@Limits and cadence:
+no-threshold@@@no thresholds asserted
+limit-sample@@@these are same-host loopback workstation development-loop diagnostic rows with one measured round per arm, an interpreted Lean driver (`execution=interpreted`), run-time generated loopback certificates, host load around 10 during the run, and no thresholds asserted
+not-reference@@@they are not a reference-instance baseline and measured values are recorded, never asserted.
+scope-limits@@@it does not measure no-ALPN selection, certificate/hostname refusal, unoffered ALPN refusal, post-selection no-fallback behavior, explicit `.http1`/`.http2` routes, one-shot `openStream`/`openExchange`, streaming bodies or server workloads, which are covered by the contract rows and the other recorded benchmark sections.
+cadence@@@Re-measure this section when the adaptive client TLS/ALPN selection path, LeanIn or sc_tls pin, or the benchmark peer/driver changes.
+AD_FACTS
+}
+ad_check_heading() {
+  local path="$1" count line tc_line h2nr_line
+  count="$(grep -cxF -- "$ad_h" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-ad: adaptive benchmark section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  line="$(ad_line_of "$ad_h" "$path")"
+  tc_line="$(ad_line_of "$tc_h" "$path")"
+  h2nr_line="$(ad_line_of "$h2nr_h" "$path")"
+  if [ -z "$line" ] || [ -z "$tc_line" ] || [ -z "$h2nr_line" ] ||
+    [ "$line" -le "$tc_line" ] || [ "$line" -ge "$h2nr_line" ]; then
+    printf 'FAIL headings-ad: adaptive benchmark section not ordered after the TLS section and before the non-retaining HTTP/2 section\n' >&2
+    return 1
+  fi
+  return 0
+}
+ad_check_facts() {
+  local path="$1" flat line needle label bad=0
+  flat="$(ad_section_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-ad: adaptive benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL facts-ad: missing %s (%s)\n' "$label" "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(ad_required_facts)"
+  return "$bad"
+}
+ad_flat_peer_sha() {
+  local flat="$1"
+  printf '%s\n' "$flat" |
+    grep -oE 'loopback peer `bench/scripts/tls-client-peer\.c` sha256 `[0-9a-f]{64}`' |
+    head -n 1 | grep -oE '[0-9a-f]{64}'
+}
+ad_check_peer_unchanged() {
+  local path="$1" tc_sha ad_sha
+  local expected='734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83'
+  tc_sha="$(ad_flat_peer_sha "$(tc_section_flat "$path")")"
+  ad_sha="$(ad_flat_peer_sha "$(ad_section_flat "$path")")"
+  if [ "$tc_sha" != "$expected" ] || [ "$ad_sha" != "$expected" ] || [ "$ad_sha" != "$tc_sha" ]; then
+    printf 'FAIL provenance-ad: unchanged loopback peer sha256 not bound across TLS and adaptive sections (tls=%s adaptive=%s)\n' "${tc_sha:-missing}" "${ad_sha:-missing}" >&2
+    return 1
+  fi
+  return 0
+}
+ad_row_specs() {
+  cat <<'AD_ROWS'
+adaptive-h2-tls-c1 adaptive-h2-tls negotiate bodyless 1 1 1000
+adaptive-h2-tls-c8 adaptive-h2-tls negotiate bodyless 8 1 1000
+adaptive-h1-tls-c1 adaptive-h1-tls negotiate bodyless 1 1 1000
+adaptive-h1-tls-c8 adaptive-h1-tls negotiate bodyless 8 1 1000
+AD_ROWS
+}
+ad_check_table() {
+  local path="$1" counts data missing arms_missing arm route proto workload conc workers reqs pattern
+  if ! grep -qxF -- "$ad_table_header" "$path"; then
+    printf 'FAIL tables-ad: adaptive table header missing or altered\n' >&2
+    return 1
+  fi
+  counts="$(awk -v hdr="$ad_table_header" '
+    $0 == hdr {on=1; next}
+    on && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)+[[:space:]]*\|$/) next
+      data++
+      if ($0 !~ /req\/s; completed \/ wall_s, printed by driver/ ||
+          $0 !~ /us; nearest-rank ceil\(p\/100\*n\) over per-request Client\.run durations/) missing++
+      next
+    }
+    on {exit}
+    END {print data+0 " " missing+0}' "$path")"
+  data="${counts%% *}"
+  missing="${counts#* }"
+  if [ "$data" -ne 4 ]; then
+    printf 'FAIL tables-ad: adaptive table has %s data rows, expected 4\n' "$data" >&2
+    return 1
+  fi
+  if [ "$missing" -ne 0 ]; then
+    printf 'FAIL tables-ad: %s data rows lack a row-local unit/construction cell\n' "$missing" >&2
+    return 1
+  fi
+  arms_missing=0
+  while read -r arm route proto workload conc workers reqs; do
+    [ -z "$arm" ] && continue
+    pattern="^\| $arm \| $route \| $proto \| $workload \| $conc \| $workers \| [0-9]+ \| $reqs \| [0-9]+ \| [0-9]+ \| [0-9.]+ \| [0-9.]+ \| req/s; completed / wall_s, printed by driver \| [0-9.]+ \| [0-9.]+ \| us; nearest-rank ceil\(p/100\*n\) over per-request Client\.run durations \| [0-9.]+ \| interpreted \|$"
+    if ! ad_section "$path" | grep -qE "$pattern"; then
+      printf 'FAIL tables-ad: missing or malformed data row for arm %s\n' "$arm" >&2
+      arms_missing=1
+    fi
+  done <<<"$(ad_row_specs)"
+  return "$arms_missing"
+}
+ad_guard_process_vocab() {
+  ad_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+ad_guard_local_path() {
+  ad_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+ad_guard_escape() {
+  ad_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+ad_guard_measured_assertion() {
+  ad_section "$1" | grep -qiE '\b(asserts? (a |an )?measured|measured (value|values?) (are|is) asserted)\b'
+}
+ad_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(ad_section "$path")" ]; then
+    printf 'FAIL guards-ad: adaptive benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  if ad_guard_process_vocab "$path"; then
+    printf 'FAIL guards-ad: process or plan vocabulary in adaptive benchmark section\n' >&2
+    bad=1
+  fi
+  if ad_guard_local_path "$path"; then
+    printf 'FAIL guards-ad: machine-local, scratch, or /tmp path in adaptive benchmark section\n' >&2
+    bad=1
+  fi
+  if ad_guard_escape "$path"; then
+    printf 'FAIL guards-ad: escape artifact in adaptive benchmark section\n' >&2
+    bad=1
+  fi
+  if ad_guard_measured_assertion "$path"; then
+    printf 'FAIL guards-ad: declared measured assertion in adaptive benchmark section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+ad_tmp="$(mktemp -d)"
+ad_control_fail=0
+ad_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-ad: %s detector result unexpected\n' "$name" >&2
+    ad_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-ad: %s\n' "$name"
+}
+ad_clean="$ad_tmp/clean.md"
+cp -- "$doc" "$ad_clean"
+if grep -qF -- "$ad_h" "$ad_clean"; then
+  ad_control_check clean-heading ad_check_heading "$ad_clean" "$ad_clean" clean-pass
+  ad_control_check clean-facts ad_check_facts "$ad_clean" "$ad_clean" clean-pass
+  ad_control_check clean-peer-unchanged ad_check_peer_unchanged "$ad_clean" "$ad_clean" clean-pass
+  ad_control_check clean-table ad_check_table "$ad_clean" "$ad_clean" clean-pass
+  ad_control_check clean-guards ad_check_guards "$ad_clean" "$ad_clean" clean-pass
+  awk -v h="$ad_h" '$0 == h {next} {print}' "$ad_clean" >"$ad_tmp/dirty-missing-heading.md"
+  ad_control_check missing-heading ad_check_heading "$ad_tmp/dirty-missing-heading.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" -v tc="$tc_h" '$0 == h {next} {if ($0 == tc && !done) {print h; done=1} print}' \
+    "$ad_clean" >"$ad_tmp/dirty-before-tls.md"
+  ad_control_check wrong-order-before-tls ad_check_heading "$ad_tmp/dirty-before-tls.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" -v nr="$h2nr_h" '$0 == h {next} {print; if ($0 == nr && !done) {print h; done=1}}' \
+    "$ad_clean" >"$ad_tmp/dirty-after-h2nr.md"
+  ad_control_check wrong-order-after-h2nr ad_check_heading "$ad_tmp/dirty-after-h2nr.md" "$ad_clean" dirty-fail
+  nv_remove_literal '2026-12-24T18:57:09Z' "$ad_clean" "$ad_tmp/dirty-fact.md"
+  ad_control_check missing-fact ad_check_facts "$ad_tmp/dirty-fact.md" "$ad_clean" dirty-fail
+  nv_remove_literal 'f22bbef8262caf1390dafa546ede01166ed2d74a3f0fd574314973d5221f8172' "$ad_clean" "$ad_tmp/dirty-provenance.md"
+  ad_control_check missing-provenance ad_check_facts "$ad_tmp/dirty-provenance.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" -v old='734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83' \
+    -v new='1111111111111111111111111111111111111111111111111111111111111111' '
+    $0 == h {on=1}
+    on && /^## / && $0 != h {on=0}
+    on && index($0, old) { sub(old, new) }
+    {print}
+  ' "$ad_clean" >"$ad_tmp/dirty-peer-sha.md"
+  ad_control_check changed-peer-sha ad_check_peer_unchanged "$ad_tmp/dirty-peer-sha.md" "$ad_clean" dirty-fail
+  awk -v hdr="$ad_table_header" '
+    $0 == hdr { print; if ((getline sep) > 0) print sep; if ((getline row) > 0) next; next }
+    { print }
+  ' "$ad_clean" >"$ad_tmp/dirty-table-row.md"
+  ad_control_check missing-table-row ad_check_table "$ad_tmp/dirty-table-row.md" "$ad_clean" dirty-fail
+  nv_remove_literal 'req/s; completed / wall_s' "$ad_clean" "$ad_tmp/dirty-table-construction.md"
+  ad_control_check missing-row-construction ad_check_table "$ad_tmp/dirty-table-construction.md" "$ad_clean" dirty-fail
+  awk '/^\| adaptive-h1-tls-c8 \|/{sub(/^\| adaptive-h1-tls-c8 \|/,"| adaptive-h1-tls-cX |")} {print}' \
+    "$ad_clean" >"$ad_tmp/dirty-arm-name.md"
+  ad_control_check unexpected-arm-row ad_check_table "$ad_tmp/dirty-arm-name.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" '$0 == h {print; print "synthetic planner note"; next} {print}' "$ad_clean" >"$ad_tmp/dirty-vocab.md"
+  ad_control_check section-vocab ad_check_guards "$ad_tmp/dirty-vocab.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" '$0 == h {print; print "synthetic /tmp/example"; next} {print}' "$ad_clean" >"$ad_tmp/dirty-path.md"
+  ad_control_check section-local-path ad_check_guards "$ad_tmp/dirty-path.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$ad_clean" >"$ad_tmp/dirty-escape.md"
+  ad_control_check section-escape ad_check_guards "$ad_tmp/dirty-escape.md" "$ad_clean" dirty-fail
+  awk -v h="$ad_h" '$0 == h {print; print "the benchmark asserts measured values"; next} {print}' "$ad_clean" >"$ad_tmp/dirty-measured-assertion.md"
+  ad_control_check section-measured-assertion ad_check_guards "$ad_tmp/dirty-measured-assertion.md" "$ad_clean" dirty-fail
+fi
+if [ "$ad_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-ad: adaptive benchmark section detector controls failed\n' >&2
+  fail=1
+fi
+rm -rf -- "$ad_tmp"
+
+ad_group_fail=0
+if ! ad_check_heading "$doc"; then
+  fail=1
+  ad_group_fail=1
+fi
+if ! ad_check_facts "$doc"; then
+  fail=1
+  ad_group_fail=1
+fi
+if ! ad_check_peer_unchanged "$doc"; then
+  fail=1
+  ad_group_fail=1
+fi
+if ! ad_check_table "$doc"; then
+  fail=1
+  ad_group_fail=1
+fi
+if ! ad_check_guards "$doc"; then
+  fail=1
+  ad_group_fail=1
+fi
+if [ "$ad_group_fail" -eq 0 ]; then
+  printf 'PASS section-ad: adaptive ALPN benchmark heading, construction/host/command/provenance/limits/cadence facts, unchanged peer sha256 relation, 4-row table with row-local unit/construction cells, and section guards present\n'
 fi
 
 exit "$fail"
