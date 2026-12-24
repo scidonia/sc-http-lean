@@ -3746,10 +3746,17 @@ def runCF6 : IO Bool := do
       let httpsH2New ← TransportLeanin.Client.Standalone.new e cfgHttpsH2 controls
       let _ ← noteFailures failRef
         (match httpsH2New with
-         | .error err =>
-             if isProtocolRefusedError err then []
-             else [s!".http2 on https expected protocolRefused, got error {reprStr err}"]
-         | .ok _ => [".http2 on https unexpectedly constructed a standalone"])
+         | .ok standalone => []
+         | .error err => [s!".http2 on https failed construction: {reprStr err}"])
+      match httpsH2New with
+      | .ok standalone => do
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!".http2 on https close returned some error {reprStr err}"]
+             | .error err => [s!".http2 on https close failed: {reprStr err}"])
+      | .error _ => pure ()
       let http3New ← TransportLeanin.Client.Standalone.new e cfgHttp3 controls
       let _ ← noteFailures failRef
         (match http3New with

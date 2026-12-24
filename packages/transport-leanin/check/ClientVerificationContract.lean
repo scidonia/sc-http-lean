@@ -5117,16 +5117,22 @@ def runCV8 : IO Bool := do
           url := { scheme := "http", host := "127.0.0.1", port := some 80, path := "/" } }
         let mkPlanCfg (pref : Http.Protocol.Preference) : TransportLeanin.Config :=
           { protocol := pref }
+        let http2TlsPlan : Http.Protocol.Plan :=
+          { selected := .http2, security := .tls, alpn := #["h2"] }
+        let negotiateTlsPlan : Http.Protocol.Plan :=
+          { selected := .http2, security := .tls, alpn := #["h2", "http/1.1"],
+            fallback := some .http1 }
         let planChecks : List String :=
           (match TransportLeanin.Negotiation.plan (mkPlanCfg .negotiate) httpsReq with
            | .ok plan =>
-               (if plan.selected == .http1 && plan.security == .tls && plan.alpn == #["http/1.1"] then []
+               (if plan == negotiateTlsPlan then []
                 else [s!"CV8 https negotiate plan unexpected: {reprStr plan}"])
            | .error r => [s!"CV8 https negotiate refused: {reprStr r}"])
           ++ (match TransportLeanin.Negotiation.plan (mkPlanCfg .http2) httpsReq with
-              | .error (.unsupported .http2 .tls) => []
-              | .error r => [s!"CV8 https http2 expected unsupported http2 tls, got {reprStr r}"]
-              | .ok plan => [s!"CV8 https http2 unexpectedly planned {reprStr plan}"])
+              | .ok plan =>
+                  (if plan == http2TlsPlan then []
+                   else [s!"CV8 https http2 plan unexpected: {reprStr plan}"])
+              | .error r => [s!"CV8 https http2 refused: {reprStr r}"])
           ++ (match TransportLeanin.Negotiation.plan (mkPlanCfg .negotiate) httpReq with
               | .ok plan =>
                   if plan.selected == .http2 && plan.security == .cleartext
@@ -5169,9 +5175,12 @@ def runCV8 : IO Bool := do
         let cfgHttp3 ← mkSA .http3 (httpUrl portDual)
         let cfgNeg ← makeStandaloneConfigFor "http" portDual (.negotiate)
         let cfgH1 ← makeStandaloneConfigFor "http" portDual (.http1)
+        let emptyResolver : LeanIn.Net.Resolver :=
+          { resolve := fun _ _ =>
+              ⟨fun k ctx => k (.ok (#[] : Array LeanIn.Net.Resolved)) ctx⟩ }
         let cfgClientH2 := { makeClientConfig (.http2) (pendingLimit := 16) with
           connection := { (makeClientConfig (.http2) (pendingLimit := 16)).connection with
-            protocol := .http2 } }
+            protocol := .http2, resolver := emptyResolver } }
         let cfgClientH3 := { makeClientConfig (.http3) (pendingLimit := 16) with
           connection := { (makeClientConfig (.http3) (pendingLimit := 16)).connection with
             protocol := .http3 } }
@@ -5191,22 +5200,46 @@ def runCV8 : IO Bool := do
               let accepts0 ← LeanIn.Task.Async.ofIO (peerDual.acceptsCount)
               let _ ← noteFailures failRef
                 (if accepts0 == 0 then [] else [s!"CV8 construction opened {accepts0} sockets"])
-              -- Standalone refusals before socket.
+              -- Standalone construction is socketless for https .http2 and http3 refusal stays typed.
               let sRefH2 ← TransportLeanin.Client.Standalone.new e cfgHttp2Tls controls
-              let _ ← noteFailures failRef (expectProtocolRefusedError "CV8 standalone https http2" sRefH2)
+              let _ ← noteFailures failRef
+                (match sRefH2 with
+                 | .error err => [s!"CV8 standalone https http2 failed construction: {reprStr err}"]
+                 | .ok _ => [])
+              match sRefH2 with
+              | .ok standalone => do
+                  let closeOut ← TransportLeanin.Client.Standalone.close standalone
+                  let _ ← noteFailures failRef
+                    (match closeOut with
+                     | .ok none => []
+                     | .ok (some err) => [s!"CV8 standalone https http2 close returned {reprStr err}"]
+                     | .error err => [s!"CV8 standalone https http2 close failed: {reprStr err}"])
+              | .error _ => pure ()
               let sRefH3 ← TransportLeanin.Client.Standalone.new e cfgHttp3 controls
               let _ ← noteFailures failRef (expectProtocolRefusedError "CV8 standalone http3" sRefH3)
-              -- Client refusals before socket on first run/openStream.
+              -- Client https .http2 now reaches connection setup instead of refusing the plan:
+              -- the empty resolver refuses before any socket with typed connectionLost.
+              let isHttpsH2ConnectionLost (failure :
+                  Http.Session.Failure TransportLeanin.Client.Error) : Bool :=
+                match failure with
+                | .transport (.connectionLost _) => true
+                | _ => false
+              let isHttpsH2StreamConnectionLost (failure :
+                  Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) : Bool :=
+                match failure with
+                | .stream (.transport (.connectionLost _)) => true
+                | _ => false
               let cH2Run ← TransportLeanin.Client.Client.run clientH2
                 { method := .get, url := httpsUrl portDual }
               let _ ← noteFailures failRef
-                (expectRunFailure "CV8 client https http2 run" isProtocolRefusedTransportFailure
-                  "Failure.transport (.protocolRefused _)" cH2Run)
+                (expectRunFailure "CV8 client https http2 run" isHttpsH2ConnectionLost
+                  "Failure.transport (.connectionLost _)" cH2Run)
               let cH2Open ← TransportLeanin.Client.Client.openStream clientH2
                 { method := .get, url := httpsUrl portDual } .awaitOnly
               let _ ← noteFailures failRef
-                (expectStreamFailure "CV8 client https http2 openStream" isProtocolRefusedStreamFailure
-                  ".stream (.transport (.protocolRefused _))" cH2Open)
+                (expectStreamFailure "CV8 client https http2 openStream"
+                  isHttpsH2StreamConnectionLost
+                  ".stream (.transport (.connectionLost _))" cH2Open)
               let cH3Run ← TransportLeanin.Client.Client.run clientH3
                 { method := .get, url := httpUrl portDual }
               let _ ← noteFailures failRef
