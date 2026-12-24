@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 360" width="980" height="360" role="img" aria-label="Server: Node vs sc-http-lean throughput by worker count (req/s, matched construction, LeanIn v0.34.0)">
+<style>
+  .title { font: 600 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #57606a; }
+  .panel { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #57606a; }
+  .axis { font: 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #57606a; }
+  .val { font: 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #57606a; }
+  .grid { stroke: #57606a; stroke-opacity: .25; stroke-width: 1; }
+  .node { fill: #f0883e; }
+  .lean { fill: #3b82f6; }
+</style>
+<text class="title" x="40" y="28">Server: Node vs sc-http-lean throughput by worker count (req/s, matched construction, LeanIn v0.34.0)</text>
+<rect class="node" x="760" y="16" width="12" height="12" rx="2"/><text class="axis" x="778" y="26">Node</text>
+<rect class="lean" x="840" y="16" width="12" height="12" rx="2"/><text class="axis" x="858" y="26">sc-http-lean</text>
+<text class="panel" x="40" y="62">HTTP/1.1</text>
+<line class="grid" x1="92" y1="260.0" x2="472" y2="260.0"/>
+<text class="axis" x="86" y="264.0" text-anchor="end">0</text>
+<line class="grid" x1="92" y1="178.0" x2="472" y2="178.0"/>
+<text class="axis" x="86" y="182.0" text-anchor="end">65k</text>
+<line class="grid" x1="92" y1="96.0" x2="472" y2="96.0"/>
+<text class="axis" x="86" y="100.0" text-anchor="end">130k</text>
+<rect class="node" x="109.5" y="191.4" width="28" height="68.6" rx="2"/>
+<text class="val" x="123.5" y="187.4" text-anchor="middle">54.4k</text>
+<rect class="lean" x="139.5" y="170.2" width="28" height="89.8" rx="2"/>
+<text class="val" x="153.5" y="166.2" text-anchor="middle">71.2k</text>
+<text class="axis" x="139.5" y="276" text-anchor="middle">w1</text>
+<rect class="node" x="204.5" y="155.0" width="28" height="105.0" rx="2"/>
+<text class="val" x="218.5" y="151.0" text-anchor="middle">83.2k</text>
+<rect class="lean" x="234.5" y="145.9" width="28" height="114.1" rx="2"/>
+<text class="val" x="248.5" y="141.9" text-anchor="middle">90.5k</text>
+<text class="axis" x="234.5" y="276" text-anchor="middle">w2</text>
+<rect class="node" x="299.5" y="161.7" width="28" height="98.3" rx="2"/>
+<text class="val" x="313.5" y="157.7" text-anchor="middle">77.9k</text>
+<rect class="lean" x="329.5" y="145.9" width="28" height="114.1" rx="2"/>
+<text class="val" x="343.5" y="141.9" text-anchor="middle">90.5k</text>
+<text class="axis" x="329.5" y="276" text-anchor="middle">w4</text>
+<rect class="node" x="394.5" y="162.4" width="28" height="97.6" rx="2"/>
+<text class="val" x="408.5" y="158.4" text-anchor="middle">77.3k</text>
+<rect class="lean" x="424.5" y="110.9" width="28" height="149.1" rx="2"/>
+<text class="val" x="438.5" y="106.9" text-anchor="middle">118.2k</text>
+<text class="axis" x="424.5" y="276" text-anchor="middle">w8</text>
+<line class="grid" x1="92" y1="260" x2="472" y2="260"/>
+<text class="panel" x="500" y="62">HTTP/2</text>
+<line class="grid" x1="552" y1="260.0" x2="932" y2="260.0"/>
+<text class="axis" x="546" y="264.0" text-anchor="end">0</text>
+<line class="grid" x1="552" y1="178.0" x2="932" y2="178.0"/>
+<text class="axis" x="546" y="182.0" text-anchor="end">65k</text>
+<line class="grid" x1="552" y1="96.0" x2="932" y2="96.0"/>
+<text class="axis" x="546" y="100.0" text-anchor="end">130k</text>
+<rect class="node" x="569.5" y="191.4" width="28" height="68.6" rx="2"/>
+<text class="val" x="583.5" y="187.4" text-anchor="middle">54.4k</text>
+<rect class="lean" x="599.5" y="188.2" width="28" height="71.8" rx="2"/>
+<text class="val" x="613.5" y="184.2" text-anchor="middle">56.9k</text>
+<text class="axis" x="599.5" y="276" text-anchor="middle">w1</text>
+<rect class="node" x="664.5" y="157.9" width="28" height="102.1" rx="2"/>
+<text class="val" x="678.5" y="153.9" text-anchor="middle">81.0k</text>
+<rect class="lean" x="694.5" y="165.4" width="28" height="94.6" rx="2"/>
+<text class="val" x="708.5" y="161.4" text-anchor="middle">75.0k</text>
+<text class="axis" x="694.5" y="276" text-anchor="middle">w2</text>
+<rect class="node" x="759.5" y="152.3" width="28" height="107.7" rx="2"/>
+<text class="val" x="773.5" y="148.3" text-anchor="middle">85.4k</text>
+<rect class="lean" x="789.5" y="134.0" width="28" height="126.0" rx="2"/>
+<text class="val" x="803.5" y="130.0" text-anchor="middle">99.9k</text>
+<text class="axis" x="789.5" y="276" text-anchor="middle">w4</text>
+<rect class="node" x="854.5" y="152.9" width="28" height="107.1" rx="2"/>
+<text class="val" x="868.5" y="148.9" text-anchor="middle">84.9k</text>
+<rect class="lean" x="884.5" y="117.4" width="28" height="142.6" rx="2"/>
+<text class="val" x="898.5" y="113.4" text-anchor="middle">113.1k</text>
+<text class="axis" x="884.5" y="276" text-anchor="middle">w8</text>
+<line class="grid" x1="552" y1="260" x2="932" y2="260"/>
+</svg>

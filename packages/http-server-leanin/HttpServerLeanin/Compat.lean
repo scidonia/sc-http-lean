@@ -19,7 +19,7 @@
   Limited: `LeanIn/Http/Compat.lean` (blob
   `a56f1776742c52e4b51c2c4cb77795e5c704d008`), whose buffered stock-handler and body conversion
   were adapted to this package's `VM` and H1 route rather than copied verbatim. That source blob
-  is byte-identical in `v0.9.2`. `THIRD_PARTY.md` records the mapping and the changes.
+  is byte-identical in `v0.9.2`. `docs/THIRD_PARTY.md` records the mapping and the changes.
 -/
 import HttpServerLeanin.Context
 import HttpServerLeanin.H1

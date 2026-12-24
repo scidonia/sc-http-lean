@@ -22,7 +22,7 @@
   Limited: `LeanIn/Http/StdHandler.lean` (blob
   `4aa03948f8778f7801acc9c4498a027359f12da2`), whose `Std.Http` conversions, `Date` and response
   policy, and streaming handler were adapted to this package's driver rather than copied
-  verbatim. That source blob is byte-identical in `v0.9.2`. `THIRD_PARTY.md` records the mapping
+  verbatim. That source blob is byte-identical in `v0.9.2`. `docs/THIRD_PARTY.md` records the mapping
   and the changes.
 -/
 import HttpServerLeanin.Context
