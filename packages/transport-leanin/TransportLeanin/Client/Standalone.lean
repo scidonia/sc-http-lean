@@ -9,8 +9,9 @@
   refusal vocabulary before touching the adapter.
 
   Construction plans the destination protocol through `Negotiation.plan` before any socket:
-  cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor, `.http1`
-  and `https` negotiate select the bounded HTTP/1.1 pool, and explicit `.http2` on `https`,
+  cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor, `https`
+  `.negotiate` and `.http1` select the bounded HTTP/1.1 TLS pool, explicit `.http2` on `https`
+  selects one verified TLS HTTP/2 connection actor with ALPN `h2` and no silent fallback, and
   `.http3` and unsupported schemes return typed `protocolRefused`. The selection belongs to
   this standalone instance only, never to a global cache, and two standalones of one origin
   keep independent connections. `Standalone` never touches an `OriginPool`.
