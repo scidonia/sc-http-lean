@@ -137,6 +137,18 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/InitialWindowOverflowContract.lean
   ```
+- Non-retaining streaming over the HTTP/2 multiplexer. `tests/h2/NonRetainingCoreContract.lean`
+  drives the public `Http.H2.Multiplexer` state-machine boundary only (no socket, driver, peer or
+  private state) through four rows: `nonretain-core-no-accumulation` (non-retaining submission
+  stores no response body while every DATA payload is observed with wire credit and trailers
+  retire an empty body), `nonretain-core-credit-gating` (connection credit restored per DATA,
+  stream credit withheld until `.ackResponseData` with exact increments, empty/padding-only DATA
+  restoring immediately, and ack for a retired stream writing no frame),
+  `nonretain-core-retaining-control` (default `.submit` unchanged) and
+  `nonretain-core-scoping-control` (reset and GOAWAY scoping). Its command is:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/NonRetainingCoreContract.lean
+  ```
 - The HTTP/2 protocol core is pure: `Http/H2.lean` and every module under `Http/H2/` hold only
   pure state, events, actions and step functions, and the facade `Http.H2` imports no driver
   module. `Http/H2Driver.lean` holds the effectful side: the caller-supplied `Carrier`, the frame
@@ -314,27 +326,34 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   existing literals and default behavior stay source-compatible; `retainBody` is a
   `TransportLeanin.Client` facade option and `Http.Session`'s own streaming driver ignores it.
   With the default `true`, every existing HTTP/1.1 `.streaming` retaining event/await and
-  `.duplex`/`.subscription` behavior is unchanged. With `retainBody := false`, HTTP/1.1
-  `.streaming` is non-retaining: `next?` delivers `.head`, non-empty `.data` pieces in wire order,
-  non-empty `.trailers` and `.end` (empty data pieces and empty trailer arrays omitted) without
-  retaining or appending the body; `await` at any point drains any unread remainder without
-  retaining, counts already-delivered octets cumulatively against `maxBodyBytes`, and returns the
-  terminal `Response` with metadata and trailers and `body := ByteArray.empty`; repeated `await`
-  returns the same cached terminal `Response`. Normal completion returns a reusable HTTP/1.1
-  carrier to its pool, while cancel and deadline deliver typed `.stream (.cancelled)` /
+  `.duplex`/`.subscription` behavior is unchanged. With `retainBody := false`, HTTP/1.1 and
+  HTTP/2 `.streaming` are non-retaining: `next?` delivers `.head`, non-empty `.data` pieces in
+  wire order, non-empty `.trailers` and `.end` (empty data pieces and empty trailer arrays
+  omitted) without retaining or appending the body in the H2 core or facade; `await` at any
+  point drains any unread remainder without retaining, counts already-delivered octets
+  cumulatively against `maxBodyBytes`, and returns the terminal `Response` with metadata and
+  trailers and `body := ByteArray.empty`; repeated `await` returns the same cached terminal
+  `Response`. Normal completion returns a reusable HTTP/1.1 carrier to its pool and leaves the
+  HTTP/2 connection reusable, while cancel and deadline deliver typed `.stream (.cancelled)` /
   `.stream (.deadline)`, a read failure delivers the existing typed transport failure, and an
-  over-bound `next?` or `await` returns typed `.refusal (.bodyTooLarge limit)` and closes the
-  carrier (close-on-abandon); terminal outcomes stay sticky. `retainBody := false` is served only
-  by HTTP/1.1 `.streaming`: HTTP/2 `.streaming` and every non-`.streaming` kind with
-  `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening a stream or
-  sending request bytes (0 accepts and 0 request bytes), default HTTP/2 `.streaming` is
-  unchanged, and HTTP/2 non-retaining streaming is a follow-up.
+  over-bound `next?` or `await` returns typed `.refusal (.bodyTooLarge limit)`: HTTP/1.1 closes
+  the carrier (close-on-abandon), while HTTP/2 resets only that stream with `RST_STREAM` CANCEL
+  and keeps the connection reusable; terminal outcomes stay sticky. HTTP/2 non-retaining stream
+  receive credit is withheld per stream until consumption, so unconsumed data on one stream is
+  bounded by that stream's receive window (65,535 octets by default) while connection credit is
+  restored so siblings proceed; non-retaining DATA frames are exempt from the 1024-frame
+  response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`, `.awaitOnly`,
+  `.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming` kinds with
+  `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` before opening a stream or
+  sending request bytes (0 accepts and 0 request bytes).
   The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
   nor `Std.Async`. Honest limitations of the HTTP/2 and HTTP/1.1 facade behavior are recorded
-  with the verification suites: HTTP/2 `maxBodyBytes` is enforced after await/completion rather
-  than incrementally per DATA piece; after the first GOAWAY a repeated GOAWAY with a lower
+  with the verification suites: HTTP/2 `maxBodyBytes` is enforced after await/completion for the
+  default retaining path rather than incrementally per DATA piece, while HTTP/2 non-retaining
+  enforces the cumulative bound incrementally on `next?` and `await` drain with sticky refusal;
+  after the first GOAWAY a repeated GOAWAY with a lower
   `lastStreamId` is ignored while draining; HTTP/1.1 cancel/deadline terminal await returns a
   synthetic head response (`ok status 200 body ""`) rather than a typed terminal failure; HTTP/2
   `ConnectionConfig` `limits` is part of `PoolKey` but not applied by the HTTP/2 connection, and
@@ -359,9 +378,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and `.http1` over `https` stay verified HTTP/1.1 TLS
   with ALPN `["http/1.1"]`; cleartext h2c and H1 routes are unchanged; the one-shot
   `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `H2.Carrier`,
-  `H2.Pool` and `H2.Outbound` stay cleartext h2c; `TransportStd` is unchanged; HTTP/2
-  non-retaining large-body streaming is a separate follow-up; and `postHandshakeAuth` remains
-  unmapped in `TransportLeanin.Config`. `Negotiation.capabilities` reports `h2OverTls := true`,
+  `H2.Pool` and `H2.Outbound` stay cleartext h2c; `TransportStd` is unchanged; verified TLS
+  HTTP/2 serves the same non-retaining `.streaming` mode and semantics over ALPN `h2` with no
+  silent fallback, covered by the extended TLS contract (`tls-h2-non-retaining-streaming`) and
+  the HTTP/2 benchmark's cleartext h2c rows (TLS benchmark rows not measured); and
+  `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`. `Negotiation.capabilities` reports `h2OverTls := true`,
   `plan` on `https` selects `http2`/`tls` with ALPN `["h2"]` for explicit `.http2` and with ALPN
   `["h2", "http/1.1"]` plus `fallback := some .http1` for `.negotiate`, `planHttp1` still refuses
   explicit `.http2` on `https`, and `prepare` follows `plan`.
@@ -2284,14 +2305,19 @@ Run every command through the flake from the repository root.
   writable directory outside the repository), generates a loopback CA, a `DNS:localhost` leaf
   and an independent untrusted CA in that directory with `openssl` at startup, and writes no
   certificate into the repository. It prints one `PASS <id>` or `FAIL <id>: detail` line per row
-  and exits nonzero on any failure. Its thirteen rows are
+  and exits nonzero on any failure. Its fourteen rows are
   `tls-h2-standalone-multiplex-reuse`, `tls-h2-standalone-independence`,
   `tls-h2-client-multiplex-reuse`, `tls-h2-originpool-shared-refcount-key`,
   `tls-h2-alpn-refusal-no-fallback`, `tls-h2-certificate-refusals`,
   `tls-h2-reset-goaway-scoping-reuse`, `tls-h2-flow-control-zero-window`,
   `tls-h2-cancel-deadline-scoping`, `tls-h2-truncation-connection-loss`,
-  `tls-negotiation-capabilities-plan`, `tls-h1-preserved-negotiate-http1` and
-  `h2c-cleartext-preserved`. It covers verified TLS HTTP/2 multiplexing and one-connection reuse
+  `tls-negotiation-capabilities-plan`, `tls-h1-preserved-negotiate-http1`,
+  `h2c-cleartext-preserved` and `tls-h2-non-retaining-streaming`. The new row covers the
+  `h2-nonretaining` events/empty-DATA omission/trailers/cached empty-body `await` with connection
+  reuse and default retaining control, non-retaining `h2-signal-cancel` and `deadline`, and
+  `h2-reset` path-bound `nr-reset-b`/`nr-after` with typed reset failure, `isResetStream 7` and
+  reuse; `check/TlsH2Peer.c` adds the `h2-nonretaining` mode and keeps existing modes unchanged.
+  It covers verified TLS HTTP/2 multiplexing and one-connection reuse
   on `Standalone`, `Client` and shared `OriginPool`; typed ALPN refusal with no fallback and no
   second connection; trusted, untrusted-CA, hostname-mismatch and zero-`recvChunkSize` outcomes;
   reset and GOAWAY scoping, zero-window upload credit, cancel/deadline CANCEL reset, and
@@ -2605,8 +2631,9 @@ Run every command through the flake from the repository root.
   `nr-reuse-close-on-abandon` (completion reuse and fresh carrier after cancel, deadline,
   over-bound refusal and read failure), `nr-multiworker-client-originpool` (two-worker shared
   `OriginPool` per-worker connection reuse and close) and `nr-refusals` (typed
-  `.refusal (.unsupportedKind …)` for HTTP/2 `.streaming` and non-`.streaming` kinds with
-  `retainBody := false`, with 0 accepts and 0 request bytes). Each row prints `PASS <id>` or
+  `.refusal (.unsupportedKind …)` for H1 non-`.streaming` kinds with `retainBody := false`,
+  with 0 accepts and 0 request bytes; HTTP/2 `.streaming` non-retaining is served and covered
+  by the new HTTP/2 client contract). Each row prints `PASS <id>` or
   `FAIL <id>: detail` and the executable exits nonzero on any FAIL.
 
   ```bash
@@ -2614,6 +2641,27 @@ Run every command through the flake from the repository root.
     cd packages/transport-leanin &&
     lake build transport-leanin-client-non-retaining-stream-contract &&
     lake exe transport-leanin-client-non-retaining-stream-contract'
+  ```
+
+- `transport-leanin` client HTTP/2 non-retaining streaming contract.
+  `transport-leanin-client-http2-non-retaining-contract` (`check/ClientHttp2NonRetainingContract.lean`,
+  root module `ClientHttp2NonRetainingContract`, `srcDir := "check"`, `lake_exe` linking
+  `-luv -lssl -lcrypto`) runs from the package directory against a check-owned in-process
+  loopback h2c peer on `127.0.0.1` ephemeral ports, with deterministic gates and no external
+  process, fixture file, C peer, TLS, public network, wall-clock sleep, elapsed-time assertion
+  or private state. It drives public `TransportLeanin.Client` `Standalone`, `Client` and
+  `OriginPool` `openStream` entries with `kind := .streaming` and
+  `options := { retainBody := false }` beside the default collecting control. Its eleven rows
+  are `http2nr-default-retaining-control`, `http2nr-event-order-no-retention`,
+  `http2nr-await-semantics`, `http2nr-max-body-bytes`, `http2nr-end-reuse`,
+  `http2nr-nonstreaming-refusals`, `http2nr-concurrent-large-range`,
+  `http2nr-long-lived-sse-over-frame-cap`, `http2nr-slow-consumer-backpressure`,
+  `http2nr-goaway-drain-loss-scoping` (cancel/deadline/reset scoping, GOAWAY drain, drain
+  deadline and connection loss phases) and `http2nr-large-range-slow-reader`. Each row prints
+  `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-http2-non-retaining-contract && lake exe transport-leanin-client-http2-non-retaining-contract'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
@@ -3304,6 +3352,39 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   nix develop "path:$PWD" -c bash bench/scripts/run-tls-client-bench.sh --requests 1000 --rounds 1 --warmup 1 --out <external raw output directory>/tls-client-bench-final
   ```
 
+- HTTP/2 client non-retaining streaming benchmark: `bench/scripts/run-client-http2-nonretaining-bench.sh`
+  (driver template `bench/scripts/client-http2-streaming-driver.lean`, loopback peer
+  `bench/scripts/http2-streaming-peer.c`) compares default retaining (`--modes retain`,
+  `options := {}`) and opt-in non-retaining (`--modes no-retain`,
+  `options := { retainBody := false }`) HTTP/2 `.streaming` through one worker, one public
+  `Client` configured `protocol := .http2` and `maxConnections := 1`, and one shared connection
+  per row, with `N` pinned streaming tasks. Workloads are bounded SSE (`--sse-streams`,
+  `--sse-frames`, `--sse-frame-bytes`, `--sse-interval-ms` with `usage`/`done` trailers),
+  large-body ranges (`--sizes` MiB in `--chunk-bytes` DATA frames with `x-checksum`/`x-tail`
+  trailers) and paused-consumer (`--paused-bytes` for a paused stream A plus an active sibling
+  B, sampling `rss_paused_kib`). It is cleartext h2c only (`--routes tls-h2` is refused by the
+  peer); each pass starts a fresh loopback peer, runs `--warmup` discard passes and one measured
+  pass per row, prints fixed-order `h2bmeta` metadata lines and one `h2bench` row per row, and
+  asserts no measured value. The paired large sizes are 1 and 4 MiB; the 16 MiB row is
+  non-retaining-only because the retaining 1024-frame response budget counts HEADERS, DATA and
+  trailers (1024 DATA + 2 header frames = 1026 > 1024), not because of a runtime budget. The
+  recorded workstation run, construction, commands, provenance and limits are in
+  `docs/PERFORMANCE.md` under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn
+  v0.34.0)**; TLS benchmark rows and a same-workload HTTP/1.1 comparison are not measured in
+  that section. This is an advisory, non-gating benchmark entry consistent with the benchmark
+  surface statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+    --workloads sse,large,paused --modes retain,no-retain --routes h2c \
+    --sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 --sse-interval-ms 1 \
+    --sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 --rounds 1 --warmup 1 \
+    --out <external raw output directory>/n240-h2nonretaining-final
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+    --workloads large --modes no-retain --routes h2c --sizes 16 --chunk-bytes 16384 \
+    --rounds 1 --warmup 1 --out <external raw output directory>/n240-h2nonretaining-16mib
+  ```
+
 - Anchor workload contract: asserts the `anchor-workloads.sh` contract exercises the
   `anchor-hyper` server workload modes (`bodyless`, `small`, `upload`, `streaming`, `duplex`,
   `subscription`, `backpressure`) and the Node `bench/anchor-node/client.mjs` and
@@ -3356,7 +3437,10 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   short-window dry-run, and prompt cleanup, with same-run parser controls and measured values
   never asserted. The LeanIn H2 backpressure
   limit is the production 1024-frame per-stream response cap
-  (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). It documents the LeanIn H2
+  (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). That 1024-frame budget bounds a
+  retaining response (HEADERS, DATA and trailers); non-retaining responses exempt DATA frames
+  while header blocks keep the budget, and the HTTP/2 benchmark uses 1/4 MiB paired
+  retain/no-retain rows plus a 16 MiB non-retaining-only row. It documents the LeanIn H2
   backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance
   baseline, and the final v0.26.0 workstation development-loop verification rows (including
   paired client fast-path and client scaling rows) in `docs/PERFORMANCE.md` under **Focused

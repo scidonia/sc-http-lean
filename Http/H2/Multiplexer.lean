@@ -33,11 +33,34 @@
   the first later event that grants credit.
 
   On receive, the connection and stream receive windows start at 65,535 octets. Each DATA frame
-  charges its full wire payload length against both windows before padding is stripped, and a
-  nonempty payload returns its credit with one stream `WINDOW_UPDATE` and one connection
-  `WINDOW_UPDATE`. A DATA frame exceeding either receive window is a connection-level
-  `ProtocolError.flowControl` refusal. DATA on a retired stream spends and immediately returns
-  connection credit only. A response's DATA is accumulated until `END_STREAM`.
+  charges its full wire payload length against both windows before padding is stripped. A DATA
+  frame exceeding either receive window is a connection-level `ProtocolError.flowControl`
+  refusal. DATA on a retired stream spends and immediately returns connection credit only.
+
+  A submission chooses one of two response modes. A retaining submission (`.submit`) accumulates
+  each DATA frame's application payload into the stream's body until `END_STREAM` and returns both
+  the stream and connection credit immediately with one stream `WINDOW_UPDATE` and one connection
+  `WINDOW_UPDATE`; its terminal result carries the concatenated body and trailers. A
+  non-retaining submission (`.submitNonRetaining`) stores no response body: a nonempty application
+  payload is emitted as `Observation.responseData` with `credit` equal to the frame's wire payload
+  length (padding included) for the caller to acknowledge, while an empty or padding-only payload
+  emits no observation and returns the stream credit in the same step. In both modes the
+  connection receive window is restored in the same step with one connection `WINDOW_UPDATE`, so a
+  stalled stream never holds the shared connection credit. In non-retaining mode the stream receive
+  window stays debited until `.ackResponseData` returns the withheld credit with one stream
+  `WINDOW_UPDATE`; an acknowledgement for an absent or retired stream writes no frame and changes
+  no state. Trailing HEADERS retire a non-retaining stream with an empty body and its parsed
+  trailers. A cancel, deadline, peer `RST_STREAM`, GOAWAY or `failAll` discards the stream's
+  withheld credit with the stream; connection credit was already restored.
+
+  The per-response frame budget (`maxFramesPerStreamResponse`) bounds a retaining response's
+  frames, DATA included. In non-retaining mode DATA frames are exempt from that budget, because a
+  long-lived response such as an event stream has no retained body to bound and may exceed 1,024
+  DATA frames; the budget there bounds only the HEADERS, TRAILERS and CONTINUATION frames of a
+  response's header blocks. The remaining limit is the stream receive window: with no
+  acknowledgement a consumer can leave at most one stream window (65,535 octets by default) of
+  unacknowledged response data outstanding on that stream, and the peer stops sending on it until
+  the caller acknowledges.
 
   A fragmented header block is budgeted frame by frame against the per-response budget, and a
   complete late HEADERS block on a retired client stream is decoded so its HPACK insertions reach
@@ -106,7 +129,9 @@ end StreamError
 /-- The number of frames one response on one multiplexed stream may occupy. The bound exists so a
 peer that only sends frames for a live stream cannot keep the connection core accumulating
 without end. Each received frame is read with `Codec.defaultMaxFrameSize`, so the frame count and
-that per-frame limit together bound one response's buffered frame payload. -/
+that per-frame limit together bound one response's buffered frame payload. A retaining response
+counts every received frame, DATA included; a non-retaining response counts only its HEADERS,
+TRAILERS and CONTINUATION frames, so this is a header-block bound for that mode. -/
 def maxFramesPerStreamResponse : Nat := 1024
 
 /-- The number of header frames the connection may decode and discard for streams it has already
@@ -126,8 +151,17 @@ inductive Event where
   | frame (frame : Codec.Frame)
   /-- A validated submission: the pre-encoded HPACK block, whether the HEADERS frame already ends
   the request stream, the whole-body bytes when the request carries them, and a body source's
-  declared length when it has one. -/
+  declared length when it has one. The response accumulates into the stream's body. -/
   | submit (block : ByteArray) (endStream : Bool) (body : ByteArray) (declared : Option Nat)
+  /-- A validated submission identical to `.submit`, except that the response is non-retaining:
+  no response body is stored, nonempty DATA application payloads are emitted as
+  `Observation.responseData`, and stream receive credit is withheld until `.ackResponseData`. -/
+  | submitNonRetaining (block : ByteArray) (endStream : Bool) (body : ByteArray)
+      (declared : Option Nat)
+  /-- The caller consumed `octets` of response DATA for `streamId`: restore that much stream
+  receive credit with one stream `WINDOW_UPDATE`. A zero acknowledgement or a retired or absent
+  stream writes no frame. -/
+  | ackResponseData (streamId : UInt32) (octets : Nat)
   /-- One non-empty body piece from a source, with whether it is the source's final piece. -/
   | bodyChunk (streamId : UInt32) (piece : ByteArray) (last : Bool)
   /-- The source ended with no pending piece. -/
@@ -150,6 +184,10 @@ inductive Action where
 inductive Observation where
   /-- The final, non-informational, non-101 response head is now recorded for `streamId`. -/
   | responseHead (streamId : UInt32) (response : Http.StreamResponse)
+  /-- One non-retaining response DATA frame's application payload for `streamId`, with `credit`
+  the frame's wire payload length (padding included) to acknowledge through `.ackResponseData`.
+  Emitted only for non-retaining streams and only when the application payload is nonempty. -/
+  | responseData (streamId : UInt32) (payload : ByteArray) (credit : Nat)
 
 /-- The unsent body bytes of one request, the declared length of a body source, and the octets a
 source has produced so far. `pending` holds whole-body bytes or buffered source pieces; `offset`
@@ -174,20 +212,29 @@ no retired identifier. -/
 private structure StreamReading where
   /-- The final response head once it has arrived. -/
   head : Option (Http.Status × Array Http.Header) := none
-  /-- The DATA payloads of this stream, in frame order. -/
+  /-- The DATA payloads of this stream, in frame order. Always empty for a non-retaining
+  stream. -/
   body : Array ByteArray := #[]
   /-- The trailing header block's regular fields. -/
   trailers : Array Http.Header := #[]
-  /-- The number of frames this stream has consumed. -/
+  /-- The number of frames this stream has consumed against the per-response frame budget: every
+  received frame in retaining mode, and only header-block frames (HEADERS, TRAILERS,
+  CONTINUATION) in non-retaining mode. -/
   frames : Nat := 0
   /-- This stream's remaining send credit for request DATA. A peer's lower
   `INITIAL_WINDOW_SIZE` can make it negative, and the sender then waits for enough
   `WINDOW_UPDATE` credit to bring it back above zero. -/
   sendWindow : Int := 0
   /-- This stream's remaining receive credit for response DATA. It starts at the protocol
-  default, because this client advertises no `INITIAL_WINDOW_SIZE`, and is restored as the
-  core consumes each DATA frame's wire payload. -/
+  default, because this client advertises no `INITIAL_WINDOW_SIZE`. A retaining stream restores
+  it in the same step that consumes each DATA frame's wire payload; a non-retaining stream debits
+  it for each DATA frame and restores it only when `.ackResponseData` acknowledges the withheld
+  octets (immediately for an empty or padding-only payload). -/
   receiveWindow : Nat := defaultInitialWindowSize
+  /-- Whether this stream's response body is accumulated. `true` (`.submit`) keeps the retained
+  body; `false` (`.submitNonRetaining`) stores no body and gates stream credit on acknowledgement.
+  -/
+  retainResponseBody : Bool := true
   /-- The request body bytes still to be framed, if the request carries a body. -/
   upload : Option Upload := none
 
@@ -218,6 +265,8 @@ private structure PendingSubmit where
   endStream : Bool
   /-- The request body state installed when this submission is admitted. -/
   upload : Option Upload := none
+  /-- Whether the admitted stream retains its response body. -/
+  retainResponseBody : Bool := true
 
 /-- The connection's shared protocol state: the next client stream identifier, the server's
 frame-size limit, the peer's concurrent-stream limit and the submissions waiting on it, the single
@@ -709,7 +758,12 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
       if reading.head.isNone then
         throw (.protocol (.unexpectedFrame .data frame.streamId))
       else
-        let state ← countFrame state frame.streamId
+        -- A retaining stream charges every DATA frame against its per-response budget; a
+        -- non-retaining stream leaves the budget to its header blocks, so a long-lived response
+        -- may carry more than `maxFramesPerStreamResponse` DATA frames.
+        let state ←
+          if reading.retainResponseBody then countFrame state frame.streamId
+          else pure state
         match Codec.applicationPayload? frame with
         | .error error => throw (.protocol (.malformedFrame error))
         | .ok bytes =>
@@ -719,7 +773,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
           else if wire > reading.receiveWindow then
             throw (.protocol (.flowControl
               "a DATA frame exceeded the stream receive window"))
-          else
+          else if reading.retainResponseBody then
             -- The core consumes this frame's application octets into the stream's buffered
             -- body in this same step, so the receive credit the frame charged is returned at
             -- once by the WINDOW_UPDATE frames emitted below.
@@ -741,6 +795,45 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
               pure { state := { state with
                                   streams := updateReading state.streams frame.streamId
                                     (fun _ => reading) }, outbound }
+          else
+            -- Non-retaining: the connection window is restored in this same step so a stalled
+            -- stream keeps no shared credit, while the stream window is withheld until an
+            -- acknowledgement. No payload is stored in `reading.body`.
+            let connectionWindow :=
+              (state.connectionReceiveWindow - wire) + wire
+            let state :=
+              { state with connectionReceiveWindow := connectionWindow }
+            if bytes.isEmpty then
+              -- An empty or padding-only DATA frame carries no application payload for a
+              -- consumer to acknowledge; restore its stream credit immediately.
+              let outbound :=
+                if wire == 0 then #[]
+                else #[windowUpdateFrame frame.streamId wire, windowUpdateFrame 0 wire]
+              let reading :=
+                { reading with receiveWindow := (reading.receiveWindow - wire) + wire }
+              if Codec.Flags.has frame.flags Codec.Flags.endStream then
+                let (state, retired) := retire state frame.streamId reading
+                pure { state, outbound, retired }
+              else
+                pure { state := { state with
+                                    streams := updateReading state.streams frame.streamId
+                                      (fun _ => reading) }, outbound }
+            else
+              let reading :=
+                { reading with receiveWindow := reading.receiveWindow - wire }
+              let outbound :=
+                if wire == 0 then #[] else #[windowUpdateFrame 0 wire]
+              let observed :=
+                #[Observation.responseData frame.streamId bytes wire]
+              if Codec.Flags.has frame.flags Codec.Flags.endStream then
+                let (state, retired) := retire state frame.streamId reading
+                pure { state, outbound, retired, observed }
+              else
+                pure { state := { state with
+                                    streams := updateReading state.streams frame.streamId
+                                      (fun _ => reading) },
+                       outbound := outbound,
+                       observed := observed }
   | .windowUpdate =>
     if frame.payload.size != 4 then
       throw (.protocol (.invalidFramePayload .windowUpdate frame.payload.size))
@@ -823,6 +916,7 @@ private def admitQueuedAux (state : State) (fuel : Nat)
             payload := pending.block }
         let stream : StreamReading :=
           { sendWindow := Int.ofNat state.serverInitialWindowSize
+            retainResponseBody := pending.retainResponseBody
             upload := pending.upload }
         let next : State :=
           { state with
@@ -997,7 +1091,7 @@ private def handleFrame (state : State) (frame : Codec.Frame) :
 /-- Handle a validated submission: allocate the next odd client identifier, enqueue the request,
 admit it when capacity exists, and frame any body bytes the current credit allows. -/
 private def handleSubmit (state : State) (block : ByteArray) (endStream : Bool)
-    (body : ByteArray) (declared : Option Nat) :
+    (body : ByteArray) (declared : Option Nat) (retainResponseBody : Bool) :
     Except StreamError (State × Array Action) := do
   match submitRefusal? state block with
   | some error => throw (StreamError.ofExchangeError error)
@@ -1019,7 +1113,7 @@ private def handleSubmit (state : State) (block : ByteArray) (endStream : Bool)
                declared := declared
                received := body.size }
     let pending : PendingSubmit :=
-      { streamId := id, block, endStream, upload }
+      { streamId := id, block, endStream, upload, retainResponseBody }
     let state :=
       { state with
           nextStreamId := state.nextStreamId + 2
@@ -1093,16 +1187,55 @@ private def handleBodyEnd (state : State) (id : UInt32) :
           let (final, drainActions) := drainUploads state [id]
           pure (final, drainActions)
 
+/-- Return `octets` of stream receive credit withheld for `streamId`. An active stream with a
+positive acknowledgement restores its receive window and emits one stream `WINDOW_UPDATE` for the
+exact octets; a zero acknowledgement or a retired, queued or absent stream leaves the state
+unchanged and writes no frame. An acknowledgement that would take the stream's receive window
+past the 31-bit flow-control maximum ends only that stream with a flow-control error, emits its
+`RST_STREAM`, publishes the error, and admits queued submissions the removal frees capacity for.
+-/
+private def handleAckResponseData (state : State) (id : UInt32) (octets : Nat) :
+    Except StreamError (State × Array Action) := do
+  if octets == 0 then
+    pure (state, #[])
+  else
+    match findReading? state.streams id with
+    | none => pure (state, #[])
+    | some reading =>
+      if octets > maxFlowWindow.toNat - reading.receiveWindow then
+        let frame : Codec.Frame := ⟨.rstStream, Codec.Flags.none, id, resetPayload 3⟩
+        let state := { state with streams := removeReading state.streams id }
+        let (admitted, admitActions, newlyAdmitted) := admitQueuedPure state
+        let (final, drainActions) := drainUploads admitted newlyAdmitted
+        let error : StreamError :=
+          .protocol (.flowControl
+            "a response data acknowledgement overflowed the stream receive window")
+        pure (final,
+          #[Action.writeFrame frame, Action.publish id (.error error)] ++ admitActions
+            ++ drainActions)
+      else
+        let reading := { reading with receiveWindow := reading.receiveWindow + octets }
+        let state :=
+          { state with streams := updateReading state.streams id (fun _ => reading) }
+        pure (state, #[Action.writeFrame (windowUpdateFrame id octets)])
+
 /-- One deterministic step: same state and event give the same next state, ordered actions and
 observations. The observations carry the final response head at the transition that first records
-it; a step that refuses at the connection level returns the typed error, and the driver then
-applies `failAll`. -/
+it, and one `responseData` for each nonempty DATA application payload of a non-retaining stream;
+a step that refuses at the connection level returns the typed error, and the driver then applies
+`failAll`. -/
 def stepObserved (state : State) (event : Event) :
     Except StreamError (State × Array Action × Array Observation) := do
   match event with
   | .frame frame => handleFrame state frame
   | .submit block endStream body declared => do
-      let (next, actions) ← handleSubmit state block endStream body declared
+      let (next, actions) ← handleSubmit state block endStream body declared true
+      pure (next, actions, #[])
+  | .submitNonRetaining block endStream body declared => do
+      let (next, actions) ← handleSubmit state block endStream body declared false
+      pure (next, actions, #[])
+  | .ackResponseData id octets => do
+      let (next, actions) ← handleAckResponseData state id octets
       pure (next, actions, #[])
   | .bodyChunk id piece last => do
       let (next, actions) ← handleBodyChunk state id piece last

@@ -83,7 +83,8 @@ working-tree production state landed as commit
 commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-22T11:01:30Z`),
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
-matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted.
+matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows
+are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -4615,6 +4616,9 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
   frames, and when hyper splits 512-byte chunks into smaller frames at the 64 KiB HTTP/2 window, a
   full 256 KiB response ends in `Http.H2.ProtocolError.tooManyFrames 1024`; a cancelled stream
   also leaves in-flight frames that fragment the next stream's frames on a reused connection.
+  The 1024-frame budget bounds a retaining response's frames (HEADERS, DATA and trailers);
+  non-retaining responses exempt DATA frames from that budget while HEADERS, trailers and
+  CONTINUATION remain bounded.
   LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix,
   which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each
   operation uses a fresh arm-specific client instance for its worker lane (`Standalone` for
@@ -6426,28 +6430,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6417`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6421`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6418`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6422`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6419`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6423`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6420`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6424`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6421`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6425`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6422`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6426`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6423`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6427`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6573,54 +6577,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6493-6573`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6497-6577`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6493`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6497`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6512`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6516`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6531`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6535`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6536`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6540`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6546`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6550`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6547`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6551`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6497`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6501`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6502`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6506`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6505`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6509`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6542`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6546`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6543`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6547`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6562`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6566`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6568`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6572`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6571`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6575`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6572`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6576`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -10680,10 +10684,196 @@ on the pooled/multiplexed `TransportLeanin.Client`, `Standalone` and `OriginPool
 `.negotiate` over HTTPS stays HTTP/1.1 TLS with ALPN `["http/1.1"]`; explicit `.http2` over HTTPS
 offers ALPN `["h2"]` with no silent HTTP/1.1 fallback; the one-shot
 `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `TransportLeanin.H2.Carrier`,
-`H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; H2
-non-retaining large-body streaming is a separate follow-up; and `postHandshakeAuth` remains
-unmapped. Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the
-benchmark peer/driver changes.
+`H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; HTTP/2
+non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming`
+route (`retainBody := false`) with its benchmark recorded under **Recorded non-retaining HTTP/2
+client streaming benchmark (LeanIn v0.34.0)**; and `postHandshakeAuth` remains unmapped.
+Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the benchmark
+peer/driver changes.
+
+## Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)
+
+This section records a workstation loopback run of the opt-in non-retaining HTTP/2
+`.streaming` mode (`StreamOptions.retainBody := false`) beside the default retaining mode
+(`options := {}`) through the public `TransportLeanin.Client` route. It covers bounded SSE
+streams (8, 16 and 32 concurrent streams per row, 256 frames of 128 bytes per stream with 1 ms
+pacing and final `usage`/`done` trailers), 1 MiB and 4 MiB large-body rows (16384-byte DATA
+frames with `x-checksum`/`x-tail` trailers), a 16 MiB non-retaining-only large-body row, and a
+paused-consumer row (one paused 4 MiB stream A plus one active 4 MiB sibling B on one connection
+with a `rss_paused_kib` sample while A is held). All rows completed with `connections=1` and
+`execution=interpreted`; measured values are recorded, never asserted. The rows are workstation
+development-loop diagnostics, not canonical reference-instance figures; raw `h2bmeta` and
+`h2bench` rows stay external and untracked. A same-workload HTTP/1.1 comparison was not measured
+in this section, TLS HTTP/2 benchmark rows were not measured in this section (the loopback peer
+is cleartext h2c; verified TLS HTTP/2 correctness is covered by its pinned behavior contract and
+the bodyless TLS H2/H1 benchmark is a separate section), and no public allocation or copy counter
+exists.
+
+Construction: both commands ran on 2026-12-24 from the repository root under the shared
+heavy-build lock in two dev-shell invocations, at git head
+`2744d123bc948ea32a2ea8801493809916a60c44` (LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`,
+pinning `none`) on host `guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU
+`AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`). Command A recorded `/proc/loadavg` first field
+`9.73` before and `9.67` after at `2026-12-24T14:47:59Z` with sizes `1,4`; command B recorded
+`9.67` before and `9.62` after at `2026-12-24T14:48:50Z` with size `16` and mode `no-retain`
+only. Each row ran one worker with one public `Client` configured `protocol := .http2` and
+`maxConnections := 1`, so every stream in a row shared one HTTP/2 connection against a fresh
+loopback peer per pass; `--warmup 1` discard pass and one measured round (`--rounds 1`) were run
+per row. Modes were `retain` (`options := {}`) and `no-retain`
+(`options := { retainBody := false }`); both workloads and modes recorded `completed` matching
+the row stream count and `failed=0`. The peer is a credit-respecting loopback HTTP/2 server on
+`127.0.0.1` with deterministic SSE token/comment frames and a repeated chunk byte pattern
+`(offset * 7 + 3) % 251` with additive trailers; the driver validates exact head status 200,
+version major 2 and headers, ordered non-empty DATA pieces with endpoint samples, exact
+trailers, `.end`, `.ok none`, and the terminal `await` (full patterned body for `retain`,
+empty body with metadata and trailers for `no-retain`). The retaining HTTP/2 response path
+bounds each response at 1024 frames including the response HEADERS and trailers, so a 16 MiB
+body in 16384-byte DATA frames (1024 DATA frames plus head and trailers = 1026 frames) exceeds
+the retaining budget; the paired retain/no-retain size set is therefore `1,4` and the 16 MiB
+row is non-retaining-only (non-retaining DATA frames are exempt from that cap, leaving the
+header blocks within it). The harness also rejects a requested retain row whose DATA plus two
+header frames exceed 1024 before building or running, instead of skipping it silently.
+
+Commands:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+  --workloads sse,large,paused --modes retain,no-retain --routes h2c \
+  --sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 --sse-interval-ms 1 \
+  --sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 --rounds 1 --warmup 1 \
+  --out <external raw output directory>/n240-h2nonretaining-final
+nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+  --workloads large --modes no-retain --routes h2c --sizes 16 --chunk-bytes 16384 \
+  --rounds 1 --warmup 1 --out <external raw output directory>/n240-h2nonretaining-16mib
+```
+
+Both commands exited 0; the first took 51 s and the second 9 s of wall time on the host (including
+the dev-shell build replay). Provenance: script
+`bench/scripts/run-client-http2-nonretaining-bench.sh` sha256
+`84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25`; driver template
+`bench/scripts/client-http2-streaming-driver.lean` sha256
+`a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7`; loopback peer
+`bench/scripts/http2-streaming-peer.c` sha256
+`8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5`. Raw outputs were 12
+`round1-<workload>-<mode>-h2c-<selector>.{driver.out,driver.err,peer.out,peer.err,driver.row}`
+file sets plus `metadata.txt` for command A, and one such file set plus `metadata.txt` for
+command B. The cited git head names the implementation source state the rows exercise; the
+harness script, driver template and loopback peer are the bytes under `bench/scripts` identified
+by the sha256 values above. The shape contract `bench/contracts/performance-doc-shape.sh` checks
+this section's structure, commands and provenance only and asserts no measured values.
+
+Observed `h2bmeta` fields (metadata keys recorded in `metadata.txt` for each command; `out_dir`
+is redacted to the external placeholder and the raw files carry the actual path):
+
+| key | command A | command B |
+| --- | --- | --- |
+| timestamp | 2026-12-24T14:47:59Z | 2026-12-24T14:48:50Z |
+| host | guanyin | guanyin |
+| kernel | 6.18.68 | 6.18.68 |
+| arch | x86_64 | x86_64 |
+| nproc | 32 | 32 |
+| cpu_model | AMD Ryzen 9 7950X3D 16-Core Processor | AMD Ryzen 9 7950X3D 16-Core Processor |
+| lean_version | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) |
+| lean_commit | eb6cafb7290e8bd5f2937522d8d804f58f02bafc | eb6cafb7290e8bd5f2937522d8d804f58f02bafc |
+| git_head | 2744d123bc948ea32a2ea8801493809916a60c44 | 2744d123bc948ea32a2ea8801493809916a60c44 |
+| leanin_pin | v0.34.0 | v0.34.0 |
+| sc_tls_pin | v0.8.0 | v0.8.0 |
+| pinning | none | none |
+| load_before | 9.73 | 9.67 |
+| load_after | 9.67 | 9.62 |
+| workloads | sse,large,paused | large |
+| modes | retain,no-retain | no-retain |
+| routes | h2c | h2c |
+| sse_streams | 8,16,32 | 8 |
+| sse_frames | 256 | 256 |
+| sse_frame_bytes | 128 | 128 |
+| sse_interval_ms | 1 | 1 |
+| sizes | 1,4 | 16 |
+| paused_bytes | 4194304 | 4194304 |
+| chunk_bytes | 16384 | 16384 |
+| rounds | 1 | 1 |
+| warmup | 1 | 1 |
+| execution | interpreted | interpreted |
+| certs | none | none |
+| out_dir | <external raw output directory>/n240-h2nonretaining-final | <external raw output directory>/n240-h2nonretaining-16mib |
+| script_sha256 | 84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25 | 84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25 |
+| driver_sha256 | a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7 | a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7 |
+| peer_sha256 | 8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5 | 8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5 |
+| cadence | re-measure when the HTTP/2 client streaming path, flow-control/transport code, LeanIn pin, or the benchmark driver/peer/script changes | re-measure when the HTTP/2 client streaming path, flow-control/transport code, LeanIn pin, or the benchmark driver/peer/script changes |
+| caveat | same-host loopback workstation diagnostic; interpreted Lean driver; process-level RSS/CPU with no allocation or copy counter; bounded SSE frame count and pacing, not a provider-duration session; measured values are recorded, never asserted | same-host loopback workstation diagnostic; interpreted Lean driver; process-level RSS/CPU with no allocation or copy counter; bounded SSE frame count and pacing, not a provider-duration session; measured values are recorded, never asserted |
+
+Recorded `h2bench` rows (each cell records the row-local unit and construction; the 12 command A
+rows are followed by the command B 16 MiB non-retaining-only row):
+
+| workload | mode | route | connections | streams | active_streams | paused_streams | frames_per_stream | total_frames | body_bytes_per_stream | total_bytes | wall_s (s) | mib_per_s | mib_per_s unit and construction | frames_per_s | frames_per_s unit and construction | client_cpu_s (s) | client_cpu_s unit and construction | cpu_s_per_mib | cpu_s_per_mib unit and construction | rss_before_kib | rss_paused_kib | rss_after_kib | rss_peak_kib | rss (KiB) unit and construction | execution | chunk_bytes | interval_ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| sse | retain | client-1w-h2c | 1 | 8 | 8 | 0 | 256 | 2048 | 32768 | 262144 | 0.358 | 0.699 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 5728.594 | frames/s; total_frames / wall_s, printed by driver | 0.340 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.360 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1753368 | 0 | 1759476 | 1759476 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | retain | client-1w-h2c | 1 | 16 | 16 | 0 | 256 | 4096 | 32768 | 524288 | 0.739 | 0.677 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 5543.656 | frames/s; total_frames / wall_s, printed by driver | 0.730 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.460 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755416 | 0 | 1762084 | 1762084 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | retain | client-1w-h2c | 1 | 32 | 32 | 0 | 256 | 8192 | 32768 | 1048576 | 1.696 | 0.590 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4830.995 | frames/s; total_frames / wall_s, printed by driver | 1.650 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.650 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755500 | 0 | 1763956 | 1763956 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | no-retain | client-1w-h2c | 1 | 8 | 8 | 0 | 256 | 2048 | 32768 | 262144 | 0.437 | 0.573 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4690.865 | frames/s; total_frames / wall_s, printed by driver | 0.430 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.720 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1757600 | 0 | 1763560 | 1763560 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | no-retain | client-1w-h2c | 1 | 16 | 16 | 0 | 256 | 4096 | 32768 | 524288 | 0.882 | 0.567 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4644.222 | frames/s; total_frames / wall_s, printed by driver | 0.860 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.720 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1751264 | 0 | 1757564 | 1757564 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | no-retain | client-1w-h2c | 1 | 32 | 32 | 0 | 256 | 8192 | 32768 | 1048576 | 2.060 | 0.485 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3975.819 | frames/s; total_frames / wall_s, printed by driver | 2.000 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 2.000 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755416 | 0 | 1761112 | 1761112 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | retain | client-1w-h2c | 1 | 1 | 1 | 0 | 64 | 64 | 1048576 | 1048576 | 0.023 | 42.685 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 2731.815 | frames/s; total_frames / wall_s, printed by driver | 0.020 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.020 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755480 | 0 | 1764100 | 1764100 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | retain | client-1w-h2c | 1 | 1 | 1 | 0 | 256 | 256 | 4194304 | 4194304 | 0.071 | 56.250 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3600.019 | frames/s; total_frames / wall_s, printed by driver | 0.070 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.018 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1757556 | 0 | 1773940 | 1773948 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | no-retain | client-1w-h2c | 1 | 1 | 1 | 0 | 64 | 64 | 1048576 | 1048576 | 0.027 | 36.887 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 2360.790 | frames/s; total_frames / wall_s, printed by driver | 0.030 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.030 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1753324 | 0 | 1759896 | 1759896 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | no-retain | client-1w-h2c | 1 | 1 | 1 | 0 | 256 | 256 | 4194304 | 4194304 | 0.088 | 45.291 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 2898.595 | frames/s; total_frames / wall_s, printed by driver | 0.090 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.023 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1753380 | 0 | 1759948 | 1759820 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| paused | retain | client-1w-h2c | 1 | 2 | 1 | 1 | 256 | 512 | 4194304 | 8388608 | 0.125 | 63.899 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4089.553 | frames/s; total_frames / wall_s, printed by driver | 0.120 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.015 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755484 | 1781896 | 1792144 | 1792144 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| paused | no-retain | client-1w-h2c | 1 | 2 | 1 | 1 | 256 | 512 | 4194304 | 8388608 | 0.160 | 49.855 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3190.740 | frames/s; total_frames / wall_s, printed by driver | 0.150 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.019 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1757508 | 1763828 | 1763848 | 1763848 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | no-retain | client-1w-h2c | 1 | 1 | 1 | 0 | 1024 | 1024 | 16777216 | 16777216 | 0.301 | 53.076 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3396.888 | frames/s; total_frames / wall_s, printed by driver | 0.290 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.018 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755396 | 0 | 1761716 | 1761716 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+
+Throughput: in this single-round interpreted sample the SSE rows recorded `frames_per_s` from
+3975.819 to 5728.594 and `mib_per_s` below 1 MiB/s (small bounded bodies with 1 ms pacing on
+256 frames per stream), with the non-retaining rows recording lower `frames_per_s` than the
+retaining rows at each stream count (8: 4690.865 vs 5728.594; 16: 4644.222 vs 5543.656; 32:
+3975.819 vs 4830.995). The large-body rows recorded 36.887-56.250 MiB/s for 1 and 4 MiB in 0.023-
+0.088 s wall windows, and the 16 MiB non-retaining-only row recorded 53.076 MiB/s in a 0.301 s
+window; the paired 1 and 4 MiB rows recorded lower throughput for non-retaining than retaining in
+this sample (1 MiB: retain 42.685 vs no-retain 36.887 MiB/s; 4 MiB: retain 56.250 vs no-retain
+45.291 MiB/s). The paused rows recorded 63.899 (retain) and 49.855 (no-retain) MiB/s for the two
+4 MiB streams, with one paused stream and one active sibling per row.
+
+RSS and memory: the paused rows show the expected contrast under backpressure. With `retain`
+the paused stream's response body is held while A is paused: `rss_paused_kib - rss_before_kib`
+was 26412 KiB (1781896 - 1755484) at the paused sample after B completed, and
+`rss_after_kib - rss_before_kib` was 36660 KiB after A drained. With `no-retain`
+`rss_paused_kib - rss_before_kib` was 6320 KiB (1763828 - 1757508) and
+`rss_after_kib - rss_before_kib` was 6340 KiB; the non-retaining paused sample stays near the
+process baseline growth seen in the non-retaining non-paused rows (5696-6572 KiB, roughly
+5.6-6.4 MiB, across the SSE and large rows) rather than growing with the 4 MiB paused body,
+while queued unconsumed data is bounded by the stream receive window (65,535 octets by default)
+by contract. The large retaining rows' peak deltas were 8620 KiB (8.4 MiB; 1 MiB) and
+16392 KiB (16.0 MiB; 4 MiB), and the 16 MiB non-retaining-only row's peak delta was 6320 KiB
+(6.2 MiB); non-retaining deltas are not zero because the interpreted driver, runtime, event queue
+and decoder still hold transient process memory. The raw `rss_peak_kib` (`VmHWM`) and
+`rss_after_kib` (`VmRSS`) samples are pasted as observed, including the 4 MiB no-retain row where
+the after sample is 128 KiB above the recorded high-water sample.
+
+CPU and copy behavior: `cpu_s_per_mib` is 1.360-2.000 CPU-s/MiB on the small paced SSE rows and
+0.015-0.030 CPU-s/MiB on the large, 16 MiB and paused rows, reflecting interpreted driver
+overhead relative to the small SSE byte totals. The behavior contract pins that the
+non-retaining path never retains or repeatedly appends the response body; this benchmark
+observes process-level RSS (`VmRSS`/`VmHWM`) and CPU (`/proc/self/stat` ticks) only and has no
+public allocation or copy counter, so copy behavior is inferred from the paused RSS contrast and
+the CPU-per-MiB trend alongside that pinned behavior rather than counted directly.
+
+Limits and cadence: these are same-host loopback workstation development-loop diagnostic rows
+with one measured round per cell, an interpreted Lean driver (`execution=interpreted`),
+process-level RSS (`VmRSS`/`VmHWM`) and CPU (`/proc/self/stat` ticks), no allocation or copy
+counter, host load around 9.6-9.7 during the run, and no thresholds asserted; they are not
+canonical reference-instance figures and measured values are recorded, never asserted. The SSE
+workload is bounded at 256 frames of 128 bytes per stream with 1 ms pacing (256 ms of pacing per
+stream), not a 10-60 minute provider SSE session, and makes no network/WAN or provider-duration
+claim. The paused workload is one paused stream plus one active sibling per row (4 MiB each), not
+an exhaustive many-paused-stream stress test. The large paired sizes are 1 and 4 MiB; the 16 MiB
+row is non-retaining-only because the retaining 1024-frame response budget counts the response
+HEADERS, DATA and trailers (1024 DATA + 2 header frames = 1026 > 1024), not because of a runtime
+budget, and no 16 MiB retaining row is recorded. The loopback peer is cleartext h2c and does not
+implement TLS, so no TLS HTTP/2 benchmark row is recorded here; verified TLS HTTP/2 correctness
+is covered by its behavior contract and the bodyless TLS H2/H1 benchmark is separate. A
+same-workload HTTP/1.1 comparison was not measured in this section. Re-measure this section
+when the HTTP/2 client streaming path, its flow-control or transport code, the LeanIn pin, or
+the benchmark driver, peer or script changes.
 
 ## Historical benchmark naming
 

@@ -157,8 +157,9 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   certificate refusals, no silent HTTP/1.1 fallback), while `.negotiate` and `.http1` over
   `https` stay verified HTTP/1.1 TLS with ALPN `["http/1.1"]`; cleartext h2c is unchanged,
   `TransportLeanin.H2.Carrier`/`H2.Pool`/`H2.Outbound` stay cleartext, `TransportStd` is
-  unchanged, HTTP/2 non-retaining large-body streaming is a separate follow-up, and
-  `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`.
+  unchanged, verified TLS HTTP/2 serves the same non-retaining `.streaming` mode under explicit
+  `.http2` (ALPN `h2`, no silent fallback) with its correctness contract row and benchmark
+  section, and `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`.
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
   carrier observations and engine inputs and imports only the pure HTTP package.
 - The `TransportLeanin.Pool` module exposes `pooledCarrier`, owner-lane default `pooledPool`, and
@@ -1110,11 +1111,13 @@ construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?
 `Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
 `openSubscription`; `StreamOptions` selects redirect following, a finite `maxBodyBytes` bound, an
 `OwnerGuard` and the additive `retainBody` option (default `true`, preserving the existing
-retaining `.streaming` behavior; `false` selects the `TransportLeanin.Client` HTTP/1.1
-`.streaming` non-retaining mode, where `next?` delivers `.head`, non-empty `.data` pieces,
-non-empty `.trailers` and `.end` without retaining the body and `await` drains unread pieces and
-returns metadata/trailers with an empty body, while non-`.streaming` kinds and HTTP/2 refuse
-typed `.refusal (.unsupportedKind …)`), and the returned handles report typed
+retaining `.streaming` behavior; `false` selects the `TransportLeanin.Client` HTTP/1.1 and
+HTTP/2 `.streaming` non-retaining modes, where `next?` delivers `.head`, non-empty `.data`
+pieces, non-empty `.trailers` and `.end` without retaining the body and `await` drains unread
+pieces and returns metadata/trailers with an empty body; HTTP/2 non-retaining enforces cumulative
+`maxBodyBytes` incrementally and resets only an over-bound stream with `RST_STREAM` CANCEL while
+keeping the connection reusable, while non-`.streaming` kinds refuse typed
+`.refusal (.unsupportedKind …)`), and the returned handles report typed
 `StreamPolicyFailure` values. To serve,
 `import HttpServerLeanin`: call
 `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedDispatch` or `serveH1CarrierGroupPinnedDispatchWithReport` with
@@ -1181,8 +1184,10 @@ request bytes, headers and replay behavior keep their legacy behavior.
   follows redirect chains over cleartext h2c sessions (opening a new session across origins; TLS
   and retry integration are not part of that route). `.negotiate` over HTTPS stays HTTP/1.1 TLS,
   the one-shot exchange routes stay HTTP/1.1 TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay
-  cleartext, `TransportStd` is unchanged, HTTP/2 non-retaining large-body streaming is a separate
-  follow-up, and `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`. The unified
+  cleartext, `TransportStd` is unchanged, verified TLS HTTP/2 non-retaining streaming is
+  supported under explicit `.http2` (ALPN `h2`, no silent fallback) with its correctness
+  contract row and the HTTP/2 benchmark section, and `postHandshakeAuth` remains unmapped in
+  `TransportLeanin.Config`. The unified
   `Http.Session` stream policy applies retry, redirect, trace and body-bound controls to await-only,
   duplex, subscription and streaming streams through a transport's stream capability; the client
   adapters serve `.streaming`, while `Outbound.sessionTransport` serves await-only, duplex and

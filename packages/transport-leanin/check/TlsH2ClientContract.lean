@@ -42,6 +42,11 @@
   * `tls-h1-preserved-negotiate-http1`: HTTPS `.negotiate` and `.http1` keep the HTTP/1.1 TLS
     route and its untrusted-CA refusal.
   * `h2c-cleartext-preserved`: cleartext `.negotiate` and `.http2` keep the h2c route.
+  * `tls-h2-non-retaining-streaming`: verified TLS ALPN `h2` non-retaining `.streaming`
+    (`options := { retainBody := false }`) over `/nr-events`, `/nr-reuse` and the default
+    retaining `/nr-retain` control on one connection, plus non-retaining cancel, deadline and
+    peer-reset scoping with a sibling and a later reuse request; empty-body metadata awaits,
+    exact event order, no client RST for a reset stream and no HTTP/1.1 fallback.
 
   Run from the package directory with the peer executable and a writable certificate directory
   passed through the environment:
@@ -143,6 +148,139 @@ def expectStreamOkUnit (label : String)
   | .ok () => []
   | .error failure => [s!"{label}: expected .ok (), got error {reprStr failure}"]
 
+def tlsHeaderPairs (headers : Array Header) : List (String × String) :=
+  headers.toList.map fun header => (header.name, header.value)
+
+def tlsHeadersEqual (expected : List (String × String)) (headers : Array Header) : Bool :=
+  tlsHeaderPairs headers == expected
+
+def tlsBytesEqual (expected actual : ByteArray) : Bool :=
+  expected.toList == actual.toList
+
+def describeTlsStreamEvent : Option Http.Session.StreamEvent → String
+  | none => "none"
+  | some (.head response) =>
+      s!"head(status={response.status.code}, version={response.version.major}, headers={reprStr (tlsHeaderPairs response.headers)})"
+  | some (.data bytes) => s!"data({describeBytes bytes})"
+  | some (.trailers fields) => s!"trailers({reprStr (tlsHeaderPairs fields)})"
+  | some .end => "end"
+  | some (.piece (.data bytes)) => s!"piece.data({describeBytes bytes})"
+  | some (.piece (.trailers fields)) =>
+      s!"piece.trailers({reprStr (tlsHeaderPairs fields)})"
+  | some (.message bytes) => s!"message({describeBytes bytes})"
+
+def expectTlsHeadEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent))
+    (expectedStatus : Nat) (expectedHeaders : List (String × String)) : List String :=
+  match outcome with
+  | .ok (some (.head response)) =>
+      (if response.status.code != expectedStatus then
+        [s!"{label}: expected head status {expectedStatus}, got {response.status.code}"]
+       else [])
+      ++ (if response.version.major != 2 then
+          [s!"{label}: expected head version major 2, got {response.version.major}"]
+         else [])
+      ++ (if !tlsHeadersEqual expectedHeaders response.headers then
+          [s!"{label}: expected head headers {reprStr expectedHeaders}, got {reprStr (tlsHeaderPairs response.headers)}"]
+         else [])
+  | .ok event => [s!"{label}: expected head event, got {describeTlsStreamEvent event}"]
+  | .error failure => [s!"{label}: expected head event, got error {reprStr failure}"]
+
+def expectTlsDataEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent))
+    (expected : ByteArray) : List String :=
+  match outcome with
+  | .ok (some (.data bytes)) =>
+      if tlsBytesEqual expected bytes then []
+      else [s!"{label}: expected data {describeBytes expected}, got {describeBytes bytes}"]
+  | .ok event => [s!"{label}: expected data event, got {describeTlsStreamEvent event}"]
+  | .error failure => [s!"{label}: expected data event, got error {reprStr failure}"]
+
+def expectTlsTrailersEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent))
+    (expected : List (String × String)) : List String :=
+  match outcome with
+  | .ok (some (.trailers fields)) =>
+      if tlsHeadersEqual expected fields then []
+      else [s!"{label}: expected trailers {reprStr expected}, got {reprStr (tlsHeaderPairs fields)}"]
+  | .ok event => [s!"{label}: expected trailers event, got {describeTlsStreamEvent event}"]
+  | .error failure => [s!"{label}: expected trailers event, got error {reprStr failure}"]
+
+def expectTlsEndEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent)) : List String :=
+  match outcome with
+  | .ok (some .end) => []
+  | .ok event => [s!"{label}: expected end event, got {describeTlsStreamEvent event}"]
+  | .error failure => [s!"{label}: expected end event, got error {reprStr failure}"]
+
+def expectTlsNextNone (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent)) : List String :=
+  match outcome with
+  | .ok none => []
+  | .ok event => [s!"{label}: expected .ok none, got {describeTlsStreamEvent event}"]
+  | .error failure => [s!"{label}: expected .ok none, got error {reprStr failure}"]
+
+def expectTlsAwaitEmptyBody (label : String) (expectedStatus : Nat)
+    (expectedHeaders : List (String × String)) (expectedTrailers : List (String × String))
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) Response) :
+    List String :=
+  match outcome with
+  | .ok response =>
+      (if response.version.major != 2 then
+        [s!"{label}: expected response version major 2, got {response.version.major}"]
+       else [])
+      ++ (if response.status.code != expectedStatus then
+          [s!"{label}: expected status {expectedStatus}, got {response.status.code}"]
+         else [])
+      ++ (if !tlsHeadersEqual expectedHeaders response.headers then
+          [s!"{label}: expected headers {reprStr expectedHeaders}, got {reprStr (tlsHeaderPairs response.headers)}"]
+         else [])
+      ++ (if !tlsHeadersEqual expectedTrailers response.trailers then
+          [s!"{label}: expected trailers {reprStr expectedTrailers}, got {reprStr (tlsHeaderPairs response.trailers)}"]
+         else [])
+      ++ (if response.body.size != 0 then
+          [s!"{label}: expected an empty body, got {describeBytes response.body}"]
+         else [])
+  | .error failure =>
+      [s!"{label}: expected status {expectedStatus} with an empty body, got error {reprStr failure}"]
+
+def expectTlsAwaitCached (label : String) (expectedStatus : Nat)
+    (expectedHeaders : List (String × String)) (expectedTrailers : List (String × String))
+    (first second : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) Response) :
+    List String :=
+  expectTlsAwaitEmptyBody s!"{label} first" expectedStatus expectedHeaders expectedTrailers first
+    ++ expectTlsAwaitEmptyBody s!"{label} repeated" expectedStatus expectedHeaders
+         expectedTrailers second
+
+def expectTlsAwaitRetained (label : String) (expectedStatus : Nat)
+    (expectedHeaders : List (String × String)) (expectedBody : ByteArray)
+    (expectedTrailers : List (String × String))
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) Response) :
+    List String :=
+  match outcome with
+  | .ok response =>
+      (if response.version.major != 2 then
+        [s!"{label}: expected response version major 2, got {response.version.major}"]
+       else [])
+      ++ (if response.status.code != expectedStatus then
+          [s!"{label}: expected status {expectedStatus}, got {response.status.code}"]
+         else [])
+      ++ (if !tlsHeadersEqual expectedHeaders response.headers then
+          [s!"{label}: expected headers {reprStr expectedHeaders}, got {reprStr (tlsHeaderPairs response.headers)}"]
+         else [])
+      ++ (if !tlsBytesEqual expectedBody response.body then
+          [s!"{label}: expected body {describeBytes expectedBody}, got {describeBytes response.body}"]
+         else [])
+      ++ (if !tlsHeadersEqual expectedTrailers response.trailers then
+          [s!"{label}: expected trailers {reprStr expectedTrailers}, got {reprStr (tlsHeaderPairs response.trailers)}"]
+         else [])
+  | .error failure =>
+      [s!"{label}: expected response status {expectedStatus}, got error {reprStr failure}"]
 def expectStandaloneCloseNone (label : String)
     (outcome : Except TransportLeanin.Client.Error (Option TransportLeanin.Client.Error)) : List String :=
   match outcome with
@@ -2019,6 +2157,336 @@ def runRow13 (exe : String) : IO Bool := do
   let fH2 ← runH2cPhase exe "http2" .http2 "/h2-one" "/h2-two"
   finishRow label (fNeg ++ fH2)
 
+/-! ## Row 14 - non-retaining TLS HTTP/2 streaming, scoping and reuse -/
+
+def runNonRetainingH2NonretainingPhase (exe : String) (certs : CertPaths) :
+    IO (List String) := do
+  let label := "tls-h2-non-retaining-streaming h2-nonretaining"
+  let headersEvents : List (String × String) :=
+    [("content-type", "text/event-stream"), ("x-stream-id", "nr-events")]
+  let trailersEvents : List (String × String) :=
+    [("x-checksum", "nr-sum"), ("x-tail", "done")]
+  let headersReuse : List (String × String) :=
+    [("content-type", "text/plain"), ("x-stream-id", "nr-reuse")]
+  let headersRetain : List (String × String) :=
+    [("content-type", "text/plain"), ("x-stream-id", "nr-retain")]
+  let trailersRetain : List (String × String) :=
+    [("x-tail", "retained")]
+  withPeer label exe (peerArgsTls certs "h2-nonretaining") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port .http2 (some certs.ca)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          match ← Standalone.openStream standalone
+              (requestFor "https" "localhost" peer.port "/nr-events") .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef [s!"{label}: openStream /nr-events failed: {reprStr failure}"]
+          | .ok hEvents => do
+              let head ← StreamHandle.next? hEvents
+              let d1 ← StreamHandle.next? hEvents
+              let d2 ← StreamHandle.next? hEvents
+              let trails ← StreamHandle.next? hEvents
+              let endOut ← StreamHandle.next? hEvents
+              let noneOut ← StreamHandle.next? hEvents
+              let await1 ← StreamHandle.await hEvents
+              let await2 ← StreamHandle.await hEvents
+              let _ ← noteFailures failRef
+                (expectTlsHeadEvent s!"{label} /nr-events head" head 200 headersEvents
+                  ++ expectTlsDataEvent s!"{label} /nr-events data alpha" d1 "alpha".toUTF8
+                  ++ expectTlsDataEvent s!"{label} /nr-events data beta" d2 "beta".toUTF8
+                  ++ expectTlsTrailersEvent s!"{label} /nr-events trailers" trails trailersEvents
+                  ++ expectTlsEndEvent s!"{label} /nr-events end" endOut
+                  ++ expectTlsNextNone s!"{label} /nr-events after end" noneOut
+                  ++ expectTlsAwaitEmptyBody s!"{label} /nr-events await" 200 headersEvents
+                       trailersEvents await1
+                  ++ expectTlsAwaitCached s!"{label} /nr-events await" 200 headersEvents
+                       trailersEvents await1 await2)
+          match ← Standalone.openStream standalone
+              (requestFor "https" "localhost" peer.port "/nr-reuse") .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef [s!"{label}: openStream /nr-reuse failed: {reprStr failure}"]
+          | .ok hReuse => do
+              let head ← StreamHandle.next? hReuse
+              let dataOut ← StreamHandle.next? hReuse
+              let endOut ← StreamHandle.next? hReuse
+              let noneOut ← StreamHandle.next? hReuse
+              let awaitOut ← StreamHandle.await hReuse
+              let _ ← noteFailures failRef
+                (expectTlsHeadEvent s!"{label} /nr-reuse head" head 200 headersReuse
+                  ++ expectTlsDataEvent s!"{label} /nr-reuse data" dataOut "reuse-body".toUTF8
+                  ++ expectTlsEndEvent s!"{label} /nr-reuse end" endOut
+                  ++ expectTlsNextNone s!"{label} /nr-reuse after end" noneOut
+                  ++ expectTlsAwaitEmptyBody s!"{label} /nr-reuse await" 200 headersReuse
+                       [] awaitOut)
+          match ← Standalone.openStream standalone
+              (requestFor "https" "localhost" peer.port "/nr-retain") .streaming
+              (options := {}) with
+          | .error failure =>
+              noteFailures failRef [s!"{label}: openStream /nr-retain failed: {reprStr failure}"]
+          | .ok hRetain => do
+              let head ← StreamHandle.next? hRetain
+              let d1 ← StreamHandle.next? hRetain
+              let d2 ← StreamHandle.next? hRetain
+              let trails ← StreamHandle.next? hRetain
+              let endOut ← StreamHandle.next? hRetain
+              let noneOut ← StreamHandle.next? hRetain
+              let awaitOut ← StreamHandle.await hRetain
+              let _ ← noteFailures failRef
+                (expectTlsHeadEvent s!"{label} /nr-retain head" head 200 headersRetain
+                  ++ expectTlsDataEvent s!"{label} /nr-retain data ret-" d1 "ret-".toUTF8
+                  ++ expectTlsDataEvent s!"{label} /nr-retain data ain" d2 "ain".toUTF8
+                  ++ expectTlsTrailersEvent s!"{label} /nr-retain trailers" trails trailersRetain
+                  ++ expectTlsEndEvent s!"{label} /nr-retain end" endOut
+                  ++ expectTlsNextNone s!"{label} /nr-retain after end" noneOut
+                  ++ expectTlsAwaitRetained s!"{label} /nr-retain await" 200 headersRetain
+                       "ret-ain".toUTF8 trailersRetain awaitOut)
+          let closeOut ← Standalone.close standalone
+          let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let requests := peerRequests lines
+          let paths := requests.map fun entry => entry.2.2
+          let conns := requests.map fun entry => entry.1
+          let _ ← noteFailures failRef
+            (acceptCountFailures label 1 lines
+              ++ (if peerAlpnOffered lines == ["h2"] then []
+                  else [s!"{label}: expected offered ALPN [h2], got {reprStr (peerAlpnOffered lines)}"])
+              ++ (if peerAlpnSelected lines == ["h2"] then []
+                  else [s!"{label}: expected selected ALPN [h2], got {reprStr (peerAlpnSelected lines)}"])
+              ++ (if peerHasExact "PREFACE" lines && peerHasExact "CLIENT_SETTINGS" lines then []
+                  else [s!"{label}: expected PREFACE and CLIENT_SETTINGS"])
+              ++ (if peerHasPositiveAppBytes lines then []
+                  else [s!"{label}: peer did not observe positive decrypted application bytes"])
+              ++ (if paths == ["/nr-events", "/nr-reuse", "/nr-retain"] then []
+                  else [s!"{label}: expected paths [/nr-events, /nr-reuse, /nr-retain], got {reprStr paths}"])
+              ++ (if conns.all (· == 0) && conns.length == 3 then []
+                  else [s!"{label}: expected all three requests on connection 0, got {reprStr conns}"])
+              ++ (if peerHasExact "CLOSE 0" lines then []
+                  else [s!"{label}: peer did not observe the connection close"])
+              ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                  else [s!"{label}: peer observed an HTTP/1.1 request head"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+
+def runNonRetainingSignalPhase (exe : String) (certs : CertPaths) (phase mode pathA pathB : String)
+    (useDeadline : Bool)
+    (pred : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool)
+    (detail : String) : IO (List String) := do
+  let label := s!"tls-h2-non-retaining-streaming {phase}"
+  withPeer label exe (peerArgsTls certs mode) fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port .http2 (some certs.ca)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let signal (handle : StreamHandle) :
+        LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+          Unit) :=
+      if useDeadline then StreamHandle.deadline handle else StreamHandle.cancel handle
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let aOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port pathA) .streaming
+            (options := { retainBody := false })
+          let bOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port pathB) .streaming
+            (options := { retainBody := false })
+          match aOut, bOut with
+          | .ok a, .ok b => do
+              let signalOut ← signal a
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} first signal on A" signalOut)
+              let aNext ← StreamHandle.next? a
+              let aNext2 ← StreamHandle.next? a
+              let aAwait ← StreamHandle.await a
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} A next?" pred detail aNext
+                  ++ expectStreamFailure s!"{label} A sticky next?" pred detail aNext2
+                  ++ expectStreamFailure s!"{label} A await" pred detail aAwait)
+              let bHead ← StreamHandle.next? b
+              let bData ← StreamHandle.next? b
+              let bEnd ← StreamHandle.next? b
+              let bNone ← StreamHandle.next? b
+              let bAwait ← StreamHandle.await b
+              let _ ← noteFailures failRef
+                (expectTlsHeadEvent s!"{label} sibling head" bHead 200 []
+                  ++ expectTlsDataEvent s!"{label} sibling data" bData "sibling".toUTF8
+                  ++ expectTlsEndEvent s!"{label} sibling end" bEnd
+                  ++ expectTlsNextNone s!"{label} sibling after end" bNone
+                  ++ expectTlsAwaitEmptyBody s!"{label} sibling await" 200 [] [] bAwait)
+              let closeOut ← Standalone.close standalone
+              let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+              let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+              let requests := peerRequests lines
+              let streamA := requestStreamForPath? requests pathA
+              let rstLines := peerValues "RST_CLIENT " lines
+              let _ ← noteFailures failRef
+                (acceptCountFailures label 1 lines
+                  ++ (if peerAlpnSelected lines == ["h2"] then []
+                      else [s!"{label}: expected ALPN h2, got {reprStr (peerAlpnSelected lines)}"])
+                  ++ (if peerHasExact "PREFACE" lines && peerHasExact "CLIENT_SETTINGS" lines then []
+                      else [s!"{label}: expected PREFACE and CLIENT_SETTINGS"])
+                  ++ (if (requests.map fun entry => entry.2.2) == [pathA, pathB] then []
+                      else [s!"{label}: expected paths {reprStr [pathA, pathB]}, got {reprStr (requests.map fun entry => entry.2.2)}"])
+                  ++ (if requests.all (fun entry => entry.1 == 0) then []
+                      else [s!"{label}: expected both requests on connection 0"])
+                  ++ (match streamA with
+                      | some id =>
+                          (if rstLines == [s!"{id} 8"] then []
+                           else [s!"{label}: expected one client RST_STREAM {id} 8, got {reprStr rstLines}"])
+                          ++ (if peerValues "RST_VALIDATED " lines == [toString id] then []
+                              else [s!"{label}: peer did not validate the signaled stream {id}, got {reprStr (peerValues "RST_VALIDATED " lines)}"])
+                      | none => [s!"{label}: missing stream id for {pathA}"])
+                  ++ (if peerHasExact "CLOSE 0" lines then []
+                      else [s!"{label}: peer did not observe the connection close"])
+                  ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                      else [s!"{label}: peer observed an HTTP/1.1 request head"]))
+              pure ()
+          | _, _ => do
+              noteFailures failRef
+                ((match aOut with | .error f => [s!"{label}: openStream {pathA} failed: {reprStr f}"] | _ => [])
+                 ++ (match bOut with | .error f => [s!"{label}: openStream {pathB} failed: {reprStr f}"] | _ => []))
+              let _ ← Standalone.close standalone
+              let _ ← LeanIn.Task.Async.ofIO peer.finish
+              pure ()
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+
+def runNonRetainingResetPhase (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "tls-h2-non-retaining-streaming h2-reset"
+  withPeer label exe (peerArgsTls certs "h2-reset") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port .http2 (some certs.ca)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let aOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port "/nr-reset-a") .streaming
+            (options := { retainBody := false })
+          let bOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port "/nr-reset-b") .streaming
+            (options := { retainBody := false })
+          match aOut, bOut with
+          | .ok a, .ok b => do
+              let aNext ← StreamHandle.next? a
+              let aNext2 ← StreamHandle.next? a
+              let aAwait ← StreamHandle.await a
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} /nr-reset-a next?" (isResetStream 7)
+                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: ProtocolError.reset 7\")))"
+                    aNext
+                  ++ expectStreamFailure s!"{label} /nr-reset-a sticky next?" (isResetStream 7)
+                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: ProtocolError.reset 7\")))"
+                    aNext2
+                  ++ expectStreamFailure s!"{label} /nr-reset-a await" (isResetStream 7)
+                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: ProtocolError.reset 7\")))"
+                    aAwait)
+              let bHead ← StreamHandle.next? b
+              let bData ← StreamHandle.next? b
+              let bEnd ← StreamHandle.next? b
+              let bNone ← StreamHandle.next? b
+              let bAwait ← StreamHandle.await b
+              let _ ← noteFailures failRef
+                (expectTlsHeadEvent s!"{label} /nr-reset-b head" bHead 200 []
+                  ++ expectTlsDataEvent s!"{label} /nr-reset-b data" bData "nr-reset-b".toUTF8
+                  ++ expectTlsEndEvent s!"{label} /nr-reset-b end" bEnd
+                  ++ expectTlsNextNone s!"{label} /nr-reset-b after end" bNone
+                  ++ expectTlsAwaitEmptyBody s!"{label} /nr-reset-b await" 200 [] [] bAwait)
+              match ← Standalone.openStream standalone
+                  (requestFor "https" "localhost" peer.port "/nr-after") .streaming
+                  (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef [s!"{label}: openStream /nr-after failed: {reprStr failure}"]
+              | .ok after => do
+                  let head ← StreamHandle.next? after
+                  let dataOut ← StreamHandle.next? after
+                  let endOut ← StreamHandle.next? after
+                  let noneOut ← StreamHandle.next? after
+                  let awaitOut ← StreamHandle.await after
+                  let _ ← noteFailures failRef
+                    (expectTlsHeadEvent s!"{label} /nr-after head" head 200 []
+                      ++ expectTlsDataEvent s!"{label} /nr-after data" dataOut "nr-after".toUTF8
+                      ++ expectTlsEndEvent s!"{label} /nr-after end" endOut
+                      ++ expectTlsNextNone s!"{label} /nr-after after end" noneOut
+                      ++ expectTlsAwaitEmptyBody s!"{label} /nr-after await" 200 [] [] awaitOut)
+              let closeOut ← Standalone.close standalone
+              let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+              let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+              let requests := peerRequests lines
+              let paths := requests.map fun entry => entry.2.2
+              let conns := requests.map fun entry => entry.1
+              let _ ← noteFailures failRef
+                (acceptCountFailures label 1 lines
+                  ++ (if peerAlpnSelected lines == ["h2"] then []
+                      else [s!"{label}: expected ALPN h2, got {reprStr (peerAlpnSelected lines)}"])
+                  ++ (if peerHasExact "PREFACE" lines && peerHasExact "CLIENT_SETTINGS" lines then []
+                      else [s!"{label}: expected PREFACE and CLIENT_SETTINGS"])
+                  ++ (if peerHasPositiveAppBytes lines then []
+                      else [s!"{label}: peer did not observe positive decrypted application bytes"])
+                  ++ (if paths == ["/nr-reset-a", "/nr-reset-b", "/nr-after"] then []
+                      else [s!"{label}: expected paths [/nr-reset-a, /nr-reset-b, /nr-after], got {reprStr paths}"])
+                  ++ (if conns.all (· == 0) && conns.length == 3 then []
+                      else [s!"{label}: expected all three requests on connection 0, got {reprStr conns}"])
+                  ++ (match requestStreamForPath? requests "/nr-reset-a" with
+                      | some id =>
+                          if peerValues "RST_SENT " lines == [s!"{id} 7"] then []
+                          else [s!"{label}: expected RST_SENT [{id} 7], got {reprStr (peerValues "RST_SENT " lines)}"]
+                      | none => [s!"{label}: missing stream id for /nr-reset-a"])
+                  ++ (if peerHasExact "CLIENT_RST none" lines &&
+                         peerValues "CLIENT_RST " lines == ["none"] then []
+                      else [s!"{label}: expected no client RST_STREAM, got {reprStr (peerValues "CLIENT_RST " lines)}"])
+                  ++ (if peerHasExact "CLOSE 0" lines then []
+                      else [s!"{label}: peer did not observe the connection close"])
+                  ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                      else [s!"{label}: peer observed an HTTP/1.1 request head"]))
+              pure ()
+          | _, _ => do
+              noteFailures failRef
+                ((match aOut with | .error f => [s!"{label}: openStream /nr-reset-a failed: {reprStr f}"] | _ => [])
+                 ++ (match bOut with | .error f => [s!"{label}: openStream /nr-reset-b failed: {reprStr f}"] | _ => []))
+              let _ ← Standalone.close standalone
+              let _ ← LeanIn.Task.Async.ofIO peer.finish
+              pure ()
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+
+def runRow14 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "tls-h2-non-retaining-streaming"
+  let fEvents ← runNonRetainingH2NonretainingPhase exe certs
+  let fCancel ← runNonRetainingSignalPhase exe certs "cancel" "h2-signal-cancel"
+    "/nr-cancel-a" "/nr-cancel-b" false isCancelledStream ".stream (.cancelled)"
+  let fDeadline ← runNonRetainingSignalPhase exe certs "deadline" "h2-signal-deadline"
+    "/nr-deadline-a" "/nr-deadline-b" true isDeadlineStream ".stream (.deadline)"
+  let fReset ← runNonRetainingResetPhase exe certs
+  finishRow label (fEvents ++ fCancel ++ fDeadline ++ fReset)
+
 /-! ## Entrypoint -/
 
 def absolutePath (path : String) : Bool :=
@@ -2073,7 +2541,8 @@ def run (args : List String) : IO UInt32 := do
                     ("tls-h2-truncation-connection-loss", runRow10 exe certs),
                     ("tls-negotiation-capabilities-plan", runRow11),
                     ("tls-h1-preserved-negotiate-http1", runRow12 exe certs),
-                    ("h2c-cleartext-preserved", runRow13 exe)
+                    ("h2c-cleartext-preserved", runRow13 exe),
+                    ("tls-h2-non-retaining-streaming", runRow14 exe certs)
                   ]
                   let mut ok := true
                   for (_id, action) in rows do

@@ -242,14 +242,23 @@ structure StreamOptions where
   /-- The owner-lane binding the handle is checked against at open and at every operation. -/
   ownerGuard : OwnerGuard := .shared
   /-- Whether a `.streaming` response body is retained for the terminal `Response`. When `true`
-  (the default) HTTP/1.1 `.streaming` keeps today's retaining behavior: `next?` delivers pieces
-  and `await` returns the assembled body. When `false` the `TransportLeanin.Client` HTTP/1.1
-  `.streaming` route delivers head, non-empty data pieces, non-empty trailers and end through
-  `next?` without retaining or appending the body; `await` drains any unread pieces without
-  retaining and returns the terminal `Response` with metadata/trailers and an empty body.
-  Non-retaining mode is served only by the `TransportLeanin.Client` HTTP/1.1 `.streaming` route,
-  which refuses other kinds and HTTP/2 typed; `Http.Session`'s own transports ignore this field
-  and keep retaining. -/
+  (the default) both HTTP/1.1 and HTTP/2 `.streaming` keep today's retaining behavior: `next?`
+  delivers pieces and `await` returns the assembled body, and HTTP/2 keeps its per-frame event
+  path and 1,024-frame response cap. When `false` the `TransportLeanin.Client` HTTP/1.1 and
+  HTTP/2 `.streaming` routes are non-retaining: `next?` delivers head, non-empty data pieces,
+  non-empty trailers and end without retaining or appending the body, and `await` at any point
+  drains any unread pieces without retaining and returns the terminal `Response` with metadata,
+  trailers and an empty body (cached on repeated `await`). Both routes count delivered and
+  drained response-body payload octets cumulatively against `maxBodyBytes` (content-encoded
+  octets as delivered, padding excluded) and return a sticky `.refusal (.bodyTooLarge limit)`
+  past it; HTTP/1.1 closes its carrier, while HTTP/2 resets only that stream with `RST_STREAM`
+  CANCEL and keeps the connection reusable. On HTTP/2, unconsumed non-retaining data on one
+  stream is bounded by that stream's receive window (65,535 octets by default) while connection
+  credit is restored so sibling streams proceed, and non-retaining DATA frames are not counted
+  against the 1,024-frame response budget (header blocks keep that bound); HTTP/2 suspends
+  stream credit until each piece is consumed. Non-`.streaming` kinds with `retainBody := false`
+  are refused typed `.unsupportedKind` by `TransportLeanin.Client`; `Http.Session`'s own
+  transports ignore this field and keep retaining. -/
   retainBody : Bool := true
 deriving Repr, BEq, DecidableEq
 

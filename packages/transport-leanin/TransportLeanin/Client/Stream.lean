@@ -13,6 +13,16 @@
   handles. All driver state stays on the owner lane. An HTTP/2 `.streaming` handle maps
   `next?` onto `H2Connection.nextEvent`, delivering the response head, DATA pieces, optional
   trailers and end in order, and `await` returns the terminal `Response` with its trailers.
+  With `retainBody := false`, HTTP/2 `.streaming` is non-retaining: `next?` delivers the same
+  head, non-empty data pieces, non-empty trailers and end order without the pure core or
+  handle accumulating the body; `await` drains unread events without retaining them,
+  acknowledges their data credit, counts delivered and drained application payload octets
+  cumulatively for `maxBodyBytes`, and returns the terminal `Response` with metadata and
+  trailers and an empty body (cached on repeated `await`). Crossing `maxBodyBytes` returns a
+  sticky `.refusal (.bodyTooLarge limit)` and resets only that stream with `RST_STREAM`
+  CANCEL, so the connection and siblings stay usable. Unread non-retaining DATA on one stream
+  is bounded by the stream receive window (65,535 octets by default) and non-retaining DATA
+  frames are exempt from the 1,024-frame response budget (header blocks keep that bound).
 
   An HTTP/1.1 `.streaming` handle acquires an `H1Pool` lease and runs
   `Connection.start ... .keepAlive` on the owner lane, then delivers `next?` as the response
@@ -23,16 +33,17 @@
   head, non-empty data pieces, non-empty trailers and end order without retaining or appending
   the body, and `await` drains any unread pieces without retaining, counts delivered octets
   cumulatively for `maxBodyBytes`, and returns the terminal `Response` with metadata and
-  trailers and an empty body (cached on repeated `await`). Non-`.streaming` kinds and HTTP/2
-  `.streaming` with `retainBody := false` refuse typed as `.refusal (.unsupportedKind …)`;
-  HTTP/2 non-retaining streaming is not served here. HTTP/1.1 `.streaming` is request-body
-  write-first: the rendered request head and the whole request body or `bodySource` are
-  written before the response head is read, so HTTP/1.1 does not interleave request-body
-  streaming with response streaming. HTTP/1.1 `.duplex` remains refused typed
-  `.refusal (.unsupportedKind .duplex)` before any pool work. A `.streaming` exchange that
-  completes normally returns its carrier to the H1 pool when `Connection.reusable?` allows
-  it, so the connection can serve the next request; cancellation, deadline, over-bound
-  refusal, abandon or a read failure closes the carrier and removes it from the pool instead.
+  trailers and an empty body (cached on repeated `await`). Non-`.streaming` kinds with
+  `retainBody := false` refuse typed as `.refusal (.unsupportedKind …)` before any open;
+  default retaining HTTP/2 `.streaming` keeps its assembled body and per-frame event path.
+  HTTP/1.1 `.streaming` is request-body write-first: the rendered request head and the whole
+  request body or `bodySource` are written before the response head is read, so HTTP/1.1 does
+  not interleave request-body streaming with response streaming. HTTP/1.1 `.duplex` remains
+  refused typed `.refusal (.unsupportedKind .duplex)` before any pool work. A `.streaming`
+  exchange that completes normally returns its carrier to the H1 pool when
+  `Connection.reusable?` allows it, so the connection can serve the next request; cancellation,
+  deadline, over-bound refusal, abandon or a read failure closes the carrier and removes it
+  from the pool instead.
 -/
 import Http.Session
 import Http.Session.Transport
@@ -561,9 +572,10 @@ private def rawNext? (binding : OwnerBinding) (backend : RawHandleBackend) :
           | .error err => pure (.error (.stream (.transport err)))
       | .streaming =>
           match ← H2Connection.nextEvent conn handle with
-          | .ok none => pure (.ok none)
-          | .ok (some event) => pure (.ok (some event))
-          | .error err =>
+          | .event? none => pure (.ok none)
+          | .event? (some event) => pure (.ok (some event))
+          | .refusal refusal => pure (.error (.refusal refusal))
+          | .failure err =>
               match err with
               | .transport te =>
                   if te.isCancelled then
@@ -590,6 +602,7 @@ private def rawAwait (binding : OwnerBinding) (backend : RawHandleBackend) :
                 pure (.ok response)
           | .cancelled => pure (.error (.stream .cancelled))
           | .deadline => pure (.error (.stream .deadline))
+          | .refused refusal => pure (.error (.refusal refusal))
           | .failure err => pure (.error (.stream (.transport err)))
   | .h1 pool state limit =>
       let st ← LeanIn.Task.Async.ofIO (state.atomically do pure (← get))
@@ -704,8 +717,8 @@ private def rawDeadline (binding : OwnerBinding) (backend : RawHandleBackend) :
 
 /-! ## Policy stream operations -/
 
-/-- Configure the non-retaining body flag on an HTTP/1.1 raw handle under its mutex; other
-raw backends are unaffected. -/
+/-- Configure the non-retaining body flag on an HTTP/1.1 raw handle under its mutex; an HTTP/2
+raw handle already carries its response mode from `H2Connection.openStream`. -/
 private def configureRawRetainBody (raw : RawHandleBackend) (retainBody : Bool) :
     LeanIn.Task.Async Unit := do
   match raw with
@@ -738,6 +751,15 @@ private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBacke
       let bodyStarted? := snapshot.bodyStarted?
       let deliveryStarted := snapshot.deliveryStarted
       let outcome ← rawAwait binding raw
+      -- A raw body-bound refusal is recorded on the policy handle so later `next?`/`await` calls
+      -- return the same sticky refusal.
+      match outcome with
+      | .error (.refusal refusal) =>
+          LeanIn.Task.Async.ofIO (pb.state.atomically do
+            let st ← get
+            if st.terminalRefusal.isNone then
+              set { st with terminalRefusal := some refusal })
+      | _ => pure ()
       let sourceStarted ←
         match bodyStarted? with
         | some bodyStarted => LeanIn.Task.Async.ofIO bodyStarted.get
@@ -860,6 +882,12 @@ private def policyNext? (binding : OwnerBinding) (pb : PolicyHandleBackend) :
     | none =>
         let raw := snapshot.raw
         match ← rawNext? binding raw with
+        | .error (.refusal refusal) => do
+            LeanIn.Task.Async.ofIO (pb.state.atomically do
+              let st ← get
+              if st.terminalRefusal.isNone then
+                set { st with terminalRefusal := some refusal })
+            pure (.error (.refusal refusal))
         | .error failure => pure (.error failure)
         | .ok none => pure (.ok none)
         | .ok (some event) => do

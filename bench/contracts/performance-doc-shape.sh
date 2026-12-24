@@ -137,6 +137,14 @@
 # row-local unit and construction cells, throughput/RSS/CPU observations, limits and cadence,
 # section-scoped process-vocabulary/local-path/escape guards, and clean/dirty self-controls; it
 # asserts no measured values.
+# It also carries the Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)
+# section ordered after the TLS benchmark section and before Historical benchmark naming, with
+# its opening pointer, construction (host/toolchain/load, bounded SSE, paired 1/4 MiB large rows,
+# paused 4 MiB consumer and non-retaining-only 16 MiB row with the retaining 1024-frame response
+# budget reason), exact commands, script/driver/peer sha256 provenance, observed h2bmeta fields,
+# 13-row h2bench table with row-local unit/construction cells, throughput/RSS/CPU observations,
+# limits and cadence, no-measured-assertion wording, section-scoped process-vocabulary/local-path
+# (including /tmp/)/escape guards, and clean/dirty self-controls.
 # It also carries the Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0) section
 # ordered after the non-retaining section and before Historical benchmark naming, with its
 # opening pointer sentence, Reproducing bullet, construction (host, toolchain, pins, run-time
@@ -146,6 +154,13 @@
 # cells, throughput/connection observations, support limits and cadence, section-scoped
 # process-vocabulary/local-path/escape guards, and clean/dirty self-controls; it asserts no
 # measured values.
+# It also carries the Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)
+# section ordered after the TLS section and before Historical benchmark naming, with its
+# opening pointer sentence, construction (host, toolchain, pins, workloads, modes, warmup,
+# host/load), both exact commands, script/driver/peer sha256 provenance, h2bmeta key rows,
+# 13-row h2bench table with row-local unit and construction cells, throughput/RSS/CPU
+# observations, limits and cadence, section-scoped process-vocabulary/local-path/escape guards,
+# and clean/dirty self-controls; it asserts no measured values.
 # Run from the repository root.
 set -u
 
@@ -13524,7 +13539,7 @@ no-fallback@@@offers ALPN `["h2"]` with no silent HTTP/1.1 fallback
 one-shot@@@the one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only
 h2-cleartext@@@`H2.Pool` and `H2.Outbound` stay unchanged and cleartext
 std-unchanged@@@`TransportStd` is unchanged
-h2-streaming-followup@@@H2 non-retaining large-body streaming is a separate follow-up
+h2-streaming-followup@@@HTTP/2 non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming` route (`retainBody := false`) with its benchmark recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**
 post-handshake-auth@@@`postHandshakeAuth` remains unmapped
 cadence@@@Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the benchmark peer/driver changes.
 TC_FACTS
@@ -13727,6 +13742,315 @@ if ! tc_check_guards "$doc"; then
 fi
 if [ "$tc_group_fail" -eq 0 ]; then
   printf 'PASS section-tc: TLS benchmark heading, opening pointer, Reproducing bullet, construction/host/command/provenance/limits/cadence facts, 4-row table with row-local unit/construction cells, and section guards present\n'
+fi
+
+# --- Recorded non-retaining HTTP/2 client streaming benchmark section ---
+h2nr_h='## Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)'
+h2nr_table_header='| workload | mode | route | connections | streams | active_streams | paused_streams | frames_per_stream | total_frames | body_bytes_per_stream | total_bytes | wall_s (s) | mib_per_s | mib_per_s unit and construction | frames_per_s | frames_per_s unit and construction | client_cpu_s (s) | client_cpu_s unit and construction | cpu_s_per_mib | cpu_s_per_mib unit and construction | rss_before_kib | rss_paused_kib | rss_after_kib | rss_peak_kib | rss (KiB) unit and construction | execution | chunk_bytes | interval_ms |'
+h2nr_meta_header='| key | command A | command B |'
+h2nr_section() {
+  awk -v h="$h2nr_h" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+h2nr_section_flat() {
+  h2nr_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+h2nr_line_of() {
+  awk -v h="$1" '$0 == h {print NR; exit}' "$2"
+}
+h2nr_required_facts() {
+  cat <<'H2NR_FACTS'
+intro@@@This section records a workstation loopback run of the opt-in non-retaining HTTP/2
+retain-mode@@@(`StreamOptions.retainBody := false`) beside the default retaining mode
+options@@@(`options := {}`)
+sse@@@streams (8, 16 and 32 concurrent streams per row, 256 frames of 128 bytes per stream with 1 ms
+sse-trailers@@@pacing and final `usage`/`done` trailers
+large@@@1 MiB and 4 MiB large-body rows (16384-byte DATA
+large-trailers@@@frames with `x-checksum`/`x-tail` trailers
+16mib@@@16 MiB non-retaining-only large-body row
+retaining-budget@@@1024 DATA frames plus head and trailers = 1026 frames
+retaining-budget-not-runtime@@@not because of a runtime
+paused@@@paused 4 MiB stream A plus one active 4 MiB sibling B on one connection
+rss-paused@@@with a `rss_paused_kib` sample while A is held
+worker@@@one worker with one public `Client` configured `protocol := .http2` and
+max-connections@@@`maxConnections := 1`
+warmup@@@`--warmup 1` discard pass and one measured round
+modes@@@`options := { retainBody := false }`
+interpreted@@@`execution=interpreted`
+host@@@host `guanyin`
+kernel@@@Linux `6.18.68` x86_64, `nproc=32`, CPU
+cpu@@@`AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
+lean-commit@@@`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+pins@@@LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`,
+pinning@@@pinning `none`
+load-a@@@`9.73` before and `9.67` after
+load-b@@@`9.67` before and `9.62` after
+timestamp-a@@@`2026-12-24T14:47:59Z`
+timestamp-b@@@`2026-12-24T14:48:50Z`
+git-head@@@`2744d123bc948ea32a2ea8801493809916a60c44`
+certs-none@@@| certs | none | none |
+command-line@@@nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh
+command-a-options@@@--workloads sse,large,paused --modes retain,no-retain --routes h2c
+command-a-sse@@@--sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 --sse-interval-ms 1
+command-a-sizes@@@--sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 --rounds 1 --warmup 1
+command-a-out@@@--out <external raw output directory>/n240-h2nonretaining-final
+command-b-options@@@--workloads large --modes no-retain --routes h2c --sizes 16 --chunk-bytes 16384
+command-b-out@@@--out <external raw output directory>/n240-h2nonretaining-16mib
+exit-status@@@Both commands exited 0; the first took 51 s and the second 9 s
+script-provenance@@@script `bench/scripts/run-client-http2-nonretaining-bench.sh` sha256 `84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25`
+driver-provenance@@@driver template `bench/scripts/client-http2-streaming-driver.lean` sha256 `a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7`
+peer-provenance@@@loopback peer `bench/scripts/http2-streaming-peer.c` sha256 `8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5`
+raw-external@@@rows stay external and untracked
+no-measured@@@measured values are recorded, never asserted
+no-allocation@@@no public allocation or copy counter
+tls-not-measured@@@TLS HTTP/2 benchmark rows were not measured in this section
+h1-not-measured@@@same-workload HTTP/1.1 comparison was not measured in this section
+limits@@@single-round interpreted sample
+load-limit@@@host load around 9.6-9.7 during the run
+sse-bounded@@@not a 10-60 minute provider SSE session
+paused-limit@@@one paused stream plus one active sibling per row
+cadence@@@Re-measure this section when the HTTP/2 client streaming path, its flow-control or transport code, the LeanIn pin, or the benchmark driver, peer or script changes.
+H2NR_FACTS
+}
+h2nr_check_heading() {
+  local path="$1" count line tc_line hist_line
+  count="$(grep -cxF -- "$h2nr_h" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-h2nr: benchmark section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  line="$(h2nr_line_of "$h2nr_h" "$path")"
+  tc_line="$(h2nr_line_of "$tc_h" "$path")"
+  hist_line="$(h2nr_line_of "$v027_hist" "$path")"
+  if [ -z "$line" ] || [ -z "$tc_line" ] || [ -z "$hist_line" ] ||
+    [ "$line" -le "$tc_line" ] || [ "$line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-h2nr: benchmark section not ordered after the TLS section and before Historical benchmark naming\n' >&2
+    return 1
+  fi
+  return 0
+}
+h2nr_check_opening() {
+  local path="$1" flat
+  flat="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $flat != *'**Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**'* ]]; then
+    printf 'FAIL opening-h2nr: opening pointer to HTTP/2 non-retaining benchmark section missing\n' >&2
+    return 1
+  fi
+  return 0
+}
+h2nr_check_facts() {
+  local path="$1" flat line needle label bad=0
+  flat="$(h2nr_section_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-h2nr: benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL facts-h2nr: missing %s (%s)\n' "$label" "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(h2nr_required_facts)"
+  if ! h2nr_section "$path" | grep -qxF -- "$h2nr_meta_header"; then
+    printf 'FAIL facts-h2nr: observed h2bmeta table header missing or altered\n' >&2
+    bad=1
+  fi
+  local key
+  for key in timestamp host kernel arch nproc cpu_model lean_version lean_commit git_head \
+    leanin_pin sc_tls_pin pinning load_before load_after workloads modes routes sse_streams \
+    sse_frames sse_frame_bytes sse_interval_ms sizes paused_bytes chunk_bytes rounds warmup \
+    execution certs out_dir script_sha256 driver_sha256 peer_sha256 cadence caveat; do
+    if ! h2nr_section "$path" | grep -qE "^\| $key \| "; then
+      printf 'FAIL facts-h2nr: h2bmeta table missing key %s\n' "$key" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+h2nr_check_table() {
+  local path="$1" counts data missing identity_missing
+  if ! grep -qxF -- "$h2nr_table_header" "$path"; then
+    printf 'FAIL tables-h2nr: raw h2bench table header missing or altered\n' >&2
+    return 1
+  fi
+  counts="$(awk -v hdr="$h2nr_table_header" '
+    $0 == hdr {on=1; next}
+    on && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)+[[:space:]]*\|$/) next
+      data++
+      if (index($0, "MiB/s; total_bytes / (1048576 * wall_s)") == 0 ||
+          index($0, "frames/s; total_frames / wall_s") == 0 ||
+          index($0, "s; /proc/self/stat utime+stime ticks / clkTck") == 0 ||
+          index($0, "CPU-s/MiB; client_cpu_s / (total_bytes / 1048576)") == 0 ||
+          index($0, "KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload") == 0) missing++
+      next
+    }
+    on {exit}
+    END {print data+0 " " missing+0}' "$path")"
+  data="${counts%% *}"
+  missing="${counts#* }"
+  if [ "$data" -ne 13 ]; then
+    printf 'FAIL tables-h2nr: raw table has %s data rows, expected 13\n' "$data" >&2
+    return 1
+  fi
+  if [ "$missing" -ne 0 ]; then
+    printf 'FAIL tables-h2nr: %s data rows lack a row-local unit/construction cell\n' "$missing" >&2
+    return 1
+  fi
+  identity_missing=0
+  local sec n mode frames body
+  sec="$(h2nr_section "$path")"
+  for n in 8 16 32; do
+    for mode in retain no-retain; do
+      if ! printf '%s\n' "$sec" | grep -qE "^\| sse \| $mode \| client-1w-h2c \| 1 \| $n \|"; then
+        printf 'FAIL tables-h2nr: missing sse %s row for %s streams\n' "$mode" "$n" >&2
+        identity_missing=1
+      fi
+    done
+  done
+  for mode in retain no-retain; do
+    for spec in '64 1048576' '256 4194304'; do
+      frames="${spec%% *}"
+      body="${spec#* }"
+      if ! printf '%s\n' "$sec" | grep -qE "^\| large \| $mode \| client-1w-h2c \| 1 \| 1 \| 1 \| 0 \| $frames \| $frames \| $body \|"; then
+        printf 'FAIL tables-h2nr: missing large %s %s MiB row\n' "$mode" "$((body / 1048576))" >&2
+        identity_missing=1
+      fi
+    done
+    if ! printf '%s\n' "$sec" | grep -qE "^\| paused \| $mode \| client-1w-h2c \| 1 \| 2 \| 1 \| 1 \| 256 \| 512 \| 4194304 \| 8388608 \|"; then
+      printf 'FAIL tables-h2nr: missing paused %s row\n' "$mode" >&2
+      identity_missing=1
+    fi
+  done
+  if ! printf '%s\n' "$sec" | grep -qE '^\| large \| no-retain \| client-1w-h2c \| 1 \| 1 \| 1 \| 0 \| 1024 \| 1024 \| 16777216 \|'; then
+    printf 'FAIL tables-h2nr: missing 16 MiB non-retaining-only row\n' >&2
+    identity_missing=1
+  fi
+  if printf '%s\n' "$sec" | grep -qE '^\| large \| retain \|.*\| 16777216 \|'; then
+    printf 'FAIL tables-h2nr: unexpected large retain 16 MiB row\n' >&2
+    identity_missing=1
+  fi
+  return "$identity_missing"
+}
+h2nr_guard_process_vocab() {
+  h2nr_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+h2nr_guard_local_path() {
+  h2nr_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+h2nr_guard_escape() {
+  h2nr_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+h2nr_guard_measured_assertion() {
+  h2nr_section "$1" | grep -qiE '\b(asserts? (a |an )?measured|measured (value|values?) (are|is) asserted)\b'
+}
+h2nr_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(h2nr_section "$path")" ]; then
+    printf 'FAIL guards-h2nr: benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  if h2nr_guard_process_vocab "$path"; then
+    printf 'FAIL guards-h2nr: process or plan vocabulary in benchmark section\n' >&2
+    bad=1
+  fi
+  if h2nr_guard_local_path "$path"; then
+    printf 'FAIL guards-h2nr: machine-local, scratch, or /tmp path in benchmark section\n' >&2
+    bad=1
+  fi
+  if h2nr_guard_escape "$path"; then
+    printf 'FAIL guards-h2nr: escape artifact in benchmark section\n' >&2
+    bad=1
+  fi
+  if h2nr_guard_measured_assertion "$path"; then
+    printf 'FAIL guards-h2nr: declared measured assertion in benchmark section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+h2nr_tmp="$(mktemp -d)"
+h2nr_control_fail=0
+h2nr_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-h2nr: %s detector result unexpected\n' "$name" >&2
+    h2nr_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-h2nr: %s\n' "$name"
+}
+h2nr_clean="$h2nr_tmp/clean.md"
+cp -- "$doc" "$h2nr_clean"
+if grep -qF -- "$h2nr_h" "$h2nr_clean"; then
+  h2nr_control_check clean-heading h2nr_check_heading "$h2nr_clean" "$h2nr_clean" clean-pass
+  h2nr_control_check clean-opening h2nr_check_opening "$h2nr_clean" "$h2nr_clean" clean-pass
+  h2nr_control_check clean-facts h2nr_check_facts "$h2nr_clean" "$h2nr_clean" clean-pass
+  h2nr_control_check clean-table h2nr_check_table "$h2nr_clean" "$h2nr_clean" clean-pass
+  h2nr_control_check clean-guards h2nr_check_guards "$h2nr_clean" "$h2nr_clean" clean-pass
+  awk -v h="$h2nr_h" '$0 == h {next} {print}' "$h2nr_clean" >"$h2nr_tmp/dirty-missing-heading.md"
+  h2nr_control_check missing-heading h2nr_check_heading "$h2nr_tmp/dirty-missing-heading.md" "$h2nr_clean" dirty-fail
+  awk -v h="$h2nr_h" -v tc="$tc_h" '$0 == h {next} {if ($0 == tc && !done) {print h; done=1} print}' \
+    "$h2nr_clean" >"$h2nr_tmp/dirty-before-tls.md"
+  h2nr_control_check wrong-order-before-tls h2nr_check_heading "$h2nr_tmp/dirty-before-tls.md" "$h2nr_clean" dirty-fail
+  awk -v h="$h2nr_h" -v hist="$v027_hist" '$0 == h {next} {print; if ($0 == hist && !done) {print h; done=1}}' \
+    "$h2nr_clean" >"$h2nr_tmp/dirty-after-historical.md"
+  h2nr_control_check wrong-order-after-historical h2nr_check_heading "$h2nr_tmp/dirty-after-historical.md" "$h2nr_clean" dirty-fail
+  nv_remove_literal '**Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**' "$h2nr_clean" "$h2nr_tmp/dirty-opening.md"
+  h2nr_control_check missing-opening h2nr_check_opening "$h2nr_tmp/dirty-opening.md" "$h2nr_clean" dirty-fail
+  nv_remove_literal '84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25' "$h2nr_clean" "$h2nr_tmp/dirty-fact.md"
+  h2nr_control_check missing-fact h2nr_check_facts "$h2nr_tmp/dirty-fact.md" "$h2nr_clean" dirty-fail
+  awk -v hdr="$h2nr_table_header" '
+    $0 == hdr { print; if ((getline sep) > 0) print sep; if ((getline row) > 0) next; next }
+    { print }
+  ' "$h2nr_clean" >"$h2nr_tmp/dirty-table-row.md"
+  h2nr_control_check missing-table-row h2nr_check_table "$h2nr_tmp/dirty-table-row.md" "$h2nr_clean" dirty-fail
+  nv_remove_literal 'frames/s; total_frames / wall_s' "$h2nr_clean" "$h2nr_tmp/dirty-table-construction.md"
+  h2nr_control_check missing-row-construction h2nr_check_table "$h2nr_tmp/dirty-table-construction.md" "$h2nr_clean" dirty-fail
+  awk -v h="$h2nr_h" '$0 == h {print; print "synthetic planner note"; next} {print}' "$h2nr_clean" >"$h2nr_tmp/dirty-vocab.md"
+  h2nr_control_check section-vocab h2nr_check_guards "$h2nr_tmp/dirty-vocab.md" "$h2nr_clean" dirty-fail
+  awk -v h="$h2nr_h" '$0 == h {print; print "synthetic /tmp/example"; next} {print}' "$h2nr_clean" >"$h2nr_tmp/dirty-path.md"
+  h2nr_control_check section-local-path h2nr_check_guards "$h2nr_tmp/dirty-path.md" "$h2nr_clean" dirty-fail
+  awk -v h="$h2nr_h" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$h2nr_clean" >"$h2nr_tmp/dirty-escape.md"
+  h2nr_control_check section-escape h2nr_check_guards "$h2nr_tmp/dirty-escape.md" "$h2nr_clean" dirty-fail
+  awk -v h="$h2nr_h" '$0 == h {print; print "the benchmark asserts measured values"; next} {print}' "$h2nr_clean" >"$h2nr_tmp/dirty-measured-assertion.md"
+  h2nr_control_check section-measured-assertion h2nr_check_guards "$h2nr_tmp/dirty-measured-assertion.md" "$h2nr_clean" dirty-fail
+fi
+if [ "$h2nr_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-h2nr: benchmark section detector controls failed\n' >&2
+  fail=1
+fi
+rm -rf -- "$h2nr_tmp"
+
+h2nr_group_fail=0
+if ! h2nr_check_heading "$doc"; then
+  fail=1
+  h2nr_group_fail=1
+fi
+if ! h2nr_check_opening "$doc"; then
+  fail=1
+  h2nr_group_fail=1
+fi
+if ! h2nr_check_facts "$doc"; then
+  fail=1
+  h2nr_group_fail=1
+fi
+if ! h2nr_check_table "$doc"; then
+  fail=1
+  h2nr_group_fail=1
+fi
+if ! h2nr_check_guards "$doc"; then
+  fail=1
+  h2nr_group_fail=1
+fi
+if [ "$h2nr_group_fail" -eq 0 ]; then
+  printf 'PASS section-h2nr: HTTP/2 non-retaining benchmark heading, opening pointer, construction/host/command/provenance/limits/cadence facts, 13-row h2bench table with row-local unit/construction cells, h2bmeta keys, and section guards present\n'
 fi
 
 exit "$fail"
