@@ -10679,10 +10679,17 @@ with one measured round per arm, an interpreted Lean driver (`execution=interpre
 generated loopback certificates, host load around 11 during the run, and no thresholds asserted;
 they are not a reference-instance baseline and measured values are recorded, never asserted. The
 benchmark covers only the bodyless GET workload through the pooled/multiplexed `Client` route.
-The supported TLS route and its limits are: verified TLS HTTP/2 is opt-in under explicit `.http2`
-on the pooled/multiplexed `TransportLeanin.Client`, `Standalone` and `OriginPool` routes;
-`.negotiate` over HTTPS stays HTTP/1.1 TLS with ALPN `["http/1.1"]`; explicit `.http2` over HTTPS
-offers ALPN `["h2"]` with no silent HTTP/1.1 fallback; the one-shot
+The supported TLS route and its limits are: the pooled/multiplexed `TransportLeanin.Client`,
+`Standalone` and `OriginPool` routes select verified TLS HTTP/2 under explicit `.http2` and under
+HTTPS `.negotiate`; explicit `.http2` over HTTPS offers ALPN `["h2"]` with no silent HTTP/1.1
+fallback (an absent selection is refused as `unsupportedAlpn "none"`), while HTTPS `.negotiate`
+performs one verified TLS handshake offering ALPN
+`["h2", "http/1.1"]` and selects one HTTP/2 connection actor for `h2` or the bounded HTTP/1.1 TLS
+pool seeded with that connection for `http/1.1` or no ALPN (later pool connections offer ALPN
+`["http/1.1"]` only), caching the choice per `(worker, origin, PoolKey)` with single-flight
+first negotiation, no probe or second handshake, no post-selection protocol fallback (an H2
+replacement offers ALPN `["h2"]` only) and a failed first negotiation not cached; explicit
+`.http1` keeps the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; the one-shot
 `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `TransportLeanin.H2.Carrier`,
 `H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; HTTP/2
 non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming`

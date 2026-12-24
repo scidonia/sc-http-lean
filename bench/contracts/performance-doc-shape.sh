@@ -13543,7 +13543,10 @@ observed-throughput@@@Throughput and connections:
 observed-limits@@@Limits and cadence:
 no-threshold@@@no thresholds asserted
 not-reference@@@not a reference-instance baseline
-negotiate-h1@@@`.negotiate` over HTTPS stays HTTP/1.1 TLS with ALPN `["http/1.1"]`
+explicit-http2@@@explicit `.http2` over HTTPS offers ALPN `["h2"]` with no silent HTTP/1.1 fallback (an absent selection is refused as `unsupportedAlpn "none"`)
+negotiate-adaptive@@@HTTPS `.negotiate` performs one verified TLS handshake offering ALPN `["h2", "http/1.1"]` and selects one HTTP/2 connection actor for `h2` or the bounded HTTP/1.1 TLS pool seeded with that connection for `http/1.1` or no ALPN (later pool connections offer ALPN `["http/1.1"]` only)
+negotiate-cache@@@caching the choice per `(worker, origin, PoolKey)` with single-flight first negotiation, no probe or second handshake, no post-selection protocol fallback (an H2 replacement offers ALPN `["h2"]` only) and a failed first negotiation not cached
+explicit-http1@@@explicit `.http1` keeps the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`
 no-fallback@@@offers ALPN `["h2"]` with no silent HTTP/1.1 fallback
 one-shot@@@the one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only
 h2-cleartext@@@`H2.Pool` and `H2.Outbound` stay unchanged and cleartext
@@ -13704,6 +13707,8 @@ if grep -qF -- "$tc_h" "$tc_clean"; then
   tc_control_check missing-reproducing tc_check_reproducing "$tc_tmp/dirty-reproducing.md" "$tc_clean" dirty-fail
   nv_remove_literal '2026-12-24T07:06:58Z' "$tc_clean" "$tc_tmp/dirty-fact.md"
   tc_control_check missing-fact tc_check_facts "$tc_tmp/dirty-fact.md" "$tc_clean" dirty-fail
+  nv_remove_literal 'no probe or second handshake' "$tc_clean" "$tc_tmp/dirty-adaptive-fact.md"
+  tc_control_check missing-adaptive-fact tc_check_facts "$tc_tmp/dirty-adaptive-fact.md" "$tc_clean" dirty-fail
   awk -v hdr="$tc_table_header" '
     $0 == hdr { print; if ((getline sep) > 0) print sep; if ((getline row) > 0) next; next }
     { print }

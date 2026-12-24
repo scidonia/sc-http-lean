@@ -154,12 +154,19 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   route the ALPN offer preserves the caller's order, and only no selection or `http/1.1` is
   accepted. The pooled/multiplexed `TransportLeanin.Client` routes (`Client`, `Standalone`,
   `OriginPool`) serve verified TLS HTTP/2 under explicit `.http2` (ALPN `["h2"]`, typed ALPN and
-  certificate refusals, no silent HTTP/1.1 fallback), while `.negotiate` and `.http1` over
-  `https` stay verified HTTP/1.1 TLS with ALPN `["http/1.1"]`; cleartext h2c is unchanged,
+  certificate refusals, no silent HTTP/1.1 fallback), and HTTPS `.negotiate` performs one
+  verified TLS handshake offering ALPN `["h2", "http/1.1"]` to select one HTTP/2 connection actor
+  adopting that connection on `h2` or the bounded HTTP/1.1 TLS pool seeded with it on
+  `http/1.1` or no ALPN (later pool connections offer ALPN `["http/1.1"]` only), caching the
+  choice per `(worker, origin, PoolKey)` with single-flight first negotiation, a failed first
+  negotiation not cached, and no post-selection protocol fallback (an H2 replacement offers ALPN
+  `["h2"]` only); explicit `.http1` stays verified HTTP/1.1 TLS with ALPN `["http/1.1"]`;
+  cleartext h2c is unchanged,
   `TransportLeanin.H2.Carrier`/`H2.Pool`/`H2.Outbound` stay cleartext, `TransportStd` is
   unchanged, verified TLS HTTP/2 serves the same non-retaining `.streaming` mode under explicit
-  `.http2` (ALPN `h2`, no silent fallback) with its correctness contract row and benchmark
-  section, and `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`.
+  `.http2` and adaptive `.negotiate` (ALPN `h2`, no silent fallback) with its correctness
+  contract rows and benchmark sections, and `postHandshakeAuth` remains unmapped in
+  `TransportLeanin.Config`.
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
   carrier observations and engine inputs and imports only the pure HTTP package.
 - The `TransportLeanin.Pool` module exposes `pooledCarrier`, owner-lane default `pooledPool`, and
@@ -238,9 +245,10 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   independent no-`lake_exe` verification suite
   `packages/transport-leanin/check/ClientVerificationContract.lean` (CV1-CV12, with `GAP CV11`
   recording documented limitations, and its focused command in `AGENTS.md`) covers the facade
-  through check-owned in-process loopback peers; the verified TLS HTTP/2 contract
-  `transport-leanin-tls-h2-client-contract` covers ALPN selection/refusal, certificate refusal,
-  multiplexing, reset/GOAWAY scoping and reuse on the pooled/multiplexed routes through a
+  through check-owned in-process loopback peers; the verified TLS HTTP/2 and adaptive ALPN
+  contract `transport-leanin-tls-h2-client-contract` covers ALPN selection/refusal, certificate
+  refusal, multiplexing, reset/GOAWAY scoping, reuse and adaptive HTTPS `.negotiate` H2-vs-H1
+  single-handshake selection, caching and pool sizing on the pooled/multiplexed routes through a
   check-owned loopback TLS peer; the client-facade benchmark
   `bench/contracts/client-facade-bench.sh` and the HTTPS/TLS client H2 vs H1 benchmark
   `bench/scripts/run-tls-client-bench.sh` have their recorded rows in `docs/PERFORMANCE.md`.
@@ -1105,7 +1113,9 @@ re-export the negotiation seam, so import `TransportStd.Negotiation` and call
 or scheme returns a typed refusal before carrier work. The one-shot `Negotiation.openStream`/
 `openExchange` route stays HTTP/1.1-only (explicit `.http2` on `https` is refused there); the
 pooled/multiplexed `TransportLeanin.Client` routes serve explicit `.http2` on `https` as verified
-TLS HTTP/2 with ALPN `["h2"]`. To drive the unified session stream policy,
+TLS HTTP/2 with ALPN `["h2"]`, and HTTPS `.negotiate` there as one verified TLS handshake
+offering `["h2", "http/1.1"]` that selects H2 or the seeded bounded H1 TLS pool. To drive the
+unified session stream policy,
 construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?` (for example
 `TransportLeanin.H2.Outbound.sessionTransport` or `Http.Session.Pool.toTransport`), optionally set
 `Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
@@ -1180,14 +1190,17 @@ request bytes, headers and replay behavior keep their legacy behavior.
   outbound dispatcher also open HTTP/2 streams over one pinned connection, the pooled/multiplexed
   `TransportLeanin.Client` (`Client`, `Standalone`, `OriginPool`) routes carry verified TLS
   HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection (typed ALPN and
-  certificate refusals, no silent HTTP/1.1 fallback), and the outbound dispatcher's redirect route
+  certificate refusals, no silent HTTP/1.1 fallback) and under adaptive HTTPS `.negotiate` from a
+  single verified TLS handshake offering `["h2", "http/1.1"]` that selects H2 or the seeded
+  bounded H1 TLS pool (no post-selection fallback, choice cached per worker/origin/PoolKey), and
+  the outbound dispatcher's redirect route
   follows redirect chains over cleartext h2c sessions (opening a new session across origins; TLS
-  and retry integration are not part of that route). `.negotiate` over HTTPS stays HTTP/1.1 TLS,
-  the one-shot exchange routes stay HTTP/1.1 TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay
+  and retry integration are not part of that route). The one-shot exchange routes stay HTTP/1.1
+  TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay
   cleartext, `TransportStd` is unchanged, verified TLS HTTP/2 non-retaining streaming is
-  supported under explicit `.http2` (ALPN `h2`, no silent fallback) with its correctness
-  contract row and the HTTP/2 benchmark section, and `postHandshakeAuth` remains unmapped in
-  `TransportLeanin.Config`. The unified
+  supported under explicit `.http2` and adaptive `.negotiate` (ALPN `h2`, no silent fallback)
+  with its correctness contract rows and benchmark sections, and `postHandshakeAuth` remains
+  unmapped in `TransportLeanin.Config`. The unified
   `Http.Session` stream policy applies retry, redirect, trace and body-bound controls to await-only,
   duplex, subscription and streaming streams through a transport's stream capability; the client
   adapters serve `.streaming`, while `Outbound.sessionTransport` serves await-only, duplex and
