@@ -241,6 +241,14 @@ structure StreamOptions where
   maxBodyBytes : Option Nat := none
   /-- The owner-lane binding the handle is checked against at open and at every operation. -/
   ownerGuard : OwnerGuard := .shared
+  /-- Whether a `.streaming` response body is retained for the terminal `Response`. When `true`
+  (the default) HTTP/1.1 `.streaming` keeps today's retaining behavior: `next?` delivers pieces
+  and `await` returns the assembled body. When `false` the `TransportLeanin.Client` HTTP/1.1
+  `.streaming` route delivers head, non-empty data pieces, non-empty trailers and end through
+  `next?` without retaining or appending the body; `await` drains any unread pieces without
+  retaining and returns the terminal `Response` with metadata/trailers and an empty body. Other
+  kinds and other transports are not served in non-retaining mode and refuse typed. -/
+  retainBody : Bool := true
 deriving Repr, BEq, DecidableEq
 
 /-- The raw handle one adapter returns for one unified stream attempt. Its operations are typed in

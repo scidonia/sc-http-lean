@@ -89,6 +89,9 @@ structure HandleState where
   trailers : Array Header := #[]
   ended : Bool := false
   signal? : Option (Http.Session.StreamFailure Error) := none
+  retainBody : Bool := true
+  deliveredBytes : Nat := 0
+  refusal? : Option Http.Session.StreamRefusal := none
 
 /-- The raw backend handle for one concrete attempt. -/
 inductive RawHandleBackend where
@@ -116,6 +119,7 @@ structure PolicyHandleBackend where
   settings : PolicySettings
   kind : Http.Session.StreamKind
   options : Http.Session.StreamOptions
+  retainBody : Bool
   baseLimit : Nat
   openRaw : Request → Http.Session.StreamKind → Nat →
     LeanIn.Task.Async
@@ -178,6 +182,11 @@ private inductive H1StreamingAwaitOutcome where
   | success (body : ByteArray) (trailers : Array Header) (reusable : Bool)
   | failure (error : Error)
 
+private inductive H1CountAwaitOutcome where
+  | success (trailers : Array Header) (reusable : Bool)
+  | overBound
+  | failure (error : Error)
+
 /-- Drain the remaining pieces of an HTTP/1.1 `.streaming` response into a bounded accumulator
 and accumulate trailing fields in wire order. -/
 private partial def drainH1Streaming (stream : TransportLeanin.Stream)
@@ -194,6 +203,24 @@ private partial def drainH1Streaming (stream : TransportLeanin.Stream)
   | .ok (some (.trailers fields)) =>
       drainH1Streaming stream body (trailers ++ fields)
 
+/-- Drain the remaining pieces of an HTTP/1.1 `.streaming` response without retaining body
+bytes, counting each data piece against `limit` and collecting trailing fields in wire order.
+Returns `.ok none` when the cumulative count exceeds `limit`. -/
+private partial def drainH1StreamingCount (limit : Nat) (stream : TransportLeanin.Stream)
+    (count : Nat) (trailers : Array Header) :
+    LeanIn.Task.Async (Except Error (Option (Nat × Array Header))) := do
+  match ← TransportLeanin.Stream.read? stream with
+  | .error err => pure (.error (errorOfTransportError err))
+  | .ok none => pure (.ok (some (count, trailers)))
+  | .ok (some (.data bytes)) =>
+      let next := count + bytes.size
+      if next > limit then
+        pure (.ok none)
+      else
+        drainH1StreamingCount limit stream next trailers
+  | .ok (some (.trailers fields)) =>
+      drainH1StreamingCount limit stream count (trailers ++ fields)
+
 /-- Pull the next incremental event of an HTTP/1.1 `.streaming` response: the response head
 once, then non-empty DATA pieces, non-empty trailers, and end on normal completion. Completion
 applies the reusable check and returns the carrier to the pool once; a read failure closes the
@@ -204,12 +231,11 @@ private partial def rawNextH1Streaming (binding : OwnerBinding)
       (Except (Http.Session.StreamPolicyFailure Error)
         (Option Http.Session.StreamEvent)) := do
   let pre ← LeanIn.Task.Async.ofIO (state.atomically do pure (← get))
-  match pre.signal? with
-  | some signal => pure (.error (.stream signal))
-  | none =>
-      match pre.failure? with
-      | some err => pure (.error (.stream (.transport err)))
-      | none =>
+  match pre.refusal?, pre.signal?, pre.failure? with
+  | some refusal, _, _ => pure (.error (.refusal refusal))
+  | none, some signal, _ => pure (.error (.stream signal))
+  | none, none, some err => pure (.error (.stream (.transport err)))
+  | none, none, none =>
           if pre.ended then
             pure (.ok none)
           else if !pre.headEmitted then
@@ -288,7 +314,9 @@ private partial def rawNextH1Streaming (binding : OwnerBinding)
                     else do
                       let _ ← LeanIn.Task.Async.ofIO (state.atomically do
                         let cur ← get
-                        set { cur with body := cur.body ++ bytes })
+                        set { cur with
+                          deliveredBytes := cur.deliveredBytes + bytes.size
+                          body := if cur.retainBody then cur.body ++ bytes else cur.body })
                       pure (.ok (some (.data bytes)))
                 | .ok (some (.trailers fields)) =>
                     if fields.isEmpty then
@@ -308,84 +336,157 @@ private def rawAwaitH1Streaming (binding : OwnerBinding) (pool : H1Pool)
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) Response) := do
   let st ← LeanIn.Task.Async.ofIO (state.atomically do pure (← get))
-  match st.signal? with
-  | some signal => pure (.error (.stream signal))
+  match st.refusal? with
+  | some refusal => pure (.error (.refusal refusal))
   | none =>
-      match st.result? with
-      | some response => pure (.ok response)
+      match st.signal? with
+      | some signal => pure (.error (.stream signal))
       | none =>
-          match st.failure? with
-          | some err => pure (.error (.stream (.transport err)))
+          match st.result? with
+          | some response => pure (.ok response)
           | none =>
-              if st.completed then
-                pure (.ok { version := st.head.version, status := st.head.status,
-                            headers := st.head.headers, body := st.body,
-                            trailers := st.trailers })
-              else
-                match st.stream? with
-                | none => pure (.error (.stream (.transport .closed)))
-                | some stream =>
-                    let exchange : LeanIn.Task.Async H1StreamingAwaitOutcome := do
-                      let seed := Http.Wire.BodyAccumulator.bounded limit
-                      match seed.add st.body with
-                      | .error wireError =>
-                          let _ ← TransportLeanin.Stream.close stream
-                          pure (.failure (.transport (.protocolFailed (.wire wireError))))
-                      | .ok acc =>
-                          match ← drainH1Streaming stream acc st.trailers with
-                          | .error err =>
-                              let _ ← TransportLeanin.Stream.close stream
-                              pure (.failure err)
-                          | .ok (acc, trailers) =>
-                              let reusableRes ← TransportLeanin.Connection.reusable?
-                                st.lease.connection
-                              let reusable :=
-                                match reusableRes with
-                                | .ok value => value
-                                | .error _ => false
-                              pure (.success acc.body trailers reusable)
-                    match ← binding.runAsync exchange with
-                    | .failure err => do
-                        let _ ← H1Pool.release pool st.lease false
-                        let mapped ← LeanIn.Task.Async.ofIO do
-                          if ← H1Pool.drainExpired pool then
-                            pure Error.drainDeadline
-                          else
-                            pure err
-                        let _ ← LeanIn.Task.Async.ofIO (state.atomically do
-                          let cur ← get
-                          set { cur with completed := true, released := true,
-                                         stream? := none, ended := true,
-                                         failure? := some mapped })
-                        pure (.error (.stream (.transport mapped)))
-                    | .success body trailers reusable => do
-                        let response : Response := {
-                          version := st.head.version
-                          status := st.head.status
-                          headers := st.head.headers
-                          body := body
-                          trailers := trailers }
-                        let installed ← LeanIn.Task.Async.ofIO
-                          (α := Except (Http.Session.StreamFailure Error) Bool)
-                          (state.atomically do
-                            let cur ← get
-                            match cur.signal? with
-                            | some signal => pure (.error signal)
-                            | none =>
-                                if cur.completed then
-                                  pure (.ok false)
+              match st.failure? with
+              | some err => pure (.error (.stream (.transport err)))
+              | none =>
+                  if st.completed then
+                    pure (.ok { version := st.head.version, status := st.head.status,
+                                headers := st.head.headers, body := st.body,
+                                trailers := st.trailers })
+                  else
+                    match st.stream? with
+                    | none => pure (.error (.stream (.transport .closed)))
+                    | some stream =>
+                        if st.retainBody then
+                          let exchange : LeanIn.Task.Async H1StreamingAwaitOutcome := do
+                            let seed := Http.Wire.BodyAccumulator.bounded limit
+                            match seed.add st.body with
+                            | .error wireError =>
+                                let _ ← TransportLeanin.Stream.close stream
+                                pure (.failure (.transport (.protocolFailed (.wire wireError))))
+                            | .ok acc =>
+                                match ← drainH1Streaming stream acc st.trailers with
+                                | .error err =>
+                                    let _ ← TransportLeanin.Stream.close stream
+                                    pure (.failure err)
+                                | .ok (acc, trailers) =>
+                                    let reusableRes ← TransportLeanin.Connection.reusable?
+                                      st.lease.connection
+                                    let reusable :=
+                                      match reusableRes with
+                                      | .ok value => value
+                                      | .error _ => false
+                                    pure (.success acc.body trailers reusable)
+                          match ← binding.runAsync exchange with
+                          | .failure err => do
+                              let _ ← H1Pool.release pool st.lease false
+                              let mapped ← LeanIn.Task.Async.ofIO do
+                                if ← H1Pool.drainExpired pool then
+                                  pure Error.drainDeadline
                                 else
-                                  set { cur with completed := true, released := true,
-                                                  stream? := none, ended := true,
-                                                  body := body, trailers := trailers,
-                                                  result? := some response }
-                                  pure (.ok true))
-                        match installed with
-                        | .error signal => pure (.error (.stream signal))
-                        | .ok false => pure (.ok response)
-                        | .ok true =>
-                            let _ ← H1Pool.release pool st.lease reusable
-                            pure (.ok response)
+                                  pure err
+                              let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+                                let cur ← get
+                                set { cur with completed := true, released := true,
+                                               stream? := none, ended := true,
+                                               failure? := some mapped })
+                              pure (.error (.stream (.transport mapped)))
+                          | .success body trailers reusable => do
+                              let response : Response := {
+                                version := st.head.version
+                                status := st.head.status
+                                headers := st.head.headers
+                                body := body
+                                trailers := trailers }
+                              let installed ← LeanIn.Task.Async.ofIO
+                                (α := Except (Http.Session.StreamFailure Error) Bool)
+                                (state.atomically do
+                                  let cur ← get
+                                  match cur.signal? with
+                                  | some signal => pure (.error signal)
+                                  | none =>
+                                      if cur.completed then
+                                        pure (.ok false)
+                                      else
+                                        set { cur with completed := true, released := true,
+                                                        stream? := none, ended := true,
+                                                        body := body, trailers := trailers,
+                                                        result? := some response }
+                                        pure (.ok true))
+                              match installed with
+                              | .error signal => pure (.error (.stream signal))
+                              | .ok false => pure (.ok response)
+                              | .ok true =>
+                                  let _ ← H1Pool.release pool st.lease reusable
+                                  pure (.ok response)
+                        else
+                          let exchange : LeanIn.Task.Async H1CountAwaitOutcome := do
+                            match ← drainH1StreamingCount limit stream st.deliveredBytes
+                                st.trailers with
+                            | .error err =>
+                                let _ ← TransportLeanin.Stream.close stream
+                                pure (.failure err)
+                            | .ok none =>
+                                let _ ← TransportLeanin.Stream.close stream
+                                pure .overBound
+                            | .ok (some (_, trailers)) =>
+                                let reusableRes ← TransportLeanin.Connection.reusable?
+                                  st.lease.connection
+                                let reusable :=
+                                  match reusableRes with
+                                  | .ok value => value
+                                  | .error _ => false
+                                pure (.success trailers reusable)
+                          match ← binding.runAsync exchange with
+                          | .failure err => do
+                              let _ ← H1Pool.release pool st.lease false
+                              let mapped ← LeanIn.Task.Async.ofIO do
+                                if ← H1Pool.drainExpired pool then
+                                  pure Error.drainDeadline
+                                else
+                                  pure err
+                              let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+                                let cur ← get
+                                set { cur with completed := true, released := true,
+                                               stream? := none, ended := true,
+                                               failure? := some mapped })
+                              pure (.error (.stream (.transport mapped)))
+                          | .overBound => do
+                              let _ ← H1Pool.release pool st.lease false
+                              let refusal := Http.Session.StreamRefusal.bodyTooLarge limit
+                              let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+                                let cur ← get
+                                set { cur with completed := true, released := true,
+                                               stream? := none, ended := true,
+                                               refusal? := some refusal })
+                              pure (.error (.refusal refusal))
+                          | .success trailers reusable => do
+                              let response : Response := {
+                                version := st.head.version
+                                status := st.head.status
+                                headers := st.head.headers
+                                body := ByteArray.empty
+                                trailers := trailers }
+                              let installed ← LeanIn.Task.Async.ofIO
+                                (α := Except (Http.Session.StreamFailure Error) Bool)
+                                (state.atomically do
+                                  let cur ← get
+                                  match cur.signal? with
+                                  | some signal => pure (.error signal)
+                                  | none =>
+                                      if cur.completed then
+                                        pure (.ok false)
+                                      else
+                                        set { cur with completed := true, released := true,
+                                                        stream? := none, ended := true,
+                                                        trailers := trailers,
+                                                        result? := some response }
+                                        pure (.ok true))
+                              match installed with
+                              | .error signal => pure (.error (.stream signal))
+                              | .ok false => pure (.ok response)
+                              | .ok true =>
+                                  let _ ← H1Pool.release pool st.lease reusable
+                                  pure (.ok response)
 
 /-- Cancel or deadline-signal a live HTTP/1.1 `.streaming` handle: claim the terminal outcome
 once, close the stream, release the carrier without reuse, and record the typed signal for
@@ -596,6 +697,17 @@ private def rawDeadline (binding : OwnerBinding) (backend : RawHandleBackend) :
 
 /-! ## Policy stream operations -/
 
+/-- Configure the non-retaining body flag on an HTTP/1.1 raw handle under its mutex; other
+raw backends are unaffected. -/
+private def configureRawRetainBody (raw : RawHandleBackend) (retainBody : Bool) :
+    LeanIn.Task.Async Unit := do
+  match raw with
+  | .h1 _ state _ =>
+      LeanIn.Task.Async.ofIO (state.atomically do
+        let cur ← get
+        set { cur with retainBody := retainBody })
+  | .h2 _ _ _ _ => pure ()
+
 private def finishPolicyBounded (pb : PolicyHandleBackend) (response : Response) :
     Except (Http.Session.StreamPolicyFailure Error) Response :=
   let limit := pb.options.maxBodyBytes.getD pb.baseLimit
@@ -669,6 +781,7 @@ private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBacke
                       | some signal => pure (.error (.stream signal))
                       | none => pure (.error failure)
                   | .ok nextRaw =>
+                      let _ ← configureRawRetainBody nextRaw pb.retainBody
                       let installed ← LeanIn.Task.Async.ofIO (pb.state.atomically do
                         let st ← get
                         match st.signal with
@@ -717,13 +830,14 @@ private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBacke
                                     | none => pure none
                                   let limit := pb.options.maxBodyBytes.getD pb.baseLimit
                                   let submitRequest := observeStreamRequestBody nextSigned newBodyStarted?
-                                  match ← pb.openRaw submitRequest pb.kind limit with
-                                  | .error failure => pure (.error failure)
-                                  | .ok nextRaw =>
-                                      LeanIn.Task.Async.ofIO (pb.state.atomically do
-                                        let st ← get
-                                        set { st with raw := nextRaw, request := nextSigned, base := next.request, hops := next.followed, remaining := remaining, attempt := 1, bodyStarted? := newBodyStarted?, deliveryStarted := false, deliveredBytes := 0, terminalRefusal := none })
-                                      policyAwait binding pb
+                                      match ← pb.openRaw submitRequest pb.kind limit with
+                                      | .error failure => pure (.error failure)
+                                      | .ok nextRaw => do
+                                          let _ ← configureRawRetainBody nextRaw pb.retainBody
+                                          LeanIn.Task.Async.ofIO (pb.state.atomically do
+                                            let st ← get
+                                            set { st with raw := nextRaw, request := nextSigned, base := next.request, hops := next.followed, remaining := remaining, attempt := 1, bodyStarted? := newBodyStarted?, deliveryStarted := false, deliveredBytes := 0, terminalRefusal := none })
+                                          policyAwait binding pb
 
 private def policyNext? (binding : OwnerBinding) (pb : PolicyHandleBackend) :
     LeanIn.Task.Async
@@ -812,7 +926,9 @@ def openPolicyStream (binding : OwnerBinding) (settings : PolicySettings)
     (options : Http.Session.StreamOptions) (baseLimit : Nat) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
-  if settings.retry.maxAttempts == 0 then
+  if !options.retainBody && kind != .streaming then
+    pure (.error (.refusal (.unsupportedKind kind)))
+  else if settings.retry.maxAttempts == 0 then
     pure (.error (.stream .invalidRetryBudget))
   else
     match Http.Client.prepareBaseRequest settings.profile request with
@@ -830,6 +946,7 @@ def openPolicyStream (binding : OwnerBinding) (settings : PolicySettings)
             match ← openRaw submitRequest kind limit with
             | .error failure => pure (.error failure)
             | .ok firstRaw =>
+                let _ ← configureRawRetainBody firstRaw options.retainBody
                 let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({
                   raw := firstRaw
                   request := signed
@@ -846,6 +963,7 @@ def openPolicyStream (binding : OwnerBinding) (settings : PolicySettings)
                   settings := settings
                   kind := kind
                   options := options
+                  retainBody := options.retainBody
                   baseLimit := baseLimit
                   openRaw := openRaw
                   state := state }
