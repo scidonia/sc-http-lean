@@ -414,17 +414,8 @@ def Client.openStream (client : Client) (request : Request)
                               match ← Internal.acquireBackend impl binding reqKey reqEndpoint with
                               | .error error => pure (.error (.stream (.transport error)))
                               | .ok reqCb =>
-                                  match reqCb.backend with
-                                  | .h2 _ _ =>
-                                      if !options.retainBody && kind == .streaming then
-                                        pure (.error (.refusal
-                                          (.unsupportedKind .streaming)))
-                                      else
-                                        Internal.Backend.openStreamRaw reqCb.binding
-                                          reqCb.backend reqCb.controls req kind limit
-                                  | .h1 _ _ =>
-                                      Internal.Backend.openStreamRaw reqCb.binding reqCb.backend
-                                        reqCb.controls req kind limit
+                                  Internal.Backend.openStreamRaw reqCb.binding reqCb.backend
+                                    reqCb.controls req kind limit options.retainBody
                   Internal.openPolicyStream binding settings openRaw request kind options
                     impl.config.maxBodyBytes
 

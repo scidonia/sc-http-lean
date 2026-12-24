@@ -322,6 +322,19 @@ lean_exe «transport-leanin-client-non-retaining-stream-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The pinned non-retaining HTTP/2 client streaming behavior contract: public
+`TransportLeanin.Client` `Standalone`/`Client` routes drive HTTP/2 `.streaming` responses with
+`retainBody := false` and the default `{}` retaining control against the check-owned in-process
+loopback h2c peer on `127.0.0.1`, covering event order, empty piece/trailer omission, bounded
+RSS, await semantics, cumulative `maxBodyBytes` refusal and reset scoping, connection reuse,
+concurrent large-body/range-shaped streams with a paused consumer, and non-`.streaming`
+refusals. Its root module arrives with the check source, and the executable links the same
+system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-http2-non-retaining-contract» where
+  root := `ClientHttp2NonRetainingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The pinned verified-TLS HTTP/2 client behavior contract: public `Standalone`, `Client` and
 `OriginPool` rows against the strict OpenSSL loopback peer on `127.0.0.1`, the pure
 `Negotiation` plan values, the ALPN/certificate/geometry refusals, multiplex reuse, reset and

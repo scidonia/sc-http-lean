@@ -194,21 +194,22 @@ def Backend.runBuffered (binding : OwnerBinding) (backend : Backend)
 
 /-- Open one raw stream of `kind` over the backend. HTTP/2 serves await-only, duplex,
 subscription and streaming streams; streaming emits the final response head before body DATA,
-then DATA pieces, optional trailers and end through `StreamHandle.next?`. HTTP/1.1 serves
-await-only and streaming; streaming acquires an `H1Pool` lease, runs
-`Connection.start ... .keepAlive` on the owner lane and delivers the head before pulling
-`Stream.read?` pieces, with keep-alive reuse on completion and close-on-abandon. HTTP/1.1
-`.streaming` is request-body write-first: the rendered request head and whole body/bodySource
-are written before the response head is read. HTTP/1.1 refuses `.duplex` and `.subscription`
-typed before any pool work. -/
+then DATA pieces, optional trailers and end through `StreamHandle.next?`, and with
+`retainBody := false` a `.streaming` response is non-retaining (metadata/trailers with an empty
+body from `await`, stream credit acknowledged on consumption). HTTP/1.1 serves await-only and
+streaming; streaming acquires an `H1Pool` lease, runs `Connection.start ... .keepAlive` on the
+owner lane and delivers the head before pulling `Stream.read?` pieces, with keep-alive reuse on
+completion and close-on-abandon. HTTP/1.1 `.streaming` is request-body write-first: the rendered
+request head and whole body/bodySource are written before the response head is read. HTTP/1.1
+refuses `.duplex` and `.subscription` typed before any pool work. -/
 def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
     (controls : IO TransportLeanin.Controls) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
   match backend with
   | .h2 conn _ =>
-      match ← H2Connection.openStream conn request kind limit with
+      match ← H2Connection.openStream conn request kind limit retainBody with
       | .error err => pure (.error (.stream (.transport err)))
       | .ok handle =>
           pure (.ok (.h2 conn handle kind limit))

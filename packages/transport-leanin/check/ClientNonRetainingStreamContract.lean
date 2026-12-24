@@ -63,13 +63,11 @@
     trailers and empty-body `await`; the peer counts exactly two accepted connections shared by
     both clients on each worker, a second request per worker reuses that worker's connection,
     and closing both clients then the pool closes both peer connections.
-  * `nr-refusals`: (a) cleartext h2c `Standalone` and `Client` configured `.http2` refuse
-    `openStream .streaming { retainBody := false }` with
-    `.refusal (.unsupportedKind .streaming)` and 0 accepts / 0 request bytes; (b) an HTTP/1.1
-    `Standalone` with `{ retainBody := false }` refuses `.awaitOnly`, `.duplex` and
-    `.subscription` each with `.refusal (.unsupportedKind kind)` and 0 accepts / 0 request
-    bytes. The existing default HTTP/2 `.streaming` control remains the pinned
-    `ClientStreamingContract` CS1 row.
+  * `nr-refusals`: an HTTP/1.1 `Standalone` with `{ retainBody := false }` refuses
+    `.awaitOnly`, `.duplex` and `.subscription` each with `.refusal (.unsupportedKind kind)`
+    and 0 accepts / 0 request bytes. HTTP/2 `.streaming` with `{ retainBody := false }` is
+    served by `ClientHttp2NonRetainingContract`; the existing default HTTP/2 `.streaming`
+    control remains the pinned `ClientStreamingContract` CS1 row.
 
   Run from `packages/transport-leanin`:
     lake build transport-leanin-client-non-retaining-stream-contract &&
@@ -2176,56 +2174,12 @@ def runRefusals : IO Bool := do
         let port := peer.port
         let failRef ← Std.Mutex.new ([] : List String)
         let driver : LeanIn.Task.Async Unit := do
-          -- (a) H2 Standalone refusal.
-          let cfgH2 ← LeanIn.Task.Async.ofIO
-            (makeStandaloneConfig port .http2)
-          match ← TransportLeanin.Client.Standalone.new e cfgH2 controls with
-          | .error err =>
-              noteFailures failRef [s!"{label} (a) H2 Standalone.new failed: {reprStr err}"]
-          | .ok h2Standalone => do
-              let out ← TransportLeanin.Client.Standalone.openStream h2Standalone
-                (getRequest port "/h2-refuse") .streaming
-                (options := { retainBody := false })
-              noteFailures failRef
-                (match out with
-                 | .error failure =>
-                     if isUnsupportedKindRefusal .streaming failure then []
-                     else [s!"{label} (a) H2 Standalone expected .refusal (.unsupportedKind .streaming), got {describeFailure failure}"]
-                 | .ok _ => [s!"{label} (a) H2 Standalone expected refusal, got a handle"])
-              let closeOut ← TransportLeanin.Client.Standalone.close h2Standalone
-              noteFailures failRef
-                (match closeOut with
-                 | .ok none => []
-                 | .ok (some err) => [s!"{label} (a) H2 Standalone.close returned some error {reprStr err}"]
-                 | .error err => [s!"{label} (a) H2 Standalone.close returned error {reprStr err}"])
-          -- (a) H2 Client refusal.
-          let cfgClientH2 := makeClientConfig (.http2) (pendingLimit := 16)
-          match ← LeanIn.Task.Async.ofIO
-              (TransportLeanin.Client.Client.new e cfgClientH2 controls) with
-          | .error err =>
-              noteFailures failRef [s!"{label} (a) H2 Client.new failed: {reprStr err}"]
-          | .ok h2Client => do
-              let out ← TransportLeanin.Client.Client.openStream h2Client
-                (getRequest port "/h2-client-refuse") .streaming
-                (options := { retainBody := false })
-              noteFailures failRef
-                (match out with
-                 | .error failure =>
-                     if isUnsupportedKindRefusal .streaming failure then []
-                     else [s!"{label} (a) H2 Client expected .refusal (.unsupportedKind .streaming), got {describeFailure failure}"]
-                 | .ok _ => [s!"{label} (a) H2 Client expected refusal, got a handle"])
-              let closeOut ← runUnpinnedIO clientPush
-                (TransportLeanin.Client.Client.close h2Client)
-              noteFailures failRef
-                (match closeOut with
-                 | none => []
-                 | some err => [s!"{label} (a) H2 Client.close returned {reprStr err}"])
-          -- (b) H1 Standalone refusals for non-streaming kinds.
+          -- H1 Standalone refusals for non-streaming kinds.
           let cfgH1 ← LeanIn.Task.Async.ofIO
             (makeStandaloneConfig port .http1)
           match ← TransportLeanin.Client.Standalone.new e cfgH1 controls with
           | .error err =>
-              noteFailures failRef [s!"{label} (b) H1 Standalone.new failed: {reprStr err}"]
+              noteFailures failRef [s!"{label} H1 Standalone.new failed: {reprStr err}"]
           | .ok h1Standalone => do
               let checkKind (kind : Http.Session.StreamKind) : LeanIn.Task.Async Unit := do
                 let out ← TransportLeanin.Client.Standalone.openStream h1Standalone
@@ -2235,8 +2189,8 @@ def runRefusals : IO Bool := do
                   (match out with
                    | .error failure =>
                        if isUnsupportedKindRefusal kind failure then []
-                       else [s!"{label} (b) H1 Standalone expected .refusal (.unsupportedKind {reprStr kind}), got {describeFailure failure}"]
-                   | .ok _ => [s!"{label} (b) H1 Standalone expected refusal for {reprStr kind}, got a handle"])
+                       else [s!"{label} H1 Standalone expected .refusal (.unsupportedKind {reprStr kind}), got {describeFailure failure}"]
+                   | .ok _ => [s!"{label} H1 Standalone expected refusal for {reprStr kind}, got a handle"])
               checkKind .awaitOnly
               checkKind .duplex
               checkKind .subscription
@@ -2244,8 +2198,8 @@ def runRefusals : IO Bool := do
               noteFailures failRef
                 (match closeOut with
                  | .ok none => []
-                 | .ok (some err) => [s!"{label} (b) H1 Standalone.close returned some error {reprStr err}"]
-                 | .error err => [s!"{label} (b) H1 Standalone.close returned error {reprStr err}"])
+                 | .ok (some err) => [s!"{label} H1 Standalone.close returned some error {reprStr err}"]
+                 | .error err => [s!"{label} H1 Standalone.close returned error {reprStr err}"])
         let _ ← LeanIn.Runtime.runCarriers e 1 driver
         let driverFailures ← failRef.atomically do pure (← get)
         let accepts ← peer.acceptsCount
