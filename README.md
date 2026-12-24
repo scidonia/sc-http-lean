@@ -271,8 +271,7 @@ v0.26.0 workstation development-loop verification recorded partial round-1 rows 
 `h1-single-queued-buffered-1` arms; it is incomplete under issue #217, so no complete 17-arm
 medians are claimed. Canonical reference-instance rows remain pending. Its shape contract is
 `bench/contracts/shared-scaling-shape.sh`; rows and harness construction are in
-`docs/PERFORMANCE.md`, with `shared-scaling incomplete under issue #217, H1 old-shape and callgrind
-rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows` under
+`docs/PERFORMANCE.md`, with `shared-scaling incomplete under issue #217, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows` under
 **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)** and
 `under **Recorded v0.26.0 final verification (LeanIn v0.26.1)**` in
 `bench/scripts/H1-VERIFICATION.md`.

@@ -156,6 +156,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/InitialWindowOverflowContract.lean
   ```
+
 - Non-retaining streaming over the HTTP/2 multiplexer. `tests/h2/NonRetainingCoreContract.lean`
   drives the public `Http.H2.Multiplexer` state-machine boundary only (no socket, driver, peer or
   private state) through four rows: `nonretain-core-no-accumulation` (non-retaining submission
@@ -165,9 +166,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   restoring immediately, and ack for a retired stream writing no frame),
   `nonretain-core-retaining-control` (default `.submit` unchanged) and
   `nonretain-core-scoping-control` (reset and GOAWAY scoping). Its command is:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/NonRetainingCoreContract.lean
   ```
+
 - The HTTP/2 protocol core is pure: `Http/H2.lean` and every module under `Http/H2/` hold only
   pure state, events, actions and step functions, and the facade `Http.H2` imports no driver
   module. `Http/H2Driver.lean` holds the effectful side: the caller-supplied `Carrier`, the frame
@@ -387,6 +390,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   verified TLS HTTP/2 route (zero refused before connecting as typed
   `invalidRecvChunkSize`) and not by the cleartext h2c connection; and no
   HTTP/2 idle TTL, eviction, or background reconnect exists by design.
+
 - Verified TLS HTTP/2 and adaptive HTTPS `.negotiate` on the pooled/multiplexed
   `TransportLeanin.Client` routes (`Client`, `Standalone`, `OriginPool`): explicit `.http2`
   establishes one `sc_tls` session per worker/destination (or shared pool entry) with the
@@ -430,6 +434,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `https` selects `http2`/`tls` with ALPN `["h2"]` for explicit `.http2` and with ALPN
   `["h2", "http/1.1"]` plus `fallback := some .http1` for `.negotiate`, `planHttp1` still
   refuses explicit `.http2` on `https`, and `prepare` follows `plan`.
+
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
@@ -3854,7 +3859,7 @@ package appears in the ordinary build graph.
   and the typed `Tls.Server.Error` constructors): the server-side TLS 1.3 context and
   per-connection record session the `http-server-leanin` TLS routes use. The client
   `Tls.Session`/`Tls.Handshake` behavior is unchanged, and the bridge still requires OpenSSL
-  >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
+  3.5.0 or later at compile time (the dev shell provides OpenSSL 3.5.8).
 
 - `transport-leanin`, `websocket-leanin`, `http-server-leanin`, the nested
   `http-server-leanin/check/contracts` package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
