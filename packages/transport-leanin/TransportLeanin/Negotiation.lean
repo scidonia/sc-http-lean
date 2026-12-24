@@ -3,14 +3,16 @@
 
   This seam turns a `Config.protocol` preference and a request destination into a pure
   `Http.Protocol.Plan` and applies that plan to the existing routes. This adapter carries
-  HTTP/1.1 over `http` and `https` and cleartext h2c prior knowledge through the existing
-  `TransportLeanin.H2` routes; it does not carry HTTP/2 over TLS, so `.http2` on `https` and
-  `.http3` are refused typed before any carrier work. `openStream` and `openExchange` wrap the
-  existing HTTP/1.1 routes under `planHttp1`: `.negotiate` falls back to HTTP/1.1 there and
-  cleartext still offers no ALPN extension. The overall `plan` selects h2c prior knowledge for
-  cleartext `.negotiate` so callers dispatch to the existing h2c route with `configure`, and
-  `planH2c` decides the h2c-only view before any socket. Existing routes are unchanged and read
-  only their existing fields and `tlsAlpn`.
+  HTTP/1.1 over `http` and `https`, cleartext h2c prior knowledge, and verified TLS HTTP/2 with
+  ALPN `h2` on the pooled/multiplexed client routes; `.http3` is refused typed before any carrier
+  work. The overall `plan` reports `http2`/`tls` with ALPN `["h2"]` for explicit `.http2` on
+  `https`, and `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1` for
+  `.negotiate` on `https` (the pooled/multiplexed backend serves that fallback over its HTTP/1.1
+  TLS pool); cleartext `.negotiate` and `.http2` select h2c prior knowledge. `openStream` and
+  `openExchange` wrap the existing HTTP/1.1 routes under `planHttp1`: one-shot `.negotiate` falls
+  back to HTTP/1.1 there and cleartext still offers no ALPN extension, so explicit `.http2` on
+  `https` stays refused on that route. `planH2c` decides the h2c-only view before any socket.
+  Existing routes are unchanged and read only their existing fields and `tlsAlpn`.
 -/
 import Http.Protocol
 import TransportLeanin.Config
@@ -23,11 +25,11 @@ namespace Negotiation
 
 open Http
 
-/-- What this adapter carries: HTTP/1.1 over `http` and `https`, and cleartext h2c prior
-knowledge. HTTP/2 over TLS is not carried by its existing routes. -/
+/-- What this adapter carries: HTTP/1.1 over `http` and `https`, HTTP/2 over verified TLS, and
+cleartext h2c prior knowledge. -/
 def capabilities : Http.Protocol.Capabilities := {
   http1 := true
-  h2OverTls := false
+  h2OverTls := true
   h2cUpgrade := false
   h2cPriorKnowledge := true
 }
@@ -59,7 +61,9 @@ def planWith (caps : Http.Protocol.Capabilities) (config : Config) (request : Re
   | .ok security => Http.Protocol.decide config.protocol security caps
 
 /-- Plan under the adapter's overall capabilities. `.negotiate` on cleartext selects h2c prior
-knowledge so callers dispatch to the existing h2c route. -/
+knowledge so callers dispatch to the existing h2c route; `.negotiate` on `https` selects
+`http2`/`tls` with the HTTP/1.1 fallback, and explicit `.http2` on `https` selects `http2`/`tls`
+offering only `h2`. -/
 def plan (config : Config) (request : Request) :
     Except Http.Protocol.Refusal Http.Protocol.Plan :=
   planWith capabilities config request

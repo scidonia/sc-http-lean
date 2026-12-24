@@ -29,7 +29,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, session core, send queue and slice views, signing accessors and request signer hook |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS and verified TLS HTTP/2 on the pooled/multiplexed client routes; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serveH1CarrierGroupPinnedStreaming`/`serveH1CarrierGroupPinnedStreamingUpgrade`, carrier-group queued-placement/buffered/h1 `serveH1CarrierGroupQueuedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `serveH1CarrierGroupPinnedBuffered` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveH1CarrierGroupPinnedDispatch`/`serveH1CarrierGroupPinnedDispatchWithReport` with route-owned teardown and report, caller-owned `serveH1SinglePinnedBuffered` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveH1SingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `BufferedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`), caller-owned `serveH1SinglePinnedStreaming` (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop over `Runtime.servePinned`, generic `PinnedStreamingHandler Context` with lazy `PinnedBodyReader` cursor (bodyless reports `.end` without allocation and bodyful is live) and optional response source that takes the exact attested eager fixed fast path or streams on a width-4 blocking pool, required `onBodyFailure`, optional `onAccepted?`, typed `PinnedServeFailure`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2CarrierGroupPinnedStreaming`, the carrier-group pinned/streaming `serveH2CarrierGroupPinnedStreamingInline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2SinglePinnedStreaming` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`); `H2Options` and `H2InlineOptions` carry the additive `inlineResponsePrefetch : Bool := false` option (default `false` streams every non-attested inline response source; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact length at most 4096 with no `Trailer` header and is the caller's pre-read attestation; ignored under `.mailbox` for non-attested sources; `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` map it; public route signatures are unchanged otherwise); an eligible strict attested eager response (declared length equal to its `BodySource.eagerBytes?` size at most 4096, no `Trailer` header, non-head-only) is delivered from its attested bytes regardless of the option as an owner-lane action batch on inline routes or one response batch event on `.mailbox`, and a bodyless `.mailbox` request takes one direct worker task with a constant `.end` body reader and no per-stream mailbox channel, work item, pending queue or close drain; the H1 routes consume a response body source's exact attested `BodySource.eagerBytes?` bytes when they match its declared `length`, sending the head and body in one coalesced `PinnedConn.sendAllOnDeliverRoute` batch on the pinned owner lane without opening a reader or using the blocking pool on the pinned streaming/upgrade/dispatch routes and taking the exact-match shortcut on buffered routes while generic, mismatched, unknown-length and gated sources keep head-first sending and blocking-pool streaming and HEAD/no-body responses send the head alone without opening the source; bodyless requests use a lazy request-body cursor whose next observation is `.end` without cursor allocation or owner-lane bookkeeping; dispatch inline bookkeeping is fused using owner-lane state and atomics while the dispatch mailbox selection remains the merged base implementation deferred on `#298`/`#302`/`#316`, with admission, cancellation, teardown, report and FIFO semantics preserved; the package contract `http-server-leanin-h1-route-fastpath-contract` pins fast/generic parity, fallback controls and bodyful/error behavior; every H2 serving route has a trailer-aware sibling entry point (`...Trailers`) over `H2Response`/`H2TrailerStreamingHandler`, H2 response streaming is credit-bounded by `Http.H2.Server.maxResponsePendingBytes` (65536) with `State.responsePendingBytes`/`State.responseCredit`, uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing, a compiled connection reader child/event channel under `.mailbox` while `.inline` uses a Pinned-native owner-lane connection loop (`PinnedConn.recvOnDeliverRoute` default, `PinnedConn.recvWithPinned` with caller controls, no fixed/eager reader child or event channel) with owner-lane streaming pumps via `BlockingPool.spawnBlockingDirect` continuations returning to the owner (no off-owner inline pump task), and a width-16 H2 response-source blocking pool (`serveH2SharedPoolWidth`), and `Event.responseTrailers`/`encodeResponseTrailers` frame trailing headers with `END_STREAM`; the streaming-response-sink sibling routes `serveH1CarrierGroupPinnedStreamingSink`/`serveH1SinglePinnedStreamingSink` and `serveH2CarrierGroupPinnedStreamingSink`/`serveH2CarrierGroupPinnedStreamingInlineSink`/`serveH2SinglePinnedStreamingSink` use the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus` types, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) with `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) with `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`; streaming plans commit and flush a response head before the producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers on the new sink routes and H2 off-owner through capacity-1 `StreamJob` paths with no blocking-pool worker pinned per idle/gated stream, and keep `.finite`/eager/attested fast paths and existing route contracts unchanged; the H1 single-pinned streaming contract pins 346 assertions across R1–R8, the H1 route fast-path contract pins 1135 assertions including R6 finite streaming-sink route parity, and `http-server-leanin-proxy-streaming-sink-contract` pins 1316 assertions across PS1–PS10 |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
@@ -146,8 +146,19 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   `protocol : Http.Protocol.Preference := .negotiate`, and ALPN offer.
   `TransportLeanin.Negotiation` consults `protocol` to plan the protocol and derive `tlsAlpn` for
   the existing routes; the existing routes read only their existing fields and `tlsAlpn`.
-- TLS verification is always on. The ALPN offer preserves the caller's order, and only no selection
-  or `http/1.1` is accepted.
+  `TransportLeanin.Negotiation.capabilities` reports `h2OverTls := true`: on `https`, `plan`
+  selects `http2`/`tls` with ALPN `["h2"]` for explicit `.http2` and `http2`/`tls` with ALPN
+  `["h2", "http/1.1"]` and `fallback := some .http1` for `.negotiate`, while `planHttp1` still
+  refuses explicit `.http2` on `https`.
+- TLS verification is always on. On the one-shot `TransportLeanin.openStream`/`openExchange`
+  route the ALPN offer preserves the caller's order, and only no selection or `http/1.1` is
+  accepted. The pooled/multiplexed `TransportLeanin.Client` routes (`Client`, `Standalone`,
+  `OriginPool`) serve verified TLS HTTP/2 under explicit `.http2` (ALPN `["h2"]`, typed ALPN and
+  certificate refusals, no silent HTTP/1.1 fallback), while `.negotiate` and `.http1` over
+  `https` stay verified HTTP/1.1 TLS with ALPN `["http/1.1"]`; cleartext h2c is unchanged,
+  `TransportLeanin.H2.Carrier`/`H2.Pool`/`H2.Outbound` stay cleartext, `TransportStd` is
+  unchanged, HTTP/2 non-retaining large-body streaming is a separate follow-up, and
+  `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`.
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
   carrier observations and engine inputs and imports only the pure HTTP package.
 - The `TransportLeanin.Pool` module exposes `pooledCarrier`, owner-lane default `pooledPool`, and
@@ -226,8 +237,12 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   independent no-`lake_exe` verification suite
   `packages/transport-leanin/check/ClientVerificationContract.lean` (CV1-CV12, with `GAP CV11`
   recording documented limitations, and its focused command in `AGENTS.md`) covers the facade
-  through check-owned in-process loopback peers; the client-facade benchmark
-  `bench/contracts/client-facade-bench.sh` has its recorded rows in `docs/PERFORMANCE.md`.
+  through check-owned in-process loopback peers; the verified TLS HTTP/2 contract
+  `transport-leanin-tls-h2-client-contract` covers ALPN selection/refusal, certificate refusal,
+  multiplexing, reset/GOAWAY scoping and reuse on the pooled/multiplexed routes through a
+  check-owned loopback TLS peer; the client-facade benchmark
+  `bench/contracts/client-facade-bench.sh` and the HTTPS/TLS client H2 vs H1 benchmark
+  `bench/scripts/run-tls-client-bench.sh` have their recorded rows in `docs/PERFORMANCE.md`.
 
 ### WebSocket clients
 
@@ -1086,7 +1101,10 @@ re-export the negotiation seam, so import `TransportStd.Negotiation` and call
 `TransportStd.Negotiation.plan`/`configure` and
 `TransportLeanin.Negotiation.plan`/`configure`/`prepare` expose the pure `Http.Protocol` decision
 (`Http.Protocol.securityOfUrl`/`decide`) and plan-derived `tlsAlpn`, and an unsupported preference
-or scheme returns a typed refusal before carrier work. To drive the unified session stream policy,
+or scheme returns a typed refusal before carrier work. The one-shot `Negotiation.openStream`/
+`openExchange` route stays HTTP/1.1-only (explicit `.http2` on `https` is refused there); the
+pooled/multiplexed `TransportLeanin.Client` routes serve explicit `.http2` on `https` as verified
+TLS HTTP/2 with ALPN `["h2"]`. To drive the unified session stream policy,
 construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?` (for example
 `TransportLeanin.H2.Outbound.sessionTransport` or `Http.Session.Pool.toTransport`), optionally set
 `Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
@@ -1156,9 +1174,15 @@ request bytes, headers and replay behavior keep their legacy behavior.
   clock, and carries no connection, transport or lifecycle handle; connection and lifecycle
   state stay with the client adapters.
 - The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session and
-  outbound dispatcher also open HTTP/2 streams over one pinned connection, and the outbound
-  dispatcher's redirect route follows redirect chains over cleartext h2c sessions (opening a new
-  session across origins; TLS and retry integration are not part of that route). The unified
+  outbound dispatcher also open HTTP/2 streams over one pinned connection, the pooled/multiplexed
+  `TransportLeanin.Client` (`Client`, `Standalone`, `OriginPool`) routes carry verified TLS
+  HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection (typed ALPN and
+  certificate refusals, no silent HTTP/1.1 fallback), and the outbound dispatcher's redirect route
+  follows redirect chains over cleartext h2c sessions (opening a new session across origins; TLS
+  and retry integration are not part of that route). `.negotiate` over HTTPS stays HTTP/1.1 TLS,
+  the one-shot exchange routes stay HTTP/1.1 TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay
+  cleartext, `TransportStd` is unchanged, HTTP/2 non-retaining large-body streaming is a separate
+  follow-up, and `postHandshakeAuth` remains unmapped in `TransportLeanin.Config`. The unified
   `Http.Session` stream policy applies retry, redirect, trace and body-bound controls to await-only,
   duplex, subscription and streaming streams through a transport's stream capability; the client
   adapters serve `.streaming`, while `Outbound.sessionTransport` serves await-only, duplex and

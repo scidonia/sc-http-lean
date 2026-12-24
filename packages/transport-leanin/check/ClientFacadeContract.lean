@@ -68,8 +68,9 @@
     `busy`, and completion admits them FIFO with handle `streamId?` matching peer HEADERS ids.
   * CF6 per-standalone negotiation — cleartext `.negotiate` and `.http2` select the h2c
     preface/SETTINGS/HEADERS path while `.http1` emits an HTTP/1.1 request head without the h2
-    preamble on the same origin; explicit `.http2` on https and `.http3` are refused at
-    `Standalone.new` with no socket work; each standalone keeps its own selection.
+    preamble on the same origin; explicit `.http2` on https constructs socketless and closes
+    cleanly; `.http3` is refused at `Standalone.new` with no socket work; each standalone keeps
+    its own selection.
   * CF7 h2 flow-control backpressure and consumer-gated WINDOW_UPDATE — with
     `INITIAL_WINDOW_SIZE=0`, an upload request sends only HEADERS, pulls at most one source
     piece, still acknowledges SETTINGS/PING, then sends credit-bounded DATA in exact source byte
@@ -3746,10 +3747,17 @@ def runCF6 : IO Bool := do
       let httpsH2New ← TransportLeanin.Client.Standalone.new e cfgHttpsH2 controls
       let _ ← noteFailures failRef
         (match httpsH2New with
-         | .error err =>
-             if isProtocolRefusedError err then []
-             else [s!".http2 on https expected protocolRefused, got error {reprStr err}"]
-         | .ok _ => [".http2 on https unexpectedly constructed a standalone"])
+         | .ok standalone => []
+         | .error err => [s!".http2 on https failed construction: {reprStr err}"])
+      match httpsH2New with
+      | .ok standalone => do
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) => [s!".http2 on https close returned some error {reprStr err}"]
+             | .error err => [s!".http2 on https close failed: {reprStr err}"])
+      | .error _ => pure ()
       let http3New ← TransportLeanin.Client.Standalone.new e cfgHttp3 controls
       let _ ← noteFailures failRef
         (match http3New with

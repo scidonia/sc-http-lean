@@ -4,6 +4,8 @@ The HTTP/1.1 adapter over LeanIn's TCP carrier and the shared TLS session. One e
 one TCP client — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by default, or the ordinary
 `LeanIn.Net.Tcp.Client` selected with `Config.clientKind := .ordinary`; the pure `Http.Engine`
 decides every wire outcome, and an `https` exchange drives a `Tls.Session` over that same carrier.
+The pooled and multiplexed `TransportLeanin.Client` routes (`Client`, `Standalone`, `OriginPool`)
+also carry verified TLS HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection.
 
 The exchange's carrier seam is built from a `Transport` record: one cancelable bounded read, one
 send-all write, and one release, with the TCP clients' own outcome shapes. Every stop and
@@ -306,6 +308,29 @@ being discarded under concurrent `.duplex` and `.subscription` traffic. The read
 cancelled only at terminal teardown, while read deadlines, per-stream cancel/deadline signals,
 flow control, owner-lane access and typed failures keep their existing behavior.
 
+On `https`, the pooled/multiplexed routes share the same verified TLS inputs
+(`ConnectionConfig.tls.verification.caFile`, the optional paired client certificate/key and the
+plan's ALPN offer): explicit `.http2` selects one verified TLS HTTP/2 connection per worker and
+destination offering only ALPN `["h2"]`, with no silent HTTP/1.1 fallback; `.negotiate` and
+`.http1` select the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; cleartext `.negotiate`
+and `.http2` keep plaintext h2c prior knowledge with no TLS or ALPN. A `run` call refuses an
+unoffered ALPN selection at the handshake as typed
+`Failure.transport (.transport (.tlsFailed .handshake))`, an absent selection as
+`Failure.transport (.transport (.unsupportedAlpn "none"))`, an in-offer selection other than `h2`
+as `Failure.transport (.transport (.unsupportedAlpn protocol))`, an untrusted CA or hostname
+mismatch as `Failure.transport (.transport (.tlsFailed .untrustedCa))` or
+`Failure.transport (.transport (.tlsFailed .hostnameMismatch))`, and a zero `recvChunkSize`
+before connecting as `.error (.transport .invalidRecvChunkSize)` from `Standalone.new` (or a
+typed `invalidRecvChunkSize` transport refusal on the first request where the `Client` backend
+opens lazily); no refusal falls back to HTTP/1.1 or opens a second connection. Flow control,
+reset/GOAWAY/failure scoping, cancellation and deadline signals, and
+typed connection loss are preserved over TLS, and a raw transport end without `close_notify` is
+connection loss rather than a clean HTTP/2 end. `postHandshakeAuth` has no mapping in
+`TransportLeanin.Config` and remains unmapped; HTTP/2 non-retaining large-body streaming is a
+separate follow-up. `TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` stay cleartext
+h2c-only, and the one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1
+TLS-only.
+
 `Client.close (client : Client) : IO (Option Error)` is an `IO` entry point callable from an
 unpinned task. It must not be called from one of the client executor's worker lanes: such a call
 returns `some (.busy ...)` without changing the client. Otherwise it marks the client closing
@@ -323,7 +348,10 @@ every worker lane.
 `OriginPool` is opaque and opt-in through `Config.pool`. `OriginPool.new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (controls : IO TransportLeanin.Controls) : IO OriginPool` creates
 an empty pool with no socket and no entry. Entries are keyed by `(worker, PoolKey)` and
 refcounted per referencing `Client`: clients on the same worker with the same key share one
-connection backend, and a differing key never shares. `Client.close` decrements the references it
+connection backend, and a differing key never shares. `ConnectionConfig.poolKey` includes the
+protocol, TLS configuration, wire limits, `recvChunkSize` and connect budget, so clients differing
+in any of these do not share; clients with matching keys share one backend, including a verified
+TLS HTTP/2 connection under explicit `.http2`. `Client.close` decrements the references it
 holds and closes an entry when its last reference drops. `OriginPool.close (pool : OriginPool) : IO Unit` refuses new retains and uses with typed `closed`, closes entries as their references
 drop, and is idempotent. `Standalone` never touches a pool.
 
@@ -333,10 +361,12 @@ drop, and is idempotent. `Standalone` never touches a pool.
 `Standalone.new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Standalone.Config) (controls : IO TransportLeanin.Controls) : LeanIn.Task.Async (Except Error Standalone)` binds
 the current owner lane and plans the destination protocol through `Negotiation.plan` before any
 socket: cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor;
-`.http1` and `https` `.negotiate` select the bounded HTTP/1.1 pool; explicit `.http2` on
-`https`, `.http3` and unsupported schemes return typed `protocolRefused` (the adapter
-capabilities carry HTTP/1.1 over `http`/`https` and cleartext h2c prior knowledge only, with no
-HTTP/2 over TLS). The selection belongs
+`.negotiate` and `.http1` on `https` select the bounded HTTP/1.1 TLS pool with ALPN
+`["http/1.1"]`; explicit `.http2` on `https` selects one verified TLS HTTP/2 connection actor
+offering ALPN `["h2"]` with the configured trust anchor and optional paired client identity;
+`.http3` and unsupported schemes return typed `protocolRefused` (the adapter capabilities carry
+HTTP/1.1 over `http`/`https`, cleartext h2c prior knowledge, and HTTP/2 over verified TLS). The
+selection belongs
 to the instance only and never to a global cache; two standalones of one origin keep independent
 connections, and no registry or per-worker map is used.
 
@@ -389,13 +419,17 @@ The facade's behavior is covered by `transport-leanin-client-facade-contract`, t
 receive-cancellation contract `transport-leanin-client-h2-duplex-receive-contract`
 (`check/ClientH2DuplexReceiveContract.lean`), the independent
 no-`lake_exe` verification suite `check/ClientVerificationContract.lean`, the client streaming
-contract `check/ClientStreamingContract.lean` and the non-retaining HTTP/1.1 streaming contract
+contract `check/ClientStreamingContract.lean`, the non-retaining HTTP/1.1 streaming contract
 `transport-leanin-client-non-retaining-stream-contract`
-(`check/ClientNonRetainingStreamContract.lean`); the client
-facade benchmark is `bench/contracts/client-facade-bench.sh`, and the large-body non-retaining
-benchmark is `bench/scripts/run-client-large-body.sh`. All are described under
-Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`; the large-body run
-is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**. Paired client
+(`check/ClientNonRetainingStreamContract.lean`) and the verified TLS HTTP/2 contract
+`transport-leanin-tls-h2-client-contract` (`check/TlsH2ClientContract.lean`, loopback peer
+`check/TlsH2Peer.c`); the client facade benchmark is `bench/contracts/client-facade-bench.sh`,
+the large-body non-retaining benchmark is `bench/scripts/run-client-large-body.sh`, and the
+HTTPS/TLS client H2 vs H1 benchmark is `bench/scripts/run-tls-client-bench.sh`. All are described
+under Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`; the large-body
+run is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**,
+and the HTTPS/TLS run is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn
+v0.34.0)**. Paired client
 runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks are recorded in
 `check/ClientRuntimeOverheadEvidence.md`. The C1/C2/C3 client work and paired overhead rows are
 recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v0.30.0)**, and
@@ -571,10 +605,10 @@ and verification commands for this pin are recorded in `docs/PERFORMANCE.md` und
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
 | `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), the host resolver (`resolver`, `LeanIn.Net.Resolver.default` by default), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), the protocol preference (`protocol : Http.Protocol.Preference := .negotiate`; consulted by `TransportLeanin.Negotiation`), and ALPN offer (`tlsAlpn`). `Config` derives no `Repr` or `BEq` instance because `resolver` is function-valued. |
-| `TransportLeanin.Negotiation.capabilities` / `http1Capabilities` / `h2cCapabilities` | The route capabilities: `capabilities` carries HTTP/1.1 over `http` and `https` and cleartext h2c prior knowledge (no HTTP/2 over TLS); `http1Capabilities` carries only `http1`; `h2cCapabilities` carries only `h2cPriorKnowledge`. |
-| `TransportLeanin.Negotiation.planWith : Http.Protocol.Capabilities → Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` | Decides the plan from `Config.protocol`, the destination scheme (`http`/`https`; any other scheme is `.unsupportedScheme`), and the supplied capabilities. `plan` uses `capabilities` (cleartext `.negotiate` selects h2c prior knowledge for callers dispatching to the existing `TransportLeanin.H2` routes), `planHttp1` uses `http1Capabilities`, and `planH2c` uses `h2cCapabilities`. |
-| `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. |
-| `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | Plan under `planHttp1` first: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1; `.http2` and `.http3` are refused typed); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. |
+| `TransportLeanin.Negotiation.capabilities` / `http1Capabilities` / `h2cCapabilities` | The route capabilities: `capabilities` carries `http1` over `http` and `https`, `h2OverTls`, and `h2cPriorKnowledge` (`h2cUpgrade := false`); `http1Capabilities` carries only `http1`; `h2cCapabilities` carries only `h2cPriorKnowledge`. |
+| `TransportLeanin.Negotiation.planWith : Http.Protocol.Capabilities → Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` | Decides the plan from `Config.protocol`, the destination scheme (`http`/`https`; any other scheme is `.unsupportedScheme`), and the supplied capabilities. `plan` uses `capabilities`: on `https`, explicit `.http2` plans `http2`/`tls` with ALPN `["h2"]` and no fallback, `.negotiate` plans `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1`, and `.http1` plans `http1`/`tls` with ALPN `["http/1.1"]`; cleartext `.negotiate` and `.http2` select h2c prior knowledge. The pooled/multiplexed client routes take the plan's `.http1` fallback for `.negotiate` over `https` (the bounded HTTP/1.1 TLS pool) and use the TLS HTTP/2 actor only for explicit `.http2`. `planHttp1` uses `http1Capabilities` (so it still refuses explicit `.http2` on `https`), and `planH2c` uses `h2cCapabilities`. |
+| `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. `prepare` follows `plan`, so explicit `.http2` on `https` returns the `http2`/`tls` plan with configured `tlsAlpn := #["h2"]`, and `.negotiate` on `https` returns the configured fallback plan. |
+| `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | The one-shot exchange routes plan under `planHttp1` first and stay HTTP/1.1-engine routes: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1 TLS on `https`, explicit `.http2` on `https` is refused typed, `.http3` is reserved); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. The pooled/multiplexed client routes do not go through this one-shot wrapper. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange; `Outbound.connect` applies `clock`, `stop`, `readDeadline` and `deadlineAt` to its handshake and dispatcher-lane connection reads. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -684,6 +718,27 @@ The raw TCP end is not an HTTP end. When the carrier reports it, the adapter cal
 outcome (`Tls.Session.read` returning `eof`) reaches the engine as `.endOfInput`; a stream that
 ends without it is `Tls.Session.read`'s `.truncated`, reported as `Error.tlsFailed .truncated` and
 never as a completed HTTP message. `Error.isTlsTruncated` names that case.
+
+The paragraphs above describe the one-shot HTTP/1.1 exchange route, which stays HTTP/1.1-only, so
+`openStream`/`openExchange` still refuse explicit `.http2` over `https`. The pooled/multiplexed
+`Client`, `Standalone` and `OriginPool` routes reuse the same verified TLS session inputs
+(`caFile`, the paired client certificate/key, the URL-host check, TLS 1.2 or later and the ALPN
+offer) for HTTP/2 under explicit `.http2`: the offer is `["h2"]`, a `run` call refuses an
+unoffered selection at the handshake as
+`Failure.transport (.transport (.tlsFailed .handshake))`, an absent selection as
+`Failure.transport (.transport (.unsupportedAlpn "none"))`, and an in-offer selection other than
+`h2` as `Failure.transport (.transport (.unsupportedAlpn protocol))`, all before any HTTP/2
+preface or request byte, with no HTTP/1.1 fallback and no second connection. `.negotiate` and
+`.http1` over `https` stay on the HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; cleartext
+`.negotiate`/`.http2` stay plaintext h2c prior knowledge with no TLS or ALPN. A zero
+`recvChunkSize` on the TLS HTTP/2 route is refused before connecting as the construction error
+`.error (.transport .invalidRecvChunkSize)` (`Standalone.new`) or typed `invalidRecvChunkSize`
+on first use where the backend opens lazily, and that value bounds each TLS plaintext read. A raw
+transport end without `close_notify` on the HTTP/2 route is a connection loss, never
+a clean HTTP/2 end, and orderly close performs a best-effort TLS shutdown whose failure is the
+close note. `postHandshakeAuth` is not mapped into `TransportLeanin.Config` and remains unmapped;
+HTTP/2 non-retaining large-body streaming is a separate follow-up.
+`TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` remain cleartext h2c-only.
 
 ## Deadlines and cancellation limits
 
@@ -834,7 +889,8 @@ nix develop "path:$PWD" -c bash -c '
 Its 36 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
 resolution; `CF2` HTTP/2 single connection and stream-limit queue; `CF3` HTTP/1.1 default queue,
 typed `busy` and cancelled waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1
-backpressure, body bound and stream laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2
+backpressure, body bound and stream laziness; `CF6` per-standalone negotiation (cleartext h2c, h1 and `.negotiate` rows, socketless https
+`.http2` construction and typed `.http3` refusal); `CF7` HTTP/2
 flow-control backpressure and consumer-gated `WINDOW_UPDATE`; `CF8` default-retry GOAWAY replay
 and no-replay controls; `CF9` GOAWAY drain deadline; `CF10` default-retry transport loss and
 failed-open controls; `CF11` HTTP/2 close lifecycle; `CF11-client` multi-worker `Client.close`
@@ -878,21 +934,56 @@ nonzero on any failure; a `GAP` never counts as a pass. CV1-CV10 and CV12 cover 
 and lazy single-flight open, `OriginPool` refcount and compatibility key, owner/wrong-worker
 refusals and owner-pinned stream handles, bounded queue and flow-control backpressure, GOAWAY
 no-overlap drain/`lastStreamId` retry and drain deadline, transport loss versus clean close,
-`Client.close` and worker stop, per-worker negotiation, defaults merge and cross-origin redirect
-stripping, signer per attempt/hop with destination binding and streaming digest, and preservation
-bindings for the existing `Pool`/`H2` surfaces. CV11 records known limitations: `GAP CV11` is
-emitted when the h1 cancel/deadline terminal await returns the synthetic head response
-`ok status 200 body ""`, stating that known h1 stream-policy limitation rather than verified
-behavior, and the row records the h2 `maxBodyBytes` after-await enforcement, the repeated lower
-`lastStreamId` GOAWAY while draining observed in CV5, and the H2 config `limits`/`recvChunkSize`
-inspection limitation. Live TLS ALPN handshake is not re-run here because `lake env lean --run`
-loads the LeanIn dynlibs but does not link `sc_tls`'s `extern_lib openssl`; pure
-`Negotiation.plan`/`Http.Protocol.decide` rows and cleartext h1/h2c loopback peers cover
-negotiation, and live TLS ALPN selection/refusal remains covered by the existing
-`transport-leanin-check` tls-alpn rows. Its focused command is in `AGENTS.md`:
+`Client.close` and worker stop, per-worker protocol negotiation (pure
+`Negotiation.plan`/`Http.Protocol.decide` rows including `h2OverTls := true` and the HTTPS
+`.negotiate`/`.http2` plans, cleartext h2c/h1 loopback peers, socketless `Standalone`
+construction for explicit `.http2` over HTTPS, `Client` HTTPS `.http2` first-request
+`connectionLost` under an empty resolver before any socket, and typed `.http3` refusal with a
+same-peer `.http1` control), defaults merge and cross-origin redirect stripping, signer per
+attempt/hop with destination binding and streaming digest, and preservation bindings for the
+existing `Pool`/`H2` surfaces. CV11 records known limitations: `GAP CV11` is emitted when the h1
+cancel/deadline terminal await returns the synthetic head response `ok status 200 body ""`,
+stating that known h1 stream-policy limitation rather than verified behavior, and the row records
+the h2 `maxBodyBytes` after-await enforcement, the repeated lower `lastStreamId` GOAWAY while
+draining observed in CV5, and the H2 config `limits`/`recvChunkSize` inspection limitation
+(HTTP/2 `limits` is not applied; `recvChunkSize` is applied only as the TLS plaintext read bound
+on the verified TLS HTTP/2 route and is part of `PoolKey`). Live TLS ALPN handshake is not re-run
+here because `lake env lean --run` loads the LeanIn dynlibs but does not link `sc_tls`'s
+`extern_lib openssl`; pure `Negotiation.plan`/`Http.Protocol.decide` rows and cleartext h1/h2c
+loopback peers cover negotiation, while live TLS ALPN selection/refusal is covered by the
+existing `transport-leanin-check` tls-alpn rows and by `transport-leanin-tls-h2-client-contract`.
+Its focused command is in `AGENTS.md`:
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
+```
+
+The verified TLS HTTP/2 client contract `transport-leanin-tls-h2-client-contract`
+(`check/TlsH2ClientContract.lean`, root module `TlsH2ClientContract`, `srcDir := "check"`;
+loopback peer `check/TlsH2Peer.c`) runs from the package directory as its own `lake_exe`
+executable linking `-luv -lssl -lcrypto`. It requires `TRANSPORT_LEANIN_TLS_PEER` (absolute path to
+the peer compiled from `check/TlsH2Peer.c` with
+`cc -O2 -std=c11 -Wall -Wextra -pthread ... -lssl -lcrypto`) and `TRANSPORT_LEANIN_CERTS` (a
+writable directory outside the repository), generates a loopback CA, a `DNS:localhost` leaf and
+an independent untrusted CA in that directory with `openssl` at startup, and writes no
+certificate into the repository. It prints one `PASS <id>` or `FAIL <id>: detail` line per row
+and exits nonzero on any failure. Its thirteen rows are
+`tls-h2-standalone-multiplex-reuse`, `tls-h2-standalone-independence`,
+`tls-h2-client-multiplex-reuse`, `tls-h2-originpool-shared-refcount-key`,
+`tls-h2-alpn-refusal-no-fallback`, `tls-h2-certificate-refusals`,
+`tls-h2-reset-goaway-scoping-reuse`, `tls-h2-flow-control-zero-window`,
+`tls-h2-cancel-deadline-scoping`, `tls-h2-truncation-connection-loss`,
+`tls-negotiation-capabilities-plan`, `tls-h1-preserved-negotiate-http1` and
+`h2c-cleartext-preserved`. It covers verified TLS HTTP/2 multiplexing and one-connection reuse on
+`Standalone`, `Client` and shared `OriginPool`; typed ALPN refusal with no fallback and no second
+connection; trusted, untrusted-CA, hostname-mismatch and zero-`recvChunkSize` outcomes; reset and
+GOAWAY scoping, zero-window upload credit, cancel/deadline CANCEL reset, and truncation connection
+loss beside clean-close controls; the pure `Negotiation` capability/plan/configure/prepare
+values; the preserved HTTPS `.negotiate`/`.http1` H1 TLS route; and preserved cleartext h2c. Its
+focused command is in `AGENTS.md`:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 60s bash -c 'cd packages/transport-leanin && artifacts=$(mktemp -d /tmp/transport-leanin-tls-h2.XXXXXX) && trap "rm -rf \"$artifacts\"" EXIT && mkdir -p "$artifacts/certificates" && cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-h2-peer" check/TlsH2Peer.c -lssl -lcrypto && lake build transport-leanin-tls-h2-client-contract && TRANSPORT_LEANIN_TLS_PEER="$artifacts/tls-h2-peer" TRANSPORT_LEANIN_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-h2-client-contract'
 ```
 
 The client facade benchmark `bench/contracts/client-facade-bench.sh` runs from the repository
@@ -961,6 +1052,22 @@ non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**:
 
 ```bash
 nix develop "path:$PWD" -c bash bench/scripts/run-client-large-body.sh --sizes 1,4,16 --rounds 1 --warmup 1
+```
+
+The HTTPS/TLS client H2 vs H1 benchmark `bench/scripts/run-tls-client-bench.sh` (driver template
+`bench/scripts/tls-client-driver.lean`, loopback peer `bench/scripts/tls-client-peer.c`) runs
+from the repository root inside one dev-shell invocation, builds `TransportLeanin` once,
+compiles the loopback TLS peer and generates a loopback CA and `DNS:localhost` leaf with
+`openssl` in a temporary directory outside the repository, and runs one discard warmup pass and
+one measured pass per arm against a fresh `127.0.0.1` peer. It compares explicit `.http2` HTTPS
+(`h2-tls`, one reused TLS connection carrying multiplexed streams) against `.http1` HTTPS
+(`h1-tls`, the bounded HTTP/1.1 TLS pool with `maxConnections := concurrency`) through the public
+`TransportLeanin.Client` route, prints keyed `tlsmeta` and `tlsbench` rows, and asserts no
+measured value. Its recorded workstation run is in `docs/PERFORMANCE.md` under **Recorded
+HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-tls-client-bench.sh --requests 1000 --rounds 1 --warmup 1 --out <external raw output directory>/tls-client-bench-final
 ```
 
 The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
@@ -1250,10 +1357,13 @@ nix develop "path:$PWD" -c bash -c '
 
 ## Scope
 
-The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route and the
-outbound dispatcher and redirect-following routes above are the HTTP/2 story; the outbound
-dispatcher routes are cleartext h2c only, redirect following does not integrate retry (retry stays
-the `Http.Session` policy's feature, applied to whole-response exchanges and unified stream
-routes), and HPACK details, gRPC, proxy CONNECT, cookie jars, TLS for the outbound h2 routes, and
-compression negotiation are out of scope. `Accept-Encoding` is not sent and no decoding is
-performed.
+The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route, the
+outbound dispatcher and redirect-following routes, and the pooled/multiplexed
+`TransportLeanin.Client` routes with verified TLS HTTP/2 under explicit `.http2` (ALPN `h2`)
+above are the HTTP/2 story; `.negotiate` over HTTPS stays HTTP/1.1 TLS, the one-shot
+`openStream`/`openExchange` route stays HTTP/1.1 TLS only, and the outbound dispatcher routes are
+cleartext h2c only. Redirect following does not integrate retry (retry stays the `Http.Session`
+policy's feature, applied to whole-response exchanges and unified stream routes), and HPACK
+details, gRPC, proxy CONNECT, cookie jars, TLS for the outbound h2 routes, compression
+negotiation, `postHandshakeAuth` mapping and HTTP/2 non-retaining large-body streaming are out of
+scope. `Accept-Encoding` is not sent and no decoding is performed.

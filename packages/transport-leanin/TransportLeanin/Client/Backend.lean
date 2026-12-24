@@ -64,10 +64,26 @@ def exchangeConfigFor (endpoint : EndpointConfig) (alpn : Array String) :
     tlsAlpn := alpn
     protocol := endpoint.connection.protocol }
 
+private def poolBackend {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : OwnerBinding)
+    (endpoint : EndpointConfig) (controls : IO TransportLeanin.Controls)
+    (plan : Http.Protocol.Plan) (probe : Request) : LeanIn.Task.Async (Except Error Backend) := do
+  let connectConfig :=
+    TransportLeanin.Negotiation.configure (exchangeConfigFor endpoint #[]) plan
+  let pool ← LeanIn.Task.Async.ofIO
+    (H1Pool.create connectConfig probe controls endpoint.maxConnections
+      endpoint.pendingLimit endpoint.drainDeadlineMs
+      (LeanIn.Runtime.sharedPush e) binding)
+  match ← startEntry e (H1Pool.actorLoop pool) with
+  | .error err => pure (.error err)
+  | .ok entry => pure (.ok (.h1 pool entry))
+
 /-- Create a backend for `endpoint` on the owner lane. The protocol is planned first with the
 adapter's capabilities; unsupported preferences and schemes return `protocolRefused` before any
-socket. The owner-lane actor is started with `Runtime.Pinned.start` and retained as a
-`PinnedEntry`. -/
+socket. Cleartext `.negotiate`/`.http2` select one h2c prior-knowledge actor with no TLS; explicit
+`.http2` on `https` selects one verified TLS HTTP/2 actor offering only ALPN `h2`; `.negotiate`
+on `https` takes the plan's HTTP/1.1 fallback on the bounded TLS pool; `.http1` uses that pool
+unchanged. A zero `recvChunkSize` on the TLS HTTP/2 route is refused typed before connecting. The
+owner-lane actor is started with `Runtime.Pinned.start` and retained as a `PinnedEntry`. -/
 def Backend.create {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : OwnerBinding)
     (endpoint : EndpointConfig) (controls : IO TransportLeanin.Controls) :
     LeanIn.Task.Async (Except Error Backend) := do
@@ -79,23 +95,43 @@ def Backend.create {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : Owne
   | .ok plan =>
       match plan.selected with
       | .http2 =>
-          let conn ← LeanIn.Task.Async.ofIO
-            (H2Connection.create e binding.worker
-              endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
-              endpoint.connection.connectTimeout endpoint.pendingLimit
-              endpoint.drainDeadlineMs endpoint.maxBodyBytes controls)
-          match ← startEntry e (H2Connection.actorLoop e conn) with
-          | .error err => pure (.error err)
-          | .ok entry => pure (.ok (.h2 conn entry))
+          if plan.security == .tls then
+            match plan.fallback with
+            | some _ =>
+                -- `.negotiate` over https takes the HTTP/1.1 TLS fallback on the bounded pool.
+                match TransportLeanin.Negotiation.planHttp1 base probe with
+                | .error refusal => pure (.error (.protocolRefused refusal))
+                | .ok h1Plan => poolBackend e binding endpoint controls h1Plan probe
+            | none =>
+                if endpoint.connection.recvChunkSize == 0 then
+                  pure (.error (.transport (.invalidRecvChunkSize)))
+                else
+                  let caFile := endpoint.connection.tls.verification.caFile
+                  let clientCertFile :=
+                    endpoint.connection.tls.clientIdentity.map fun id => id.certFile
+                  let clientKeyFile :=
+                    endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
+                  let conn ← LeanIn.Task.Async.ofIO
+                    (H2Connection.create e binding.worker
+                      endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+                      endpoint.connection.connectTimeout endpoint.pendingLimit
+                      endpoint.drainDeadlineMs endpoint.maxBodyBytes controls
+                      (some plan.alpn) caFile clientCertFile clientKeyFile
+                      endpoint.connection.recvChunkSize.toNat true)
+                  match ← startEntry e (H2Connection.actorLoop e conn) with
+                  | .error err => pure (.error err)
+                  | .ok entry => pure (.ok (.h2 conn entry))
+          else
+            let conn ← LeanIn.Task.Async.ofIO
+              (H2Connection.create e binding.worker
+                endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+                endpoint.connection.connectTimeout endpoint.pendingLimit
+                endpoint.drainDeadlineMs endpoint.maxBodyBytes controls)
+            match ← startEntry e (H2Connection.actorLoop e conn) with
+            | .error err => pure (.error err)
+            | .ok entry => pure (.ok (.h2 conn entry))
       | .http1 =>
-          let connectConfig := TransportLeanin.Negotiation.configure base plan
-          let pool ← LeanIn.Task.Async.ofIO
-            (H1Pool.create connectConfig probe controls endpoint.maxConnections
-              endpoint.pendingLimit endpoint.drainDeadlineMs
-              (LeanIn.Runtime.sharedPush e) binding)
-          match ← startEntry e (H1Pool.actorLoop pool) with
-          | .error err => pure (.error err)
-          | .ok entry => pure (.ok (.h1 pool entry))
+          poolBackend e binding endpoint controls plan probe
       | .http3 => pure (.error (.protocolRefused (.reserved .http3)))
 
 private def h1Error (pool : H1Pool) (base : Error) : LeanIn.Task.Async Error := do

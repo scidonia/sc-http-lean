@@ -321,3 +321,14 @@ lean_exe «transport-leanin-client-non-retaining-stream-contract» where
   root := `ClientNonRetainingStreamContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned verified-TLS HTTP/2 client behavior contract: public `Standalone`, `Client` and
+`OriginPool` rows against the strict OpenSSL loopback peer on `127.0.0.1`, the pure
+`Negotiation` plan values, the ALPN/certificate/geometry refusals, multiplex reuse, reset and
+GOAWAY scoping, zero-window upload credit, cancel/deadline scoping, truncation, and the
+preserved HTTP/1.1 and cleartext h2c routes. Its root module arrives with the check source, and
+the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-tls-h2-client-contract» where
+  root := `TlsH2ClientContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
