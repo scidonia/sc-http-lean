@@ -324,8 +324,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   over-bound `next?` or `await` returns typed `.refusal (.bodyTooLarge limit)` and closes the
   carrier (close-on-abandon); terminal outcomes stay sticky. `retainBody := false` is served only
   by HTTP/1.1 `.streaming`: HTTP/2 `.streaming` and every non-`.streaming` kind with
-  `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` before stream or pool work,
-  default HTTP/2 `.streaming` is unchanged, and HTTP/2 non-retaining streaming is a follow-up.
+  `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening a stream or
+  sending request bytes (0 accepts and 0 request bytes), default HTTP/2 `.streaming` is
+  unchanged, and HTTP/2 non-retaining streaming is a follow-up.
   The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`

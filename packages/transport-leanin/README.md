@@ -273,8 +273,9 @@ later calls. Normal completion returns a reusable HTTP/1.1 carrier to its pool, 
 deadline, read failure and over-bound refusal close it and remove it from the pool
 (close-on-abandon). `retainBody := false` is served only by HTTP/1.1 `.streaming`: HTTP/2
 `.streaming` and every non-`.streaming` kind with `retainBody := false` refuse typed
-`.refusal (.unsupportedKind …)` before any stream or pool work, default HTTP/2 `.streaming`
-is unchanged, and HTTP/2 non-retaining streaming remains a roadmap follow-up.
+`.refusal (.unsupportedKind …)` without opening a stream or sending request bytes, default
+HTTP/2 `.streaming` is unchanged, and HTTP/2 non-retaining streaming remains a roadmap
+follow-up.
 
 ### Client
 
@@ -378,8 +379,9 @@ failure, cancel or deadline closes it, and HTTP/2 publishes the early response h
 (`Config.pool`) uses the same path, and the generic `Http.Session.Pool` `openStreamRaw`
 `.streaming` route serves the same event order over a carrier's `exchangeStream` with reuse and
 close-on-abandon. With the default `retainBody := true`, `await` returns the assembled body;
-with `retainBody := false`, `await` drains unread pieces without retaining and returns the
-terminal metadata and trailers with an empty body (see Configuration and errors).
+with `retainBody := false` on this `TransportLeanin.Client` HTTP/1.1 `.streaming` handle,
+`await` drains unread pieces without retaining and returns the terminal metadata and trailers
+with an empty body (see Configuration and errors).
 
 ### Verification and benchmark
 
