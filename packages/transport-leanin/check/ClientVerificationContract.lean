@@ -87,9 +87,11 @@
     replay gates over GOAWAY.
   * CV11 honest gaps and limitations: h2 maxBodyBytes typed outcome (enforced after await);
     repeated lower-lastStreamId GOAWAY observed (recorded in CV5); h1 cancel/deadline terminal
-    await synthetic head response (known h1 stream-policy limitation); H2 config
-    limits/recvChunkSize application is an inspection limitation (known HTTP/2 config
-    limitation); idle retention/no reconnection observed in CV1.
+    await synthetic head response (known h1 stream-policy limitation); H2 ConnectionConfig
+    `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are
+    inspection limitations (known HTTP/2 config limitations; the verified-TLS HTTP/2 route
+    applies `recvChunkSize` as its TLS plaintext read bound and refuses zero before connect);
+    idle retention/no reconnection observed in CV1.
   * CV12 preservation/no production changes: compile-time public export/type bindings for
     `TransportLeanin.Client` and existing `TransportLeanin` Pool/H2 surfaces; the public module
     headers state no `Subclient` declaration (inspection note, not a CV12 compile-time
@@ -112,9 +114,10 @@
     terminal failure; CV11 checks the observed `ok status 200 body ""` shape for both cancel
     and deadline and reports `GAP CV11` for the known h1 stream-policy limitation (no
     production fix).
-  * H2 ConnectionConfig `limits` and `recvChunkSize` application is an inspection limitation
-    (known HTTP/2 config limitation, not exercised by CV11); CV2 verifies only that they are
-    part of `PoolKey`.
+  * H2 ConnectionConfig `limits` application (not applied), and `recvChunkSize` on the
+    cleartext HTTP/2 route, are inspection limitations (known HTTP/2 config limitations; the
+    verified-TLS HTTP/2 route applies `recvChunkSize` as its TLS plaintext read bound and
+    refuses zero before connect); CV2 verifies only that they are part of `PoolKey`.
   * No h2 idle TTL, eviction, or background reconnect exists by design; CV1 observes idle
     retention and no background reconnect with peer accept counts.
   * Client has no `openExchange` method; CV8 uses `Client.run` and `Client.openStream` for the
@@ -6421,7 +6424,7 @@ def runCV11 : IO Bool := do
             else if cancelSynthetic && deadlineSynthetic then do
               -- Observed synthetic-head shapes match the documented limitation; report GAP, never PASS.
               let gapDetail :=
-                s!"h1 cancel/deadline terminal await returns synthetic head response (cancel={cancelDesc}, deadline={deadlineDesc}, known h1 stream-policy limitation); h2 maxBodyBytes typed outcome observed at await ({bigDesc}, known HTTP/2 body-bound limitation: enforced after await); H2 config limits/recvChunkSize application is an inspection limitation (known HTTP/2 config limitation); idle retention/no background reconnect verified in CV1"
+                s!"h1 cancel/deadline terminal await returns synthetic head response (cancel={cancelDesc}, deadline={deadlineDesc}, known h1 stream-policy limitation); h2 maxBodyBytes typed outcome observed at await ({bigDesc}, known HTTP/2 body-bound limitation: enforced after await); H2 ConnectionConfig `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are inspection limitations (known HTTP/2 config limitations; the verified-TLS HTTP/2 route applies `recvChunkSize` as its TLS plaintext read bound and refuses zero before connect); idle retention/no background reconnect verified in CV1"
               IO.println s!"GAP CV11: {gapDetail}"
               (← IO.getStdout).flush
               pure true

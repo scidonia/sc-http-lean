@@ -141,8 +141,9 @@
 # ordered after the non-retaining section and before Historical benchmark naming, with its
 # opening pointer sentence, Reproducing bullet, construction (host, toolchain, pins, run-time
 # generated certificates, peer, arms/workloads, warmup and measured rounds), exact command,
-# script/driver/peer sha256 provenance, 4-row table with row-local unit and construction cells,
-# throughput/connection observations, support limits and cadence, section-scoped
+# script/driver/peer sha256 provenance and the implementation-source-state git head versus
+# sha256-identified harness bytes clarification, 4-row table with row-local unit and construction
+# cells, throughput/connection observations, support limits and cadence, section-scoped
 # process-vocabulary/local-path/escape guards, and clean/dirty self-controls; it asserts no
 # measured values.
 # Run from the repository root.
@@ -13511,6 +13512,7 @@ command@@@nix develop "path:$PWD" -c bash bench/scripts/run-tls-client-bench.sh 
 script-provenance@@@script `bench/scripts/run-tls-client-bench.sh` sha256 `446069eadef067ec2e314e913318f7e91c40a342698294506f8889717803a005`
 driver-provenance@@@driver template `bench/scripts/tls-client-driver.lean` sha256 `7086696222e436a9ca7d5471f208d47e65697c8a9051e17e542e126d5cab2f48`
 peer-provenance@@@loopback peer `bench/scripts/tls-client-peer.c` sha256 `734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83`
+provenance-scope@@@The cited git head names the implementation source state the rows exercise; the harness script, driver template and loopback peer are the bytes under `bench/scripts` identified by the sha256 values above
 raw-external@@@raw `tlsmeta` and `tlsbench` rows stay external and untracked
 no-measured-assertion@@@checks this section's structure, commands and provenance only and asserts no measured values
 observed-throughput@@@Throughput and connections:

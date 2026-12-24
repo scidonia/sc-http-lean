@@ -10612,7 +10612,7 @@ canonical reference-instance figures; raw `tlsmeta` and `tlsbench` rows stay ext
 untracked.
 
 Construction: the run used `bench/scripts/run-tls-client-bench.sh` from the repository root in
-one dev-shell invocation on 2026-12-24T07:06:58Z at git head
+one dev-shell invocation on 2026-12-24T07:06:58Z with the implementation source state at git head
 `855f7f2806ccbb78a5ccfad50ab5dc7c49c1106d` (LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`) on host
 `guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean
 `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), with `/proc/loadavg` first field
@@ -10643,10 +10643,12 @@ Provenance: script `bench/scripts/run-tls-client-bench.sh` sha256
 `bench/scripts/tls-client-driver.lean` sha256
 `7086696222e436a9ca7d5471f208d47e65697c8a9051e17e542e126d5cab2f48`; loopback peer
 `bench/scripts/tls-client-peer.c` sha256
-`734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83`. Raw outputs were one
-`round1-<arm>.{row,err,peer.out,peer.err}` file set per arm beside the metadata file. The shape
-contract `bench/contracts/performance-doc-shape.sh` checks this section's structure, commands and
-provenance only and asserts no measured values.
+`734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83`. The cited git head names
+the implementation source state the rows exercise; the harness script, driver template and
+loopback peer are the bytes under `bench/scripts` identified by the sha256 values above. Raw
+outputs were one `round1-<arm>.{row,err,peer.out,peer.err}` file set per arm beside the metadata
+file. The shape contract `bench/contracts/performance-doc-shape.sh` checks this section's
+structure, commands and provenance only and asserts no measured values.
 
 Recorded rows (each cell records the row-local unit and construction):
 
