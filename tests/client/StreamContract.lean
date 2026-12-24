@@ -297,6 +297,8 @@ def describeObservation (observation : Observation) : String :=
   match observation with
   | .responseHead streamId response =>
     s!"responseHead stream={streamId.toNat} status={response.status.code} versionMajor={response.version.major} headers={describeHeaders response.headers}"
+  | .responseData streamId payload credit =>
+    s!"responseData stream={streamId.toNat} bytes={payload.size} credit={credit}"
 
 def describeObservations (observations : Array Observation) : String :=
   match observations.toList with

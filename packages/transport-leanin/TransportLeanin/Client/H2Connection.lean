@@ -1266,6 +1266,7 @@ private def applyEvent (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
           match observation with
           | .responseHead streamId response =>
               enqueueStreamEvent shared laneRef streamId (.head response)
+          | .responseData _ _ _ => pure ()
         match dataEvent? with
         | some (streamId, payload) =>
             if !payload.isEmpty then
