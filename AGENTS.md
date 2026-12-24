@@ -3736,8 +3736,7 @@ package appears in the ordinary build graph.
   and the typed `Tls.Server.Error` constructors): the server-side TLS 1.3 context and
   per-connection record session the `http-server-leanin` TLS routes use. The client
   `Tls.Session`/`Tls.Handshake` behavior is unchanged, and the bridge still requires OpenSSL
-
-  > =3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
+  >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
 
 - `transport-leanin`, `websocket-leanin`, `http-server-leanin`, the nested
   `http-server-leanin/check/contracts` package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
