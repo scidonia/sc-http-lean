@@ -83,7 +83,8 @@ working-tree production state landed as commit
 commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-22T11:01:30Z`),
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
-matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted.
+matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows
+are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -4615,6 +4616,9 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
   frames, and when hyper splits 512-byte chunks into smaller frames at the 64 KiB HTTP/2 window, a
   full 256 KiB response ends in `Http.H2.ProtocolError.tooManyFrames 1024`; a cancelled stream
   also leaves in-flight frames that fragment the next stream's frames on a reused connection.
+  The 1024-frame budget bounds a retaining response's frames (HEADERS, DATA and trailers);
+  non-retaining responses exempt DATA frames from that budget while HEADERS, trailers and
+  CONTINUATION remain bounded.
   LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix,
   which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each
   operation uses a fresh arm-specific client instance for its worker lane (`Standalone` for
@@ -6426,28 +6430,28 @@ Every native summary citation below names its source table row in `docs/PERFORMA
 file under `bench/results/client-fastpath-ab/paired/`; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; median optimized / median base; `1.000 = parity`).
 
-- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6417`; raw
+- `lean-standalone` h1 bodyless (`docs/PERFORMANCE.md:6421`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless.out`):
   `6958.000 -> 8547.500` req/s, ratio `1.2284`; p50 `130.469 -> 106.684` us, ratio `0.8177`.
-- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6418`; raw
+- `lean-standalone` h2 bodyless (`docs/PERFORMANCE.md:6422`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless.out`):
   `2928.500 -> 3210.000` req/s, ratio `1.0961`; p50 `328.916 -> 305.312` us, ratio `0.9282`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6419`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6423`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming.out`):
   `1618.000 -> 2100.500` req/s, ratio `1.2982`; p50 `598.681 -> 458.383` us, ratio `0.7657`;
   stage `h2_open` `89882 -> 102075` ns ratio `1.1357`, `h2_pull` `499930 -> 352272` ns ratio
   `0.7046`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6420`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6424`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload.out`):
   `4005.500 -> 4531.500` req/s, ratio `1.1313`; p50 `238.154 -> 213.256` us, ratio `0.8955`.
-- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6421`; raw
+- `lean-client-n1` h1 bodyless (`docs/PERFORMANCE.md:6425`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless.out`):
   `6998.500 -> 8527.500` req/s, ratio `1.2185`; p50 `130.519 -> 107.956` us, ratio `0.8271`.
-- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6422`; raw
+- `lean-client-n1` h2 bodyless (`docs/PERFORMANCE.md:6426`; raw
   `bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless.out`):
   `2816.500 -> 3147.000` req/s, ratio `1.1173`; p50 `331.411 -> 288.950` us, ratio `0.8719`;
   p99 ratio `1.7221` reflects shared-host spread (`449.907-1,492.994` us optimized).
-- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6423`; raw
+- `std-standalone` h1 bodyless control (`docs/PERFORMANCE.md:6427`; raw
   `bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless.out`):
   `4583.500 -> 4450.500` req/s, ratio `0.9710`; p50 `175.945 -> 199.450` us, ratio `1.1336`.
 
@@ -6573,54 +6577,54 @@ including shared-host noise and negative rows.
 | `std-standalone` | h1 | handshake | 1 | 1 | 1 | reuse | 1,081.250 | 1,147.500 | 1.0613 | 883.593 | 739.699 | 0.8371 | 3,338.078 | 3,936.939 | 1.1794 | single interpreted round (`cperf-client`), alternating base/optimized pair; req/s = printed `req_s`; ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity); ratio unit = multiplier (x); p50/p99 us = ns/1000; warmup 0.2 s, measure 0.8 s |
 
 All 81 variants are recorded rather than filtered: 73 improved and 8 regressed in this single
-alternating round (aggregate over table rows `docs/PERFORMANCE.md:6493-6573`;
+alternating round (aggregate over table rows `docs/PERFORMANCE.md:6497-6577`;
 raw `bench/results/client-fastpath-ab/paired/canonical.out`). Every cited row below names its
 table line in `docs/PERFORMANCE.md` and the same raw file; ratios are dimensionless multipliers
 (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 
-- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6493`; raw
+- `lean-client-n1` h1 bodyless default (`docs/PERFORMANCE.md:6497`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `496.250 -> 948.750` req/s, ratio
   `1.9118`.
-- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6512`; raw
+- `lean-client-n4` h1 bodyless default (`docs/PERFORMANCE.md:6516`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1846.250 -> 3233.750` req/s, ratio
   `1.7515`.
-- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6531`; raw
+- `lean-standalone` h1 bodyless default (`docs/PERFORMANCE.md:6535`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `896.250 -> 1018.750` req/s, ratio
   `1.1367`.
-- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6536`; raw
+- `lean-standalone` h1 upload (`docs/PERFORMANCE.md:6540`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `427.500 -> 446.250` req/s, ratio
   `1.0439`.
-- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6546`; raw
+- `lean-standalone` h2 streaming (`docs/PERFORMANCE.md:6550`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `196.250 -> 226.250` req/s, ratio
   `1.1529`.
-- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6547`; raw
+- `lean-standalone` h2 subscription (`docs/PERFORMANCE.md:6551`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `195.000 -> 216.250` req/s, ratio
   `1.1090`.
-- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6497`; raw
+- `lean-client-n1` h1 small (`docs/PERFORMANCE.md:6501`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `787.500 -> 841.250` req/s, ratio
   `1.0683`.
-- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6502`; raw
+- Negative `lean-client-n1` h2 bodyless c1 (`docs/PERFORMANCE.md:6506`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `483.750 -> 407.500` req/s, ratio
   `0.8424`.
-- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6505`; raw
+- Negative `lean-client-n1` h2 bodyless c64 (`docs/PERFORMANCE.md:6509`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `415.000 -> 412.500` req/s, ratio
   `0.9940`.
-- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6542`;
+- Negative `lean-standalone` h2 bodyless c32 (`docs/PERFORMANCE.md:6546`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `556.250 -> 531.250` req/s,
   ratio `0.9551`.
-- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6543`;
+- Negative `lean-standalone` h2 bodyless c64 (`docs/PERFORMANCE.md:6547`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `457.500 -> 426.250` req/s,
   ratio `0.9317`.
-- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6562`;
+- Negative `lean-originpool` h2 bodyless c64 (`docs/PERFORMANCE.md:6566`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `447.500 -> 401.250` req/s,
   ratio `0.8966`.
-- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6568`;
+- Negative `lean-originpool` h2 handshake reuse (`docs/PERFORMANCE.md:6572`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `515.000 -> 510.000` req/s,
   ratio `0.9903`.
-- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6571`; raw
+- Negative `std-standalone` h1 upload (`docs/PERFORMANCE.md:6575`; raw
   `bench/results/client-fastpath-ab/paired/canonical.out`): `1237.500 -> 1088.750` req/s,
   ratio `0.8798`.
-- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6572`;
+- Negative `std-standalone` h1 handshake cold (`docs/PERFORMANCE.md:6576`;
   raw `bench/results/client-fastpath-ab/paired/canonical.out`): `921.250 -> 842.500` req/s,
   ratio `0.9145`.
 
@@ -10680,10 +10684,12 @@ on the pooled/multiplexed `TransportLeanin.Client`, `Standalone` and `OriginPool
 `.negotiate` over HTTPS stays HTTP/1.1 TLS with ALPN `["http/1.1"]`; explicit `.http2` over HTTPS
 offers ALPN `["h2"]` with no silent HTTP/1.1 fallback; the one-shot
 `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `TransportLeanin.H2.Carrier`,
-`H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; H2
-non-retaining large-body streaming is a separate follow-up; and `postHandshakeAuth` remains
-unmapped. Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the
-benchmark peer/driver changes.
+`H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; HTTP/2
+non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming`
+route (`retainBody := false`) with its benchmark recorded under **Recorded non-retaining HTTP/2
+client streaming benchmark (LeanIn v0.34.0)**; and `postHandshakeAuth` remains unmapped.
+Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the benchmark
+peer/driver changes.
 
 ## Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)
 
@@ -10703,8 +10709,8 @@ is cleartext h2c; verified TLS HTTP/2 correctness is covered by its pinned behav
 the bodyless TLS H2/H1 benchmark is a separate section), and no public allocation or copy counter
 exists.
 
-Construction: both commands ran on 2026-12-24 from the repository root under one shared
-heavy-build lock acquisition in two dev-shell invocations, at git head
+Construction: both commands ran on 2026-12-24 from the repository root under the shared
+heavy-build lock in two dev-shell invocations, at git head
 `2744d123bc948ea32a2ea8801493809916a60c44` (LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`,
 pinning `none`) on host `guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU
 `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
@@ -10732,12 +10738,12 @@ header frames exceed 1024 before building or running, instead of skipping it sil
 Commands:
 
 ```bash
-flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
   --workloads sse,large,paused --modes retain,no-retain --routes h2c \
   --sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 --sse-interval-ms 1 \
   --sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 --rounds 1 --warmup 1 \
   --out <external raw output directory>/n240-h2nonretaining-final
-flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
   --workloads large --modes no-retain --routes h2c --sizes 16 --chunk-bytes 16384 \
   --rounds 1 --warmup 1 --out <external raw output directory>/n240-h2nonretaining-16mib
 ```
