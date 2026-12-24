@@ -64,9 +64,10 @@
     refusals, drainDeadline expiry, and worker stop settling active/queued work held across it
     typed `laneStopped` with no hang.
   * CV8 per-worker protocol negotiation: pure `Negotiation.plan` and `Http.Protocol.decide`
-    ALPN/h2c/h1/http3 evidence; cleartext live h2c and h1 peers on one origin; Standalone and
-    Client first-run/openStream refusals for explicit `.http2` over https and `.http3` before
-    any socket with same-peer `.http1` control; cross-worker divergence with separate
+    ALPN/h2c/h1/http3 evidence; cleartext live h2c and h1 peers on one origin; Standalone
+    socketless https `.http2` construction, Client first-run/openStream connectionLost under an
+    empty resolver for explicit `.http2` over https, and `.http3` refusals before any socket
+    with same-peer `.http1` control; cross-worker divergence with separate
     standalone/client instances on different lanes; independent per-worker Client connections;
     replacement connection re-negotiation.
   * CV9 defaults merge and cross-origin redirect stripping: profile defaults/auth/overrides and

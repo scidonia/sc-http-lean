@@ -68,8 +68,9 @@
     `busy`, and completion admits them FIFO with handle `streamId?` matching peer HEADERS ids.
   * CF6 per-standalone negotiation — cleartext `.negotiate` and `.http2` select the h2c
     preface/SETTINGS/HEADERS path while `.http1` emits an HTTP/1.1 request head without the h2
-    preamble on the same origin; explicit `.http2` on https and `.http3` are refused at
-    `Standalone.new` with no socket work; each standalone keeps its own selection.
+    preamble on the same origin; explicit `.http2` on https constructs socketless and closes
+    cleanly; `.http3` is refused at `Standalone.new` with no socket work; each standalone keeps
+    its own selection.
   * CF7 h2 flow-control backpressure and consumer-gated WINDOW_UPDATE — with
     `INITIAL_WINDOW_SIZE=0`, an upload request sends only HEADERS, pulls at most one source
     piece, still acknowledges SETTINGS/PING, then sends credit-bounded DATA in exact source byte
