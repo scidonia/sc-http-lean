@@ -42,6 +42,10 @@
     h2-truncate-before-body   reads request HEADERS and closes TCP with no TLS close_notify
     h2-clean-close            answers HEADERS with 200 plus DATA `part` END_STREAM, then a proper
                               TLS close_notify
+    h2-nonretaining           TLS ALPN `h2`; serves three sequential requests `/nr-events`,
+                              `/nr-reuse`, `/nr-retain` with response fields, empty DATA frames,
+                              and trailers over one reusable connection, rejecting client DATA
+                              and RST_STREAM
     --plaintext h2c           no TLS; validates the first 24 raw bytes are the HTTP/2 preface,
                               reports zero TLS record bytes, serves path-bound 200 bodies over
                               one reusable connection
@@ -609,6 +613,111 @@ static int send_headers_data(Conn *conn, uint32_t stream_id, const unsigned char
       return -1;
   }
   return conn_send_all(conn, frames, used);
+}
+
+/* ---- Minimal HPACK response header/trailer encoding (literal without indexing, no Huffman) ---- */
+
+typedef struct {
+  const char *name;
+  const char *value;
+} Field;
+
+static int validate_field(const char *name, const char *value) {
+  if (name == NULL || name[0] == '\0')
+    return -1;
+  for (const char *p = name; *p != '\0'; p++) {
+    char c = *p;
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+          c == '.'))
+      return -1;
+  }
+  for (const char *p = value; *p != '\0'; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c < 0x20 || c >= 0x7f)
+      return -1;
+  }
+  return 0;
+}
+
+static int append_hpack_string(unsigned char *out, size_t *used, size_t capacity,
+                               const char *text) {
+  size_t length = strlen(text);
+  if (length >= 127)
+    return -1;
+  if (*used + 1 + length > capacity)
+    return -1;
+  out[(*used)++] = (unsigned char)length;
+  memcpy(out + *used, text, length);
+  *used += length;
+  return 0;
+}
+
+static int encode_literal_field(unsigned char *out, size_t *used, size_t capacity,
+                                const char *name, const char *value) {
+  if (validate_field(name, value) != 0)
+    return -1;
+  if (*used + 1 > capacity)
+    return -1;
+  out[(*used)++] = 0x00; /* literal without indexing, new name */
+  if (append_hpack_string(out, used, capacity, name) != 0)
+    return -1;
+  if (append_hpack_string(out, used, capacity, value) != 0)
+    return -1;
+  return 0;
+}
+
+static int send_fields_block(Conn *conn, uint32_t stream_id, const Field *fields, size_t count,
+                             int include_status, unsigned extra_flags) {
+  unsigned char block[4096];
+  size_t used = 0;
+  if (include_status)
+    block[used++] = 0x88; /* indexed static :status 200 */
+  for (size_t index = 0; index < count; index++) {
+    if (encode_literal_field(block, &used, sizeof block, fields[index].name,
+                             fields[index].value) != 0) {
+      fail_line("could not encode response field %zu", index);
+      return -1;
+    }
+  }
+  unsigned char *frame = malloc(9 + used);
+  if (frame == NULL)
+    return -1;
+  size_t frame_used = 0;
+  if (append_frame(frame, &frame_used, FRAME_HEADERS, FLAG_END_HEADERS | extra_flags,
+                   stream_id, block, used) != 0) {
+    free(frame);
+    return -1;
+  }
+  int result = conn_send_all(conn, frame, frame_used);
+  free(frame);
+  return result;
+}
+
+static int send_headers_fields(Conn *conn, uint32_t stream_id, const Field *fields, size_t count,
+                               int end_stream) {
+  return send_fields_block(conn, stream_id, fields, count, 1,
+                           end_stream ? FLAG_END_STREAM : 0);
+}
+
+static int send_trailers_fields(Conn *conn, uint32_t stream_id, const Field *fields,
+                                size_t count) {
+  return send_fields_block(conn, stream_id, fields, count, 0, FLAG_END_STREAM);
+}
+
+static int send_data(Conn *conn, uint32_t stream_id, const unsigned char *bytes, size_t length,
+                     int end_stream) {
+  unsigned char *frame = malloc(9 + length);
+  if (frame == NULL)
+    return -1;
+  size_t used = 0;
+  if (append_frame(frame, &used, FRAME_DATA, end_stream ? FLAG_END_STREAM : 0, stream_id, bytes,
+                   length) != 0) {
+    free(frame);
+    return -1;
+  }
+  int result = conn_send_all(conn, frame, used);
+  free(frame);
+  return result;
 }
 
 /* Read the client preface and its initial SETTINGS frame, sending the server SETTINGS and ACK. */
@@ -1708,6 +1817,152 @@ static int serve_h2_signal(SSL_CTX *ctx, int listener, const char *mode) {
   return result;
 }
 
+/* ---- Mode: h2-nonretaining ---- */
+
+static int serve_h2_nonretaining(SSL_CTX *ctx, int listener, const char *mode) {
+  int accepted = 0;
+  int fd = accept_or_stop(listener, &accepted);
+  if (fd == -1)
+    return 0;
+  if (fd < 0)
+    return -1;
+  Conn conn;
+  AlpnObs obs;
+  if (!tls_accept_conn(ctx, fd, 0, mode, &conn, &obs)) {
+    int result = drain_no_application(&conn);
+    conn_close_tls(&conn, 0);
+    return result;
+  }
+  if (strcmp(obs.selected, "h2") != 0) {
+    fail_line("connection 0 selected ALPN %s, expected h2", obs.selected);
+    conn_close_tls(&conn, 0);
+    return -1;
+  }
+  if (send_default_settings(&conn) != 0 || read_preface_and_settings(&conn, NULL, 0) != 0) {
+    conn_close_tls(&conn, 0);
+    return -1;
+  }
+  static const Field events_headers[] = {
+    {"content-type", "text/event-stream"},
+    {"x-stream-id", "nr-events"}
+  };
+  static const Field events_trailers[] = {
+    {"x-checksum", "nr-sum"},
+    {"x-tail", "done"}
+  };
+  static const Field reuse_headers[] = {
+    {"content-type", "text/plain"},
+    {"x-stream-id", "nr-reuse"}
+  };
+  static const Field retain_headers[] = {
+    {"content-type", "text/plain"},
+    {"x-stream-id", "nr-retain"}
+  };
+  static const Field retain_trailers[] = {
+    {"x-tail", "retained"}
+  };
+  static const char *expected_paths[3] = {"/nr-events", "/nr-reuse", "/nr-retain"};
+  int seen = 0;
+  int result = 0;
+  for (;;) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    size_t length = 0;
+    if (read_frame(&conn, header, &payload, &length) != 0) {
+      out_line("APPBYTES %d\n", conn.app_bytes);
+      out_line("CLOSE 0\n");
+      break;
+    }
+    unsigned type = header[3];
+    if (type == FRAME_DATA) {
+      fail_line("connection 0 received unexpected client DATA on stream %u", frame_stream_id(header));
+      free(payload);
+      result = -1;
+      break;
+    }
+    if (type == FRAME_RST_STREAM) {
+      fail_line("connection 0 received unexpected client RST_STREAM on stream %u",
+                frame_stream_id(header));
+      free(payload);
+      result = -1;
+      break;
+    }
+    if (type == FRAME_HEADERS) {
+      uint32_t stream_id = frame_stream_id(header);
+      if (stream_id == 0 || (stream_id & 1u) == 0) {
+        fail_line("connection 0 request HEADERS named even or zero stream %u", stream_id);
+        free(payload);
+        result = -1;
+        break;
+      }
+      unsigned char *block = NULL;
+      size_t block_len = 0;
+      if (read_headers_block(&conn, header, payload, length, &block, &block_len) != 0) {
+        fail_line("connection 0 reading the HEADERS block failed");
+        result = -1;
+        break;
+      }
+      char path[256];
+      if (decode_path(block, block_len, path, sizeof path) != 0) {
+        fail_line("connection 0 could not decode the :path of stream %u", stream_id);
+        free(block);
+        result = -1;
+        break;
+      }
+      free(block);
+      out_line("REQUEST 0 %u %s\n", stream_id, path);
+      if (seen >= 3 || strcmp(path, expected_paths[seen]) != 0) {
+        fail_line("connection 0 request %d was %s, expected %s", seen, path,
+                  seen < 3 ? expected_paths[seen] : "<none>");
+        result = -1;
+        break;
+      }
+      int send_result = 0;
+      if (strcmp(path, "/nr-events") == 0) {
+        send_result = send_headers_fields(&conn, stream_id, events_headers,
+            sizeof events_headers / sizeof events_headers[0], 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"alpha", 5, 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"", 0, 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"beta", 4, 0)
+          || send_trailers_fields(&conn, stream_id, events_trailers,
+               sizeof events_trailers / sizeof events_trailers[0]);
+      } else if (strcmp(path, "/nr-reuse") == 0) {
+        send_result = send_headers_fields(&conn, stream_id, reuse_headers, 2, 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"reuse-body", 10, 1);
+      } else {
+        send_result = send_headers_fields(&conn, stream_id, retain_headers, 2, 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"ret-", 4, 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"", 0, 0)
+          || send_data(&conn, stream_id, (const unsigned char *)"ain", 3, 0)
+          || send_trailers_fields(&conn, stream_id, retain_trailers, 1);
+      }
+      if (send_result != 0) {
+        fail_line("connection 0 sending the %s response failed", path);
+        result = -1;
+        break;
+      }
+      seen++;
+      continue;
+    }
+    if (type == FRAME_SETTINGS || type == FRAME_PING || type == FRAME_WINDOW_UPDATE) {
+      if (handle_control_frame(&conn, header, payload, length) != 0) {
+        free(payload);
+        result = -1;
+        break;
+      }
+      free(payload);
+      continue;
+    }
+    free(payload);
+  }
+  if (result == 0 && seen != 3) {
+    fail_line("connection 0 observed %d of 3 expected paths", seen);
+    result = -1;
+  }
+  conn_close_tls(&conn, 1);
+  return result;
+}
+
 /* ---- Modes: h2-truncate, h2-truncate-before-body, h2-clean-close ---- */
 
 static int serve_h2_ending(SSL_CTX *ctx, int listener, const char *mode) {
@@ -2015,6 +2270,8 @@ int main(int argc, char **argv) {
   } else if (strcmp(mode, "h2-signal-cancel") == 0 ||
              strcmp(mode, "h2-signal-deadline") == 0) {
     result = serve_h2_signal(ctx, listener, mode);
+  } else if (strcmp(mode, "h2-nonretaining") == 0) {
+    result = serve_h2_nonretaining(ctx, listener, mode);
   } else if (strcmp(mode, "h2-truncate") == 0 ||
              strcmp(mode, "h2-truncate-before-body") == 0 ||
              strcmp(mode, "h2-clean-close") == 0) {

@@ -53,6 +53,23 @@
     during the pause, connection credit updates plus B/C stream credit updates observed, bounded
     paused RSS delta, then A resumes with exact chunks/trailers/end, stream A `WINDOW_UPDATE`
     increments and connection reuse by request E.
+  * `http2nr-long-lived-sse-over-frame-cap`: one non-retaining SSE stream over 1500 DATA frames
+    (above the 1024-frame retaining cap), exact payloads in order with concatenation equality,
+    exact usage/DONE trailers, empty-body cached await, peer stream credit updates and bounded
+    `VmRSS` delta.
+  * `http2nr-slow-consumer-backpressure`: a paused non-retaining 2 MiB stream A fills its stream
+    window (no client stream `WINDOW_UPDATE`) while a short non-retaining sibling S completes and
+    connection credit flows; bounded paused RSS; resuming A pops exact 16384-octet chunks with
+    one exact stream `WINDOW_UPDATE` increment per chunk and no reset.
+  * `http2nr-goaway-drain-loss-scoping`: cancel/deadline/peer-reset scoping with completing
+    siblings; GOAWAY drains active stream 1 while failing stream 3 typed `goAwayUnprocessed 1`
+    with no wire reset, closes connection 0 before replacement connection 1 serves `/fresh` and
+    `/fresh2`; injected-clock `drainDeadlineMs` expiry yields typed `drainDeadline`; abrupt
+    connection loss yields typed `connectionLost` and never a clean end or replay.
+  * `http2nr-large-range-slow-reader`: paused 16 MiB range stream A beside a consumed 16 MiB
+    range stream B on one connection, bounded paused RSS with no stream A `WINDOW_UPDATE`, exact
+    chunk-indexed pattern/count/checksum on resume, per-chunk stream A credit updates and a
+    following reuse request.
 
   Run from `packages/transport-leanin`:
     lake build transport-leanin-client-http2-non-retaining-contract &&
@@ -151,6 +168,18 @@ def isBodyTooLargeRefusal (limit : Nat) : PolicyFailure → Bool
 
 def isUnsupportedKindRefusal (kind : Http.Session.StreamKind) : PolicyFailure → Bool
   | .refusal (.unsupportedKind k) => k == kind
+  | _ => false
+
+def isDrainDeadlineStream : PolicyFailure → Bool
+  | .stream (.transport .drainDeadline) => true
+  | _ => false
+
+def isGoAwayUnprocessedStream (lastStreamId : UInt32) : PolicyFailure → Bool
+  | .stream (.transport (.goAwayUnprocessed id)) => id == lastStreamId
+  | _ => false
+
+def isConnectionLostStream : PolicyFailure → Bool
+  | .stream (.transport (.connectionLost detail)) => !detail.isEmpty
   | _ => false
 
 def isResetStream (code : UInt32) : PolicyFailure → Bool
@@ -467,6 +496,8 @@ structure H2FrameRecord where
   path? : Option String := none
   increment? : Option Nat := none
   errorCode? : Option UInt32 := none
+  lastStreamId? : Option UInt32 := none
+  payloadSize : Nat := 0
 
 structure H2RequestRecord where
   connId : Nat
@@ -499,6 +530,7 @@ structure H2PeerShared where
   accepts : Std.Mutex Nat
   frames : Std.Mutex (List H2FrameRecord)
   requests : Std.Mutex (List H2RequestRecord)
+  events : Std.Mutex (Array String)
   closeState : Std.Mutex CloseState
   failure : Std.Mutex (Option String)
   ready : Ready
@@ -513,9 +545,11 @@ structure H2ConnCtx where
   peerPush : Push
   writerState : Std.Mutex WriterState
   credit : Std.Mutex CreditState
+  recordPayloads : Bool := true
 
 structure H2Behavior where
   settings : Array Http.H2.Codec.Settings.Setting := #[]
+  recordPayloads : Bool := true
   onStream : H2ConnCtx → UInt32 → H2RequestRecord → LeanIn.Task.EAsync IO.Error Unit
   onClientFrame :
     Option (H2ConnCtx → Http.H2.Codec.Frame → H2FrameRecord →
@@ -536,6 +570,12 @@ def h2ReadU32 (bytes : ByteArray) (offset : Nat) : UInt32 :=
     ||| (h2ByteAt bytes (offset + 1) <<< 16)
     ||| (h2ByteAt bytes (offset + 2) <<< 8)
     ||| h2ByteAt bytes (offset + 3)
+
+def h2U32Bytes (value : UInt32) : ByteArray :=
+  ByteArray.mk #[((value >>> 24) &&& 0xff).toUInt8,
+    ((value >>> 16) &&& 0xff).toUInt8,
+    ((value >>> 8) &&& 0xff).toUInt8,
+    (value &&& 0xff).toUInt8]
 
 def h2FrameKind (frame : Http.H2.Codec.Frame) : String :=
   match frame.frameType with
@@ -611,6 +651,10 @@ def h2FrameRecordOf (connId : Nat) (direction : String)
     else if frame.frameType == .goAway && frame.payload.size >= 8 then
       some (h2ReadU32 frame.payload 4)
     else none
+  let lastStreamId? :=
+    if frame.frameType == .goAway && frame.payload.size >= 4 then
+      some ((h2ReadU32 frame.payload 0) &&& 0x7fffffff)
+    else none
   { connId := connId
     direction := direction
     kind := h2FrameKind frame
@@ -627,12 +671,19 @@ def h2FrameRecordOf (connId : Nat) (direction : String)
         h2HpackPath? frame
       else none
     increment? := increment?
-    errorCode? := errorCode? }
+    errorCode? := errorCode?
+    lastStreamId? := lastStreamId?
+    payloadSize := appPayload.size }
 
 def H2ConnCtx.recordFrame (ctx : H2ConnCtx) (direction : String)
     (frame : Http.H2.Codec.Frame) : IO Unit := do
+  let record := h2FrameRecordOf ctx.connId direction frame
+  let record :=
+    if !ctx.recordPayloads && record.kind == "DATA" then
+      { record with payload := ByteArray.empty }
+    else record
   ctx.shared.frames.atomically do
-    set (h2FrameRecordOf ctx.connId direction frame :: (← get))
+    set (record :: (← get))
 
 def H2ConnCtx.recordRaw (ctx : H2ConnCtx) (record : H2FrameRecord) : IO Unit := do
   ctx.shared.frames.atomically do
@@ -655,20 +706,26 @@ def H2PeerShared.nextConnId (shared : H2PeerShared) : IO Nat :=
     set (id + 1)
     pure id
 
+def H2PeerShared.appendEvent (shared : H2PeerShared) (detail : String) : IO Unit := do
+  shared.events.atomically do
+    let events ← get
+    set (events.push detail)
+
 def H2PeerShared.recordClose (shared : H2PeerShared) (connId : Nat) : IO Unit := do
-  let ready ← shared.closeState.atomically do
+  let (ready, newly) ← shared.closeState.atomically do
     let state ← get
     if state.closed.contains connId then
-      pure ([] : List (Nat × LeanIn.Task.Join Unit))
+      pure (([] : List (Nat × LeanIn.Task.Join Unit)), false)
     else
       let closed := state.closed.push connId
       let pairs := state.waiters.toList.partition
         (fun (target, _) => closed.size >= target)
       set { state with closed := closed, waiters := pairs.2.toArray }
-      pure pairs.1
+      pure (pairs.1, true)
+  if newly then
+    shared.appendEvent s!"close {connId}"
   for (_, cell) in ready do
     LeanIn.Task.Join.resolveFirst cell shared.clientPush ()
-
 def H2PeerShared.push (shared : H2PeerShared) : IO Push := do
   shared.pushRef.atomically do
     match ← get with
@@ -841,7 +898,7 @@ inductive CreditDecision where
   | wait (cell : LeanIn.Task.Join Unit)
 
 partial def H2ConnCtx.sendDataCredit (ctx : H2ConnCtx) (streamId : UInt32)
-    (bytes : ByteArray) (endStream : Bool := false) :
+    (bytes : ByteArray) (endStream : Bool := false) (onWait : IO Unit := pure ()) :
     LeanIn.Task.EAsync IO.Error Bool := do
   let decision : CreditDecision ← ioAsync do
     ctx.credit.atomically do
@@ -863,6 +920,7 @@ partial def H2ConnCtx.sendDataCredit (ctx : H2ConnCtx) (streamId : UInt32)
   match decision with
   | .cancelled => pure false
   | .wait cell =>
+      ioAsync onWait
       let _ ← awaitJoinE cell
       ctx.sendDataCredit streamId bytes endStream
   | .send =>
@@ -920,6 +978,14 @@ def H2ConnCtx.sendRstStream (ctx : H2ConnCtx) (streamId : UInt32)
     streamId := streamId
     payload := payload }
 
+def H2ConnCtx.sendGoAway (ctx : H2ConnCtx) (lastStreamId : UInt32)
+    (errorCode : UInt32) : LeanIn.Task.EAsync IO.Error Unit := do
+  ctx.enqueue {
+    frameType := .goAway
+    flags := Http.H2.Codec.Flags.none
+    streamId := 0
+    payload := h2U32Bytes (lastStreamId &&& 0x7fffffff) ++ h2U32Bytes errorCode }
+
 def H2ConnCtx.closeConnResources (ctx : H2ConnCtx) : IO Unit := do
   let (waiter?, items) ← ctx.writerState.atomically do
     let st ← get
@@ -938,6 +1004,50 @@ def H2ConnCtx.closeConnResources (ctx : H2ConnCtx) : IO Unit := do
     LeanIn.Task.Join.resolveFirst cell ctx.peerPush ()
   for (_, cell) in resetWaiters do
     LeanIn.Task.Join.resolveFirst cell ctx.peerPush ()
+
+def H2ConnCtx.closeAbrupt (ctx : H2ConnCtx) : IO Unit := do
+  ctx.closeConnResources
+  try LeanIn.Runtime.Io.close ctx.conn catch _ => pure ()
+  ctx.shared.recordClose ctx.connId
+
+structure UpdateWaiter where
+  targetRef : IO.Ref (Option UInt32)
+  targetCount : Nat
+  increment? : Option Nat
+  count : Std.Mutex Nat
+  signal : Signal
+
+def UpdateWaiter.new (targetCount : Nat) (increment? : Option Nat := none) :
+    IO UpdateWaiter := do
+  pure { targetRef := ← IO.mkRef (none : Option UInt32)
+         targetCount := targetCount
+         increment? := increment?
+         count := ← Std.Mutex.new (0 : Nat)
+         signal := ← Signal.new }
+
+def UpdateWaiter.setTarget (waiter : UpdateWaiter) (streamId : UInt32) : IO Unit :=
+  waiter.targetRef.set (some streamId)
+
+def UpdateWaiter.onClientFrame (waiter : UpdateWaiter) (push : Push)
+    (record : H2FrameRecord) : LeanIn.Task.EAsync IO.Error Unit := do
+  if record.direction == "client" && record.kind == "WINDOW_UPDATE"
+      && (match waiter.increment?, record.increment? with
+          | none, some _ => true
+          | some expected, some actual => expected == actual
+          | _, _ => false) then do
+    let target? ← ioAsync waiter.targetRef.get
+    if target? == some record.streamId then do
+      let reached ← ioAsync (waiter.count.atomically do
+        let current ← get
+        let next := current + 1
+        set next
+        pure (next == waiter.targetCount))
+      if reached then
+        ioAsync (Signal.resolve waiter.signal push)
+  pure ()
+
+def UpdateWaiter.await (waiter : UpdateWaiter) : LeanIn.Task.Async Unit :=
+  Signal.await waiter.signal
 
 /-! ### Peer frame reader and connection loop -/
 
@@ -1073,7 +1183,8 @@ partial def h2ConnectionMain (peerPush : Push) (shared : H2PeerShared)
       closed := false } : CreditState))
     let ctx : H2ConnCtx := {
       connId := connId, conn := conn, hooks := hooks, shared := shared, buf := buf
-      peerPush := peerPush, writerState := writerState, credit := credit }
+      peerPush := peerPush, writerState := writerState, credit := credit
+      recordPayloads := behavior.recordPayloads }
     let _ ← LeanIn.Task.MonadAsync.spawn (h2WriterLoop ctx)
     let enough ← h2ReadAtLeast ctx 4
     if !enough then
@@ -1145,6 +1256,7 @@ partial def h2AcceptLoop (peerPush : Push) (shared : H2PeerShared)
   | none => pure ()
   | some conn => do
       let connId ← ioAsync (shared.nextConnId)
+      ioAsync (shared.appendEvent s!"accept {connId}")
       let _ ← LeanIn.Task.MonadAsync.spawn
         (h2ConnectionMain peerPush shared behavior connId conn hooks)
       h2AcceptLoop peerPush shared behavior listener hooks
@@ -1191,6 +1303,7 @@ def startH2Peer (clientPush : Push) (behavior : H2Behavior) : IO H2Peer := do
   let accepts ← Std.Mutex.new (0 : Nat)
   let frames ← Std.Mutex.new ([] : List H2FrameRecord)
   let requests ← Std.Mutex.new ([] : List H2RequestRecord)
+  let events ← Std.Mutex.new (#[] : Array String)
   let closeState ← Std.Mutex.new ({} : CloseState)
   let failure ← Std.Mutex.new (none : Option String)
   let pushRef ← Std.Mutex.new (none : Option Push)
@@ -1199,6 +1312,7 @@ def startH2Peer (clientPush : Push) (behavior : H2Behavior) : IO H2Peer := do
     accepts := accepts
     frames := frames
     requests := requests
+    events := events
     closeState := closeState
     failure := failure
     ready := ready
@@ -1223,6 +1337,9 @@ def H2Peer.framesSnapshot (peer : H2Peer) : IO (Array H2FrameRecord) :=
 
 def H2Peer.requestsSnapshot (peer : H2Peer) : IO (Array H2RequestRecord) :=
   peer.shared.requests.atomically do pure (← get).reverse.toArray
+
+def H2Peer.eventsSnapshot (peer : H2Peer) : IO (Array String) :=
+  peer.shared.events.atomically do pure (← get)
 
 def H2Peer.closesSnapshot (peer : H2Peer) : IO (Array Nat) :=
   peer.shared.closeState.atomically do pure (← get).closed
@@ -1300,7 +1417,9 @@ def defaultBodyBound : Nat := 16 * 1024 * 1024
 
 def makeStandaloneConfig (port : Nat)
     (protocol : Http.Protocol.Preference := .http2)
-    (maxBodyBytes : Nat := defaultBodyBound) :
+    (maxBodyBytes : Nat := defaultBodyBound)
+    (drainDeadlineMs : Nat := 5000)
+    (retryMaxAttempts : Nat := 3) :
     IO TransportLeanin.Client.Standalone.Config := do
   let url : Url := { scheme := "http", host := "127.0.0.1", port := some port, path := "/" }
   match Http.Client.Origin.ofUrl? url with
@@ -1310,9 +1429,49 @@ def makeStandaloneConfig (port : Nat)
         destination := {
           origin := origin
           protocol := protocol
+          retry := { maxAttempts := retryMaxAttempts }
           maxBodyBytes := maxBodyBytes }
         maxConnections := 1
-        pendingLimit := 64 }
+        pendingLimit := 64
+        drainDeadlineMs := drainDeadlineMs }
+
+def freshControlsWithClock {cap : Nat} (e : LeanIn.Runtime.Executor cap) :
+    IO (IO TransportLeanin.Controls × LeanIn.Runtime.HarnessClock) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
+  let controls : IO TransportLeanin.Controls :=
+    TransportLeanin.Controls.withoutStop hooks clock
+  pure (controls, hc)
+
+def yieldOneRound : LeanIn.Task.Async Unit := do
+  let task ← LeanIn.Task.Async.spawn (pure () : LeanIn.Task.Async Unit)
+  LeanIn.Task.Async.await task
+
+partial def advanceHarnessPending (hc : LeanIn.Runtime.HarnessClock)
+    (advances quiet : Nat) : LeanIn.Task.Async Unit := do
+  if advances == 0 then
+    pure ()
+  else do
+    yieldOneRound
+    let pending ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.pending hc)
+    if pending > 0 then do
+      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.advance hc)
+      advanceHarnessPending hc (advances - 1) 16
+    else if quiet > 0 then
+      advanceHarnessPending hc advances (quiet - 1)
+    else
+      pure ()
+
+partial def awaitHarnessPending (hc : LeanIn.Runtime.HarnessClock) (fuel : Nat) :
+    LeanIn.Task.Async Unit := do
+  if fuel == 0 then pure ()
+  else
+    let pending ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.pending hc)
+    if pending > 0 then pure ()
+    else do
+      yieldOneRound
+      awaitHarnessPending hc (fuel - 1)
 
 def makeClientConfig
     (protocol : Http.Protocol.Preference := .http2)
@@ -1383,7 +1542,7 @@ def clientConnWindowUpdates (frames : Array H2FrameRecord) :
 def serverDataOctetsFor (frames : Array H2FrameRecord) (streamId : UInt32) : Nat :=
   (frames.toList.filter fun frame =>
     frame.direction == "server" && frame.kind == "DATA"
-      && frame.streamId == streamId).foldl (fun acc frame => acc + frame.payload.size) 0
+      && frame.streamId == streamId).foldl (fun acc frame => acc + frame.payloadSize) 0
 
 def clientFrames (frames : Array H2FrameRecord) : List H2FrameRecord :=
   frames.toList.filter fun frame => frame.direction == "client"
@@ -1464,6 +1623,14 @@ def checkNoRequestBodies (label : String) (frames : Array H2FrameRecord) : List 
   if dataFrames.isEmpty then []
   else [s!"{label}: expected no client DATA frames (bodyless request), got {dataFrames.length}"]
 
+def h2CloseEventsOk (events : Array String) (oldConn newConn : Nat) : Bool :=
+  let closeTag := s!"close {oldConn}"
+  let acceptTag := s!"accept {newConn}"
+  let list := events.toList
+  match list.findIdx? (fun entry => entry == closeTag),
+      list.findIdx? (fun entry => entry == acceptTag) with
+  | some closeIdx, some acceptIdx => closeIdx < acceptIdx
+  | _, _ => false
 /-! ## Row 1 — default retaining control -/
 
 def row1HeadersFirst : List (String × String) :=
@@ -3146,8 +3313,1426 @@ def runConcurrentLargeRange : IO Bool := do
     catch error => pure [s!"{label}: the scenario threw: {error}"]
   finishRow label failures
 
-end ClientHttp2NonRetainingContract
+/-! ## Row 8 — long-lived SSE over the 1024-frame retaining cap -/
 
+def row8FrameCount : Nat := 1500
+
+def row8Headers : List (String × String) :=
+  [("content-type", "text/event-stream"), ("x-stream-id", "sse")]
+
+def row8Trailers : List (String × String) :=
+  [("usage", "12345"), ("done", "DONE")]
+
+def row8Payload (index : Nat) : ByteArray :=
+  if index % 2 == 0 then
+    ("data: {\"token\":\"t" ++ toString index ++ "\"}\n\n").toUTF8
+  else
+    (": keep-alive t" ++ toString index ++ "\n\n").toUTF8
+
+def row8Behavior (payloads : Array ByteArray) (framesConsumed : Gate) : H2Behavior := {
+  onStream := fun ctx id req => do
+    match req.path with
+    | "/sse" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/event-stream"),
+          ("x-stream-id", "sse")] false "200"
+        let mut kept := true
+        for index in [:row8FrameCount] do
+          if kept then do
+            match payloads[index]? with
+            | some chunk =>
+                let ok ← ctx.sendDataCredit id chunk
+                if !ok then kept := false
+            | none => pure ()
+        if kept then
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await framesConsumed)
+          let _ ← ctx.sendTrailers id #[("usage", "12345"), ("done", "DONE")]
+          pure ()
+    | _ => pure () }
+
+def runLongLivedSse : IO Bool := do
+  let label := "http2nr-long-lived-sse-over-frame-cap"
+  let payloads : Array ByteArray := (Array.range row8FrameCount).map row8Payload
+  let expectedConcat : ByteArray :=
+    payloads.foldl (fun acc chunk => acc ++ chunk) ByteArray.empty
+  let failures ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let controls ← freshControlsIO e
+      let clientPush := LeanIn.Runtime.sharedPush e
+      let ackWaiter ← UpdateWaiter.new row8FrameCount
+      let framesConsumed ← Gate.new
+      let behavior : H2Behavior := {
+        onStream := (row8Behavior payloads framesConsumed).onStream
+        onClientFrame := some fun _ctx _frame record =>
+          ackWaiter.onClientFrame clientPush record }
+      withH2PeerFailures clientPush behavior label fun peer => do
+        let port := peer.port
+        let failRef ← Std.Mutex.new ([] : List String)
+        let opened ← IO.mkRef false
+        let driver : LeanIn.Task.Async Unit := do
+          let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http2)
+          match ← TransportLeanin.Client.Standalone.new e cfg controls with
+          | .error err =>
+              noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+          | .ok standalone => do
+              let before ← LeanIn.Task.Async.ofIO readRssKbStrict
+              let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+                (getRequest port "/sse") .streaming
+                (options := { retainBody := false })
+              match openOut with
+              | .error failure =>
+                  noteFailures failRef
+                    [s!"{label} openStream failed: {describeFailure failure}"]
+              | .ok handle => do
+                  LeanIn.Task.Async.ofIO (opened.set true)
+                  let id? ← streamIdFromHandle label handle failRef
+                  match id? with
+                  | some id => LeanIn.Task.Async.ofIO (UpdateWaiter.setTarget ackWaiter id)
+                  | none => pure ()
+                  let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+                  let _ ← noteFailures failRef
+                    (expectHeadEvent s!"{label} head" headOut 200 row8Headers)
+                  let mut dataFailures : List String := []
+                  let mut actualConcat : ByteArray := ByteArray.empty
+                  for index in [:row8FrameCount] do
+                    let out ← TransportLeanin.Client.StreamHandle.next? handle
+                    match payloads[index]? with
+                    | some expected => do
+                        dataFailures := dataFailures
+                          ++ expectDataEvent s!"{label} data {index}" out expected
+                        match out with
+                        | .ok (some (.data bytes)) =>
+                            actualConcat := actualConcat ++ bytes
+                        | _ => pure ()
+                    | none => pure ()
+                  let _ ← noteFailures failRef dataFailures
+                  let _ ← noteFailures failRef
+                    (if bytesEqual expectedConcat actualConcat then []
+                     else [s!"{label}: concatenated data events differ from the expected {expectedConcat.size} octets (got {describeBytes actualConcat})"])
+                  match id? with
+                  | some _ => ackWaiter.await
+                  | none => pure ()
+                  LeanIn.Task.Async.ofIO (peer.release framesConsumed)
+                  let trailersOut ← TransportLeanin.Client.StreamHandle.next? handle
+                  let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+                  let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+                  let awaitOne ← TransportLeanin.Client.StreamHandle.await handle
+                  let awaitTwo ← TransportLeanin.Client.StreamHandle.await handle
+                  let nextAfter ← TransportLeanin.Client.StreamHandle.next? handle
+                  let _ ← noteFailures failRef
+                    ((expectTrailersEvent s!"{label} trailers" trailersOut row8Trailers)
+                     ++ (expectEndEvent s!"{label} end" endOut)
+                     ++ (expectNextNone s!"{label} after end" noneOut)
+                     ++ (expectAwaitCached s!"{label} await" 200 row8Headers
+                          row8Trailers awaitOne awaitTwo)
+                     ++ (expectNextNone s!"{label} next? after await" nextAfter))
+                  let after ← LeanIn.Task.Async.ofIO readRssKbStrict
+                  LeanIn.Task.Async.ofIO do
+                    match before, after with
+                    | .ok b, .ok a => do
+                        printEvidence label
+                          s!"rss_before_kib={b} rss_after_kib={a} rss_delta_kib={a - b} frames={row8FrameCount} expected_octets={expectedConcat.size}"
+                        if a <= b + 8192 then pure ()
+                        else
+                          failRef.atomically do
+                            let current ← get
+                            set (current ++ [s!"{label}: VmRSS delta {a - b} KiB exceeds the 8192 KiB ceiling (before={b}, after={a})"])
+                    | .error detail, _ =>
+                        failRef.atomically do
+                          let current ← get
+                          set (current ++ [s!"{label}: VmRSS before unreadable: {detail}"])
+                    | _, .error detail =>
+                        failRef.atomically do
+                          let current ← get
+                          set (current ++ [s!"{label}: VmRSS after unreadable: {detail}"])
+              let closeOut ← TransportLeanin.Client.Standalone.close standalone
+              let _ ← noteFailures failRef
+                (match closeOut with
+                 | .ok none => []
+                 | .ok (some err) =>
+                     [s!"{label} Standalone.close returned some error {reprStr err}"]
+                 | .error err =>
+                     [s!"{label} Standalone.close returned error {reprStr err}"])
+        let _ ← LeanIn.Runtime.runCarriers e 1 driver
+        let driverFailures ← failRef.atomically do pure (← get)
+        let wasOpened ← opened.get
+        if !wasOpened then
+          pure driverFailures
+        else do
+          let frames ← peer.framesSnapshot
+          let requests ← peer.requestsSnapshot
+          let accepts ← peer.acceptsCount
+          let paths := requests.toList.map fun request => request.path
+          let streamId :=
+            match requests.toList with
+            | request :: _ => request.streamId
+            | [] => 0
+          let serverFrames := serverFramesFor frames streamId
+          let serverData := serverFrames.filter fun frame => frame.kind == "DATA"
+          let trailerHeaders := serverFrames.filter fun frame =>
+            frame.kind == "HEADERS" && frame.endStream
+          let payloadSizes := payloads.toList.map fun chunk => some chunk.size
+          let updates := (clientWindowUpdates frames streamId).map fun frame =>
+            frame.increment?
+          pure (driverFailures
+            ++ (if accepts == 1 then []
+                else [s!"{label}: expected 1 accepted connection, got {accepts}"])
+            ++ (if paths == ["/sse"] then []
+                else [s!"{label}: expected request [/sse], got {reprStr paths}"])
+            ++ (if streamId == 1 then []
+                else [s!"{label}: expected stream 1, got {streamId}"])
+            ++ (if requests.toList.all (fun request => request.connId == 0) then []
+                else [s!"{label}: expected the request on connection 0"])
+            ++ (if serverData.length == row8FrameCount then []
+                else [s!"{label}: expected {row8FrameCount} server DATA frames, got {serverData.length}"])
+            ++ (if serverDataOctetsFor frames streamId == expectedConcat.size then []
+                else [s!"{label}: expected {expectedConcat.size} server DATA octets, got {serverDataOctetsFor frames streamId}"])
+            ++ (if trailerHeaders.length == 1 then []
+                else [s!"{label}: expected one server trailing HEADERS frame, got {trailerHeaders.length}"])
+            ++ (if updates == payloadSizes then []
+                else [s!"{label}: expected {row8FrameCount} stream WINDOW_UPDATEs with exact per-frame payload increments, got {updates.length} updates"])
+            ++ checkNoClientRsts label frames
+            ++ checkNoRequestBodies label frames)
+    catch error => pure [s!"{label}: the scenario threw: {error}"]
+  finishRow label failures
+
+/-! ## Row 9 — slow consumer backpressure and sibling progress -/
+
+def row9ChunkCount : Nat := 128
+def row9ChunkSize : Nat := 16384
+def row9Seed : Nat := 163
+
+def row9AHeaders : List (String × String) :=
+  [("content-type", "application/octet-stream"),
+   ("content-length", "2097152"),
+   ("x-stream-id", "slow-a")]
+
+def row9ATrailers : List (String × String) :=
+  [("x-checksum", "slow-a-sum"), ("x-tail", "slow-a")]
+
+def row9SHeaders : List (String × String) :=
+  [("content-type", "text/plain"), ("x-stream-id", "short-s")]
+
+def row9STrailers : List (String × String) :=
+  [("x-checksum", "short-sum")]
+
+def row9Behavior (chunks : Array ByteArray)
+    (gateAWindowFilled : Gate) (signalAWindowFilled : Signal)
+    (chunksConsumed : Gate) (waiterA connWaiter : UpdateWaiter) (clientPush : Push) :
+    H2Behavior := {
+  onStream := fun ctx id req => do
+    match req.path with
+    | "/slow-a" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "application/octet-stream"),
+          ("content-length", "2097152"), ("x-stream-id", "slow-a")] false "200"
+        let mut kept := true
+        for index in [:row9ChunkCount] do
+          if kept then do
+            match chunks[index]? with
+            | some chunk =>
+                let onWait : IO Unit :=
+                  if index == 3 then do
+                    Gate.resolve gateAWindowFilled ctx.peerPush
+                    Signal.resolve signalAWindowFilled ctx.peerPush
+                  else pure ()
+                let ok ← ctx.sendDataCredit id chunk false onWait
+                if !ok then kept := false
+            | none => pure ()
+        if kept then
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await chunksConsumed)
+          let _ ← ctx.sendTrailers id #[("x-checksum", "slow-a-sum"),
+            ("x-tail", "slow-a")]
+          pure ()
+    | "/short-s" => do
+        let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateAWindowFilled)
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "short-s")] false "200"
+        let _ ← ctx.sendDataCredit id "short-one".toUTF8
+        let _ ← ctx.sendDataCredit id "short-two".toUTF8
+        let _ ← ctx.sendTrailers id #[("x-checksum", "short-sum")]
+        pure ()
+    | _ => pure ()
+  onClientFrame := some fun _ctx _frame record => do
+    waiterA.onClientFrame clientPush record
+    connWaiter.onClientFrame clientPush record
+    pure () }
+
+def runSlowConsumerBackpressure : IO Bool := do
+  let label := "http2nr-slow-consumer-backpressure"
+  let chunks := makeChunks row9ChunkCount row9ChunkSize row9Seed
+  let failures ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let controls ← freshControlsIO e
+      let clientPush := LeanIn.Runtime.sharedPush e
+      let gateAWindowFilled ← Gate.new
+      let signalAWindowFilled ← Signal.new
+      let chunksConsumed ← Gate.new
+      let waiterA ← UpdateWaiter.new row9ChunkCount (increment? := some row9ChunkSize)
+      let connWaiter ← UpdateWaiter.new 3 (increment? := some row9ChunkSize)
+      let behavior := row9Behavior chunks gateAWindowFilled signalAWindowFilled
+        chunksConsumed waiterA connWaiter clientPush
+      withH2PeerFailures clientPush behavior label fun peer => do
+        let port := peer.port
+        let failRef ← Std.Mutex.new ([] : List String)
+        let opened ← IO.mkRef false
+        let driver : LeanIn.Task.Async Unit := do
+          let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http2)
+          match ← TransportLeanin.Client.Standalone.new e cfg controls with
+          | .error err =>
+              noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+          | .ok standalone => do
+              LeanIn.Task.Async.ofIO (UpdateWaiter.setTarget connWaiter 0)
+              let before ← LeanIn.Task.Async.ofIO readRssKbStrict
+              let openA ← TransportLeanin.Client.Standalone.openStream standalone
+                (getRequest port "/slow-a") .streaming
+                (options := { retainBody := false })
+              match openA with
+              | .error failure =>
+                  noteFailures failRef
+                    [s!"{label} openStream /slow-a failed: {describeFailure failure}"]
+              | .ok handleA => do
+                  LeanIn.Task.Async.ofIO (opened.set true)
+                  let idA? ← streamIdFromHandle label handleA failRef
+                  match idA? with
+                  | some idA => LeanIn.Task.Async.ofIO (UpdateWaiter.setTarget waiterA idA)
+                  | none => pure ()
+                  let headA ← TransportLeanin.Client.StreamHandle.next? handleA
+                  let _ ← noteFailures failRef
+                    (expectHeadEvent s!"{label} A head" headA 200 row9AHeaders)
+                  match ← TransportLeanin.Client.Standalone.openStream standalone
+                      (getRequest port "/short-s") .streaming
+                      (options := { retainBody := false }) with
+                  | .error failure =>
+                      noteFailures failRef
+                        [s!"{label} openStream /short-s failed: {describeFailure failure}"]
+                  | .ok handleS => do
+                      let sHead ← TransportLeanin.Client.StreamHandle.next? handleS
+                      let sData1 ← TransportLeanin.Client.StreamHandle.next? handleS
+                      let sData2 ← TransportLeanin.Client.StreamHandle.next? handleS
+                      let sTrailers ← TransportLeanin.Client.StreamHandle.next? handleS
+                      let sEnd ← TransportLeanin.Client.StreamHandle.next? handleS
+                      let sNone ← TransportLeanin.Client.StreamHandle.next? handleS
+                      let sAwait ← TransportLeanin.Client.StreamHandle.await handleS
+                      let _ ← noteFailures failRef
+                        (expectHeadEvent s!"{label} S head" sHead 200 row9SHeaders
+                          ++ expectDataEvent s!"{label} S data one" sData1
+                               "short-one".toUTF8
+                          ++ expectDataEvent s!"{label} S data two" sData2
+                               "short-two".toUTF8
+                          ++ expectTrailersEvent s!"{label} S trailers" sTrailers
+                               row9STrailers
+                          ++ expectEndEvent s!"{label} S end" sEnd
+                          ++ expectNextNone s!"{label} S after end" sNone
+                          ++ expectAwaitEmptyBody s!"{label} S await" 200 row9SHeaders
+                               row9STrailers sAwait)
+                      let _ ← Signal.await signalAWindowFilled
+                      let _ ← connWaiter.await
+                      let framesMid ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+                      let requestsMid ← LeanIn.Task.Async.ofIO (peer.requestsSnapshot)
+                      let idA := idA?.getD 0
+                      let sentAOctets := serverDataOctetsFor framesMid idA
+                      let streamUpdatesA := clientWindowUpdates framesMid idA
+                      let connUpdates := clientConnWindowUpdates framesMid
+                      let connChunkUpdates := connUpdates.filter fun frame =>
+                        frame.increment? == some row9ChunkSize
+                      let failsMid : List String :=
+                        (if sentAOctets > 0 then []
+                         else [s!"{label}: peer wrote no DATA octets to paused stream {idA}"])
+                        ++ (if sentAOctets <= Http.H2.defaultInitialWindowSize then []
+                            else [s!"{label}: peer wrote {sentAOctets} DATA octets to paused stream {idA}, exceeding the {Http.H2.defaultInitialWindowSize}-octet stream window"])
+                        ++ (if streamUpdatesA.isEmpty then []
+                            else [s!"{label}: peer observed client stream WINDOW_UPDATE for paused stream {idA}: {reprStr (streamUpdatesA.map fun frame => frame.increment?)}"])
+                        ++ (if !connChunkUpdates.isEmpty then []
+                            else [s!"{label}: peer observed no connection WINDOW_UPDATE increment of {row9ChunkSize} for A's received DATA (connection updates: {reprStr (connUpdates.map fun frame => frame.increment?)})"])
+                        ++ (if !(clientRsts framesMid).isEmpty then
+                              [s!"{label}: peer observed client RST_STREAM during the paused phase: {reprStr ((clientRsts framesMid).map fun frame => (frame.streamId, frame.errorCode?))}"]
+                            else [])
+                      let _ ← noteFailures failRef failsMid
+                      let _ ← noteFailures failRef
+                        (if requestsMid.any (fun request => request.path == "/slow-a") then []
+                         else [s!"{label}: peer recorded no /slow-a request"])
+                      let after ← LeanIn.Task.Async.ofIO readRssKbStrict
+                      LeanIn.Task.Async.ofIO do
+                        match before, after with
+                        | .ok b, .ok a => do
+                            printEvidence label
+                              s!"rss_before_kib={b} rss_after_kib={a} rss_delta_kib={a - b} paused_a_octets={sentAOctets} expected_body_octets={row9ChunkCount * row9ChunkSize}"
+                            if a <= b + 8192 then pure ()
+                            else
+                              failRef.atomically do
+                                let current ← get
+                                set (current ++ [s!"{label}: paused VmRSS delta {a - b} KiB exceeds the 8192 KiB ceiling (before={b}, after={a})"])
+                        | .error detail, _ =>
+                            failRef.atomically do
+                              let current ← get
+                              set (current ++ [s!"{label}: VmRSS before unreadable: {detail}"])
+                        | _, .error detail =>
+                            failRef.atomically do
+                              let current ← get
+                              set (current ++ [s!"{label}: VmRSS after unreadable: {detail}"])
+                      let mut dataFailures : List String := []
+                      for index in [:row9ChunkCount] do
+                        let out ← TransportLeanin.Client.StreamHandle.next? handleA
+                        match chunks[index]? with
+                        | some chunk =>
+                            dataFailures := dataFailures
+                              ++ expectDataEvent s!"{label} A data {index}" out chunk
+                        | none => pure ()
+                      let _ ← noteFailures failRef dataFailures
+                      match idA? with
+                      | some _ => waiterA.await
+                      | none => pure ()
+                      LeanIn.Task.Async.ofIO (peer.release chunksConsumed)
+                      let trailsA ← TransportLeanin.Client.StreamHandle.next? handleA
+                      let endA ← TransportLeanin.Client.StreamHandle.next? handleA
+                      let noneA ← TransportLeanin.Client.StreamHandle.next? handleA
+                      let awaitA ← TransportLeanin.Client.StreamHandle.await handleA
+                      let _ ← noteFailures failRef
+                        (expectTrailersEvent s!"{label} A trailers" trailsA row9ATrailers
+                          ++ expectEndEvent s!"{label} A end" endA
+                          ++ expectNextNone s!"{label} A after end" noneA
+                          ++ expectAwaitEmptyBody s!"{label} A await" 200 row9AHeaders
+                               row9ATrailers awaitA)
+                      let closesBefore ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+                      let _ ← noteFailures failRef
+                        (if closesBefore.isEmpty then []
+                         else [s!"{label}: peer observed connection close before Standalone.close: {closesBefore.toList}"])
+              let closeOut ← TransportLeanin.Client.Standalone.close standalone
+              let _ ← noteFailures failRef
+                (match closeOut with
+                 | .ok none => []
+                 | .ok (some err) =>
+                     [s!"{label} Standalone.close returned some error {reprStr err}"]
+                 | .error err =>
+                     [s!"{label} Standalone.close returned error {reprStr err}"])
+        let _ ← LeanIn.Runtime.runCarriers e 1 driver
+        let driverFailures ← failRef.atomically do pure (← get)
+        let wasOpened ← opened.get
+        if !wasOpened then
+          pure driverFailures
+        else do
+          let frames ← peer.framesSnapshot
+          let requests ← peer.requestsSnapshot
+          let accepts ← peer.acceptsCount
+          let paths := requests.toList.map fun request => request.path
+          let connIds := requests.toList.map fun request => request.connId
+          let idA := ((requestForPath? requests "/slow-a").map fun request => request.streamId).getD 0
+          let updatesA := clientWindowUpdates frames idA
+          let expectedUpdates := List.replicate row9ChunkCount (some row9ChunkSize)
+          let serverDataA := (serverFramesFor frames idA).filter fun frame =>
+            frame.kind == "DATA"
+          pure (driverFailures
+            ++ (if accepts == 1 then []
+                else [s!"{label}: expected 1 accepted connection, got {accepts}"])
+            ++ (if paths == ["/slow-a", "/short-s"] then []
+                else [s!"{label}: expected requests [/slow-a, /short-s], got {reprStr paths}"])
+            ++ (if connIds == [0, 0] then []
+                else [s!"{label}: expected both requests on connection 0, got {reprStr connIds}"])
+            ++ (if serverDataA.length == row9ChunkCount then []
+                else [s!"{label}: expected {row9ChunkCount} server DATA frames for A, got {serverDataA.length}"])
+            ++ (if serverDataOctetsFor frames idA == row9ChunkCount * row9ChunkSize then []
+                else [s!"{label}: expected {row9ChunkCount * row9ChunkSize} server DATA octets for A, got {serverDataOctetsFor frames idA}"])
+            ++ (if updatesA.map (fun frame => frame.increment?) == expectedUpdates then []
+                else [s!"{label}: expected {row9ChunkCount} stream A WINDOW_UPDATEs with increment {row9ChunkSize}, got {reprStr (updatesA.map fun frame => frame.increment?)}"])
+            ++ checkNoClientRsts label frames
+            ++ checkNoRequestBodies label frames)
+    catch error => pure [s!"{label}: the scenario threw: {error}"]
+  finishRow label failures
+
+/-! ## Row 10 — cancel/deadline/reset scoping, GOAWAY drain, drain deadline and connection loss -/
+
+def row10ConsumeEndStream (label : String) (headers : List (String × String))
+    (body : String) (handle : StreamHandle) : LeanIn.Task.Async (List String) := do
+  let head ← TransportLeanin.Client.StreamHandle.next? handle
+  let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let endOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let noneOut ← TransportLeanin.Client.StreamHandle.next? handle
+  let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+  pure (expectHeadEvent s!"{label} head" head 200 headers
+    ++ expectDataEvent s!"{label} data" dataOut body.toUTF8
+    ++ expectEndEvent s!"{label} end" endOut
+    ++ expectNextNone s!"{label} after end" noneOut
+    ++ expectAwaitEmptyBody s!"{label} await" 200 headers [] awaitOut)
+
+def row10ScopeBehavior (resetGate : Gate) (rstTracker : RstTracker) (clientPush : Push) :
+    H2Behavior := {
+  onStream := fun ctx id req => do
+    match req.path with
+    | "/sc-cancel" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "application/octet-stream"),
+          ("x-stream-id", "sc-cancel")] false "200"
+        let _ ← ctx.sendDataCredit id "cancel-one".toUTF8
+        ctx.awaitStreamReset id
+        pure ()
+    | "/sc-cancel-sib" =>
+        row3SendSimple ctx id "sc-cancel-sib" ["sib-one", "sib-two"]
+    | "/sc-deadline" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "application/octet-stream"),
+          ("x-stream-id", "sc-deadline")] false "200"
+        let _ ← ctx.sendDataCredit id "deadline-one".toUTF8
+        ctx.awaitStreamReset id
+        pure ()
+    | "/sc-deadline-sib" =>
+        row3SendSimple ctx id "sc-deadline-sib" ["dsib-one", "dsib-two"]
+    | "/sc-reset" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "application/octet-stream"),
+          ("x-stream-id", "sc-reset")] false "200"
+        let _ ← ctx.sendDataCredit id "reset-one".toUTF8
+        let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await resetGate)
+        let _ ← ctx.sendRstStream id 7
+        pure ()
+    | "/sc-reset-sib" =>
+        row3SendSimple ctx id "sc-reset-sib" ["rsib-one", "rsib-two"]
+    | _ => pure ()
+  onClientFrame := some fun _ctx _frame record => do
+    if record.direction == "client" && record.kind == "RST_STREAM" then
+      ioAsync (RstTracker.record rstTracker record.streamId clientPush)
+    pure () }
+
+def row10GoAwayBehavior (aboveSeen : Gate) : H2Behavior := {
+  onStream := fun ctx id req => do
+    match ctx.connId, req.path with
+    | 0, "/above" => do
+        ioAsync (Gate.resolve aboveSeen ctx.peerPush)
+        pure ()
+    | 0, "/below" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "below")] false "200"
+        let _ ← ctx.sendDataCredit id "part1".toUTF8
+        let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await aboveSeen)
+        let _ ← ctx.sendGoAway 1 11
+        let _ ← ctx.sendDataCredit id "part2".toUTF8
+        let _ ← ctx.sendTrailers id #[("x-tail", "below")]
+        pure ()
+    | 1, "/fresh" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "fresh")] false "200"
+        let _ ← ctx.sendDataCredit id "fresh".toUTF8 true
+        pure ()
+    | 1, "/fresh2" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "fresh2")] false "200"
+        let _ ← ctx.sendDataCredit id "fresh2".toUTF8 true
+        pure ()
+    | _, _ => pure () }
+
+def row10DrainDeadlineBehavior (goAwaySeen : Signal) : H2Behavior := {
+  onStream := fun ctx id req => do
+    match req.path with
+    | "/held" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "held")] false "200"
+        let _ ← ctx.sendDataCredit id "held-part".toUTF8
+        let _ ← ctx.sendGoAway 1 11
+        let _ ← ctx.enqueue {
+          frameType := .ping
+          flags := Http.H2.Codec.Flags.none
+          streamId := 0
+          payload := "drainpng".toUTF8 }
+        pure ()
+    | _ => pure ()
+  onClientFrame := some fun ctx _frame record => do
+    if record.direction == "client" && record.kind == "PING_ACK" then
+      ioAsync (Signal.resolve goAwaySeen ctx.peerPush)
+    pure () }
+
+def row10LossBehavior : H2Behavior := {
+  onStream := fun ctx id req => do
+    match req.path with
+    | "/loss" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "loss")] false "200"
+        let _ ← ctx.sendDataCredit id "part".toUTF8
+        ioAsync (ctx.closeAbrupt)
+        pure ()
+    | _ => pure () }
+
+def runRow10ScopePhaseReal : IO (List String) := do
+  let label := "http2nr-goaway-drain-loss-scoping scope"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let controls ← freshControlsIO e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let resetGate ← Gate.new
+  let rstTracker ← RstTracker.new
+  let behavior := row10ScopeBehavior resetGate rstTracker clientPush
+  withH2PeerFailures clientPush behavior label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let opened ← IO.mkRef false
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO
+        (makeStandaloneConfig port .http2 (retryMaxAttempts := 1))
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          -- (a) cancel scoping with a completing sibling.
+          match ← TransportLeanin.Client.Standalone.openStream standalone
+              (getRequest port "/sc-cancel") .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef [s!"{label} openStream /sc-cancel failed: {describeFailure failure}"]
+          | .ok cancelHandle => do
+              LeanIn.Task.Async.ofIO (opened.set true)
+              let head ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let _ ← noteFailures failRef
+                (expectHeadEvent s!"{label} cancel head" head 200
+                    (row3Headers "sc-cancel")
+                  ++ expectDataEvent s!"{label} cancel data" dataOut "cancel-one".toUTF8)
+              let cancelOut ← TransportLeanin.Client.StreamHandle.cancel cancelHandle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} cancel" cancelOut)
+              let next1 ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let next2 ← TransportLeanin.Client.StreamHandle.next? cancelHandle
+              let await1 ← TransportLeanin.Client.StreamHandle.await cancelHandle
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} cancel next?" isCancelledFailure
+                    ".stream .cancelled" next1
+                  ++ expectStreamFailure s!"{label} cancel sticky next?" isCancelledFailure
+                    ".stream .cancelled" next2
+                  ++ expectStreamFailure s!"{label} cancel await" isCancelledFailure
+                    ".stream .cancelled" await1)
+              let requests ← LeanIn.Task.Async.ofIO (peer.requestsSnapshot)
+              match requestForPath? requests "/sc-cancel" with
+              | some request =>
+                  let _ ← RstTracker.await rstTracker request.streamId
+                  pure ()
+              | none => noteFailures failRef [s!"{label}: peer recorded no /sc-cancel request"]
+              match ← TransportLeanin.Client.Standalone.openStream standalone
+                  (getRequest port "/sc-cancel-sib") .streaming
+                  (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef [s!"{label} openStream /sc-cancel-sib failed: {describeFailure failure}"]
+              | .ok sibling => do
+                  let sibFailures ← expectRow3Sibling s!"{label} cancel sibling"
+                    "sc-cancel-sib" ["sib-one", "sib-two"] sibling
+                  let _ ← noteFailures failRef sibFailures
+          -- (b) deadline scoping with a completing sibling.
+          match ← TransportLeanin.Client.Standalone.openStream standalone
+              (getRequest port "/sc-deadline") .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef [s!"{label} openStream /sc-deadline failed: {describeFailure failure}"]
+          | .ok deadlineHandle => do
+              LeanIn.Task.Async.ofIO (opened.set true)
+              let head ← TransportLeanin.Client.StreamHandle.next? deadlineHandle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? deadlineHandle
+              let _ ← noteFailures failRef
+                (expectHeadEvent s!"{label} deadline head" head 200
+                    (row3Headers "sc-deadline")
+                  ++ expectDataEvent s!"{label} deadline data" dataOut "deadline-one".toUTF8)
+              let deadlineOut ← TransportLeanin.Client.StreamHandle.deadline deadlineHandle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} deadline" deadlineOut)
+              let next1 ← TransportLeanin.Client.StreamHandle.next? deadlineHandle
+              let next2 ← TransportLeanin.Client.StreamHandle.next? deadlineHandle
+              let await1 ← TransportLeanin.Client.StreamHandle.await deadlineHandle
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} deadline next?" isDeadlineFailure
+                    ".stream .deadline" next1
+                  ++ expectStreamFailure s!"{label} deadline sticky next?"
+                    isDeadlineFailure ".stream .deadline" next2
+                  ++ expectStreamFailure s!"{label} deadline await" isDeadlineFailure
+                    ".stream .deadline" await1)
+              let requests ← LeanIn.Task.Async.ofIO (peer.requestsSnapshot)
+              match requestForPath? requests "/sc-deadline" with
+              | some request =>
+                  let _ ← RstTracker.await rstTracker request.streamId
+                  pure ()
+              | none => noteFailures failRef [s!"{label}: peer recorded no /sc-deadline request"]
+              match ← TransportLeanin.Client.Standalone.openStream standalone
+                  (getRequest port "/sc-deadline-sib") .streaming
+                  (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef [s!"{label} openStream /sc-deadline-sib failed: {describeFailure failure}"]
+              | .ok sibling => do
+                  let sibFailures ← expectRow3Sibling s!"{label} deadline sibling"
+                    "sc-deadline-sib" ["dsib-one", "dsib-two"] sibling
+                  let _ ← noteFailures failRef sibFailures
+          -- (c) peer reset scoping with a completing sibling.
+          match ← TransportLeanin.Client.Standalone.openStream standalone
+              (getRequest port "/sc-reset") .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef [s!"{label} openStream /sc-reset failed: {describeFailure failure}"]
+          | .ok resetHandle => do
+              LeanIn.Task.Async.ofIO (opened.set true)
+              let head ← TransportLeanin.Client.StreamHandle.next? resetHandle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? resetHandle
+              let _ ← noteFailures failRef
+                (expectHeadEvent s!"{label} reset head" head 200
+                    (row3Headers "sc-reset")
+                  ++ expectDataEvent s!"{label} reset data" dataOut "reset-one".toUTF8)
+              let _ ← LeanIn.Task.Async.ofIO (peer.release resetGate)
+              let next1 ← TransportLeanin.Client.StreamHandle.next? resetHandle
+              let next2 ← TransportLeanin.Client.StreamHandle.next? resetHandle
+              let await1 ← TransportLeanin.Client.StreamHandle.await resetHandle
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} reset next?" (isResetStream 7)
+                    "typed peer RST_STREAM code 7 failure" next1
+                  ++ expectStreamFailure s!"{label} reset sticky next?" (isResetStream 7)
+                    "typed peer RST_STREAM code 7 failure" next2
+                  ++ expectStreamFailure s!"{label} reset await" (isResetStream 7)
+                    "typed peer RST_STREAM code 7 failure" await1)
+              let frames ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+              let requests ← LeanIn.Task.Async.ofIO (peer.requestsSnapshot)
+              match requestForPath? requests "/sc-reset" with
+              | some request =>
+                  let serverRsts := frames.toList.filter fun frame =>
+                    frame.direction == "server" && frame.kind == "RST_STREAM"
+                      && frame.streamId == request.streamId
+                  let _ ← noteFailures failRef
+                    (if serverRsts.length == 1
+                        && serverRsts.all (fun frame => frame.errorCode? == some 7) then []
+                     else [s!"{label} (c): expected one server RST_STREAM code 7 for stream {request.streamId}, got {reprStr (serverRsts.map fun frame => frame.errorCode?)}"])
+              | none => noteFailures failRef [s!"{label}: peer recorded no /sc-reset request"]
+              match ← TransportLeanin.Client.Standalone.openStream standalone
+                  (getRequest port "/sc-reset-sib") .streaming
+                  (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef [s!"{label} openStream /sc-reset-sib failed: {describeFailure failure}"]
+              | .ok sibling => do
+                  let sibFailures ← expectRow3Sibling s!"{label} reset sibling"
+                    "sc-reset-sib" ["rsib-one", "rsib-two"] sibling
+                  let _ ← noteFailures failRef sibFailures
+          let accepts ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+          let closesMid ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+          let _ ← noteFailures failRef
+            ((if accepts == 1 then []
+              else [s!"{label}: expected 1 accepted connection, got {accepts}"])
+             ++ (if closesMid.isEmpty then []
+                 else [s!"{label}: expected the connection to stay open, got closes {closesMid.toList}"]))
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"{label} Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let wasOpened ← opened.get
+    if !wasOpened then
+      pure driverFailures
+    else do
+      let frames ← peer.framesSnapshot
+      let requests ← peer.requestsSnapshot
+      let paths := requests.toList.map fun request => request.path
+      let connIds := requests.toList.map fun request => request.connId
+      let cancelId? := (requestForPath? requests "/sc-cancel").map fun request => request.streamId
+      let deadlineId? := (requestForPath? requests "/sc-deadline").map fun request => request.streamId
+      let resetId? := (requestForPath? requests "/sc-reset").map fun request => request.streamId
+      let allowedIds : List UInt32 := cancelId?.toList ++ deadlineId?.toList
+      let rsts := clientRsts frames
+      let expectedPaths := ["/sc-cancel", "/sc-cancel-sib", "/sc-deadline",
+        "/sc-deadline-sib", "/sc-reset", "/sc-reset-sib"]
+      pure (driverFailures
+        ++ (if paths == expectedPaths then []
+            else [s!"{label}: expected requests {reprStr expectedPaths}, got {reprStr paths}"])
+        ++ (if connIds.all (fun id => id == 0) && connIds.length == expectedPaths.length then []
+            else [s!"{label}: expected all requests on connection 0, got {reprStr connIds}"])
+        ++ (if rsts.length == 2
+              && rsts.all (fun frame => frame.errorCode? == some 8
+                  && allowedIds.contains frame.streamId) then []
+            else [s!"{label}: expected exactly two client RST_STREAM CANCEL frames for the cancel and deadline streams, got {reprStr (rsts.map fun frame => (frame.streamId, frame.errorCode?))}"])
+        ++ (match resetId? with
+            | some id =>
+                if rsts.any (fun frame => frame.streamId == id) then
+                  [s!"{label}: unexpected client RST_STREAM for the peer-reset stream {id}"]
+                else []
+            | none => [s!"{label}: peer recorded no /sc-reset request"])
+        ++ checkNoRequestBodies label frames)
+
+def runRow10GoAwayPhase : IO (List String) := do
+  let label := "http2nr-goaway-drain-loss-scoping goaway"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let controls ← freshControlsIO e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let aboveSeen ← Gate.new
+  let behavior := row10GoAwayBehavior aboveSeen
+  withH2PeerFailures clientPush behavior label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let opened ← IO.mkRef false
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO
+        (makeStandaloneConfig port .http2 (retryMaxAttempts := 1))
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openBelow ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/below") .streaming (options := { retainBody := false })
+          let openAbove ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/above") .streaming (options := { retainBody := false })
+          match openBelow, openAbove with
+          | .ok below, .ok above => do
+              LeanIn.Task.Async.ofIO (opened.set true)
+              let belowHeaders := [("content-type", "text/plain"),
+                ("x-stream-id", "below")]
+              let head ← TransportLeanin.Client.StreamHandle.next? below
+              let d1 ← TransportLeanin.Client.StreamHandle.next? below
+              let d2 ← TransportLeanin.Client.StreamHandle.next? below
+              let trails ← TransportLeanin.Client.StreamHandle.next? below
+              let endOut ← TransportLeanin.Client.StreamHandle.next? below
+              let noneOut ← TransportLeanin.Client.StreamHandle.next? below
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await below
+              let _ ← noteFailures failRef
+                (expectHeadEvent s!"{label} below head" head 200 belowHeaders
+                  ++ expectDataEvent s!"{label} below part1" d1 "part1".toUTF8
+                  ++ expectDataEvent s!"{label} below part2" d2 "part2".toUTF8
+                  ++ expectTrailersEvent s!"{label} below trailers" trails
+                       [("x-tail", "below")]
+                  ++ expectEndEvent s!"{label} below end" endOut
+                  ++ expectNextNone s!"{label} below after end" noneOut
+                  ++ expectAwaitEmptyBody s!"{label} below await" 200 belowHeaders
+                       [("x-tail", "below")] awaitOut)
+              let aboveNext ← TransportLeanin.Client.StreamHandle.next? above
+              let aboveNext2 ← TransportLeanin.Client.StreamHandle.next? above
+              let aboveAwait ← TransportLeanin.Client.StreamHandle.await above
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} above next?"
+                    (isGoAwayUnprocessedStream 1)
+                    ".stream (.transport (.goAwayUnprocessed 1))" aboveNext
+                  ++ expectStreamFailure s!"{label} above sticky next?"
+                    (isGoAwayUnprocessedStream 1)
+                    ".stream (.transport (.goAwayUnprocessed 1))" aboveNext2
+                  ++ expectStreamFailure s!"{label} above await"
+                    (isGoAwayUnprocessedStream 1)
+                    ".stream (.transport (.goAwayUnprocessed 1))" aboveAwait)
+              match ← TransportLeanin.Client.Standalone.openStream standalone
+                  (getRequest port "/fresh") .streaming
+                  (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef [s!"{label} openStream /fresh failed: {describeFailure failure}"]
+              | .ok freshHandle => do
+                  let freshFailures ← row10ConsumeEndStream s!"{label} fresh"
+                    [("content-type", "text/plain"), ("x-stream-id", "fresh")]
+                    "fresh" freshHandle
+                  let _ ← noteFailures failRef freshFailures
+              match ← TransportLeanin.Client.Standalone.openStream standalone
+                  (getRequest port "/fresh2") .streaming
+                  (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef [s!"{label} openStream /fresh2 failed: {describeFailure failure}"]
+              | .ok fresh2Handle => do
+                  let fresh2Failures ← row10ConsumeEndStream s!"{label} fresh2"
+                    [("content-type", "text/plain"), ("x-stream-id", "fresh2")]
+                    "fresh2" fresh2Handle
+                  let _ ← noteFailures failRef fresh2Failures
+          | _, _ => do
+              noteFailures failRef
+                ((match openBelow with | .error failure => [s!"{label} openStream /below failed: {describeFailure failure}"] | _ => [])
+                 ++ (match openAbove with | .error failure => [s!"{label} openStream /above failed: {describeFailure failure}"] | _ => []))
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"{label} Standalone.close returned error {reprStr err}"])
+          let wasOpen ← LeanIn.Task.Async.ofIO opened.get
+          if wasOpen then
+            let _ ← peer.awaitCloses 2
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let wasOpened ← opened.get
+    if !wasOpened then
+      pure driverFailures
+    else do
+      let frames ← peer.framesSnapshot
+      let requests ← peer.requestsSnapshot
+      let accepts ← peer.acceptsCount
+      let events ← peer.eventsSnapshot
+      let paths := requests.toList.map fun request => request.path
+      let connIds := requests.toList.map fun request => request.connId
+      let aboveRequests := requests.toList.filter fun request =>
+        request.path == "/above"
+      let freshRequests := requests.toList.filter fun request =>
+        request.path == "/fresh" || request.path == "/fresh2"
+      let goAwayFrame? := frames.toList.findSome? fun frame =>
+        if frame.direction == "server" && frame.kind == "GOAWAY"
+            && frame.connId == 0 then some frame else none
+      pure (driverFailures
+        ++ (if accepts == 2 then []
+            else [s!"{label}: expected 2 accepted connections, got {accepts}"])
+        ++ (if paths == ["/below", "/above", "/fresh", "/fresh2"] then []
+            else [s!"{label}: expected requests [/below, /above, /fresh, /fresh2], got {reprStr paths}"])
+        ++ (if connIds == [0, 0, 1, 1] then []
+            else [s!"{label}: expected connection ids [0, 0, 1, 1], got {reprStr connIds}"])
+        ++ (if h2CloseEventsOk events 0 1 then []
+            else [s!"{label}: expected connection 0 close before replacement accept 1, events {reprStr events.toList}"])
+        ++ (if aboveRequests.length == 1 && aboveRequests.all (fun request => request.connId == 0)
+              && aboveRequests.all (fun request => request.streamId == 3) then []
+            else [s!"{label}: expected exactly one /above on connection 0 stream 3, got {reprStr (aboveRequests.map fun request => (request.connId, request.streamId))}"])
+        ++ (if freshRequests.length == 2
+              && freshRequests.all (fun request => request.connId == 1) then []
+            else [s!"{label}: expected /fresh and /fresh2 only on connection 1, got {reprStr (freshRequests.map fun request => (request.connId, request.path))}"])
+        ++ (match goAwayFrame? with
+            | some frame =>
+                (if frame.lastStreamId? == some 1 then []
+                 else [s!"{label}: expected GOAWAY lastStreamId 1, got {reprStr frame.lastStreamId?}"])
+                ++ (if frame.errorCode? == some 11 then []
+                    else [s!"{label}: expected GOAWAY error code 11, got {reprStr frame.errorCode?}"])
+            | none => [s!"{label}: peer recorded no server GOAWAY on connection 0"])
+        ++ checkNoClientRsts label frames
+        ++ checkNoRequestBodies label frames)
+
+def runRow10DrainDeadlinePhase : IO (List String) := do
+  let label := "http2nr-goaway-drain-loss-scoping drain-deadline"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let (controls, hc) ← freshControlsWithClock e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let goAwaySent ← Signal.new
+  let behavior := row10DrainDeadlineBehavior goAwaySent
+  withH2PeerFailures clientPush behavior label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let opened ← IO.mkRef false
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO
+        (makeStandaloneConfig port .http2 (drainDeadlineMs := 30)
+          (retryMaxAttempts := 1))
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/held") .streaming
+            (options := { retainBody := false })
+          match openOut with
+          | .error failure =>
+              noteFailures failRef [s!"{label} openStream /held failed: {describeFailure failure}"]
+          | .ok handle => do
+              LeanIn.Task.Async.ofIO (opened.set true)
+              let headers := [("content-type", "text/plain"),
+                ("x-stream-id", "held")]
+              let head ← TransportLeanin.Client.StreamHandle.next? handle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent s!"{label} held head" head 200 headers
+                  ++ expectDataEvent s!"{label} held data" dataOut "held-part".toUTF8)
+              let _ ← Signal.await goAwaySent
+              -- Observe the client-side PING ACK that follows GOAWAY so the lane has processed
+              -- the GOAWAY and armed its injected drain timer before the clock advances.
+              awaitHarnessPending hc 200
+              let pending ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.pending hc)
+              let armed := pending > 0
+              if armed then do
+                let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.advance hc)
+                let next1 ← TransportLeanin.Client.StreamHandle.next? handle
+                let next2 ← TransportLeanin.Client.StreamHandle.next? handle
+                let await1 ← TransportLeanin.Client.StreamHandle.await handle
+                let _ ← noteFailures failRef
+                  (expectStreamFailure s!"{label} held next?" isDrainDeadlineStream
+                      ".stream (.transport .drainDeadline)" next1
+                    ++ expectStreamFailure s!"{label} held sticky next?"
+                      isDrainDeadlineStream ".stream (.transport .drainDeadline)" next2
+                    ++ expectStreamFailure s!"{label} held await" isDrainDeadlineStream
+                      ".stream (.transport .drainDeadline)" await1)
+              else
+                noteFailures failRef
+                  [s!"{label}: the injected drain deadline timer was never armed"]
+              if armed then
+                let _ ← peer.awaitCloses 1
+              let closes ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+              let _ ← noteFailures failRef
+                (if closes.contains 0 then []
+                 else [s!"{label}: expected old connection 0 to close, got {reprStr closes.toList}"])
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"{label} Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let wasOpened ← opened.get
+    if !wasOpened then
+      pure driverFailures
+    else do
+      let frames ← peer.framesSnapshot
+      let requests ← peer.requestsSnapshot
+      let accepts ← peer.acceptsCount
+      let closes ← peer.closesSnapshot
+      let paths := requests.toList.map fun request => request.path
+      let goAwayFrame? := frames.toList.findSome? fun frame =>
+        if frame.direction == "server" && frame.kind == "GOAWAY" then some frame else none
+      pure (driverFailures
+        ++ (if accepts == 1 then []
+            else [s!"{label}: expected 1 accepted connection, got {accepts}"])
+        ++ (if paths == ["/held"] then []
+            else [s!"{label}: expected request [/held], got {reprStr paths}"])
+        ++ (if closes.contains 0 then []
+            else [s!"{label}: expected peer to observe connection 0 close, got {reprStr closes.toList}"])
+        ++ (match goAwayFrame? with
+            | some frame =>
+                if frame.lastStreamId? == some 1 && frame.errorCode? == some 11 then []
+                else [s!"{label}: expected GOAWAY last 1 code 11, got {reprStr (frame.lastStreamId?, frame.errorCode?)}"]
+            | none => [s!"{label}: peer recorded no server GOAWAY"])
+        ++ checkNoClientRsts label frames)
+
+def runRow10LossPhase : IO (List String) := do
+  let label := "http2nr-goaway-drain-loss-scoping loss"
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let controls ← freshControlsIO e
+  let clientPush := LeanIn.Runtime.sharedPush e
+  withH2PeerFailures clientPush row10LossBehavior label fun peer => do
+    let port := peer.port
+    let failRef ← Std.Mutex.new ([] : List String)
+    let opened ← IO.mkRef false
+    let driver : LeanIn.Task.Async Unit := do
+      let cfg ← LeanIn.Task.Async.ofIO
+        (makeStandaloneConfig port .http2 (retryMaxAttempts := 1))
+      match ← TransportLeanin.Client.Standalone.new e cfg controls with
+      | .error err =>
+          noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+      | .ok standalone => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream standalone
+            (getRequest port "/loss") .streaming
+            (options := { retainBody := false })
+          match openOut with
+          | .error failure =>
+              noteFailures failRef [s!"{label} openStream /loss failed: {describeFailure failure}"]
+          | .ok handle => do
+              LeanIn.Task.Async.ofIO (opened.set true)
+              let headers := [("content-type", "text/plain"),
+                ("x-stream-id", "loss")]
+              let head ← TransportLeanin.Client.StreamHandle.next? handle
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent s!"{label} loss head" head 200 headers
+                  ++ expectDataEvent s!"{label} loss data" dataOut "part".toUTF8)
+              let next1 ← TransportLeanin.Client.StreamHandle.next? handle
+              let next2 ← TransportLeanin.Client.StreamHandle.next? handle
+              let await1 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} loss next?" isConnectionLostStream
+                    ".stream (.transport (.connectionLost detail)) with nonempty detail"
+                    next1
+                  ++ expectStreamFailure s!"{label} loss sticky next?"
+                    isConnectionLostStream
+                    ".stream (.transport (.connectionLost detail)) with nonempty detail"
+                    next2
+                  ++ expectStreamFailure s!"{label} loss await" isConnectionLostStream
+                    ".stream (.transport (.connectionLost detail)) with nonempty detail"
+                    await1)
+              let _ ← peer.awaitCloses 1
+          let closeOut ← TransportLeanin.Client.Standalone.close standalone
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | .ok none => []
+             | .ok (some err) =>
+                 [s!"{label} Standalone.close returned some error {reprStr err}"]
+             | .error err =>
+                 [s!"{label} Standalone.close returned error {reprStr err}"])
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let driverFailures ← failRef.atomically do pure (← get)
+    let wasOpened ← opened.get
+    if !wasOpened then
+      pure driverFailures
+    else do
+      let frames ← peer.framesSnapshot
+      let requests ← peer.requestsSnapshot
+      let accepts ← peer.acceptsCount
+      let paths := requests.toList.map fun request => request.path
+      let closes ← peer.closesSnapshot
+      pure (driverFailures
+        ++ (if accepts == 1 then []
+            else [s!"{label}: expected 1 accepted connection, got {accepts}"])
+        ++ (if paths == ["/loss"] then []
+            else [s!"{label}: expected request [/loss] without replay, got {reprStr paths}"])
+        ++ (if closes.contains 0 then []
+            else [s!"{label}: expected peer to observe connection 0 close, got {reprStr closes.toList}"])
+        ++ checkNoClientRsts label frames)
+
+/-! ## Row 11 — large 16 MiB range streams with a paused slow reader -/
+
+def row11ChunkCount : Nat := 1024
+def row11ChunkSize : Nat := 16384
+def row11ASeed : Nat := 211
+def row11BSeed : Nat := 223
+def row11PaletteSize : Nat := 251
+
+def row11ChunkAt (palette : Array ByteArray) (seed index : Nat) : ByteArray :=
+  palette[(seed + index * 37) % row11PaletteSize]?.getD ByteArray.empty
+
+def row11AHeaders : List (String × String) :=
+  [("content-type", "application/octet-stream"),
+   ("content-range", "bytes 0-16777215/16777216"),
+   ("content-length", "16777216"),
+   ("x-stream-id", "nr-range-a")]
+
+def row11ATrailers : List (String × String) :=
+  [("x-checksum", "nr-range-a-sum"), ("x-tail", "nr-range-a")]
+
+def row11BHeaders : List (String × String) :=
+  [("content-type", "application/octet-stream"),
+   ("content-range", "bytes 16777216-33554431/33554432"),
+   ("content-length", "16777216"),
+   ("x-stream-id", "nr-range-b")]
+
+def row11BTrailers : List (String × String) :=
+  [("x-checksum", "nr-range-b-sum"), ("x-tail", "nr-range-b")]
+
+def row11EHeaders : List (String × String) :=
+  [("content-type", "text/plain"), ("x-stream-id", "nr-range-e")]
+
+def row11ETrailers : List (String × String) :=
+  [("x-checksum", "e-sum")]
+
+def row11Behavior (palette : Array ByteArray) (gateAWindowFilled aConsumed bConsumed : Gate)
+    (waiterA waiterB : UpdateWaiter) (clientPush : Push) : H2Behavior := {
+  recordPayloads := false
+  onStream := fun ctx id req => do
+    match req.path with
+    | "/range-a" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "application/octet-stream"),
+          ("content-range", "bytes 0-16777215/16777216"),
+          ("content-length", "16777216"),
+          ("x-stream-id", "nr-range-a")] false "200"
+        let mut kept := true
+        for index in [:row11ChunkCount] do
+          if kept then do
+            let chunk := row11ChunkAt palette row11ASeed index
+            let onWait : IO Unit :=
+              if index == 3 then do
+                Gate.resolve gateAWindowFilled ctx.peerPush
+              else pure ()
+            let ok ← ctx.sendDataCredit id chunk false onWait
+            if !ok then kept := false
+        if kept then
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await aConsumed)
+          let _ ← ctx.sendTrailers id #[("x-checksum", "nr-range-a-sum"),
+            ("x-tail", "nr-range-a")]
+          pure ()
+    | "/range-b" => do
+        let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gateAWindowFilled)
+        let _ ← ctx.sendHeaders id #[("content-type", "application/octet-stream"),
+          ("content-range", "bytes 16777216-33554431/33554432"),
+          ("content-length", "16777216"),
+          ("x-stream-id", "nr-range-b")] false "200"
+        let mut kept := true
+        for index in [:row11ChunkCount] do
+          if kept then do
+            let chunk := row11ChunkAt palette row11BSeed index
+            let ok ← ctx.sendDataCredit id chunk
+            if !ok then kept := false
+        if kept then
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await bConsumed)
+          let _ ← ctx.sendTrailers id #[("x-checksum", "nr-range-b-sum"),
+            ("x-tail", "nr-range-b")]
+          pure ()
+    | "/range-e" => do
+        let _ ← ctx.sendHeaders id #[("content-type", "text/plain"),
+          ("x-stream-id", "nr-range-e")] false "200"
+        let _ ← ctx.sendDataCredit id "range-e-body".toUTF8
+        let _ ← ctx.sendTrailers id #[("x-checksum", "e-sum")]
+        pure ()
+    | _ => pure ()
+  onClientFrame := some fun _ctx _frame record => do
+    waiterA.onClientFrame clientPush record
+    waiterB.onClientFrame clientPush record
+    pure () }
+
+def row11ChunkChecksum (index : Nat) (bytes : ByteArray) : Nat :=
+  if bytes.size == 0 then index
+  else
+    (index * 131 + bytes.size * 17 + (bytes.get! 0).toNat + (bytes.get! (bytes.size - 1)).toNat + 7) % 1000003
+
+def runLargeRangeSlowReader : IO Bool := do
+  let label := "http2nr-large-range-slow-reader"
+  let palette : Array ByteArray :=
+    (Array.range row11PaletteSize).map fun start => patternBytes row11ChunkSize start
+  let failures ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let controls ← freshControlsIO e
+      let clientPush := LeanIn.Runtime.sharedPush e
+      let gateAWindowFilled ← Gate.new
+      let aConsumed ← Gate.new
+      let bConsumed ← Gate.new
+      let waiterA ← UpdateWaiter.new row11ChunkCount (increment? := some row11ChunkSize)
+      let waiterB ← UpdateWaiter.new row11ChunkCount (increment? := some row11ChunkSize)
+      let behavior := row11Behavior palette gateAWindowFilled aConsumed bConsumed
+        waiterA waiterB clientPush
+      withH2PeerFailures clientPush behavior label fun peer => do
+        let port := peer.port
+        let failRef ← Std.Mutex.new ([] : List String)
+        let opened ← IO.mkRef false
+        let driver : LeanIn.Task.Async Unit := do
+          let cfg ← LeanIn.Task.Async.ofIO (makeStandaloneConfig port .http2)
+          match ← TransportLeanin.Client.Standalone.new e cfg controls with
+          | .error err =>
+              noteFailures failRef [s!"{label} Standalone.new failed: {reprStr err}"]
+          | .ok standalone => do
+              let before ← LeanIn.Task.Async.ofIO readRssKbStrict
+              let reqA ← LeanIn.Task.Async.ofIO
+                (makeRequestIO port "/range-a"
+                  [("range", "bytes=0-16777215"), ("x-signature", "r240-range-a")])
+              match ← TransportLeanin.Client.Standalone.openStream standalone reqA
+                  .streaming (options := { retainBody := false }) with
+              | .error failure =>
+                  noteFailures failRef
+                    [s!"{label} openStream /range-a failed: {describeFailure failure}"]
+              | .ok handleA => do
+                  LeanIn.Task.Async.ofIO (opened.set true)
+                  let idA? ← streamIdFromHandle label handleA failRef
+                  match idA? with
+                  | some idA => LeanIn.Task.Async.ofIO (UpdateWaiter.setTarget waiterA idA)
+                  | none => pure ()
+                  let headA ← TransportLeanin.Client.StreamHandle.next? handleA
+                  let _ ← noteFailures failRef
+                    (expectHeadEvent s!"{label} A head" headA 200 row11AHeaders)
+                  let reqB ← LeanIn.Task.Async.ofIO
+                    (makeRequestIO port "/range-b"
+                      [("range", "bytes=16777216-33554431"),
+                       ("x-signature", "r240-range-b")])
+                  match ← TransportLeanin.Client.Standalone.openStream standalone reqB
+                      .streaming (options := { retainBody := false }) with
+                  | .error failure =>
+                      noteFailures failRef
+                        [s!"{label} openStream /range-b failed: {describeFailure failure}"]
+                  | .ok handleB => do
+                      let idB? ← streamIdFromHandle label handleB failRef
+                      match idB? with
+                      | some idB => LeanIn.Task.Async.ofIO (UpdateWaiter.setTarget waiterB idB)
+                      | none => pure ()
+                      -- Consume B fully while A is paused after its head.
+                      let headB ← TransportLeanin.Client.StreamHandle.next? handleB
+                      let _ ← noteFailures failRef
+                        (expectHeadEvent s!"{label} B head" headB 200 row11BHeaders)
+                      let mut bFailures : List String := []
+                      let mut bExpectedChecksum := 0
+                      let mut bActualChecksum := 0
+                      let mut bCount := 0
+                      for index in [:row11ChunkCount] do
+                        let out ← TransportLeanin.Client.StreamHandle.next? handleB
+                        let expected := row11ChunkAt palette row11BSeed index
+                        bFailures := bFailures
+                          ++ expectDataEvent s!"{label} B data {index}" out expected
+                        bExpectedChecksum :=
+                          (bExpectedChecksum + row11ChunkChecksum index expected) % 1000003
+                        match out with
+                        | .ok (some (.data bytes)) => do
+                            bCount := bCount + 1
+                            bActualChecksum :=
+                              (bActualChecksum + row11ChunkChecksum index bytes) % 1000003
+                        | _ => pure ()
+                      let _ ← noteFailures failRef
+                        (bFailures
+                         ++ (if bCount == row11ChunkCount then []
+                             else [s!"{label}: B delivered {bCount} DATA chunks, expected {row11ChunkCount}"])
+                         ++ (if bActualChecksum == bExpectedChecksum then []
+                             else [s!"{label}: B ordered chunk checksum {bActualChecksum} differs from expected {bExpectedChecksum}"]))
+                      match idB? with
+                      | some _ => waiterB.await
+                      | none => pure ()
+                      LeanIn.Task.Async.ofIO (peer.release bConsumed)
+                      let bTrails ← TransportLeanin.Client.StreamHandle.next? handleB
+                      let bEnd ← TransportLeanin.Client.StreamHandle.next? handleB
+                      let bNone ← TransportLeanin.Client.StreamHandle.next? handleB
+                      let bAwait ← TransportLeanin.Client.StreamHandle.await handleB
+                      let _ ← noteFailures failRef
+                        (expectTrailersEvent s!"{label} B trailers" bTrails row11BTrailers
+                          ++ expectEndEvent s!"{label} B end" bEnd
+                          ++ expectNextNone s!"{label} B after end" bNone
+                          ++ expectAwaitEmptyBody s!"{label} B await" 200 row11BHeaders
+                               row11BTrailers bAwait)
+                      let framesMid ← LeanIn.Task.Async.ofIO (peer.framesSnapshot)
+                      let idA := idA?.getD 0
+                      let sentAOctets := serverDataOctetsFor framesMid idA
+                      let streamUpdatesA := clientWindowUpdates framesMid idA
+                      let streamUpdatesB := clientWindowUpdates framesMid (idB?.getD 0)
+                      let connUpdates := clientConnWindowUpdates framesMid
+                      let failsMid : List String :=
+                        (if sentAOctets > 0 then []
+                         else [s!"{label}: peer wrote no DATA octets to paused stream {idA}"])
+                        ++ (if sentAOctets <= Http.H2.defaultInitialWindowSize then []
+                            else [s!"{label}: peer wrote {sentAOctets} DATA octets to paused stream {idA}, exceeding the {Http.H2.defaultInitialWindowSize}-octet stream window"])
+                        ++ (if streamUpdatesA.isEmpty then []
+                            else [s!"{label}: peer observed client stream WINDOW_UPDATE for paused stream {idA}: {reprStr (streamUpdatesA.map fun frame => frame.increment?)}"])
+                        ++ (if !streamUpdatesB.isEmpty then []
+                            else [s!"{label}: peer observed no stream WINDOW_UPDATE for B"])
+                        ++ (if !connUpdates.isEmpty then []
+                            else [s!"{label}: peer observed no connection WINDOW_UPDATE during the paused phase"])
+                        ++ (if !(clientRsts framesMid).isEmpty then
+                              [s!"{label}: peer observed client RST_STREAM during the paused phase: {reprStr ((clientRsts framesMid).map fun frame => (frame.streamId, frame.errorCode?))}"]
+                            else [])
+                      let _ ← noteFailures failRef failsMid
+                      let after ← LeanIn.Task.Async.ofIO readRssKbStrict
+                      LeanIn.Task.Async.ofIO do
+                        match before, after with
+                        | .ok b, .ok a => do
+                            printEvidence label
+                              s!"rss_before_kib={b} rss_after_kib={a} rss_delta_kib={a - b} paused_a_octets={sentAOctets} stream_octets={row11ChunkCount * row11ChunkSize}"
+                            if a <= b + 8192 then pure ()
+                            else
+                              failRef.atomically do
+                                let current ← get
+                                set (current ++ [s!"{label}: paused VmRSS delta {a - b} KiB exceeds the 8192 KiB ceiling (before={b}, after={a})"])
+                        | .error detail, _ =>
+                            failRef.atomically do
+                              let current ← get
+                              set (current ++ [s!"{label}: VmRSS before unreadable: {detail}"])
+                        | _, .error detail =>
+                            failRef.atomically do
+                              let current ← get
+                              set (current ++ [s!"{label}: VmRSS after unreadable: {detail}"])
+                      -- Resume A: exact chunks, order, count and checksum.
+                      let mut aFailures : List String := []
+                      let mut aExpectedChecksum := 0
+                      let mut aActualChecksum := 0
+                      let mut aCount := 0
+                      for index in [:row11ChunkCount] do
+                        let out ← TransportLeanin.Client.StreamHandle.next? handleA
+                        let expected := row11ChunkAt palette row11ASeed index
+                        aFailures := aFailures
+                          ++ expectDataEvent s!"{label} A data {index}" out expected
+                        aExpectedChecksum :=
+                          (aExpectedChecksum + row11ChunkChecksum index expected) % 1000003
+                        match out with
+                        | .ok (some (.data bytes)) => do
+                            aCount := aCount + 1
+                            aActualChecksum :=
+                              (aActualChecksum + row11ChunkChecksum index bytes) % 1000003
+                        | _ => pure ()
+                      let _ ← noteFailures failRef
+                        (aFailures
+                         ++ (if aCount == row11ChunkCount then []
+                             else [s!"{label}: A delivered {aCount} DATA chunks, expected {row11ChunkCount}"])
+                         ++ (if aActualChecksum == aExpectedChecksum then []
+                             else [s!"{label}: A ordered chunk checksum {aActualChecksum} differs from expected {aExpectedChecksum}"]))
+                      match idA? with
+                      | some _ => waiterA.await
+                      | none => pure ()
+                      LeanIn.Task.Async.ofIO (peer.release aConsumed)
+                      let aTrails ← TransportLeanin.Client.StreamHandle.next? handleA
+                      let aEnd ← TransportLeanin.Client.StreamHandle.next? handleA
+                      let aNone ← TransportLeanin.Client.StreamHandle.next? handleA
+                      let aAwait ← TransportLeanin.Client.StreamHandle.await handleA
+                      let _ ← noteFailures failRef
+                        (expectTrailersEvent s!"{label} A trailers" aTrails row11ATrailers
+                          ++ expectEndEvent s!"{label} A end" aEnd
+                          ++ expectNextNone s!"{label} A after end" aNone
+                          ++ expectAwaitEmptyBody s!"{label} A await" 200 row11AHeaders
+                               row11ATrailers aAwait)
+                      let closesBefore ← LeanIn.Task.Async.ofIO (peer.closesSnapshot)
+                      let _ ← noteFailures failRef
+                        (if closesBefore.isEmpty then []
+                         else [s!"{label}: peer observed connection close before Standalone.close: {closesBefore.toList}"])
+                      -- Following request E reuses the same connection.
+                      let reqE ← LeanIn.Task.Async.ofIO
+                        (makeRequestIO port "/range-e"
+                          [("range", "bytes=0-65535"), ("x-signature", "r240-e")])
+                      match ← TransportLeanin.Client.Standalone.openStream standalone reqE
+                          .streaming (options := { retainBody := false }) with
+                      | .error failure =>
+                          noteFailures failRef
+                            [s!"{label} openStream /range-e failed: {describeFailure failure}"]
+                      | .ok handleE => do
+                          let headE ← TransportLeanin.Client.StreamHandle.next? handleE
+                          let dataE ← TransportLeanin.Client.StreamHandle.next? handleE
+                          let trailsE ← TransportLeanin.Client.StreamHandle.next? handleE
+                          let endE ← TransportLeanin.Client.StreamHandle.next? handleE
+                          let noneE ← TransportLeanin.Client.StreamHandle.next? handleE
+                          let awaitE ← TransportLeanin.Client.StreamHandle.await handleE
+                          let _ ← noteFailures failRef
+                            (expectHeadEvent s!"{label} E head" headE 200 row11EHeaders
+                              ++ expectDataEvent s!"{label} E data" dataE "range-e-body".toUTF8
+                              ++ expectTrailersEvent s!"{label} E trailers" trailsE row11ETrailers
+                              ++ expectEndEvent s!"{label} E end" endE
+                              ++ expectNextNone s!"{label} E after end" noneE
+                              ++ expectAwaitEmptyBody s!"{label} E await" 200 row11EHeaders
+                                   row11ETrailers awaitE)
+                      let acceptsE ← LeanIn.Task.Async.ofIO (peer.acceptsCount)
+                      let _ ← noteFailures failRef
+                        (if acceptsE == 1 then []
+                         else [s!"{label}: expected 1 accepted connection after E, got {acceptsE}"])
+              let closeOut ← TransportLeanin.Client.Standalone.close standalone
+              let _ ← noteFailures failRef
+                (match closeOut with
+                 | .ok none => []
+                 | .ok (some err) =>
+                     [s!"{label} Standalone.close returned some error {reprStr err}"]
+                 | .error err =>
+                     [s!"{label} Standalone.close returned error {reprStr err}"])
+        let _ ← LeanIn.Runtime.runCarriers e 1 driver
+        let driverFailures ← failRef.atomically do pure (← get)
+        let wasOpened ← opened.get
+        if !wasOpened then
+          pure driverFailures
+        else do
+          let frames ← peer.framesSnapshot
+          let requests ← peer.requestsSnapshot
+          let accepts ← peer.acceptsCount
+          let paths := requests.toList.map fun request => request.path
+          let connIds := requests.toList.map fun request => request.connId
+          let idA := ((requestForPath? requests "/range-a").map fun request => request.streamId).getD 0
+          let updatesA := clientWindowUpdates frames idA
+          let expectedUpdates := List.replicate row11ChunkCount (some row11ChunkSize)
+          let serverDataA := (serverFramesFor frames idA).filter fun frame =>
+            frame.kind == "DATA"
+          let requestFailures : List String :=
+            requests.toList.flatMap fun request =>
+              let tag := s!"{label} request {request.path}"
+              (if request.method == "GET" then []
+               else [s!"{tag}: expected :method GET, got {reprStr request.method}"])
+              ++ (if request.endStream then []
+                  else [s!"{tag}: expected request HEADERS with END_STREAM"])
+              ++ (match request.path with
+                  | "/range-a" =>
+                      (if requestField? request "range" == some "bytes=0-16777215" then []
+                       else [s!"{tag}: expected range bytes=0-16777215, got {reprStr (requestField? request "range")}"])
+                      ++ (if requestField? request "x-signature" == some "r240-range-a" then []
+                          else [s!"{tag}: expected x-signature r240-range-a"])
+                  | "/range-b" =>
+                      (if requestField? request "range" == some "bytes=16777216-33554431" then []
+                       else [s!"{tag}: expected range bytes=16777216-33554431, got {reprStr (requestField? request "range")}"])
+                      ++ (if requestField? request "x-signature" == some "r240-range-b" then []
+                          else [s!"{tag}: expected x-signature r240-range-b"])
+                  | "/range-e" =>
+                      (if requestField? request "range" == some "bytes=0-65535" then []
+                       else [s!"{tag}: expected range bytes=0-65535, got {reprStr (requestField? request "range")}"])
+                      ++ (if requestField? request "x-signature" == some "r240-e" then []
+                          else [s!"{tag}: expected x-signature r240-e"])
+                  | _ => [s!"{tag}: unexpected request path"])
+          pure (driverFailures
+            ++ (if accepts == 1 then []
+                else [s!"{label}: expected 1 accepted connection, got {accepts}"])
+            ++ (if paths == ["/range-a", "/range-b", "/range-e"] then []
+                else [s!"{label}: expected requests [/range-a, /range-b, /range-e], got {reprStr paths}"])
+            ++ (if connIds == [0, 0, 0] then []
+                else [s!"{label}: expected all requests on connection 0, got {reprStr connIds}"])
+            ++ (if serverDataA.length == row11ChunkCount then []
+                else [s!"{label}: expected {row11ChunkCount} server DATA frames for A, got {serverDataA.length}"])
+            ++ (if serverDataOctetsFor frames idA == row11ChunkCount * row11ChunkSize then []
+                else [s!"{label}: expected {row11ChunkCount * row11ChunkSize} server DATA octets for A, got {serverDataOctetsFor frames idA}"])
+            ++ (if updatesA.map (fun frame => frame.increment?) == expectedUpdates then []
+                else [s!"{label}: expected {row11ChunkCount} stream A WINDOW_UPDATEs with increment {row11ChunkSize}, got {reprStr (updatesA.map fun frame => frame.increment?)}"])
+            ++ requestFailures
+            ++ checkNoRequestBodies label frames
+            ++ checkNoClientRsts label frames)
+    catch error => pure [s!"{label}: the scenario threw: {error}"]
+  finishRow label failures
+
+/-! ## Row 10 orchestration -/
+
+def runRow10 : IO Bool := do
+  let label := "http2nr-goaway-drain-loss-scoping"
+  let fScope ← runRow10ScopePhaseReal
+  let fGoAway ← runRow10GoAwayPhase
+  let fDrain ← runRow10DrainDeadlinePhase
+  let fLoss ← runRow10LossPhase
+  finishRow label (fScope ++ fGoAway ++ fDrain ++ fLoss)
+
+end ClientHttp2NonRetainingContract
 def main : IO UInt32 := do
   let mut ok := true
   for run in [
@@ -3157,7 +4742,11 @@ def main : IO UInt32 := do
       ClientHttp2NonRetainingContract.runMaxBodyBytes,
       ClientHttp2NonRetainingContract.runEndReuse,
       ClientHttp2NonRetainingContract.runNonstreamingRefusals,
-      ClientHttp2NonRetainingContract.runConcurrentLargeRange] do
+      ClientHttp2NonRetainingContract.runConcurrentLargeRange,
+      ClientHttp2NonRetainingContract.runLongLivedSse,
+      ClientHttp2NonRetainingContract.runSlowConsumerBackpressure,
+      ClientHttp2NonRetainingContract.runRow10,
+      ClientHttp2NonRetainingContract.runLargeRangeSlowReader] do
     let passed ← run
     if !passed then ok := false
   if ok then pure 0 else pure 1
