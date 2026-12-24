@@ -1,7 +1,7 @@
 # v0.16.0: LeanIn 0.10 adoption (pinned runtime and transport)
 
 > **Historical.** This file records the delivered LeanIn 0.10 adoption wave and its item ids are
-> not current. The plan of record for open work is `ROADMAP.md`; an id here does not name an item
+> not current. The plan of record for open work is `docs/ROADMAP.md`; an id here does not name an item
 > there.
 
 The 0.10.0 release made LeanIn runtime/transport-centred: the `LeanIn.Net.WebSocket*` modules

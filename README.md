@@ -195,9 +195,9 @@ Node `v24.21.0`, hyper `1.13.1`, tokio `1.54.2`, h2load `nghttp2/1.70.0`, NixOS 
 CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`. Values are medians across three rounds and are
 recorded, never asserted. Matched-thread rows are the only accepted Node comparison.
 
-![Node vs sc-http-lean throughput by worker count](docs/node-vs-lean-benchmarks.svg)
-
 ### Server throughput
+
+![Server: Node vs sc-http-lean throughput by worker count](docs/node-vs-lean-server.svg)
 
 | Protocol | Workers | Node cluster req/s (min-max) | Lean req/s (min-max) | Lean / Node | Lean route |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -225,6 +225,8 @@ Matched client scaling over one shared loopback server peer: bodyless, concurren
 equal workers, HTTP/1.1 at `m=1`, HTTP/2 at `m=8`, three rounds, 2 s warmup, 5 s measure.
 `TransportLeanin.Client` per-worker arms (`lean-client-nN`) against single-process Node and Node
 cluster workers.
+
+![Client: Node vs sc-http-lean throughput by worker count](docs/node-vs-lean-client.svg)
 
 | Protocol | Workers | Node req/s (min-max) | Lean `TransportLeanin.Client` req/s (min-max) | Lean / Node |
 | --- | ---: | ---: | ---: | ---: |
@@ -429,4 +431,6 @@ The library is Apache-2.0; see `LICENSE` and `NOTICE`.
   mailboxes, batching, views and pump
 - [websocket-std](packages/websocket-std/README.md) — `Std.Async` WebSocket client
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — recorded benchmark rows, construction and limits
+- [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) — third-party provenance, upstream blob hashes and changes
+- [docs/ROADMAP.md](docs/ROADMAP.md) — historical roadmap records for the v0.22 line and later waves
 - [AGENTS.md](AGENTS.md) — repository build and check decisions

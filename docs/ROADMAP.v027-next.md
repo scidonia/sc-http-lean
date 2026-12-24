@@ -73,7 +73,7 @@ counts.
   (README module overview row and a historical-scope/current-limitation note at the recorded
   section), under planner approval and delta-scoped verification; no E1 route-adoption claim is
   included.
-- **H2C documentation amendment (revision 3).** H2C adds `THIRD_PARTY.md` to its ownership for
+- **H2C documentation amendment (revision 3).** H2C adds `docs/THIRD_PARTY.md` to its ownership for
   minimal literal doc-only correction of the three upstream-change descriptions contradicted by
   its static-table, Huffman-table, and `pushBytes` changes, preserving attribution/history under
   planner approval and delta-scoped verification; historical `docs/PERFORMANCE.md` rows stay
@@ -208,7 +208,7 @@ counts.
     {
       "revision": 3,
       "source": "#proposal",
-      "reason": "H2C wiki found THIRD_PARTY.md upstream-change claims contradicted by H2C's static-table, Huffman-table, and pushBytes changes; grant minimal literal doc-only correction under planner approval and delta verification.",
+      "reason": "H2C wiki found docs/THIRD_PARTY.md upstream-change claims contradicted by H2C's static-table, Huffman-table, and pushBytes changes; grant minimal literal doc-only correction under planner approval and delta verification.",
       "changes": [
         {
           "item": "H2C",
@@ -225,7 +225,7 @@ counts.
             "Http/H2",
             "tests/h2",
             "packages/http-server-leanin/check/H2ServerCoreContract.lean",
-            "THIRD_PARTY.md"
+            "docs/THIRD_PARTY.md"
           ],
           "basis": "shared-surface"
         }
@@ -345,7 +345,7 @@ counts.
             "docs/PERFORMANCE.md",
             "README.md",
             "AGENTS.md",
-            "THIRD_PARTY.md",
+            "docs/THIRD_PARTY.md",
             "bench/scripts/H1-VERIFICATION.md",
             "bench/contracts/agents-inventory.sh",
             "bench/contracts/performance-doc-shape.sh",
@@ -373,7 +373,7 @@ counts.
             "docs/PERFORMANCE.md",
             "README.md",
             "AGENTS.md",
-            "THIRD_PARTY.md",
+            "docs/THIRD_PARTY.md",
             "bench/scripts/H1-VERIFICATION.md",
             "bench/contracts/agents-inventory.sh",
             "bench/contracts/performance-doc-shape.sh",
@@ -422,7 +422,7 @@ counts.
             "docs/PERFORMANCE.md",
             "README.md",
             "AGENTS.md",
-            "THIRD_PARTY.md",
+            "docs/THIRD_PARTY.md",
             "bench/scripts/H1-VERIFICATION.md",
             "bench/contracts/agents-inventory.sh",
             "bench/contracts/performance-doc-shape.sh",
@@ -451,7 +451,7 @@ counts.
             "docs/PERFORMANCE.md",
             "README.md",
             "AGENTS.md",
-            "THIRD_PARTY.md",
+            "docs/THIRD_PARTY.md",
             "bench/scripts/H1-VERIFICATION.md",
             "bench/contracts/agents-inventory.sh",
             "bench/contracts/performance-doc-shape.sh",
@@ -710,7 +710,7 @@ counts.
         "Http/H2",
         "tests/h2",
         "packages/http-server-leanin/check/H2ServerCoreContract.lean",
-        "THIRD_PARTY.md"
+        "docs/THIRD_PARTY.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -805,7 +805,7 @@ counts.
         "docs/PERFORMANCE.md",
         "README.md",
         "AGENTS.md",
-        "THIRD_PARTY.md",
+        "docs/THIRD_PARTY.md",
         "bench/scripts/H1-VERIFICATION.md",
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",
@@ -850,7 +850,7 @@ counts.
         "docs/PERFORMANCE.md",
         "README.md",
         "AGENTS.md",
-        "THIRD_PARTY.md",
+        "docs/THIRD_PARTY.md",
         "bench/scripts/H1-VERIFICATION.md",
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",
@@ -895,7 +895,7 @@ counts.
         "docs/PERFORMANCE.md",
         "README.md",
         "AGENTS.md",
-        "THIRD_PARTY.md",
+        "docs/THIRD_PARTY.md",
         "bench/scripts/H1-VERIFICATION.md",
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",
@@ -1134,7 +1134,7 @@ counts.
         "docs/PERFORMANCE.md",
         "README.md",
         "AGENTS.md",
-        "THIRD_PARTY.md",
+        "docs/THIRD_PARTY.md",
         "bench/scripts/H1-VERIFICATION.md",
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",
@@ -1564,7 +1564,7 @@ counts.
         "docs/PERFORMANCE.md",
         "README.md",
         "AGENTS.md",
-        "THIRD_PARTY.md",
+        "docs/THIRD_PARTY.md",
         "bench/scripts/H1-VERIFICATION.md",
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",
@@ -1676,7 +1676,7 @@ counts.
         "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
         "AGENTS.md",
         "README.md",
-        "THIRD_PARTY.md",
+        "docs/THIRD_PARTY.md",
         "bench/scripts/H1-VERIFICATION.md",
         "bench/contracts/agents-inventory.sh",
         "bench/contracts/performance-doc-shape.sh",

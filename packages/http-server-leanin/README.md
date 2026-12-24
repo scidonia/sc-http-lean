@@ -1985,7 +1985,7 @@ Script, contract and executable filenames stay unchanged.
 ## LeanIn upstream mapping and semantics
 
 The package routes wrap LeanIn runtime primitives at the pinned `v0.34.0` release; the earlier
-adapted `LeanIn/Http` `v0.10.1` blobs remain documented in `THIRD_PARTY.md`. Upstream
+adapted `LeanIn/Http` `v0.10.1` blobs remain documented in `docs/THIRD_PARTY.md`. Upstream
 `LeanIn.Http` is removed at pinned `v0.34.0`, so no module in the package imports
 `LeanIn.Http`; the runtime names used are stable primitives and `runtime names unchanged`.
 Decision: no LeanIn upstream rename issue is warranted by this mapping; the package names

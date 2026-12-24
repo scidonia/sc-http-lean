@@ -82,7 +82,7 @@ findings recorded during the previous wave.
         "packages/http-server-leanin/README.md",
         "packages/transport-leanin/README.md",
         "packages/websocket-leanin/README.md",
-        "THIRD_PARTY.md"
+        "docs/THIRD_PARTY.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",

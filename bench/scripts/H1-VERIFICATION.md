@@ -1084,7 +1084,7 @@ the H1 streaming path, `bench-serving`, the LeanIn pin, or the host surface chan
 
 ## Historical old LeanIn reference
 
-`ROADMAP.v025-now.md` records the project's historical A/B context: the old-codec H1-compat route
+`docs/ROADMAP.v025-now.md` records the project's historical A/B context: the old-codec H1-compat route
 on the recorded pinned runtime costs about 238.6k Ir/req versus 48.4k Ir/req for the old LeanIn `554e3b0`
 server. The 48.4k Ir/req figure is a historical external reference; this fixture does not
 re-measure it. The observed `h1-compat` row above is 236586.2 Ir/req and `h1-shared` is
@@ -1104,8 +1104,8 @@ by the fixture.
 All new fixture scripts in `bench/scripts/` (shell, Node, and Python), the fixture contract
 `bench/contracts/h1-verification-shape.sh`, and `bench/H1CompatBench.lean` are original minimal
 implementations written for this repository. No old LeanIn script text or other third-party code
-is reused or adapted, so `THIRD_PARTY.md` is unchanged. If adaptation were ever introduced, it
-would be recorded in `THIRD_PARTY.md` first.
+is reused or adapted, so `docs/THIRD_PARTY.md` is unchanged. If adaptation were ever introduced, it
+would be recorded in `docs/THIRD_PARTY.md` first.
 
 ## Limits
 

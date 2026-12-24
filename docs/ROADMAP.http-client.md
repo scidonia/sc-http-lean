@@ -1,7 +1,7 @@
 # HTTP client: a session, connection reuse, and the last transport gap
 
 > **Historical.** This file records the delivered HTTP client roadmap and its item ids are not
-> current. The plan of record for open work is `ROADMAP.md`; an id here does not name an item
+> current. The plan of record for open work is `docs/ROADMAP.md`; an id here does not name an item
 > there.
 
 ## What this is

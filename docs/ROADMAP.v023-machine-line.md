@@ -1087,7 +1087,7 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "packages/transport-leanin/README.md",
         "packages/websocket-leanin/README.md",
         "AGENTS.md",
-        "THIRD_PARTY.md"
+        "docs/THIRD_PARTY.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",

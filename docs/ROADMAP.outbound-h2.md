@@ -1,6 +1,6 @@
 # Outbound HTTP/2 wave — conductor's roadmap draft
 
-This file is the conductor's working draft of `ROADMAP.outbound-h2.md`, authored for the user's
+This file is the conductor's working draft of `docs/ROADMAP.outbound-h2.md`, authored for the user's
 review before it lands on the collector as the wave's committed roadmap. The scope decision is
 ruled: **(D) the dispatched variant**, user decision 2026-12-15 — one long-lived pinned connection
 per server, the connection lane runs the h2 protocol work, per-stream application work dispatches
