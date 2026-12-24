@@ -10828,7 +10828,7 @@ Throughput: in this single-round interpreted sample the SSE rows recorded `frame
 retaining rows at each stream count (8: 4690.865 vs 5728.594; 16: 4644.222 vs 5543.656; 32:
 3975.819 vs 4830.995). The large-body rows recorded 36.887-56.250 MiB/s for 1 and 4 MiB in 0.023-
 0.088 s wall windows, and the 16 MiB non-retaining-only row recorded 53.076 MiB/s in a 0.301 s
-window; the paired 1 and 4 MiB rows did not record a consistent retain/no-retain ordering in
+window; the paired 1 and 4 MiB rows recorded lower throughput for non-retaining than retaining in
 this sample (1 MiB: retain 42.685 vs no-retain 36.887 MiB/s; 4 MiB: retain 56.250 vs no-retain
 45.291 MiB/s). The paused rows recorded 63.899 (retain) and 49.855 (no-retain) MiB/s for the two
 4 MiB streams, with one paused stream and one active sibling per row.
@@ -10839,11 +10839,12 @@ was 26412 KiB (1781896 - 1755484) at the paused sample after B completed, and
 `rss_after_kib - rss_before_kib` was 36660 KiB after A drained. With `no-retain`
 `rss_paused_kib - rss_before_kib` was 6320 KiB (1763828 - 1757508) and
 `rss_after_kib - rss_before_kib` was 6340 KiB; the non-retaining paused sample stays near the
-process baseline growth seen in the non-paused rows (roughly 5.7-8.6 MiB across the SSE and
-large rows) rather than growing with the 4 MiB paused body, while queued unconsumed data is
-bounded by the stream receive window by contract. The large retaining rows' peak deltas were
-8.6 MiB (1 MiB) and 16.4 MiB (4 MiB), and the 16 MiB non-retaining-only row's peak delta was
-6.3 MiB; non-retaining deltas are not zero because the interpreted driver, runtime, event queue
+process baseline growth seen in the non-retaining non-paused rows (5696-6572 KiB, roughly
+5.6-6.4 MiB, across the SSE and large rows) rather than growing with the 4 MiB paused body,
+while queued unconsumed data is bounded by the stream receive window (65,535 octets by default)
+by contract. The large retaining rows' peak deltas were 8620 KiB (8.4 MiB; 1 MiB) and
+16392 KiB (16.0 MiB; 4 MiB), and the 16 MiB non-retaining-only row's peak delta was 6320 KiB
+(6.2 MiB); non-retaining deltas are not zero because the interpreted driver, runtime, event queue
 and decoder still hold transient process memory. The raw `rss_peak_kib` (`VmHWM`) and
 `rss_after_kib` (`VmRSS`) samples are pasted as observed, including the 4 MiB no-retain row where
 the after sample is 128 KiB above the recorded high-water sample.

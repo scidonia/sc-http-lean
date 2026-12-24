@@ -340,10 +340,10 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   the carrier (close-on-abandon), while HTTP/2 resets only that stream with `RST_STREAM` CANCEL
   and keeps the connection reusable; terminal outcomes stay sticky. HTTP/2 non-retaining stream
   receive credit is withheld per stream until consumption, so unconsumed data on one stream is
-  bounded by that stream's receive window while connection credit is restored so siblings
-  proceed; non-retaining DATA frames are exempt from the 1024-frame response budget while header
-  blocks keep it. Default retaining HTTP/2 `.streaming`, `.awaitOnly`, `.duplex`,
-  `.subscription` and all H1 behavior are unchanged; non-`.streaming` kinds with
+  bounded by that stream's receive window (65,535 octets by default) while connection credit is
+  restored so siblings proceed; non-retaining DATA frames are exempt from the 1024-frame
+  response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`, `.awaitOnly`,
+  `.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming` kinds with
   `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` before opening a stream or
   sending request bytes (0 accepts and 0 request bytes).
   The

@@ -276,12 +276,12 @@ terminal outcomes stay sticky for later calls. Normal completion returns a reusa
 carrier to its pool and leaves the HTTP/2 connection reusable, while cancel, deadline, read
 failure and over-bound refusal close the HTTP/1.1 carrier and remove it from the pool. HTTP/2
 non-retaining stream receive credit is withheld per stream until consumption, so unconsumed
-data on one stream is bounded by that stream's receive window while connection credit is
-restored so siblings proceed; non-retaining DATA frames are exempt from the 1024-frame response
-budget while header blocks keep it. Default retaining HTTP/2 `.streaming`, `.awaitOnly`,
-`.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming` kinds with
-`retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening a stream or
-sending request bytes.
+data on one stream is bounded by that stream's receive window (65,535 octets by default) while
+connection credit is restored so siblings proceed; non-retaining DATA frames are exempt from the
+1024-frame response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`,
+`.awaitOnly`, `.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming`
+kinds with `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening
+a stream or sending request bytes.
 
 ### Client
 
@@ -751,7 +751,9 @@ a clean HTTP/2 end, and orderly close performs a best-effort TLS shutdown whose 
 close note. `postHandshakeAuth` is not mapped into `TransportLeanin.Config` and remains unmapped;
 HTTP/2 non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2
 `.streaming` route (`retainBody := false`), with remaining limits recorded below (per-stream
-receive-window bound, exempt DATA frames, empty-body `await`, and the 16 MiB retaining budget).
+receive-window bound, exempt DATA frames, empty-body `await`, and the omission of a 16 MiB
+retaining benchmark row because the 1024-frame response budget counts its DATA and header
+frames).
 `TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` remain cleartext h2c-only.
 
 ## Deadlines and cancellation limits
