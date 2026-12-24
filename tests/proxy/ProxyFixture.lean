@@ -24,11 +24,14 @@
   mapping, framing filter, cell selection and error response are fixture application code.
 
   HTTP/1.1 downstream request bodies are forwarded as whole-body request bytes, which the
-  public HTTP/1.1 client writes before reading the response head. HTTP/2 downstream request-body
-  forwarding or duplex streaming is unsupported over the public P2/P3 primitives: a bodyful
-  `.mailbox` H2 handler runs without an owner-lane context for the owner-bound P3 client (its
-  refusal maps to a finite 502 before any upstream request), while `.inline` buffers the whole
-  request body before the handler starts.
+  public HTTP/1.1 client writes before reading the response head. HTTP/2 downstream requests
+  keep the default bodyful `.mailbox` refusal (finite 502 before any upstream request) unless
+  the fixture opts in with `h2OwnerLaneHandler := true` and the request carries the fixture-only
+  header `x-proxy-forward-body: h2`; only then does the handler lift
+  `H2BodyReader.toBodySource`, set `Request.bodySource`, and forward through upstream
+  `Standalone.openStream` kind `.streaming`. Live upstream client operations run on a dedicated
+  test-only upstream-client executor's worker-0 owner lane, never on the single-worker server
+  route executor.
 -/
 import Http
 import Http.Value
@@ -99,7 +102,7 @@ def isHopByHop (name : String) : Bool :=
     || lower == "content-length" || lower.startsWith "proxy-"
 
 def isRequestHopByHop (name : String) : Bool :=
-  isHopByHop name || name.toLower == "host"
+  isHopByHop name || name.toLower == "host" || name.toLower == "x-proxy-forward-body"
 
 def filterResponseHeaders (headers : Array Header) : Array Header :=
   headers.filter fun header => !isHopByHop header.name
@@ -185,6 +188,36 @@ def captureE {α : Type} (action : LeanIn.Task.EAsync IO.Error α) :
     LeanIn.Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+def pinnedAction {α : Type} (action : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α :=
+  LeanIn.Runtime.Pinned.awaitShared
+    (LeanIn.Runtime.Shared.ofEAsync (LeanIn.Task.EAsync.ofAsync action))
+
+def callOnClientWorker {α : Type} (executor : ProxyExecutor)
+    (body : LeanIn.Runtime.Pinned α) :
+    LeanIn.Task.Async (Except String α) := do
+  match ← LeanIn.Runtime.Pinned.startOn executor 0 body with
+  | .error refusal => pure (.error s!"Pinned.startOn 0 refused: {reprStr refusal}")
+  | .ok entry =>
+      match ← LeanIn.Runtime.PinnedEntry.await entry with
+      | .completed value => pure (.ok value)
+      | .failed cause => pure (.error s!"the pinned entry failed: {cause}")
+      | .cancelled cause => pure (.error s!"the pinned entry was cancelled: {cause}")
+      | .laneStopped => pure (.error "the pinned entry settled laneStopped")
+
+def runOnClientExecutor {α : Type} (executor : ProxyExecutor)
+    (action : LeanIn.Task.Async α) : LeanIn.Task.EAsync IO.Error α := do
+  let cell ← ioAsync (LeanIn.Task.Join.new (α := Except IO.Error α))
+  let worker : LeanIn.Task.Async Unit := do
+    let outcome ← callOnClientWorker executor (pinnedAction action)
+    let result : Except IO.Error α :=
+      match outcome with
+      | .ok value => .ok value
+      | .error message => .error (.userError message)
+    LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Join.resolveFirst cell (LeanIn.Runtime.sharedPush executor) result)
+  let _ ← ioAsync (LeanIn.Runtime.Spawn.spawn executor .normal worker)
+  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
+
 def describeStreamEvent : Http.Session.StreamEvent → String
   | .head response => s!"head(status={response.status.code})"
   | .data bytes => s!"data({bytes.size} octets)"
@@ -203,6 +236,14 @@ def UpstreamClientSlot.new : IO UpstreamClientSlot := do
   pure { lock := ← LeanIn.Task.Sync.Mutex.new,
          state := ← Std.Mutex.new (none : Option Standalone) }
 
+/-- The test-only upstream-client executor and worker-0 owner lane used by live H2 request-body
+forwarding rows, separate from the single-worker server route executor. -/
+structure UpstreamClientLane where
+  executor : ProxyExecutor
+  controls : IO TransportLeanin.Controls
+  carriers : LeanIn.Runtime.Carriers 256
+  slot : UpstreamClientSlot
+
 structure FixtureContext where
   executor : ProxyExecutor
   upstream : UpstreamProtocol
@@ -214,6 +255,8 @@ structure FixtureContext where
   upstreamReuse : Bool := false
   upstreamMaxConnections : Nat := 1
   clientSlot : UpstreamClientSlot
+  h2OwnerLaneHandler : Bool := false
+  upstreamClient? : Option UpstreamClientLane := none
 
 def freshControlsWithDeadline (executor : ProxyExecutor) (deadlineAt : Option Nat) :
     IO (LeanIn.Runtime.HarnessClock × IO TransportLeanin.Controls) := do
@@ -378,6 +421,80 @@ def cancelDownstreamUpstreamE (context : FixtureContext)
     LeanIn.Task.EAsync IO.Error Unit := do
   cancelHandleE handle
   if context.upstreamReuse then pure () else closeStandaloneE standalone
+
+/-! ## Live upstream client lane operations -/
+
+def liveCallClient {α : Type} (lane : UpstreamClientLane)
+    (action : LeanIn.Task.Async (Except TransportLeanin.Client.Error α)) :
+    LeanIn.Task.EAsync IO.Error α := do
+  match ← runOnClientExecutor lane.executor action with
+  | .ok value => pure value
+  | .error error => throw (.userError error.toString)
+
+def liveCallPolicy {α : Type} (lane : UpstreamClientLane)
+    (action : LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) α)) :
+    LeanIn.Task.EAsync IO.Error α := do
+  match ← runOnClientExecutor lane.executor action with
+  | .ok value => pure value
+  | .error failure => throw (.userError (reprStr failure))
+
+def liveAcquireStandaloneE (lane : UpstreamClientLane) (context : FixtureContext)
+    (config : TransportLeanin.Client.Standalone.Config) :
+    LeanIn.Task.EAsync IO.Error (Except IO.Error Standalone) := do
+  if !context.upstreamReuse then
+    captureE (liveCallClient lane (Standalone.new lane.executor config lane.controls))
+  else do
+    let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Mutex.lock lane.slot.lock)
+    let existing? ← ioAsync (lane.slot.state.atomically do pure (← get))
+    let outcome ← match existing? with
+      | some standalone => pure (.ok standalone)
+      | none => do
+          let made ← captureE
+            (liveCallClient lane (Standalone.new lane.executor config lane.controls))
+          match made with
+          | .ok standalone => do
+              ioAsync (lane.slot.state.atomically do set (some standalone))
+              pure (.ok standalone)
+          | .error error => pure (.error error)
+    ioAsync (LeanIn.Task.Sync.Mutex.unlock lane.slot.lock
+      (LeanIn.Runtime.sharedPush lane.executor))
+    pure outcome
+
+def liveCancelHandleE (lane : UpstreamClientLane) (handle : StreamHandle) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let _ ← captureE (liveCallPolicy lane (StreamHandle.cancel handle))
+  pure ()
+
+def liveCloseStandaloneE (lane : UpstreamClientLane) (standalone : Standalone) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let _ ← captureE (liveCallClient lane (Standalone.close standalone))
+  pure ()
+
+def liveDropSharedStandaloneE (lane : UpstreamClientLane) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let old? ← ioAsync (lane.slot.state.atomically do
+    let current ← get
+    set (none : Option Standalone)
+    pure current)
+  match old? with
+  | some standalone => liveCloseStandaloneE lane standalone
+  | none => pure ()
+
+def liveCleanupUpstreamFailureE (lane : UpstreamClientLane) (context : FixtureContext)
+    (handle? : Option StreamHandle) (standalone : Standalone) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match handle? with
+  | some handle => liveCancelHandleE lane handle
+  | none => pure ()
+  if context.upstreamReuse then liveDropSharedStandaloneE lane
+  else liveCloseStandaloneE lane standalone
+
+def liveCancelDownstreamUpstreamE (lane : UpstreamClientLane) (context : FixtureContext)
+    (handle : StreamHandle) (standalone : Standalone) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  liveCancelHandleE lane handle
+  if context.upstreamReuse then pure () else liveCloseStandaloneE lane standalone
 
 partial def readH1RequestBody (reader : HttpServerLeanin.PinnedStreamingBodyReader)
     (acc : ByteArray) : LeanIn.Runtime.Pinned (Except IO.Error ByteArray) := do
@@ -600,6 +717,108 @@ def pumpH2 (context : FixtureContext) (sink : HttpServerLeanin.H2ResponseSink)
     (pumpH2Loop context sink handle standalone expectedTrailers seenTrailers done)
     (ignoreErrorsAsync cleanup)
 
+/-! ## Live P2 H2 pump -/
+
+def liveHandlePumpErrorE (lane : UpstreamClientLane) (context : FixtureContext)
+    (sink : HttpServerLeanin.H2ResponseSink) (handle : StreamHandle)
+    (standalone : Standalone) (done : IO.Ref Bool) (error : IO.Error) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let status? ← try
+      let status ← HttpServerLeanin.H2ResponseSink.status sink
+      pure (some status)
+    catch _ => pure none
+  let sinkClosed :=
+    match status? with
+    | some .closed => true
+    | _ => false
+  ioAsync (done.set true)
+  if sinkClosed then do
+    let _ ← HttpServerLeanin.H2ResponseSink.waitClosed sink
+    liveCancelDownstreamUpstreamE lane context handle standalone
+    pure ()
+  else do
+    liveCleanupUpstreamFailureE lane context (some handle) standalone
+    throw error
+
+partial def pumpH2LiveLoop (lane : UpstreamClientLane) (context : FixtureContext)
+    (sink : HttpServerLeanin.H2ResponseSink) (handle : StreamHandle)
+    (standalone : Standalone) (expectedTrailers : Array Header)
+    (seenTrailers : Option (Array Header))
+    (done : IO.Ref Bool) : LeanIn.Task.EAsync IO.Error Unit := do
+  let outcome : Except IO.Error (Option Http.Session.StreamEvent) ←
+    captureE (liveCallPolicy lane (StreamHandle.next? handle))
+  match outcome with
+  | .error error => liveHandlePumpErrorE lane context sink handle standalone done error
+  | .ok (some (.data bytes)) => do
+      let status ← HttpServerLeanin.H2ResponseSink.write sink bytes
+      match status with
+      | .ok => pumpH2LiveLoop lane context sink handle standalone expectedTrailers seenTrailers done
+      | .closed => do
+          ioAsync (done.set true)
+          liveCancelDownstreamUpstreamE lane context handle standalone
+  | .ok (some (.trailers fields)) =>
+      if fields != expectedTrailers then
+        liveHandlePumpErrorE lane context sink handle standalone done
+          (.userError s!"the upstream trailers {reprStr fields} differ from the declared downstream trailers {reprStr expectedTrailers}")
+      else
+        pumpH2LiveLoop lane context sink handle standalone expectedTrailers (some fields) done
+  | .ok (some .end) => do
+      let trailersOk :=
+        match seenTrailers, expectedTrailers with
+        | none, expected => expected.isEmpty
+        | some fields, expected => fields == expected
+      if !trailersOk then
+        liveHandlePumpErrorE lane context sink handle standalone done
+          (.userError s!"the upstream response ended without the declared trailers {reprStr expectedTrailers}")
+      else do
+        ioAsync (done.set true)
+        if !context.upstreamReuse then do
+          let closeOutcome ← liveCallClient lane (Standalone.close standalone)
+          match closeOutcome with
+          | some note =>
+              throw (.userError s!"closing the upstream client reported {note.toString}")
+          | none => pure ()
+        let status ← HttpServerLeanin.H2ResponseSink.«end» sink
+        match status with
+        | .ok => pure ()
+        | .closed => pure ()
+  | .ok (some (.head response)) =>
+      liveHandlePumpErrorE lane context sink handle standalone done
+        (.userError s!"the upstream stream delivered a second response head with status {response.status.code}")
+  | .ok (some (.piece _)) =>
+      liveHandlePumpErrorE lane context sink handle standalone done
+        (.userError "the upstream streaming handle delivered a raw .piece event")
+  | .ok (some (.message _)) =>
+      liveHandlePumpErrorE lane context sink handle standalone done
+        (.userError "the upstream streaming handle delivered a .message event")
+  | .ok none =>
+      liveHandlePumpErrorE lane context sink handle standalone done
+        (.userError "the upstream streaming handle completed without an .end event")
+
+def pumpH2Live (lane : UpstreamClientLane) (context : FixtureContext)
+    (sink : HttpServerLeanin.H2ResponseSink) (handle : StreamHandle)
+    (standalone : Standalone) (expectedTrailers : Array Header)
+    (seenTrailers : Option (Array Header)) : LeanIn.Task.EAsync IO.Error Unit := do
+  let done ← ioAsync (IO.mkRef false)
+  let cleanup : LeanIn.Task.EAsync IO.Error Unit := do
+    let finished ← ioAsync done.get
+    if finished then pure ()
+    else do
+      ioAsync (done.set true)
+      let status? ← try
+          let status ← HttpServerLeanin.H2ResponseSink.status sink
+          pure (some status)
+        catch _ => pure none
+      match status? with
+      | some .closed =>
+          let _ ← HttpServerLeanin.H2ResponseSink.waitClosed sink
+          pure ()
+      | _ => pure ()
+      liveCancelDownstreamUpstreamE lane context handle standalone
+  LeanIn.Task.Async.finally
+    (pumpH2LiveLoop lane context sink handle standalone expectedTrailers seenTrailers done)
+    (ignoreErrorsAsync cleanup)
+
 /-! ## P2 H1 route handler -/
 
 def h1Handler (context : FixtureContext) :
@@ -650,44 +869,100 @@ def h1Handler (context : FixtureContext) :
 
 /-! ## P2 H2 route handler -/
 
+def hasForwardBodyHeader (headers : Array Header) : Bool :=
+  headers.any fun header =>
+    header.name.toLower == "x-proxy-forward-body" && header.value == "h2"
+
+/-- The opt-in live H2 bodyful path: lift the live request body source, set it on the upstream
+request, and open the upstream `.streaming` exchange on the dedicated upstream-client lane. -/
+def h2LiveForward (ctx : FixtureContext) (request : HttpServerLeanin.H2Request) :
+    LeanIn.Task.EAsync IO.Error HttpServerLeanin.H2ResponsePlanResult := do
+  match ctx.upstreamClient? with
+  | none =>
+      pure (h2FailureResult 502 "the live upstream client lane is unavailable")
+  | some lane => do
+      let source ← ioAsync (request.body.toBodySource)
+      let (path, query) := splitTarget request.head.path
+      let baseRequest :=
+        upstreamRequest ctx request.head.method path query request.head.headers
+      let upstreamReq := { baseRequest with bodySource := some source }
+      match standaloneConfig ctx upstreamReq.url with
+      | .error detail =>
+          pure (h2FailureResult 502 detail)
+      | .ok config => do
+          let newOutcome ← liveAcquireStandaloneE lane ctx config
+          match newOutcome with
+          | .error error =>
+              pure (h2FailureResult 502 (toString error))
+          | .ok standalone => do
+              let openOutcome ← captureE
+                (liveCallPolicy lane
+                  (Standalone.openStream standalone upstreamReq .streaming))
+              match openOutcome with
+              | .error error => do
+                  liveCleanupUpstreamFailureE lane ctx none standalone
+                  pure (h2FailureResult 502 (toString error))
+              | .ok handle => do
+                  let headOutcome ← captureE
+                    (liveCallPolicy lane (StreamHandle.next? handle))
+                  match headOutcome with
+                  | .ok (some (.head response)) =>
+                      pure (.streaming (responseHeadOf response) {
+                        trailers := ctx.trailers
+                        produce := fun sink =>
+                          pumpH2Live lane ctx sink handle standalone ctx.trailers none })
+                  | outcome => do
+                      liveCleanupUpstreamFailureE lane ctx (some handle) standalone
+                      let detail :=
+                        match outcome with
+                        | .error error => error.toString
+                        | .ok (some event) => s!"the upstream stream delivered {describeStreamEvent event} before a head"
+                        | .ok none => "the upstream stream completed without a head"
+                      pure (h2FailureResult 502 detail)
+
 /-- H2 pass-through maps an owner-unbound P3 refusal in a bodyful handler to a finite 502
-before any upstream request; H2 request-body forwarding/duplex is unsupported here. -/
+before any upstream request by default; the opt-in live bodyful path is selected only when
+`h2OwnerLaneHandler` is true and the request carries the fixture-only header
+`x-proxy-forward-body: h2`. -/
 def h2Handler (context : FixtureContext) :
     HttpServerLeanin.H2ResponsePlanHandler FixtureContext :=
   fun ctx request => do
-    let (path, query) := splitTarget request.head.path
-    let upstreamReq := upstreamRequest ctx request.head.method path query request.head.headers
-    match standaloneConfig ctx upstreamReq.url with
-    | .error detail =>
-        pure (h2FailureResult 502 detail)
-    | .ok config => do
-        let newOutcome ← acquireStandaloneE ctx config
-        match newOutcome with
-        | .error error =>
-            pure (h2FailureResult 502 (toString error))
-        | .ok standalone => do
-            let openOutcome ← captureE
-              (liftPolicyE (Standalone.openStream standalone upstreamReq .streaming))
-            match openOutcome with
-            | .error error => do
-                cleanupUpstreamFailureE ctx none standalone
-                pure (h2FailureResult 502 (toString error))
-            | .ok handle => do
-                let headOutcome ← captureE (liftPolicyE (StreamHandle.next? handle))
-                match headOutcome with
-                | .ok (some (.head response)) =>
-                    pure (.streaming (responseHeadOf response) {
-                      trailers := ctx.trailers
-                      produce := fun sink =>
-                        pumpH2 ctx sink handle standalone ctx.trailers none })
-                | outcome => do
-                    cleanupUpstreamFailureE ctx (some handle) standalone
-                    let detail :=
-                      match outcome with
-                      | .error error => error.toString
-                      | .ok (some event) => s!"the upstream stream delivered {describeStreamEvent event} before a head"
-                      | .ok none => "the upstream stream completed without a head"
-                    pure (h2FailureResult 502 detail)
+    if ctx.h2OwnerLaneHandler && hasForwardBodyHeader request.head.headers then
+      h2LiveForward ctx request
+    else do
+      let (path, query) := splitTarget request.head.path
+      let upstreamReq := upstreamRequest ctx request.head.method path query request.head.headers
+      match standaloneConfig ctx upstreamReq.url with
+      | .error detail =>
+          pure (h2FailureResult 502 detail)
+      | .ok config => do
+          let newOutcome ← acquireStandaloneE ctx config
+          match newOutcome with
+          | .error error =>
+              pure (h2FailureResult 502 (toString error))
+          | .ok standalone => do
+              let openOutcome ← captureE
+                (liftPolicyE (Standalone.openStream standalone upstreamReq .streaming))
+              match openOutcome with
+              | .error error => do
+                  cleanupUpstreamFailureE ctx none standalone
+                  pure (h2FailureResult 502 (toString error))
+              | .ok handle => do
+                  let headOutcome ← captureE (liftPolicyE (StreamHandle.next? handle))
+                  match headOutcome with
+                  | .ok (some (.head response)) =>
+                      pure (.streaming (responseHeadOf response) {
+                        trailers := ctx.trailers
+                        produce := fun sink =>
+                          pumpH2 ctx sink handle standalone ctx.trailers none })
+                  | outcome => do
+                      cleanupUpstreamFailureE ctx (some handle) standalone
+                      let detail :=
+                        match outcome with
+                        | .error error => error.toString
+                        | .ok (some event) => s!"the upstream stream delivered {describeStreamEvent event} before a head"
+                        | .ok none => "the upstream stream completed without a head"
+                      pure (h2FailureResult 502 detail)
 
 /-! ## Server startup, announcement and stop -/
 
@@ -714,6 +989,9 @@ structure ProxyServerConfig where
   /-- Absolute deadline on the server's injected harness clock for upstream exchange reads;
   advance the clock with `ProxyServer.advanceClock` to make a withheld upstream fail. -/
   upstreamDeadlineAt : Option Nat := none
+  /-- Opt in to the live H2 bodyful path: owner-lane handler execution and a dedicated
+  upstream-client executor for requests carrying `x-proxy-forward-body: h2`. -/
+  h2OwnerLaneHandler : Bool := false
 
 structure ProxyServer where
   port : Nat
@@ -724,6 +1002,7 @@ structure ProxyServer where
   harnessClock : LeanIn.Runtime.HarnessClock
   failures : Std.Mutex (Array String)
   stopped : Std.Mutex Bool
+  upstreamClient? : Option UpstreamClientLane
 
 structure Announce where
   state : Std.Mutex (Option (Except IO.Error Std.Net.SocketAddress))
@@ -778,6 +1057,18 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
   let (harnessClock, controls) ←
     freshControlsWithDeadline executor config.upstreamDeadlineAt
   let clientSlot ← UpstreamClientSlot.new
+  let upstreamClient? ← if config.h2OwnerLaneHandler then do
+      let clientExecutor : ProxyExecutor ←
+        LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let carriers ← LeanIn.Runtime.startCarriers clientExecutor 1
+      let clientControls ← freshControls clientExecutor
+      let slot ← UpstreamClientSlot.new
+      pure (some {
+        executor := clientExecutor
+        controls := clientControls
+        carriers := carriers
+        slot := slot } : Option UpstreamClientLane)
+    else pure none
   let context : FixtureContext := {
     executor := executor
     upstream := config.upstream
@@ -788,7 +1079,9 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
     maxBodyBytes := config.maxBodyBytes
     upstreamReuse := config.upstreamReuse
     upstreamMaxConnections := config.upstreamMaxConnections
-    clientSlot := clientSlot }
+    clientSlot := clientSlot
+    h2OwnerLaneHandler := config.h2OwnerLaneHandler
+    upstreamClient? := upstreamClient? }
   let announce ← Announce.new
   let failures ← Std.Mutex.new (#[] : Array String)
   let task : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
@@ -816,6 +1109,7 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
                 (options := config.h2Options)
                 (count? := config.connections)
                 (announce := fun address _ => Announce.publish announce address)
+                (ownerLaneHandler := config.h2OwnerLaneHandler)
             match outcome with
             | .ok () => pure ()
             | .error error => throw error
@@ -824,6 +1118,14 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
   Announce.watch announce task
   match ← Announce.wait announce with
   | .error error => do
+      match upstreamClient? with
+      | some lane => do
+          try
+            LeanIn.Runtime.Carriers.stop lane.carriers
+            LeanIn.Runtime.Carriers.join lane.carriers
+          catch _ => pure ()
+          try lane.executor.stop catch _ => pure ()
+      | none => pure ()
       try executor.stop catch _ => pure ()
       let _ ← IO.wait task
       throw error
@@ -835,7 +1137,8 @@ def startProxyServer (config : ProxyServerConfig) : IO ProxyServer := do
         connections := config.connections
         harnessClock := harnessClock
         failures := failures
-        stopped := ← Std.Mutex.new (false : Bool) }
+        stopped := ← Std.Mutex.new (false : Bool)
+        upstreamClient? := upstreamClient? }
 
 def ProxyServer.failureTexts (server : ProxyServer) : IO (Array String) :=
   server.failures.atomically do pure (← get)
@@ -880,6 +1183,16 @@ def ProxyServer.stop (server : ProxyServer) : IO Unit := do
         | .ok () => pure ()
         | .error error =>
             routeError? := some (toString error)
+    match server.upstreamClient? with
+    | some lane => do
+        try
+          LeanIn.Runtime.Carriers.stop lane.carriers
+          LeanIn.Runtime.Carriers.join lane.carriers
+        catch error =>
+          if routeError?.isNone then routeError? := some (toString error)
+        try lane.executor.stop catch error =>
+          if routeError?.isNone then routeError? := some (toString error)
+    | none => pure ()
     match routeError? with
     | some detail =>
         server.failures.atomically do set ((← get).push detail)

@@ -36,11 +36,21 @@
   - PX7 `request-streaming-h1-limits-h2-bodyful-gap`: H1 fixed and chunked request bodies are
     forwarded write-first with exact origin body bytes and H1 `RequestLimits` refusal beside a
     valid control; H2 bodyful requests under the default mailbox dispatch return the
-    deterministic finite 502 gap refusal before any upstream request beside a bodyless control
-    (H2 request-body streaming/duplex is unsupported over the public primitives).
+    deterministic finite 502 gap refusal before any upstream request beside a bodyless control.
+    PX7 is the default-dispatch gap/bodyless control.
   - PX8 `connection-reuse-drain-four-cells`: downstream keep-alive and upstream pooled reuse
     share their connections, H1 abandon closes and drops while H2 cancel is stream-scoped, and
     GOAWAY/close drain drops the connection for the next request.
+  - PX9 `h2-request-body-live-streaming-duplex-head-pass-through`: H2-to-H1 bodyful requests
+    carrying the fixture opt-in header `x-proxy-forward-body: h2` on an `h2OwnerLaneHandler`
+    route forward the live body incrementally (the H1 origin observes a piece before downstream
+    `END_STREAM`), with exact ordered request bytes and exact response/trailers beside a
+    bodyless control; H2-to-H2 `.streaming` rows pass the upstream head/status/headers and a
+    token downstream while the request body is still open, with exact both-direction
+    bytes/trailers/end and a bodyless control; the default `h2OwnerLaneHandler := false` route
+    keeps the finite 502/no-upstream gap for a headed bodyful request; and a downstream
+    `RST_STREAM` mid-body cancels only that live upstream stream while a sibling and bodyless
+    control complete.
 
   Run from `tests/proxy`: `lake build proxy-streaming-fixture-check && lake exe
   proxy-streaming-fixture-check`. Every assertion prints a `PASS`/`FAIL` row and the
@@ -2747,6 +2757,478 @@ def runPx8 (workload : TokenWorkload) : IO Bool := do
     ok := keepAliveOk && reuseOk && cancelOk && drainOk && ok
   pure ok
 
+/-! ## PX9: live H2 request-body streaming, duplex head pass-through and reset scoping -/
+
+def originPeerAwaitFirstBody (peer : OriginPeer) : LeanIn.Task.EAsync IO.Error Unit := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  match peer with
+  | .h1 p => do
+      ProxyPeers.ioAsync (Latch.attachPush p.shared.bodyObserved push)
+      Latch.await p.shared.bodyObserved
+  | .h2 p => do
+      ProxyPeers.ioAsync (Latch.attachPush p.shared.bodyObserved push)
+      Latch.await p.shared.bodyObserved
+
+def bodyPiecesForPath (pieces : Array OriginBodyPiece) (path : String) :
+    Array OriginBodyPiece :=
+  pieces.filter fun piece => piece.path == path
+
+def concatBodyPieces (pieces : Array OriginBodyPiece) : ByteArray :=
+  pieces.foldl (fun acc piece => acc ++ piece.bytes) ByteArray.empty
+
+def originConnectionForPath? (requests : Array OriginRequest) (path : String) :
+    Option Nat :=
+  match requests.find? fun request => request.path == path with
+  | some request => some request.connection
+  | none => none
+
+def allPiecesOpen (pieces : Array OriginBodyPiece) : Bool :=
+  pieces.toList.all fun piece => !piece.endStream
+
+def oneFinalEnd (pieces : Array OriginBodyPiece) : Bool :=
+  if pieces.size == 0 then false
+  else
+    let last := pieces[pieces.size - 1]!
+    last.endStream
+      && (pieces.extract 0 (pieces.size - 1)).toList.all fun piece => !piece.endStream
+
+def checkBodyPieces (label : String) (expected : ByteArray)
+    (pieces : Array OriginBodyPiece) : IO Bool := do
+  let okBytes ← checkBytes s!"{label}: ordered body bytes exact"
+    expected (concatBodyPieces pieces)
+  let okEnd ← checkTrue s!"{label}: exactly one final endStream piece"
+    (oneFinalEnd pieces)
+  pure (okBytes && okEnd)
+
+structure Px9BodyfulObs where
+  prefixPieces : Array OriginBodyPiece
+  streamEvents : Array DownstreamEvent
+  controlEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px9BodyfulH2ToH1 (workload : TokenWorkload) : IO Bool := do
+  let tag := "PX9 [h2->h1] bodyful streaming"
+  let script := { OriginScript.forWorkload workload #[] with incrementalRequestBody := true }
+  let peer ← startOriginPeer .h1 script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := .h2
+        upstream := .h1
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1
+        h2OwnerLaneHandler := true }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let pieceA : ByteArray := "live-alpha-".toUTF8
+      let pieceB : ByteArray := "live-bravo".toUTF8
+      let action : LeanIn.Task.EAsync IO.Error Px9BodyfulObs := do
+        let client ← H2Client.connect server.port
+        H2Client.sendRequestWith client 1 "POST" "/stream"
+          #[("x-proxy-forward-body", "h2")] (endStream := false)
+        H2Client.sendData client 1 pieceA false
+        originPeerAwaitFirstBody peer
+        let prefixPieces ← ProxyPeers.ioAsync (originPeerBodies peer)
+        H2Client.sendData client 1 pieceB true
+        let streamEvents ← readAllEvents (.h2 client 1)
+        H2Client.sendRequest client 3 "/control"
+        let controlEvents ← readAllEvents (.h2 client 3)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H2Client.close client catch _ => pure ())
+        pure { prefixPieces := prefixPieces, streamEvents := streamEvents,
+               controlEvents := controlEvents, preFailures := preFailures }
+      let result ← runClient action
+      let originBodies ← originPeerBodies peer
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := true
+            let prefixStream := bodyPiecesForPath observation.prefixPieces "/stream"
+            let okPrefixBytes ← checkBytes s!"{tag}: origin observed piece A before downstream END_STREAM"
+              pieceA (concatBodyPieces prefixStream)
+            let okPrefixOpen ← checkTrue s!"{tag}: prefix piece is not end of stream"
+              (prefixStream.size > 0 && allPiecesOpen prefixStream)
+            ok := okPrefixBytes && okPrefixOpen && ok
+            let headEvent? : Option DownstreamEvent :=
+              if observation.streamEvents.size == 0 then none
+              else some observation.streamEvents[0]!
+            let okHead ← checkHeadEvent s!"{tag}" .h2 headEvent? 200 2 workload.headers
+            let okBody ← checkBytes s!"{tag}: downstream response body exact"
+              (expectedBody workload.tokens) (concatData observation.streamEvents)
+            let okTail ← checkEventTail s!"{tag}"
+              (observation.streamEvents.extract 1 observation.streamEvents.size)
+              workload.trailers
+            ok := okHead && okBody && okTail && ok
+            let finalStream := bodyPiecesForPath originBodies "/stream"
+            let okFinal ← checkBodyPieces s!"{tag}: final origin request body" (pieceA ++ pieceB)
+              finalStream
+            let okTerminalEmpty ← checkTrue
+              s!"{tag}: HTTP/1.1 chunked request terminates with an empty endStream piece"
+              (finalStream.size > 0 && finalStream[finalStream.size - 1]!.bytes.isEmpty)
+            ok := okFinal && okTerminalEmpty && ok
+            let okControl ← checkControlStream s!"{tag} bodyless control" .h2
+              observation.controlEvents workload
+            ok := okControl && ok
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: upstream methods and paths exact order"
+              (#[("POST", "/stream"), ("GET", "/control")] : Array (String × String)) methodsPaths
+            let okControlBody ← checkTrue s!"{tag}: bodyless control forwarded no request body"
+              ((bodyPiecesForPath originBodies "/control").isEmpty)
+            ok := okRequests && okControlBody && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag .h2 1 server peer teardown.2 teardown.1
+
+structure Px9DuplexObs where
+  prefixPieces : Array OriginBodyPiece
+  headEvent : Option DownstreamEvent
+  token0Event : Option DownstreamEvent
+  piecesWhileOpen : Array OriginBodyPiece
+  restEvents : Array DownstreamEvent
+  controlEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px9DuplexH2ToH2 (workload : TokenWorkload) : IO Bool := do
+  let tag := "PX9 [h2->h2] streaming head pass-through with open request body"
+  let gates ← workload.tokens.mapM (fun _ => Latch.new)
+  let gateOpts : Array (Option Latch) := gates.map fun gate => some gate
+  let duplexScript := {
+    OriginScript.forWorkload workload gateOpts with
+      endAfterRequestBody := true }
+  let controlScript := OriginScript.forWorkload workload #[]
+  let routes : Array OriginRoute := #[
+    { path := "/control", script := controlScript }]
+  let peer ← startOriginPeer .h2 duplexScript routes
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := .h2
+        upstream := .h2
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1
+        h2OwnerLaneHandler := true }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let piece1 : ByteArray := "duplex-one-".toUTF8
+      let piece2 : ByteArray := "duplex-two".toUTF8
+      let action : LeanIn.Task.EAsync IO.Error Px9DuplexObs := do
+        let client ← H2Client.connect server.port
+        H2Client.sendRequestWith client 1 "POST" "/duplex"
+          #[("x-proxy-forward-body", "h2")] (endStream := false)
+        H2Client.sendData client 1 piece1 false
+        originPeerAwaitFirstBody peer
+        let prefixPieces ← ProxyPeers.ioAsync (originPeerBodies peer)
+        releaseGate gates 0
+        let headEvent ← H2Client.nextEventFor client 1
+        let token0Event ← H2Client.nextEventFor client 1
+        let piecesWhileOpen ← ProxyPeers.ioAsync (originPeerBodies peer)
+        H2Client.sendData client 1 piece2 true
+        for index in [1, 2, 3] do
+          releaseGate gates index
+        let restEvents ← readAllEvents (.h2 client 1)
+        H2Client.sendRequest client 3 "/control"
+        let controlEvents ← readAllEvents (.h2 client 3)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H2Client.close client catch _ => pure ())
+        pure { prefixPieces := prefixPieces, headEvent := headEvent, token0Event := token0Event,
+               piecesWhileOpen := piecesWhileOpen, restEvents := restEvents,
+               controlEvents := controlEvents, preFailures := preFailures }
+      let result ← runClient action
+      let originBodies ← originPeerBodies peer
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := true
+            let prefixDuplex := bodyPiecesForPath observation.prefixPieces "/duplex"
+            let okPrefix ← checkBytes
+              s!"{tag}: origin observed only piece 1 while gated"
+              piece1 (concatBodyPieces prefixDuplex)
+            let okPrefixOpen ← checkTrue s!"{tag}: prefix piece 1 has no endStream"
+              (prefixDuplex.size > 0 && allPiecesOpen prefixDuplex)
+            ok := okPrefix && okPrefixOpen && ok
+            let okHead ← checkHeadEvent s!"{tag}: upstream head passed through while request open"
+              .h2 observation.headEvent 200 2 workload.headers
+            let okToken0 ← checkDataEvent
+              s!"{tag}: token 0 passed through before downstream END_STREAM"
+              observation.token0Event workload.tokens[0]!.sse.toUTF8
+            ok := okHead && okToken0 && ok
+            let stillOpen := bodyPiecesForPath observation.piecesWhileOpen "/duplex"
+            let okStillOnlyPiece1 ← checkBytes
+              s!"{tag}: piece 2 not yet forwarded while downstream request is open"
+              piece1 (concatBodyPieces stillOpen)
+            let okStillOpen ← checkTrue s!"{tag}: request stream still has no endStream before release"
+              (stillOpen.size > 0 && allPiecesOpen stillOpen)
+            ok := okStillOnlyPiece1 && okStillOpen && ok
+            let fullEvents : Array (Option DownstreamEvent) :=
+              #[observation.headEvent, observation.token0Event] ++
+                observation.restEvents.map (fun event => some event)
+            let fullData := fullEvents.foldl (fun acc event? =>
+              match event? with
+              | some (.data bytes) => acc ++ bytes
+              | _ => acc) ByteArray.empty
+            let okBody ← checkBytes s!"{tag}: downstream body bytes exact"
+              (expectedBody workload.tokens) fullData
+            let okTail ← checkEventTail s!"{tag}: remaining events"
+              observation.restEvents workload.trailers
+            ok := okBody && okTail && ok
+            let finalDuplex := bodyPiecesForPath originBodies "/duplex"
+            let finalBytes := finalDuplex.map fun piece => piece.bytes
+            let okPieces ← checkEq s!"{tag}: origin request body pieces exact order"
+              (#[piece1, piece2, ByteArray.empty] : Array ByteArray) finalBytes
+            let okEndFlags ← checkEq s!"{tag}: only the final empty request piece ends the stream"
+              (#[false, false, true] : Array Bool)
+              (finalDuplex.map fun piece => piece.endStream)
+            ok := okPieces && okEndFlags && ok
+            let okControl ← checkControlStream s!"{tag} bodyless control" .h2
+              observation.controlEvents workload
+            let okControlBody ← checkTrue s!"{tag}: bodyless control forwarded no request body"
+              ((bodyPiecesForPath originBodies "/control").isEmpty)
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: upstream methods and paths exact order"
+              (#[("POST", "/duplex"), ("GET", "/control")] : Array (String × String)) methodsPaths
+            ok := okControl && okControlBody && okRequests && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag .h2 1 server peer teardown.2 teardown.1
+
+structure Px9GapObs where
+  gapEvents : Array DownstreamEvent
+  controlEvents : Array DownstreamEvent
+  preFailures : Array String
+
+def px9DefaultGap (workload : TokenWorkload) (upstream : UpstreamProtocol) : IO Bool := do
+  let upstreamTag := match upstream with | .h1 => "h1" | .h2 => "h2"
+  let tag := s!"PX9 [h2->{upstreamTag}] default-gap control"
+  let script := OriginScript.forWorkload workload #[]
+  let peer ← startOriginPeer upstream script
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := .h2
+        upstream := upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1 }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let body : ByteArray := "default-gap-body".toUTF8
+      let action : LeanIn.Task.EAsync IO.Error Px9GapObs := do
+        let client ← H2Client.connect server.port
+        H2Client.sendRequestWithBody client 1 "POST" "/gap" body
+          #[("x-proxy-forward-body", "h2")]
+        let gapEvents ← readAllEvents (.h2 client 1)
+        H2Client.sendRequest client 3 "/control"
+        let controlEvents ← readAllEvents (.h2 client 3)
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H2Client.close client catch _ => pure ())
+        pure { gapEvents := gapEvents, controlEvents := controlEvents,
+               preFailures := preFailures }
+      let result ← runClient action
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let okGap ← checkFiniteStatusEvents s!"{tag} headed bodyful" observation.gapEvents 502
+            let okControl ← checkControlStream s!"{tag} bodyless control" .h2
+              observation.controlEvents workload
+            let methodsPaths := originRequests.map fun request =>
+              (request.method, request.path)
+            let okRequests ← checkEq s!"{tag}: only the bodyless control reached the origin"
+              (#[("GET", "/control")] : Array (String × String)) methodsPaths
+            pure (okGap && okControl && okRequests, observation.preFailures)
+      finishScenario tag .h2 1 server peer teardown.2 teardown.1
+
+structure Px9ResetObs where
+  resetHead : Option DownstreamEvent
+  siblingEvents : Array DownstreamEvent
+  controlEvents : Array DownstreamEvent
+  resetPiecesBefore : Array OriginBodyPiece
+  closesAfterReset : Nat
+  downstreamFrames : Array Http.H2.Codec.Frame
+  preFailures : Array String
+
+def px9Reset (workload : TokenWorkload) (upstream : UpstreamProtocol) : IO Bool := do
+  let upstreamTag := match upstream with | .h1 => "h1" | .h2 => "h2"
+  let tag := s!"PX9 [h2->{upstreamTag}] downstream reset mid-body scoping"
+  let resetGate ← Latch.new
+  let resetScript := {
+    OriginScript.forWorkload workload #[some resetGate] with
+      incrementalRequestBody := true
+      endAfterRequestBody := true }
+  let siblingScript := {
+    OriginScript.forWorkload workload #[] with
+      incrementalRequestBody := true
+      endAfterRequestBody := true }
+  let controlScript := {
+    OriginScript.forWorkload workload #[] with
+      incrementalRequestBody := true
+      endAfterRequestBody := true }
+  let routes : Array OriginRoute := #[
+    { path := "/sibling", script := siblingScript },
+    { path := "/control", script := controlScript }]
+  let peer ← startOriginPeer upstream resetScript routes
+  match ← (try
+      (Except.ok <$> startProxyServer {
+        downstream := .h2
+        upstream := upstream
+        upstreamPort := originPeerPort peer
+        trailers := workload.trailers
+        connections := some 1
+        h2OwnerLaneHandler := true }) catch error =>
+      pure (.error error : Except IO.Error ProxyServer)) with
+  | .error error => do
+      let _ ← fail tag s!"server start failed: {toString error}"
+      let _ ← stopOriginPeerSafe peer
+      pure false
+  | .ok server => do
+      let resetPiece : ByteArray := "reset-body-".toUTF8
+      let siblingPiece : ByteArray := "sibling-full-body".toUTF8
+      let action : LeanIn.Task.EAsync IO.Error Px9ResetObs := do
+        let client ← H2Client.connect server.port
+        H2Client.sendRequestWith client 1 "POST" "/reset"
+          #[("x-proxy-forward-body", "h2")] (endStream := false)
+        H2Client.sendData client 1 resetPiece false
+        originPeerAwaitFirstBody peer
+        let resetPiecesBefore ← ProxyPeers.ioAsync (originPeerBodies peer)
+        let resetHead : Option DownstreamEvent ←
+          match upstream with
+          | .h1 => pure none
+          | .h2 => H2Client.nextEventFor client 1
+        H2Client.rstStream client 1 8
+        H2Client.pingBarrier client
+        awaitOriginCancelPropagation peer upstream
+        let closesAfterReset ← ProxyPeers.ioAsync (originPeerCloses peer)
+        H2Client.sendRequestWith client 3 "POST" "/sibling"
+          #[("x-proxy-forward-body", "h2")] (endStream := false)
+        H2Client.sendData client 3 siblingPiece true
+        let siblingEvents ← readAllEvents (.h2 client 3)
+        H2Client.sendRequest client 5 "/control"
+        let controlEvents ← readAllEvents (.h2 client 5)
+        let downstreamFrames ← H2Client.framesSnapshot client
+        let preFailures ← ProxyPeers.ioAsync (server.failureTexts)
+        (try let _ ← H2Client.close client catch _ => pure ())
+        pure { resetHead := resetHead, siblingEvents := siblingEvents,
+               controlEvents := controlEvents, resetPiecesBefore := resetPiecesBefore,
+               closesAfterReset := closesAfterReset,
+               downstreamFrames := downstreamFrames, preFailures := preFailures }
+      let result ← runClient action
+      let originBodies ← originPeerBodies peer
+      let originFrames ← originPeerFrames peer
+      let originRequests ← originPeerRequests peer
+      let teardown ← match result with
+        | .error error => do
+            let _ ← fail s!"{tag}: scenario interaction"
+              s!"the client action failed: {toString error}"
+            pure (false, (#[] : Array String))
+        | .ok observation => do
+            let mut ok := true
+            match upstream with
+            | .h2 =>
+                let okHead ← checkHeadEvent s!"{tag}: committed head before reset" .h2
+                  observation.resetHead 200 2 workload.headers
+                ok := okHead && ok
+            | .h1 =>
+                ok := (← checkNoneEvent s!"{tag}: no committed head before write-first reset"
+                  observation.resetHead) && ok
+            let prefixReset := bodyPiecesForPath observation.resetPiecesBefore "/reset"
+            let okPrefix ← checkBytes s!"{tag}: upstream observed only piece 1 before reset"
+              resetPiece (concatBodyPieces prefixReset)
+            let okPrefixOpen ← checkTrue s!"{tag}: reset stream body was still open"
+              (prefixReset.size > 0 && allPiecesOpen prefixReset)
+            ok := okPrefix && okPrefixOpen && ok
+            let finalReset := bodyPiecesForPath originBodies "/reset"
+            let okResetBytes ← checkBytes s!"{tag}: reset stream never forwarded the rest"
+              resetPiece (concatBodyPieces finalReset)
+            let okResetOpen ← checkTrue s!"{tag}: reset stream final piece has no endStream"
+              (finalReset.size > 0 && allPiecesOpen finalReset)
+            ok := okResetBytes && okResetOpen && ok
+            let siblingPieces := bodyPiecesForPath originBodies "/sibling"
+            let okSiblingBody ← checkBodyPieces s!"{tag}: sibling request body exact"
+              siblingPiece siblingPieces
+            let okSibling ← checkControlStream s!"{tag} sibling" .h2
+              observation.siblingEvents workload
+            let okControl ← checkControlStream s!"{tag} bodyless control" .h2
+              observation.controlEvents workload
+            ok := okSiblingBody && okSibling && okControl && ok
+            match upstream with
+            | .h2 =>
+                match originConnectionForPath? originRequests "/reset",
+                    originConnectionForPath? originRequests "/sibling" with
+                | some resetConn, some siblingConn => do
+                    let resetFrames := originFrames.filter fun frame =>
+                      frame.connection == resetConn
+                    let siblingFrames := originFrames.filter fun frame =>
+                      frame.connection == siblingConn
+                    let resetStream? := h2ClientStreamForPath resetFrames "/reset"
+                    match resetStream? with
+                    | some resetStreamId => do
+                        let clientRsts := resetFrames.filter fun frame =>
+                          frame.direction == "client" && frame.kind == "RST_STREAM"
+                        let okRstTarget ← checkTrue
+                          s!"{tag}: upstream saw RST_STREAM on the reset stream"
+                          (clientRsts.any fun frame => frame.streamId == resetStreamId)
+                        let okRstOnly ← checkTrue
+                          s!"{tag}: RST_STREAM cancelled only the reset stream"
+                          (clientRsts.toList.all fun frame => frame.streamId == resetStreamId)
+                        let okNoEnd ← checkEq
+                          s!"{tag}: reset stream had no server end frame"
+                          0 (originServerEndingFrames resetFrames resetStreamId).size
+                        ok := okRstTarget && okRstOnly && okNoEnd && ok
+                    | none =>
+                        ok := (← fail s!"{tag}: upstream saw RST_STREAM on the reset stream"
+                          "no HEADERS frame was recorded for /reset") && ok
+                    let siblingStream? := h2ClientStreamForPath siblingFrames "/sibling"
+                    let okSiblingEnd ← match siblingStream? with
+                      | some siblingStreamId =>
+                          checkTrue s!"{tag}: sibling upstream stream completed with its end frame"
+                            ((originServerEndingFrames siblingFrames siblingStreamId).size >= 1)
+                      | none => fail s!"{tag}: sibling upstream stream completed with its end frame" "no HEADERS frame was recorded for /sibling"
+                    ok := okSiblingEnd && ok
+                | _, _ =>
+                    ok := (← fail s!"{tag}: reset and sibling origin connections recorded"
+                      "no origin request was recorded for /reset or /sibling") && ok
+            | .h1 =>
+                ok := (← checkTrue s!"{tag}: H1 upstream connection cancelled on reset"
+                  (observation.closesAfterReset >= 1)) && ok
+            let okDownstream ← checkEq
+              s!"{tag}: downstream reset stream received no trailers or end"
+              0 (endingFrames observation.downstreamFrames 1).size
+            ok := okDownstream && ok
+            pure (ok, observation.preFailures)
+      finishScenario tag .h2 1 server peer teardown.2 teardown.1
+
+def runPx9 (workload : TokenWorkload) : IO Bool := do
+  let mut ok := true
+  ok := (← px9BodyfulH2ToH1 workload) && ok
+  ok := (← px9DuplexH2ToH2 workload) && ok
+  ok := (← px9DefaultGap workload .h1) && ok
+  ok := (← px9DefaultGap workload .h2) && ok
+  ok := (← px9Reset workload .h1) && ok
+  ok := (← px9Reset workload .h2) && ok
+  pure ok
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -2773,7 +3255,8 @@ def runAll : IO UInt32 := do
     let px6 ← runSafe "PX6 upstream-reset-timeout-goaway-mapping" (runPx6 workload)
     let px7 ← runSafe "PX7 request-streaming-h1-limits-h2-bodyful-gap" (runPx7 workload)
     let px8 ← runSafe "PX8 connection-reuse-drain-four-cells" (runPx8 workload)
-    if px1 && px2 && px3 && px4 && px5 && px6 && px7 && px8 then do
+    let px9 ← runSafe "PX9 h2-request-body-live-streaming-duplex-head-pass-through" (runPx9 workload)
+    if px1 && px2 && px3 && px4 && px5 && px6 && px7 && px8 && px9 then do
       IO.println "Proxy streaming fixture check: all rows passed"
       pure 0
     else do
