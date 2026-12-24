@@ -309,3 +309,15 @@ lean_exe «transport-leanin-client-h2-duplex-receive-contract» where
   root := `ClientH2DuplexReceiveContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned non-retaining HTTP/1.1 client streaming behavior contract: the public
+`TransportLeanin.Client` `Standalone`/`Client`/`OriginPool` routes drive `.streaming` responses
+with `retainBody := false` and the default `{}` control against the check-owned in-process
+loopback HTTP/1.1 peer on `127.0.0.1`, covering event order, empty-body await semantics,
+`maxBodyBytes`, carrier reuse and close-on-abandon, multi-worker `OriginPool` sharing and typed
+refusals. Its root module arrives with the check source, and the executable links the same
+system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-non-retaining-stream-contract» where
+  root := `ClientNonRetainingStreamContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
