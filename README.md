@@ -1034,6 +1034,25 @@ and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibi
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; the eleven HTTP/1.1 serving routes above (the nine core routes plus the two H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) use the shared `Http` parser, framing, and encoder, while
 `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline`, `serveH2SinglePinnedStreaming` and their streaming-response-sink siblings offer h2c HTTP/2 through the pure `Http.H2.Server` core. The [package README](packages/http-server-leanin/README.md) documents all fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points, their limits and their configuration.
 
+The package also provides a reusable WebSocket server component, `HttpServerLeanin.WebSocket`, built
+on the H1.1 `serveH1CarrierGroupPinnedStreamingUpgrade` handover over the pure
+`Http.WebSocket.ServerSession` state. It validates RFC 6455 server handshakes with server
+preference-order subprotocol selection and optional required subprotocol, returning typed
+handshake refusals and deterministic bodyless refusal responses beside the ordered HTTP/1.1 101
+head; requires masked client frames, reassembles fragments with control interleaving and joined-text
+UTF-8 validation, answers pings with pongs, validates the close handshake with peer-close echo once
+and no frame after close, and applies configured message, fragment, pending-buffer, read-chunk and
+outbound queue bounds. Writes drain in acceptance order through one serialized writer under bounded
+admission, and the connection returns a typed `WebSocketOutcome` for normal or peer close, protocol
+or limit failure, stop or deadline, transport failure and handler failure. `WebSocketConnection` is
+opaque with `next?`, send, ping/pong, `close`, `outcome?` and `isClosed?` operations, and
+`webSocketHandover`, `webSocketUpgrade` and `webSocketHandler` serve mixed HTTP/SSE/WebSocket
+routes. The component and its helpers are not a canonical route-matrix row and change no route or
+sink count. The package check `http-server-leanin-websocket-server-contract` covers the pure
+handshake and server-session rows together with loopback component rows, and the
+`http-server-leanin-sse-websocket-interleaving-contract` check covers the direct-handover rows
+beside the component-backed `/ws/component` interleaving row.
+
 ## Using the library
 
 Import the core modules you need from an ordinary Lean file. The library's sources are ordinary,

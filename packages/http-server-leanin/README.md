@@ -82,7 +82,8 @@ and caps head bytes while the pinned compatibility behavior accepts them. This i
 boundary, and a deviation from the literal "driver on the shared Http core" wording.
 `HttpServerLeanin.Sse` supplies the response fields and the body source an event stream is written
 with on the pinned routes; `HttpServerLeanin.Upgrade` supplies the scoped, pinned handover
-continuation.
+continuation; and `HttpServerLeanin.WebSocket` supplies the reusable WebSocket server component
+and its route helpers, re-exported by `HttpServerLeanin`.
 
 ## Requirements
 
@@ -288,7 +289,8 @@ matched-thread reference instance (LeanIn v0.34.0)**; the H1 reference verificat
 ## Routes
 
 `import HttpServerLeanin` brings in the context, all fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points, the
-streaming-response-sink API types, and the server-sent-events response module.
+streaming-response-sink API types, the server-sent-events response module, and the WebSocket server
+component module.
 
 Every serving route is described on five axes: topology (`single` or `carrier-group`), placement
 (`pinned` or `queued`), handler contract (`streaming` or `buffered`), protocol (`h1` or `h2`), and
@@ -1105,6 +1107,111 @@ An exception the producer raises reaches the route as that connection's failure 
 stream without a terminal chunk. `openReader` repeats the producer action, so a producer that may
 be opened more than once has to be restartable; a live event stream opens it once.
 
+## WebSocket server component
+
+`HttpServerLeanin.WebSocket` (re-exported by `HttpServerLeanin`) is the public WebSocket server
+component over the H1.1 `serveH1CarrierGroupPinnedStreamingUpgrade` handover
+(`PinnedStreamingUpgradeHandler`, `PinnedHandover`, `UpgradeChannel`). It reuses the shared pure
+`Http.WebSocket` handshake, frame, message/reassembly and send-queue codecs and adds the pure
+`Http.WebSocket.ServerSession` module (no `IO`, `LeanIn`, or `Std.Async` imports) for the
+server-side session decisions: pending input and masked-client header preflight, reassembly
+handoff, bounds, close state and close-code mapping, server close payload construction and
+outbound queue transitions with close fencing.
+
+`WebSocketConfig` configures one component:
+
+- `subprotocols : Array String := #[]` — the subprotocols the server supports, in server
+  preference order.
+- `requireSubprotocol : Bool := false` — refuse a valid handshake that selects none.
+- `bounds : Http.WebSocket.Message.Bounds := {}` — the reassembled message byte bound
+  (`maxMessageBytes := 1048576`) and fragment-count bound (`maxMessageFragments := 65536`). A
+  frame header announcing more than the message bound, or a fragmented message crossing either
+  bound, is refused from the header before its payload is retained.
+- `maxPendingBytes : Nat := 1048576` — the most unread octets the pending input may hold before
+  the buffer bound refuses.
+- `readChunkBytes : Nat := 65536` — the size of one bounded carrier read.
+- `readControls : LeanIn.Runtime.PinnedRecvControls := {}` — the caller-supplied receive stop arm
+  and relative read deadline passed to `UpgradeChannel.recvWith?` together with `readChunkBytes`.
+- `clock? : Option LeanIn.Runtime.Clock := none` — arms the parked-send and close-wait deadline
+  timers only when supplied together with `readControls.deadline`; `none` arms no parked-send or
+  close-wait timer.
+- `sendQueue : Http.WebSocket.SendQueueConfig := {}` — outbound queue bounds and coalescing:
+  `maxQueuedMessages := 256`, `maxQueuedBytes := 1048576`, `maxBatchMessages := 32`,
+  `maxBatchBytes := 1048576`, `coalesce := true`. One message alone over the queue byte bound is
+  refused as `.messageTooLarge`.
+- `closeReplyOnPeerClose : Bool := true` — answer a peer close with a close echo.
+
+Receive deadlines use the channel's route clock through `UpgradeChannel.recvWith?` with
+`config.readControls`; there is no `UpgradeChannel` route-accessor merge and `Server.lean` is
+unchanged. `config.clock?` governs only the parked-send and close-wait deadline timers and is used
+only when `config.readControls.deadline` is also supplied. When neither `readControls.deadline` nor
+`clock?` is supplied, no deadline bounds the wait: a locally committed close (including the
+graceful close after a normal handler return) waits until the peer's close or clean connection
+end, the stop arm cancels the connection, or a read or transport failure ends it.
+
+The handshake surface validates one request head through RFC 6455
+`Http.WebSocket.Handshake.validateServerRequest`, selecting the server's preference-ordered
+subprotocol and enforcing `requireSubprotocol`: `webSocketHandshake config head` returns
+`Except WebSocketHandshakeRefusal WebSocketHandshake`, where `WebSocketHandshake` carries the
+`acceptValue` and `selectedProtocol : Option String`; `WebSocketHandshakeRefusal` is
+`.malformed ServerHandshakeError` or `.subprotocolRequired`. `webSocketHandshakeResponse` builds
+the HTTP/1.1 101 response with exactly `Upgrade: websocket`, `Connection: Upgrade`,
+`Sec-WebSocket-Accept`, and the selected `Sec-WebSocket-Protocol` when one was selected, in that
+order, returning a typed error rather than a written head when a field value is invalid.
+`webSocketRefusalResponse` builds the deterministic bodyless HTTP/1.1 refusal: 426
+`Upgrade Required` with one `Upgrade: websocket` field for `.malformed .missingUpgrade`,
+`.malformed (.upgradeNotWebsocket _)`, `.malformed .missingConnection`,
+`.malformed (.connectionNotUpgrade _)` and `.subprotocolRequired`; 400 `Bad Request` with no field
+for every other malformed error.
+
+The connection surface delivers `WebSocketEvent` values (`.text`, `.binary`, `.ping`, `.pong`,
+`.close`) and classifies failures and outcomes:
+
+- `WebSocketFailure` — `.protocol String`, `.frame FrameError`, `.messageLimit Nat`,
+  `.fragmentLimit Nat`, `.bufferLimit Nat`, `.cancelled`, `.deadlineExpired`, `.transport String`.
+- `WebSocketSendFailure` — `.closed`, `.cancelled`, `.deadlineExpired`,
+  `.messageTooLarge Nat`, `.protocol String`, `.transport String`.
+- `WebSocketOutcome` — `.closed (info : Option CloseInfo)`, `.peerClosed CloseInfo`,
+  `.protocolError (code : Nat) (failure : WebSocketFailure)`,
+  `.limitExceeded (failure : WebSocketFailure)`, `.cancelled`, `.deadlineExpired`,
+  `.transportFailure String`, `.handlerFailure String`.
+
+Masked client frames are required; unmasked frames, reserved bits and opcodes, non-canonical
+length forms, fragmented or extended-length controls, invalid UTF-8 over the joined text, and
+invalid close codes, reasons or lengths are refused with the server close code the failure maps
+to: 1002 for protocol and frame violations, 1007 for UTF-8 violations, 1009 for bound refusals and
+1011 for internal or handler failures; normal and going-away closes use their close codes. Ping,
+pong and close are handled in wire order: a peer ping is answered automatically with an identical
+pong before the `.ping` event is delivered, a peer close is validated and echoed once (subject to
+`closeReplyOnPeerClose`), a local close is committed once, and no application frame is written
+after the close frame. Accepted application sends drain in acceptance order through one serialized
+writer.
+
+`WebSocketConnection` is an opaque token over one live connection, with no public constructor,
+field or eliminator. Its operations are `next? : Pinned (Except WebSocketFailure WebSocketEvent)`,
+`sendText`, `sendBinary`, `sendPing`, `sendPong`, `close : Option Nat → String → Pinned (Except
+WebSocketSendFailure Unit)`, `outcome? : Pinned (Option WebSocketOutcome)` and
+`isClosed? : Pinned Bool`. `serveWebSocketConnection config channel afterHead handler` is the
+core: `afterHead` seeds the initial pending input, the handler receives the connection token, a
+normal return commits a graceful close after draining accepted sends, and the function always
+returns one `WebSocketOutcome` after cancelling and draining that connection's own reader and
+writer tasks; only that connection ends and the enclosing route keeps serving.
+
+Three route helpers build on the component. `webSocketHandover config request handler` returns
+`Pinned (Except WebSocketHandshakeRefusal (PinnedHandover (UpgradeChannel cap)))`, a typed
+handover for a mixed HTTP/SSE/WebSocket route so the caller can answer a refusal itself.
+`webSocketUpgrade config request handler onOutcome onRefusal` returns
+`Pinned (PinnedHandlerResult (UpgradeChannel cap))`: an accepted request returns `.handover` with
+the exact 101 head, a refused request invokes `onRefusal` and returns `.response` with
+`webSocketRefusalResponse`, and `onOutcome` receives the connection outcome before the
+continuation returns. `webSocketHandler config handler onOutcome onRefusal` is the
+`PinnedStreamingUpgradeHandler` wrapper over the same helper, suitable for
+`serveH1CarrierGroupPinnedStreamingUpgrade` and mixed-path handlers. Existing
+`serveUpgrade`/`serveH1CarrierGroupPinnedStreamingUpgrade` handover and refusal semantics are
+unchanged, and the component and its handlers are not a canonical route-matrix row and change no
+route count. The component adds no server TLS, compression or extension support (RSV bits remain
+refused) and no HTTP/2 extended-CONNECT WebSocket.
+
 ## Context and loop
 
 `ServerContext.create loop executor poolConfig config controls` builds the context `serveH1SinglePinnedBuffered`,
@@ -1166,7 +1273,8 @@ claimed.
 
 Run the build and the package checks from the repository root through the root dev shell. No check
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
-contract, the C2 pinned-upgrade contract, the H1 machine-seam contract, the H1 compatibility
+contract, the C2 pinned-upgrade contract, the WebSocket server component contract, the H1
+machine-seam contract, the H1 compatibility
 fast-path contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1
 shared-group contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the
 H1 single-pinned streaming contract, the H1 fast-path adoption contract, the H1 route fast-path
@@ -1192,8 +1300,12 @@ fallbacks, and the eager/controlled-read path with pre-fired read-control stop),
 non-attested `serveH2CarrierGroupPinnedStreaming` `.mailbox` control
 with `inlineResponsePrefetch := true` keeping the streaming machine and draining to `.end`, and the HTTP/2 caller-owned serve contract drives `serveH2SinglePinnedStreaming`
 on a caller-owned `CarrierLoop` over loopback with a check-owned raw HTTP/2 client and a same-run
-valid control; each exits nonzero after printing its pass or fail summary line; the
-SSE/WebSocket interleaving contract binds one `serveH1CarrierGroupPinnedStreamingUpgrade` listener and drives it the same way;
+valid control; each exits nonzero after printing its pass or fail summary line; the WebSocket
+server component contract's WS2 and WS12 rows are pure and bind no listener, while its WS1 and
+WS3–WS11 rows bind loopback through check-owned clients and drive the public component on
+`serveH1CarrierGroupPinnedStreamingUpgrade`; the SSE/WebSocket interleaving contract binds one
+`serveH1CarrierGroupPinnedStreamingUpgrade` listener per case and drives both the existing
+direct-handover case (WSI1) and the component-backed `/ws/component` case (WSI2) the same way;
 the pure `http-server-leanin-h2-server-core-contract` binds nothing and drives the public pure
 server core; the H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
 non-swept harness clock and the buffered route's response-body source IO-error capture with a
@@ -1298,7 +1410,8 @@ contracts use loopback-only clients and a wrapped non-swept `HarnessClock` for t
 rows; the import-closure check binds no listener and instead resolves every package library and
 check module with `Lean.importModules`. Because it resolves
 every check module, the block below builds every check target before it, including
-`http-server-leanin-h1-machine-contract`, `http-server-leanin-h1-compat-fastpath-contract`,
+`http-server-leanin-websocket-server-contract`, `http-server-leanin-h1-machine-contract`,
+`http-server-leanin-h1-compat-fastpath-contract`,
 `http-server-leanin-h1-shared-fastpath-contract`, `http-server-leanin-h1-shared-loop-contract`,
 `http-server-leanin-h1-shared-group-contract`,
 `http-server-leanin-h1-pinned-buffered-group-contract`,
@@ -1357,6 +1470,8 @@ nix develop "path:$PWD" -c bash -c '
   lake build http-server-leanin-h2-shared-serve-contract &&
   lake build http-server-leanin-h2-caller-owned-serve-contract &&
   lake build http-server-leanin-h2-pinned-raw-op-contract &&
+  lake build http-server-leanin-websocket-server-contract &&
+  lake exe http-server-leanin-websocket-server-contract &&
   lake build http-server-leanin-import-closure-check &&
   lake exe http-server-leanin-import-closure-check'
 ```
@@ -1450,7 +1565,8 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-shared-serve-contract` | Check-owned loopback raw-HTTP/2 contract for `serveH2CarrierGroupPinnedStreamingInline`'s `h2-carrier-group-pinned-streaming-inline` route: with `p = 2` carriers both carriers and workers start and each accepted connection is served on its accepting carrier's owner lane; the server SETTINGS frame carries the configured `H2InlineOptions.serverSettings`, both connections return the constructed fixed 200-byte response, and two streams on one connection serialize their inline handlers in owner-lane order with constant handler entry TIDs within each connection; a pre-response handler failure writes only `RST_STREAM(INTERNAL_ERROR)` for its stream, reports one stream-scoped failure, and leaves a follow-up stream on the same connection served; a pre-fired `readControls.stop?` prevents handler invocation and reports the typed read-stopped connection failure with a default-control part on the same register serving the fixed response; and the runtime-prerequisite row observes the public `Runtime.serveShared` body calling `Conn.servePinned` on an already-served connection refused with the exact typed already-served message and an empty peer wire, beside an ordinary caller-lane `Listener.accept` + `Conn.servePinned` control that records its accepting loop and writes the fixed reply. |
 | `http-server-leanin-h2-caller-owned-serve-contract` | Check-owned loopback contract for `serveH2SinglePinnedStreaming` on a caller-owned `CarrierLoop` with a check-owned raw HTTP/2 client and four rows: `caller-owned-route` serves the fixed 200-byte response with configured SETTINGS, an `.exclusive` announce route, stream-1 response HEADERS/DATA frames and one clean-close connection callback; `refusal-control` pairs `.refused .stoppedLane`, `.nonOwner` and `.unregisteredThread` probes (no announce, no handler invocation) with a same-run valid serve returning `.ok ()` and invoking the handler once; `stop-drain` asserts executor stop during a parked accepted body leaves the route in flight until the gate releases, returns `.error (.failed (.userError LeanIn.Runtime.pinnedClosedMessage))`, writes no response and leaves the failure register empty; `owner-lane` asserts a parked first connection does not block a second connection's exchange and both inline handler entries carry the route-call worker-0 owner-lane TID in started-then-completed order. Its stream-local failure callback rows, blocking-pool shutdown and stage-instrument dump are covered by source inspection and the existing shared-serve/failure contracts rather than this check. |
 | `http-server-leanin-h2-pinned-raw-op-contract` | Check-owned loopback contract for the public `PinnedConn` awaited raw operations and `Runtime.servePinned` with three rows: `pinned-await-exchange` pins `send`/`sendAll`/`sendAsync`/`sendAllAsync` program-order bytes, `recvAsync`/`recvWith?`/`recv?`/`recv` scripted bytes and clean EOF, zero-size/empty async sends as `.ok ()` with no wire bytes beside a one-byte control, owner-lane identity of every awaited op against the route-call lane, and `.ok ()`; `pinned-await-stop-cancel-close-race` pins a fired stop's `.error .cancelled` once beside a valid control, a wrapped non-swept `HarnessClock` deadline's `.ok none` beside a data control, owner executor stop's `.error .closed` once and connection close for a pending `recvAsync`, an explicit live-owner close during a pending `recvAsync` yielding `.error (.io detail)` once with non-empty detail, never `.error .closed`, connection close with no extra bytes and a same-row data-returning read control, operation-context cancellation's `.error .cancelled` once for `recvAsync`/`sendAsync`/`sendAllAsync`, and explicit live-owner close followed by non-empty sends as `.error (.io detail)` with no extra bytes; `serve-pinned-owner-lane-stop-drain` pins unbound-loop and another-thread `.error (.refused .nonOwner)` refusals with no announce/body, a two-connection worker-0 owner-lane run with the second connection served while the first is parked, lossless echo, `.ok ()`, executor-stop `.error (.failed)` closed-await detail with no wire bytes after gate release, and a no-stop `.ok ()` control. |
-| `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
+| `http-server-leanin-websocket-server-contract` | Check-owned contract for the public `HttpServerLeanin.WebSocket` server component: pure handshake acceptance, subprotocol preference and `requireSubprotocol` policy plus malformed refusal mapping and deterministic bodyless 400/426 responses (WS2); pure `Http.WebSocket.ServerSession` masked header preflight, reassembly, close-code mapping, server close payload and outbound queue fencing (WS12); and check-owned loopback rows through the component on `serveH1CarrierGroupPinnedStreamingUpgrade` for accepted 101 and server-preference subprotocol selection (WS1), fragmented and empty messages (WS3), ping/pong (WS4), close handshake (WS5), invalid frames and UTF-8/close validation (WS6), configured bounds (WS7), ordered writes and backpressure (WS8), stop/deadline/teardown (WS9), failure containment (WS10) and concurrent HTTP interleaving (WS11); no measured values asserted. |
+| `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the SSE/REST/WebSocket interleaving assertions: the direct `UpgradeChannel` handover rows (WSI1) and the component-backed `/ws/component` row (WSI2) through the public `HttpServerLeanin.webSocketUpgrade` helper beside gated SSE and ordinary REST on one `serveH1CarrierGroupPinnedStreamingUpgrade` listener. |
 
 The contracts under `check/contracts/` are a nested Lake package; each contract is its own
 executable built and run from that directory, linking the same native libraries as the route

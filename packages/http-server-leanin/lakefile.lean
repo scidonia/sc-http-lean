@@ -161,6 +161,14 @@ lean_exe «http-server-leanin-sse-websocket-interleaving-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The WebSocket server contract: a check-owned loopback peer drives the public WebSocket
+server handshake and frame exchange over a real socket. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-websocket-server-contract» where
+  root := `WebSocketServerContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The shared harness module the HTTP/2 route contracts import: the check-owned loopback raw
 HTTP/2 client and the route/gate helpers. A `lean_exe` compiles only its root module, so the
 contracts' shared module is registered here as a library. It is not a default target. -/
