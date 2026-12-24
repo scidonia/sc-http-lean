@@ -83,7 +83,7 @@ working-tree production state landed as commit
 commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-22T11:01:30Z`),
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
-matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison.
+matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -10505,6 +10505,102 @@ supplement's final bytes: `performance-doc-shape.sh` 455 `PASS` / 0 `FAIL`,
 `agents-inventory.sh` 187 `PASS` / 0 `FAIL`, `route-matrix-shape.sh` 34 `PASS` / 0 `FAIL`,
 and scoped `treefmt --ci` reported 0 changed files; no benchmark executable was rebuilt for
 this documentation-only supplement.
+
+## Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)
+
+This section records a workstation loopback run of the opt-in non-retaining HTTP/1.1
+`.streaming` mode (`StreamOptions.retainBody := false`) beside the default retaining mode
+(`options := {}`) through `TransportLeanin.Client`. The rows are workstation development-loop
+diagnostics, not canonical reference-instance figures; raw `clarge-meta` and `clarge` rows stay
+external and untracked.
+
+Construction: the run used `bench/scripts/run-client-large-body.sh` from the repository root in
+one dev-shell invocation on 2026-12-24T04:21:52Z at git head
+`05a07bc1fcbfb9d7a7f31d989f3ecfc7f0480230` (LeanIn pin `v0.34.0` at commit
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, pinning `none`) on host `guanyin` (Linux `6.18.68`
+x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), with `/proc/loadavg` first field `9.27` before and
+`10.15` after the measured rows. Sizes were 1, 4 and 16 MiB of response body per stream served by
+the loopback peer in 32768-byte chunks; `warmup=1` discard pass and one measured round
+(`--rounds 1 --warmup 1`) were run per `(mode, route, size)` row against a fresh peer. Modes were
+`retain` (`options := {}`, the default retaining `.streaming` path) and `no-retain`
+(`options := { retainBody := false }`). Routes were `standalone` (one worker, one `Standalone`,
+one stream on one HTTP/1.1 connection), `client-n2` (a two-worker `Client` with
+`maxConnections := 1`, one stream pinned on each worker driven concurrently, so two connections
+and two streams, one per worker) and `originpool` (one worker, one `OriginPool` shared by two
+`Client`s with `maxConnections := 1`, two streams run sequentially on the shared entry over one
+connection). Every row completed with `failed=0`, `execution=interpreted` and `chunk_bytes=32768`;
+`body_bytes` and `chunks` are totals across the row's `streams` streams and `per_stream_bytes` is
+the requested body size per stream.
+
+Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-large-body.sh --sizes 1,4,16 --rounds 1 --warmup 1 --out <external raw output directory>/n237-clarge-final
+```
+
+Provenance: script `bench/scripts/run-client-large-body.sh` sha256
+`c0cace933d1d33f3916ffc917149613f921dcf63043f8eff9a3120c4bd7556b4`; driver template
+`bench/scripts/client-large-body-driver.lean` sha256
+`fdd57f2554efa09805c4ae51f17a5e70a074ea3936e58ec2c4014a07183f61c7`; loopback peer
+`bench/scripts/large-body-peer.c` sha256
+`49f594cf7b6263f96e7b9f123d05608b3670847041972afecd4f9851a662d32d`. Raw outputs were 18
+`round1-<mode>-<route>-<sizemib>mib.row` files beside the metadata file. The shape contract
+`bench/contracts/performance-doc-shape.sh` checks this section's structure, commands and
+provenance only and asserts no measured values.
+
+Recorded rows (each cell records the row-local unit and construction):
+
+| mode | route | MiB/stream | streams | body_bytes | chunks | completed | failed | wall_s (s) | mib_per_s | mib_per_s unit and construction | client_cpu_s (s) | cpu_s_per_mib | cpu_s_per_mib unit and construction | rss_before_kib | rss_after_kib | rss_peak_kib | rss (KiB) unit and construction |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | ---: | ---: | --- |
+| retain | standalone | 1 | 1 | 1048576 | 32 | 1 | 0 | 0.024 | 41.388 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.020 | 0.020 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1749324 | 1769900 | 1769904 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | standalone | 1 | 1 | 1048576 | 32 | 1 | 0 | 0.027 | 37.527 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.030 | 0.030 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1749232 | 1765716 | 1765720 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | standalone | 4 | 1 | 4194304 | 128 | 1 | 0 | 0.083 | 48.150 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.090 | 0.023 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1749268 | 1810808 | 1810812 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | standalone | 4 | 1 | 4194304 | 128 | 1 | 0 | 0.087 | 46.220 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.090 | 0.023 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1747288 | 1761720 | 1761724 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | standalone | 16 | 1 | 16777216 | 512 | 1 | 0 | 0.366 | 43.666 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.350 | 0.022 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1749372 | 1938164 | 1938168 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | standalone | 16 | 1 | 16777216 | 512 | 1 | 0 | 0.276 | 58.073 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.270 | 0.017 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1747208 | 1762024 | 1762028 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | client-n2 | 1 | 2 | 2097152 | 64 | 2 | 0 | 0.034 | 58.786 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.060 | 0.030 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1748764 | 1784912 | 1784912 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | client-n2 | 1 | 2 | 2097152 | 64 | 2 | 0 | 0.028 | 71.667 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.050 | 0.025 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1748692 | 1772556 | 1772556 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | client-n2 | 4 | 2 | 8388608 | 256 | 2 | 0 | 0.112 | 71.691 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.210 | 0.026 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1748756 | 1827080 | 1827080 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | client-n2 | 4 | 2 | 8388608 | 256 | 2 | 0 | 0.136 | 59.037 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.270 | 0.034 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1752912 | 1779516 | 1779516 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | client-n2 | 16 | 2 | 33554432 | 1024 | 2 | 0 | 0.504 | 63.504 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.980 | 0.031 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1748680 | 2116160 | 2116160 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | client-n2 | 16 | 2 | 33554432 | 1024 | 2 | 0 | 0.316 | 101.255 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.620 | 0.019 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1750888 | 1777700 | 1777700 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | originpool | 1 | 2 | 2097152 | 64 | 2 | 0 | 0.044 | 45.362 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.040 | 0.020 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1746688 | 1768324 | 1768324 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | originpool | 1 | 2 | 2097152 | 64 | 2 | 0 | 0.048 | 41.984 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.050 | 0.025 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1746676 | 1764220 | 1764220 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | originpool | 4 | 2 | 8388608 | 256 | 2 | 0 | 0.161 | 49.786 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.160 | 0.020 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1750832 | 1805816 | 1811300 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | originpool | 4 | 2 | 8388608 | 256 | 2 | 0 | 0.144 | 55.699 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.150 | 0.019 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1746684 | 1758676 | 1759884 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| retain | originpool | 16 | 2 | 33554432 | 1024 | 2 | 0 | 0.731 | 43.751 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.720 | 0.023 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1744592 | 2040676 | 2040676 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+| no-retain | originpool | 16 | 2 | 33554432 | 1024 | 2 | 0 | 0.567 | 56.421 | MiB/s; body_bytes / (1048576 * wall_s), printed by driver | 0.560 | 0.018 | CPU-s/MiB; client_cpu_s / (body_bytes / 1048576), printed by driver | 1753028 | 1767560 | 1767560 | KiB; VmRSS before, after and VmHWM peak from /proc/self/status |
+
+Throughput: at 16 MiB per stream the non-retaining rows recorded higher throughput than the
+retaining rows in all three routes in this interpreted single-round sample (`standalone`
+58.073 vs 43.666 MiB/s; `client-n2` 101.255 vs 63.504 MiB/s; `originpool` 56.421 vs
+43.751 MiB/s). At 1 and 4 MiB the ordering is mixed across routes and modes, and the rows are
+single-round readings on a loaded host.
+
+RSS: the retaining peak resident delta (`rss_peak_kib - rss_before_kib`) grows with body size
+in every route (`standalone` 20.1 / 60.1 / 184.4 MiB; `client-n2` 35.3 / 76.5 / 358.9 MiB;
+`originpool` 21.1 / 59.1 / 289.1 MiB for 1 / 4 / 16 MiB per stream), while the non-retaining
+peak delta stays roughly flat with body size (`standalone` 16.1 / 14.1 / 14.5 MiB; `client-n2`
+23.3 / 26.0 / 26.2 MiB; `originpool` 17.1 / 12.9 / 14.2 MiB). The non-retaining deltas are not
+zero because the interpreted driver, runtime and decoder still hold transient process memory; the
+retaining deltas include the assembled response body and its repeated append growth.
+
+CPU and copy behavior: process client CPU time at 16 MiB per stream is lower for the
+non-retaining rows in every route (`standalone` 0.270 vs 0.350 s; `client-n2` 0.620 vs 0.980 s;
+`originpool` 0.560 vs 0.720 s), and `cpu_s_per_mib` stays within 0.017-0.034 CPU-s/MiB across
+all 18 rows without a monotonic trend in this single-round sample. The behavior contract pins
+that the non-retaining path never retains or repeatedly appends the body; this benchmark
+observes process-level RSS and CPU only and has no public allocation or copy counter, so copy
+savings are inferred from that pinned no-append path alongside the RSS and throughput trend
+rather than counted directly.
+
+Limits and cadence: these are same-host loopback workstation development-loop diagnostic rows
+with one measured round per cell, an interpreted Lean driver (`execution=interpreted`),
+process-level RSS (`VmRSS`/`VmHWM`) and CPU (`/proc/self/stat` ticks), no allocation or copy
+counter, host load around 9-10 during the run, and no thresholds asserted; they are not
+canonical reference-instance figures and measured values are recorded, never asserted. Re-measure
+this section when the client streaming path, LeanIn pin or benchmark driver/peer changes.
 
 ## Historical benchmark naming
 

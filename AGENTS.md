@@ -307,7 +307,26 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `next?` pulls `.piece` data/trailers for `.duplex`, `.message` for `.subscription`, and
   `.head`/`.data`/`.trailers`/`.end` for `.streaming`; `await` drains the body under
   `options.maxBodyBytes` or the destination/client default and returns the terminal `Response`
-  with its `trailers`. The
+  with its `trailers`. `Http.Session.StreamOptions` gains the additive defaulted
+  `retainBody : Bool := true` field while keeping every existing field, default and derivation, so
+  existing literals and default behavior stay source-compatible; `retainBody` is a
+  `TransportLeanin.Client` facade option and `Http.Session`'s own streaming driver ignores it.
+  With the default `true`, every existing HTTP/1.1 `.streaming` retaining event/await and
+  `.duplex`/`.subscription` behavior is unchanged. With `retainBody := false`, HTTP/1.1
+  `.streaming` is non-retaining: `next?` delivers `.head`, non-empty `.data` pieces in wire order,
+  non-empty `.trailers` and `.end` (empty data pieces and empty trailer arrays omitted) without
+  retaining or appending the body; `await` at any point drains any unread remainder without
+  retaining, counts already-delivered octets cumulatively against `maxBodyBytes`, and returns the
+  terminal `Response` with metadata and trailers and `body := ByteArray.empty`; repeated `await`
+  returns the same cached terminal `Response`. Normal completion returns a reusable HTTP/1.1
+  carrier to its pool, while cancel and deadline deliver typed `.stream (.cancelled)` /
+  `.stream (.deadline)`, a read failure delivers the existing typed transport failure, and an
+  over-bound `next?` or `await` returns typed `.refusal (.bodyTooLarge limit)` and closes the
+  carrier (close-on-abandon); terminal outcomes stay sticky. `retainBody := false` is served only
+  by HTTP/1.1 `.streaming`: HTTP/2 `.streaming` and every non-`.streaming` kind with
+  `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` before stream or pool work,
+  default HTTP/2 `.streaming` is unchanged, and HTTP/2 non-retaining streaming is a follow-up.
+  The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
   nor `Std.Async`. Honest limitations of the HTTP/2 and HTTP/1.1 facade behavior are recorded
@@ -2448,6 +2467,33 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
   ```
 
+- `transport-leanin` client non-retaining streaming contract.
+  `transport-leanin-client-non-retaining-stream-contract` runs from the package directory as its
+  own check executable against a check-owned in-process loopback HTTP/1.1 peer on `127.0.0.1`
+  ephemeral ports, with deterministic gates and no external process, fixture file, C peer, TLS,
+  public network, wall-clock sleep, elapsed-time assertion or private adapter state. It drives
+  the public `TransportLeanin.Client` `Standalone`, `Client` and `OriginPool` `openStream`
+  entries with `kind := .streaming` and `options := { retainBody := false }` beside the default
+  `{}` retaining control. Its seven rows are `nr-default-retaining-control` (default retaining
+  event order, exact 8 MiB body and reuse control), `nr-event-order-no-retention` (event order,
+  exact bytes, metadata/trailers with empty cached `await` body, empty-piece omission and bounded
+  `VmRSS` delta), `nr-await-semantics` (direct, partial-consumption and cached `await`,
+  cancel/deadline/read-failure typed outcomes and carrier close), `nr-max-body-bytes` (exact-bound
+  delivery, sticky and cumulative refusal with close, under-limit completion with reuse),
+  `nr-reuse-close-on-abandon` (completion reuse and fresh carrier after cancel, deadline,
+  over-bound refusal and read failure), `nr-multiworker-client-originpool` (two-worker shared
+  `OriginPool` per-worker connection reuse and close) and `nr-refusals` (typed
+  `.refusal (.unsupportedKind …)` for HTTP/2 `.streaming` and non-`.streaming` kinds with
+  `retainBody := false`, with 0 accepts and 0 request bytes). Each row prints `PASS <id>` or
+  `FAIL <id>: detail` and the executable exits nonzero on any FAIL.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-client-non-retaining-stream-contract &&
+    lake exe transport-leanin-client-non-retaining-stream-contract'
+  ```
+
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
   unreachable from outside the package — `Connection`, `Stream`, `Takeover`, `Exchange`, and the
   outbound dispatcher's `Session`, `StreamHandle`, `DuplexHandle`, and `SubscriptionHandle` —
@@ -3098,6 +3144,23 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+  ```
+
+- Large-body client streaming benchmark: asserts `bench/scripts/run-client-large-body.sh` runs
+  from the repository root inside one dev-shell invocation, compiles the loopback peer
+  `bench/scripts/large-body-peer.c` into a temporary directory, copies the driver template
+  `bench/scripts/client-large-body-driver.lean` into the package build tree, starts one fresh
+  `127.0.0.1` peer per `(mode, route, size)` row, runs `--warmup` discard passes and one measured
+  pass, and keeps raw per-run files under `--out`; it prints the fixed-order `clarge-meta` lines
+  and one `clarge` row per row with throughput (`wall_s`, `mib_per_s`), process CPU
+  (`client_cpu_s`, `cpu_s_per_mib`) and RSS (`rss_before_kib`, `rss_after_kib`, `rss_peak_kib`)
+  fields, asserting output shape only and never measured values. The recorded workstation run,
+  construction, commands, provenance and limits are in `docs/PERFORMANCE.md` under **Recorded
+  non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**. This is an advisory,
+  non-gating benchmark entry consistent with the benchmark surface statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-large-body.sh --sizes 1,4,16 --rounds 1 --warmup 1
   ```
 
 - Anchor workload contract: asserts the `anchor-workloads.sh` contract exercises the

@@ -17,15 +17,22 @@
   An HTTP/1.1 `.streaming` handle acquires an `H1Pool` lease and runs
   `Connection.start ... .keepAlive` on the owner lane, then delivers `next?` as the response
   head before any body piece, DATA pieces in wire order (empty pieces omitted), non-empty
-  trailers and end; `await` drains the remaining pieces and returns the terminal `Response`
-  with its trailers. HTTP/1.1 `.streaming` is request-body write-first: the rendered request
-  head and the whole request body or `bodySource` are written before the response head is
-  read, so HTTP/1.1 does not interleave request-body streaming with response streaming.
-  HTTP/1.1 `.duplex` remains refused typed `.refusal (.unsupportedKind .duplex)` before any
-  pool work. A `.streaming` exchange that completes normally returns its carrier to the H1
-  pool when `Connection.reusable?` allows it, so the connection can serve the next request;
-  cancellation, deadline, abandon or a read failure closes the carrier and removes it from the
-  pool instead.
+  trailers and end; with the default `StreamOptions.retainBody := true`, `await` drains the
+  remaining pieces and returns the terminal `Response` with its trailers. With
+  `retainBody := false`, HTTP/1.1 `.streaming` is non-retaining: `next?` delivers the same
+  head, non-empty data pieces, non-empty trailers and end order without retaining or appending
+  the body, and `await` drains any unread pieces without retaining, counts delivered octets
+  cumulatively for `maxBodyBytes`, and returns the terminal `Response` with metadata and
+  trailers and an empty body (cached on repeated `await`). Non-`.streaming` kinds and HTTP/2
+  `.streaming` with `retainBody := false` refuse typed as `.refusal (.unsupportedKind …)`;
+  HTTP/2 non-retaining streaming is not served here. HTTP/1.1 `.streaming` is request-body
+  write-first: the rendered request head and the whole request body or `bodySource` are
+  written before the response head is read, so HTTP/1.1 does not interleave request-body
+  streaming with response streaming. HTTP/1.1 `.duplex` remains refused typed
+  `.refusal (.unsupportedKind .duplex)` before any pool work. A `.streaming` exchange that
+  completes normally returns its carrier to the H1 pool when `Connection.reusable?` allows
+  it, so the connection can serve the next request; cancellation, deadline, over-bound
+  refusal, abandon or a read failure closes the carrier and removes it from the pool instead.
 -/
 import Http.Session
 import Http.Session.Transport

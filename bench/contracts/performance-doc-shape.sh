@@ -130,6 +130,13 @@
 # fixture benchmark bullet with driver and shape commands, four cells, fixed
 # counts, output-shape-only/no-measured-values wording, no reference rows
 # recorded here, and no library proxy route/policy/config.
+# It also carries the Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)
+# section ordered after the default-profile supplement and before Historical benchmark naming,
+# with its opening pointer sentence, construction (sizes, routes, modes, chunks, warmup,
+# host/toolchain/load), exact command, script/driver/peer sha256 provenance, 18-row table with
+# row-local unit and construction cells, throughput/RSS/CPU observations, limits and cadence,
+# section-scoped process-vocabulary/local-path/escape guards, and clean/dirty self-controls; it
+# asserts no measured values.
 # Run from the repository root.
 set -u
 
@@ -13242,6 +13249,226 @@ v027_supp_table_check default '| Arm | workers/runtime | req/s median (min-max) 
 v027_supp_table_check scaling '| Protocol | Arm | workers | req/s median (min-max) | p50 | p99 | max |' 9
 if [ "$v027_supp_ok" -eq 1 ]; then
   printf 'PASS tables-v027-supp: default-profile 20 rows and focused streaming-scaling 8 rows present with headers\n'
+fi
+
+# --- Recorded non-retaining H1 client streaming benchmark section ---
+nr_h='## Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)'
+nr_table_header='| mode | route | MiB/stream | streams | body_bytes | chunks | completed | failed | wall_s (s) | mib_per_s | mib_per_s unit and construction | client_cpu_s (s) | cpu_s_per_mib | cpu_s_per_mib unit and construction | rss_before_kib | rss_after_kib | rss_peak_kib | rss (KiB) unit and construction |'
+nr_section() {
+  awk -v h="$nr_h" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+nr_section_flat() {
+  nr_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+nr_line_of() {
+  awk -v h="$1" '$0 == h {print NR; exit}' "$2"
+}
+nr_required_facts() {
+  cat <<'NR_FACTS'
+construction-standalone@@@`standalone` (one worker, one `Standalone`, one stream on one HTTP/1.1 connection)
+construction-client-n2@@@`client-n2` (a two-worker `Client` with `maxConnections := 1`, one stream pinned on each worker driven concurrently
+construction-originpool@@@`originpool` (one worker, one `OriginPool` shared by two `Client`s with `maxConnections := 1`, two streams run sequentially on the shared entry over one connection)
+sizes@@@Sizes were 1, 4 and 16 MiB of response body per stream served by the loopback peer in 32768-byte chunks
+warmup@@@`warmup=1` discard pass and one measured round
+modes@@@`retain` (`options := {}`, the default retaining `.streaming` path) and `no-retain` (`options := { retainBody := false }`)
+host@@@host `guanyin`
+kernel@@@Linux `6.18.68` x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0`
+lean-commit@@@Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+leanin-pin@@@LeanIn pin `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, pinning `none`
+load@@@`/proc/loadavg` first field `9.27` before and `10.15` after
+git-head@@@at git head `05a07bc1fcbfb9d7a7f31d989f3ecfc7f0480230`
+timestamp@@@2026-12-24T04:21:52Z
+command@@@nix develop "path:$PWD" -c bash bench/scripts/run-client-large-body.sh --sizes 1,4,16 --rounds 1 --warmup 1 --out <external raw output directory>/n237-clarge-final
+script-provenance@@@script `bench/scripts/run-client-large-body.sh` sha256 `c0cace933d1d33f3916ffc917149613f921dcf63043f8eff9a3120c4bd7556b4`
+driver-provenance@@@driver template `bench/scripts/client-large-body-driver.lean` sha256 `fdd57f2554efa09805c4ae51f17a5e70a074ea3936e58ec2c4014a07183f61c7`
+peer-provenance@@@loopback peer `bench/scripts/large-body-peer.c` sha256 `49f594cf7b6263f96e7b9f123d05608b3670847041972afecd4f9851a662d32d`
+raw-external@@@raw `clarge-meta` and `clarge` rows stay external and untracked
+no-measured-assertion@@@checks this section's structure, commands and provenance only and asserts no measured values
+throughput@@@Throughput: at 16 MiB per stream the non-retaining rows recorded higher throughput
+rss-observation@@@RSS: the retaining peak resident delta
+cpu-observation@@@CPU and copy behavior: process client CPU time at 16 MiB per stream
+no-allocation-counter@@@no public allocation or copy counter
+limits@@@process-level RSS (`VmRSS`/`VmHWM`) and CPU (`/proc/self/stat` ticks), no allocation or copy
+non-canonical@@@not canonical reference-instance figures
+cadence@@@Re-measure this section when the client streaming path, LeanIn pin or benchmark driver/peer changes.
+NR_FACTS
+}
+nr_check_heading() {
+  local path="$1" count line supp_line hist_line
+  count="$(grep -cxF -- "$nr_h" "$path" || true)"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-nr: benchmark section heading appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  line="$(nr_line_of "$nr_h" "$path")"
+  supp_line="$(nr_line_of "$v027_supp" "$path")"
+  hist_line="$(nr_line_of "$v027_hist" "$path")"
+  if [ -z "$line" ] || [ -z "$supp_line" ] || [ -z "$hist_line" ] ||
+    [ "$line" -le "$supp_line" ] || [ "$line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-nr: benchmark section not ordered after the default-profile supplement and before Historical benchmark naming\n' >&2
+    return 1
+  fi
+  return 0
+}
+nr_check_opening() {
+  local path="$1" flat
+  flat="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ $flat != *'**Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**'* ]]; then
+    printf 'FAIL opening-nr: opening pointer to non-retaining benchmark section missing\n' >&2
+    return 1
+  fi
+  return 0
+}
+nr_check_facts() {
+  local path="$1" flat line needle label bad=0
+  flat="$(nr_section_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-nr: benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL facts-nr: missing %s (%s)\n' "$label" "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(nr_required_facts)"
+  return "$bad"
+}
+nr_check_table() {
+  local path="$1" counts data missing
+  if ! grep -qxF -- "$nr_table_header" "$path"; then
+    printf 'FAIL tables-nr: raw table header missing or altered\n' >&2
+    return 1
+  fi
+  counts="$(awk -v hdr="$nr_table_header" '
+    $0 == hdr {on=1; next}
+    on && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)+[[:space:]]*\|$/) next
+      data++
+      if ($0 !~ /MiB\/s; body_bytes \/ \(1048576 \* wall_s\)/ ||
+          $0 !~ /CPU-s\/MiB; client_cpu_s \/ \(body_bytes \/ 1048576\)/ ||
+          $0 !~ /KiB; VmRSS before, after and VmHWM peak from \/proc\/self\/status/) missing++
+      next
+    }
+    on {exit}
+    END {print data+0 " " missing+0}' "$path")"
+  data="${counts%% *}"
+  missing="${counts#* }"
+  if [ "$data" -ne 18 ]; then
+    printf 'FAIL tables-nr: raw table has %s data rows, expected 18\n' "$data" >&2
+    return 1
+  fi
+  if [ "$missing" -ne 0 ]; then
+    printf 'FAIL tables-nr: %s data rows lack a row-local unit/construction cell\n' "$missing" >&2
+    return 1
+  fi
+  return 0
+}
+nr_guard_process_vocab() {
+  nr_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+nr_guard_local_path() {
+  nr_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+nr_guard_escape() {
+  nr_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+nr_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(nr_section "$path")" ]; then
+    printf 'FAIL guards-nr: benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  if nr_guard_process_vocab "$path"; then
+    printf 'FAIL guards-nr: process or plan vocabulary in benchmark section\n' >&2
+    bad=1
+  fi
+  if nr_guard_local_path "$path"; then
+    printf 'FAIL guards-nr: machine-local, scratch, or /tmp path in benchmark section\n' >&2
+    bad=1
+  fi
+  if nr_guard_escape "$path"; then
+    printf 'FAIL guards-nr: escape artifact in benchmark section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+nr_tmp="$(mktemp -d)"
+nr_control_fail=0
+nr_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-nr: %s detector result unexpected\n' "$name" >&2
+    nr_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-nr: %s\n' "$name"
+}
+nr_clean="$nr_tmp/clean.md"
+cp -- "$doc" "$nr_clean"
+if grep -qF -- "$nr_h" "$nr_clean"; then
+  nr_control_check clean-heading nr_check_heading "$nr_clean" "$nr_clean" clean-pass
+  nr_control_check clean-opening nr_check_opening "$nr_clean" "$nr_clean" clean-pass
+  nr_control_check clean-facts nr_check_facts "$nr_clean" "$nr_clean" clean-pass
+  nr_control_check clean-table nr_check_table "$nr_clean" "$nr_clean" clean-pass
+  nr_control_check clean-guards nr_check_guards "$nr_clean" "$nr_clean" clean-pass
+  awk -v h="$nr_h" '$0 == h {next} {print}' "$nr_clean" >"$nr_tmp/dirty-missing-heading.md"
+  nr_control_check missing-heading nr_check_heading "$nr_tmp/dirty-missing-heading.md" "$nr_clean" dirty-fail
+  nv_remove_literal '**Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**' "$nr_clean" "$nr_tmp/dirty-opening.md"
+  nr_control_check missing-opening nr_check_opening "$nr_tmp/dirty-opening.md" "$nr_clean" dirty-fail
+  nv_remove_literal '05a07bc1fcbfb9d7a7f31d989f3ecfc7f0480230' "$nr_clean" "$nr_tmp/dirty-fact.md"
+  nr_control_check missing-fact nr_check_facts "$nr_tmp/dirty-fact.md" "$nr_clean" dirty-fail
+  awk -v hdr="$nr_table_header" '
+    $0 == hdr { print; if ((getline sep) > 0) print sep; if ((getline row) > 0) next; next }
+    { print }
+  ' "$nr_clean" >"$nr_tmp/dirty-table-row.md"
+  nr_control_check missing-table-row nr_check_table "$nr_tmp/dirty-table-row.md" "$nr_clean" dirty-fail
+  nv_remove_literal 'MiB/s; body_bytes' "$nr_clean" "$nr_tmp/dirty-table-construction.md"
+  nr_control_check missing-row-construction nr_check_table "$nr_tmp/dirty-table-construction.md" "$nr_clean" dirty-fail
+  awk -v h="$nr_h" '$0 == h {print; print "synthetic planner note"; next} {print}' "$nr_clean" >"$nr_tmp/dirty-vocab.md"
+  nr_control_check section-vocab nr_check_guards "$nr_tmp/dirty-vocab.md" "$nr_clean" dirty-fail
+  awk -v h="$nr_h" '$0 == h {print; print "synthetic /tmp/example"; next} {print}' "$nr_clean" >"$nr_tmp/dirty-path.md"
+  nr_control_check section-local-path nr_check_guards "$nr_tmp/dirty-path.md" "$nr_clean" dirty-fail
+  awk -v h="$nr_h" -v e='\\u2014' '$0 == h {print; print e; next} {print}' "$nr_clean" >"$nr_tmp/dirty-escape.md"
+  nr_control_check section-escape nr_check_guards "$nr_tmp/dirty-escape.md" "$nr_clean" dirty-fail
+fi
+if [ "$nr_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-nr: benchmark section detector controls failed\n' >&2
+  fail=1
+fi
+rm -rf -- "$nr_tmp"
+
+group_fail=0
+if ! nr_check_heading "$doc"; then
+  fail=1
+  group_fail=1
+fi
+if ! nr_check_opening "$doc"; then
+  fail=1
+  group_fail=1
+fi
+if ! nr_check_facts "$doc"; then
+  fail=1
+  group_fail=1
+fi
+if ! nr_check_table "$doc"; then
+  fail=1
+  group_fail=1
+fi
+if ! nr_check_guards "$doc"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS section-nr: non-retaining benchmark heading, opening pointer, construction/host/command/provenance/limits/cadence facts, 18-row table with row-local unit/construction cells, and section guards present\n'
 fi
 
 exit "$fail"

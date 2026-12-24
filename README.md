@@ -1069,8 +1069,14 @@ or scheme returns a typed refusal before carrier work. To drive the unified sess
 construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?` (for example
 `TransportLeanin.H2.Outbound.sessionTransport` or `Http.Session.Pool.toTransport`), optionally set
 `Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
-`openSubscription`; `StreamOptions` selects redirect following, a finite `maxBodyBytes` bound and
-an `OwnerGuard`, and the returned handles report typed `StreamPolicyFailure` values. To serve,
+`openSubscription`; `StreamOptions` selects redirect following, a finite `maxBodyBytes` bound, an
+`OwnerGuard` and the additive `retainBody` option (default `true`, preserving the existing
+retaining `.streaming` behavior; `false` selects the `TransportLeanin.Client` HTTP/1.1
+`.streaming` non-retaining mode, where `next?` delivers `.head`, non-empty `.data` pieces,
+non-empty `.trailers` and `.end` without retaining the body and `await` drains unread pieces and
+returns metadata/trailers with an empty body, while non-`.streaming` kinds and HTTP/2 refuse
+typed `.refusal (.unsupportedKind …)`), and the returned handles report typed
+`StreamPolicyFailure` values. To serve,
 `import HttpServerLeanin`: call
 `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedDispatch` or `serveH1CarrierGroupPinnedDispatchWithReport` with
 the executor, your own handler context, the carrier count and the address (plus a

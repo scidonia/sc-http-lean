@@ -254,6 +254,28 @@ entries keyed by `PoolKey`.
 and the `ToString Error` instance render one line naming the class and detail; a prose detail
 never stands in for a class.
 
+`Http.Session.StreamOptions` carries the defaulted per-call controls `followRedirects := true`,
+`maxBodyBytes := none`, `ownerGuard := .shared` and the additive `retainBody := true`; the
+existing fields, defaults and derivations are unchanged. `retainBody` is a
+`TransportLeanin.Client` facade option, and `Http.Session`'s own streaming driver ignores it.
+With the default `true`, HTTP/1.1 `.streaming` keeps today's retaining behavior: `next?`
+delivers `.head`, non-empty `.data` pieces in wire order, non-empty `.trailers` and `.end`, and
+`await` returns the assembled body. With `retainBody := false`, HTTP/1.1 `.streaming` is
+non-retaining: the same event order omits empty data pieces and empty trailer arrays and never
+retains or appends the body, and `await` at any point drains any unread remainder without
+retaining, counts all delivered octets cumulatively against `maxBodyBytes`, and returns the
+terminal `Response` with metadata and trailers and `body := ByteArray.empty`; repeated `await`
+returns the same cached terminal `Response`. Cancel and deadline deliver typed
+`.stream (.cancelled)` or `.stream (.deadline)`, a read failure delivers the existing typed
+transport failure, and an over-bound `next?` or `await` returns typed
+`.refusal (.bodyTooLarge limit)` and closes the carrier; terminal outcomes stay sticky for
+later calls. Normal completion returns a reusable HTTP/1.1 carrier to its pool, while cancel,
+deadline, read failure and over-bound refusal close it and remove it from the pool
+(close-on-abandon). `retainBody := false` is served only by HTTP/1.1 `.streaming`: HTTP/2
+`.streaming` and every non-`.streaming` kind with `retainBody := false` refuse typed
+`.refusal (.unsupportedKind …)` before any stream or pool work, default HTTP/2 `.streaming`
+is unchanged, and HTTP/2 non-retaining streaming remains a roadmap follow-up.
+
 ### Client
 
 `Client` is opaque with no public constructor, field or eliminator. `Client.new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) (controls : IO TransportLeanin.Controls) : IO (Except Error Client)` validates that a configured shared pool belongs to the same executor
@@ -355,18 +377,23 @@ failure, cancel or deadline closes it, and HTTP/2 publishes the early response h
 `Http.H2.Multiplexer.stepObserved` through `H2Connection.nextEvent`. Pooled `Client`
 (`Config.pool`) uses the same path, and the generic `Http.Session.Pool` `openStreamRaw`
 `.streaming` route serves the same event order over a carrier's `exchangeStream` with reuse and
-close-on-abandon.
+close-on-abandon. With the default `retainBody := true`, `await` returns the assembled body;
+with `retainBody := false`, `await` drains unread pieces without retaining and returns the
+terminal metadata and trailers with an empty body (see Configuration and errors).
 
 ### Verification and benchmark
 
 The facade's behavior is covered by `transport-leanin-client-facade-contract`, the HTTP/2 duplex
 receive-cancellation contract `transport-leanin-client-h2-duplex-receive-contract`
 (`check/ClientH2DuplexReceiveContract.lean`), the independent
-no-`lake_exe` verification suite `check/ClientVerificationContract.lean` and the client streaming
-contract `check/ClientStreamingContract.lean` (with the pure streaming vocabulary contract
-`tests/client/StreamContract.lean` at the repository root); the client
-facade benchmark is `bench/contracts/client-facade-bench.sh`. All are described under
-Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`. Paired client
+no-`lake_exe` verification suite `check/ClientVerificationContract.lean`, the client streaming
+contract `check/ClientStreamingContract.lean` and the non-retaining HTTP/1.1 streaming contract
+`transport-leanin-client-non-retaining-stream-contract`
+(`check/ClientNonRetainingStreamContract.lean`); the client
+facade benchmark is `bench/contracts/client-facade-bench.sh`, and the large-body non-retaining
+benchmark is `bench/scripts/run-client-large-body.sh`. All are described under
+Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`; the large-body run
+is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**. Paired client
 runtime profile/timing rows, per-request counts and remaining LeanIn #302 asks are recorded in
 `check/ClientRuntimeOverheadEvidence.md`. The C1/C2/C3 client work and paired overhead rows are
 recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v0.30.0)**, and
@@ -919,6 +946,21 @@ scaling and cluster anchors (LeanIn v0.26.1)**, with the shape contract
 client scaling rows are recorded under **Final v0.26.0 workstation development-loop verification
 (LeanIn v0.26.1)**; canonical reference-instance rows remain pending.
 
+The large-body client streaming benchmark `bench/scripts/run-client-large-body.sh` (driver
+template `bench/scripts/client-large-body-driver.lean`, loopback peer
+`bench/scripts/large-body-peer.c`) compares default retaining (`--modes retain`, `options := {}`)
+and non-retaining (`--modes no-retain`, `options := { retainBody := false }`) HTTP/1.1
+`.streaming` over `standalone`, `client-n2` and `originpool` routes across body sizes 1, 4 and
+16 MiB per stream with 32768-byte peer chunks, one fresh loopback peer per row, `--warmup`
+discard passes and one measured pass, recording `clarge-meta` and `clarge` rows with throughput,
+process CPU and RSS fields. It prints one keyed row per `(mode, route, size)` and asserts no
+measured value. Its recorded workstation run is in `docs/PERFORMANCE.md` under **Recorded
+non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-large-body.sh --sizes 1,4,16 --rounds 1 --warmup 1
+```
+
 The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
 repository full gate is unchanged:
 
@@ -999,6 +1041,32 @@ reuse/close-on-abandon and missing-`exchangeStream` refusal plus pooled HTTP/1.1
 delayed-token SSE complete/cancel/deadline and pooled reuse rows for HTTP/1.1 and HTTP/2. Its
 focused command is in `AGENTS.md`; the repository-root pure streaming vocabulary and early-head
 contract is `tests/client/StreamContract.lean` (SS1-SS3).
+
+The non-retaining HTTP/1.1 streaming contract is
+`transport-leanin-client-non-retaining-stream-contract`
+(`check/ClientNonRetainingStreamContract.lean`, root module `ClientNonRetainingStreamContract`,
+`srcDir := "check"`). It runs from the package directory as its own check executable against a
+check-owned in-process loopback HTTP/1.1 peer on `127.0.0.1` ephemeral ports, with
+deterministic gates and no external process, fixture file, C peer, TLS, public network,
+wall-clock sleep, elapsed-time assertion or private adapter state. Its seven rows are
+`nr-default-retaining-control` (default `{}` retaining control over an 8 MiB body),
+`nr-event-order-no-retention` (`retainBody := false` event order, exact bytes,
+metadata/trailers with empty cached `await` body, and bounded `VmRSS` delta),
+`nr-await-semantics` (direct and partial-consumption drains, cached repeated `await`,
+cancel/deadline/read-failure typed outcomes and carrier close), `nr-max-body-bytes` (cumulative
+bound refusal, sticky refusal and under-limit completion), `nr-reuse-close-on-abandon`
+(completion reuse and fresh carrier after cancel, deadline, over-bound refusal and read
+failure), `nr-multiworker-client-originpool` (two-worker shared `OriginPool` per-worker reuse)
+and `nr-refusals` (typed `.refusal (.unsupportedKind …)` for HTTP/2 `.streaming` and
+non-`.streaming` kinds with `retainBody := false`, with no accepts or request bytes). Each row
+prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-client-non-retaining-stream-contract &&
+  lake exe transport-leanin-client-non-retaining-stream-contract'
+```
 
 The client HTTP/2 duplex receive-cancellation contract is
 `transport-leanin-client-h2-duplex-receive-contract`
