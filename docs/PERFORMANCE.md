@@ -10679,10 +10679,17 @@ with one measured round per arm, an interpreted Lean driver (`execution=interpre
 generated loopback certificates, host load around 11 during the run, and no thresholds asserted;
 they are not a reference-instance baseline and measured values are recorded, never asserted. The
 benchmark covers only the bodyless GET workload through the pooled/multiplexed `Client` route.
-The supported TLS route and its limits are: verified TLS HTTP/2 is opt-in under explicit `.http2`
-on the pooled/multiplexed `TransportLeanin.Client`, `Standalone` and `OriginPool` routes;
-`.negotiate` over HTTPS stays HTTP/1.1 TLS with ALPN `["http/1.1"]`; explicit `.http2` over HTTPS
-offers ALPN `["h2"]` with no silent HTTP/1.1 fallback; the one-shot
+The supported TLS route and its limits are: the pooled/multiplexed `TransportLeanin.Client`,
+`Standalone` and `OriginPool` routes select verified TLS HTTP/2 under explicit `.http2` and under
+HTTPS `.negotiate`; explicit `.http2` over HTTPS offers ALPN `["h2"]` with no silent HTTP/1.1
+fallback (an absent selection is refused as `unsupportedAlpn "none"`), while HTTPS `.negotiate`
+performs one verified TLS handshake offering ALPN
+`["h2", "http/1.1"]` and selects one HTTP/2 connection actor for `h2` or the bounded HTTP/1.1 TLS
+pool seeded with that connection for `http/1.1` or no ALPN (later pool connections offer ALPN
+`["http/1.1"]` only), caching the choice per `(worker, origin, PoolKey)` with single-flight
+first negotiation, no probe or second handshake, no post-selection protocol fallback (an H2
+replacement offers ALPN `["h2"]` only) and a failed first negotiation not cached; explicit
+`.http1` keeps the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; the one-shot
 `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `TransportLeanin.H2.Carrier`,
 `H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; HTTP/2
 non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming`
@@ -10690,6 +10697,92 @@ route (`retainBody := false`) with its benchmark recorded under **Recorded non-r
 client streaming benchmark (LeanIn v0.34.0)**; and `postHandshakeAuth` remains unmapped.
 Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the benchmark
 peer/driver changes.
+
+## Recorded adaptive ALPN HTTPS client benchmark (LeanIn v0.34.0)
+
+This section records a workstation loopback run of the adaptive `.negotiate` HTTPS route through
+the public `TransportLeanin.Client`: one verified TLS handshake offers ALPN `["h2", "http/1.1"]`
+and the loopback peer selects `h2` or `http/1.1` according to its mode, so the adaptive H2-selected
+rows and adaptive H1-selected rows run the same bodyless GET workload and concurrency with the
+same driver and peer. The rows are workstation development-loop diagnostics, not canonical
+reference-instance figures; raw `tlsmeta` and `tlsbench` rows stay external and untracked.
+
+Construction: the run used `bench/scripts/run-client-adaptive-alpn-bench.sh` with
+`bench/scripts/client-adaptive-alpn-driver.lean` and the unchanged loopback peer
+`bench/scripts/tls-client-peer.c` from the repository root in one dev-shell invocation on
+2026-12-24T18:57:09Z with the implementation source state at git head
+`1c363174e7694d98b6b7dabdd218147fd17aa76f` (LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`) on host
+`guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean
+`4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), with `/proc/loadavg` first field
+`10.08` before and `9.98` after the measured rows. The loopback CA and `DNS:localhost` leaf
+certificate were generated at run time with `openssl` in a temporary directory outside the
+repository (no certificate is written into the repository); requests used
+`https://localhost:<port>` with that CA trusted through `caFile` and the peer bound
+`127.0.0.1:<port>`. The peer `bench/scripts/tls-client-peer.c` selects ALPN `h2` from the offered
+list in `h2` mode and answers each HTTP/2 HEADERS with a bodyless 200 response, or selects ALPN
+`http/1.1` in `http1` mode and answers keep-alive requests with `HTTP/1.1 200 OK`. Each arm ran
+one worker, one `Client`, one shared owner worker lane, protocol `.negotiate`,
+`maxConnections := concurrency`, bodyless GET `/bench` requests, `warmup=1` discard pass and one
+measured round (`--requests 1000 --rounds 1 --warmup 1`) against a fresh peer:
+`adaptive-h2-tls-c1` and `adaptive-h2-tls-c8` use the peer `h2` mode at concurrency 1 and 8 and
+the driver expects response version major 2, while `adaptive-h1-tls-c1` and `adaptive-h1-tls-c8`
+use the peer `http1` mode at concurrency 1 and 8 and the driver expects response version major 1.
+Every row completed with `failed=0` and `execution=interpreted`; `connections` is the
+peer-observed accept count during the measured pass, and `p50_us`/`p99_us` are nearest-rank
+percentiles over per-request durations from just before `Client.run` until it returned.
+
+Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-adaptive-alpn-bench.sh --requests 1000 --rounds 1 --warmup 1 --out <external raw output directory>/adaptive-alpn-final
+```
+
+Provenance: script `bench/scripts/run-client-adaptive-alpn-bench.sh` sha256
+`f22bbef8262caf1390dafa546ede01166ed2d74a3f0fd574314973d5221f8172`; driver template
+`bench/scripts/client-adaptive-alpn-driver.lean` sha256
+`3046b09f66b6c5f0f05bfc86014876753dfbeda10570948fa91af212c4b39387`; loopback peer
+`bench/scripts/tls-client-peer.c` sha256
+`734f13a8a2852f54c1d6f44269340a4961dcc4f7c907a9b463625abe70e8af83` (unchanged from the explicit
+HTTPS/TLS benchmark section). The cited git head names the implementation source state the rows
+exercise; the harness script, driver template and loopback peer are the bytes under
+`bench/scripts` identified by the sha256 values above. Raw outputs were one
+`round1-<arm>.{row,err,peer.out,peer.err}` file set per arm beside the metadata file. The shape
+contract `bench/contracts/performance-doc-shape.sh` checks this section's structure, commands and
+provenance only and asserts no measured values.
+
+Recorded rows (each cell records the row-local unit and construction):
+
+| arm | route | protocol | workload | concurrency | workers | connections | requests | completed | failed | wall_s (s) | req_per_s | req/s unit and construction | p50_us (us) | p99_us (us) | latency unit and construction | client_cpu_s (s) | execution |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | --- |
+| adaptive-h2-tls-c1 | adaptive-h2-tls | negotiate | bodyless | 1 | 1 | 1 | 1000 | 1000 | 0 | 1.144 | 874.315 | req/s; completed / wall_s, printed by driver | 1111.176 | 1227.428 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 1.130 | interpreted |
+| adaptive-h2-tls-c8 | adaptive-h2-tls | negotiate | bodyless | 8 | 1 | 1 | 1000 | 1000 | 0 | 1.092 | 915.640 | req/s; completed / wall_s, printed by driver | 8453.809 | 11904.622 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 1.090 | interpreted |
+| adaptive-h1-tls-c1 | adaptive-h1-tls | negotiate | bodyless | 1 | 1 | 1 | 1000 | 1000 | 0 | 0.510 | 1960.397 | req/s; completed / wall_s, printed by driver | 482.018 | 579.654 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 0.510 | interpreted |
+| adaptive-h1-tls-c8 | adaptive-h1-tls | negotiate | bodyless | 8 | 1 | 8 | 1000 | 1000 | 0 | 0.507 | 1971.939 | req/s; completed / wall_s, printed by driver | 3349.428 | 5527.657 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 0.500 | interpreted |
+
+Throughput and connections: in this single-round interpreted sample the adaptive H2-selected rows
+did not record higher throughput than the adaptive H1-selected rows at either concurrency
+(`adaptive-h2-tls-c1` 874.315 vs `adaptive-h1-tls-c1` 1960.397 req/s; `adaptive-h2-tls-c8`
+915.640 vs `adaptive-h1-tls-c8` 1971.939 req/s). The H2-selected rows carried all requests over
+one TLS connection in both arms (`connections=1`), while `adaptive-h1-tls-c8` opened eight TLS
+connections (`connections=8`) for eight concurrent streams. Per-request `p50_us` is higher in the
+H2-selected concurrency-8 row (`adaptive-h2-tls-c8` 8453.809 us beside a 1.092 s wall for 1000
+requests) because eight concurrent pinned tasks share one owner lane; the reported per-request
+duration includes waiting for that lane, not only the wire exchange. The measured pass opens
+fresh connection(s), so the first request of each arm includes the TLS handshake; with 1000
+requests that cost is visible in `p99_us` at concurrency 1 rather than in the median.
+
+Limits and cadence: these are same-host loopback workstation development-loop diagnostic rows
+with one measured round per arm, an interpreted Lean driver (`execution=interpreted`), run-time
+generated loopback certificates, host load around 10 during the run, and no thresholds asserted;
+they are not a reference-instance baseline and measured values are recorded, never asserted. The
+benchmark covers only the bodyless GET workload through the pooled/multiplexed `Client`
+`.negotiate` route, and its two peer modes exercise ALPN selection of `h2` and `http/1.1` from the
+single offered list; it does not measure no-ALPN selection, certificate/hostname refusal, unoffered
+ALPN refusal, post-selection no-fallback behavior, explicit `.http1`/`.http2` routes, one-shot
+`openStream`/`openExchange`, streaming bodies or server workloads, which are covered by the
+contract rows and the other recorded benchmark sections. Re-measure this section when the
+adaptive client TLS/ALPN selection path, LeanIn or sc_tls pin, or the benchmark peer/driver
+changes.
 
 ## Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)
 

@@ -10,7 +10,9 @@
 
   Construction plans the destination protocol through `Negotiation.plan` before any socket:
   cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor, `https`
-  `.negotiate` and `.http1` select the bounded HTTP/1.1 TLS pool, explicit `.http2` on `https`
+  `.negotiate` performs one verified TLS handshake offering ALPN `["h2", "http/1.1"]` on first
+  use and selects an HTTP/2 connection actor or the seeded bounded H1 TLS pool (for `http/1.1` or
+  no ALPN), explicit `.http1` selects the bounded HTTP/1.1 TLS pool, explicit `.http2` on `https`
   selects one verified TLS HTTP/2 connection actor with ALPN `h2` and no silent fallback, and
   `.http3` and unsupported schemes return typed `protocolRefused`. The selection belongs to
   this standalone instance only, never to a global cache, and two standalones of one origin

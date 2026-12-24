@@ -5,7 +5,9 @@ one TCP client — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by default, or
 `LeanIn.Net.Tcp.Client` selected with `Config.clientKind := .ordinary`; the pure `Http.Engine`
 decides every wire outcome, and an `https` exchange drives a `Tls.Session` over that same carrier.
 The pooled and multiplexed `TransportLeanin.Client` routes (`Client`, `Standalone`, `OriginPool`)
-also carry verified TLS HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection.
+also carry verified TLS HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection,
+and under adaptive HTTPS `.negotiate`, which chooses one HTTP/2 connection actor or a seeded
+bounded HTTP/1.1 TLS pool from a single verified TLS ALPN handshake offering `["h2", "http/1.1"]`.
 
 The exchange's carrier seam is built from a `Transport` record: one cancelable bounded read, one
 send-all write, and one release, with the TCP clients' own outcome shapes. Every stop and
@@ -315,28 +317,45 @@ flow control, owner-lane access and typed failures keep their existing behavior.
 On `https`, the pooled/multiplexed routes share the same verified TLS inputs
 (`ConnectionConfig.tls.verification.caFile`, the optional paired client certificate/key and the
 plan's ALPN offer): explicit `.http2` selects one verified TLS HTTP/2 connection per worker and
-destination offering only ALPN `["h2"]`, with no silent HTTP/1.1 fallback; `.negotiate` and
-`.http1` select the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; cleartext `.negotiate`
-and `.http2` keep plaintext h2c prior knowledge with no TLS or ALPN. A `run` call refuses an
-unoffered ALPN selection at the handshake as typed
+destination offering only ALPN `["h2"]`, with no silent HTTP/1.1 fallback; explicit `.http1`
+selects the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; cleartext `.negotiate` and
+`.http2` keep plaintext h2c prior knowledge with no TLS or ALPN. HTTPS `.negotiate` performs one
+verified TLS handshake on the first request offering ALPN `["h2", "http/1.1"]` and selects `h2`
+for one HTTP/2 connection actor adopting that already-handshaked connection, or `http/1.1` or no
+ALPN for the bounded HTTP/1.1 TLS pool seeded with that same connection (later pool connections
+offer ALPN `["http/1.1"]` only). No probe connection or second handshake is opened, the
+selection is cached per `(worker, origin, PoolKey)` with a single-flight first negotiation, and a
+failed first negotiation is not cached, so a later request retries one fresh handshake. After
+selection there is no protocol fallback: an H2 replacement offers ALPN `["h2"]` only and H2
+failures stay typed connection loss, GOAWAY drain or reset; adaptive H1 serves await-only and
+`.streaming` (retaining and non-retaining) and refuses `.duplex`/`.subscription` typed
+`.unsupportedKind` before pool work. On explicit `.http2`, a `run` call refuses an unoffered ALPN
+selection at the handshake as typed
 `Failure.transport (.transport (.tlsFailed .handshake))`, an absent selection as
-`Failure.transport (.transport (.unsupportedAlpn "none"))`, an in-offer selection other than `h2`
-as `Failure.transport (.transport (.unsupportedAlpn protocol))`, an untrusted CA or hostname
-mismatch as `Failure.transport (.transport (.tlsFailed .untrustedCa))` or
-`Failure.transport (.transport (.tlsFailed .hostnameMismatch))`, and a zero `recvChunkSize`
-before connecting as `.error (.transport .invalidRecvChunkSize)` from `Standalone.new` (or a
-typed `invalidRecvChunkSize` transport refusal on the first request where the `Client` backend
-opens lazily); no refusal falls back to HTTP/1.1 or opens a second connection. Flow control,
-reset/GOAWAY/failure scoping, cancellation and deadline signals, and
+`Failure.transport (.transport (.unsupportedAlpn "none"))`, and a defensive selection other than
+`h2` as `Failure.transport (.transport (.unsupportedAlpn protocol))`; on adaptive `.negotiate`,
+`h2` selects H2, `http/1.1` or no ALPN selects H1, an unoffered selection fails the handshake as
+`Failure.transport (.transport (.tlsFailed .handshake))`, and any other selection maps to the
+defensive `Failure.transport (.transport (.unsupportedAlpn protocol))` (unreachable through a
+compliant TLS stack). An untrusted CA or hostname mismatch is
+`Failure.transport (.transport (.tlsFailed .untrustedCa))` or
+`Failure.transport (.transport (.tlsFailed .hostnameMismatch))`; a zero `recvChunkSize` on the
+explicit TLS HTTP/2 route is refused before connecting as
+`.error (.transport .invalidRecvChunkSize)` from `Standalone.new` (or a typed
+`invalidRecvChunkSize` transport
+refusal on the first request where the `Client` backend opens lazily), and on the adaptive
+`.negotiate` and explicit `.http1` TLS routes it is typed `invalidRecvChunkSize` before
+connecting on first use; no refusal falls back to the other protocol or opens a second
+connection. Flow control, reset/GOAWAY/failure scoping, cancellation and deadline signals, and
 typed connection loss are preserved over TLS, and a raw transport end without `close_notify` is
 connection loss rather than a clean HTTP/2 end. `postHandshakeAuth` has no mapping in
 `TransportLeanin.Config` and remains unmapped; verified TLS HTTP/2 serves the same non-retaining
 `.streaming` mode and semantics over ALPN `h2` with no silent fallback, covered by the extended
 TLS contract (`tls-h2-non-retaining-streaming`) and the HTTP/2 benchmark's cleartext h2c rows
-(TLS benchmark rows not measured). `TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound`
-stay cleartext
-h2c-only, and the one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1
-TLS-only.
+(TLS benchmark rows not measured); adaptive HTTPS `.negotiate` benchmark rows are recorded in
+`docs/PERFORMANCE.md` as loopback workstation diagnostics with their stated limits.
+`TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` stay cleartext h2c-only, and the
+one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS-only.
 
 `Client.close (client : Client) : IO (Option Error)` is an `IO` entry point callable from an
 unpinned task. It must not be called from one of the client executor's worker lanes: such a call
@@ -368,9 +387,12 @@ drop, and is idempotent. `Standalone` never touches a pool.
 `Standalone.new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Standalone.Config) (controls : IO TransportLeanin.Controls) : LeanIn.Task.Async (Except Error Standalone)` binds
 the current owner lane and plans the destination protocol through `Negotiation.plan` before any
 socket: cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor;
-`.negotiate` and `.http1` on `https` select the bounded HTTP/1.1 TLS pool with ALPN
-`["http/1.1"]`; explicit `.http2` on `https` selects one verified TLS HTTP/2 connection actor
-offering ALPN `["h2"]` with the configured trust anchor and optional paired client identity;
+explicit `.http1` selects the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; `https`
+`.negotiate` performs one verified TLS handshake on first use offering ALPN `["h2", "http/1.1"]`
+and selects one HTTP/2 connection actor for `h2` or the bounded HTTP/1.1 TLS pool seeded with
+that connection for `http/1.1` or no ALPN, later pool connections offering `["http/1.1"]` only;
+explicit `.http2` on `https` selects one verified TLS HTTP/2 connection actor offering ALPN
+`["h2"]` with the configured trust anchor and optional paired client identity;
 `.http3` and unsupported schemes return typed `protocolRefused` (the adapter capabilities carry
 HTTP/1.1 over `http`/`https`, cleartext h2c prior knowledge, and HTTP/2 over verified TLS). The
 selection belongs
@@ -618,9 +640,9 @@ and verification commands for this pin are recorded in `docs/PERFORMANCE.md` und
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
 | `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), the host resolver (`resolver`, `LeanIn.Net.Resolver.default` by default), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), the protocol preference (`protocol : Http.Protocol.Preference := .negotiate`; consulted by `TransportLeanin.Negotiation`), and ALPN offer (`tlsAlpn`). `Config` derives no `Repr` or `BEq` instance because `resolver` is function-valued. |
 | `TransportLeanin.Negotiation.capabilities` / `http1Capabilities` / `h2cCapabilities` | The route capabilities: `capabilities` carries `http1` over `http` and `https`, `h2OverTls`, and `h2cPriorKnowledge` (`h2cUpgrade := false`); `http1Capabilities` carries only `http1`; `h2cCapabilities` carries only `h2cPriorKnowledge`. |
-| `TransportLeanin.Negotiation.planWith : Http.Protocol.Capabilities → Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` | Decides the plan from `Config.protocol`, the destination scheme (`http`/`https`; any other scheme is `.unsupportedScheme`), and the supplied capabilities. `plan` uses `capabilities`: on `https`, explicit `.http2` plans `http2`/`tls` with ALPN `["h2"]` and no fallback, `.negotiate` plans `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1`, and `.http1` plans `http1`/`tls` with ALPN `["http/1.1"]`; cleartext `.negotiate` and `.http2` select h2c prior knowledge. The pooled/multiplexed client routes take the plan's `.http1` fallback for `.negotiate` over `https` (the bounded HTTP/1.1 TLS pool) and use the TLS HTTP/2 actor only for explicit `.http2`. `planHttp1` uses `http1Capabilities` (so it still refuses explicit `.http2` on `https`), and `planH2c` uses `h2cCapabilities`. |
-| `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. `prepare` follows `plan`, so explicit `.http2` on `https` returns the `http2`/`tls` plan with configured `tlsAlpn := #["h2"]`, and `.negotiate` on `https` returns the configured fallback plan. |
-| `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | The one-shot exchange routes plan under `planHttp1` first and stay HTTP/1.1-engine routes: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1 TLS on `https`, explicit `.http2` on `https` is refused typed, `.http3` is reserved); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. The pooled/multiplexed client routes do not go through this one-shot wrapper. |
+| `TransportLeanin.Negotiation.planWith : Http.Protocol.Capabilities → Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` | Decides the plan from `Config.protocol`, the destination scheme (`http`/`https`; any other scheme is `.unsupportedScheme`), and the supplied capabilities. `plan` uses `capabilities`: on `https`, explicit `.http2` plans `http2`/`tls` with ALPN `["h2"]` and no fallback, `.negotiate` plans `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1`, and `.http1` plans `http1`/`tls` with ALPN `["http/1.1"]`; cleartext `.negotiate` and `.http2` select h2c prior knowledge. The pooled/multiplexed client routes resolve the `.negotiate` plan over `https` by one verified TLS handshake offering the plan's ALPN list and select the HTTP/2 actor for `h2` or the seeded bounded HTTP/1.1 TLS pool for `http/1.1` or no ALPN; explicit `.http2` uses the TLS HTTP/2 actor and explicit `.http1` the bounded HTTP/1.1 TLS pool. `planHttp1` uses `http1Capabilities` (so it still refuses explicit `.http2` on `https`), and `planH2c` uses `h2cCapabilities`. |
+| `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. `prepare` follows `plan`, so explicit `.http2` on `https` returns the `http2`/`tls` plan with configured `tlsAlpn := #["h2"]`, and `.negotiate` on `https` returns the configured `http2`/`tls` fallback plan (`fallback := some .http1`), whose pooled/multiplexed backend selects the protocol from the first handshake. |
+| `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | The one-shot exchange routes plan under `planHttp1` first and stay HTTP/1.1-engine routes: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1 TLS on `https`, explicit `.http2` on `https` is refused typed, `.http3` is reserved); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. The pooled/multiplexed client routes do not go through this one-shot wrapper; HTTPS `.negotiate` there selects H2 or the seeded H1 TLS pool from one verified TLS handshake. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange; `Outbound.connect` applies `clock`, `stop`, `readDeadline` and `deadlineAt` to its handshake and dispatcher-lane connection reads. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -735,17 +757,24 @@ The paragraphs above describe the one-shot HTTP/1.1 exchange route, which stays 
 `openStream`/`openExchange` still refuse explicit `.http2` over `https`. The pooled/multiplexed
 `Client`, `Standalone` and `OriginPool` routes reuse the same verified TLS session inputs
 (`caFile`, the paired client certificate/key, the URL-host check, TLS 1.2 or later and the ALPN
-offer) for HTTP/2 under explicit `.http2`: the offer is `["h2"]`, a `run` call refuses an
-unoffered selection at the handshake as
+offer): explicit `.http2` establishes one verified TLS HTTP/2 connection actor with the offer
+`["h2"]`, a `run` call refuses an unoffered selection at the handshake as
 `Failure.transport (.transport (.tlsFailed .handshake))`, an absent selection as
-`Failure.transport (.transport (.unsupportedAlpn "none"))`, and an in-offer selection other than
+`Failure.transport (.transport (.unsupportedAlpn "none"))`, and a defensive selection other than
 `h2` as `Failure.transport (.transport (.unsupportedAlpn protocol))`, all before any HTTP/2
-preface or request byte, with no HTTP/1.1 fallback and no second connection. `.negotiate` and
-`.http1` over `https` stay on the HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; cleartext
-`.negotiate`/`.http2` stay plaintext h2c prior knowledge with no TLS or ALPN. A zero
-`recvChunkSize` on the TLS HTTP/2 route is refused before connecting as the construction error
-`.error (.transport .invalidRecvChunkSize)` (`Standalone.new`) or typed `invalidRecvChunkSize`
-on first use where the backend opens lazily, and that value bounds each TLS plaintext read. A raw
+preface or request byte, with no HTTP/1.1 fallback and no second connection; explicit `.http1`
+keeps the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; HTTPS `.negotiate` performs one
+verified TLS handshake offering `["h2", "http/1.1"]` and selects the HTTP/2 actor on `h2` or the
+bounded HTTP/1.1 TLS pool seeded with that connection on `http/1.1` or no ALPN, with later pool
+connections offering ALPN `["http/1.1"]` only, the selection cached per `(worker, origin, PoolKey)`, a failed first negotiation not cached, and no post-selection protocol fallback (an
+unoffered selection fails the handshake as `tlsFailed .handshake`, and an H2 replacement offers
+ALPN `["h2"]` only); cleartext `.negotiate`/`.http2` stay plaintext h2c prior knowledge with no
+TLS or ALPN. A zero
+`recvChunkSize` on the explicit TLS HTTP/2 route is refused before connecting as the construction
+error `.error (.transport .invalidRecvChunkSize)` (`Standalone.new`) or typed
+`invalidRecvChunkSize` on first use where the backend opens lazily, and on the adaptive
+`.negotiate` and explicit `.http1` TLS routes it is refused as typed `invalidRecvChunkSize`
+before connecting on first use; that value bounds each TLS plaintext read. A raw
 transport end without `close_notify` on the HTTP/2 route is a connection loss, never
 a clean HTTP/2 end, and orderly close performs a best-effort TLS shutdown whose failure is the
 close note. `postHandshakeAuth` is not mapped into `TransportLeanin.Config` and remains unmapped;
@@ -974,7 +1003,7 @@ Its focused command is in `AGENTS.md`:
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
 ```
 
-The verified TLS HTTP/2 client contract `transport-leanin-tls-h2-client-contract`
+The verified TLS HTTP/2 and adaptive ALPN client contract `transport-leanin-tls-h2-client-contract`
 (`check/TlsH2ClientContract.lean`, root module `TlsH2ClientContract`, `srcDir := "check"`;
 loopback peer `check/TlsH2Peer.c`) runs from the package directory as its own `lake_exe`
 executable linking `-luv -lssl -lcrypto`. It requires `TRANSPORT_LEANIN_TLS_PEER` (absolute path to
@@ -983,24 +1012,41 @@ the peer compiled from `check/TlsH2Peer.c` with
 writable directory outside the repository), generates a loopback CA, a `DNS:localhost` leaf and
 an independent untrusted CA in that directory with `openssl` at startup, and writes no
 certificate into the repository. It prints one `PASS <id>` or `FAIL <id>: detail` line per row
-and exits nonzero on any failure. Its fourteen rows are
+and exits nonzero on any failure. Its twenty-nine rows are
 `tls-h2-standalone-multiplex-reuse`, `tls-h2-standalone-independence`,
 `tls-h2-client-multiplex-reuse`, `tls-h2-originpool-shared-refcount-key`,
 `tls-h2-alpn-refusal-no-fallback`, `tls-h2-certificate-refusals`,
 `tls-h2-reset-goaway-scoping-reuse`, `tls-h2-flow-control-zero-window`,
 `tls-h2-cancel-deadline-scoping`, `tls-h2-truncation-connection-loss`,
-`tls-negotiation-capabilities-plan`, `tls-h1-preserved-negotiate-http1`,
-`h2c-cleartext-preserved` and `tls-h2-non-retaining-streaming`. The new row covers the
+`tls-negotiation-capabilities-plan`, `tls-h1-preserved-http1`,
+`h2c-cleartext-preserved`, `tls-h2-non-retaining-streaming`,
+`adaptive-negotiate-h2-selected`, `adaptive-negotiate-h1-selected`,
+`adaptive-negotiate-no-alpn-h1`, `adaptive-negotiate-alpn-unsupported`,
+`adaptive-explicit-preserved`, `adaptive-cert-refusal-preserved`,
+`adaptive-client-worker-cache`, `adaptive-originpool-shared-decision`,
+`adaptive-h2-sse-multiplex`, `adaptive-h2-goaway-loss-replacement`,
+`adaptive-h2-reset-cancel-deadline`, `adaptive-h1-pool-sizing`,
+`adaptive-h1-streaming-abandon`, `adaptive-close-idempotent-drain` and
+`adaptive-tls-refusals`. The non-retaining row covers the
 `h2-nonretaining` events/empty-DATA omission/trailers/cached empty-body `await` with connection
 reuse and default retaining control, non-retaining `h2-signal-cancel` and `deadline`, and
 `h2-reset` path-bound `nr-reset-b`/`nr-after` with typed reset failure, `isResetStream 7` and
-reuse; `check/TlsH2Peer.c` adds the `h2-nonretaining` mode and keeps existing modes unchanged.
+reuse; the adaptive rows cover one-handshake ALPN selection and H2/H1 adoption
+(`adaptive-negotiate-*`), unoffered-selection refusal taxonomy beside explicit `.http2`
+controls, per-worker `Client` caching and `OriginPool` shared decision, adaptive H2
+non-retaining SSE multiplex, GOAWAY/connection-loss replacement with H2-only offers,
+reset/cancel/deadline scoping, adaptive H1 pool growth/FIFO/typed stream refusals, adaptive H1
+streaming retain/abandon, close idempotence and drain deadlines, and adaptive TLS
+refusals/zero geometry/truncation; `check/TlsH2Peer.c` adds the `serve-adaptive`,
+`serve-adaptive-h1`, `serve-h1-no-alpn`, `serve-h1-multi`, `serve-alternating`,
+`serve-hold-handshake`, `serve-h2-sse` and refusal modes while keeping its prior modes.
 It covers verified TLS HTTP/2 multiplexing and one-connection reuse on
 `Standalone`, `Client` and shared `OriginPool`; typed ALPN refusal with no fallback and no second
 connection; trusted, untrusted-CA, hostname-mismatch and zero-`recvChunkSize` outcomes; reset and
 GOAWAY scoping, zero-window upload credit, cancel/deadline CANCEL reset, and truncation connection
 loss beside clean-close controls; the pure `Negotiation` capability/plan/configure/prepare
-values; the preserved HTTPS `.negotiate`/`.http1` H1 TLS route; and preserved cleartext h2c. Its
+values; the preserved explicit HTTPS `.http1` H1 TLS route and adaptive HTTPS `.negotiate`
+single-handshake selection; and preserved cleartext h2c. Its
 focused command is in `AGENTS.md`:
 
 ```bash
@@ -1432,9 +1478,10 @@ nix develop "path:$PWD" -c bash -c '
 
 The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route, the
 outbound dispatcher and redirect-following routes, and the pooled/multiplexed
-`TransportLeanin.Client` routes with verified TLS HTTP/2 under explicit `.http2` (ALPN `h2`)
-above are the HTTP/2 story; `.negotiate` over HTTPS stays HTTP/1.1 TLS, the one-shot
-`openStream`/`openExchange` route stays HTTP/1.1 TLS only, and the outbound dispatcher routes are
+`TransportLeanin.Client` routes with verified TLS HTTP/2 under explicit `.http2` (ALPN `h2`) and
+adaptive HTTPS `.negotiate` above are the HTTP/2 story; the one-shot
+`openStream`/`openExchange` route stays HTTP/1.1 TLS only (HTTPS `.negotiate` there falls back
+to HTTP/1.1 TLS), and the outbound dispatcher routes are
 cleartext h2c only. Redirect following does not integrate retry (retry stays the `Http.Session`
 policy's feature, applied to whole-response exchanges and unified stream routes), and HPACK
 details, gRPC, proxy CONNECT, cookie jars, TLS for the outbound h2 routes, compression

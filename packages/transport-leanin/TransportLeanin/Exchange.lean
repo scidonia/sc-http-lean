@@ -926,13 +926,31 @@ private def releaseTls (session : Tls.Session) (transport : Transport)
   liftIO (Tls.Session.free session)
   pure note
 
-/-- Upgrade the transport to a verified TLS session and return the TLS carrier. A refused chain or
-name, an unsupported protocol, a truncation, and every other typed failure while the session is
-established are reported as they occurred; no field in this adapter can disable verification. Every
-failure path here releases the transport, and a release that itself fails is reported as
-`cleanupFailed` naming both failures. -/
-private def tlsLink (transport : Transport) (config : Config) (url : Url)
-    (controls : Controls) : EA Link := do
+/-- Build the TLS carrier `Link` over an already-verified session and its transport. The release
+queues this side's `close_notify` when it has not been released yet, frees the session once, and
+then closes the transport; the returned note is the TLS release note. -/
+private def tlsLinkOf (session : Tls.Session) (transport : Transport) (config : Config)
+    (ended : IO.Ref Bool) : IO Link := do
+  let closed ← IO.mkRef false
+  let sessionReleased ← IO.mkRef false
+  let note ← IO.mkRef (none : Option Error)
+  pure
+    { read := fun controls () => tlsRead session transport config controls ended 1048576
+      write := fun controls bytes =>
+        tlsWrite session transport controls ended bytes 0 1048576
+      close := fun () => do
+        unless ← liftIO closed.get do
+          unless ← liftIO sessionReleased.get do
+            liftIO (note.set (← releaseTls session transport 1048576))
+            liftIO (sessionReleased.set true)
+          transport.close ()
+          liftIO (closed.set true)
+        liftIO (note.get) }
+
+/-- Create the verified TLS session for `url` over `transport` and drive its handshake to
+completion under `controls`, freeing the session and closing the transport on every failure. -/
+private def openTlsSession (config : Config) (url : Url) (transport : Transport)
+    (controls : Controls) : EA (Tls.Session × IO.Ref Bool) := do
   let ended ← liftIO (IO.mkRef false)
   let session ←
     match ← liftIO (Tls.Session.new {
@@ -946,30 +964,31 @@ private def tlsLink (transport : Transport) (config : Config) (url : Url)
         | none => throw (.tlsFailed error)
         | some cleanup => throw (releaseFailure (.tlsFailed error) cleanup)
     | .ok session => pure session
-  let closed ← liftIO (IO.mkRef false)
-  let sessionReleased ← liftIO (IO.mkRef false)
-  let note ← liftIO (IO.mkRef (none : Option Error))
   try
     handshakeLoop session transport controls ended 1048576
+    pure (session, ended)
+  catch error =>
+    liftIO (Tls.Session.free session)
+    match ← tryCloseTransport transport with
+    | none => throw error
+    | some cleanup => throw (releaseFailure error cleanup)
+
+/-- Upgrade the transport to a verified TLS session and return the TLS carrier. A refused chain or
+name, an unsupported protocol, a truncation, and every other typed failure while the session is
+established are reported as they occurred; no field in this adapter can disable verification. Every
+failure path here releases the transport, and a release that itself fails is reported as
+`cleanupFailed` naming both failures. -/
+private def tlsLink (transport : Transport) (config : Config) (url : Url)
+    (controls : Controls) : EA Link := do
+  let (session, ended) ← openTlsSession config url transport controls
+  try
     let selected ← liftIO (Tls.Session.negotiatedAlpn session)
     match selected with
     | none => pure ()
     | some protocol =>
         if protocol == "http/1.1" then pure ()
         else throw (.unsupportedAlpn protocol)
-    let link : Link :=
-      { read := fun controls () => tlsRead session transport config controls ended 1048576
-        write := fun controls bytes =>
-          tlsWrite session transport controls ended bytes 0 1048576
-        close := fun () => do
-          unless ← liftIO closed.get do
-            unless ← liftIO sessionReleased.get do
-              liftIO (note.set (← releaseTls session transport 1048576))
-              liftIO (sessionReleased.set true)
-            transport.close ()
-            liftIO (closed.set true)
-          liftIO (note.get) }
-    pure link
+    liftIO (tlsLinkOf session transport config ended)
   catch error =>
     liftIO (Tls.Session.free session)
     match ← tryCloseTransport transport with
@@ -1891,11 +1910,11 @@ decision, and the carrier stays an opaque handle. -/
 def Connection.clientKind (connection : Connection) : ClientKind :=
   (toImpl connection).clientKind
 
-/-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
-first, so an unrenderable request fails before a socket is made; the `https` handshake verifies the
-peer before any request byte is sent. The carrier then carries exchanges through
-`Connection.start` until its reuse disposition ends it. -/
-def connect (config : Config) (request : Request) (controls : Controls) : EA Connection := do
+/-- Validate `request` for the exchange seam: parse the scheme and port, refuse a zero TLS read
+geometry on `https`, and render the request header and body through the engine before any socket is
+made. -/
+private def validateRequest (config : Config) (request : Request) :
+    EA (String × UInt16 × Bool) := do
   let scheme := request.url.scheme.toLower
   let (port, secure) ←
     match scheme with
@@ -1914,6 +1933,24 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
       (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
+  pure (scheme, port, secure)
+
+/-- Assemble an open connection around `link` for `request`'s origin, with the same origin,
+client kind and fresh disposition every `connect` produces. -/
+private def assembleConnection (config : Config) (request : Request) (scheme : String)
+    (port : UInt16) (owner : Option OwnerIdentity) (link : Link) : EA Connection := do
+  let state ← liftIO (Std.Mutex.new ({} : CarrierState))
+  let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
+  pure (Connection.ofImpl {
+    link, config, origin := Origin.ofRequest scheme request port
+    owner, clientKind := config.clientKind, state, closeNoteState })
+
+/-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
+first, so an unrenderable request fails before a socket is made; the `https` handshake verifies the
+peer before any request byte is sent. The carrier then carries exchanges through
+`Connection.start` until its reuse disposition ends it. -/
+def connect (config : Config) (request : Request) (controls : Controls) : EA Connection := do
+  let (scheme, port, secure) ← validateRequest config request
   let (transport, owner) ←
     match config.clientKind with
     | .pinned => do
@@ -1922,17 +1959,12 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
     | .ordinary => do
         let client ← connectClientUnpinned config request.url port controls
         pure (tcpTransportUnpinned client, none)
-
   let link ←
     if secure then
       tlsLink transport config request.url controls
     else
       liftIO (plainLink transport)
-  let state ← liftIO (Std.Mutex.new ({} : CarrierState))
-  let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
-  pure (Connection.ofImpl {
-    link, config, origin := Origin.ofRequest scheme request port
-    owner, clientKind := config.clientKind, state, closeNoteState })
+  assembleConnection config request scheme port owner link
 
 /-! ## The injection seam -/
 
@@ -2022,6 +2054,69 @@ def raceResolution {α : Type} (hooks : LeanIn.Runtime.Hooks) (cancelled : α)
   raceChildren hooks cancelled resolution deadline
 
 end InternalTesting
+
+/-! ## Adaptive TLS handshake seam -/
+
+namespace Internal
+
+/-- A verified TLS session handed from the adaptive ALPN handshake to the HTTP/2 connection actor
+as its first episode: the live pinned client, the established session, the session's input-end
+flag and the plaintext read geometry. The receiving actor owns the handle on the owner lane and
+closes the client and frees the session on teardown. -/
+structure AdaptiveTlsSeed where
+  /-- The live pinned TCP client that performed the verified handshake. -/
+  client : LeanIn.Net.Tcp.PinnedClient
+  /-- The established verified TLS session over `client`. -/
+  session : Tls.Session
+  /-- Whether the raw transport end was already reported to the session. -/
+  ended : IO.Ref Bool
+  /-- The TLS plaintext read geometry the session was configured with. -/
+  recvChunkSize : Nat
+
+/-- What one adaptive verified TLS handshake yields: either an HTTP/1.1 carrier over the same
+established session or the live seed for an HTTP/2 first episode. -/
+inductive AdaptiveConnectOutcome where
+  /-- The server selected `http/1.1` or no ALPN: one open HTTP/1.1 connection over the session. -/
+  | h1 (connection : Connection)
+  /-- The server selected `h2`: the live session and pinned client for an HTTP/2 first episode. -/
+  | h2 (seed : AdaptiveTlsSeed)
+
+private def failAdaptiveTls {α : Type} (session : Tls.Session) (transport : Transport)
+    (error : Error) : EA α := do
+  liftIO (Tls.Session.free session)
+  match ← tryCloseTransport transport with
+  | none => throw error
+  | some cleanup => throw (releaseFailure error cleanup)
+
+/-- Perform one verified TLS handshake to `request`'s origin, offering `config.tlsAlpn`, and hand
+back either an HTTP/1.1 connection over that same session or the live seed for an HTTP/2 episode.
+No second socket or handshake is opened: `some "h2"` yields the H2 seed, `some "http/1.1"` or `none`
+assembles an H1 connection, and any other selected protocol fails typed `unsupportedAlpn` after
+freeing the session and closing the pinned client. This is an internal seam for the client
+backend, not public API. -/
+def adaptiveConnect (config : Config) (request : Request) (controls : Controls) :
+    EA AdaptiveConnectOutcome := do
+  let (scheme, port, secure) ← validateRequest config request
+  if !secure then
+    throw (.unsupportedScheme scheme)
+  let (client, owner) ← connectClient config request.url port controls
+  let transport := tcpTransport client
+  let (session, ended) ← openTlsSession config request.url transport controls
+  let selected ← liftIO (Tls.Session.negotiatedAlpn session)
+  match selected with
+  | some "h2" =>
+      pure (.h2 { client := client, session := session, ended := ended,
+                  recvChunkSize := config.recvChunkSize.toNat })
+  | none => do
+      let link ← liftIO (tlsLinkOf session transport config ended)
+      pure (.h1 (← assembleConnection config request scheme port owner link))
+  | some "http/1.1" => do
+      let link ← liftIO (tlsLinkOf session transport config ended)
+      pure (.h1 (← assembleConnection config request scheme port owner link))
+  | some other =>
+      failAdaptiveTls session transport (.unsupportedAlpn other)
+
+end Internal
 
 /-- Carry one request and return the live stream positioned after the response head.
 
