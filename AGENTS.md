@@ -563,6 +563,46 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`,
   `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and
   `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.
+
+- WebSocket server component. `HttpServerLeanin.WebSocket` (re-exported by `HttpServerLeanin`) is a
+  public reusable WebSocket server component over the H1.1
+  `serveH1CarrierGroupPinnedStreamingUpgrade` handover, reusing the shared pure `Http.WebSocket`
+  handshake, frame, message/reassembly and send-queue codecs and adding the pure
+  `Http.WebSocket.ServerSession` module (no `IO`, `LeanIn`, or `Std.Async` imports).
+  `WebSocketConfig` carries `subprotocols` (server preference order), `requireSubprotocol`,
+  `bounds` (reassembled message byte and fragment-count bounds), `maxPendingBytes` (1048576),
+  `readChunkBytes` (65536), `readControls` (the caller stop arm and relative read deadline for
+  `UpgradeChannel.recvWith?` on the channel's route clock, with no route-accessor merge and an
+  unchanged `Server.lean`), `clock?` (`none` by default; arms parked-send and close-wait deadline
+  timers only when supplied together with `readControls.deadline`), `sendQueue`
+  (`maxQueuedMessages` 256, `maxQueuedBytes` 1048576, `maxBatchMessages` 32, `maxBatchBytes`
+  1048576, `coalesce` true) and `closeReplyOnPeerClose` (true). `webSocketHandshake` wraps RFC 6455
+  `validateServerRequest` with server preference order and optional required subprotocol,
+  returning `WebSocketHandshake` (`acceptValue`, `selectedProtocol`) or typed
+  `WebSocketHandshakeRefusal` (`.malformed ServerHandshakeError`/`.subprotocolRequired`);
+  `webSocketHandshakeResponse` builds the ordered HTTP/1.1 101 head (`Upgrade: websocket`,
+  `Connection: Upgrade`, `Sec-WebSocket-Accept`, optional `Sec-WebSocket-Protocol`) as a typed
+  error or response, and `webSocketRefusalResponse` builds a deterministic bodyless 400 (no
+  fields) or 426 (`Upgrade: websocket`) response. Events are `WebSocketEvent`
+  (`.text`/`.binary`/`.ping`/`.pong`/`.close`), failures `WebSocketFailure`/`WebSocketSendFailure`,
+  and terminal outcomes `WebSocketOutcome`
+  (`.closed`/`.peerClosed`/`.protocolError`/`.limitExceeded`/`.cancelled`/`.deadlineExpired`/
+  `.transportFailure`/`.handlerFailure`). Masked client frames are required, unmasked frames,
+  reserved bits/opcodes, non-canonical lengths, invalid controls, invalid joined-text UTF-8 and
+  invalid close codes/reasons/lengths are refused (close codes 1002/1007/1009/1011 beside normal
+  and going-away closes), a peer ping is auto-answered with an identical pong before its event, a
+  peer close is echoed once (subject to `closeReplyOnPeerClose`), a local close is committed once,
+  accepted writes drain in FIFO order through one serialized writer under bounded queue
+  admission, and no application frame is written after close. `WebSocketConnection` is opaque
+  (no public constructor, field or eliminator) with `next?`, `sendText`, `sendBinary`, `sendPing`,
+  `sendPong`, `close`, `outcome?` and `isClosed?`; `serveWebSocketConnection` is the core returning
+  one outcome after cancelling and draining only that connection's reader and writer tasks, so
+  only that connection ends and the route keeps serving. `webSocketHandover`,
+  `webSocketUpgrade` (`.handover` 101 or `.response` refusal with `onOutcome`/`onRefusal`) and
+  `webSocketHandler` are route helpers for `serveH1CarrierGroupPinnedStreamingUpgrade` and
+  mixed-path handlers. Existing `serveUpgrade`/upgrade route, WebSocket client, SSE and H2
+  behavior is unchanged; the component and its helpers are not a canonical route-matrix row and
+  change no route table, count or alias.
 - H1 route fast-path behavior. On the pinned H1 streaming, upgrade, dispatch inline/mailbox and
   buffered routes, a response body source is eligible for the eager fixed path only when
   `BodySource.eagerBytes?` returns bytes whose size equals the source's declared `length` and the
@@ -1271,7 +1311,8 @@ Run every command through the flake from the repository root.
   ```
 
 - `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
-  contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
+  contract, the W2 upgrade contract, the WebSocket server component contract, the SSE/WebSocket
+  interleaving contract, the H1
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 pinned-buffered group
   contract, the H1 single-queued contract, the H1 single-pinned streaming contract, the H1
@@ -1326,6 +1367,8 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-caller-owned-serve-contract &&
     lake build http-server-leanin-h2-pinned-raw-op-contract &&
     lake build http-server-leanin-c12-check &&
+    lake build http-server-leanin-websocket-server-contract &&
+    lake exe http-server-leanin-websocket-server-contract &&
     lake build http-server-leanin-import-closure-check &&
     lake exe http-server-leanin-import-closure-check'
   ```
@@ -1337,8 +1380,13 @@ Run every command through the flake from the repository root.
   `StdHandler` route, `c11` the buffered `Compat` route, and `c12` the event stream. The C2
   pinned-upgrade contract covers the pinned `serveH1CarrierGroupPinnedStreamingUpgrade` handover; the W2 contract covers its
   refusal paths, bare-101 behavior, and the alternate-route exclusion pins naming
-  `serveH1CarrierGroupPinnedDispatch`; and the SSE/WebSocket interleaving contract covers its interleaving
-  behavior. The H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
+  `serveH1CarrierGroupPinnedDispatch`; the WebSocket server component contract covers the pure WS2
+  handshake acceptance, refusal mapping and deterministic refusal-response rows, the pure WS12
+  `Http.WebSocket.ServerSession` rows, and the WS1/WS3–WS11 loopback component and handler rows on
+  `serveH1CarrierGroupPinnedStreamingUpgrade` (its WS2 and WS12 rows bind no listener and its WS1
+  and WS3–WS11 rows bind loopback through check-owned clients); and the SSE/WebSocket interleaving
+  contract covers the direct-handover rows (WSI1) and the component-backed `/ws/component` row
+  (WSI2). The H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
   non-swept harness clock over check-owned loopback sockets and the buffered route's IO-exception
   capture with a scripted throwing response body source. The H1 compatibility fast-path contract
   drives the public `HttpServerLeanin.H1.serveConn` route over check-owned loopback with the live
@@ -1452,7 +1500,7 @@ Run every command through the flake from the repository root.
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the H1
   single-pinned streaming contract, the H1 fast-path adoption contract, the H1 route fast-path
-  contract, the proxy streaming-sink contract, the HTTP/2 inline
+  contract, the proxy streaming-sink contract, the WebSocket server component contract, the HTTP/2 inline
   fast-path contract's module, the HTTP/2
   shared-serve contract's module, the HTTP/2 caller-owned serve contract's module, the HTTP/2
   pinned raw-op contract's module and `c12`'s check module for it, without running the `c12`

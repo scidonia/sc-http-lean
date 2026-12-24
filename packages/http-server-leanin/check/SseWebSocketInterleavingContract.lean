@@ -1043,6 +1043,431 @@ def client (gate : EventGate)
   pure (positiveOk && sseLengthAbsenceOk && detectorsOk && namedOk && completedOk && releasedOk
     && finalOk)
 
+/-! ## WSI2 — component-backed SSE/REST/WebSocket interleaving
+
+  A second mixed streaming-upgrade route serves the same gated `/events` stream and ordinary
+  `/rest` response beside a component-backed WebSocket on `/ws/component`, installed through the
+  public `HttpServerLeanin.webSocketUpgrade` helper. The layout mirrors the direct-handover case
+  above, with the component's own configuration, event log and outcome callback. -/
+
+def componentWsTarget : String := "/ws/component"
+
+def componentConfig : HttpServerLeanin.WebSocketConfig :=
+  { subprotocols := #["wsi2", "other"] }
+
+def componentRestBody : ByteArray := "WSI2-rest-body".toUTF8
+
+def componentRestStatus : Http.Status := { code := 200 }
+
+def componentRestResponse : Http.Server.Response :=
+  { status := componentRestStatus,
+    body := some { length := some componentRestBody.size, openReader := do
+      let consumed ← IO.mkRef false
+      pure { next := do
+        let already ← consumed.modifyGet fun done => (done, true)
+        if already || componentRestBody.isEmpty then pure .end
+        else pure (.piece componentRestBody) } } }
+
+def componentHeaderPairs (headers : Array Header) : Array (String × String) :=
+  headers.map fun header => (header.name, header.value)
+
+def describeComponentHeaderPairs (pairs : Array (String × String)) : String :=
+  "[" ++ String.intercalate ", "
+    (pairs.toList.map fun pair => s!"({reprStr pair.1}, {reprStr pair.2})") ++ "]"
+
+def checkComponentHeaderPairs (label : String) (expected actual : Array (String × String)) :
+    IO Bool :=
+  if actual == expected then do
+    reportPass label
+    pure true
+  else do
+    reportFailure label
+      s!"expected {describeComponentHeaderPairs expected}, got {describeComponentHeaderPairs actual}"
+    pure false
+
+/-- Echo each component event as it arrives, recording the observed typed event in wire order
+before the matching send is awaited. -/
+partial def componentEcho (observed : IO.Ref (Array HttpServerLeanin.WebSocketEvent))
+    (conn : HttpServerLeanin.WebSocketConnection) : LeanIn.Runtime.Pinned Unit := do
+  match ← HttpServerLeanin.WebSocketConnection.next? conn with
+  | .error _ => pure ()
+  | .ok event =>
+      match event with
+      | .text value => do
+          pinnedIO (observed.modify fun log =>
+            log.push (HttpServerLeanin.WebSocketEvent.text value))
+          let _ ← HttpServerLeanin.WebSocketConnection.sendText conn value
+          componentEcho observed conn
+      | .binary payload => do
+          pinnedIO (observed.modify fun log =>
+            log.push (HttpServerLeanin.WebSocketEvent.binary payload))
+          let _ ← HttpServerLeanin.WebSocketConnection.sendBinary conn payload
+          componentEcho observed conn
+      | _ => componentEcho observed conn
+
+/-- `/events` is the gated event stream, `/rest` the fixed ordinary response, and
+`/ws/component` the component handshake over the public upgrade route. -/
+def componentHandler (gate : EventGate)
+    (observed : IO.Ref (Array HttpServerLeanin.WebSocketEvent))
+    (outcome : IO.Ref (Option HttpServerLeanin.WebSocketOutcome)) :
+    HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
+      (HttpServerLeanin.UpgradeChannel 256) :=
+  fun _context request => do
+    if request.head.target == eventsTarget then do
+      let producer ← pinnedIO (eventProducer gate)
+      pure (.response
+        { status := { code := 200 },
+          headers := HttpServerLeanin.Sse.headers,
+          body := some (HttpServerLeanin.Sse.bodySource producer) })
+    else if request.head.target == restTarget then
+      pure (.response componentRestResponse)
+    else if request.head.target == componentWsTarget then
+      HttpServerLeanin.webSocketUpgrade (cap := 256) componentConfig request
+        (componentEcho observed)
+        (onOutcome := fun terminal => pinnedIO (outcome.set (some terminal)))
+    else
+      pure (.response { status := { code := 404 } })
+
+def checkComponentEventStreamHead (read : WireRead) : IO Bool := do
+  match read.state.head? with
+  | none =>
+      reportFailure "WSI2: the event stream response head is parsed" "no response head was decoded"
+      pure false
+  | some head => do
+      reportPass "WSI2: the event stream response head is parsed"
+      let statusOk ← checkEq
+        "WSI2: the event stream response status is the handler's status" 200 head.status.code
+      let contentTypeOk ← checkSingleHeader
+        "WSI2: the event stream declares Content-Type: text/event-stream"
+        "content-type" "text/event-stream" head.headers
+      let cacheOk ← checkSingleHeader
+        "WSI2: the event stream declares Cache-Control: no-cache"
+        "cache-control" "no-cache" head.headers
+      let encodingOk ← checkSingleHeader
+        "WSI2: the event stream is chunked" "transfer-encoding" "chunked" head.headers
+      pure (statusOk && contentTypeOk && cacheOk && encodingOk)
+
+def checkComponentEventStreamLengthAbsence (head : Http.Wire.ResponseHead) : IO Bool :=
+  checkEq "WSI2: the event stream carries no Content-Length" 0
+    (Http.Wire.headerValues head.headers "content-length").size
+
+def checkComponentFirstChunkWire (read : WireRead) : IO Bool := do
+  match afterHead read.raw with
+  | none => do
+      reportFailure "WSI2: the first SSE chunk is exactly one complete chunk on the wire"
+        s!"the received bytes carry no head terminator: {describeBytes read.raw}"
+      pure false
+  | some wireBody =>
+      checkEqBytes "WSI2: the first SSE chunk is exactly one complete chunk on the wire"
+        (chunkFrame firstEvent) wireBody
+
+def checkComponentHandshake (head : Http.Wire.ResponseHead) : IO Bool := do
+  let statusLabel := "WSI2: the parsed component handshake response status is 101"
+  let statusOk ←
+    if head.version == Version.http11 && head.status.code == 101 then do
+      reportPass statusLabel
+      pure true
+    else do
+      reportFailure statusLabel
+        s!"expected HTTP/1.1 status 101, got version {reprStr head.version} status {head.status.code}"
+      pure false
+  let expectedPairs : Array (String × String) :=
+    #[("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Accept", Http.WebSocket.Handshake.acceptKey wsKey),
+      ("Sec-WebSocket-Protocol", "wsi2")]
+  let fieldsOk ← checkComponentHeaderPairs
+    "WSI2: the parsed component 101 fields are Upgrade, Connection, Sec-WebSocket-Accept and the selected Sec-WebSocket-Protocol in that order"
+    expectedPairs (componentHeaderPairs head.headers)
+  let protocolOk ← checkSingleHeader
+    "WSI2: the component selected the server-preferred subprotocol from the offered list"
+    "sec-websocket-protocol" "wsi2" head.headers
+  let acceptOk ← checkSingleHeader
+    "WSI2: the component Sec-WebSocket-Accept equals acceptKey of the client key"
+    "sec-websocket-accept" (Http.WebSocket.Handshake.acceptKey wsKey) head.headers
+  pure (statusOk && fieldsOk && protocolOk && acceptOk)
+
+def checkComponentRestResponse (head : Http.Wire.ResponseHead) (body : ByteArray) :
+    IO (Bool × Bool) := do
+  let statusOk ← checkEq
+    "WSI2: the REST response status is the handler's status" componentRestStatus.code head.status.code
+  let bodyOk ← checkEqBytes
+    "WSI2: the REST response body is exactly the handler's body bytes" componentRestBody body
+  let lengthOk ← checkSingleHeader
+    "WSI2: the REST response Content-Length binds to the handler's body byte count"
+    "content-length" (toString componentRestBody.size) head.headers
+  pure (statusOk && bodyOk && lengthOk, lengthOk)
+
+/-- Send one masked client text frame and bind the decoded echo to it, reading the first server
+frame from any bytes left over after the handshake head. -/
+def componentFrameRoundTrip (client : LeanIn.Net.Tcp.Client) (maskKey : ByteArray)
+    (payload : ByteArray) (label : String) (initial : ByteArray) :
+    LeanIn.Task.EAsync IO.Error Bool := do
+  let frame : Http.WebSocket.Frame := { fin := true, opcode := .text, payload := payload }
+  let encoded ← match Http.WebSocket.encode maskKey frame with
+    | .error error => throw (.userError s!"{label}: the client frame does not encode: {reprStr error}")
+    | .ok bytes => pure bytes
+  let maskOk ← liftCheck do
+    if encoded.size > 1 && (((encoded.get! 1) &&& 0x80) != 0) then do
+      reportPass s!"{label}: the client frame is masked under the client encoder"
+      pure true
+    else do
+      reportFailure s!"{label}: the client frame is masked under the client encoder"
+        "the encoded client frame does not carry the mask bit"
+      pure false
+  LeanIn.Net.Tcp.send client encoded
+  let (echoed, rest) ← readServerFrame client initial
+  let singleOk ← liftCheck do
+    if rest.isEmpty then do
+      reportPass s!"{label}: the server's echo is the only frame on the connection"
+      pure true
+    else do
+      reportFailure s!"{label}: the server's echo is the only frame on the connection"
+        s!"{rest.size} trailing octets: {describeBytes rest}"
+      pure false
+  let echoOk ← liftCheck (checkFrame label frame echoed)
+  pure (maskOk && singleOk && echoOk)
+
+def componentClient (gate : EventGate) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error Bool := do
+  -- Connection A: the event stream, read up to the first complete chunk.
+  let sse ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+  LeanIn.Net.Tcp.send sse eventsRequest
+  let first ← readResponse sse WireRead.initial firstChunkComplete
+  let headOk ← liftCheck (checkComponentEventStreamHead first)
+  let firstChunkOk ← liftCheck
+    (checkEqBytes "WSI2: the first SSE chunk body is exactly the first event's bytes"
+      firstEvent first.body)
+  let eventFieldsOk ← liftCheck do
+    match parseEvent first.body with
+    | .error detail => do
+        reportFailure "WSI2: the first SSE chunk parses to the event's fields"
+          s!"the received first chunk does not parse: {detail}"
+        pure false
+    | .ok fields =>
+        if fields == ("notice", "first", "c4-first") then do
+          reportPass "WSI2: the first SSE chunk parses to the event's fields"
+          pure true
+        else do
+          reportFailure "WSI2: the first SSE chunk parses to the event's fields"
+            s!"expected {reprStr ("notice", "first", "c4-first")}, got {reprStr fields}"
+          pure false
+  let firstWireOk ← liftCheck (checkComponentFirstChunkWire first)
+  -- A separate incremental read for the next SSE body bytes, synchronized on its start marker.
+  let started ← liftCheck (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let clientHooks ← liftCheck (LeanIn.Runtime.Hooks.new)
+  let readHandle ← LeanIn.Task.MonadAsync.spawn (do
+    let _ ← (monadLift (started.resolve ((.ok () : Except IO.Error Unit))) :
+      LeanIn.Task.EAsync IO.Error Unit)
+    readResponse sse first (fun read => read.ended))
+  let startedOk ← try
+      let _ ← (LeanIn.Runtime.Leaf.awaitPromiseE clientHooks started :
+        LeanIn.Task.EAsync IO.Error Unit)
+      liftCheck do
+        reportPass "WSI2: the next SSE read task started its socket read"
+        pure true
+    catch error => liftCheck do
+        reportFailure "WSI2: the next SSE read task started its socket read"
+          s!"the start marker never resolved: {error}"
+        pure false
+  -- Connection B: the component WebSocket handshake on the same listener.
+  let ws ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+  let url : Url :=
+    { scheme := "http", host := "127.0.0.1", port := some port, path := componentWsTarget,
+      query := .empty }
+  let requestBytes ← match Http.WebSocket.Handshake.renderRequest url wsKey none with
+    | .error error =>
+        throw (.userError s!"the component upgrade request does not render: {reprStr error}")
+    | .ok bytes => pure (bytes.extract 0 (bytes.size - 2) ++
+        "Sec-WebSocket-Protocol: other, wsi2\r\n\r\n".toUTF8)
+  LeanIn.Net.Tcp.send ws requestBytes
+  let (head101, rest101) ← readResponseHead ws ByteArray.empty
+  let handshakeOk ← liftCheck (checkComponentHandshake head101)
+  -- One actual masked-client/unmasked-server frame round-trip on the component connection.
+  let maskKey1 : ByteArray := ByteArray.mk #[0x37, 0xFA, 0x21, 0x3D]
+  let frame1Payload : ByteArray := "WSI2-ws-first".toUTF8
+  let frame1Ok ← componentFrameRoundTrip ws maskKey1 frame1Payload
+    "WSI2: the first component frame round-trip echoes the masked client frame exactly" rest101
+  -- Connection C: the ordinary REST response while SSE stays gated and the WebSocket stays open.
+  let rest ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+  LeanIn.Net.Tcp.send rest restRequest
+  let restWire ← readToEnd rest
+  let (restOk, restLengthOk) ←
+    match parseWireResponse restWire with
+    | .error detail => liftCheck do
+        reportFailure "WSI2: the REST response completes and parses on the same listener" detail
+        pure (false, false)
+    | .ok (head, body) => liftCheck do
+        reportPass "WSI2: the REST response completes and parses on the same listener"
+        let (ok, lengthOk) ← checkComponentRestResponse head body
+        pure (ok, lengthOk)
+  -- The event stream's absent `Content-Length` is credited only after the REST response's
+  -- positive `Content-Length` control succeeds in this same run.
+  let sseLengthAbsenceOk ← liftCheck do
+    if restLengthOk then
+      match first.state.head? with
+      | some head => checkComponentEventStreamLengthAbsence head
+      | none => do
+          reportFailure "WSI2: the event stream carries no Content-Length"
+            "the event stream response head was not decoded for the absence check"
+          pure false
+    else do
+      reportFailure "WSI2: the event stream carries no Content-Length"
+        "the REST response Content-Length control failed, so the absence is not credited"
+      pure false
+  -- The second frame, on the same still-open component WebSocket, after the parsed REST response.
+  let maskKey2 : ByteArray := ByteArray.mk #[0x11, 0xC2, 0x5B, 0x8E]
+  let frame2Payload : ByteArray := "WSI2-ws-second".toUTF8
+  let frame2Ok ← clientFrameRoundTrip ws maskKey2 frame2Payload
+    "WSI2: the post-REST component frame round-trip echoes the masked client frame exactly"
+  let positiveOk := headOk && firstChunkOk && eventFieldsOk && firstWireOk && handshakeOk
+    && frame1Ok && restOk && frame2Ok
+  -- Probes: the detector used for the absence assertion must report a completed control task,
+  -- and the gate detector must report a released control gate.
+  let controlTask ← LeanIn.Task.MonadAsync.spawn (pure () : LeanIn.Task.EAsync IO.Error Unit)
+  let _ ← (LeanIn.Task.MonadAwait.await controlTask : LeanIn.Task.EAsync IO.Error Unit)
+  let controlTaskOk ← liftCheck do
+    match (← LeanIn.Task.Join.value? controlTask.cell) with
+    | some _ => do
+        reportPass "WSI2: Join.value? reports a completed control task"
+        pure true
+    | none => do
+        reportFailure "WSI2: Join.value? reports a completed control task"
+          "the completed control task's cell held no value"
+        pure false
+  let controlGate ← liftCheck EventGate.new
+  liftCheck controlGate.release
+  let controlGateOk ← liftCheck do
+    let released ← controlGate.isReleased
+    if released then do
+      reportPass "WSI2: EventGate.isReleased reports a released control gate"
+      pure true
+    else do
+      reportFailure "WSI2: EventGate.isReleased reports a released control gate"
+        "a released control gate was reported as closed"
+      pure false
+  -- The ordered absence assertion, only after every positive exchange and both probes.
+  let readValue ← liftCheck (LeanIn.Task.Join.value? readHandle.cell)
+  let gateReleased ← liftCheck gate.isReleased
+  let detectorsOk := startedOk && controlTaskOk && controlGateOk
+  let namedOk ←
+    if positiveOk && detectorsOk then
+      if readValue.isNone && !gateReleased then do
+        liftCheck do
+          reportPass
+            "WSI2: the next SSE read remains pending with the producer gate closed through parsed REST and the post-REST component WebSocket frame"
+        pure true
+      else do
+        liftCheck do
+          reportFailure
+            "WSI2: the next SSE read remains pending with the producer gate closed through parsed REST and the post-REST component WebSocket frame"
+            (s!"after the parsed REST response and the post-REST frame the next SSE read was "
+              ++ (if readValue.isSome then "complete" else "pending")
+              ++ s!" and the producer gate was "
+              ++ (if gateReleased then "released" else "closed"))
+        pure false
+    else do
+      liftCheck do
+        reportFailure
+          "WSI2: every positive exchange and detector probe completes before the overlap assertion"
+          "a positive exchange or detector probe failed; the overlap absence is not claimed"
+      pure false
+  -- Release the producer and finish the same incremental read.
+  liftCheck gate.release
+  let final? ← try
+      let value ← LeanIn.Task.MonadAwait.await readHandle
+      pure (some value)
+    catch error => liftCheck do
+        reportFailure "WSI2: the same next SSE read task completes after the producer is released"
+          s!"the read task failed: {error}"
+        pure none
+  let completedValue ← liftCheck (LeanIn.Task.Join.value? readHandle.cell)
+  let completedOk ← liftCheck do
+    if completedValue.isSome then do
+      reportPass "WSI2: Join.value? reports the released next SSE read task as completed"
+      pure true
+    else do
+      reportFailure "WSI2: Join.value? reports the released next SSE read task as completed"
+        "the read task was still pending after it was awaited"
+      pure false
+  let releasedOk ← liftCheck do
+    let released ← gate.isReleased
+    if released then do
+      reportPass "WSI2: EventGate.isReleased reports the released producer gate"
+      pure true
+    else do
+      reportFailure "WSI2: EventGate.isReleased reports the released producer gate"
+        "the producer gate was reported as closed after its release"
+      pure false
+  let finalOk ← match final? with
+    | none => pure false
+    | some final => do
+        let secondChunkOk ← liftCheck
+          (checkEqBytes "WSI2: the same read task decoded the second event after the release"
+            (firstEvent ++ secondEvent) final.body)
+        let terminalWireOk ← liftCheck do
+          match afterHead final.raw with
+          | none => do
+              reportFailure
+                "WSI2: the same read task consumed the second event's chunk and the terminal chunk"
+                s!"the received bytes carry no head terminator: {describeBytes final.raw}"
+              pure false
+          | some wireBody =>
+              checkEqBytes
+                "WSI2: the same read task consumed the second event's chunk and the terminal chunk"
+                (chunkFrame firstEvent ++ chunkFrame secondEvent ++ terminalChunk) wireBody
+        let terminalOk ← liftCheck do
+          if final.ended then do
+            reportPass "WSI2: the SSE response ended with the terminal chunk"
+            pure true
+          else do
+            reportFailure "WSI2: the SSE response ended with the terminal chunk"
+              "the decoder did not report a terminal chunk before the connection closed"
+            pure false
+        pure (secondChunkOk && terminalWireOk && terminalOk)
+  LeanIn.Net.Tcp.close sse
+  LeanIn.Net.Tcp.close ws
+  LeanIn.Net.Tcp.close rest
+  pure (positiveOk && sseLengthAbsenceOk && detectorsOk && namedOk && completedOk && releasedOk
+    && finalOk)
+
+def checkWSI2 : IO Bool := do
+  let gate ← EventGate.new
+  let observed ← IO.mkRef (#[] : Array HttpServerLeanin.WebSocketEvent)
+  let outcome ← IO.mkRef (none : Option HttpServerLeanin.WebSocketOutcome)
+  let _watchdog ← startWatchdog gate
+  let ok ←
+    match ← withPinnedUpgradeRoute gate 3 (componentHandler gate observed outcome)
+        (fun port => componentClient gate port) with
+    | .error error => do
+        reportFailure "WSI2: the route and client exchanges complete"
+          s!"the route failed: {error}"
+        pure false
+    | .ok ok => pure ok
+  let eventLogOk ← do
+    let log ← observed.get
+    let expected : Array HttpServerLeanin.WebSocketEvent :=
+      #[HttpServerLeanin.WebSocketEvent.text "WSI2-ws-first",
+        HttpServerLeanin.WebSocketEvent.text "WSI2-ws-second"]
+    if log == expected then do
+      reportPass "WSI2: the component handler observed both text events in order"
+      pure true
+    else do
+      reportFailure "WSI2: the component handler observed both text events in order"
+        s!"expected {reprStr expected}, got {reprStr log}"
+      pure false
+  let outcomeOk ← do
+    match ← outcome.get with
+    | some _ => do
+        reportPass
+          "WSI2: the component outcome callback recorded a terminal outcome for the connection"
+        pure true
+    | none => do
+        reportFailure
+          "WSI2: the component outcome callback recorded a terminal outcome for the connection"
+          "the component outcome callback recorded no outcome"
+        pure false
+  pure (ok && eventLogOk && outcomeOk)
+
 /-- Deterministic, socket-free checks of the startup handshake: a published address wins over a
 later terminal outcome; a completed route task's failure reaches the waiter exactly; and a
 completed success without an address reports the explicit early-completion failure. -/
@@ -1133,9 +1558,10 @@ def main : IO UInt32 := do
           s!"the route failed: {error}"
         pure false
     | .ok ok => pure ok
+  let component ← checkWSI2
   let handshake ← runStartupHandshake
   let cleanup ← runClientErrorCleanup
-  let passed := ok && handshake && cleanup
+  let passed := ok && component && handshake && cleanup
   if passed then
     IO.println "SSE/WebSocket interleaving contract: all assertions passed"
   else
