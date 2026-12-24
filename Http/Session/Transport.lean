@@ -246,8 +246,10 @@ structure StreamOptions where
   and `await` returns the assembled body. When `false` the `TransportLeanin.Client` HTTP/1.1
   `.streaming` route delivers head, non-empty data pieces, non-empty trailers and end through
   `next?` without retaining or appending the body; `await` drains any unread pieces without
-  retaining and returns the terminal `Response` with metadata/trailers and an empty body. Other
-  kinds and other transports are not served in non-retaining mode and refuse typed. -/
+  retaining and returns the terminal `Response` with metadata/trailers and an empty body.
+  Non-retaining mode is served only by the `TransportLeanin.Client` HTTP/1.1 `.streaming` route,
+  which refuses other kinds and HTTP/2 typed; `Http.Session`'s own transports ignore this field
+  and keep retaining. -/
   retainBody : Bool := true
 deriving Repr, BEq, DecidableEq
 
