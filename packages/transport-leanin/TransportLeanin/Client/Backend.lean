@@ -196,7 +196,7 @@ private inductive AdaptiveEnsureDecision where
   | wait (latch : Latch SelectedBackend)
   | negotiate (latch : Latch SelectedBackend)
 
-private def negotiateAdaptive (adaptive : AdaptiveBackend) :
+private def negotiateAdaptiveOnOwner (adaptive : AdaptiveBackend) :
     LeanIn.Task.Async (Except Error SelectedBackend) := do
   let probeUrl := originUrl adaptive.endpoint.origin
   let probe : Request := { method := .get, url := probeUrl }
@@ -241,6 +241,14 @@ private def negotiateAdaptive (adaptive : AdaptiveBackend) :
                   let _ ← TransportLeanin.Connection.close connection
                   pure (.error err)
               | .ok entry => pure (.ok (.h1 pool entry))
+
+/-- Perform the adaptive first negotiation on the backend's owner lane with a freshly minted
+owner context, so the handshake's pinned connect, the adopted or seeded connection, and the
+started actor all carry the owner worker's lane identity rather than the caller's possibly
+shared or resumed context. -/
+private def negotiateAdaptive (adaptive : AdaptiveBackend) :
+    LeanIn.Task.Async (Except Error SelectedBackend) :=
+  adaptive.binding.runAsync (negotiateAdaptiveOnOwner adaptive)
 
 /-- Resolve the adaptive backend's selection on the owner lane, single-flight: the first caller
 performs one verified TLS handshake and all concurrent first callers wait on its latch and share
