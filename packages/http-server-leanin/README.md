@@ -1144,7 +1144,10 @@ outbound queue transitions with close fencing.
 Receive deadlines use the channel's route clock through `UpgradeChannel.recvWith?` with
 `config.readControls`; there is no `UpgradeChannel` route-accessor merge and `Server.lean` is
 unchanged. `config.clock?` governs only the parked-send and close-wait deadline timers and is used
-only when `config.readControls.deadline` is also supplied.
+only when `config.readControls.deadline` is also supplied. When neither `readControls.deadline` nor
+`clock?` is supplied, no deadline bounds the wait: a locally committed close (including the
+graceful close after a normal handler return) waits until the peer's close or clean connection
+end, the stop arm cancels the connection, or a read or transport failure ends it.
 
 The handshake surface validates one request head through RFC 6455
 `Http.WebSocket.Handshake.validateServerRequest`, selecting the server's preference-ordered
