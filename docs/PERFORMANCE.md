@@ -10685,6 +10685,189 @@ non-retaining large-body streaming is a separate follow-up; and `postHandshakeAu
 unmapped. Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the
 benchmark peer/driver changes.
 
+## Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)
+
+This section records a workstation loopback run of the opt-in non-retaining HTTP/2
+`.streaming` mode (`StreamOptions.retainBody := false`) beside the default retaining mode
+(`options := {}`) through the public `TransportLeanin.Client` route. It covers bounded SSE
+streams (8, 16 and 32 concurrent streams per row, 256 frames of 128 bytes per stream with 1 ms
+pacing and final `usage`/`done` trailers), 1 MiB and 4 MiB large-body rows (16384-byte DATA
+frames with `x-checksum`/`x-tail` trailers), a 16 MiB non-retaining-only large-body row, and a
+paused-consumer row (one paused 4 MiB stream A plus one active 4 MiB sibling B on one connection
+with a `rss_paused_kib` sample while A is held). All rows completed with `connections=1` and
+`execution=interpreted`; measured values are recorded, never asserted. The rows are workstation
+development-loop diagnostics, not canonical reference-instance figures; raw `h2bmeta` and
+`h2bench` rows stay external and untracked. A same-workload HTTP/1.1 comparison was not measured
+in this section, TLS HTTP/2 benchmark rows were not measured in this section (the loopback peer
+is cleartext h2c; verified TLS HTTP/2 correctness is covered by its pinned behavior contract and
+the bodyless TLS H2/H1 benchmark is a separate section), and no public allocation or copy counter
+exists.
+
+Construction: both commands ran on 2026-12-24 from the repository root under one shared
+heavy-build lock acquisition in two dev-shell invocations, at git head
+`2744d123bc948ea32a2ea8801493809916a60c44` (LeanIn pin `v0.34.0`, sc_tls pin `v0.8.0`,
+pinning `none`) on host `guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU
+`AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`). Command A recorded `/proc/loadavg` first field
+`9.73` before and `9.67` after at `2026-12-24T14:47:59Z` with sizes `1,4`; command B recorded
+`9.67` before and `9.62` after at `2026-12-24T14:48:50Z` with size `16` and mode `no-retain`
+only. Each row ran one worker with one public `Client` configured `protocol := .http2` and
+`maxConnections := 1`, so every stream in a row shared one HTTP/2 connection against a fresh
+loopback peer per pass; `--warmup 1` discard pass and one measured round (`--rounds 1`) were run
+per row. Modes were `retain` (`options := {}`) and `no-retain`
+(`options := { retainBody := false }`); both workloads and modes recorded `completed` matching
+the row stream count and `failed=0`. The peer is a credit-respecting loopback HTTP/2 server on
+`127.0.0.1` with deterministic SSE token/comment frames and a repeated chunk byte pattern
+`(offset * 7 + 3) % 251` with additive trailers; the driver validates exact head status 200,
+version major 2 and headers, ordered non-empty DATA pieces with endpoint samples, exact
+trailers, `.end`, `.ok none`, and the terminal `await` (full patterned body for `retain`,
+empty body with metadata and trailers for `no-retain`). The retaining HTTP/2 response path
+bounds each response at 1024 frames including the response HEADERS and trailers, so a 16 MiB
+body in 16384-byte DATA frames (1024 DATA frames plus head and trailers = 1026 frames) exceeds
+the retaining budget; the paired retain/no-retain size set is therefore `1,4` and the 16 MiB
+row is non-retaining-only (non-retaining DATA frames are exempt from that cap, leaving the
+header blocks within it). The harness also rejects a requested retain row whose DATA plus two
+header frames exceed 1024 before building or running, instead of skipping it silently.
+
+Commands:
+
+```bash
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+  --workloads sse,large,paused --modes retain,no-retain --routes h2c \
+  --sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 --sse-interval-ms 1 \
+  --sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 --rounds 1 --warmup 1 \
+  --out <external raw output directory>/n240-h2nonretaining-final
+flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+  --workloads large --modes no-retain --routes h2c --sizes 16 --chunk-bytes 16384 \
+  --rounds 1 --warmup 1 --out <external raw output directory>/n240-h2nonretaining-16mib
+```
+
+Both commands exited 0; the first took 51 s and the second 9 s of wall time on the host (including
+the dev-shell build replay). Provenance: script
+`bench/scripts/run-client-http2-nonretaining-bench.sh` sha256
+`84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25`; driver template
+`bench/scripts/client-http2-streaming-driver.lean` sha256
+`a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7`; loopback peer
+`bench/scripts/http2-streaming-peer.c` sha256
+`8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5`. Raw outputs were 12
+`round1-<workload>-<mode>-h2c-<selector>.{driver.out,driver.err,peer.out,peer.err,driver.row}`
+file sets plus `metadata.txt` for command A, and one such file set plus `metadata.txt` for
+command B. The cited git head names the implementation source state the rows exercise; the
+harness script, driver template and loopback peer are the bytes under `bench/scripts` identified
+by the sha256 values above. The shape contract `bench/contracts/performance-doc-shape.sh` checks
+this section's structure, commands and provenance only and asserts no measured values.
+
+Observed `h2bmeta` fields (metadata keys recorded in `metadata.txt` for each command; `out_dir`
+is redacted to the external placeholder and the raw files carry the actual path):
+
+| key | command A | command B |
+| --- | --- | --- |
+| timestamp | 2026-12-24T14:47:59Z | 2026-12-24T14:48:50Z |
+| host | guanyin | guanyin |
+| kernel | 6.18.68 | 6.18.68 |
+| arch | x86_64 | x86_64 |
+| nproc | 32 | 32 |
+| cpu_model | AMD Ryzen 9 7950X3D 16-Core Processor | AMD Ryzen 9 7950X3D 16-Core Processor |
+| lean_version | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) |
+| lean_commit | eb6cafb7290e8bd5f2937522d8d804f58f02bafc | eb6cafb7290e8bd5f2937522d8d804f58f02bafc |
+| git_head | 2744d123bc948ea32a2ea8801493809916a60c44 | 2744d123bc948ea32a2ea8801493809916a60c44 |
+| leanin_pin | v0.34.0 | v0.34.0 |
+| sc_tls_pin | v0.8.0 | v0.8.0 |
+| pinning | none | none |
+| load_before | 9.73 | 9.67 |
+| load_after | 9.67 | 9.62 |
+| workloads | sse,large,paused | large |
+| modes | retain,no-retain | no-retain |
+| routes | h2c | h2c |
+| sse_streams | 8,16,32 | 8 |
+| sse_frames | 256 | 256 |
+| sse_frame_bytes | 128 | 128 |
+| sse_interval_ms | 1 | 1 |
+| sizes | 1,4 | 16 |
+| paused_bytes | 4194304 | 4194304 |
+| chunk_bytes | 16384 | 16384 |
+| rounds | 1 | 1 |
+| warmup | 1 | 1 |
+| execution | interpreted | interpreted |
+| certs | none | none |
+| out_dir | <external raw output directory>/n240-h2nonretaining-final | <external raw output directory>/n240-h2nonretaining-16mib |
+| script_sha256 | 84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25 | 84033655327d32d3c9b4bf91b63cd39e0e720c00d9de25a66c79368b60eeef25 |
+| driver_sha256 | a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7 | a4a6e972f9555fbd6ade567dcd4c609efe20c80082395bc7eb50dd51941773d7 |
+| peer_sha256 | 8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5 | 8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5 |
+| cadence | re-measure when the HTTP/2 client streaming path, flow-control/transport code, LeanIn pin, or the benchmark driver/peer/script changes | re-measure when the HTTP/2 client streaming path, flow-control/transport code, LeanIn pin, or the benchmark driver/peer/script changes |
+| caveat | same-host loopback workstation diagnostic; interpreted Lean driver; process-level RSS/CPU with no allocation or copy counter; bounded SSE frame count and pacing, not a provider-duration session; measured values are recorded, never asserted | same-host loopback workstation diagnostic; interpreted Lean driver; process-level RSS/CPU with no allocation or copy counter; bounded SSE frame count and pacing, not a provider-duration session; measured values are recorded, never asserted |
+
+Recorded `h2bench` rows (each cell records the row-local unit and construction; the 12 command A
+rows are followed by the command B 16 MiB non-retaining-only row):
+
+| workload | mode | route | connections | streams | active_streams | paused_streams | frames_per_stream | total_frames | body_bytes_per_stream | total_bytes | wall_s (s) | mib_per_s | mib_per_s unit and construction | frames_per_s | frames_per_s unit and construction | client_cpu_s (s) | client_cpu_s unit and construction | cpu_s_per_mib | cpu_s_per_mib unit and construction | rss_before_kib | rss_paused_kib | rss_after_kib | rss_peak_kib | rss (KiB) unit and construction | execution | chunk_bytes | interval_ms |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| sse | retain | client-1w-h2c | 1 | 8 | 8 | 0 | 256 | 2048 | 32768 | 262144 | 0.358 | 0.699 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 5728.594 | frames/s; total_frames / wall_s, printed by driver | 0.340 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.360 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1753368 | 0 | 1759476 | 1759476 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | retain | client-1w-h2c | 1 | 16 | 16 | 0 | 256 | 4096 | 32768 | 524288 | 0.739 | 0.677 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 5543.656 | frames/s; total_frames / wall_s, printed by driver | 0.730 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.460 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755416 | 0 | 1762084 | 1762084 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | retain | client-1w-h2c | 1 | 32 | 32 | 0 | 256 | 8192 | 32768 | 1048576 | 1.696 | 0.590 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4830.995 | frames/s; total_frames / wall_s, printed by driver | 1.650 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.650 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755500 | 0 | 1763956 | 1763956 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | no-retain | client-1w-h2c | 1 | 8 | 8 | 0 | 256 | 2048 | 32768 | 262144 | 0.437 | 0.573 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4690.865 | frames/s; total_frames / wall_s, printed by driver | 0.430 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.720 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1757600 | 0 | 1763560 | 1763560 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | no-retain | client-1w-h2c | 1 | 16 | 16 | 0 | 256 | 4096 | 32768 | 524288 | 0.882 | 0.567 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4644.222 | frames/s; total_frames / wall_s, printed by driver | 0.860 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 1.720 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1751264 | 0 | 1757564 | 1757564 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| sse | no-retain | client-1w-h2c | 1 | 32 | 32 | 0 | 256 | 8192 | 32768 | 1048576 | 2.060 | 0.485 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3975.819 | frames/s; total_frames / wall_s, printed by driver | 2.000 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 2.000 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755416 | 0 | 1761112 | 1761112 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | retain | client-1w-h2c | 1 | 1 | 1 | 0 | 64 | 64 | 1048576 | 1048576 | 0.023 | 42.685 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 2731.815 | frames/s; total_frames / wall_s, printed by driver | 0.020 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.020 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755480 | 0 | 1764100 | 1764100 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | retain | client-1w-h2c | 1 | 1 | 1 | 0 | 256 | 256 | 4194304 | 4194304 | 0.071 | 56.250 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3600.019 | frames/s; total_frames / wall_s, printed by driver | 0.070 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.018 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1757556 | 0 | 1773940 | 1773948 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | no-retain | client-1w-h2c | 1 | 1 | 1 | 0 | 64 | 64 | 1048576 | 1048576 | 0.027 | 36.887 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 2360.790 | frames/s; total_frames / wall_s, printed by driver | 0.030 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.030 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1753324 | 0 | 1759896 | 1759896 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | no-retain | client-1w-h2c | 1 | 1 | 1 | 0 | 256 | 256 | 4194304 | 4194304 | 0.088 | 45.291 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 2898.595 | frames/s; total_frames / wall_s, printed by driver | 0.090 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.023 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1753380 | 0 | 1759948 | 1759820 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| paused | retain | client-1w-h2c | 1 | 2 | 1 | 1 | 256 | 512 | 4194304 | 8388608 | 0.125 | 63.899 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 4089.553 | frames/s; total_frames / wall_s, printed by driver | 0.120 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.015 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755484 | 1781896 | 1792144 | 1792144 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| paused | no-retain | client-1w-h2c | 1 | 2 | 1 | 1 | 256 | 512 | 4194304 | 8388608 | 0.160 | 49.855 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3190.740 | frames/s; total_frames / wall_s, printed by driver | 0.150 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.019 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1757508 | 1763828 | 1763848 | 1763848 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+| large | no-retain | client-1w-h2c | 1 | 1 | 1 | 0 | 1024 | 1024 | 16777216 | 16777216 | 0.301 | 53.076 | MiB/s; total_bytes / (1048576 * wall_s), printed by driver | 3396.888 | frames/s; total_frames / wall_s, printed by driver | 0.290 | s; /proc/self/stat utime+stime ticks / clkTck, printed by driver | 0.018 | CPU-s/MiB; client_cpu_s / (total_bytes / 1048576), printed by driver | 1755396 | 0 | 1761716 | 1761716 | KiB; VmRSS before/paused/after and VmHWM peak from /proc/self/status; rss_paused_kib is 0 except the paused workload | interpreted | 16384 | 1 |
+
+Throughput: in this single-round interpreted sample the SSE rows recorded `frames_per_s` from
+3975.819 to 5728.594 and `mib_per_s` below 1 MiB/s (small bounded bodies with 1 ms pacing on
+256 frames per stream), with the non-retaining rows recording lower `frames_per_s` than the
+retaining rows at each stream count (8: 4690.865 vs 5728.594; 16: 4644.222 vs 5543.656; 32:
+3975.819 vs 4830.995). The large-body rows recorded 36.887-56.250 MiB/s for 1 and 4 MiB in 0.023-
+0.088 s wall windows, and the 16 MiB non-retaining-only row recorded 53.076 MiB/s in a 0.301 s
+window; the paired 1 and 4 MiB rows did not record a consistent retain/no-retain ordering in
+this sample (1 MiB: retain 42.685 vs no-retain 36.887 MiB/s; 4 MiB: retain 56.250 vs no-retain
+45.291 MiB/s). The paused rows recorded 63.899 (retain) and 49.855 (no-retain) MiB/s for the two
+4 MiB streams, with one paused stream and one active sibling per row.
+
+RSS and memory: the paused rows show the expected contrast under backpressure. With `retain`
+the paused stream's response body is held while A is paused: `rss_paused_kib - rss_before_kib`
+was 26412 KiB (1781896 - 1755484) at the paused sample after B completed, and
+`rss_after_kib - rss_before_kib` was 36660 KiB after A drained. With `no-retain`
+`rss_paused_kib - rss_before_kib` was 6320 KiB (1763828 - 1757508) and
+`rss_after_kib - rss_before_kib` was 6340 KiB; the non-retaining paused sample stays near the
+process baseline growth seen in the non-paused rows (roughly 5.7-8.6 MiB across the SSE and
+large rows) rather than growing with the 4 MiB paused body, while queued unconsumed data is
+bounded by the stream receive window by contract. The large retaining rows' peak deltas were
+8.6 MiB (1 MiB) and 16.4 MiB (4 MiB), and the 16 MiB non-retaining-only row's peak delta was
+6.3 MiB; non-retaining deltas are not zero because the interpreted driver, runtime, event queue
+and decoder still hold transient process memory. The raw `rss_peak_kib` (`VmHWM`) and
+`rss_after_kib` (`VmRSS`) samples are pasted as observed, including the 4 MiB no-retain row where
+the after sample is 128 KiB above the recorded high-water sample.
+
+CPU and copy behavior: `cpu_s_per_mib` is 1.360-2.000 CPU-s/MiB on the small paced SSE rows and
+0.015-0.030 CPU-s/MiB on the large, 16 MiB and paused rows, reflecting interpreted driver
+overhead relative to the small SSE byte totals. The behavior contract pins that the
+non-retaining path never retains or repeatedly appends the response body; this benchmark
+observes process-level RSS (`VmRSS`/`VmHWM`) and CPU (`/proc/self/stat` ticks) only and has no
+public allocation or copy counter, so copy behavior is inferred from the paused RSS contrast and
+the CPU-per-MiB trend alongside that pinned behavior rather than counted directly.
+
+Limits and cadence: these are same-host loopback workstation development-loop diagnostic rows
+with one measured round per cell, an interpreted Lean driver (`execution=interpreted`),
+process-level RSS (`VmRSS`/`VmHWM`) and CPU (`/proc/self/stat` ticks), no allocation or copy
+counter, host load around 9.6-9.7 during the run, and no thresholds asserted; they are not
+canonical reference-instance figures and measured values are recorded, never asserted. The SSE
+workload is bounded at 256 frames of 128 bytes per stream with 1 ms pacing (256 ms of pacing per
+stream), not a 10-60 minute provider SSE session, and makes no network/WAN or provider-duration
+claim. The paused workload is one paused stream plus one active sibling per row (4 MiB each), not
+an exhaustive many-paused-stream stress test. The large paired sizes are 1 and 4 MiB; the 16 MiB
+row is non-retaining-only because the retaining 1024-frame response budget counts the response
+HEADERS, DATA and trailers (1024 DATA + 2 header frames = 1026 > 1024), not because of a runtime
+budget, and no 16 MiB retaining row is recorded. The loopback peer is cleartext h2c and does not
+implement TLS, so no TLS HTTP/2 benchmark row is recorded here; verified TLS HTTP/2 correctness
+is covered by its behavior contract and the bodyless TLS H2/H1 benchmark is separate. A
+same-workload HTTP/1.1 comparison was not measured in this section. Re-measure this section
+when the HTTP/2 client streaming path, its flow-control or transport code, the LeanIn pin, or
+the benchmark driver, peer or script changes.
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
