@@ -9268,7 +9268,7 @@ nv_latest3_heading='## Recorded LeanIn v0.29.3 pin adoption and runtime verifica
 nv_hist_heading='## Historical benchmark naming'
 nv_repro_heading='## Reproducing'
 nv_open_pin='The current LeanIn pin is `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`.'
-nv_open_sctls='The current `sc_tls` pin is `v0.8.0`'
+nv_open_sctls='The current `sc_tls` pin is `v0.9.0`'
 nv_open_pointer='**Recorded LeanIn v0.34.0 pin adoption and runtime verification**'
 nv_open_preserved_pointer_c298='**Recorded LeanIn v0.30.0 pin adoption and runtime verification**'
 nv_open_preserved_pointer_c297='**Recorded LeanIn v0.29.3 pin adoption and runtime verification**'
@@ -9351,7 +9351,7 @@ nv_check_opening() {
     bad=1
   fi
   if [[ $flat != *"$nv_open_sctls"* ]]; then
-    printf 'FAIL opening-nv: current sc_tls v0.8.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: current sc_tls v0.9.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat != *"$nv_open_pointer"* ]]; then
@@ -11101,7 +11101,7 @@ h1p_check_guards() {
 }
 
 nv_emit_clean_fixture() {
-  printf '# Performance fixture\n\n%s %s at commit `766d720d0cc55416b634772b192f807265c2e6c2`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s, %s, %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c298" "$nv_open_preserved_pointer_c297" "$nv_open_preserved_pointer_c296" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
+  printf '# Performance fixture\n\n%s %s at commit `d6496a88f9a08288b9fb418a40144095175deb86`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s, %s, %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c298" "$nv_open_preserved_pointer_c297" "$nv_open_preserved_pointer_c296" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
   printf '## Construction\n\nConstruction text.\n\n'
   printf '## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)\n\nPrevious section text.\n\n'
   printf '%s\n\n' "$nv_heading"
@@ -11627,7 +11627,7 @@ nv_check_opening "$doc" || {
   group_fail=1
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.34.0 current pin, sc_tls v0.8.0 current pin, current and preserved pin-adoption pointers\n'
+  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.34.0 current pin, sc_tls v0.9.0 current pin, current and preserved pin-adoption pointers\n'
 fi
 group_fail=0
 nv_check_headings "$doc" || {

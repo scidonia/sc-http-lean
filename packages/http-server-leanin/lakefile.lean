@@ -24,6 +24,10 @@ require «transport-leanin» from "../transport-leanin"
 /-- LeanIn, pinned to the v0.34.0 release tag. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
+/-- The shared TLS session, pinned to the v0.9.0 release tag. The server TLS context and
+per-connection record session come from `Tls.Server`. -/
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
+
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
 archive, because LeanIn 0.15 module files carry `@[extern]` opaques whose native implementation
@@ -402,5 +406,60 @@ bounded flow control, and reset/GOAWAY scoping. It is not a default target and l
 native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-request-duplex-contract» where
   root := `H2RequestDuplexContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The server TLS context check: builds `ServerTlsContext` values through the public
+`HttpServerLeanin.Tls` surface with no route and no socket, covering config acceptance and
+read-only accessors, typed setup refusals, and free idempotence. It generates its certificate,
+key, and CA material at run time with the local `openssl` CLI under a private temporary directory
+and removes it on exit. It is not a default target and links with the same native arguments as the
+route checks. -/
+lean_exe «http-server-leanin-server-tls-context-contract» where
+  root := `ServerTlsContextContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/1.1 server TLS route check: drives the public
+`HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreaming` route with an independent OpenSSL client
+peer built from `check/contracts/server-tls-peer.c`, covering exchange, keep-alive, streaming,
+clean close versus abrupt truncation, public write-half semantics, ALPN policy and pre-bind
+refusals, handshake deadline and cancellation, optional fail-closed client-certificate
+verification, per-connection failure containment, shared-context concurrency and repeated
+connections with explicit free, and a cleartext raw-route control. It generates its certificate,
+key, and CA material at run time with the local `openssl` CLI under a private temporary directory
+and removes it on exit. It is not a default target and links with the same native arguments as the
+route checks. -/
+lean_exe «http-server-leanin-server-tls-h1-contract» where
+  root := `ServerTlsH1Contract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 server TLS route check: drives the public
+`HttpServerLeanin.serveTlsH2CarrierGroupPinnedStreaming` route with an independent OpenSSL client
+peer built from `check/contracts/server-tls-h2-peer.c`, covering the TLS preface and SETTINGS
+exchange, multiplexed streams, flow control, reset, GOAWAY, failure callbacks, ALPN selection and
+refusal, TLS 1.2 refusal, pre-bind compatibility refusals, per-connection failure containment,
+shared-context concurrency, repeated connections with explicit free, and a cleartext h2c route
+control. It generates its certificate, key, and CA material at run time with the local `openssl`
+CLI under a private temporary directory and removes it on exit. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-server-tls-h2-contract» where
+  root := `ServerTlsH2Contract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The WebSocket upgrade and unified ALPN server TLS route check: drives the public
+`HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreamingUpgrade` and
+`HttpServerLeanin.serveTlsCarrierGroupPinned` routes with an independent OpenSSL client peer built
+from `check/contracts/server-tls-ws-peer.c`, covering WSS handshake and frame echo over TLS, clean
+close and truncation isolation, raw plaintext injection and ciphertext wire observation, refused
+handover isolation, ALPN selection and pre-bind refusals, unified listener branch mapping, shared
+context concurrency, repeated connections with explicit free, and cleartext raw upgrade and h2c
+route controls. It generates its certificate, key, and CA material at run time with the local
+`openssl` CLI under a private temporary directory and removes it on exit. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-server-tls-upgrade-contract» where
+  root := `ServerTlsUpgradeContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

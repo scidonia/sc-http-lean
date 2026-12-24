@@ -71,6 +71,22 @@ lean_exe «bench-serving» where
   root := `ServeBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The server-side TLS serving-route server executable: one mode per `{h1,h2} × {cleartext,tls}`
+arm on loopback, driving the public `serveH1CarrierGroupPinnedStreaming`,
+`serveH2CarrierGroupPinnedStreamingInline`, `serveTlsH1CarrierGroupPinnedStreaming` and
+`serveTlsH2CarrierGroupPinnedStreaming` routes. It links the same native libraries as every
+`http-server-leanin` check executable. -/
+lean_exe «bench-serve-tls» where
+  root := `ServeTlsBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The server-side TLS serving benchmark client executable: one sequential client task on one
+configured `TransportLeanin.Client` connection issuing bodyless `GET /` requests against a
+`bench-serve-tls` process and validating each status, version and 200-byte body. -/
+lean_exe «bench-tls-serving-client» where
+  root := `TlsServeClientBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The outbound HTTP/2 dispatcher executable: streams/sec and per-stream latency over one pinned
 connection to a `bench-serving --mode h2-carrier-group-pinned-streaming` peer, with a baseline arm and a
 worker-0-contention arm alternating twice per run. It links the same native libraries as the

@@ -94,12 +94,14 @@ client adapter for its pool and carrier types, and LeanIn directly at the `v0.34
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
 ```
 
 The manifest records LeanIn at revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` for the
 `v0.34.0` tag and resolves the inherited `«leanin-core»` package-relative at
-`.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry; the workspace's `sc_tls`
-entry stays at `v0.8.0`, inherited through `transport-leanin`. The `v0.29.0` release line from
+`.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry; the package declares
+`sc_tls` directly at `v0.9.0` (revision `d6496a88f9a08288b9fb418a40144095175deb86`), matching the
+`transport-leanin` pin; the TLS routes use `Tls.Server` from that pin. The `v0.29.0` release line from
 `v0.26.1` carries #285 (`leanin-core`/`leanin-core-proofs` package split with the one self-contained
 `libleanin_LeanIn.so` loaded through one `--load-dynlib` entry preserved), #291 (netuv event-ready
 return, parked wake handshake, owner-loop wheel wake elision, wake-registry unlock, no
@@ -1116,7 +1118,8 @@ be opened more than once has to be restartable; a live event stream opens it onc
 ## WebSocket server component
 
 `HttpServerLeanin.WebSocket` (re-exported by `HttpServerLeanin`) is the public WebSocket server
-component over the H1.1 `serveH1CarrierGroupPinnedStreamingUpgrade` handover
+component over the H1.1 `serveH1CarrierGroupPinnedStreamingUpgrade` handover or the TLS
+`serveTlsH1CarrierGroupPinnedStreamingUpgrade` handover
 (`PinnedStreamingUpgradeHandler`, `PinnedHandover`, `UpgradeChannel`). It reuses the shared pure
 `Http.WebSocket` handshake, frame, message/reassembly and send-queue codecs and adds the pure
 `Http.WebSocket.ServerSession` module (no `IO`, `LeanIn`, or `Std.Async` imports) for the
@@ -1214,8 +1217,67 @@ continuation returns. `webSocketHandler config handler onOutcome onRefusal` is t
 `serveH1CarrierGroupPinnedStreamingUpgrade` and mixed-path handlers. Existing
 `serveUpgrade`/`serveH1CarrierGroupPinnedStreamingUpgrade` handover and refusal semantics are
 unchanged, and the component and its handlers are not a canonical route-matrix row and change no
-route count. The component adds no server TLS, compression or extension support (RSV bits remain
-refused) and no HTTP/2 extended-CONNECT WebSocket.
+route count. The component itself adds no TLS, compression or extension support (RSV bits remain
+refused) and no HTTP/2 extended-CONNECT WebSocket; it works over either upgrade route because both
+hand over a channel, and the TLS route hands over a TLS-backed `UpgradeChannel` with no raw TCP
+access after the handover.
+
+## Server-side TLS
+
+`HttpServerLeanin.Tls` (re-exported by `HttpServerLeanin`) adds server-side TLS serving over one
+validated `Tls.Server.Context` from `sc_tls` `v0.9.0`.
+
+`ServerTlsConfig` configures a context: `serverCertFile` (PEM certificate chain path),
+`serverKeyFile` (matching PEM private key path), `caFile : Option String := none` (optional
+client-certificate trust extension, permitted only when `requireClientCert` is true),
+`requireClientCert : Bool := false` (fail-closed client-certificate verification), `alpn : Array String := #[]` (ALPN protocols in server preference order), `alpnPolicy : Tls.Server.AlpnPolicy := .require` (policy for a client offering no ALPN extension), and
+`handshakeDeadline? : Option Std.Time.Millisecond.Offset := none` (optional per-route handshake
+bound). `ServerTlsContext` is opaque: `ServerTlsContext.new` validates the configuration and
+returns the exact typed setup refusal, `free` releases it idempotently, and `alpn`, `alpnPolicy`,
+`handshakeDeadline?`, `isReleased` and `config` are read-only accessors. `ServerTlsFailure`
+derives `BEq` and `Repr` and has the constructors `.handshake (error : Tls.Server.Error)`,
+`.handshakeDeadline`, `.handshakeCancelled`, `.unsupportedAlpn (protocol : Option String)`,
+`.read (error : Tls.Server.Error)`, `.write (error : Tls.Server.Error)` and
+`.transport (error : LeanIn.Net.Error)`.
+
+Four public TLS routes each require `onTlsFailure : ServerTlsFailure → IO Unit` and take one
+`tlsContext : ServerTlsContext`:
+
+- `serveTlsH1CarrierGroupPinnedStreaming` — H1-only listener; ALPN must be `["http/1.1"]` or empty
+  under `.allowNone`; accepts a `PinnedStreamingHandler Context`, request limits, read controls,
+  `count?`, `forceHandoff` and `announce`.
+- `serveTlsH2CarrierGroupPinnedStreaming` — H2-only listener; ALPN must be exactly `["h2"]` under
+  `.require`; uses fixed `.inline` owner-lane H2 dispatch and accepts an `H2StreamingHandler Context`, `onFailure : H2Failure → IO Unit` and `H2InlineOptions`.
+- `serveTlsH1CarrierGroupPinnedStreamingUpgrade` — upgrade-capable H1 over TLS; a WSS handover
+  carries the TLS session through the TLS-backed `UpgradeChannel`.
+- `serveTlsCarrierGroupPinned` — unified ALPN listener; configured ALPN is a non-empty subset of
+  `["h2","http/1.1"]`; a selected `h2` runs the inline H2 core, a selected `http/1.1` or no
+  protocol under `.allowNone` runs upgrade-capable H1, and any other selection reports
+  `.unsupportedAlpn`.
+
+Limits and preservation:
+
+- TLS 1.3 only. A TLS 1.2-only peer is refused during the handshake with `.refused .protocolVersion (some 70)` and no fallback version is offered.
+- One validated shared `Tls.Server.Context` is created before bind; a pre-bind released context
+  and an incompatible ALPN configuration refuse with `.refused .setup none` and zero bind. Each
+  accepted connection constructs its own `Tls.Server.Session` on its owner lane.
+- Optional fail-closed client-certificate verification through `caFile` and `requireClientCert`;
+  missing, untrusted, expired and invalid client certificates map to the typed handshake
+  refusals.
+- Handshake deadlines and caller cancellation are typed (`.handshakeDeadline` and
+  `.handshakeCancelled`). Every handshake, ALPN, client-certificate, read, write and transport
+  failure is connection-local, reported once through `onTlsFailure`, and siblings and the listener
+  continue serving; accept, listener and executor-stop failures remain the route's outer error.
+- Normal completion sends the TLS write-half shutdown and drains `close_notify`; a peer
+  `close_notify` is a clean end, a transport end without it reports `ServerTlsFailure.read (.refused .truncated _)`, and writes after shutdown stay typed.
+- H2 over TLS reuses the H2 server core and the fixed owner-lane inline loop; the `.mailbox`
+  dispatch is not offered over TLS.
+- A WebSocket upgrade/WSS handover carries the TLS session through `UpgradeChannel` with no raw
+  TCP access after handover.
+- These four routes are additive, non-canonical wrappers over existing H1/H2/upgrade route cells:
+  they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts.
+  All existing cleartext h1c/h2c/WebSocket routes and external TLS termination remain supported
+  and unchanged.
 
 ## Context and loop
 
@@ -1492,6 +1554,31 @@ nix develop "path:$PWD" -c bash -c '
   timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
 ```
 
+The server TLS checks run `check/server-tls-pin-check.sh --root .`, which checks the active
+lakefile `sc_tls` requires and all 13 active manifests carrying `sc_tls` at `v0.9.0`
+(`d6496a88f9a08288b9fb418a40144095175deb86`) with same-run controls and historical occurrences
+ignored, and build four native executables from the package directory:
+`http-server-leanin-server-tls-context-contract`, `http-server-leanin-server-tls-h1-contract`,
+`http-server-leanin-server-tls-h2-contract` and
+`http-server-leanin-server-tls-upgrade-contract`. They generate temporary certificates/CA with
+local `openssl` in a private temporary directory outside the repository and build independent
+OpenSSL peer processes for the H1, H2 and upgrade contracts into a temporary directory, using
+loopback only and no public network.
+
+```bash
+bash packages/http-server-leanin/check/server-tls-pin-check.sh --root .
+nix develop "path:$PWD" -c bash -c '
+  cd packages/http-server-leanin &&
+  lake build http-server-leanin-server-tls-context-contract &&
+  lake exe http-server-leanin-server-tls-context-contract &&
+  lake build http-server-leanin-server-tls-h1-contract &&
+  bash check/contracts/server-tls-h1-contract.sh &&
+  lake build http-server-leanin-server-tls-h2-contract &&
+  bash check/contracts/server-tls-h2-contract.sh &&
+  lake build http-server-leanin-server-tls-upgrade-contract &&
+  bash check/contracts/server-tls-upgrade-contract.sh'
+```
+
 The HTTP/2 contract targets run from the package directory as outer-package executables; the
 gated credit and reset-drain contracts, the HTTP/2 dispatch and inline fast-path contracts, and
 the failure, seam, shared-serve, caller-owned serve and pinned raw-op contracts run under an
@@ -1572,6 +1659,10 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-pinned-raw-op-contract` | Check-owned loopback contract for the public `PinnedConn` awaited raw operations and `Runtime.servePinned` with three rows: `pinned-await-exchange` pins `send`/`sendAll`/`sendAsync`/`sendAllAsync` program-order bytes, `recvAsync`/`recvWith?`/`recv?`/`recv` scripted bytes and clean EOF, zero-size/empty async sends as `.ok ()` with no wire bytes beside a one-byte control, owner-lane identity of every awaited op against the route-call lane, and `.ok ()`; `pinned-await-stop-cancel-close-race` pins a fired stop's `.error .cancelled` once beside a valid control, a wrapped non-swept `HarnessClock` deadline's `.ok none` beside a data control, owner executor stop's `.error .closed` once and connection close for a pending `recvAsync`, an explicit live-owner close during a pending `recvAsync` yielding `.error (.io detail)` once with non-empty detail, never `.error .closed`, connection close with no extra bytes and a same-row data-returning read control, operation-context cancellation's `.error .cancelled` once for `recvAsync`/`sendAsync`/`sendAllAsync`, and explicit live-owner close followed by non-empty sends as `.error (.io detail)` with no extra bytes; `serve-pinned-owner-lane-stop-drain` pins unbound-loop and another-thread `.error (.refused .nonOwner)` refusals with no announce/body, a two-connection worker-0 owner-lane run with the second connection served while the first is parked, lossless echo, `.ok ()`, executor-stop `.error (.failed)` closed-await detail with no wire bytes after gate release, and a no-stop `.ok ()` control. |
 | `http-server-leanin-websocket-server-contract` | Check-owned contract for the public `HttpServerLeanin.WebSocket` server component: pure handshake acceptance, subprotocol preference and `requireSubprotocol` policy plus malformed refusal mapping and deterministic bodyless 400/426 responses (WS2); pure `Http.WebSocket.ServerSession` masked header preflight, reassembly, close-code mapping, server close payload and outbound queue fencing (WS12); and check-owned loopback rows through the component on `serveH1CarrierGroupPinnedStreamingUpgrade` for accepted 101 and server-preference subprotocol selection (WS1), fragmented and empty messages (WS3), ping/pong (WS4), close handshake (WS5), invalid frames and UTF-8/close validation (WS6), configured bounds (WS7), ordered writes and backpressure (WS8), stop/deadline/teardown (WS9), failure containment (WS10) and concurrent HTTP interleaving (WS11); no measured values asserted. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the SSE/REST/WebSocket interleaving assertions: the direct `UpgradeChannel` handover rows (WSI1) and the component-backed `/ws/component` row (WSI2) through the public `HttpServerLeanin.webSocketUpgrade` helper beside gated SSE and ordinary REST on one `serveH1CarrierGroupPinnedStreamingUpgrade` listener. |
+| `http-server-leanin-server-tls-context-contract` | Check-owned contract for `ServerTlsContext.new`/`free` and its read-only accessors: validation of certificate, key, CA, client-certificate policy, ALPN and ALPN policy with typed setup refusals, idempotent free, released-context route refusal before bind, and shared-context concurrent session use. |
+| `http-server-leanin-server-tls-h1-contract` | Check-owned loopback contract for H1 over TLS: handshake and keep-alive/streaming exchange, ALPN `http/1.1` selection and absent/no-overlap refusal, TLS 1.2 refusal, handshake deadline/cancel, optional fail-closed client-certificate verified/missing/untrusted/expired/invalid rows, connection-local failure reporting and sibling serving, and clean `close_notify` versus typed truncation. |
+| `http-server-leanin-server-tls-h2-contract` | Check-owned loopback contract for H2 over TLS through the fixed inline owner-lane route: preface/SETTINGS, multiplexed streams, flow control, reset, GOAWAY, ALPN `h2` mapping/refusal, TLS 1.2 refusal and h2c control rows. |
+| `http-server-leanin-server-tls-upgrade-contract` | Check-owned loopback contract for WSS and the unified ALPN listener: handshake/frame echo/close over TLS, no raw TCP access after 101, clean close versus truncation, unified `h2`/`http/1.1`/`allowNone` mapping and refusal, sibling failure isolation and cleanup. |
 
 The contracts under `check/contracts/` are a nested Lake package; each contract is its own
 executable built and run from that directory, linking the same native libraries as the route
@@ -1696,6 +1787,8 @@ rows, benchmark arms, or changes to the 20/26/17 arm counts. The five streaming-
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`,
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink`, and
 `HttpServerLeanin.serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They take `PinnedResponsePlanHandler`/`H2ResponsePlanHandler` over opaque `ResponseSink`/`H2ResponseSink` tokens, commit/flush the streaming head before the producer, keep `.finite` delivery unchanged, run H1 on the owner lane and H2 off-owner through capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and preserve the canonical table and arm counts.
+
+The four server-side TLS listener routes `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH2CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreamingUpgrade` and `HttpServerLeanin.serveTlsCarrierGroupPinned` are additive non-canonical wrappers over the existing H1/H2/upgrade route cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, and are described under `## Server-side TLS`.
 
 ### Dispatch-adjacent table
 

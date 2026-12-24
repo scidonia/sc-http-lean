@@ -485,7 +485,7 @@ The package depends on the root `http` package and two pinned runtime dependenci
 ```lean
 require http from "../.."
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
@@ -505,7 +505,7 @@ before publication and carrier-loop raw/direct drain on abort/stop, fixing the #
 idle-peer EOF hang); #278 is deferred. No public API is removed and no production source adoption
 of the new HTTP features is made. It supplies the concurrency runtime and the TCP carrier only:
 it declares no `sc_tls` requirement and ships no TLS module, so the
-`sc_tls` `v0.8.0` session above is this package's own direct dependency. The adapter keeps the
+`sc_tls` `v0.9.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
 
 The `v0.29.1` patch release from `v0.29.0` carries #295: an owner-lane eager pinned send fast path

@@ -1513,11 +1513,16 @@ The linked package READMEs describe their APIs and configuration; see [Further r
 `AGENTS.md` documents the repository and each package's build and check commands, including the
 suite trace contracts, the package seam contracts, and the `websocket-leanin` check.
 
-The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
-`v0.8.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin`,
+The root package has no dependencies. The client adapters and the server package pin the shared TLS session `sc_tls` at
+`v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`, `websocket-leanin`,
 `http-server-leanin`, the nested `http-server-leanin/check/contracts` package, `bench`,
 `tests/suite` and `tests/proxy` pin LeanIn at `v0.34.0`
-(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The
+(`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`). The server package adds non-canonical server-side
+TLS H1/H2/WSS listener routes (`ServerTlsConfig`, `ServerTlsContext`, `ServerTlsFailure`,
+`serveTlsH1CarrierGroupPinnedStreaming`, `serveTlsH2CarrierGroupPinnedStreaming`,
+`serveTlsH1CarrierGroupPinnedStreamingUpgrade`, `serveTlsCarrierGroupPinned`) over that pin; they
+are documented in `packages/http-server-leanin/README.md` and change no canonical route-table row,
+arm count, or cleartext route. The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` records 412 assertions for
 the H1 pinned streaming, pinned buffered group and dispatch inline owner-lane fast-path rows,
 their fallback and eager-receive controls, the public `Runtime.Pinned.start`/`startOn`/`PinnedEntry`

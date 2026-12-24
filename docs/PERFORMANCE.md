@@ -68,9 +68,9 @@ covering native compiled client execution beside interpreted `lake env lean --ru
 rows, callgrind attribution, and Node/hyper comparisons, is recorded under **Client facade
 per-request performance investigation (LeanIn v0.26.1)**; native compiled clients are measured
 separately from interpreted `lake env lean --run` rows.
-A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted. The current `sc_tls` pin is `v0.8.0`
-at commit `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming
-`v0.7.0`/`bc21224` are history and are not rewritten or re-measured.
+A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted. The current `sc_tls` pin is `v0.9.0`
+at commit `d6496a88f9a08288b9fb418a40144095175deb86`; earlier recorded rows naming
+`v0.8.0`/`766d720` and `v0.7.0`/`bc21224` are history and are not rewritten or re-measured.
 A recorded workstation development-loop client scaling and cluster-anchor campaign at LeanIn
 `v0.26.1`, covering per-worker client scaling, `maxConnections` and HTTP/2 concurrency sweeps,
 standalone and origin-pool comparisons, `TransportStd.Client`, Node cluster and hyper
@@ -84,7 +84,7 @@ commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-2
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
 matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows
-are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted.
+are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback server TLS serving reference run at LeanIn `v0.34.0` with `sc_tls` `v0.9.0`, comparing TLS H1/H2 against cleartext H1/H2 on the same host and workload, is recorded under **Recorded loopback server TLS H1/H2 vs cleartext serving benchmark (LeanIn v0.34.0, sc_tls v0.9.0)**; its rows are workstation development-loop diagnostics, recorded and never asserted.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -10967,6 +10967,78 @@ is covered by its behavior contract and the bodyless TLS H2/H1 benchmark is sepa
 same-workload HTTP/1.1 comparison was not measured in this section. Re-measure this section
 when the HTTP/2 client streaming path, its flow-control or transport code, the LeanIn pin, or
 the benchmark driver, peer or script changes.
+
+## Recorded loopback server TLS H1/H2 vs cleartext serving benchmark (LeanIn v0.34.0, sc_tls v0.9.0)
+
+This section records a same-host loopback run comparing server TLS H1 and server TLS H2 (ALPN
+`http/1.1` and `h2`, TLS 1.3 only) against cleartext H1 and cleartext H2 (h2c prior knowledge)
+reference arms over a fixed bodyless `GET /` with a fixed 200-byte response through the public
+`http-server-leanin` server routes and `TransportLeanin.Client`. The rows are workstation
+development-loop diagnostics, not canonical reference-instance figures; raw outputs stay
+untracked under `bench/results/tls-server-bench-final/`.
+
+Construction: the run used `bench/scripts/run-tls-server-bench.sh` from the repository root in one
+dev-shell invocation on 2026-12-24T19:37:24Z with the implementation source state at git head
+`811c4e01c0f1faae8ccdbabf428c907436f00ffa` (LeanIn `v0.34.0`, sc_tls `v0.9.0`) on host `guanyin`
+(Linux `6.18.68` x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at
+commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), with `/proc/loadavg` first field `10.34`
+before and `10.34` after the measured rows. The loopback CA and `localhost` leaf certificate were
+generated at run time with `openssl` in a temporary directory outside the repository (no
+certificate is written into the repository). Each arm and round used a fresh server process on
+`127.0.0.1:<port>` that exits 0 on stdin EOF, one sequential client task on one configured
+connection (`maxConnections := 1` for H1; one H2 connection with one stream in flight), a
+`warmup=1` discard pass and one measured round (`--requests 1000 --rounds 1 --warmup 1`). The
+routes were `serveH1CarrierGroupPinnedStreaming` (cleartext H1), `serveH2CarrierGroupPinnedStreamingInline`
+(cleartext H2), `serveTlsH1CarrierGroupPinnedStreaming` (TLS 1.3 with ALPN `http/1.1`) and
+`serveTlsH2CarrierGroupPinnedStreaming` (TLS 1.3 with ALPN `h2`), each serving the fixed 200-byte
+response on bodyless `GET /`; cleartext arms use no ALPN. Every row completed with `failed=0` and
+`execution=native`.
+
+Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-tls-server-bench.sh --requests 1000 --rounds 1 --warmup 1 --out bench/results/tls-server-bench-final
+```
+
+`--dry-run` and `--help` are non-measuring validation invocations. Provenance: script
+`bench/scripts/run-tls-server-bench.sh` sha256
+`4eb72406599d6f103cf67ae1cdf2f52c9d31f9166579dbf251fe7b2f76d8e533`; server driver
+`bench/ServeTlsBench.lean` sha256
+`15054b2887aeef3e9a62995c9c39f8700f8879784f78f6d042631a1f0e622640`; client driver
+`bench/TlsServeClientBench.lean` sha256
+`415a60d9373162dec0e89821df52ff503724c1c1cd845c79cf4b25b0393c626e`. Raw outputs were
+`metadata.txt`, `rows.txt` and `round<r>-<arm>.{server.out,server.err,client.out,client.err}`
+under untracked `bench/results/tls-server-bench-final/`. The shape checks assert documentation
+structure and provenance only and no measured values.
+
+Recorded rows (each cell records the row-local unit and construction):
+
+| arm | server route | protocol | scheme | server_mode | round | requests | completed | failed | wall_s (s) | req_per_s | req/s unit and construction | p50_us (us) | p99_us (us) | latency unit and construction | client_cpu_s (s) | execution |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: | --- |
+| h1-cleartext | serveH1CarrierGroupPinnedStreaming | h1 | http | h1-cleartext | 1 | 1000 | 1000 | 0 | 0.065 | 15494.918 | req/s; completed / wall_s, printed by client | 63.281 | 78.900 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 0.060 | native |
+| h2-cleartext | serveH2CarrierGroupPinnedStreamingInline | h2 | http | h2-cleartext | 1 | 1000 | 1000 | 0 | 0.094 | 10692.196 | req/s; completed / wall_s, printed by client | 87.798 | 123.084 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 0.090 | native |
+| h1-tls | serveTlsH1CarrierGroupPinnedStreaming | h1 | https | h1-tls | 1 | 1000 | 1000 | 0 | 0.152 | 6590.377 | req/s; completed / wall_s, printed by client | 130.980 | 171.587 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 0.130 | native |
+| h2-tls | serveTlsH2CarrierGroupPinnedStreaming | h2 | https | h2-tls | 1 | 1000 | 1000 | 0 | 0.223 | 4480.461 | req/s; completed / wall_s, printed by client | 197.356 | 291.405 | us; nearest-rank ceil(p/100*n) over per-request Client.run durations | 0.200 | native |
+
+Observations: in this single measured round the cleartext arms recorded higher throughput and lower
+latency than the TLS arms on the same host and workload (`h1-cleartext` 15494.918 req/s beside
+`h1-tls` 6590.377 req/s; `h2-cleartext` 10692.196 req/s beside `h2-tls` 4480.461 req/s), and the
+H1 arms recorded higher throughput than the H2 arms in both schemes. The TLS rows' higher `p50_us`
+and `p99_us` include the TLS handshake and record pumping on the first requests and the
+per-connection TLS record path; these are loopback workstation diagnostics from one round and
+measured values are recorded, never asserted.
+
+Limits and cadence: these rows are same-host loopback only, with one sequential client task on one
+configured connection, concurrency 1 only, and the fixed bodyless `GET /` with a fixed 200-byte
+response; they are workstation development-loop diagnostics, not reference-instance figures. The
+certificates are generated at run time for loopback, no public network is used, the script builds
+the native bench drivers and records measured values only, and no `h2load` TLS comparison is
+claimed because `h2load` is not the TLS load generator. Server TLS is TLS 1.3 only with no TLS 1.2,
+resumption, tickets, SNI, OCSP or CRL; H2 over TLS uses fixed `.inline` owner-lane dispatch with
+`.mailbox` unavailable over TLS; cleartext h1c/h2c routes and external TLS termination are
+preserved; WSS handover carries the TLS session with no raw TCP access; and no thresholds are
+asserted. Re-measure this section when the server TLS routes, the LeanIn or sc_tls pin, or the
+TLS serving bench drivers change.
 
 ## Historical benchmark naming
 
