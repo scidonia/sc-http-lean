@@ -39,14 +39,30 @@
     both stream and buffered routes, beside a clean close_notify control.
   * `tls-negotiation-capabilities-plan`: the pure negotiation capabilities, plans, configure and
     prepare values, including preserved cleartext/H1 refusals.
-  * `tls-h1-preserved-negotiate-http1`: HTTPS `.negotiate` and `.http1` keep the HTTP/1.1 TLS
-    route and its untrusted-CA refusal.
+  * `tls-h1-preserved-http1`: explicit HTTPS `.http1` keeps the HTTP/1.1 TLS route, ALPN
+    `["http/1.1"]` and its untrusted-CA refusal.
   * `h2c-cleartext-preserved`: cleartext `.negotiate` and `.http2` keep the h2c route.
   * `tls-h2-non-retaining-streaming`: verified TLS ALPN `h2` non-retaining `.streaming`
     (`options := { retainBody := false }`) over `/nr-events`, `/nr-reuse` and the default
     retaining `/nr-retain` control on one connection, plus non-retaining cancel, deadline and
     peer-reset scoping with a sibling and a later reuse request; empty-body metadata awaits,
     exact event order, no client RST for a reset stream and no HTTP/1.1 fallback.
+  * `adaptive-negotiate-h2-selected`: HTTPS `.negotiate` performs one verified TLS handshake
+    offering ALPN `["h2","http/1.1"]`, the peer selects `h2`, and three concurrent plus one
+    sequential request are multiplexed on connection 0 with version major 2 and no HTTP/1.1
+    first line.
+  * `adaptive-negotiate-h1-selected`: HTTPS `.negotiate` offers `["h2","http/1.1"]`, the peer
+    prefers `http/1.1`, and two sequential requests reuse the single seeded HTTP/1.1 connection.
+  * `adaptive-negotiate-no-alpn-h1`: HTTPS `.negotiate` offers `["h2","http/1.1"]`, the peer
+    selects no ALPN, and the request is served as HTTP/1.1 over one connection.
+  * `adaptive-negotiate-alpn-unsupported`: an unoffered server ALPN selection fails the
+    adaptive handshake typed, explicit `.http2` keeps `unsupportedAlpn "none"` for an absent
+    selection and the handshake failure for an unoffered selection, all with zero application
+    bytes.
+  * `adaptive-explicit-preserved`: explicit HTTPS `.http2`, explicit HTTPS `.http1` and cleartext
+    `.negotiate` h2c keep their routes and peer ALPN/request observations.
+  * `adaptive-cert-refusal-preserved`: untrusted-CA and hostname-mismatch refusals keep their
+    typed classes and zero application bytes on adaptive `.negotiate` and explicit `.http1`.
 
   Run from the package directory with the peer executable and a writable certificate directory
   passed through the environment:
@@ -715,7 +731,8 @@ def makeStandaloneConfig (scheme host : String) (port : Nat)
     (protocol : Http.Protocol.Preference)
     (caFile : Option String := none)
     (recvChunkSize : UInt64 := 65536)
-    (maxBodyBytes : Nat := 4096) :
+    (maxBodyBytes : Nat := 4096)
+    (maxConnections : Nat := 1) :
     IO TransportLeanin.Client.Standalone.Config := do
   let url : Url := { scheme := scheme, host := host, port := some port, path := "/" }
   match Http.Client.Origin.ofUrl? url with
@@ -729,7 +746,8 @@ def makeStandaloneConfig (scheme host : String) (port : Nat)
           tls := { verification := { caFile := caFile } }
           retry := { maxAttempts := 1 }
           maxBodyBytes := maxBodyBytes }
-        recvChunkSize := recvChunkSize }
+        recvChunkSize := recvChunkSize
+        maxConnections := maxConnections }
 
 def makeClientConfig (protocol : Http.Protocol.Preference) (caFile : Option String := none)
     (pool : Option TransportLeanin.Client.OriginPool := none)
@@ -2001,7 +2019,7 @@ def runRow11 : IO Bool := do
 
 def runH1SuccessPhase (exe : String) (certs : CertPaths) (phase : String)
     (mode : String) (protocol : Http.Protocol.Preference) : IO (List String) := do
-  let label := s!"tls-h1-preserved-negotiate-http1 {phase}"
+  let label := s!"tls-h1-preserved-http1 {phase}"
   withPeer label exe (peerArgsTls certs mode) fun peer => do
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let controls ← freshControlsIO e
@@ -2029,6 +2047,8 @@ def runH1SuccessPhase (exe : String) (certs : CertPaths) (phase : String)
                   else [s!"{label}: expected offered ALPN [http/1.1], got {reprStr (peerAlpnOffered lines)}"])
               ++ (if peerAlpnSelected lines == ["http/1.1"] then []
                   else [s!"{label}: expected selected ALPN [http/1.1], got {reprStr (peerAlpnSelected lines)}"])
+              ++ (if peerHandshake lines == ["ok"] then []
+                  else [s!"{label}: expected peer handshake ok, got {reprStr (peerHandshake lines)}"])
               ++ (if !(peerHasExact "PREFACE" lines) then []
                   else [s!"{label}: HTTP/2 PREFACE appeared on the HTTP/1.1 channel"])
               ++ (if peerHasExact "H2_FRAMES 0" lines then []
@@ -2037,6 +2057,8 @@ def runH1SuccessPhase (exe : String) (certs : CertPaths) (phase : String)
                   else [s!"{label}: expected first line `GET /h1 HTTP/1.1`, got {reprStr (peerValues "H1_FIRST_LINE " lines)}"])
               ++ (if peerValues "H1_HOST " lines == [s!"localhost:{peer.port}"] then []
                   else [s!"{label}: expected Host localhost:{peer.port}, got {reprStr (peerValues "H1_HOST " lines)}"])
+              ++ (if (peerRequests lines).isEmpty then []
+                  else [s!"{label}: peer observed HTTP/2 requests: {reprStr (peerRequests lines)}"])
               ++ (if peerHasExact "CLOSE 0" lines then []
                   else [s!"{label}: peer did not observe the connection close"]))
       LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
@@ -2045,7 +2067,7 @@ def runH1SuccessPhase (exe : String) (certs : CertPaths) (phase : String)
 
 def runH1RefusalPhase (exe : String) (certs : CertPaths) (phase : String)
     (mode : String) (protocol : Http.Protocol.Preference) : IO (List String) := do
-  let label := s!"tls-h1-preserved-negotiate-http1 {phase}"
+  let label := s!"tls-h1-preserved-http1 {phase}"
   withPeer label exe (peerArgsTls certs mode) fun peer => do
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let controls ← freshControlsIO e
@@ -2078,6 +2100,8 @@ def runH1RefusalPhase (exe : String) (certs : CertPaths) (phase : String)
                   else [s!"{label}: expected zero decrypted application bytes"])
               ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
                   else [s!"{label}: peer observed an HTTP/1.1 request head"])
+              ++ (if (peerRequests lines).isEmpty then []
+                  else [s!"{label}: peer observed HTTP/2 requests: {reprStr (peerRequests lines)}"])
               ++ (if peerHasExact "CLOSE 0" lines then []
                   else [s!"{label}: peer did not observe the connection close"]))
       LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
@@ -2085,12 +2109,10 @@ def runH1RefusalPhase (exe : String) (certs : CertPaths) (phase : String)
     pure failures
 
 def runRow12 (exe : String) (certs : CertPaths) : IO Bool := do
-  let label := "tls-h1-preserved-negotiate-http1"
-  let fNeg ← runH1SuccessPhase exe certs "negotiate-h1-with-h2" "h1-with-h2" .negotiate
+  let label := "tls-h1-preserved-http1"
   let fH1 ← runH1SuccessPhase exe certs "http1-h1-only" "h1-only" .http1
-  let fNegRef ← runH1RefusalPhase exe certs "negotiate-untrusted-ca" "h1-with-h2" .negotiate
   let fH1Ref ← runH1RefusalPhase exe certs "http1-untrusted-ca" "h1-only" .http1
-  finishRow label (fNeg ++ fH1 ++ fNegRef ++ fH1Ref)
+  finishRow label (fH1 ++ fH1Ref)
 
 /-! ## Row 13 - preserved cleartext h2c route -/
 
@@ -2487,6 +2509,532 @@ def runRow14 (exe : String) (certs : CertPaths) : IO Bool := do
   let fReset ← runNonRetainingResetPhase exe certs
   finishRow label (fEvents ++ fCancel ++ fDeadline ++ fReset)
 
+/-! ## Row 15 - adaptive HTTPS negotiate selects H2 -/
+
+def runRow15 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "adaptive-negotiate-h2-selected"
+  let failures ← withPeer label exe (peerArgsTls certs "serve-adaptive") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port .negotiate (some certs.ca)
+      (maxConnections := 8)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let readId (tag : String)
+        (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+          (Option UInt32)) : Option Nat × List String :=
+      match outcome with
+      | .ok (some id) =>
+          let n := id.toNat
+          (some n, if isPositiveOdd n then []
+                    else [s!"{label} {tag}: stream id {n} is not positive odd"])
+      | .ok none => (none, [s!"{label} {tag}: streamId? returned none"])
+      | .error failure => (none, [s!"{label} {tag}: streamId? failed: {reprStr failure}"])
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let aOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port "/adaptive-a") .awaitOnly
+          let bOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port "/adaptive-b") .awaitOnly
+          let cOut ← Standalone.openStream standalone
+            (requestFor "https" "localhost" peer.port "/adaptive-c") .awaitOnly
+          match aOut, bOut, cOut with
+          | .ok hA, .ok hB, .ok hC => do
+              let rA ← StreamHandle.await hA
+              let rB ← StreamHandle.await hB
+              let rC ← StreamHandle.await hC
+              let _ ← noteFailures failRef
+                (expectStreamOk s!"{label} /adaptive-a" 200 2 "adaptive-a".toUTF8 rA
+                  ++ expectStreamOk s!"{label} /adaptive-b" 200 2 "adaptive-b".toUTF8 rB
+                  ++ expectStreamOk s!"{label} /adaptive-c" 200 2 "adaptive-c".toUTF8 rC)
+              let idAOut ← StreamHandle.streamId? hA
+              let idBOut ← StreamHandle.streamId? hB
+              let idCOut ← StreamHandle.streamId? hC
+              let (idA, fA) := readId "/adaptive-a" idAOut
+              let (idB, fB) := readId "/adaptive-b" idBOut
+              let (idC, fC) := readId "/adaptive-c" idCOut
+              let ids := [idA, idB, idC].filterMap id
+              let distinct :=
+                ids.length == 3 && ids.all fun id => (ids.filter (· == id)).length == 1
+              let _ ← noteFailures failRef
+                (fA ++ fB ++ fC
+                  ++ (if distinct then []
+                      else [s!"{label}: concurrent stream ids are not distinct: {reprStr ids}"]))
+              let seqOut ← Standalone.openStream standalone
+                (requestFor "https" "localhost" peer.port "/adaptive-seq") .awaitOnly
+              let idSeq ← match seqOut with
+                | .ok hSeq => do
+                    let rSeq ← StreamHandle.await hSeq
+                    let _ ← noteFailures failRef
+                      (expectStreamOk s!"{label} /adaptive-seq" 200 2
+                        "adaptive-seq".toUTF8 rSeq)
+                    let seqIdOut ← StreamHandle.streamId? hSeq
+                    let (idSeq, fSeq) := readId "/adaptive-seq" seqIdOut
+                    let _ ← noteFailures failRef
+                      (fSeq
+                        ++ (match idSeq with
+                            | some id =>
+                                if ids.all (· != id) then []
+                                else [s!"{label}: /adaptive-seq stream id {id} is not distinct from concurrent ids {reprStr ids}"]
+                            | none => []))
+                    pure idSeq
+                | .error failure => do
+                    let _ ← noteFailures failRef
+                      [s!"{label}: openStream /adaptive-seq failed: {reprStr failure}"]
+                    pure (none : Option Nat)
+              let closeOut ← Standalone.close standalone
+              let _ ← noteFailures failRef
+                (expectStandaloneCloseNone s!"{label} close" closeOut)
+              let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+              let requests := peerRequests lines
+              let paths := requests.map fun entry => entry.2.2
+              let conns := requests.map fun entry => entry.1
+              let _ ← noteFailures failRef
+                (acceptCountFailures label 1 lines
+                  ++ (if peerAlpnOffered lines == ["h2,http/1.1"] then []
+                      else [s!"{label}: expected offered ALPN [h2,http/1.1], got {reprStr (peerAlpnOffered lines)}"])
+                  ++ (if peerAlpnSelected lines == ["h2"] then []
+                      else [s!"{label}: expected selected ALPN [h2], got {reprStr (peerAlpnSelected lines)}"])
+                  ++ (if peerHandshake lines == ["ok"] then []
+                      else [s!"{label}: expected peer handshake ok, got {reprStr (peerHandshake lines)}"])
+                  ++ (if peerHasExact "PREFACE" lines then []
+                      else [s!"{label}: peer did not observe the HTTP/2 preface"])
+                  ++ (if peerHasExact "CLIENT_SETTINGS" lines then []
+                      else [s!"{label}: peer did not observe the client SETTINGS frame"])
+                  ++ (if peerHasPositiveAppBytes lines then []
+                      else [s!"{label}: peer did not observe positive decrypted application bytes"])
+                  ++ (if paths == ["/adaptive-a", "/adaptive-b", "/adaptive-c", "/adaptive-seq"] then []
+                      else [s!"{label}: expected request paths [/adaptive-a, /adaptive-b, /adaptive-c, /adaptive-seq], got {reprStr paths}"])
+                  ++ (if conns.all (· == 0) then []
+                      else [s!"{label}: expected all requests on connection 0, got {reprStr conns}"])
+                  ++ pathBindingFailures label requests
+                      [("/adaptive-a", idA), ("/adaptive-b", idB), ("/adaptive-c", idC),
+                       ("/adaptive-seq", idSeq)]
+                  ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                      else [s!"{label}: peer observed an HTTP/1.1 request head"])
+                  ++ (if peerHasExact "CLOSE 0" lines then []
+                      else [s!"{label}: peer did not observe the connection close"]))
+          | _, _, _ => do
+              noteFailures failRef
+                ((match aOut with | .error f => [s!"{label}: openStream /adaptive-a failed: {reprStr f}"] | _ => [])
+                 ++ (match bOut with | .error f => [s!"{label}: openStream /adaptive-b failed: {reprStr f}"] | _ => [])
+                 ++ (match cOut with | .error f => [s!"{label}: openStream /adaptive-c failed: {reprStr f}"] | _ => []))
+              let closeOut ← Standalone.close standalone
+              noteFailures failRef
+                (expectStandaloneCloseNone s!"{label} close after open failure" closeOut)
+              let _ ← LeanIn.Task.Async.ofIO peer.finish
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+  finishRow label failures
+
+/-! ## Row 16 - adaptive HTTPS negotiate selects H1 -/
+
+def runRow16 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "adaptive-negotiate-h1-selected"
+  let failures ← withPeer label exe (peerArgsTls certs "serve-adaptive-h1") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port .negotiate (some certs.ca)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let one ← Standalone.run standalone
+            (requestFor "https" "localhost" peer.port "/adaptive-h1-one")
+          let _ ← noteFailures failRef
+            (expectRunOk s!"{label} /adaptive-h1-one" 200 1 "adaptive-h1-one".toUTF8 one)
+          let two ← Standalone.run standalone
+            (requestFor "https" "localhost" peer.port "/adaptive-h1-two")
+          let _ ← noteFailures failRef
+            (expectRunOk s!"{label} /adaptive-h1-two" 200 1 "adaptive-h1-two".toUTF8 two)
+          let closeOut ← Standalone.close standalone
+          let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let expectedFirstLines :=
+            ["GET /adaptive-h1-one HTTP/1.1", "GET /adaptive-h1-two HTTP/1.1"]
+          let expectedHosts := [s!"localhost:{peer.port}", s!"localhost:{peer.port}"]
+          let _ ← noteFailures failRef
+            (acceptCountFailures label 1 lines
+              ++ (if peerAlpnOffered lines == ["h2,http/1.1"] then []
+                  else [s!"{label}: expected offered ALPN [h2,http/1.1], got {reprStr (peerAlpnOffered lines)}"])
+              ++ (if peerAlpnSelected lines == ["http/1.1"] then []
+                  else [s!"{label}: expected selected ALPN [http/1.1], got {reprStr (peerAlpnSelected lines)}"])
+              ++ (if peerHandshake lines == ["ok"] then []
+                  else [s!"{label}: expected peer handshake ok, got {reprStr (peerHandshake lines)}"])
+              ++ (if peerValues "H1_FIRST_LINE " lines == expectedFirstLines then []
+                  else [s!"{label}: expected first lines {reprStr expectedFirstLines}, got {reprStr (peerValues "H1_FIRST_LINE " lines)}"])
+              ++ (if peerValues "H1_HOST " lines == expectedHosts then []
+                  else [s!"{label}: expected Host {reprStr expectedHosts}, got {reprStr (peerValues "H1_HOST " lines)}"])
+              ++ (if peerHasExact "H2_FRAMES 0" lines then []
+                  else [s!"{label}: expected H2_FRAMES 0"])
+              ++ (if !(peerHasExact "PREFACE" lines) then []
+                  else [s!"{label}: HTTP/2 PREFACE appeared on the HTTP/1.1 channel"])
+              ++ (if (peerValues "REQUEST " lines).isEmpty then []
+                  else [s!"{label}: peer observed HTTP/2 requests: {reprStr (peerValues "REQUEST " lines)}"])
+              ++ (if peerHasExact "CLOSE 0" lines then []
+                  else [s!"{label}: peer did not observe the connection close"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+  finishRow label failures
+
+/-! ## Row 17 - adaptive HTTPS negotiate with no ALPN selects H1 -/
+
+def runRow17 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "adaptive-negotiate-no-alpn-h1"
+  let failures ← withPeer label exe (peerArgsTls certs "serve-h1-no-alpn") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port .negotiate (some certs.ca)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let out ← Standalone.run standalone
+            (requestFor "https" "localhost" peer.port "/adaptive-noalpn")
+          let _ ← noteFailures failRef
+            (expectRunOk s!"{label} /adaptive-noalpn" 200 1
+              "adaptive-noalpn".toUTF8 out)
+          let closeOut ← Standalone.close standalone
+          let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            (acceptCountFailures label 1 lines
+              ++ (if peerAlpnOffered lines == ["h2,http/1.1"] then []
+                  else [s!"{label}: expected offered ALPN [h2,http/1.1], got {reprStr (peerAlpnOffered lines)}"])
+              ++ (if peerAlpnSelected lines == ["none"] then []
+                  else [s!"{label}: expected selected ALPN [none], got {reprStr (peerAlpnSelected lines)}"])
+              ++ (if peerHandshake lines == ["ok"] then []
+                  else [s!"{label}: expected peer handshake ok, got {reprStr (peerHandshake lines)}"])
+              ++ (if peerValues "H1_FIRST_LINE " lines == ["GET /adaptive-noalpn HTTP/1.1"] then []
+                  else [s!"{label}: expected first line `GET /adaptive-noalpn HTTP/1.1`, got {reprStr (peerValues "H1_FIRST_LINE " lines)}"])
+              ++ (if peerValues "H1_HOST " lines == [s!"localhost:{peer.port}"] then []
+                  else [s!"{label}: expected Host localhost:{peer.port}, got {reprStr (peerValues "H1_HOST " lines)}"])
+              ++ (if peerHasExact "H2_FRAMES 0" lines then []
+                  else [s!"{label}: expected H2_FRAMES 0"])
+              ++ (if !(peerHasExact "PREFACE" lines) then []
+                  else [s!"{label}: HTTP/2 PREFACE appeared on the HTTP/1.1 channel"])
+              ++ (if (peerValues "REQUEST " lines).isEmpty then []
+                  else [s!"{label}: peer observed HTTP/2 requests: {reprStr (peerValues "REQUEST " lines)}"])
+              ++ (if peerHasExact "CLOSE 0" lines then []
+                  else [s!"{label}: peer did not observe the connection close"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+  finishRow label failures
+
+/-! ## Row 18 - adaptive ALPN refusal taxonomy -/
+
+def runAdaptiveAlpnRefusalPhase (exe : String) (certs : CertPaths) (phase mode : String)
+    (protocol : Http.Protocol.Preference)
+    (expectedOffered expectedSelected expectedHandshake : List String)
+    (pred : Http.Session.Failure TransportLeanin.Client.Error → Bool) (detail : String) :
+    IO (List String) := do
+  let label := s!"adaptive-negotiate-alpn-unsupported {phase}"
+  withPeer label exe (peerArgsTls certs mode) fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" "localhost" peer.port protocol (some certs.ca)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let out ← Standalone.run standalone
+            (requestFor "https" "localhost" peer.port "/refused")
+          let _ ← noteFailures failRef
+            (expectRunFailure s!"{label} /refused" pred detail out)
+          let closeOut ← Standalone.close standalone
+          let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            (acceptCountFailures label 1 lines
+              ++ (if peerAlpnOffered lines == expectedOffered then []
+                  else [s!"{label}: expected offered ALPN {reprStr expectedOffered}, got {reprStr (peerAlpnOffered lines)}"])
+              ++ (if peerAlpnSelected lines == expectedSelected then []
+                  else [s!"{label}: expected selected ALPN {reprStr expectedSelected}, got {reprStr (peerAlpnSelected lines)}"])
+              ++ (if peerHandshake lines == expectedHandshake then []
+                  else [s!"{label}: expected handshake {reprStr expectedHandshake}, got {reprStr (peerHandshake lines)}"])
+              ++ (if peerHasExact "NO_PREFACE" lines && peerHasExact "NO_REQUEST" lines then []
+                  else [s!"{label}: expected NO_PREFACE and NO_REQUEST"])
+              ++ (if peerAppBytesAllZero lines then []
+                  else [s!"{label}: expected zero decrypted application bytes, got {reprStr (peerAppBytes lines)}"])
+              ++ (if (peerRequests lines).isEmpty then []
+                  else [s!"{label}: peer observed request bytes: {reprStr (peerRequests lines)}"])
+              ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                  else [s!"{label}: peer observed an HTTP/1.1 request head"])
+              ++ (if peerHasExact "CLOSE 0" lines then []
+                  else [s!"{label}: peer did not observe the connection close"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+
+def runRow18 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "adaptive-negotiate-alpn-unsupported"
+  let fAdaptive ← runAdaptiveAlpnRefusalPhase exe certs "adaptive-h3-unoffered"
+    "alpn-h3-unoffered" .negotiate
+    ["h2,http/1.1"] ["h3"] ["failed"]
+    isTlsHandshakeFailure "Failure.transport (.transport (.tlsFailed .handshake))"
+  let fH2None ← runAdaptiveAlpnRefusalPhase exe certs "explicit-http2-none"
+    "alpn-none" .http2
+    ["h2"] ["none"] ["ok"]
+    isUnsupportedAlpnNone "Failure.transport (.transport (.unsupportedAlpn \"none\"))"
+  let fH2H1 ← runAdaptiveAlpnRefusalPhase exe certs "explicit-http2-h1-unoffered"
+    "alpn-http11-unoffered" .http2
+    ["h2"] ["http/1.1"] ["failed"]
+    isTlsHandshakeFailure "Failure.transport (.transport (.tlsFailed .handshake))"
+  finishRow label (fAdaptive ++ fH2None ++ fH2H1)
+
+/-! ## Row 19 - explicit and cleartext routes preserved -/
+
+def runRow19 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "adaptive-explicit-preserved"
+  let fH2 ← withPeer s!"{label} http2-serve-h2" exe (peerArgsTls certs "serve-h2")
+    fun peer => do
+      let phase := s!"{label} http2-serve-h2"
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let controls ← freshControlsIO e
+      let config ← makeStandaloneConfig "https" "localhost" peer.port .http2 (some certs.ca)
+      let failRef ← Std.Mutex.new ([] : List String)
+      let driver : LeanIn.Task.Async (List String) := do
+        match ← Standalone.new e config controls with
+        | .error err => do
+            let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+            noteFailures failRef
+              ([s!"{phase}: Standalone.new returned error {reprStr err}"]
+                ++ acceptCountFailures phase 0 lines)
+        | .ok standalone => do
+            let _ ← noteFailures failRef (← checkAcceptCountNow phase peer 0)
+            let out ← Standalone.run standalone
+              (requestFor "https" "localhost" peer.port "/preserve-h2")
+            let _ ← noteFailures failRef
+              (expectRunOk s!"{phase} /preserve-h2" 200 2 "preserve-h2".toUTF8 out)
+            let closeOut ← Standalone.close standalone
+            let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{phase} close" closeOut)
+            let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+            let requests := peerRequests lines
+            let paths := requests.map fun entry => entry.2.2
+            let conns := requests.map fun entry => entry.1
+            let _ ← noteFailures failRef
+              (acceptCountFailures phase 1 lines
+                ++ (if peerAlpnOffered lines == ["h2"] then []
+                    else [s!"{phase}: expected offered ALPN [h2], got {reprStr (peerAlpnOffered lines)}"])
+                ++ (if peerAlpnSelected lines == ["h2"] then []
+                    else [s!"{phase}: expected selected ALPN [h2], got {reprStr (peerAlpnSelected lines)}"])
+                ++ (if peerHandshake lines == ["ok"] then []
+                    else [s!"{phase}: expected peer handshake ok, got {reprStr (peerHandshake lines)}"])
+                ++ (if peerHasExact "PREFACE" lines && peerHasExact "CLIENT_SETTINGS" lines then []
+                    else [s!"{phase}: expected PREFACE and CLIENT_SETTINGS"])
+                ++ (if peerHasPositiveAppBytes lines then []
+                    else [s!"{phase}: peer did not observe positive decrypted application bytes"])
+                ++ (if paths == ["/preserve-h2"] then []
+                    else [s!"{phase}: expected request path [/preserve-h2], got {reprStr paths}"])
+                ++ (if conns.all (· == 0) then []
+                    else [s!"{phase}: expected request on connection 0, got {reprStr conns}"])
+                ++ (match requestStreamForPath? requests "/preserve-h2" with
+                    | some id =>
+                        if isPositiveOdd id then []
+                        else [s!"{phase}: /preserve-h2 stream id {id} is not positive odd"]
+                    | none => [s!"{phase}: missing stream id for /preserve-h2"])
+                ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                    else [s!"{phase}: peer observed an HTTP/1.1 request head"])
+                ++ (if peerHasExact "CLOSE 0" lines then []
+                    else [s!"{phase}: peer did not observe the connection close"]))
+        LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+      let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+      pure failures
+  let fH1 ← withPeer s!"{label} http1-h1-only" exe (peerArgsTls certs "h1-only")
+    fun peer => do
+      let phase := s!"{label} http1-h1-only"
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let controls ← freshControlsIO e
+      let config ← makeStandaloneConfig "https" "localhost" peer.port .http1 (some certs.ca)
+      let failRef ← Std.Mutex.new ([] : List String)
+      let driver : LeanIn.Task.Async (List String) := do
+        match ← Standalone.new e config controls with
+        | .error err => do
+            let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+            noteFailures failRef
+              ([s!"{phase}: Standalone.new returned error {reprStr err}"]
+                ++ acceptCountFailures phase 0 lines)
+        | .ok standalone => do
+            let _ ← noteFailures failRef (← checkAcceptCountNow phase peer 0)
+            let out ← Standalone.run standalone
+              (requestFor "https" "localhost" peer.port "/preserve-h1")
+            let _ ← noteFailures failRef
+              (expectRunOk s!"{phase} /preserve-h1" 200 1 "preserve-h1".toUTF8 out)
+            let closeOut ← Standalone.close standalone
+            let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{phase} close" closeOut)
+            let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+            let _ ← noteFailures failRef
+              (acceptCountFailures phase 1 lines
+                ++ (if peerAlpnOffered lines == ["http/1.1"] then []
+                    else [s!"{phase}: expected offered ALPN [http/1.1], got {reprStr (peerAlpnOffered lines)}"])
+                ++ (if peerAlpnSelected lines == ["http/1.1"] then []
+                    else [s!"{phase}: expected selected ALPN [http/1.1], got {reprStr (peerAlpnSelected lines)}"])
+                ++ (if peerHandshake lines == ["ok"] then []
+                    else [s!"{phase}: expected peer handshake ok, got {reprStr (peerHandshake lines)}"])
+                ++ (if peerValues "H1_FIRST_LINE " lines == ["GET /preserve-h1 HTTP/1.1"] then []
+                    else [s!"{phase}: expected first line `GET /preserve-h1 HTTP/1.1`, got {reprStr (peerValues "H1_FIRST_LINE " lines)}"])
+                ++ (if peerValues "H1_HOST " lines == [s!"localhost:{peer.port}"] then []
+                    else [s!"{phase}: expected Host localhost:{peer.port}, got {reprStr (peerValues "H1_HOST " lines)}"])
+                ++ (if peerHasExact "H2_FRAMES 0" lines then []
+                    else [s!"{phase}: expected H2_FRAMES 0"])
+                ++ (if !(peerHasExact "PREFACE" lines) then []
+                    else [s!"{phase}: HTTP/2 PREFACE appeared on the HTTP/1.1 channel"])
+                ++ (if (peerValues "REQUEST " lines).isEmpty then []
+                    else [s!"{phase}: peer observed HTTP/2 requests: {reprStr (peerValues "REQUEST " lines)}"])
+                ++ (if peerHasExact "CLOSE 0" lines then []
+                    else [s!"{phase}: peer did not observe the connection close"]))
+        LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+      let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+      pure failures
+  let fH2c ← withPeer s!"{label} cleartext-negotiate-h2c" exe peerArgsPlain
+    fun peer => do
+      let phase := s!"{label} cleartext-negotiate-h2c"
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let controls ← freshControlsIO e
+      let config ← makeStandaloneConfig "http" "127.0.0.1" peer.port .negotiate
+      let failRef ← Std.Mutex.new ([] : List String)
+      let driver : LeanIn.Task.Async (List String) := do
+        match ← Standalone.new e config controls with
+        | .error err => do
+            let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+            noteFailures failRef
+              ([s!"{phase}: Standalone.new returned error {reprStr err}"]
+                ++ acceptCountFailures phase 0 lines)
+        | .ok standalone => do
+            let _ ← noteFailures failRef (← checkAcceptCountNow phase peer 0)
+            let out ← Standalone.run standalone
+              (requestFor "http" "127.0.0.1" peer.port "/preserve-h2c")
+            let _ ← noteFailures failRef
+              (expectRunOk s!"{phase} /preserve-h2c" 200 2 "preserve-h2c".toUTF8 out)
+            let closeOut ← Standalone.close standalone
+            let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{phase} close" closeOut)
+            let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+            let requests := peerRequests lines
+            let paths := requests.map fun entry => entry.2.2
+            let conns := requests.map fun entry => entry.1
+            let _ ← noteFailures failRef
+              (acceptCountFailures phase 1 lines
+                ++ (if peerHasExact "TLS none" lines then []
+                    else [s!"{phase}: peer did not observe TLS none"])
+                ++ (if peerAlpnOffered lines == ["-"] then []
+                    else [s!"{phase}: expected offered ALPN [-], got {reprStr (peerAlpnOffered lines)}"])
+                ++ (if peerAlpnSelected lines == ["none"] then []
+                    else [s!"{phase}: expected selected ALPN [none], got {reprStr (peerAlpnSelected lines)}"])
+                ++ (if peerHandshake lines == ["ok"] then []
+                    else [s!"{phase}: expected handshake ok, got {reprStr (peerHandshake lines)}"])
+                ++ (if peerHasExact "TLS_RECORD_BYTES 0" lines then []
+                    else [s!"{phase}: peer did not report zero TLS record bytes"])
+                ++ (if peerHasExact "PREFACE" lines && peerHasExact "CLIENT_SETTINGS" lines then []
+                    else [s!"{phase}: expected PREFACE and CLIENT_SETTINGS"])
+                ++ (if peerHasPositiveAppBytes lines then []
+                    else [s!"{phase}: peer did not observe positive decrypted application bytes"])
+                ++ (if paths == ["/preserve-h2c"] then []
+                    else [s!"{phase}: expected request path [/preserve-h2c], got {reprStr paths}"])
+                ++ (if conns.all (· == 0) then []
+                    else [s!"{phase}: expected request on connection 0, got {reprStr conns}"])
+                ++ (match requestStreamForPath? requests "/preserve-h2c" with
+                    | some id =>
+                        if isPositiveOdd id then []
+                        else [s!"{phase}: /preserve-h2c stream id {id} is not positive odd"]
+                    | none => [s!"{phase}: missing stream id for /preserve-h2c"])
+                ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                    else [s!"{phase}: peer observed an HTTP/1.1 request head"])
+                ++ (if peerHasExact "CLOSE 0" lines then []
+                    else [s!"{phase}: peer did not observe the connection close"]))
+        LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+      let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+      pure failures
+  finishRow label (fH2 ++ fH1 ++ fH2c)
+
+/-! ## Row 20 - certificate refusal controls preserved -/
+
+def runAdaptiveCertRefusalPhase (exe : String) (certs : CertPaths) (phase mode host caFile : String)
+    (protocol : Http.Protocol.Preference)
+    (pred : Http.Session.Failure TransportLeanin.Client.Error → Bool) (detail : String) :
+    IO (List String) := do
+  let label := s!"adaptive-cert-refusal-preserved {phase}"
+  withPeer label exe (peerArgsTls certs mode) fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let config ← makeStandaloneConfig "https" host peer.port protocol (some caFile)
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      match ← Standalone.new e config controls with
+      | .error err => do
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          noteFailures failRef
+            ([s!"{label}: Standalone.new returned error {reprStr err}"]
+              ++ acceptCountFailures label 0 lines)
+      | .ok standalone => do
+          let _ ← noteFailures failRef (← checkAcceptCountNow label peer 0)
+          let out ← Standalone.run standalone
+            (requestFor "https" host peer.port "/refused")
+          let _ ← noteFailures failRef
+            (expectRunFailure s!"{label} /refused" pred detail out)
+          let closeOut ← Standalone.close standalone
+          let _ ← noteFailures failRef (expectStandaloneCloseNone s!"{label} close" closeOut)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            (acceptCountFailures label 1 lines
+              ++ (if peerHandshake lines == ["failed"] then []
+                  else [s!"{label}: expected peer handshake failed, got {reprStr (peerHandshake lines)}"])
+              ++ (if peerHasExact "NO_PREFACE" lines && peerHasExact "NO_REQUEST" lines then []
+                  else [s!"{label}: expected NO_PREFACE and NO_REQUEST"])
+              ++ (if peerAppBytesAllZero lines then []
+                  else [s!"{label}: expected zero decrypted application bytes, got {reprStr (peerAppBytes lines)}"])
+              ++ (if (peerRequests lines).isEmpty then []
+                  else [s!"{label}: peer observed request bytes: {reprStr (peerRequests lines)}"])
+              ++ (if (peerValues "H1_FIRST_LINE " lines).isEmpty then []
+                  else [s!"{label}: peer observed an HTTP/1.1 request head"])
+              ++ (if peerHasExact "CLOSE 0" lines then []
+                  else [s!"{label}: peer did not observe the connection close"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure failures
+
+def runRow20 (exe : String) (certs : CertPaths) : IO Bool := do
+  let label := "adaptive-cert-refusal-preserved"
+  let fAdaptiveCa ← runAdaptiveCertRefusalPhase exe certs "adaptive-untrusted-ca"
+    "serve-adaptive" "localhost" certs.ca2 .negotiate
+    isUntrustedCaFailure "Failure.transport (.transport (.tlsFailed .untrustedCa))"
+  let fAdaptiveHost ← runAdaptiveCertRefusalPhase exe certs "adaptive-hostname-mismatch"
+    "serve-adaptive" "127.0.0.1" certs.ca .negotiate
+    isHostnameMismatchFailure "Failure.transport (.transport (.tlsFailed .hostnameMismatch))"
+  let fH1Ca ← runAdaptiveCertRefusalPhase exe certs "explicit-http1-untrusted-ca"
+    "h1-only" "localhost" certs.ca2 .http1
+    isUntrustedCaFailure "Failure.transport (.transport (.tlsFailed .untrustedCa))"
+  let fH1Host ← runAdaptiveCertRefusalPhase exe certs "explicit-http1-hostname-mismatch"
+    "h1-only" "127.0.0.1" certs.ca .http1
+    isHostnameMismatchFailure "Failure.transport (.transport (.tlsFailed .hostnameMismatch))"
+  finishRow label (fAdaptiveCa ++ fAdaptiveHost ++ fH1Ca ++ fH1Host)
+
 /-! ## Entrypoint -/
 
 def absolutePath (path : String) : Bool :=
@@ -2540,9 +3088,15 @@ def run (args : List String) : IO UInt32 := do
                     ("tls-h2-cancel-deadline-scoping", runRow9 exe certs),
                     ("tls-h2-truncation-connection-loss", runRow10 exe certs),
                     ("tls-negotiation-capabilities-plan", runRow11),
-                    ("tls-h1-preserved-negotiate-http1", runRow12 exe certs),
+                    ("tls-h1-preserved-http1", runRow12 exe certs),
                     ("h2c-cleartext-preserved", runRow13 exe),
-                    ("tls-h2-non-retaining-streaming", runRow14 exe certs)
+                    ("tls-h2-non-retaining-streaming", runRow14 exe certs),
+                    ("adaptive-negotiate-h2-selected", runRow15 exe certs),
+                    ("adaptive-negotiate-h1-selected", runRow16 exe certs),
+                    ("adaptive-negotiate-no-alpn-h1", runRow17 exe certs),
+                    ("adaptive-negotiate-alpn-unsupported", runRow18 exe certs),
+                    ("adaptive-explicit-preserved", runRow19 exe certs),
+                    ("adaptive-cert-refusal-preserved", runRow20 exe certs)
                   ]
                   let mut ok := true
                   for (_id, action) in rows do

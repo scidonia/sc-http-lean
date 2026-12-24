@@ -672,20 +672,23 @@ private def closeCommand (shared : PoolShared) (latch : Latch (Option Error)) :
 
 /-! ## Public pool operations -/
 
-/-- Create an empty pool on the current owner lane's configured executor. The caller starts the
-actor with `H1Pool.actorLoop` on the same pinned lane. -/
-def H1Pool.create (connectConfig : TransportLeanin.Config)
+private def createPool (connectConfig : TransportLeanin.Config)
     (originRequest : Http.Request)
     (controls : IO TransportLeanin.Controls)
+    (seed? : Option TransportLeanin.Connection)
     (maxConnections pendingLimit : Nat)
     (drainDeadlineMs : Nat)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (binding : OwnerBinding) :
     IO H1Pool := do
   let bound := if maxConnections == 0 then 1 else maxConnections
+  let initial : Array SlotState :=
+    match seed? with
+    | none => #[]
+    | some conn => #[{ id := 0, conn := conn, busy := false, stop? := none }]
   let state ← Std.Mutex.new {
-    nextId := 0
-    slots := #[]
+    nextId := initial.size
+    slots := initial
     opening := 0
     waiters := BoundedFifo.empty pendingLimit
     maxConnections := bound
@@ -711,6 +714,34 @@ def H1Pool.create (connectConfig : TransportLeanin.Config)
     maxConnections := bound
     pendingLimit := pendingLimit
     drainDeadlineMs := drainDeadlineMs } })
+
+/-- Create an empty pool on the current owner lane's configured executor. The caller starts the
+actor with `H1Pool.actorLoop` on the same pinned lane. -/
+def H1Pool.create (connectConfig : TransportLeanin.Config)
+    (originRequest : Http.Request)
+    (controls : IO TransportLeanin.Controls)
+    (maxConnections pendingLimit : Nat)
+    (drainDeadlineMs : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (binding : OwnerBinding) :
+    IO H1Pool :=
+  createPool connectConfig originRequest controls none maxConnections pendingLimit
+    drainDeadlineMs push binding
+
+/-- Create a pool pre-seeded with one already-open connection as its first idle slot. The seed
+counts toward `maxConnections`; later slot opens connect through `connectConfig`, whose ALPN offer
+is the pool's fixed protocol. The caller starts `H1Pool.actorLoop` on the same pinned lane. -/
+def H1Pool.createSeeded (connectConfig : TransportLeanin.Config)
+    (originRequest : Http.Request)
+    (controls : IO TransportLeanin.Controls)
+    (seed : TransportLeanin.Connection)
+    (maxConnections pendingLimit : Nat)
+    (drainDeadlineMs : Nat)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (binding : OwnerBinding) :
+    IO H1Pool :=
+  createPool connectConfig originRequest controls (some seed) maxConnections pendingLimit
+    drainDeadlineMs push binding
 
 /-- Acquire one connection lease for the calling task, queued FIFO when the pool is at its
 connection bound and the bounded pending queue has room. Queue overflow returns typed `busy`

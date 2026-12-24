@@ -21,6 +21,16 @@
                               request head with the path-bound 200 body
     h1-with-h2                TLS server offering `http/1.1` and `h2`, selecting `http/1.1` when
                               the client offers it
+    serve-adaptive            TLS server offering both `h2` and `http/1.1` and selecting the first
+                              supported protocol in the client's preference order; serves H2
+                              multiplexed path-bound 200 bodies or HTTP/1.1 keep-alive requests
+                              per connection until `STOP`
+    serve-adaptive-h1         same adaptive server preferring `http/1.1` whenever the client
+                              offers it, else `h2`
+    serve-h1-no-alpn          TLS server selecting no ALPN and reporting `ALPN SELECTED none`,
+                              serving HTTP/1.1 requests
+    serve-alternating         adaptive server alternating per connection: even connection ids
+                              select `h2` when offered, odd ids select `http/1.1` when offered
     h2-reset                  TLS ALPN `h2`; reads two concurrent request HEADERS, sends
                               RST_STREAM code 7 on the first-arrived stream, serves the second its
                               path-bound 200 body, serves further sequential requests, validates
@@ -179,6 +189,7 @@ static int accept_or_stop(int listener, int *accepted_count) {
 typedef struct {
   char offered[256];
   char selected[64];
+  int conn_id;
 } AlpnObs;
 
 /* ---- Socket and TLS transport ---- */
@@ -467,6 +478,22 @@ static void record_offered(AlpnObs *obs, const unsigned char *in, unsigned int i
   }
 }
 
+/* The first protocol in the client's offered list that this server supports. */
+static const char *first_offered_supported(const unsigned char *in, unsigned int inlen) {
+  size_t pos = 0;
+  while (pos < inlen) {
+    size_t length = in[pos++];
+    if (length > inlen - pos)
+      break;
+    if (length == 2 && memcmp(in + pos, "h2", 2) == 0)
+      return "h2";
+    if (length == 8 && memcmp(in + pos, "http/1.1", 8) == 0)
+      return "http/1.1";
+    pos += length;
+  }
+  return NULL;
+}
+
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                           const unsigned char *in, unsigned int inlen, void *arg) {
   const char *mode = (const char *)arg;
@@ -477,10 +504,30 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
     choice = "http/1.1";
   else if (strcmp(mode, "alpn-h3-unoffered") == 0)
     choice = "h3";
-  else if (strcmp(mode, "alpn-none") == 0) {
+  else if (strcmp(mode, "alpn-none") == 0 || strcmp(mode, "serve-h1-no-alpn") == 0) {
     if (obs != NULL)
       snprintf(obs->selected, sizeof obs->selected, "none");
     return SSL_TLSEXT_ERR_NOACK;
+  } else if (strcmp(mode, "serve-adaptive") == 0) {
+    choice = first_offered_supported(in, inlen);
+  } else if (strcmp(mode, "serve-adaptive-h1") == 0) {
+    if (offered_has(in, inlen, "http/1.1"))
+      choice = "http/1.1";
+    else if (offered_has(in, inlen, "h2"))
+      choice = "h2";
+  } else if (strcmp(mode, "serve-alternating") == 0) {
+    int conn_id = obs != NULL ? obs->conn_id : 0;
+    if (conn_id % 2 == 0) {
+      if (offered_has(in, inlen, "h2"))
+        choice = "h2";
+      else if (offered_has(in, inlen, "http/1.1"))
+        choice = "http/1.1";
+    } else {
+      if (offered_has(in, inlen, "http/1.1"))
+        choice = "http/1.1";
+      else if (offered_has(in, inlen, "h2"))
+        choice = "h2";
+    }
   } else if (strcmp(mode, "h1-only") == 0) {
     if (offered_has(in, inlen, "http/1.1"))
       choice = "http/1.1";
@@ -517,6 +564,7 @@ static int tls_accept_conn(SSL_CTX *ctx, int fd, int conn_id, const char *mode, 
   conn->fd = fd;
   conn->conn_id = conn_id;
   memset(obs, 0, sizeof *obs);
+  obs->conn_id = conn_id;
   snprintf(obs->selected, sizeof obs->selected, "none");
   SSL *ssl = SSL_new(ctx);
   if (ssl == NULL) {
@@ -1246,6 +1294,263 @@ static int serve_h1(SSL_CTX *ctx, int listener, const char *mode, int conn_id) {
   free(log.bytes);
   conn_close_tls(&conn, 0);
   return 0;
+}
+
+/* ---- Adaptive / mixed-protocol serving helpers ---- */
+
+static int byte_log_has_preface(const ByteLog *log) {
+  if (log == NULL || log->bytes == NULL)
+    return 0;
+  for (size_t index = 0; index + sizeof client_preface <= log->length; index++) {
+    if (memcmp(log->bytes + index, client_preface, sizeof client_preface) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+/* Serve one already-handshaked HTTP/2 connection until the client closes or fails. */
+static int adaptive_h2_session(Conn *conn, int conn_id) {
+  if (send_default_settings(conn) != 0)
+    return -1;
+  if (read_preface_and_settings(conn, NULL, 0) != 0)
+    return -1;
+  int result = 0;
+  for (;;) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    size_t length = 0;
+    if (read_frame(conn, header, &payload, &length) != 0) {
+      out_line("APPBYTES %d\n", conn->app_bytes);
+      out_line("CLOSE %d\n", conn_id);
+      break;
+    }
+    unsigned type = header[3];
+    if (type == FRAME_HEADERS) {
+      uint32_t stream_id = frame_stream_id(header);
+      if (stream_id == 0 || (stream_id & 1u) == 0) {
+        fail_line("connection %d request HEADERS named even or zero stream %u", conn_id,
+                  stream_id);
+        free(payload);
+        result = -1;
+        break;
+      }
+      unsigned char *block = NULL;
+      size_t block_len = 0;
+      if (read_headers_block(conn, header, payload, length, &block, &block_len) != 0) {
+        fail_line("connection %d reading the HEADERS block failed", conn_id);
+        result = -1;
+        break;
+      }
+      char path[256];
+      if (decode_path(block, block_len, path, sizeof path) != 0) {
+        fail_line("connection %d could not decode the :path of stream %u", conn_id, stream_id);
+        free(block);
+        result = -1;
+        break;
+      }
+      free(block);
+      out_line("REQUEST %d %u %s\n", conn_id, stream_id, path);
+      if (respond_path_bound(conn, stream_id, path) != 0) {
+        fail_line("connection %d sending the response for stream %u failed", conn_id, stream_id);
+        result = -1;
+        break;
+      }
+      continue;
+    }
+    if (type == FRAME_SETTINGS || type == FRAME_PING || type == FRAME_WINDOW_UPDATE) {
+      if (handle_control_frame(conn, header, payload, length) != 0) {
+        free(payload);
+        fail_line("connection %d sending a control frame failed", conn_id);
+        result = -1;
+        break;
+      }
+      free(payload);
+      continue;
+    }
+    free(payload);
+  }
+  return result;
+}
+
+/* Serve sequential HTTP/1.1 requests on one already-handshaked connection until the client
+ * closes. Each request head yields its own path-bound 200 response and `H1_FIRST_LINE` record. */
+static int adaptive_h1_session(Conn *conn, int conn_id) {
+  ByteLog log = {0};
+  int first_request = 1;
+  for (;;) {
+    unsigned char head[8192];
+    size_t used = 0;
+    int head_done = 0;
+    while (!head_done && used < sizeof head) {
+      size_t got = 0;
+      if (!conn_recv_some(conn, head + used, 1, &got))
+        break;
+      if (byte_log_append(&log, head + used, got) != 0) {
+        fail_line("connection %d could not record decrypted bytes", conn_id);
+        free(log.bytes);
+        return -1;
+      }
+      used += got;
+      if (used >= 4 && memcmp(head + used - 4, "\r\n\r\n", 4) == 0)
+        head_done = 1;
+    }
+    if (!head_done) {
+      if (used == 0)
+        break;
+      out_line("H2_FRAMES %d\n", byte_log_has_preface(&log));
+      out_line("APPBYTES %d\n", conn->app_bytes);
+      out_line("CLOSE %d\n", conn_id);
+      fail_line("connection %d closed before the HTTP/1.1 request head ended", conn_id);
+      free(log.bytes);
+      return -1;
+    }
+    if (first_request) {
+      if (used >= 24 && memcmp(head, client_preface, 24) == 0) {
+        fail_line("connection %d sent an HTTP/2 preface on the HTTP/1.1 route", conn_id);
+        free(log.bytes);
+        return -1;
+      }
+      first_request = 0;
+    }
+    head[used] = '\0';
+    char *line_end = strstr((char *)head, "\r\n");
+    if (line_end == NULL) {
+      fail_line("connection %d request head has no line terminator", conn_id);
+      free(log.bytes);
+      return -1;
+    }
+    *line_end = '\0';
+    out_line("H1_FIRST_LINE %s\n", (char *)head);
+    char host[256];
+    host[0] = '\0';
+    char *cursor = line_end + 2;
+    while (cursor != NULL && *cursor != '\0' && cursor < (char *)head + used) {
+      char *next = strstr(cursor, "\r\n");
+      if (next != NULL)
+        *next = '\0';
+      if (strncasecmp(cursor, "Host:", 5) == 0) {
+        char *value = cursor + 5;
+        while (*value == ' ' || *value == '\t')
+          value++;
+        snprintf(host, sizeof host, "%s", value);
+        break;
+      }
+      if (next == NULL)
+        break;
+      cursor = next + 2;
+    }
+    out_line("H1_HOST %s\n", host);
+    char method[32];
+    char target[256];
+    if (sscanf((char *)head, "%31s %255s", method, target) != 2) {
+      fail_line("connection %d could not parse the request line %s", conn_id, (char *)head);
+      free(log.bytes);
+      return -1;
+    }
+    char body[256];
+    if (path_body(target, body, sizeof body) != 0) {
+      free(log.bytes);
+      return -1;
+    }
+    char response[1024];
+    int response_len = snprintf(response, sizeof response,
+      "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\nContent-Type: text/plain\r\n\r\n%s",
+      strlen(body), body);
+    if (response_len <= 0 || (size_t)response_len >= sizeof response ||
+        conn_send_all(conn, (const unsigned char *)response, (size_t)response_len) != 0) {
+      fail_line("connection %d sending the HTTP/1.1 response failed", conn_id);
+      free(log.bytes);
+      return -1;
+    }
+  }
+  out_line("H2_FRAMES %d\n", byte_log_has_preface(&log));
+  out_line("APPBYTES %d\n", conn->app_bytes);
+  out_line("CLOSE %d\n", conn_id);
+  free(log.bytes);
+  return 0;
+}
+
+static int serve_adaptive_connection(SSL_CTX *ctx, int fd, int conn_id, const char *mode) {
+  Conn conn;
+  AlpnObs obs;
+  if (!tls_accept_conn(ctx, fd, conn_id, mode, &conn, &obs)) {
+    int result = drain_no_application(&conn);
+    conn_close_tls(&conn, 0);
+    return result;
+  }
+  int selected_h2 = strcmp(obs.selected, "h2") == 0;
+  if (strcmp(mode, "serve-h1-no-alpn") == 0 && strcmp(obs.selected, "none") != 0) {
+    fail_line("connection %d selected ALPN %s, expected none", conn_id, obs.selected);
+    conn_close_tls(&conn, 0);
+    return -1;
+  }
+  int result;
+  if (selected_h2) {
+    result = adaptive_h2_session(&conn, conn_id);
+  } else {
+    if (strcmp(obs.selected, "http/1.1") != 0 && strcmp(obs.selected, "none") != 0) {
+      fail_line("connection %d selected ALPN %s, expected http/1.1 or none", conn_id,
+                obs.selected);
+      conn_close_tls(&conn, 0);
+      return -1;
+    }
+    result = adaptive_h1_session(&conn, conn_id);
+  }
+  conn_close_tls(&conn, 1);
+  return result;
+}
+
+static void *serve_adaptive_thread(void *argument) {
+  ServeArg *arg = (ServeArg *)argument;
+  arg->ok = serve_adaptive_connection(arg->ctx, arg->fd, arg->conn_id, arg->mode) == 0;
+  return NULL;
+}
+
+static int serve_adaptive_loop(SSL_CTX *ctx, int listener, const char *mode) {
+  pthread_t threads[16];
+  ServeArg *args[16] = {0};
+  int thread_count = 0;
+  int accepted_count = 0;
+  int result = 0;
+  for (int conn_id = 0; conn_id < 16; conn_id++) {
+    int fd = accept_or_stop(listener, &accepted_count);
+    if (fd == -1)
+      break;
+    if (fd < 0) {
+      result = -1;
+      break;
+    }
+    ServeArg *arg = malloc(sizeof *arg);
+    if (arg == NULL) {
+      close(fd);
+      result = -1;
+      break;
+    }
+    arg->ctx = ctx;
+    arg->fd = fd;
+    arg->conn_id = conn_id;
+    arg->mode = mode;
+    arg->ok = 0;
+    if (pthread_create(&threads[thread_count], NULL, serve_adaptive_thread, arg) != 0) {
+      free(arg);
+      close(fd);
+      result = -1;
+      break;
+    }
+    args[thread_count] = arg;
+    thread_count++;
+    accepted_count++;
+  }
+  for (int index = 0; index < thread_count; index++) {
+    pthread_join(threads[index], NULL);
+    if (!args[index]->ok) {
+      fail_line("connection %d failed its wire validation", args[index]->conn_id);
+      result = -1;
+    }
+    free(args[index]);
+    args[index] = NULL;
+  }
+  return result;
 }
 
 /* ---- Mode: h2-reset ---- */
@@ -2261,6 +2566,9 @@ int main(int argc, char **argv) {
     result = serve_refusal(ctx, listener, mode, 0);
   } else if (strcmp(mode, "h1-only") == 0 || strcmp(mode, "h1-with-h2") == 0) {
     result = serve_h1(ctx, listener, mode, 0);
+  } else if (strcmp(mode, "serve-adaptive") == 0 || strcmp(mode, "serve-adaptive-h1") == 0 ||
+             strcmp(mode, "serve-h1-no-alpn") == 0 || strcmp(mode, "serve-alternating") == 0) {
+    result = serve_adaptive_loop(ctx, listener, mode);
   } else if (strcmp(mode, "h2-reset") == 0) {
     result = serve_h2_reset(ctx, listener, mode, 0);
   } else if (strcmp(mode, "h2-goaway") == 0) {
