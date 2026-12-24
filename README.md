@@ -447,7 +447,7 @@ or closed receive, and the additive `UpgradeChannel.recvWith?` takes per-call
 typed receive outcome unchanged. On `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` they govern the
 connection reader, and
 `DispatchOptions.stop?` remains route teardown only and is not a connection-read control.
-The H1 and H2 streaming-response-sink sibling routes add an owner-lane response plan alongside the finite `BodySource` path: the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus` types; opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) with `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`; and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) with `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. A streaming plan commits and flushes its response head before the producer runs, provides backpressured ready/write pieces, end/trailers and waitClosed/cancel observation; H1 producers run on the owner lane and expose chunked request trailers through `PinnedStreamingRequest.body.next`, while H2 producers run off-owner through capacity-1 `StreamJob` paths on both dispatch selections, and no blocking-pool worker is pinned per idle or gated stream. `.finite` plans delegate to the existing eager, attested, prefetch, mailbox, credit and trailer-aware fast paths unchanged, and every existing route contract remains unchanged. The package contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 assertions across PS1–PS10 for head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset; the H1 single-pinned streaming contract pins 346 assertions across R1–R8 (R8 owner-lane/refusals/containment/stop-drain) and the H1 route fast-path contract pins 1135 assertions including R6 finite sink-route parity. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted.
+The H1 and H2 streaming-response-sink sibling routes add an owner-lane response plan alongside the finite `BodySource` path: the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus` types; opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) with `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`; and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) with `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. A streaming plan commits and flushes its response head before the producer runs, provides backpressured ready/write pieces, end/trailers and waitClosed/cancel observation; H1 producers run on the owner lane and expose chunked request trailers through `PinnedStreamingRequest.body.next`, while H2 producers run off-owner through capacity-1 `StreamJob` paths on both dispatch selections, and no blocking-pool worker is pinned per idle or gated stream. `.finite` plans delegate to the existing eager, attested, prefetch, mailbox, credit and trailer-aware fast paths unchanged, and every existing route contract remains unchanged. The package contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 assertions across PS1–PS10 for head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset; the H1 single-pinned streaming contract pins 346 assertions across R1–R8 (R8 owner-lane/refusals/containment/stop-drain) and the H1 route fast-path contract pins 1135 assertions including R6 finite sink-route parity. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted. The current opt-in H2 bodyful composition adds the trailing `(ownerLaneHandler : Bool := false)` parameter on `serveH2CarrierGroupPinnedStreamingSink` and the `H2BodyReader.toBodySource : H2BodyReader → IO Http.BodySource` off-owner pull adapter: a handler lifts the adapter, sets `Request.bodySource := some source`, and opens an upstream `.streaming` exchange to forward the live H2 request body incrementally, with response head/status/headers pass-through and concurrent request-body pumping (`.duplex` remains raw piece-level only). PX9 fixture rows cover H2-to-H1 and H2-to-H2 live forwarding, the head pass-through row, bodyless and default-gap controls, and downstream reset-mid-body scoping, using a dedicated test-only upstream-client executor lane separate from the single-worker server route executor; PX7 remains the default-dispatch gap/bodyless control.
 
 `serveH1SinglePinnedBuffered` is the caller-owned route: it is called on the caller's `withCarrierLoop`
 thread, binds and announces its own listener, places each admitted connection's body and completion
@@ -666,8 +666,10 @@ fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn 
 recorded under **Scope rulings and open follow-ups**: mailbox route adoption and speedups remain
 deferred (`#298` option 2+1 / scope ruling, `#302`/`#316`) with existing merged mailbox rows
 preserved and not claimed lock-free or faster; `#319` remains the sequential/non-eager residual;
-`#235` remains deferred (H2 downstream request-body streaming/duplex public-primitive composition
-gap); unmatched-thread rows are diagnostic-only and matched-thread rows are the only accepted
+the H2 downstream request-body streaming/duplex composition gap (`#235`) is now covered by the
+opt-in `serveH2CarrierGroupPinnedStreamingSink` `ownerLaneHandler` parameter and
+`H2BodyReader.toBodySource` adapter described above, while default `.mailbox` dispatch and `.inline`
+whole-body buffering remain unchanged; unmatched-thread rows are diagnostic-only and matched-thread rows are the only accepted
 Node/hyper comparison; LeanIn `v0.34.0` is the current pin and carries the `#315`/`#316`
 teardown fixes and `#319`/`#298`/`#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin
 adoption and runtime verification**.
@@ -1165,7 +1167,14 @@ request bytes, headers and replay behavior keep their legacy behavior.
   the request head and whole body or `bodySource` before reading the response head (write-first
   limit), while interleaved duplex request-body streaming remains HTTP/2-only and HTTP/1.1 refuses
   `.duplex`/`.subscription` typed. The server's routes speak HTTP/1.1 and its `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline`
-  and `serveH2SinglePinnedStreaming` routes serve h2c HTTP/2. gRPC is not implemented.
+  and `serveH2SinglePinnedStreaming` routes serve h2c HTTP/2. Its streaming-sink
+  `serveH2CarrierGroupPinnedStreamingSink` route accepts the opt-in trailing
+  `(ownerLaneHandler : Bool := false)` parameter for owner-lane bodyful `.mailbox` handlers, and
+  `H2BodyReader.toBodySource : H2BodyReader → IO Http.BodySource` exposes a fresh single-use,
+  off-owner pullable `Http.BodySource` over a live H2 request body (length absent, trailers mapped
+  to `.end`, reset/GOAWAY/error mapped to `.error`); composing it with upstream `.streaming`
+  forwards a live request body incrementally with response head/status/headers pass-through, while
+  `.duplex` remains raw piece-level only. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through
@@ -1249,8 +1258,10 @@ downstream/upstream protocol cells; it covers delayed-token head/no-lookahead or
 headers/status/trailers, more than four concurrent streams, bounded backpressure and credit,
 downstream/upstream cancel, upstream reset/timeout/GOAWAY mapping, H1 request streaming and
 `RequestLimits`, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and
-connection reuse/drain, and reports H2 request-body streaming/duplex as unsupported over the
-public primitives:
+connection reuse/drain; the v0.27.0 recorded fixture reports H2 request-body streaming/duplex as unsupported over the
+public primitives, while the current fixture also covers PX9 opt-in live H2 request-body forwarding
+and `.streaming` head pass-through rows with bodyless, default-gap and reset-scoping controls and a
+dedicated test-only upstream-client executor lane (no library proxy route, policy or configuration):
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd tests/proxy && lake build proxy-streaming-fixture-check && timeout --kill-after=1s 180s lake exe proxy-streaming-fixture-check'

@@ -394,3 +394,13 @@ lean_exe «http-server-leanin-proxy-streaming-sink-contract» where
   root := `ProxyStreamingSinkContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 request-body streaming and duplex-primitive contract: check-owned loopback raw
+HTTP/2 peers and an origin peer drive the opt-in owner-lane handler route and the live
+`H2BodyReader.toBodySource` bridge across incremental forwarding, bidirectional head pass-through,
+bounded flow control, and reset/GOAWAY scoping. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-request-duplex-contract» where
+  root := `H2RequestDuplexContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

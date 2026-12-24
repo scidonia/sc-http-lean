@@ -253,6 +253,11 @@ structure OriginScript where
   /-- Terminal action taken after the response head and exactly this many tokens; a count
   beyond the script's tokens sends every token first. -/
   failAfterTokens : Option (Nat × OriginFailure) := none
+  /-- Record HTTP/1.1 request-body pieces as each chunk is read instead of once after the whole
+  body arrives; the default path records one complete piece. -/
+  incrementalRequestBody : Bool := false
+  /-- Hold the HTTP/2 response end until the request's END_STREAM has arrived. -/
+  endAfterRequestBody : Bool := false
 deriving Inhabited
 
 def OriginScript.forWorkload (workload : TokenWorkload)
@@ -288,6 +293,7 @@ structure OriginBodyPiece where
   path : String
   bytes : ByteArray
   endStream : Bool
+deriving Inhabited
 
 structure OriginTokenSent where
   connection : Nat
@@ -314,6 +320,8 @@ structure OriginShared where
   failures : Std.Mutex (List String)
   frames : Std.Mutex (List OriginFrame)
   cancelledStreams : Std.Mutex (List (Nat × UInt32))
+  /-- Released when the origin records its first request-body piece. -/
+  bodyObserved : Latch
   ready : Ready
   pushRef : Std.Mutex (Option (LeanIn.Task.Item → BaseIO Unit))
 
@@ -327,6 +335,7 @@ def OriginShared.new : IO OriginShared := do
     failures := ← Std.Mutex.new ([] : List String)
     frames := ← Std.Mutex.new ([] : List OriginFrame)
     cancelledStreams := ← Std.Mutex.new ([] : List (Nat × UInt32))
+    bodyObserved := ← Latch.new
     ready := ← Ready.new
     pushRef := ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit)) }
 
@@ -341,6 +350,7 @@ def OriginShared.recordSent (shared : OriginShared) (sent : OriginTokenSent) : I
 
 def OriginShared.recordBody (shared : OriginShared) (piece : OriginBodyPiece) : IO Unit := do
   shared.bodies.atomically do set (piece :: (← get))
+  shared.bodyObserved.release
 
 def OriginShared.recordCancelledStream (shared : OriginShared) (connection : Nat)
     (streamId : UInt32) : IO Unit := do
@@ -696,6 +706,68 @@ partial def h1ReadChunkedBody (input : H1ConnInput) (acc : ByteArray) :
               | none => pure none
               | some _ => h1ReadChunkedBody input (acc ++ bytes)
 
+partial def h1ReadChunkedBodyIncremental (shared : OriginShared) (connId : Nat)
+    (path : String) (input : H1ConnInput) (acc : ByteArray) :
+    LeanIn.Task.EAsync IO.Error (Option ByteArray) := do
+  match ← h1ReadLine input with
+  | none => pure none
+  | some line =>
+      let sizeText := trimText ((line.splitOn ";").headD line)
+      match parseHexNat sizeText with
+      | none => pure none
+      | some 0 => do
+          let rec skipTrailers : LeanIn.Task.EAsync IO.Error (Option ByteArray) := do
+            match ← h1ReadLine input with
+            | none => pure none
+            | some "" => do
+                ioAsync (shared.recordBody {
+                  connection := connId, streamId := 0, path := path,
+                  bytes := ByteArray.empty, endStream := true })
+                pure (some acc)
+            | some _ => skipTrailers
+          skipTrailers
+      | some count => do
+          match ← h1ReadExact input count with
+          | none => pure none
+          | some bytes => do
+              match ← h1ReadLine input with
+              | none => pure none
+              | some _ => do
+                  ioAsync (shared.recordBody {
+                    connection := connId, streamId := 0, path := path,
+                    bytes := bytes, endStream := false })
+                  h1ReadChunkedBodyIncremental shared connId path input (acc ++ bytes)
+
+def h1ReadFixedBodyIncremental (shared : OriginShared) (connId : Nat)
+    (path : String) (input : H1ConnInput)
+    (headers : Array (String × String)) :
+    LeanIn.Task.EAsync IO.Error (Option ByteArray) := do
+  match h1HeaderValue? headers "content-length" with
+  | some value =>
+      match (trimText value).toNat? with
+      | some count => do
+          match ← h1ReadExact input count with
+          | none => pure none
+          | some bytes => do
+              if !bytes.isEmpty then
+                ioAsync (shared.recordBody {
+                  connection := connId, streamId := 0, path := path,
+                  bytes := bytes, endStream := true })
+              pure (some bytes)
+      | none => pure (some ByteArray.empty)
+  | none => pure (some ByteArray.empty)
+
+def h1ReadRequestBodyIncremental (shared : OriginShared) (connId : Nat)
+    (path : String) (input : H1ConnInput)
+    (headers : Array (String × String)) :
+    LeanIn.Task.EAsync IO.Error (Option ByteArray) := do
+  match h1HeaderValue? headers "transfer-encoding" with
+  | some value =>
+      if hasChunkedCoding value then
+        h1ReadChunkedBodyIncremental shared connId path input ByteArray.empty
+      else h1ReadFixedBodyIncremental shared connId path input headers
+  | none => h1ReadFixedBodyIncremental shared connId path input headers
+
 def h1ReadRequestBody (input : H1ConnInput)
     (headers : Array (String × String)) :
     LeanIn.Task.EAsync IO.Error (Option ByteArray) := do
@@ -833,20 +905,22 @@ partial def h1ConnectionMain (shared : OriginShared) (defaultScript : OriginScri
               ioAsync (shared.recordFrame {
                 connection := connId, direction := "client", kind := "REQUEST", streamId := 0,
                 path? := some path, payload := headBytes })
-              match ← h1ReadRequestBody input headers with
+              let script := chooseScript defaultScript routes path
+              match ← (if script.incrementalRequestBody then
+                  h1ReadRequestBodyIncremental shared connId path input headers
+                else h1ReadRequestBody input headers) with
               | none => pure ()
               | some body => do
                   ioAsync (shared.recordRequest {
                     connection := connId, method := method, target := target, path := path,
                     headers := headers, body := body })
-                  if !body.isEmpty then do
+                  if !script.incrementalRequestBody && !body.isEmpty then do
                     ioAsync (shared.recordBody {
                       connection := connId, streamId := 0, path := path, bytes := body,
                       endStream := true })
                     ioAsync (shared.recordFrame {
                       connection := connId, direction := "client", kind := "BODY", streamId := 0,
                       path? := some path, payload := body })
-                  let script := chooseScript defaultScript routes path
                   let keepGoing ← h1SendScript shared connId conn hooks input path script
                   if keepGoing then loop
                   else do
@@ -899,6 +973,7 @@ def originThreadMain (latches : Array Latch) (ready : Ready) (shared : OriginSha
       let peerExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
       let push := LeanIn.Runtime.sharedPush peerExecutor
       shared.pushRef.atomically do set (some push)
+      Latch.attachPush shared.bodyObserved push
       for latch in latches do
         Latch.attachPush latch push
       let outcome ← LeanIn.Runtime.runOn loop peerExecutor (program stopCell)
@@ -1114,7 +1189,8 @@ def H2OriginConnCtx.performFailure (ctx : H2OriginConnCtx) (streamId : UInt32)
       ioAsync (do try LeanIn.Runtime.Io.close ctx.conn catch _ => pure ())
 
 partial def h2OriginSendScript (ctx : H2OriginConnCtx) (streamId : UInt32)
-    (path : String) (script : OriginScript) : LeanIn.Task.EAsync IO.Error Unit := do
+    (path : String) (script : OriginScript) (endLatch : Latch) :
+    LeanIn.Task.EAsync IO.Error Unit := do
   match script.failBeforeHead with
   | some failure => ctx.performFailure streamId failure
   | none => do
@@ -1152,6 +1228,7 @@ partial def h2OriginSendScript (ctx : H2OriginConnCtx) (streamId : UInt32)
           match script.failAfterTokens with
           | some (_, failure) => ctx.performFailure streamId failure
           | none => do
+              if script.endAfterRequestBody then Latch.await endLatch
               try
                 if script.trailers.isEmpty then
                   ctx.sendFrame (h2DataFrame streamId ByteArray.empty true)
@@ -1196,7 +1273,7 @@ partial def h2OriginConnectionMain (shared : OriginShared) (config : H2OriginCon
             | .ok serverSettingsFrame => do
                 ctx.sendFrame serverSettingsFrame
                 ctx.sendFrame Http.H2.Codec.Settings.ackFrame
-                let rec loop (paths : List (UInt32 × String)) :
+                let rec loop (paths : List (UInt32 × String × Latch)) :
                     LeanIn.Task.EAsync IO.Error Unit := do
                   match ← h2OriginReadFrame? ctx with
                   | none => do
@@ -1224,11 +1301,15 @@ partial def h2OriginConnectionMain (shared : OriginShared) (config : H2OriginCon
                           Http.H2.Codec.Flags.endStream
                         let path :=
                           match paths.find? (fun entry => entry.1 == frame.streamId) with
-                          | some entry => entry.2
+                          | some entry => entry.2.1
                           | none => ""
                         ioAsync (shared.recordBody {
                           connection := connId, streamId := frame.streamId, path := path,
                           bytes := payload, endStream := endStream })
+                        if endStream then
+                          match paths.find? (fun entry => entry.1 == frame.streamId) with
+                          | some entry => ioAsync (Latch.release entry.2.2)
+                          | none => pure ()
                       if frame.frameType == .rstStream then
                         ioAsync (shared.recordCancelledStream connId frame.streamId)
                       if frame.frameType == .settings
@@ -1257,10 +1338,16 @@ partial def h2OriginConnectionMain (shared : OriginShared) (config : H2OriginCon
                             ioAsync (shared.recordRequest {
                               connection := connId, method := method, target := path,
                               path := path, headers := regular })
-                            let paths := (frame.streamId, path) ::
+                            let endLatch ← ioAsync Latch.new
+                            let push ← ioAsync shared.push
+                            ioAsync (Latch.attachPush endLatch push)
+                            if Http.H2.Codec.Flags.has frame.flags
+                                Http.H2.Codec.Flags.endStream then
+                              ioAsync (Latch.release endLatch)
+                            let paths := (frame.streamId, path, endLatch) ::
                               paths.filter (fun entry => entry.1 != frame.streamId)
                             let _ ← LeanIn.Task.MonadAsync.spawn
-                              (try h2OriginSendScript ctx frame.streamId path script
+                              (try h2OriginSendScript ctx frame.streamId path script endLatch
                                catch _ => pure ())
                             loop paths
                         | none => loop paths

@@ -196,6 +196,7 @@ import LeanIn.Task.Error
 import LeanIn.Task.Slot
 import LeanIn.Task.Sync
 import Std.Data.HashMap
+import Std.Sync.Mutex
 
 namespace HttpServerLeanin
 
@@ -244,6 +245,106 @@ body (and a bodyless stream's cursor likewise reports `.end`). -/
 structure H2BodyReader where
   /-- The next observation from the body. -/
   next : LeanIn.Task.EAsync IO.Error H2BodyRead
+
+/-- Step one body read to completion with an unbound context and a no-op push. The cursor's own
+captured push drives its awaits, so the completion callback may run synchronously in `step` or
+later on the worker that fires the cursor's awaited operation; either way the single result is
+published under a mutex and the caller waits on a condition variable. -/
+private def stepH2BodyReadIO (next : LeanIn.Task.EAsync IO.Error H2BodyRead) :
+    IO (Except IO.Error H2BodyRead) := do
+  let outcome ← Std.Mutex.new (none : Option (Except IO.Error H2BodyRead))
+  let ready ← Std.Condvar.new
+  let publish (value : Except IO.Error H2BodyRead) : IO Unit := do
+    outcome.atomically do
+      if (← get).isNone then
+        set (some value)
+    ready.notifyAll
+  let cancel ← LeanIn.Task.Cancel.new
+  let ctx := LeanIn.Task.Ctx.unbound cancel (fun _ => pure ())
+  try
+    next.step (fun value _ => publish value) ctx
+  catch error =>
+    publish (.error error)
+  outcome.atomicallyOnce ready
+    (pred := do pure (← get).isSome)
+    (k := do
+      match ← get with
+      | some value => pure value
+      | none =>
+          pure (.error (.userError "the HTTP/2 request body pull completed without a result")))
+
+/-- Pull the next request body observation for a live body source, preserving the cumulative
+offset relation the HTTP/2 cursor assigns, skipping empty non-final pieces, yielding an
+`endStream` piece before the following `.end`, mapping request trailers to `.end`, and preserving
+cursor failure details as `.error`. -/
+private partial def pullBodySourceReadIO (reader : H2BodyReader)
+    (expectedOffset : IO.Ref Nat) (ended : IO.Ref Bool)
+    (failure : IO.Ref (Option String)) : IO Http.BodyRead := do
+  match ← failure.get with
+  | some detail => pure (.error detail)
+  | none =>
+      if ← ended.get then
+        pure .end
+      else
+        match ← stepH2BodyReadIO reader.next with
+        | .error error =>
+            let detail := toString error
+            failure.set (some detail)
+            pure (.error detail)
+        | .ok observation =>
+            match observation with
+            | .piece offset bytes endStream =>
+                let expected ← expectedOffset.get
+                if offset != expected then
+                  let detail :=
+                    s!"the HTTP/2 request body chunk at offset {offset} does not continue the previous chunk at {expected}"
+                  failure.set (some detail)
+                  pure (.error detail)
+                else
+                  expectedOffset.set (expected + bytes.size)
+                  if bytes.isEmpty && !endStream then
+                    pullBodySourceReadIO reader expectedOffset ended failure
+                  else
+                    if endStream then
+                      ended.set true
+                    pure (.piece bytes)
+            | .trailers _ =>
+                ended.set true
+                pure .end
+            | .end =>
+                ended.set true
+                pure .end
+            | .error detail =>
+                failure.set (some detail)
+                pure (.error detail)
+
+/-- The live `Http.BodySource` form of this request body cursor: `length` is absent, there is no
+eager attestation, and `openReader` is single-use — a second open yields a reader whose first
+pull returns a typed `.error` instead of replaying a non-replayable live body. Each pull steps
+the cursor's `EAsync` computation under an unbound context with a no-op push while the cursor's
+captured route push drives its awaits, waiting on a mutex and condition variable so the pull can
+be called from an off-owner consumer such as a transport body pump.
+
+A cursor is pulled off-owner; a handler running on the connection's owner lane must not block on
+a pull, because the owner lane drives the frame and credit steps the awaited cursor operation
+needs. Empty non-final pieces are skipped, an `endStream` piece yields its chunk before the
+following `.end`, request trailers map to `.end`, and cursor errors or thrown IO exceptions are
+delivered as `.error` with the original detail. -/
+def H2BodyReader.toBodySource (reader : H2BodyReader) : IO Http.BodySource := do
+  let opened ← IO.mkRef false
+  pure
+    { length := none
+      openReader := do
+        let wasOpened : Bool ← opened.swap true
+        if wasOpened then
+          let refused : IO Http.BodyRead :=
+            pure (.error "the HTTP/2 request body source is single-use and was already opened")
+          pure { next := refused }
+        else
+          let expectedOffset ← IO.mkRef (0 : Nat)
+          let ended ← IO.mkRef false
+          let failure ← IO.mkRef (none : Option String)
+          pure { next := pullBodySourceReadIO reader expectedOffset ended failure } }
 
 /-- A request as `serveH2CarrierGroupPinnedStreaming` delivers it to an `H2StreamingHandler`: its stream identity, its parsed head,
 and a live cursor over the body octets in the cumulative offset order the pure core defined. -/
@@ -844,6 +945,7 @@ private structure ConnectionRuntime where
   hooks : LeanIn.Runtime.Hooks
   dispatch : H2Dispatch
   inlineResponsePrefetch : Bool
+  liveOwnerHandler : Bool
   events : Option (LeanIn.Task.Sync.Channel ServerEvent)
   streamsRef : IO.Ref (Array StreamRuntime)
   inlineStateCell : LeanIn.Runtime.OwnerLaneCell InlineState
@@ -2299,6 +2401,37 @@ private async def streamWorkerMachine (u : Unit)
   | .closed => return ()
   | .empty => return ()
 
+/-- The plain `Task.Async` receiver of a bodyful `.mailbox` stream when owner-lane handler
+execution is opted in: the same receive-work-run-drain loop as `streamWorkerMachine`, interpreted
+in a plain async computation spawned through `connection.spawnWorker` so the handler inherits the
+firing worker's owner-lane identity instead of the compiled machine's ownerless await context. -/
+private partial def streamWorkerOwnerLane
+    (streamId : UInt32) (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
+    (reset : IO.Ref Bool) (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (stage? : Option StageConnection) (ticket : Nat) : LeanIn.Task.Async Unit := do
+  let _bumped ← stageBumpAsync stage? ticket stageIndexChannelCrossings
+  match ← LeanIn.Task.Sync.Channel.recv mailbox with
+  | .value (.work item0) =>
+      let job : H2WorkItem := item0
+      let wasReset ← LeanIn.Task.Async.ofIO reset.get
+      match wasReset with
+      | Bool.true =>
+          let _drained ← drainClosedMailbox mailbox stage? ticket
+          pure ()
+      | Bool.false =>
+          let _ran ← Dispatch.MailboxJob.run job
+          let _drained ← drainAfterWork streamId mailbox reset events stage? ticket
+          pure ()
+  | .value _ =>
+      let wasReset ← LeanIn.Task.Async.ofIO reset.get
+      match wasReset with
+      | Bool.true =>
+          let _drained ← drainClosedMailbox mailbox stage? ticket
+          pure ()
+      | Bool.false => streamWorkerOwnerLane streamId mailbox reset events stage? ticket
+  | .closed => pure ()
+  | .empty => pure ()
+
 /-! ## Owner-side stream bookkeeping -/
 
 private def findRuntime (streamsRef : IO.Ref (Array StreamRuntime)) (streamId : UInt32) :
@@ -2522,8 +2655,14 @@ private def openStreamIO (connection : ConnectionRuntime)
       let runtime : StreamRuntime :=
         .bodyful streamId mailbox reset pending creditChannel creditWaiting ticket
       streamsRef.modify fun streams => streams.push runtime
-      connection.spawnWorker
-        (streamWorkerMachine () push streamId mailbox reset events stage? ticket)
+      match connection.liveOwnerHandler with
+      | Bool.true =>
+          connection.spawnWorker
+            (LeanIn.Task.EAsync.ofAsync
+              (streamWorkerOwnerLane streamId mailbox reset events stage? ticket))
+      | Bool.false =>
+          connection.spawnWorker
+            (streamWorkerMachine () push streamId mailbox reset events stage? ticket)
       stageBump stage? ticket stageIndexSpawnCrossings
       stageRecord stage? ticket stageIndexStreamOpen
       pure ()
@@ -5356,6 +5495,7 @@ private def serveConnectionWithHandlers {cap : Nat} {Context : Type}
     (handler? : Option (H2TrailerStreamingHandler Context))
     (sinkHandler? : Option (H2ResponsePlanHandler Context))
     (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (liveOwnerHandler : Bool)
     (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
@@ -5433,6 +5573,7 @@ private def serveConnectionWithHandlers {cap : Nat} {Context : Type}
       pool := pool, hooks := hooks, dispatch := options.dispatch
       inlineResponsePrefetch :=
         options.dispatch == .inline && options.inlineResponsePrefetch
+      liveOwnerHandler := liveOwnerHandler
       events := events?, streamsRef := streamsRef,
       inlineStateCell := inlineStateCell, inlineHandlerCell := inlineHandlerCell,
       sinkStreamsRef := sinkStreamsRef,
@@ -5502,7 +5643,7 @@ private def serveConnection {cap : Nat} {Context : Type}
     (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
-  serveConnectionWithHandlers executor pool context (some handler) none onFailure options
+  serveConnectionWithHandlers executor pool context (some handler) none onFailure options false
     onAccepted? instrument? pc
 
 /-- Serve one accepted HTTP/2 connection with the streaming response-plan handler shape. -/
@@ -5510,11 +5651,12 @@ private def serveConnectionSink {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
     (context : Context) (handler : H2ResponsePlanHandler Context)
     (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (liveOwnerHandler : Bool)
     (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
   serveConnectionWithHandlers executor pool context none (some handler) onFailure options
-    onAccepted? instrument? pc
+    liveOwnerHandler onAccepted? instrument? pc
 
 end H2Internal
 
@@ -5949,14 +6091,15 @@ private def serveH2CarrierGroupPinnedStreamingSinkWith {cap : Nat} {Context : Ty
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (ownerLaneHandler : Bool := false) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   let instrument ← H2Internal.StageInstrument.start
   let result ←
     try
       serveH2GroupCarriersPinned executor p address count? forceHandoff announce (fun pool pc =>
         H2Internal.serveConnectionSink executor pool handlerContext handler onFailure options
-          onAccepted? instrument pc)
+          ownerLaneHandler onAccepted? instrument pc)
     catch error =>
       H2Internal.StageInstrument.dump instrument
       throw error
@@ -5971,8 +6114,11 @@ parameter, dispatch selection, request path, failure callback and startup contro
 and flushes its response head without `END_STREAM` for a body, and runs its producer off-owner on
 the route's shared executor through the stream's capacity-1 `StreamJob` sink queue and the
 existing credit, reset and retirement paths. Head-only plans send `END_STREAM` and never run the
-producer; nonempty trailers on a head-only plan fail stream-locally before the head. Streaming
-plans never touch the blocking pool. -/
+ producer; nonempty trailers on a head-only plan fail stream-locally before the head. Streaming
+ plans never touch the blocking pool. With `ownerLaneHandler := true`, a bodyful `.mailbox`
+ request stream's handler work runs in a plain `Task.Async` mailbox receiver spawned through the
+ route's worker spawn, so the handler inherits the firing worker's owner-lane identity; the default
+ `false` keeps the compiled mailbox receiver path unchanged. -/
 def serveH2CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : H2ResponsePlanHandler Context)
@@ -5981,10 +6127,11 @@ def serveH2CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (ownerLaneHandler : Bool := false) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   serveH2CarrierGroupPinnedStreamingSinkWith executor handlerContext p address handler onFailure
-    options count? forceHandoff announce onAccepted?
+    options count? forceHandoff announce onAccepted? ownerLaneHandler
 
 /-- Serve HTTP/2 streaming response plans on LeanIn's pinned group-carrier route with fixed
 `.inline` dispatch and `H2InlineOptions`. The handler, plan validation, finite delegation,
@@ -6031,7 +6178,7 @@ private def serveH2SinglePinnedStreamingSinkWith {cap : Nat} {Context : Type}
     try
       let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce
         (fun pc => H2Internal.serveConnectionSink executor pool handlerContext handler onFailure
-          internalOptions none instrument pc)
+          internalOptions false none instrument pc)
       pool.shutdownAndWait
       pure result
     catch error => do
