@@ -2085,7 +2085,7 @@ private def stopReadArm (shared : H2Shared) (laneRef : IO.Ref LaneState) : Pinne
     laneRef.set { lane with readStopTask? := none, readChild? := none }
     pure (lane.readStopTask?, lane.readChild?)
   match stop? with
-  | some task => pinnedIO (LeanIn.Task.Cancel.cancel task.token)
+  | some task => pinnedIO (LeanIn.Task.Task.cancel task shared.push ())
   | none => pure ()
   match child? with
   | some child =>
