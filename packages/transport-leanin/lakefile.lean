@@ -297,3 +297,15 @@ lean_exe «transport-leanin-client-facade-contract» where
   root := `ClientFacadeContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned client HTTP/2 duplex receive-cancellation behavior contract: one public
+`Standalone` connection carrying concurrent `.duplex` POST streams whose gated request
+`BodySource` offers one non-empty piece per peer response burst, the caller consuming
+`StreamHandle.next?`/`await` on the owner lane, and a same-run intact-burst bodyless control on a
+fresh connection against the check-owned in-process loopback peer on `127.0.0.1`. Its root
+module arrives with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-duplex-receive-contract» where
+  root := `ClientH2DuplexReceiveContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

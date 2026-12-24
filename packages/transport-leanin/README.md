@@ -275,7 +275,13 @@ or followed across a replay-preserving redirect, while a body-dropping redirect 
 without reopening the source. On HTTP/2 a peer GOAWAY reports streams above `lastStreamId` as
 typed `goAwayUnprocessed`, drains streams at or below it without overlapping a replacement
 connection, and honours `drainDeadlineMs`; a transport loss fails active work with typed
-`connectionLost` without silent replay.
+`connectionLost` without silent replay. The HTTP/2 connection actor keeps one outstanding
+spawned read arm per connection lane: ordinary opens, `next?` pulls, request-body
+chunk/end/fail offers and close wake the lane without cancelling a live native read, so a
+completion the carrier has already accepted is delivered as response HEADERS/DATA instead of
+being discarded under concurrent `.duplex` and `.subscription` traffic. The read arm's stop is
+cancelled only at terminal teardown, while read deadlines, per-stream cancel/deadline signals,
+flow control, owner-lane access and typed failures keep their existing behavior.
 
 `Client.close (client : Client) : IO (Option Error)` is an `IO` entry point callable from an
 unpinned task. It must not be called from one of the client executor's worker lanes: such a call
@@ -353,7 +359,9 @@ close-on-abandon.
 
 ### Verification and benchmark
 
-The facade's behavior is covered by `transport-leanin-client-facade-contract`, the independent
+The facade's behavior is covered by `transport-leanin-client-facade-contract`, the HTTP/2 duplex
+receive-cancellation contract `transport-leanin-client-h2-duplex-receive-contract`
+(`check/ClientH2DuplexReceiveContract.lean`), the independent
 no-`lake_exe` verification suite `check/ClientVerificationContract.lean` and the client streaming
 contract `check/ClientStreamingContract.lean` (with the pure streaming vocabulary contract
 `tests/client/StreamContract.lean` at the repository root); the client
@@ -991,6 +999,39 @@ reuse/close-on-abandon and missing-`exchangeStream` refusal plus pooled HTTP/1.1
 delayed-token SSE complete/cancel/deadline and pooled reuse rows for HTTP/1.1 and HTTP/2. Its
 focused command is in `AGENTS.md`; the repository-root pure streaming vocabulary and early-head
 contract is `tests/client/StreamContract.lean` (SS1-SS3).
+
+The client HTTP/2 duplex receive-cancellation contract is
+`transport-leanin-client-h2-duplex-receive-contract`
+(`check/ClientH2DuplexReceiveContract.lean`). It runs from the package directory as its own
+executable against a check-owned in-process loopback h2c peer on `127.0.0.1` ephemeral ports with
+deterministic gates and a harness clock; no external process, fixture file, public network,
+wall-clock sleep, elapsed-time assertion or private adapter state is used. It prints one
+`PASS <id>` or `FAIL <id>: detail` line per row and exits nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-client-h2-duplex-receive-contract &&
+  lake exe transport-leanin-client-h2-duplex-receive-contract'
+```
+
+Its two rows are `client-h2-duplex-receive-cancellation-retains-frames` (eight concurrent
+`.duplex` POST streams on one public `Standalone` connection, each stream's gated request
+`BodySource` offering one non-empty piece per round while the peer answers each client DATA frame
+with one contiguous response burst — `HEADERS 200` once, then response DATA chunks with
+`END_STREAM` on the final burst — under an explicit ordering where stream 0's round-0 response
+burst is written while a harness-clock-scheduled owner-lane gate body pulls its first piece
+through the public handle and the other streams start only after that burst; each stream's `next?`
+returns exactly the scripted response DATA pieces in wire order as `some (.piece (.data bytes))`,
+`await` returns status 200, version major 2, exact headers and exact concatenated body octets, and
+the peer observes each request HEADERS path, concatenated request DATA equal to the scripted body
+pieces, END_STREAM and no client `RST_STREAM`) and
+`client-h2-duplex-receive-intact-burst-control` (a bodyless GET on a fresh public `Standalone`
+connection to the same peer whose response is the same scripted shape sent as one intact burst
+with no concurrent request-body offers; `next?` returns every scripted DATA piece in order,
+`await` returns the exact 200/major-2 response, and the peer validates its request HEADERS and
+observes no client `RST_STREAM`).
+
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
