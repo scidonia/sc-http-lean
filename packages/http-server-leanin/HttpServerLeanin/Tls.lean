@@ -8,8 +8,10 @@
   byte seam below: the session never leaves the owner lane, and no thread, reader child, or mutex
   is introduced for it.
 
-  The seam has two internal forms. `ConnectionIo.raw` delegates byte operations unchanged to the
-  existing `PinnedConn` primitives. `ConnectionIo.tls` wraps one `Tls.Server.Session` and its
+  The seam has three internal forms. `ConnectionIo.raw` delegates byte operations unchanged to the
+  H1 route's existing `PinnedConn` primitives. `ConnectionIo.rawInline` preserves the H2 inline
+  route's existing state snapshot, eager read fast path and `PinnedConn.send`/`sendAll` writes.
+  `ConnectionIo.tls` wraps one `Tls.Server.Session` and its
   accepted `PinnedConn`; every synchronous session call runs inline on the owner lane through
   `PinnedConn.liftIO`, raw ciphertext is read with the route's `ReadControls`, and after every
   session call the queued ciphertext is drained through `takeOutput` and sent with the owner-lane
@@ -319,6 +321,8 @@ inductive ConnectionWrite where
   | sent
   /-- The write failed. -/
   | failed (failure : ConnectionFailure)
+  /-- A raw inline write threw this exact `IO.Error` before it could be classified. -/
+  | failedRaw (error : IO.Error)
 
 /-- Internal: drain queued session ciphertext through `takeOutput` until empty, sending each piece on
 the owner lane through `PinnedConn.sendOnDeliverRoute`. Called after every session call. -/
@@ -357,6 +361,66 @@ private def rawSendAll (pc : LeanIn.Runtime.PinnedConn) (chunks : Array ByteArra
   match ← LeanIn.Runtime.PinnedConn.sendAllOnDeliverRoute pc chunks with
   | .ok () => pure .sent
   | .error error => pure (.failed (.transport error))
+
+/-- Internal: the H2 inline route's raw receive path, preserving its state snapshot, eager
+no-controls `recvOnDeliverRoute` fast path, controlled `recvWithPinned` path, and terminal detail
+texts. A terminal raw outcome is carried as a transport failure whose text is already that detail. -/
+private partial def rawInlineRecv (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (controls : LeanIn.Runtime.PinnedRecvControls)
+    (controlledReads : Bool) : LeanIn.Runtime.Pinned ConnectionRead := do
+  let connState ← LeanIn.Runtime.PinnedConn.state pc
+  if connState.closed then
+    pure (.failed (.transport (.io "the HTTP/2 connection is closed")))
+  else if connState.peerReset then
+    pure (.failed (.transport (.io "the HTTP/2 connection was reset by the peer")))
+  else if connState.peerClosed then
+    pure .endOfStream
+  else if controlledReads then
+    let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) ←
+      LeanIn.Runtime.PinnedConn.recvWithPinned pc clock controls
+    match outcome with
+    | .ok (some (some bytes)) => pure (.data bytes)
+    | .ok (some none) => pure .endOfStream
+    | .ok none => pure .expired
+    | .error .deadline => pure .expired
+    | .error .cancelled =>
+        pure (.failed (.transport (.io "the HTTP/2 connection read was stopped")))
+    | .error .closed =>
+        pure (.failed (.transport (.io "the HTTP/2 connection is closed")))
+    | .error (.io message) => pure (.failed (.transport (.io message)))
+    | .error other => pure (.failed (.transport other))
+  else
+    try
+      let chunk? ← LeanIn.Runtime.PinnedConn.recvOnDeliverRoute pc 65536
+      match chunk? with
+      | some bytes => pure (.data bytes)
+      | none => pure .endOfStream
+    catch error =>
+      let after ← LeanIn.Runtime.PinnedConn.state pc
+      if after.closed then
+        pure (.failed (.transport (.io "the HTTP/2 connection is closed")))
+      else if after.peerReset then
+        pure (.failed (.transport (.io "the HTTP/2 connection was reset by the peer")))
+      else
+        pure (.failed (.transport (.io (toString error))))
+
+/-- Internal: the H2 inline route's raw single-buffer write, retaining the exact thrown error of
+`PinnedConn.send`. -/
+private def rawInlineSend (pc : LeanIn.Runtime.PinnedConn) (data : ByteArray) :
+    LeanIn.Runtime.Pinned ConnectionWrite := do
+  try
+    let _ ← LeanIn.Runtime.PinnedConn.send pc data
+    pure .sent
+  catch error => pure (.failedRaw error)
+
+/-- Internal: the H2 inline route's raw batch write, retaining the exact thrown error of
+`PinnedConn.sendAll`. -/
+private def rawInlineSendAll (pc : LeanIn.Runtime.PinnedConn) (chunks : Array ByteArray) :
+    LeanIn.Runtime.Pinned ConnectionWrite := do
+  try
+    let _ ← LeanIn.Runtime.PinnedConn.sendAll pc chunks
+    pure .sent
+  catch error => pure (.failedRaw error)
 
 /-- Internal: read plaintext from a server session on the owner lane, feeding raw ciphertext as the
 session requests it and draining queued ciphertext after every session call. `eofFed` records that
@@ -579,8 +643,10 @@ private partial def shutdownPlaintext (pump : TlsPump) :
       | .error error => pure (.error (.transport error))
 
 private inductive ConnectionIoImpl where
-  /-- An accepted raw pinned connection. -/
+  /-- An accepted raw pinned connection using the H1 route's byte verbs. -/
   | raw (pc : LeanIn.Runtime.PinnedConn)
+  /-- An accepted raw pinned connection using the H2 inline route's eager owner-lane verbs. -/
+  | rawInline (pc : LeanIn.Runtime.PinnedConn) (controlledReads : Bool)
   /-- An accepted pinned connection carrying one owner-lane server TLS session. -/
   | tls (pump : TlsPump)
 
@@ -596,9 +662,10 @@ private def connectionIoSpecImpl : ConnectionIoSpec where
 
 private opaque connectionIoSpec : ConnectionIoSpec := connectionIoSpecImpl
 
-/-- Internal: the owner-lane byte seam behind a serving connection, either a raw accepted
-`PinnedConn` or one carrying an owner-lane `Tls.Server.Session`. Not public API: routes use its
-operations to move bytes, and no caller reaches the raw connection or session through it. -/
+/-- Internal: the owner-lane byte seam behind a serving connection, a raw accepted `PinnedConn`
+under the H1 or H2 inline raw verbs, or one carrying an owner-lane `Tls.Server.Session`. Not
+public API: routes use its operations to move bytes, and no caller reaches the raw connection or
+session through it. -/
 def ConnectionIo : Type := connectionIoSpec.ty
 
 namespace ConnectionIo
@@ -612,6 +679,12 @@ owner-lane `PinnedConn` primitives. -/
 def raw (pc : LeanIn.Runtime.PinnedConn) : ConnectionIo :=
   ofImpl (.raw pc)
 
+/-- Internal: a raw connection's byte seam preserving the H2 inline route's existing owner-lane
+operations: the zero-lock `PinnedConn.state` snapshot, `recvOnDeliverRoute`/`recvWithPinned`
+reads, and `PinnedConn.send`/`sendAll` writes. -/
+def rawInline (pc : LeanIn.Runtime.PinnedConn) (controlledReads : Bool) : ConnectionIo :=
+  ofImpl (.rawInline pc controlledReads)
+
 /-- Internal: a TLS connection's byte seam over one accepted pinned connection and its
 per-connection server session. -/
 def tls (pump : TlsPump) : ConnectionIo :=
@@ -623,6 +696,7 @@ driver. -/
 def owner (io : ConnectionIo) : LeanIn.Runtime.PinnedConn :=
   match toImpl io with
   | .raw pc => pc
+  | .rawInline pc _ => pc
   | .tls pump => pump.pc
 
 /-- Internal: take the connection's recorded typed failure once, clearing it so a later inspection
@@ -630,6 +704,7 @@ cannot report the same failure a second time. -/
 def takeFailure? (io : ConnectionIo) : LeanIn.Runtime.Pinned (Option ServerTlsFailure) := do
   match toImpl io with
   | .raw _ => pure none
+  | .rawInline _ _ => pure none
   | .tls pump =>
       liftSession do
         let current ← pump.failure.get
@@ -645,6 +720,7 @@ def recv (io : ConnectionIo) (clock : LeanIn.Runtime.Clock)
     LeanIn.Runtime.Pinned ConnectionRead := do
   match toImpl io with
   | .raw pc => rawRecv pc clock controls
+  | .rawInline pc controlledReads => rawInlineRecv pc clock controls controlledReads
   | .tls pump =>
       match ← readPlaintext pump clock controls 65536 false with
       | .ok (some (some bytes)) => pure (.data bytes)
@@ -661,6 +737,7 @@ def send (io : ConnectionIo) (data : ByteArray) :
     LeanIn.Runtime.Pinned ConnectionWrite := do
   match toImpl io with
   | .raw pc => rawSend pc data
+  | .rawInline pc _ => rawInlineSend pc data
   | .tls pump =>
       match ← writePlaintext pump data 0 with
       | .ok () => pure .sent
@@ -675,6 +752,7 @@ def sendAll (io : ConnectionIo) (chunks : Array ByteArray) :
     LeanIn.Runtime.Pinned ConnectionWrite := do
   match toImpl io with
   | .raw pc => rawSendAll pc chunks
+  | .rawInline pc _ => rawInlineSendAll pc chunks
   | .tls pump =>
       match ← writeAllPlaintext pump chunks 0 with
       | .ok () => pure .sent
@@ -689,6 +767,9 @@ def shutdown (io : ConnectionIo) :
     LeanIn.Runtime.Pinned (Except ConnectionFailure Unit) := do
   match toImpl io with
   | .raw pc =>
+      LeanIn.Runtime.PinnedConn.shutdown pc
+      pure (.ok ())
+  | .rawInline pc _ =>
       LeanIn.Runtime.PinnedConn.shutdown pc
       pure (.ok ())
   | .tls pump =>
@@ -707,6 +788,7 @@ def handshake (io : ConnectionIo) (clock : LeanIn.Runtime.Clock)
     LeanIn.Runtime.Pinned (Except ServerTlsFailure Unit) := do
   match toImpl io with
   | .raw _ => pure (.ok ())
+  | .rawInline _ _ => pure (.ok ())
   | .tls pump =>
       let deadlineEnd? ← match deadline? with
         | none => pure none
@@ -720,6 +802,7 @@ connection. -/
 def selectedAlpn (io : ConnectionIo) : LeanIn.Runtime.Pinned (Option String) := do
   match toImpl io with
   | .raw _ => pure none
+  | .rawInline _ _ => pure none
   | .tls pump => liftSession (Tls.Server.Session.selectedAlpn pump.session)
 
 /-- Internal: the verified client certificate subject of a completed TLS handshake, or `none` for
@@ -727,6 +810,7 @@ a raw connection. -/
 def peerSubject? (io : ConnectionIo) : LeanIn.Runtime.Pinned (Option String) := do
   match toImpl io with
   | .raw _ => pure none
+  | .rawInline _ _ => pure none
   | .tls pump => liftSession (Tls.Server.Session.peerSubject? pump.session)
 
 /-- Internal: release a TLS connection's session on its owner lane. Idempotent; a raw connection
@@ -734,6 +818,7 @@ has no session to release. -/
 def free (io : ConnectionIo) : LeanIn.Runtime.Pinned Unit := do
   match toImpl io with
   | .raw _ => pure ()
+  | .rawInline _ _ => pure ()
   | .tls pump => do
       let lifted : Bool ←
         try

@@ -434,3 +434,17 @@ lean_exe «http-server-leanin-server-tls-h1-contract» where
   root := `ServerTlsH1Contract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 server TLS route check: drives the public
+`HttpServerLeanin.serveTlsH2CarrierGroupPinnedStreaming` route with an independent OpenSSL client
+peer built from `check/contracts/server-tls-h2-peer.c`, covering the TLS preface and SETTINGS
+exchange, multiplexed streams, flow control, reset, GOAWAY, failure callbacks, ALPN selection and
+refusal, TLS 1.2 refusal, pre-bind compatibility refusals, per-connection failure containment,
+shared-context concurrency, repeated connections with explicit free, and a cleartext h2c route
+control. It generates its certificate, key, and CA material at run time with the local `openssl`
+CLI under a private temporary directory and removes it on exit. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-server-tls-h2-contract» where
+  root := `ServerTlsH2Contract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

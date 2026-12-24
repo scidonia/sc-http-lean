@@ -351,6 +351,7 @@ private def pinnedSend (pc : LeanIn.Runtime.PinnedConn) (data : ByteArray) :
   | .sent => pure ()
   | .failed (.transport error) => throw (.userError (netMessage error))
   | .failed (.tls failure) => throw (.userError s!"TLS failure on a raw connection: {reprStr failure}")
+  | .failedRaw error => throw error
 
 /-- Send several buffers as one write on the connection's owner lane through the connection's byte
 seam. A raw connection's seam delegates to `PinnedConn.sendAllOnDeliverRoute` and maps a typed
@@ -361,6 +362,7 @@ private def pinnedSendAll (pc : LeanIn.Runtime.PinnedConn) (chunks : Array ByteA
   | .sent => pure ()
   | .failed (.transport error) => throw (.userError (netMessage error))
   | .failed (.tls failure) => throw (.userError s!"TLS failure on a raw connection: {reprStr failure}")
+  | .failedRaw error => throw error
 
 /-- Receive on the connection's owner lane through its byte seam, keeping the failure typed so a
 TLS connection's read refusal is reported through the route's `onTlsFailure` outcome. -/
@@ -381,6 +383,7 @@ private def connectionSend (io : ConnectionIo) (data : ByteArray) :
   | .failed (.transport error) => throw (.userError (netMessage error))
   | .failed (.tls failure) =>
       throw (.userError s!"server TLS write failed: {reprStr failure}")
+  | .failedRaw error => throw error
 
 /-- Send several buffers as one write on the connection's owner lane through its byte seam. -/
 private def connectionSendAll (io : ConnectionIo) (chunks : Array ByteArray) :
@@ -390,6 +393,7 @@ private def connectionSendAll (io : ConnectionIo) (chunks : Array ByteArray) :
   | .failed (.transport error) => throw (.userError (netMessage error))
   | .failed (.tls failure) =>
       throw (.userError s!"server TLS write failed: {reprStr failure}")
+  | .failedRaw error => throw error
 
 /-- Map one raw-primitive error prefix to the connection-operation text the observable route
 reports, leaving every other error unchanged. -/
