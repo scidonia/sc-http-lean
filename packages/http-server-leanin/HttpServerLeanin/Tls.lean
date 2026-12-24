@@ -235,6 +235,9 @@ structure TlsPump where
   clock : LeanIn.Runtime.Clock
   /-- The route's resolved per-call read controls. -/
   controls : LeanIn.Runtime.PinnedRecvControls
+  /-- The first typed byte-seam failure this connection observed, kept on the owner lane so the
+  route reports it once after the H1 connection loop ends. -/
+  failure : IO.Ref (Option ServerTlsFailure)
 
 /-- Internal: whether a caller-supplied stop arm has actually fired, reading its token flag and
 its completion cell without blocking. -/
@@ -282,6 +285,20 @@ inductive ConnectionFailure where
   | transport (error : LeanIn.Net.Error)
   /-- The server TLS session or pump failed. -/
   | tls (failure : ServerTlsFailure)
+
+/-- Internal: record one typed failure for this connection, keeping the first one observed. -/
+private def recordFailure (pump : TlsPump) (failure : ServerTlsFailure) : IO Unit := do
+  match ← pump.failure.get with
+  | some _ => pure ()
+  | none => pump.failure.set (some failure)
+
+/-- Internal: record one byte-seam failure on the owner lane as the connection's typed
+`ServerTlsFailure`. -/
+private def rememberFailure (pump : TlsPump) (failure : ConnectionFailure) :
+    LeanIn.Runtime.Pinned Unit := do
+  liftSession (recordFailure pump (match failure with
+    | .tls failure => failure
+    | .transport error => .transport error))
 
 /-- Internal: the outcome of one byte-seam receive. `data` is a non-empty-or-empty plaintext chunk,
 `endOfStream` is a clean end of stream, `expired` is a per-call deadline or stall expiry, and
@@ -600,6 +617,26 @@ per-connection server session. -/
 def tls (pump : TlsPump) : ConnectionIo :=
   ofImpl (.tls pump)
 
+/-- Internal: the accepted pinned connection behind this byte seam, for the owner-lane facilities
+that are not byte operations: blocking-pool submissions, callbacks, and the streaming response
+driver. -/
+def owner (io : ConnectionIo) : LeanIn.Runtime.PinnedConn :=
+  match toImpl io with
+  | .raw pc => pc
+  | .tls pump => pump.pc
+
+/-- Internal: take the connection's recorded typed failure once, clearing it so a later inspection
+cannot report the same failure a second time. -/
+def takeFailure? (io : ConnectionIo) : LeanIn.Runtime.Pinned (Option ServerTlsFailure) := do
+  match toImpl io with
+  | .raw _ => pure none
+  | .tls pump =>
+      liftSession do
+        let current ← pump.failure.get
+        if current.isSome then
+          pump.failure.set none
+        pure current
+
 /-- Internal: receive bytes on the owner lane. For a raw connection the result is the existing raw
 receive outcome; for a TLS connection it is plaintext, with raw ciphertext read and fed and the
 session's queued output drained on the same owner lane. -/
@@ -613,7 +650,9 @@ def recv (io : ConnectionIo) (clock : LeanIn.Runtime.Clock)
       | .ok (some (some bytes)) => pure (.data bytes)
       | .ok (some none) => pure .endOfStream
       | .ok none => pure .expired
-      | .error failure => pure (.failed failure)
+      | .error failure =>
+          rememberFailure pump failure
+          pure (.failed failure)
 
 /-- Internal: send one buffer on the owner lane. A raw connection delegates to
 `PinnedConn.sendOnDeliverRoute`; a TLS connection encrypts into its session and drains the queued
@@ -625,7 +664,9 @@ def send (io : ConnectionIo) (data : ByteArray) :
   | .tls pump =>
       match ← writePlaintext pump data 0 with
       | .ok () => pure .sent
-      | .error failure => pure (.failed failure)
+      | .error failure =>
+          rememberFailure pump failure
+          pure (.failed failure)
 
 /-- Internal: send several buffers as one batch on the owner lane. A raw connection delegates to
 `PinnedConn.sendAllOnDeliverRoute`; a TLS connection writes each buffer into its session in order
@@ -637,7 +678,9 @@ def sendAll (io : ConnectionIo) (chunks : Array ByteArray) :
   | .tls pump =>
       match ← writeAllPlaintext pump chunks 0 with
       | .ok () => pure .sent
-      | .error failure => pure (.failed failure)
+      | .error failure =>
+          rememberFailure pump failure
+          pure (.failed failure)
 
 /-- Internal: shut down the connection's write half on the owner lane. A raw connection delegates
 to `PinnedConn.shutdown`; a TLS connection runs the session's write-half shutdown and drains the
@@ -648,7 +691,12 @@ def shutdown (io : ConnectionIo) :
   | .raw pc =>
       LeanIn.Runtime.PinnedConn.shutdown pc
       pure (.ok ())
-  | .tls pump => shutdownPlaintext pump
+  | .tls pump =>
+      match ← shutdownPlaintext pump with
+      | .ok () => pure (.ok ())
+      | .error failure =>
+          rememberFailure pump failure
+          pure (.error failure)
 
 /-- Internal: drive the handshake of a TLS connection on the owner lane. A raw connection has no
 handshake and completes immediately. `deadline?` is the overall handshake bound relative to the
@@ -686,7 +734,28 @@ has no session to release. -/
 def free (io : ConnectionIo) : LeanIn.Runtime.Pinned Unit := do
   match toImpl io with
   | .raw _ => pure ()
-  | .tls pump => freePumpSession pump
+  | .tls pump => do
+      let lifted : Bool ←
+        try
+          LeanIn.Runtime.PinnedConn.liftIO (Tls.Server.Session.free pump.session)
+          pure true
+        catch _error => pure false
+      if lifted then
+        pure ()
+      else
+        try
+          let _ ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) pump.pc fun resume => do
+            let outcome : Except IO.Error Unit ←
+              try
+                Tls.Server.Session.free pump.session
+                pure (.ok ())
+              catch error =>
+                pure (.error error)
+            resume (match outcome with
+              | .ok value => .value value
+              | .error error => .error error)
+          pure ()
+        catch _error => pure ()
 
 /-- Internal: wrap one accepted pinned connection with a fresh server TLS session over `ctx` on
 its owner lane. A released context is refused as `.handshake (.refused .setup none)` before any
@@ -700,7 +769,9 @@ def acceptTls (ctx : ServerTlsContext) (pc : LeanIn.Runtime.PinnedConn)
     match ← liftSession (Tls.Server.Session.new (ServerTlsContext.toImpl ctx).context) with
     | .error error => pure (.error (.handshake error))
     | .ok session =>
-        pure (.ok (tls { pc := pc, session := session, clock := clock, controls := controls }))
+        let failure ← liftSession (IO.mkRef (none : Option ServerTlsFailure))
+        pure (.ok (tls { pc := pc, session := session, clock := clock, controls := controls
+                         failure := failure }))
 
 end ConnectionIo
 
