@@ -2081,10 +2081,10 @@ private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
 
   A streaming response plan commits and flushes its head on the connection's owner lane, then runs
   its producer as a child of that owner lane. The producer submits each sink operation to a
-  capacity-1 `StreamJob`; the owner-lane driver services the job, a cancelable read child using
-  `PinnedConn.recvWithPinned` with a per-read stop `Task.Task Unit` and `PinnedRecvControls.stop`, a
-  cancelable job-wait child resolved into `Task.Join` cells, and producer completion in one
-  `selectOwner` loop, canceling and draining the children before return. The capacity-1 queue is the per-stream
+  capacity-1 `StreamJob`; the owner-lane driver services the job, a retained `Submitted` read wait
+  started over `PinnedConn.recvAsync`, a retained `Submitted` job wait started over
+  `StreamJob.awaitOwner`, and producer completion in one `selectOwner` loop, canceling and draining
+  the retained waits before return. The capacity-1 queue is the per-stream
   backpressure: at most one piece is in flight, and an idle or gated producer holds no blocking
   pool thread. Downstream peer close or reset closes the sink, cancels the producer and ends the
   connection without a terminal chunk; normal completion ends the declared framing and keeps the
@@ -2229,8 +2229,8 @@ private def prepareStreamingHead (method : Http.Method)
   pure { framing := framing, declared := declared, keepAlive := keepAlive
          headBytes := headBytes }
 
-/-- What one cancelable read child reports to its owner-lane select arm: readable bytes, the
-peer's close or reset, the intentional stop or owner close, or an open-connection failure. -/
+/-- What one submitted read wait reports to its owner-lane select arm: readable bytes, the peer's
+close or reset, the intentional stop or owner close, or an open-connection failure. -/
 private inductive StreamingReadArm where
   | readable (bytes : ByteArray)
   | peerClose
@@ -2239,23 +2239,28 @@ private inductive StreamingReadArm where
   | closed
   | failed (error : IO.Error)
 
-/-- One live cancelable read child, its join cell and the caller stop arm that cancels its
-`recvWithPinned` receive and makes the child settle normally on the owner lane. -/
-private structure StreamingReadWait where
-  child : LeanIn.Runtime.PinnedTask Unit
-  cell : LeanIn.Task.Join StreamingReadArm
-  stop : LeanIn.Task.Task Unit
+/-- The raw receive outcome one submitted read slot retains, with a synchronous step throw captured
+on the outer `Except IO.Error` channel. -/
+private abbrev StreamingReadOutcome :=
+  Except IO.Error (Except LeanIn.Net.Error (Option ByteArray))
 
-/-- What one cancelable job-wait child reports to its owner-lane select arm: the job's owner
-readiness or the child's own failure. -/
+/-- One retained submitted read wait: its operation stays in flight across losing select arms and
+its first-wins result stays in the slot until a winning read arm consumes it or teardown drains it. -/
+private abbrev StreamingReadSlot := LeanIn.Runtime.Submitted StreamingReadOutcome
+
+/-- What one submitted job-wait reports to its owner-lane select arm: the job's owner readiness or
+the wait's own failure. -/
 private inductive StreamingJobArm where
   | ready (ready : LeanIn.Runtime.StreamJob.OwnerReady)
   | failed (error : IO.Error)
 
-/-- One live cancelable job-wait child and the join cell its result is selected on. -/
-private structure StreamingJobWait where
-  child : LeanIn.Runtime.PinnedTask Unit
-  cell : LeanIn.Task.Join StreamingJobArm
+/-- The job-wait outcome one submitted slot retains, with a synchronous step throw captured on the
+outer `Except IO.Error` channel. -/
+private abbrev StreamingJobOutcome := Except IO.Error LeanIn.Runtime.StreamJob.OwnerReady
+
+/-- One retained submitted stream-job wait; its result stays in the slot across losing select arms
+until a winning job arm consumes it or teardown drains it. -/
+private abbrev StreamingJobSlot := LeanIn.Runtime.Submitted StreamingJobOutcome
 
 /-- The runtime state one streaming response driver keeps for its sink and producer. -/
 private structure StreamingDriverRuntime where
@@ -2271,12 +2276,13 @@ private structure StreamingDriverRuntime where
   doneJoin : LeanIn.Task.Join (Except IO.Error Unit)
   /-- The spawned producer child handle, stored once it is spawned. -/
   childRef : IO.Ref (Option (LeanIn.Runtime.PinnedTask Unit))
-  /-- The live cancelable read wait, canceled and drained before the connection body returns. -/
-  readWaitRef : IO.Ref (Option StreamingReadWait)
-  /-- The live cancelable stream-job wait, canceled and drained before the body returns. -/
-  jobWaitRef : IO.Ref (Option StreamingJobWait)
-  /-- The route clock each streaming read uses. -/
-  clock : LeanIn.Runtime.Clock
+  /-- The owner-lane-bound connection captured once for this response, whose bound context supplies
+  the owner capability teardown cancels and drains submitted waits through after the route stops. -/
+  ownerPc : LeanIn.Runtime.PinnedConn
+  /-- The retained submitted read wait, cleared when the read arm wins or teardown drains it. -/
+  readSlotRef : IO.Ref (Option StreamingReadSlot)
+  /-- The retained submitted stream-job wait, cleared when the job arm wins or teardown drains it. -/
+  jobSlotRef : IO.Ref (Option StreamingJobSlot)
 
 /-- Close the sink in owner-lane state and resolve any pending `waitClosed` completion with
 `.closed`. Idempotent: a later close finds no pending waiter and leaves the closed observation. -/
@@ -2534,83 +2540,103 @@ private def streamingIsResetMessage (message : String) : Bool :=
   (message.splitOn "connection reset").length > 1 ||
   (message.splitOn "Connection reset").length > 1
 
-/-- The child body of one cancelable read wait: perform one owner-lane controlled receive with a
-caller stop arm, map its typed outcome to a read arm, and resolve the select cell. Firing the stop
-arm withdraws the Lean read registration and settles the child normally on the owner lane. -/
-private def streamingReadChild (pc : LeanIn.Runtime.PinnedConn)
-    (clock : LeanIn.Runtime.Clock) (size : Nat) (stop : LeanIn.Task.Task Unit)
-    (cell : LeanIn.Task.Join StreamingReadArm) :
-    LeanIn.Runtime.Pinned Unit := do
-  let outcome : StreamingReadArm ←
+/-- One submitted read operation: start `PinnedConn.recvAsync`, capturing a synchronous throw of
+its step on the outer `Except IO.Error` channel so the select arm maps it to a failure instead of an
+uncontained carrier throw. -/
+private def streamingReadOp (pc : LeanIn.Runtime.PinnedConn) (size : Nat) :
+    LeanIn.Task.Async StreamingReadOutcome :=
+  ⟨fun k ctx => do
+    let delivered ← IO.mkRef false
+    let deliver (outcome : StreamingReadOutcome) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+      delivered.set true
+      k outcome ctx'
     try
-      match ← LeanIn.Runtime.PinnedConn.recvWithPinned pc clock
-          { size := UInt64.ofNat size, deadline := none, stop := some stop } with
-      | .ok (some (some bytes)) => pure (.readable bytes)
-      | .ok (some none) => pure .peerClose
-      | .ok none =>
-          pure (.failed (.userError "the streaming response connection read expired"))
-      | .error .cancelled => pure .stopped
-      | .error .closed => pure .closed
-      | .error .deadline =>
-          pure (.failed (.userError "the streaming response connection read expired"))
+      (LeanIn.Runtime.PinnedConn.recvAsync pc (UInt64.ofNat size)).step
+        (fun outcome ctx' => deliver (.ok outcome) ctx') ctx
+    catch error =>
+      if ← delivered.get then throw error else deliver (.error error) ctx⟩
+
+/-- Map one submitted receive outcome to the streaming read arm observed on the owner lane. -/
+private def streamingReadArmOf (outcome : StreamingReadOutcome) : StreamingReadArm :=
+  match outcome with
+  | .error error => .failed error
+  | .ok result =>
+      match result with
+      | .ok (some bytes) => .readable bytes
+      | .ok none => .peerClose
+      | .error .cancelled => .stopped
+      | .error .closed => .closed
       | .error (.io message) =>
-          if streamingIsResetMessage message then pure .peerReset
-          else pure (.failed (.userError message))
-      | .error error =>
-          pure (.failed (.userError (netMessage error)))
-    catch error =>
-      pure (.failed error)
-  LeanIn.Runtime.Pinned.liftIO
-    (LeanIn.Task.Join.resolveFirst cell (ownerPush pc) outcome)
+          if streamingIsResetMessage message then .peerReset
+          else .failed (.userError message)
+      | .error error => .failed (.userError (netMessage error))
 
-/-- Spawn one cancelable owner-lane read wait and return its child handle, select cell and stop
-arm. -/
-private def startStreamingRead (pc : LeanIn.Runtime.PinnedConn)
-    (clock : LeanIn.Runtime.Clock) (size : Nat) :
-    LeanIn.Runtime.Pinned StreamingReadWait := do
-  let cell ← LeanIn.Runtime.Pinned.liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join StreamingReadArm))
-  let stopCell ← LeanIn.Runtime.Pinned.liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
-  let stopToken ← LeanIn.Runtime.Pinned.liftIO LeanIn.Task.Cancel.new
-  let stop : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
-  let child ← LeanIn.Runtime.Pinned.spawn (streamingReadChild pc clock size stop cell)
-  pure { child := child, cell := cell, stop := stop }
+/-- Submit one retained owner-lane read wait and return its slot. The read runs once and its
+first-wins result stays in the slot across losing select arms. -/
+private def startStreamingRead (pc : LeanIn.Runtime.PinnedConn) (size : Nat) :
+    LeanIn.Runtime.Pinned StreamingReadSlot := do
+  match ← LeanIn.Runtime.Pinned.awaitTask
+      (LeanIn.Runtime.Submitted.start (streamingReadOp pc size)) with
+  | .ok slot => pure slot
+  | .error refusal =>
+      throw (.userError
+        s!"the streaming response read wait could not be started: {reprStr refusal}")
 
-/-- The child body of one cancelable stream-job wait: await the job's owner readiness and resolve
-the select cell. Cancellation removes its owner waiter and drains the child before exit. -/
-private def streamingJobChild (pc : LeanIn.Runtime.PinnedConn)
-    (job : LeanIn.Runtime.StreamJob ResponseSinkOp)
-    (cell : LeanIn.Task.Join StreamingJobArm) :
-    LeanIn.Runtime.Pinned Unit := do
-  let outcome : StreamingJobArm ←
+/-- One submitted job-wait operation: await the job's owner readiness, capturing a synchronous
+step throw on the outer `Except IO.Error` channel so the select arm maps it to a failure. -/
+private def streamingJobOp (job : LeanIn.Runtime.StreamJob ResponseSinkOp) :
+    LeanIn.Task.Async StreamingJobOutcome :=
+  ⟨fun k ctx => do
+    let delivered ← IO.mkRef false
+    let deliver (outcome : StreamingJobOutcome) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+      delivered.set true
+      k outcome ctx'
     try
-      let ready ← LeanIn.Runtime.Pinned.awaitTask
-        (LeanIn.Runtime.StreamJob.awaitOwner job)
-      pure (.ready ready)
+      (LeanIn.Runtime.StreamJob.awaitOwner job).step
+        (fun ready ctx' => deliver (.ok ready) ctx') ctx
     catch error =>
-      pure (.failed error)
-  LeanIn.Runtime.Pinned.liftIO
-    (LeanIn.Task.Join.resolveFirst cell (ownerPush pc) outcome)
+      if ← delivered.get then throw error else deliver (.error error) ctx⟩
 
-/-- Spawn one cancelable owner-lane stream-job wait and return its child handle and select cell. -/
+/-- Submit one retained owner-lane stream-job wait and return its slot. -/
 private def startStreamingJobWait (pc : LeanIn.Runtime.PinnedConn)
     (job : LeanIn.Runtime.StreamJob ResponseSinkOp) :
-    LeanIn.Runtime.Pinned StreamingJobWait := do
-  let cell ← LeanIn.Runtime.Pinned.liftIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join StreamingJobArm))
-  let child ← LeanIn.Runtime.Pinned.spawn (streamingJobChild pc job cell)
-  pure { child := child, cell := cell }
+    LeanIn.Runtime.Pinned StreamingJobSlot := do
+  match ← LeanIn.Runtime.Pinned.awaitTask
+      (LeanIn.Runtime.Submitted.start (streamingJobOp job)) with
+  | .ok slot => pure slot
+  | .error refusal =>
+      throw (.userError
+        s!"the streaming response job wait could not be started: {reprStr refusal}")
 
-/-- Drain one owner-lane wait child whose cell arm already won: its result was resolved, and the
-await consumes the child's terminal on the owner lane so no task remains live. -/
-private def drainStreamingChild (child : LeanIn.Runtime.PinnedTask Unit) :
-    LeanIn.Runtime.Pinned Unit :=
-  LeanIn.Runtime.Pinned.handle
-    (show LeanIn.Runtime.Pinned Unit from do
-      let _ ← LeanIn.Runtime.Pinned.await child
-      pure ())
-    (fun _ => pure ())
+/-- Cancel and drain one retained submitted wait on the connection's owner lane through the public
+leaf registration, so teardown still settles the slot after the owner route stops admitting work.
+The bound owner-lane context supplies the owner-stop capability and owner-wake table
+`Submitted.cancelAndDrain` validates against; the fresh cancel token names this one firing. -/
+private def cancelAndDrainSubmitted {α : Type} (ownerPc : LeanIn.Runtime.PinnedConn)
+    (slot : LeanIn.Runtime.Submitted α) (value : α) :
+    LeanIn.Runtime.Pinned Unit := do
+  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf (α := Unit) ownerPc fun resume => do
+    let token ← LeanIn.Task.Cancel.new
+    let ctx := (LeanIn.Runtime.PinnedConn.route ownerPc).opCtx token (ownerPush ownerPc)
+    let delivered ← IO.mkRef false
+    let finish (outcome : LeanIn.Runtime.PinnedConn.LeafResult Unit) : IO Unit := do
+      delivered.set true
+      resume outcome
+    try
+      (LeanIn.Runtime.Submitted.cancelAndDrain slot value).step
+        (fun outcome _ctx' => do
+          match outcome with
+          | .ok () => finish (.value ())
+          | .error refusal =>
+              finish (.error (.userError
+                s!"the streaming response wait could not be cancelled and drained: {reprStr refusal}")))
+        ctx
+    catch error =>
+      if ← delivered.get then throw error else resume (.error error)
+  match result with
+  | .value () => pure ()
+  | .error error => throw error
+  | .abort error => throw error
 
 /-- Which arm of the streaming owner-lane select became ready. -/
 private inductive StreamingDriverSelection where
@@ -2640,47 +2666,52 @@ private def nextStreamingReadSize (requestLimits : RequestLimits) (retained : By
     let remaining := requestLimits.maxHeadBytes - retained.size
     some (if remaining < 65536 then remaining else 65536)
 
-/-- The streaming response owner-lane driver: start retained job and read arms, select on them
-and producer completion, perform each job operation on the owner lane, retain readable bytes, and
-end the connection on peer close or reset. Producer completion ends the response with the plan's
-trailers when the producer left it open; a reusable connection then waits for the pending read's
-next-request bytes or closure before returning them to the HTTP request loop. -/
+/-- The streaming response owner-lane driver: retain submitted job and read waits as select arms,
+select on them and producer completion, perform each job operation on the owner lane, retain
+readable bytes, and end the connection on peer close or reset. Producer completion ends the
+response with the plan's trailers when the producer left it open; a reusable connection then waits
+for the pending read's next-request bytes or closure before returning them to the HTTP request loop. -/
 private partial def streamingDriverLoop (pc : LeanIn.Runtime.PinnedConn)
     (rt : StreamingDriverRuntime) (prepared : PreparedStreamingHead)
     (trailers : Array Http.Header) (retained : ByteArray)
     (requestLimits : RequestLimits) (written : Nat) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
-  let readWait? ← LeanIn.Runtime.Pinned.liftIO rt.readWaitRef.get
+  let readSlot? ← LeanIn.Runtime.Pinned.liftIO rt.readSlotRef.get
   let pendingRead ←
-    match readWait? with
-    | some wait => pure (some wait)
+    match readSlot? with
+    | some slot => pure (some slot)
     | none =>
         match nextStreamingReadSize requestLimits retained with
         | some size =>
-            let wait ← startStreamingRead pc rt.clock size
-            LeanIn.Runtime.Pinned.liftIO (rt.readWaitRef.set (some wait))
-            pure (some wait)
+            let slot ← startStreamingRead pc size
+            LeanIn.Runtime.Pinned.liftIO (rt.readSlotRef.set (some slot))
+            pure (some slot)
         | none => pure none
-  let jobWait? ← LeanIn.Runtime.Pinned.liftIO rt.jobWaitRef.get
+  let jobSlot? ← LeanIn.Runtime.Pinned.liftIO rt.jobSlotRef.get
   let pendingJob ←
-    match jobWait? with
-    | some wait => pure (some wait)
+    match jobSlot? with
+    | some slot => pure (some slot)
     | none =>
         let closed ← LeanIn.Runtime.Pinned.liftIO rt.closed.get
         if closed then pure none
         else
-          let wait ← startStreamingJobWait pc rt.job
-          LeanIn.Runtime.Pinned.liftIO (rt.jobWaitRef.set (some wait))
-          pure (some wait)
+          let slot ← startStreamingJobWait pc rt.job
+          LeanIn.Runtime.Pinned.liftIO (rt.jobSlotRef.set (some slot))
+          pure (some slot)
   let readArm? : Option (LeanIn.Runtime.SelectArm StreamingDriverSelection) :=
     match pendingRead with
-    | some wait =>
-        some (LeanIn.Runtime.SelectArm.cell wait.cell StreamingDriverSelection.read)
+    | some slot =>
+        some (LeanIn.Runtime.SelectArm.submitted slot
+          (fun outcome => StreamingDriverSelection.read (streamingReadArmOf outcome)))
     | none => none
   let jobArm? : Option (LeanIn.Runtime.SelectArm StreamingDriverSelection) :=
     match pendingJob with
-    | some wait =>
-        some (LeanIn.Runtime.SelectArm.cell wait.cell StreamingDriverSelection.job)
+    | some slot =>
+        some (LeanIn.Runtime.SelectArm.submitted slot fun outcome =>
+          StreamingDriverSelection.job
+            (match outcome with
+              | .ok ready => .ready ready
+              | .error error => .failed error))
     | none => none
   let arms : List (LeanIn.Runtime.SelectArm StreamingDriverSelection) :=
     (match readArm? with | some arm => [arm] | none => []) ++
@@ -2701,9 +2732,8 @@ private partial def streamingDriverLoop (pc : LeanIn.Runtime.PinnedConn)
               | none =>
                   throw (.userError
                     "the streaming response read arm won without a pending read wait")
-              | some wait =>
-                  pinnedLiftIO pc (rt.readWaitRef.set none)
-                  drainStreamingChild wait.child
+              | some _slot =>
+                  pinnedLiftIO pc (rt.readSlotRef.set none)
                   match arm with
                   | .readable bytes =>
                       streamingDriverLoop pc rt prepared trailers (retained ++ bytes)
@@ -2718,9 +2748,8 @@ private partial def streamingDriverLoop (pc : LeanIn.Runtime.PinnedConn)
               | none =>
                   throw (.userError
                     "the streaming response owner wait arm won without a pending job wait")
-              | some wait =>
-                  pinnedLiftIO pc (rt.jobWaitRef.set none)
-                  drainStreamingChild wait.child
+              | some _slot =>
+                  pinnedLiftIO pc (rt.jobSlotRef.set none)
                   match arm with
                   | .failed error => throw error
                   | .ready ready =>
@@ -2765,17 +2794,18 @@ private partial def streamingDriverLoop (pc : LeanIn.Runtime.PinnedConn)
                       else
                         match pendingRead with
                         | none => pure (some retained)
-                        | some wait =>
+                        | some slot =>
                             match ← LeanIn.Runtime.Pinned.awaitTask
                                 (LeanIn.Runtime.selectOwner
-                                  (LeanIn.Runtime.SelectArm.cell wait.cell
-                                    StreamingDriverSelection.read) []) with
+                                  (LeanIn.Runtime.SelectArm.submitted slot
+                                    (fun outcome =>
+                                      StreamingDriverSelection.read (streamingReadArmOf outcome)))
+                                  []) with
                             | .error refusal =>
                                 throw (.userError
                                   s!"the streaming response read could not be resumed: {reprStr refusal}")
                             | .ok (.read arm) =>
-                                pinnedLiftIO pc (rt.readWaitRef.set none)
-                                drainStreamingChild wait.child
+                                pinnedLiftIO pc (rt.readSlotRef.set none)
                                 match arm with
                                 | .readable bytes => pure (some (retained ++ bytes))
                                 | .peerClose => pure none
@@ -2804,25 +2834,27 @@ private def streamingProducerChild (pc : LeanIn.Runtime.PinnedConn)
     (LeanIn.Task.Join.resolveFirst doneJoin (ownerPush pc) result)
 
 /-- The streaming response teardown finalizer, registered through `Pinned.finally`: close the
-sink and resolve any waiting `waitClosed`, cancel the producer child if it is not finished, cancel
-the job queue, and close the owner wake registration. Its synchronous owner-lane bookkeeping runs
-through `PinnedConn.awaitLeaf` because `Pinned.liftIO` and `PinnedConn.liftIO` refuse once
-`env.routeLive` is false, while `awaitLeaf` is the public owner-lane `IO` escape. The finalizer's
-first step runs inline on the registered owner lane during stop drain under upstream #315. -/
+sink and resolve any waiting `waitClosed`, cancel and drain the retained submitted read wait, cancel
+the job queue and drain the retained submitted job wait, cancel the producer child if it is not
+finished, cancel the job queue idempotently, and close the owner wake registration. Its synchronous
+owner-lane bookkeeping runs through `PinnedConn.awaitLeaf` because `Pinned.liftIO` and
+`PinnedConn.liftIO` refuse once `env.routeLive` is false, while `awaitLeaf` is the public owner-lane
+`IO` escape; submitted waits cancel and drain through the same leaf registration against the bound
+owner-lane connection, because `Pinned.awaitTask` refuses a stopped route. The finalizer's first step
+runs inline on the registered owner lane during stop drain under upstream #315. -/
 private def teardownStreamingDriver (pc : LeanIn.Runtime.PinnedConn)
     (rt : StreamingDriverRuntime) : LeanIn.Runtime.Pinned Unit := do
   pinnedCallback pc (markSinkClosedIO rt)
-  match ← pinnedCallback pc rt.readWaitRef.get with
-  | some wait =>
-      pinnedCallback pc (rt.readWaitRef.set none)
-      pinnedCallback pc (LeanIn.Task.Cancel.cancel wait.stop.token)
-      drainStreamingChild wait.child
+  match ← pinnedCallback pc rt.readSlotRef.get with
+  | some slot =>
+      pinnedCallback pc (rt.readSlotRef.set none)
+      cancelAndDrainSubmitted rt.ownerPc slot (.ok (.error .cancelled))
   | none => pure ()
-  match ← pinnedCallback pc rt.jobWaitRef.get with
-  | some wait =>
-      pinnedCallback pc (rt.jobWaitRef.set none)
+  match ← pinnedCallback pc rt.jobSlotRef.get with
+  | some slot =>
+      pinnedCallback pc (rt.jobSlotRef.set none)
       pinnedCallback pc (LeanIn.Runtime.StreamJob.cancel rt.job)
-      drainStreamingChild wait.child
+      cancelAndDrainSubmitted rt.ownerPc slot (.ok .closed)
   | none => pure ()
   let done? ← pinnedCallback pc rt.doneJoin.value?
   if done?.isNone then
@@ -2841,7 +2873,7 @@ byte-cap/trailer-cap suppression match the existing writer, validate and commit 
 the producer under the owner-lane driver. Head-only responses commit the head alone and never run
 the producer. -/
 private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
-    (clock : LeanIn.Runtime.Clock) (requestLimits : RequestLimits) (head : Http.H1.RequestHead)
+    (requestLimits : RequestLimits) (head : Http.H1.RequestHead)
     (requestScan : RequestHeadScan) (cursor : RequestCursor)
     (streamHead : Http.Server.StreamingResponseHead) (plan : PinnedResponsePlan) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
@@ -2866,6 +2898,14 @@ private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
     if headOnly then
       if prepared.keepAlive then pure rest? else pure none
     else do
+      -- Bind the fired owner-lane context once while the route is live, so teardown can cancel
+      -- and drain submitted waits through the public leaf registration after the route stops.
+      let ownerPc ←
+        match ← (LeanIn.Runtime.PinnedConn.route pc).run fun boundPc =>
+            (⟨fun k ctx => k (.ok boundPc) ctx⟩ :
+              LeanIn.Task.EAsync IO.Error LeanIn.Runtime.PinnedConn) with
+        | .ok boundPc => pure boundPc
+        | .error error => throw error
       let registration ←
         match ← LeanIn.Runtime.PinnedConn.attachWake pc with
         | .attached registration => pure registration
@@ -2892,16 +2932,16 @@ private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
             (IO.mkRef (none : Option (LeanIn.Task.Slot Http.Server.ResponseSinkStatus)))
           let childRef ← LeanIn.Runtime.Pinned.liftIO
             (IO.mkRef (none : Option (LeanIn.Runtime.PinnedTask Unit)))
-          let readWaitRef ← LeanIn.Runtime.Pinned.liftIO
-            (IO.mkRef (none : Option StreamingReadWait))
-          let jobWaitRef ← LeanIn.Runtime.Pinned.liftIO
-            (IO.mkRef (none : Option StreamingJobWait))
+          let readSlotRef ← LeanIn.Runtime.Pinned.liftIO
+            (IO.mkRef (none : Option StreamingReadSlot))
+          let jobSlotRef ← LeanIn.Runtime.Pinned.liftIO
+            (IO.mkRef (none : Option StreamingJobSlot))
           let sink := ResponseSink.ofImpl
             { job := job, closed := closed, pendingWait := pendingWait }
           let rt : StreamingDriverRuntime :=
             { job := job, closed := closed, pendingWait := pendingWait
               registration := registration, doneJoin := doneJoin, childRef := childRef
-              readWaitRef := readWaitRef, jobWaitRef := jobWaitRef, clock := clock }
+              ownerPc := ownerPc, readSlotRef := readSlotRef, jobSlotRef := jobSlotRef }
           let retained := rest?.getD ByteArray.empty
           let driver : LeanIn.Runtime.Pinned (Option ByteArray) := do
             let child ← LeanIn.Runtime.Pinned.spawn
@@ -2922,7 +2962,7 @@ private def finishPlanPinned (pc : LeanIn.Runtime.PinnedConn)
   | .finite response =>
       finishResponsePinned pc pool clock controls head requestScan afterHead cursor response
   | .streaming streamHead streamPlan =>
-      finishStreamingPinned pc clock requestLimits head requestScan cursor streamHead streamPlan
+      finishStreamingPinned pc requestLimits head requestScan cursor streamHead streamPlan
 
 /-- Run one valid handover on the pinned connection: validate the request's framing and the
 handler's response head, write only the handler's head, and run the pinned continuation over the
@@ -3132,10 +3172,10 @@ trailer section before `end`, and returns a `ResponsePlan`. A `.finite` plan is 
 `serveH1CarrierGroupPinnedStreaming` writes its response, while a `.streaming` plan commits and
 flushes its head on the connection's owner lane, then runs its producer against an opaque
 `ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and `status` operations are serviced by
-the connection's owner-lane driver through a capacity-1 `StreamJob`, a cancelable `PinnedConn.recvWithPinned`
-read child with a per-read stop `Task.Task Unit` and `PinnedRecvControls.stop`, and a cancelable job-wait
-child resolved into `Task.Join` cells raced with producer completion in `selectOwner` and canceled/drained
-before return.
+the connection's owner-lane driver through a capacity-1 `StreamJob`, a retained `Submitted` read wait
+started over `PinnedConn.recvAsync`, and a retained `Submitted` job wait started over
+`StreamJob.awaitOwner`, raced with producer completion in `selectOwner` and canceled/drained before
+return.
 The streaming path never uses the route's blocking pool: a gated stream holds no pool worker.
 Response trailers are validated before any response byte and written after the chunked terminal
 chunk; peer close or reset closes the sink, cancels the producer and ends the connection without a
@@ -5079,7 +5119,9 @@ listener close-once and failure containment. The handler receives a `PinnedStrea
 whose body cursor also exposes chunked request trailers before `end`, and returns a
 `ResponsePlan`. A `.finite` plan is written by the existing response writer; a `.streaming` plan
 commits and flushes its head before its producer runs against the opaque `ResponseSink`, driven
-by the owner-lane `StreamJob` driver with its cancelable `PinnedConn.recvWithPinned` read child (per-read stop `Task.Task Unit` and `PinnedRecvControls.stop`), cancelable job-wait child resolved into `Task.Join` cells, and `selectOwner` loop, canceled/drained before return, without submitting any streaming work
+by the owner-lane `StreamJob` driver with its retained `Submitted` `PinnedConn.recvAsync` read wait,
+retained `Submitted` `StreamJob.awaitOwner` job wait, and `selectOwner` loop, canceled/drained before
+return, without submitting any streaming work
 to the route's width-4 blocking pool. The blocking pool remains for finite `BodySource`
 compatibility and is shut down after the route returns or throws exactly as in
 `serveH1SinglePinnedStreaming`. -/

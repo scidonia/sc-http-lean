@@ -641,7 +641,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   are diagnostic-only and matched-thread rows are the only accepted Node/hyper comparison; LeanIn
   `v0.34.0` is the current pin and carries the `#315`/`#316` teardown fixes and `#319`/`#298`/
   `#302` bounded fast paths under **Recorded LeanIn v0.34.0 pin adoption and runtime
-  verification**, while `#233`/`#234` remain follow-up items for teardown workaround removal. The
+  verification**; `#233` adopts #316 `Submitted` cancel/withdraw/drain in the streaming driver
+  while preserving `pinnedClosedMessage` and synchronous `pinnedCallback` bookkeeping, while
+  `#234` remains a follow-up item for teardown workaround removal. The
   final v0.27.0 matched-thread reference instance is recorded under **Recorded v0.27.0
   matched-thread reference instance (LeanIn v0.34.0)** in `docs/PERFORMANCE.md` and under
   **Recorded v0.27.0 reference-instance H1 verification (LeanIn v0.34.0)** in
@@ -3795,17 +3797,24 @@ package appears in the ordinary build graph.
   and removes the former try/catch inline `PinnedConn.awaitLeaf` workaround; synchronous teardown
   bookkeeping keeps the private `pinnedCallback` (`PinnedConn.awaitLeaf`) because
   `Pinned.liftIO`/`PinnedConn.liftIO` refuse when `env.routeLive` is false, and all unrelated
-  mailbox and `PinnedConn.awaitLeaf` uses are preserved. Limits and residuals: `StreamMailbox`
-  list bookkeeping remains deferred under #298; broader client runtime #302 asks and the
-  `Pinned` representation cleanup remain deferred; #319 makes no strict lock-free
+  mailbox and `PinnedConn.awaitLeaf` uses are preserved. Follow-up `#233` additionally adopts the
+  #316 `Submitted.start`/`SelectArm.submitted`/`Submitted.cancelAndDrain` submission primitives
+  for the streaming driver's retained read wait (`PinnedConn.recvAsync`) and job wait
+  (`StreamJob.awaitOwner`), keeping the response-body producer a `Pinned.spawn` child and
+  cancelling/draining through `PinnedConn.awaitLeaf` and the bound owner-lane context while
+  preserving `pinnedClosedMessage`, the synchronous `pinnedCallback` bookkeeping and the
+  sink/job/producer/`WakeRegistration` cleanup; `#234` remains follow-up. Limits and residuals:
+  `StreamMailbox` list bookkeeping remains deferred under #298; broader client runtime #302 asks
+  and the `Pinned` representation cleanup remain deferred; #319 makes no strict lock-free
   sequential-receive claim; #311 is cooperative only with no forced syscall preemption;
   #322/#323 cover POSIX regular files and directories only, with no `io_uring`, no FIFO/buffered
   sequential wrapper, no `openat` or fd-relative handles, and cancellation cannot recall an
   admitted syscall; no timing, ratio, throughput or weak-memory claim is made. `PinnedClient.requireOwner`
   is removed with zero downstream call sites; the only `requireOwner` mention in the repository is
   the unrelated `PinnedConnRoute.requireOwner` route capability in `docs/PERFORMANCE.md`. No
-  downstream production Lean source adaptation is needed and no new HTTP route or feature is
-  adopted. All seven LeanIn-bearing lakefiles, including `bench/lakefile.lean`,
+  downstream production Lean source adaptation is needed beyond the streaming-driver `#316`
+  adoption above, and no new HTTP route or feature is adopted. All seven LeanIn-bearing
+  lakefiles, including `bench/lakefile.lean`,
   `tests/suite/lakefile.lean` and `tests/proxy/lakefile.lean`, declare LeanIn directly at
   `v0.34.0`, and all seven manifests resolve inherited `«leanin-core»` package-relatively at
   `.lake/packages/leanin/leanin-core` with no `«leanin-core-proofs»` entry; `sc_tls` remains at
