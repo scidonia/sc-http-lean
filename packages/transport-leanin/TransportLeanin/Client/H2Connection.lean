@@ -37,6 +37,7 @@ import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
+import LeanIn.Runtime.VM
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Error
@@ -275,6 +276,8 @@ private inductive H2Command where
   | bodyEnd (handle : H2HandleToken)
   | bodyFailed (handle : H2HandleToken) (detail : String)
 
+private abbrev ReadOutcome := Except LeanIn.Net.Error (Option (Option ByteArray))
+
 private structure SharedState where
   handles : Array H2HandleSlot := #[]
   freeSlots : Array Nat := #[]
@@ -282,7 +285,8 @@ private structure SharedState where
   deferredOpens : Array OpenReq := #[]
   commands : Array H2Command := #[]
   wakePending : Bool := false
-  readStop? : Option LeanIn.Task.Cancel := none
+  readOutcome? : Option ReadOutcome := none
+  readInFlight : Bool := false
   managerCell? : Option (LeanIn.Task.Join Unit) := none
   managerPending : Bool := false
   closeRequested : Bool := false
@@ -385,9 +389,9 @@ private structure LaneState where
   lastStreamId : UInt32 := 0
   closing : Bool := false
   drainDeadlineAt : Option Nat := none
-  timerCancel? : Option LeanIn.Task.Cancel := none
   suppressed : Array UInt32 := #[]
   readStopTask? : Option (LeanIn.Task.Task Unit) := none
+  readChild? : Option (LeanIn.Runtime.PinnedTask Unit) := none
 
 /-- Append to a buffered response-frame queue, restarting the storage once the queue is drained so
 a long-lived stream never retains consumed frames. -/
@@ -610,45 +614,49 @@ private def setStreamId (shared : H2Shared) (token : H2HandleToken)
   | none => pure ()
 
 private structure WakeActions where
-  stopToken? : Option LeanIn.Task.Cancel := none
   managerCell? : Option (LeanIn.Task.Join Unit) := none
 
-/-- State transition shared by every lane submission: mark work pending, take the armed read-stop
-token and parked manager cell, and remember to wake the manager. The caller performs the state
-mutation under the shared-state mutex and fires the returned cancellation/join outside it. -/
+/-- State transition shared by every lane submission: mark work pending, take the parked lane wait
+cell, and remember to wake the lane. Ordinary submissions never cancel an in-flight read arm. The
+caller performs the state mutation under the shared-state mutex and fires the returned join
+outside it. -/
 private def notifyWorkState (st : SharedState) : SharedState × WakeActions :=
   let cell := st.managerCell?
   ({ st with
       wakePending := true
-      readStop? := none
       managerCell? := none
       managerPending := st.managerPending || cell.isNone },
-   { stopToken? := st.readStop?, managerCell? := cell })
+   { managerCell? := cell })
 
-/-- Cancel the taken read-stop token, then resolve the parked manager cell, outside the lock. -/
+/-- Resolve the parked lane wait cell, outside the lock. -/
 private def fireWake (shared : H2Shared) (wake : WakeActions) : IO Unit := do
-  match wake.stopToken? with
-  | some token => LeanIn.Task.Cancel.cancel token
-  | none => pure ()
   match wake.managerCell? with
   | some cell =>
       let _ ← LeanIn.Task.Join.resolveFirst? cell shared.push ()
       pure ()
   | none => pure ()
 
-private def takeLaneInputs (shared : H2Shared) : IO (Array OpenReq × Array H2Command × Bool × Bool) :=
+private structure LaneIntake where
+  opens : Array OpenReq := #[]
+  commands : Array H2Command := #[]
+  closeReq : Bool := false
+  drainExp : Bool := false
+  readOutcome? : Option ReadOutcome := none
+
+private def takeLaneInputs (shared : H2Shared) : IO LaneIntake :=
   shared.state.atomically do
     let st ← get
-    let opens := st.newOpens
-    let commands := st.commands
-    let closeReq := st.closeRequested
-    let drainExp := st.drainExpired
     set { st with
       newOpens := #[]
       commands := #[]
       wakePending := false
-      managerPending := false }
-    pure (opens, commands, closeReq, drainExp)
+      managerPending := false
+      readOutcome? := none }
+    pure { opens := st.newOpens
+           commands := st.commands
+           closeReq := st.closeRequested
+           drainExp := st.drainExpired
+           readOutcome? := st.readOutcome? }
 
 private def takeDeferredOpens (shared : H2Shared) : IO (Array OpenReq) :=
   shared.state.atomically do
@@ -1203,28 +1211,16 @@ private def scanFrame (buffer : ByteArray) : FrameScan :=
 private def armDrainDeadline (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) : Pinned Unit := do
   pinnedIO do
-    let lane ← laneRef.get
-    match lane.timerCancel? with
-    | some token => LeanIn.Task.Cancel.cancel token
-    | none => pure ()
     let now ← ctrl.clock.now
     let deadlineAt := now + shared.drainDeadlineMs * 1000000
     if shared.drainDeadlineMs == 0 then
       shared.state.atomically do
         let st ← get
         set { st with drainExpired := true, wakePending := true }
-    -- The read wait caps its own deadline at the remaining drain time, so the injected clock
-    -- decides expiry through the read's timer without arming a second live timer on the loop.
+    -- The lane wait caps its injected-clock bound at the remaining drain time, so deadline expiry
+    -- is observed on the lane without cancelling a live read.
     laneRef.modify fun l =>
-      { l with drainDeadlineAt := some deadlineAt, timerCancel? := none, draining := true }
-
-private def cancelDrainTimer (laneRef : IO.Ref LaneState) : Pinned Unit := do
-  pinnedIO do
-    let lane ← laneRef.get
-    match lane.timerCancel? with
-    | some token => LeanIn.Task.Cancel.cancel token
-    | none => pure ()
-    laneRef.modify fun l => { l with timerCancel? := none }
+      { l with drainDeadlineAt := some deadlineAt, draining := true }
 
 private def handleGoAway (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState)
@@ -1439,101 +1435,223 @@ private def computeWaitBound (ctrl : TransportLeanin.Controls) (lane : LaneState
   | _, some ms => pure (.block (some (Std.Time.Millisecond.Offset.ofNat ms)))
   | _, none => pure (.block none)
 
-private partial def waitRead (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
-    (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
-    Pinned (Except Error (Option ByteArray)) := do
-  let lane ← pinnedLift laneRef.get
-  let bound ← pinnedIO (computeWaitBound ctrl lane)
-  match bound with
-  | .failure error => pure (.error error)
-  | .skip => do
-      pinnedLift (shared.state.atomically do
-        let st ← get
-        set { st with drainExpired := true })
-      pure (.ok none)
-  | .block deadline =>
-      let laneTask? ← pinnedLift do
-        pure (← laneRef.get).readStopTask?
-      let stopTask ← pinnedLift do
-        match laneTask? with
-        | some task =>
-            let reusable ← stopTaskReusable task
-            if reusable then pure task else newStopTask
-        | none => newStopTask
-      let armed ← pinnedLift (α := Option (LeanIn.Task.Task Unit)) do
-        shared.state.atomically do
-          let st ← get
-          if st.wakePending then
-            set { st with wakePending := false }
-            pure (none)
-          else
-            set { st with readStop? := some stopTask.token }
-            pure (some stopTask)
-      match armed with
-      | none =>
-          pinnedLift (laneRef.modify fun l => { l with readStopTask? := some stopTask })
-          pure (.ok none)
-      | some stopTask => do
-          pinnedLift do
-            laneRef.modify fun l => { l with readStopTask? := none }
-          let result ← pinnedRecvWith? pc ctrl.clock
-            { size := 65536, deadline := deadline, stop := some stopTask }
-          pinnedLift do
+/-- Deposit one read arm's typed outcome and wake the lane wait cell. At most one arm is ever
+outstanding, so an outcome is never overwritten. -/
+private def depositReadOutcome (shared : H2Shared) (outcome : ReadOutcome) : IO Unit := do
+  let cell? ← shared.state.atomically do
+    let st ← get
+    if st.readOutcome?.isSome then
+      pure (none : Option (LeanIn.Task.Join Unit))
+    else
+      let cell := st.managerCell?
+      set { st with
+        readOutcome? := some outcome
+        readInFlight := false
+        managerCell? := none
+        managerPending := st.managerPending || cell.isNone }
+      pure cell
+  match cell? with
+  | some cell =>
+      let _ ← LeanIn.Task.Join.resolveFirst? cell shared.push ()
+      pure ()
+  | none => pure ()
+
+/-- One read arm's producer: perform one controlled receive under the lane's computed bound with
+its own stop arm, offer the typed outcome to the lane-owned cell, and return. The stop arm is
+cancelled only at terminal teardown, so an accepted native completion is never discarded while
+the connection continues. -/
+private def readChild (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
+    (ctrl : TransportLeanin.Controls)
+    (deadline : Option Std.Time.Millisecond.Offset)
+    (stop : LeanIn.Task.Task Unit) : Pinned Unit := do
+  let outcome : ReadOutcome ←
+    LeanIn.Runtime.Pinned.handle
+      (show LeanIn.Runtime.Pinned ReadOutcome from
+        pinnedRecvWith? pc ctrl.clock
+          { size := 65536, deadline := deadline, stop := some stop })
+      (fun error => pure (.error (.io (causeText error))))
+  pinnedIO (depositReadOutcome shared outcome)
+
+/-- Spawn at most one read arm when none is in flight and no outcome is pending. -/
+private def spawnReadArm (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
+    (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    Pinned (Except Error Unit) := do
+  let stopTask ← pinnedLift do
+    let lane ← laneRef.get
+    match lane.readStopTask? with
+    | some task =>
+        let reusable ← stopTaskReusable task
+        if reusable then pure task else newStopTask
+    | none => newStopTask
+  let armed ← pinnedLift (α := Bool) do
+    shared.state.atomically do
+      let st ← get
+      if st.readInFlight || st.readOutcome?.isSome then
+        pure false
+      else
+        set { st with readInFlight := true }
+        pure true
+  if !armed then
+    pure (.ok ())
+  else
+    let spawned? ← LeanIn.Runtime.Pinned.handle
+      (show LeanIn.Runtime.Pinned (Option (LeanIn.Runtime.PinnedTask Unit)) from do
+        let child ← LeanIn.Runtime.Pinned.spawn
+          (readChild pc shared ctrl deadline stopTask)
+        pure (some child))
+      (fun _ => pure none)
+    match spawned? with
+    | none =>
+        pinnedLift do
+          shared.state.atomically do
+            let st ← get
+            set { st with readInFlight := false }
+        pure (.error (.connectionLost "the HTTP/2 connection read could not be started"))
+    | some child =>
+        pinnedLift do
+          laneRef.modify fun l =>
+            { l with readStopTask? := some stopTask, readChild? := some child }
+        pure (.ok ())
+
+/-- Take and await a completed read arm's child task, whose outcome was already deposited. -/
+private def drainReadChild (laneRef : IO.Ref LaneState) : Pinned Unit := do
+  let child? ← pinnedLift do
+    let lane ← laneRef.get
+    laneRef.set { lane with readChild? := none }
+    pure lane.readChild?
+  match child? with
+  | none => pure ()
+  | some child =>
+      let _ ← LeanIn.Runtime.Pinned.handle
+        (show LeanIn.Runtime.Pinned Unit from do
+          let _ ← LeanIn.Runtime.Pinned.await child
+          pure ())
+        (fun _ => pure ())
+      pure ()
+
+/-- Terminal teardown of the outstanding read arm: cancel its stop arm only here, where the
+connection is ending and losing an accepted read is safe, drain the child, and clear any
+deposited outcome so a later episode starts clean. -/
+private def stopReadArm (shared : H2Shared) (laneRef : IO.Ref LaneState) : Pinned Unit := do
+  let (stop?, child?) ← pinnedLift do
+    let lane ← laneRef.get
+    laneRef.set { lane with readStopTask? := none, readChild? := none }
+    pure (lane.readStopTask?, lane.readChild?)
+  match stop? with
+  | some task => pinnedIO (LeanIn.Task.Cancel.cancel task.token)
+  | none => pure ()
+  match child? with
+  | some child =>
+      let _ ← LeanIn.Runtime.Pinned.handle
+        (show LeanIn.Runtime.Pinned Unit from do
+          let _ ← LeanIn.Runtime.Pinned.await child
+          pure ())
+        (fun _ => pure ())
+      pure ()
+  | none => pure ()
+  pinnedLift do
+    shared.state.atomically do
+      let st ← get
+      set { st with readOutcome? := none, readInFlight := false }
+
+/-- Classify one taken read outcome into received octets, a non-terminal step (a read deadline
+whose injected-clock drain has expired), or a typed terminal loss. -/
+private def applyReadOutcome (shared : H2Shared) (ctrl : TransportLeanin.Controls)
+    (laneRef : IO.Ref LaneState) (outcome : ReadOutcome) :
+    IO (Except Error (Option ByteArray)) := do
+  match outcome with
+  | .ok (some (some bytes)) => pure (.ok (some bytes))
+  | .ok (some none) =>
+      pure (.error (.connectionLost "the HTTP/2 peer closed the connection"))
+  | .ok none => do
+      let lane ← laneRef.get
+      let now ← ctrl.clock.now
+      match lane.drainDeadlineAt with
+      | some inst =>
+          if now >= inst then
             shared.state.atomically do
               let st ← get
-              set { st with readStop? := none }
-          let reusable ← pinnedLift (stopTaskReusable stopTask)
-          if reusable then
-            pinnedLift (laneRef.modify fun l => { l with readStopTask? := some stopTask })
-          match result with
-          | .ok (some (some bytes)) => pure (.ok (some bytes))
-          | .ok (some none) =>
-              pure (.error (.connectionLost "the HTTP/2 peer closed the connection"))
-          | .ok none => do
-              -- A read deadline or drain read bound expired.
-              let lane ← pinnedLift laneRef.get
-              let now ← pinnedIO ctrl.clock.now
-              match lane.drainDeadlineAt with
-              | some inst =>
-                  if now >= inst then
-                    pinnedLift do
-                      shared.state.atomically do
-                        let st ← get
-                        set { st with drainExpired := true }
-                    pure (.ok none)
-                  else
-                    pure (.error (.connectionLost
-                      "the HTTP/2 connection read reached its deadline"))
-              | none =>
-                  pure (.error (.connectionLost
-                    "the HTTP/2 connection read reached its deadline"))
-          | .error .cancelled => pure (.ok none)
-          | .error .closed =>
-              pure (.error (.connectionLost "the HTTP/2 connection closed"))
-          | .error .deadline => do
-              let lane ← pinnedLift laneRef.get
-              let now ← pinnedIO ctrl.clock.now
-              match lane.drainDeadlineAt with
-              | some inst =>
-                  if now >= inst then
-                    pure (.ok none)
-                  else
-                    pure (.error (.connectionLost
-                      "the HTTP/2 connection read reached its deadline"))
-              | none =>
-                  pure (.error (.connectionLost
-                    "the HTTP/2 connection read reached its deadline"))
-          | .error (.io message) =>
-              pure (.error (.connectionLost
-                s!"reading from the HTTP/2 connection failed: {message}"))
-          | .error (.busy) =>
-              pure (.error (.connectionLost "the HTTP/2 connection read was refused as busy"))
-          | .error (.connect message) =>
-              pure (.error (.connectionLost
-                s!"reading from the HTTP/2 connection failed: {message}"))
-          | .error (.dns message) =>
-              pure (.error (.connectionLost
-                s!"reading from the HTTP/2 connection failed: {message}"))
+              set { st with drainExpired := true }
+            pure (.ok none)
+          else
+            pure (.error (.connectionLost
+              "the HTTP/2 connection read reached its deadline"))
+      | none =>
+          pure (.error (.connectionLost
+            "the HTTP/2 connection read reached its deadline"))
+  | .error .cancelled =>
+      pure (.error (.connectionLost "the HTTP/2 connection closed"))
+  | .error .closed =>
+      pure (.error (.connectionLost "the HTTP/2 connection closed"))
+  | .error .deadline => do
+      let lane ← laneRef.get
+      let now ← ctrl.clock.now
+      match lane.drainDeadlineAt with
+      | some inst =>
+          if now >= inst then
+            shared.state.atomically do
+              let st ← get
+              set { st with drainExpired := true }
+            pure (.ok none)
+          else
+            pure (.error (.connectionLost
+              "the HTTP/2 connection read reached its deadline"))
+      | none =>
+          pure (.error (.connectionLost
+            "the HTTP/2 connection read reached its deadline"))
+  | .error (.io message) =>
+      pure (.error (.connectionLost
+        s!"reading from the HTTP/2 connection failed: {message}"))
+  | .error (.busy) =>
+      pure (.error (.connectionLost "the HTTP/2 connection read was refused as busy"))
+  | .error (.connect message) =>
+      pure (.error (.connectionLost
+        s!"reading from the HTTP/2 connection failed: {message}"))
+  | .error (.dns message) =>
+      pure (.error (.connectionLost
+        s!"reading from the HTTP/2 connection failed: {message}"))
+
+private inductive LaneWaitOutcome where
+  | wake
+  | timer
+
+/-- Park the lane until ordinary work, a read-arm outcome, or the computed injected-clock bound. -/
+private def waitLane (shared : H2Shared) (ctrl : TransportLeanin.Controls)
+    (bound : Option Std.Time.Millisecond.Offset) : Pinned LaneWaitOutcome := do
+  let cell? ← pinnedLift do
+    shared.state.atomically do
+      let st ← get
+      if st.wakePending || st.managerPending || !st.newOpens.isEmpty ||
+          !st.deferredOpens.isEmpty || st.closeRequested || st.drainExpired ||
+          !st.commands.isEmpty || st.readOutcome?.isSome then
+        pure (none : Option (LeanIn.Task.Join Unit))
+      else
+        let cell ← LeanIn.Task.Join.new (α := Unit)
+        set { st with managerCell? := some cell, managerPending := false }
+        pure (some cell)
+  match cell? with
+  | none => pure .wake
+  | some cell =>
+      let primary : LeanIn.Runtime.SelectArm LaneWaitOutcome :=
+        .cell cell (fun _ => .wake)
+      let arms : List (LeanIn.Runtime.SelectArm LaneWaitOutcome) :=
+        match bound with
+        | some deadline =>
+            [.timer ctrl.clock deadline .timer]
+        | none => []
+      let selected ← LeanIn.Runtime.Pinned.awaitTask
+        (LeanIn.Runtime.selectOwner primary arms)
+      pinnedLift do
+        shared.state.atomically do
+          let st ← get
+          if st.managerCell?.isSome then
+            set { st with managerCell? := none }
+      match selected with
+      | .error refusal =>
+          throw (.userError
+            s!"the HTTP/2 connection lane wait was refused: {reprStr refusal}")
+      | .ok outcome => pure outcome
 
 /-! ## Handshake and lane loop -/
 
@@ -1693,82 +1811,131 @@ private def handleCloseInLane (pc : LeanIn.Runtime.PinnedConn) (shared : H2Share
         armDrainDeadline shared ctrl laneRef
         pure (.ok ())
 
+private def failLaneWith (shared : H2Shared) (laneRef : IO.Ref LaneState)
+    (error : Error) : Pinned (Except Error Unit) := do
+  failLaneActive shared laneRef error
+  stopReadArm shared laneRef
+  pure (.error error)
+
+private def finishLane (shared : H2Shared) (laneRef : IO.Ref LaneState) :
+    Pinned (Except Error Unit) := do
+  stopReadArm shared laneRef
+  pure (.ok ())
+
+private def failDrainDeadline (shared : H2Shared) (laneRef : IO.Ref LaneState) :
+    Pinned (Except Error Unit) := do
+  failLaneActive shared laneRef .drainDeadline
+  finishLane shared laneRef
+
 private partial def laneLoopWork (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) :
     Pinned (Except Error Unit) := do
-  let (opens, commands, closeReq, drainExp) ← pinnedLift (takeLaneInputs shared)
+  let intake ← pinnedLift (takeLaneInputs shared)
   -- Close request handling.
   let closeOutcome ←
-    if closeReq then
+    if intake.closeReq then
       let already ← pinnedLift do let lane ← laneRef.get; pure lane.closing
       if !already then
         handleCloseInLane pc shared ctrl laneRef
       else pure (.ok ())
     else pure (.ok ())
   match closeOutcome with
-  | .error error => do
-      failLaneActive shared laneRef error
-      cancelDrainTimer laneRef
-      pure (.error error)
+  | .error error => failLaneWith shared laneRef error
   | .ok () =>
     -- Process newly arrived opens.
-    let openOutcome ← processOpensAt pc shared laneRef opens 0
-    match openOutcome with
-    | .error error => do
-        failLaneActive shared laneRef error
-        cancelDrainTimer laneRef
-        pure (.error error)
+    match ← processOpensAt pc shared laneRef intake.opens 0 with
+    | .error error => failLaneWith shared laneRef error
     | .ok () =>
-      let cmdOutcome ← processCommandsAt pc shared laneRef commands 0
-      match cmdOutcome with
-      | .error error => do
-          failLaneActive shared laneRef error
-          cancelDrainTimer laneRef
-          pure (.error error)
+      match ← processCommandsAt pc shared laneRef intake.commands 0 with
+      | .error error => failLaneWith shared laneRef error
       | .ok () =>
-        let frameOutcome ← processBufferFrames pc shared ctrl laneRef
-        match frameOutcome with
-        | .error error => do
-            failLaneActive shared laneRef error
-            cancelDrainTimer laneRef
-            pure (.error error)
-        | .ok () => do
+        -- Consume at most one deposited read outcome.
+        let readResult ←
+          match intake.readOutcome? with
+          | some outcome => do
+              drainReadChild laneRef
+              pinnedIO (applyReadOutcome shared ctrl laneRef outcome)
+          | none => pure (.ok none)
+        match readResult with
+        | .error error => failLaneWith shared laneRef error
+        | .ok bytes? =>
+          let _ ←
+            match bytes? with
+            | some bytes =>
+                pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
+            | none => pure ()
+          match ← processBufferFrames pc shared ctrl laneRef with
+          | .error error => failLaneWith shared laneRef error
+          | .ok () =>
             let lane ← pinnedLift laneRef.get
-            if lane.closing || lane.draining then
-              -- Refresh the expired flag from shared state.
-              let expired ← pinnedLift do
-                shared.state.atomically do
-                  let st ← get
-                  pure (st.drainExpired || drainExp)
-              if expired then do
-                failLaneActive shared laneRef .drainDeadline
-                cancelDrainTimer laneRef
-                pure (.ok ())
-              else if lane.active.isEmpty then do
-                cancelDrainTimer laneRef
-                pure (.ok ())
-              else do
-                let readOutcome ← waitRead pc shared ctrl laneRef
-                match readOutcome with
-                | .error error => do
-                    failLaneActive shared laneRef error
-                    cancelDrainTimer laneRef
-                    pure (.error error)
-                | .ok none => laneLoopWork pc shared ctrl laneRef
-                | .ok (some bytes) => do
-                    pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
-                    laneLoopWork pc shared ctrl laneRef
-            else
-              let readOutcome ← waitRead pc shared ctrl laneRef
-              match readOutcome with
-              | .error error => do
-                  failLaneActive shared laneRef error
-                  cancelDrainTimer laneRef
-                  pure (.error error)
-              | .ok none => laneLoopWork pc shared ctrl laneRef
-              | .ok (some bytes) => do
-                  pinnedLift (laneRef.modify fun l => appendLaneBuffer l bytes)
+            let terminal ←
+              if lane.closing || lane.draining then
+                -- Refresh the expired flag from shared state.
+                let expired ← pinnedLift do
+                  shared.state.atomically do
+                    let st ← get
+                    pure (st.drainExpired || intake.drainExp)
+                if expired then
+                  let outcome ← failDrainDeadline shared laneRef
+                  pure (some outcome)
+                else if lane.active.isEmpty then
+                  let outcome ← finishLane shared laneRef
+                  pure (some outcome)
+                else pure (none : Option (Except Error Unit))
+              else pure none
+            match terminal with
+            | some outcome => pure outcome
+            | none =>
+              let lane ← pinnedLift laneRef.get
+              match ← pinnedIO (computeWaitBound ctrl lane) with
+              | .failure error => failLaneWith shared laneRef error
+              | .skip => do
+                  pinnedLift do
+                    shared.state.atomically do
+                      let st ← get
+                      set { st with drainExpired := true }
                   laneLoopWork pc shared ctrl laneRef
+              | .block deadline =>
+                  let pending ← pinnedLift do
+                    shared.state.atomically do
+                      let st ← get
+                      pure (st.wakePending || st.managerPending ||
+                        !st.newOpens.isEmpty || !st.deferredOpens.isEmpty ||
+                        st.closeRequested || !st.commands.isEmpty ||
+                        st.drainExpired || st.readOutcome?.isSome)
+                  if pending then
+                    laneLoopWork pc shared ctrl laneRef
+                  else
+                    let needArm ← pinnedLift do
+                      shared.state.atomically do
+                        let st ← get
+                        pure (!st.readInFlight && st.readOutcome?.isNone)
+                    let armed ←
+                      if needArm then
+                        spawnReadArm pc shared ctrl laneRef deadline
+                      else pure (.ok ())
+                    match armed with
+                    | .error error => failLaneWith shared laneRef error
+                    | .ok () =>
+                        match ← waitLane shared ctrl deadline with
+                        | .wake => laneLoopWork pc shared ctrl laneRef
+                        | .timer =>
+                            let lane ← pinnedLift laneRef.get
+                            let now ← pinnedIO ctrl.clock.now
+                            match lane.drainDeadlineAt with
+                            | some inst =>
+                                if now >= inst then
+                                  pinnedLift do
+                                    shared.state.atomically do
+                                      let st ← get
+                                      set { st with drainExpired := true }
+                                  laneLoopWork pc shared ctrl laneRef
+                                else
+                                  failLaneWith shared laneRef (.connectionLost
+                                    "the HTTP/2 connection read reached its deadline")
+                            | none =>
+                                failLaneWith shared laneRef (.connectionLost
+                                  "the HTTP/2 connection read reached its deadline")
 
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared)
     (ctrl : TransportLeanin.Controls) (laneRef : IO.Ref LaneState) (first : Bool) :
@@ -1781,9 +1948,7 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared
       | .ok () => pure none
     else pure none
   match firstErr with
-  | some error => do
-      failLaneActive shared laneRef error
-      pure (.error error)
+  | some error => failLaneWith shared laneRef error
   | none => laneLoopWork pc shared ctrl laneRef
 
 private def laneBody (pc : LeanIn.Runtime.PinnedConn) (shared : H2Shared) :
