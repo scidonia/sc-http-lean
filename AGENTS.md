@@ -258,8 +258,14 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   typed `busy` overflow before write. On HTTP/2 a peer GOAWAY reports streams above
   `lastStreamId` as typed `goAwayUnprocessed`, drains streams at or below it without overlapping
   a replacement connection, and honours `drainDeadlineMs`; transport loss fails active work with
-  typed `connectionLost` without silent replay; retry and replay follow the request's
-  idempotence/replayability and signer `allowRetry`, and a started request-body source is not
+  typed `connectionLost` without silent replay; the HTTP/2 connection actor keeps one outstanding
+  spawned read arm per connection lane, and ordinary opens, pulls, request-body chunk/end/fail
+  offers and close wake the lane without cancelling a live native read, so a completion the
+  carrier has already accepted is delivered as response HEADERS/DATA rather than discarded under
+  concurrent `.duplex`/`.subscription` traffic, with the read arm's stop cancelled only at
+  terminal teardown while read deadlines, per-stream cancel/deadline signals, flow control,
+  owner-lane access and typed failures keep their existing behavior; retry and replay follow the
+  request's idempotence/replayability and signer `allowRetry`, and a started request-body source is not
   replayed or followed across a replay-preserving redirect while a body-dropping redirect is
   followed without reopening the source. `Client.close` is `Client → IO (Option Error)`, callable
   from an unpinned task and forbidden on one of the client executor's worker lanes (such a call
@@ -2037,6 +2043,36 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+  ```
+
+- `transport-leanin` client HTTP/2 duplex receive-cancellation contract.
+  `transport-leanin-client-h2-duplex-receive-contract` runs from the package directory as its own
+  check executable against a check-owned in-process loopback h2c peer on `127.0.0.1` ephemeral
+  ports with deterministic gates and a harness clock; no external process, fixture file, public
+  network, wall-clock sleep, elapsed-time assertion or private adapter state is used. Each row
+  prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure. Its
+  two rows are `client-h2-duplex-receive-cancellation-retains-frames` (eight concurrent `.duplex`
+  POST streams on one public `Standalone` connection, each stream's gated request `BodySource`
+  offering one non-empty piece per round while the peer answers each client DATA frame with one
+  contiguous response burst — `HEADERS 200` once, then response DATA chunks with `END_STREAM` on
+  the final burst — under an explicit ordering where stream 0's round-0 response burst is written
+  while a harness-clock-scheduled owner-lane gate body pulls its first piece through the public
+  handle and the other streams start only after that burst; each stream's `next?` returns exactly
+  the scripted response DATA pieces in wire order as `some (.piece (.data bytes))`, `await`
+  returns status 200, version major 2, exact headers and exact concatenated body octets, and the
+  peer observes each request HEADERS path, concatenated request DATA equal to the scripted body
+  pieces, END_STREAM and no client `RST_STREAM`) and
+  `client-h2-duplex-receive-intact-burst-control` (a bodyless GET on a fresh public `Standalone`
+  connection to the same peer whose response is the same scripted shape sent as one intact burst
+  with no concurrent request-body offers; `next?` returns every scripted DATA piece in order,
+  `await` returns the exact 200/major-2 response, and the peer validates its request HEADERS and
+  observes no client `RST_STREAM`).
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-client-h2-duplex-receive-contract &&
+    lake exe transport-leanin-client-h2-duplex-receive-contract'
   ```
 
 - `transport-leanin` client facade verification contract. The independent verification contract
