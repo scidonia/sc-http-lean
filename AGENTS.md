@@ -356,9 +356,10 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `.head`/`.data`/`.trailers`/`.end` for `.streaming`; `await` drains the body under
   `options.maxBodyBytes` or the destination/client default and returns the terminal `Response`
   with its `trailers`. `Http.Session.StreamOptions` gains the additive defaulted
-  `retainBody : Bool := true` field while keeping every existing field, default and derivation, so
-  existing literals and default behavior stay source-compatible; `retainBody` is a
-  `TransportLeanin.Client` facade option and `Http.Session`'s own streaming driver ignores it.
+  `retainBody : Bool := true` and `coalesceChunkSize : Option Nat := none` fields while keeping
+  every existing field, default and derivation, so existing literals and default behavior stay
+  source-compatible; both are `TransportLeanin.Client` facade options and `Http.Session`'s own
+  streaming driver ignores them.
   With the default `true`, every existing HTTP/1.1 `.streaming` retaining event/await and
   `.duplex`/`.subscription` behavior is unchanged. With `retainBody := false`, HTTP/1.1 and
   HTTP/2 `.streaming` are non-retaining: `next?` delivers `.head`, non-empty `.data` pieces in
@@ -379,7 +380,24 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`, `.awaitOnly`,
   `.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming` kinds with
   `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` before opening a stream or
-  sending request bytes (0 accepts and 0 request bytes).
+  sending request bytes (0 accepts and 0 request bytes). `coalesceChunkSize := some n` (`n > 0`)
+  on `TransportLeanin.Client` HTTP/2 `.streaming` merges already-queued consecutive same-stream
+  non-empty `.data` events at pop time into one `.data` event of at most `n` application-payload
+  octets; `none` and `some 0` keep per-piece delivery, and HTTP/1.1, non-`.streaming` kinds and
+  generic `Http.Session` transports ignore the option. A lone first piece larger than `n` is
+  delivered unchanged, a lone or partial queued batch flushes immediately without waiting for
+  network data, any non-`.data` event stops the merge, and exact byte order and totals, the
+  `.head`/`.data`/`.trailers`/`.end` ordering and empty-piece omission are preserved. A merged
+  non-retaining event carries the summed wire credit (padding included) of its source events, so
+  one acknowledgement on consumption restores the exact summed stream receive credit;
+  application-payload octets count once cumulatively against `maxBodyBytes`, and a crossing event
+  records sticky `.refusal (.bodyTooLarge limit)` and resets only that stream with `RST_STREAM`
+  CANCEL. Coalescing adds no persistent buffer, task or wire frame; unconsumed non-retaining data
+  stays bounded by the 65,535-octet stream receive window (at most 49,152 octets with 16 KiB
+  frames), while retaining mode's immediate credit can reach a 4x16 KiB/64 KiB target, and no
+  64 KiB inbound DATA frame exists under the advertised 16,384-octet frame limit. Default
+  retaining and non-retaining HTTP/2 `.streaming` behavior and HTTP/1.1 behavior are unchanged;
+  verified TLS HTTP/2 carries the option on the same `H2Connection` handle path as cleartext h2c.
   The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
@@ -2819,6 +2837,38 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-http2-non-retaining-contract && lake exe transport-leanin-client-http2-non-retaining-contract'
   ```
 
+- `transport-leanin` client HTTP/2 DATA coalescing contract.
+  `transport-leanin-client-h2-coalesce-contract` (`check/ClientH2CoalesceContract.lean`, root
+  module `ClientH2CoalesceContract`, `srcDir := "check"`, `lake_exe` linking
+  `-luv -lssl -lcrypto`) runs from the package directory against a check-owned in-process
+  loopback h2c peer and a compact check-owned in-process loopback HTTP/1.1 peer on `127.0.0.1`
+  ephemeral ports, with deterministic gates and no external process, fixture file, C peer, TLS,
+  public network, wall-clock sleep, elapsed-time assertion or private state. It drives public
+  `TransportLeanin.Client` `Standalone` and `Client` `openStream` entries with
+  `kind := .streaming` and `StreamOptions.coalesceChunkSize` beside `retainBody` and
+  `maxBodyBytes` controls. Its eight rows are `HC1` (a lone small non-retaining DATA piece is
+  delivered promptly without waiting for the coalescing target or later network frames), `HC2`
+  (multiple already-queued small DATA pieces coalesce up to the target with exact boundaries,
+  ordering, totals and stream credit in non-retaining and retaining modes beside a default
+  per-frame control and a queued-window-bounded stream), `HC3` (partial queued data flushes on
+  idle/end, queue ordering is preserved, empty and padding-only DATA frames are omitted without
+  splitting coalescing, and exact application and wire credit totals hold), `HC4` (lone oversize
+  piece, target-equal pieces and 16 KiB-frame controls with the advertised frame and window
+  limits recorded as evidence), `HC5` (cumulative `maxBodyBytes` counting over coalesced events,
+  sticky refusal, single stream-scoped `RST_STREAM` CANCEL, sibling progress, connection reuse,
+  exact and under-bound acceptance and cached await semantics), `HC6` (non-retaining summed wire
+  credit including padding, no stream credit before consumption, padded coalesced delivery and
+  flat memory over a long coalesced stream), `HC7` (peer reset, GOAWAY, caller cancel/deadline
+  and abrupt loss with queued coalesced data, preserving queued delivery and exact typed
+  terminal scoping) and `HC8` (default retaining and non-retaining per-frame preservation
+  controls, HTTP/1.1 unchanged with and without the option, and the cleartext/TLS scope note).
+  Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any
+  failure:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-coalesce-contract && lake exe transport-leanin-client-h2-coalesce-contract'
+  ```
+
 - `transport-leanin` client HTTP/2 retaining response-frame-budget contract.
   `transport-leanin-client-h2-retaining-budget-contract` (`check/ClientH2RetainingBudgetContract.lean`,
   root module `ClientH2RetainingBudgetContract`, `srcDir := "check"`, `lake_exe` linking
@@ -3533,7 +3583,11 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   (driver template `bench/scripts/client-http2-streaming-driver.lean`, loopback peer
   `bench/scripts/http2-streaming-peer.c`) compares default retaining (`--modes retain`,
   `options := {}`) and opt-in non-retaining (`--modes no-retain`,
-  `options := { retainBody := false }`) HTTP/2 `.streaming` through one worker, one public
+  `options := { retainBody := false }`) HTTP/2 `.streaming`; the additive `retain-coalesce`
+  (`options := { coalesceChunkSize := some 65536 }`) and `no-retain-coalesce`
+  (`options := { retainBody := false, coalesceChunkSize := some 65536 }`) modes are accepted
+  beside them while the default `--modes` remains `retain,no-retain`, and the retaining
+  frame-budget precheck covers `retain-coalesce` like `retain`. It drives one worker, one public
   `Client` configured `protocol := .http2` and `maxConnections := 1`, and one shared connection
   per row, with `N` pinned streaming tasks. Workloads are bounded SSE (`--sse-streams`,
   `--sse-frames`, `--sse-frame-bytes`, `--sse-interval-ms` with `usage`/`done` trailers),
@@ -3547,9 +3601,10 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   trailers (1024 DATA + 2 header frames = 1026 > 1024), not because of a runtime budget. The
   recorded workstation run, construction, commands, provenance and limits are in
   `docs/PERFORMANCE.md` under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn
-  v0.34.0)**; TLS benchmark rows and a same-workload HTTP/1.1 comparison are not measured in
-  that section. This is an advisory, non-gating benchmark entry consistent with the benchmark
-  surface statement above:
+  v0.34.0)**, and the coalescing run is recorded under **Recorded HTTP/2 client DATA coalescing
+  benchmark (LeanIn v0.34.0)**; TLS benchmark rows and a same-workload HTTP/1.1 comparison are
+  not measured in either section. This is an advisory, non-gating benchmark entry consistent
+  with the benchmark surface statement above:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
@@ -3560,6 +3615,15 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
     --workloads large --modes no-retain --routes h2c --sizes 16 --chunk-bytes 16384 \
     --rounds 1 --warmup 1 --out <external raw output directory>/n240-h2nonretaining-16mib
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+    --workloads sse,large,paused --modes retain,no-retain,retain-coalesce,no-retain-coalesce \
+    --routes h2c --sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 \
+    --sse-interval-ms 1 --sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 \
+    --rounds 1 --warmup 1 --out <external raw output directory>/h2-coalesce-full
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+    --workloads large --modes no-retain,no-retain-coalesce --routes h2c --sizes 16 \
+    --chunk-bytes 16384 --rounds 1 --warmup 1 \
+    --out <external raw output directory>/h2-coalesce-16mib
   ```
 
 - TLS server H1/H2 vs cleartext serving benchmark: asserts `bench/scripts/run-tls-server-bench.sh`

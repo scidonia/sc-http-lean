@@ -107,6 +107,10 @@ To send a request, pick a client package:
   `.streaming` delivers `StreamEvent.head` before body pieces, non-empty `.data` in order,
   optional non-empty `.trailers`, then `.end`; `StreamOptions.retainBody := false` selects
   non-retaining `.streaming` on HTTP/1.1 and HTTP/2 without body accumulation in the client core.
+  `TransportLeanin.Client` HTTP/2 `.streaming` additionally accepts
+  `StreamOptions.coalesceChunkSize := some n` (`n > 0`) to merge already-queued consecutive
+  same-stream `.data` pieces up to `n` payload octets at pop time; `none` and `some 0` keep
+  per-piece delivery, and HTTP/1.1 and non-`.streaming` kinds ignore it.
 
 WebSocket clients live in `websocket-std` and `websocket-leanin`; both accept `ws://` and `wss://`,
 share the pure `Http.WebSocket.Session` state machine, and enforce message/fragment bounds. The
@@ -331,8 +335,9 @@ v0.26.1)**.
   and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool, caching the
   choice per `(worker, origin, PoolKey)` with no post-selection fallback. One-shot exchange routes
   stay HTTP/1.1 TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay cleartext, `TransportStd` is
-  HTTP/1.1, HTTP/2 supports non-retaining `.streaming` with `StreamOptions.retainBody := false`,
-  and `postHandshakeAuth` is unmapped in `TransportLeanin.Config`.
+  HTTP/1.1, HTTP/2 supports non-retaining `.streaming` with `StreamOptions.retainBody := false`
+  and additive `StreamOptions.coalesceChunkSize` DATA-piece coalescing, and `postHandshakeAuth`
+  is unmapped in `TransportLeanin.Config`.
 - `Http.Session` stream policy applies retry, redirect, trace and body bounds to await-only,
   duplex, subscription and streaming streams. `.streaming` delivers the head before body DATA,
   incremental non-empty pieces, optional trailers and `.end`. HTTP/1.1 writes the request head and

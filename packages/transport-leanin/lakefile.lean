@@ -356,3 +356,13 @@ lean_exe «transport-leanin-client-h2-retaining-budget-contract» where
   root := `ClientH2RetainingBudgetContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 coalescing behavior contract: public `TransportLeanin.Client`
+`Standalone`/`Client` `.streaming` streams with `coalesceChunkSize` set drive the check-owned
+in-process loopback h2c peer on `127.0.0.1`, with a compact loopback HTTP/1.1 peer preserving
+HTTP/1.1 behavior. Its root module arrives with the check source, and the executable links the
+same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-coalesce-contract» where
+  root := `ClientH2CoalesceContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

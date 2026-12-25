@@ -23,6 +23,11 @@
   CANCEL, so the connection and siblings stay usable. Unread non-retaining DATA on one stream
   is bounded by the stream receive window (65,535 octets by default) and non-retaining DATA
   frames are exempt from the 1,024-frame response budget (header blocks keep that bound).
+  With `coalesceChunkSize := some n` (`n > 0`), HTTP/2 `.streaming` coalesces already-queued
+  consecutive DATA events up to `n` application payload octets at pop time, without waiting for
+  network data; `none` and `some 0` keep per-piece delivery, HTTP/1.1 ignores the option, and
+  non-`.streaming` kinds do not coalesce. Replacement and redirect attempts carry the option
+  with the other per-call stream options.
 
   An HTTP/1.1 `.streaming` handle acquires an `H1Pool` lease and runs
   `Connection.start ... .keepAlive` on the owner lane, then delivers `next?` as the response
@@ -718,7 +723,8 @@ private def rawDeadline (binding : OwnerBinding) (backend : RawHandleBackend) :
 /-! ## Policy stream operations -/
 
 /-- Configure the non-retaining body flag on an HTTP/1.1 raw handle under its mutex; an HTTP/2
-raw handle already carries its response mode from `H2Connection.openStream`. -/
+raw handle already carries its response mode and coalescing target from
+`H2Connection.openStream`. -/
 private def configureRawRetainBody (raw : RawHandleBackend) (retainBody : Bool) :
     LeanIn.Task.Async Unit := do
   match raw with

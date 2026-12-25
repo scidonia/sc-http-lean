@@ -30,10 +30,13 @@
 #     `--routes tls-h2` is refused before building or running, so TLS H2 benchmark rows are
 #     not produced by this script.
 #   Modes: `retain` uses `options := {}`; `no-retain` uses `options := { retainBody := false }`.
+#   Additive `retain-coalesce` uses `{ coalesceChunkSize := some 65536 }` and
+#   `no-retain-coalesce` uses `{ retainBody := false, coalesceChunkSize := some 65536 }`.
 #   The retaining HTTP/2 response path caps each response at 1024 frames including the response
-#   HEADERS and trailers, so a requested retain row whose DATA frames plus two header frames
-#   exceed 1024 fails early with a message naming that budget (for example `--sizes 16` with
-#   `--chunk-bytes 16384` in retain mode); non-retaining DATA frames are exempt from that cap.
+#   HEADERS and trailers, so a requested retain or retain-coalesce row whose DATA frames plus two
+#   header frames exceed 1024 fails early with a message naming that budget (for example
+#   `--sizes 16` with `--chunk-bytes 16384` in retain mode); non-retaining DATA frames are exempt
+#   from that cap.
 #
 # Scheduling: rounds, then workloads, then modes, then routes, then size/streams. Each pass has
 # a fresh peer; `connections` is parsed from the measured pass peer's final `peer accepts` line
@@ -76,7 +79,7 @@
 #
 # Options:
 #   --workloads LIST        comma-separated subset of sse,large,paused (default all)
-#   --modes LIST            comma-separated subset of retain,no-retain (default both)
+#   --modes LIST            comma-separated subset of retain,no-retain,retain-coalesce,no-retain-coalesce (default retain,no-retain)
 #   --routes LIST           comma-separated subset of h2c,tls-h2 (default h2c; tls-h2 refused)
 #   --sse-streams LIST      comma-separated stream counts per worker (default 8)
 #   --sse-frames N          SSE DATA frames per stream (default 256)
@@ -94,7 +97,7 @@
 set -u
 
 declared_workloads=(sse large paused)
-declared_modes=(retain no-retain)
+declared_modes=(retain no-retain retain-coalesce no-retain-coalesce)
 declared_routes=(h2c tls-h2)
 driver_timeout_seconds=300
 
@@ -128,7 +131,7 @@ usage() {
   printf '%s\n' \
     'usage: bash bench/scripts/run-client-http2-nonretaining-bench.sh [options]' \
     '  --workloads LIST        sse,large,paused subset (default all)' \
-    '  --modes LIST            retain,no-retain subset (default both)' \
+    '  --modes LIST            retain,no-retain,retain-coalesce,no-retain-coalesce subset (default retain,no-retain)' \
     '  --routes LIST           h2c subset (default h2c; tls-h2 is optional and refused by this cleartext peer)' \
     '  --sse-streams LIST      comma-separated SSE stream counts per row (default 8)' \
     '  --sse-frames N          SSE DATA frames per stream (default 256)' \
@@ -366,10 +369,10 @@ fi
 
 # The retaining HTTP/2 response path bounds every response at 1024 frames including the response
 # HEADERS and trailers; a requested retain row over that budget fails before building or running.
-if csv_has "$modes_arg" "retain"; then
+if csv_has "$modes_arg" "retain" || csv_has "$modes_arg" "retain-coalesce"; then
   if csv_has "$workloads_arg" "sse"; then
     if [ $((sse_frames + 2)) -gt 1024 ]; then
-      fail "retain SSE row needs $((sse_frames + 2)) response frames (${sse_frames} DATA + head + trailers), exceeding the retaining 1024-frame response budget; pass --modes no-retain or lower --sse-frames"
+      fail "retain/retain-coalesce SSE row needs $((sse_frames + 2)) response frames (${sse_frames} DATA + head + trailers), exceeding the retaining 1024-frame response budget; pass --modes no-retain or lower --sse-frames"
     fi
   fi
   if csv_has "$workloads_arg" "large"; then
@@ -377,14 +380,14 @@ if csv_has "$modes_arg" "retain"; then
       body_bytes=$((size_mib * 1048576))
       chunks=$((body_bytes / chunk_bytes))
       if [ $((chunks + 2)) -gt 1024 ]; then
-        fail "retain large row ${size_mib} MiB needs $((chunks + 2)) response frames (${chunks} DATA + head + trailers), exceeding the retaining 1024-frame response budget; pass --modes no-retain or --sizes 1,4"
+        fail "retain/retain-coalesce large row ${size_mib} MiB needs $((chunks + 2)) response frames (${chunks} DATA + head + trailers), exceeding the retaining 1024-frame response budget; pass --modes no-retain or --sizes 1,4"
       fi
     done
   fi
   if csv_has "$workloads_arg" "paused"; then
     chunks=$((paused_bytes / chunk_bytes))
     if [ $((chunks + 2)) -gt 1024 ]; then
-      fail "retain paused row needs $((chunks + 2)) response frames (${chunks} DATA + head + trailers per stream), exceeding the retaining 1024-frame response budget; pass --modes no-retain or lower --paused-bytes"
+      fail "retain/retain-coalesce paused row needs $((chunks + 2)) response frames (${chunks} DATA + head + trailers per stream), exceeding the retaining 1024-frame response budget; pass --modes no-retain or lower --paused-bytes"
     fi
   fi
 fi

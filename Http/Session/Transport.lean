@@ -260,6 +260,15 @@ structure StreamOptions where
   are refused typed `.unsupportedKind` by `TransportLeanin.Client`; `Http.Session`'s own
   transports ignore this field and keep retaining. -/
   retainBody : Bool := true
+  /-- Optional HTTP/2 `.streaming` delivery coalescing target in application payload octets.
+  `none` (the default) keeps per-piece delivery; `some 0` is treated as disabled; `some n` with
+  `n > 0` coalesces already-queued consecutive same-stream `.data` events up to `n` payload
+  octets at pop time, without waiting for more network data and with no stall on a lone or
+  partial queued piece. A coalesced non-retaining event carries the summed wire credit of its
+  source events, so one acknowledgement restores the summed stream credit; unconsumed data
+  stays bounded by the stream's receive window (65,535 octets by default). Ignored by HTTP/1.1,
+  non-`.streaming` kinds and generic `Http.Session` transports. -/
+  coalesceChunkSize : Option Nat := none
 deriving Repr, BEq, DecidableEq
 
 /-- The raw handle one adapter returns for one unified stream attempt. Its operations are typed in

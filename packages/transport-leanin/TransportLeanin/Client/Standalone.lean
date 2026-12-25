@@ -249,7 +249,7 @@ def openStream (s : Standalone) (request : Request)
                 | .error err => pure (.error (.stream (.transport err)))
                 | .ok _ =>
                     Internal.Backend.openStreamRaw impl.binding impl.backend impl.controls
-                      req kind limit options.retainBody
+                      req kind limit options.retainBody options.coalesceChunkSize
             Internal.openPolicyStream impl.binding settings openRaw request kind options
               impl.config.destination.maxBodyBytes
 

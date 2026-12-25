@@ -42,6 +42,21 @@
   the same sticky refusal is returned by both `next?` and `await`. Retaining streams keep the
   existing 1,024-frame total cap, per-frame data events and assembled-body `await` unchanged.
 
+  A `.streaming` handle opened with `StreamOptions.coalesceChunkSize := some n` (`n > 0`) also
+  coalesces at pop time: `nextEvent` and the non-retaining `await` drain consume the queue head
+  plus only immediately consecutive queued `.data` events while the running application payload
+  total is below `n`, including the next event only when the total is zero or the sum does not
+  exceed `n`. A lone first piece larger than `n` is delivered unchanged, a partial queued batch
+  flushes immediately without waiting for more network data, timers or tasks, and `head`,
+  `trailers`, `end` or any other event stops the merge. The merged `.data` event preserves exact
+  byte order, sums its sources' wire credit (padding included) so one stream credit
+  acknowledgement restores the summed credit on consumption, and counts its application payload
+  octets once against `maxBodyBytes`. Empty or padding-only DATA never enters the queue and does
+  not break a consecutive data sequence. Coalescing adds no persistent buffer, task or wire
+  frame; unconsumed non-retaining data remains bounded by the stream receive window (65,535
+  octets by default). `none` and `some 0` keep per-piece delivery unchanged, and non-`.streaming`
+  handles ignore the option.
+
   GOAWAY is intercepted before the pure step (which refuses it as a connection error). The peer's
   last stream identifier is read from the frame: streams above it, and queued submissions that
   were never written, fail typed `Error.goAwayUnprocessed lastStreamId` without writing any
@@ -250,6 +265,9 @@ private structure H2HandleState where
   deliveredBytes : Nat := 0
   /-- The sticky `maxBodyBytes` refusal once a non-retaining stream crosses its body bound. -/
   refusal? : Option Http.Session.StreamRefusal := none
+  /-- The normalized pop-time DATA coalescing target in application payload octets; `0` keeps
+  per-piece delivery. -/
+  coalesceTarget : Nat := 0
 
 /-- Pop the head queued event of a handle cell, compacting the storage when the queue drains. -/
 private def popHandleEvent? (hs : H2HandleState) :
@@ -262,6 +280,86 @@ private def popHandleEvent? (hs : H2HandleState) :
         some (queued, { hs with events := #[], eventsOffset := 0 })
       else
         some (queued, { hs with eventsOffset := next })
+
+/-- Advance a handle's event queue by consuming up to `nextOffset`, applying the same drain
+compaction as `popHandleEvent?`. -/
+private def advanceHandleQueue (hs : H2HandleState) (nextOffset : Nat) : H2HandleState :=
+  if nextOffset >= hs.events.size then
+    { hs with events := #[], eventsOffset := 0 }
+  else
+    { hs with eventsOffset := nextOffset }
+
+/-- Scan immediately consecutive queued `.data` events after `start`, returning the stop index,
+the accumulated application payload octets and the accumulated wire credit. The next event is
+included only while the running total is below `target` and either the total is zero or the sum
+with the next payload does not exceed `target`. -/
+private def coalesceDataTail (events : Array H2QueuedEvent) (start target firstBytes
+    firstCredit : Nat) : Nat × Nat × Nat :=
+  Id.run do
+    let mut idx := start
+    let mut total := firstBytes
+    let mut credit := firstCredit
+    let mut running := true
+    while running do
+      if total >= target then
+        running := false
+      else
+        match events[idx]? with
+        | none => running := false
+        | some next =>
+            match next.event with
+            | .data bytes =>
+                if total == 0 || total + bytes.size <= target then
+                  idx := idx + 1
+                  total := total + bytes.size
+                  credit := credit + next.credit
+                else
+                  running := false
+            | _ => running := false
+    return (idx, total, credit)
+
+/-- Concatenate the `.data` payloads of queued events from `start` to `stop` into one buffer of
+exact capacity, preserving wire order. -/
+private def concatQueuedData (events : Array H2QueuedEvent) (start stop totalBytes : Nat) :
+    ByteArray :=
+  Id.run do
+    let mut out := ByteArray.emptyWithCapacity totalBytes
+    for idx in [start:stop] do
+      match events[idx]? with
+      | some queued =>
+          match queued.event with
+          | .data bytes => out := bytes.copySlice 0 out out.size bytes.size false
+          | _ => pure ()
+      | none => pure ()
+    return out
+
+/-- Pop the head queued event of a handle cell, coalescing immediately consecutive queued `.data`
+events up to `hs.coalesceTarget` application payload octets when the head is `.data` and the
+target is positive. A lone head (including one larger than the target), a non-`.data` head and a
+zero target take the existing per-event pop path unchanged; merged events sum source wire credit
+and are queued as one `.data` event, and consumed events are compacted away with the same drain
+rules as `popHandleEvent?`. -/
+private def popCoalescedData? (hs : H2HandleState) :
+    Option (H2QueuedEvent × H2HandleState) :=
+  match hs.events[hs.eventsOffset]? with
+  | none => none
+  | some head =>
+      match head.event with
+      | .data firstBytes =>
+          if hs.coalesceTarget == 0 then
+            popHandleEvent? hs
+          else
+            let (stop, totalBytes, totalCredit) :=
+              coalesceDataTail hs.events (hs.eventsOffset + 1) hs.coalesceTarget
+                firstBytes.size head.credit
+            let merged : H2QueuedEvent :=
+              if stop == hs.eventsOffset + 1 then
+                head
+              else
+                { event := .data (concatQueuedData hs.events hs.eventsOffset stop totalBytes),
+                  credit := totalCredit }
+            some (merged, advanceHandleQueue hs stop)
+      | _ => popHandleEvent? hs
 
 /-- Append one streaming event (with optional DATA wire credit) to a handle's event queue,
 restarting the storage once the queue has drained so a long-lived stream does not retain consumed
@@ -3034,11 +3132,14 @@ private def encodeOpen (request : Request) : Except Error EncodedOpen :=
                 declared := declared, source := request.bodySource }
 
 private def openRequest (conn : H2Connection) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true)
+    (coalesceChunkSize : Option Nat := none) :
     LeanIn.Task.Async (Except Error H2Handle) := do
   let shared := H2Connection.shared conn
   -- Only `.streaming` streams have a non-retaining mode; other kinds stay retaining.
   let effectiveRetain := retainBody || kind != .streaming
+  -- Coalescing is an HTTP/2 `.streaming` handle policy; other kinds ignore the option.
+  let coalesceTarget := if kind == .streaming then coalesceChunkSize.getD 0 else 0
   match encodeOpen request with
   | .error error => pure (.error error)
   | .ok encoded =>
@@ -3054,7 +3155,8 @@ private def openRequest (conn : H2Connection) (request : Request)
             else
               let latch ← Latch.new (α := Option UInt32)
               let cell ← Std.Mutex.new
-                ({ retainBody := effectiveRetain, limit := limit } : H2HandleState)
+                ({ retainBody := effectiveRetain, limit := limit,
+                   coalesceTarget := coalesceTarget } : H2HandleState)
               let (st', token) := allocateHandle st (some cell) kind limit effectiveRetain
               let req : OpenReq :=
                 { handle := token, stateCell? := some cell, kind := kind,
@@ -3084,11 +3186,15 @@ private def openRequest (conn : H2Connection) (request : Request)
 lane. The request is validated and encoded before it reaches the lane; the returned handle is
 registered only after the lane submitted it (or queued it under the server's stream limit). A
 `.streaming` stream with `retainBody := false` is submitted non-retaining; other kinds and the
-default `retainBody := true` retain the assembled response body. -/
+default `retainBody := true` retain the assembled response body. On a `.streaming` stream,
+`coalesceChunkSize := some n` with `n > 0` enables pop-time coalescing of already-queued
+consecutive DATA events up to `n` application payload octets; `none` and `some 0` keep
+per-piece delivery, and non-`.streaming` kinds ignore the option. -/
 def H2Connection.openStream (conn : H2Connection) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true)
+    (coalesceChunkSize : Option Nat := none) :
     LeanIn.Task.Async (Except Error H2Handle) :=
-  openRequest conn request kind limit retainBody
+  openRequest conn request kind limit retainBody coalesceChunkSize
 
 /-- Report the wire stream identifier once the lane has allocated it, or `none` for a stream that
 has not been submitted. -/
@@ -3242,7 +3348,7 @@ private partial def nextEventLoop (shared : H2Shared) (handle : H2Handle) :
       match hs.refusal? with
       | some refusal => pure (.immediate (.refusal refusal))
       | none =>
-          match popHandleEvent? hs with
+          match popCoalescedData? hs with
           | some (queued, popped) =>
               match queued.event with
               | .data bytes =>
@@ -3327,7 +3433,7 @@ private partial def awaitNonRetainingLoop (shared : H2Shared) (handle : H2Handle
           match terminal with
           | some result => pure (.outcome result)
           | none =>
-              match popHandleEvent? hs with
+              match popCoalescedData? hs with
               | some (queued, popped) =>
                   match queued.event with
                   | .data bytes =>
