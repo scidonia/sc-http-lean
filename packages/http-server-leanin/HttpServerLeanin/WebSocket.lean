@@ -574,29 +574,12 @@ private def cancelChild (task : LeanIn.Runtime.PinnedTask Unit) : LeanIn.Runtime
       pure ())
     (fun _ => pure ())
 
-/-- Spawn a child on this connection's owner lane and wait until its first step has started
-there before returning. A spawned child's first step is enqueued on the worker's local queue, so
-spawning a second child before the first starts would displace the first into the worker's
-work-stealing ring; another carrier could then take and fire that step under its own worker
-identity, where the owner-lane check refuses it and the child never runs. Waiting for each child
-to start keeps every child's first step in the non-stealable LIFO slot, and once started its later
-resumptions return through the owner's pinned lane. -/
-private def spawnStarted {α : Type} (body : LeanIn.Runtime.Pinned α) :
-    LeanIn.Runtime.Pinned (LeanIn.Runtime.PinnedTask α) := do
-  let started : LeanIn.Task.Slot Unit ← LeanIn.Runtime.Pinned.liftIO LeanIn.Task.Slot.new
-  let task ← LeanIn.Runtime.Pinned.spawn
-    (show LeanIn.Runtime.Pinned α from do
-      let _ ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Task.Slot.complete started ())
-      body)
-  let _ ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await started)
-  pure task
-
 private def awaitSendSlot (rt : WebSocketRuntime)
     (slot : LeanIn.Task.Slot (Except WebSocketSendFailure Unit)) :
     LeanIn.Runtime.Pinned (Except WebSocketSendFailure Unit) := do
   match rt.config.readControls.deadline, rt.clock with
   | some deadline, some clock =>
-      let timer ← spawnStarted
+      let timer ← LeanIn.Runtime.Pinned.spawn
         (show LeanIn.Runtime.Pinned Unit from do
           LeanIn.Runtime.Pinned.sleep clock deadline
           let won ← LeanIn.Runtime.Pinned.liftIO
@@ -1273,20 +1256,20 @@ def serveWebSocketConnection {cap : Nat} (config : WebSocketConfig)
     | some stop => do
         let watchId ← LeanIn.Runtime.Pinned.liftIO
           (LeanIn.Task.Cancel.watch stop.token (completeSlot rt.stopObserved ()))
-        let monitor ← spawnStarted
+        let monitor ← LeanIn.Runtime.Pinned.spawn
           (show LeanIn.Runtime.Pinned Unit from do
             let _ ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await rt.stopObserved)
             cancelConnection rt)
-        let cellWatcher ← spawnStarted
+        let cellWatcher ← LeanIn.Runtime.Pinned.spawn
           (show LeanIn.Runtime.Pinned Unit from do
             let _ ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Async.await stop)
             LeanIn.Runtime.Pinned.liftIO (completeSlot rt.stopObserved ()))
         pure (some { monitor := monitor, cellWatcher := cellWatcher, token := stop.token,
                      watchId := watchId })
-  let readerTask ← spawnStarted (readerLoop rt channel)
-  let pumpTask ← spawnStarted (pumpLoop rt channel)
+  let readerTask ← LeanIn.Runtime.Pinned.spawn (readerLoop rt channel)
+  let pumpTask ← LeanIn.Runtime.Pinned.spawn (pumpLoop rt channel)
   let conn := mkWebSocketConnection rt
-  let handlerTask ← spawnStarted
+  let handlerTask ← LeanIn.Runtime.Pinned.spawn
     (show LeanIn.Runtime.Pinned Unit from do
       let result : Except IO.Error Unit ←
         try

@@ -132,7 +132,7 @@
   mailbox event channel or destroys an inline targeted handoff ring, and reports the failure
   and every `failAll` stream outcome through the required `onFailure` callback.
 
-  On the v0.34.0 runtime, the inline default no-controls read uses
+  On the v0.34.1 runtime, the inline default no-controls read uses
   `PinnedConn.recvOnDeliverRoute` and a caller-controlled read uses `PinnedConn.recvWithPinned`;
   both first attempt one eager owner-lane buffered take (`Io.ownerBufferedRead`) behind the
   owner-lane close/cancel gate and keep their unchanged fallback when it is declined or the buffer
@@ -146,7 +146,7 @@
   future explicit `readEvent` path.
 
   The inline connection's lazily created bounded targeted event handoff remains
-  `LaneHandoff.Mpsc`. That ring is not migrated to the v0.34.0 native `StreamJob`: the ring
+  `LaneHandoff.Mpsc`. That ring is not migrated to the v0.34.1 native `StreamJob`: the ring
   carries three producer classes — the owner-lane reader child's bytes/eof, the
   owner-lane response-pump completion wakes, and concurrent off-owner inline sink producer
   `sinkReady`/`responseFailed` notifications — and applies multi-waiter bounded backpressure
@@ -878,7 +878,7 @@ ready, the buffered request-body octets whose receive credit the owner still has
 pure core, and the connection's lazily created bounded targeted event handoff ring when off-owner
 work needs one. The ring remains `LaneHandoff.Mpsc`: its producers include concurrent off-owner
 sink producers plus the owner-lane reader/pump completions and need multi-waiter bounded
-backpressure; the v0.34.0 single-producer/single-owner `StreamJob` is not used for this ring
+backpressure; the v0.34.1 single-producer/single-owner `StreamJob` is not used for this ring
 (the per-stream sink `StreamJob` is preserved). All of it lives in one unpublished
 owner-thread `OwnerLaneCell`. -/
 private structure InlineState where
@@ -3600,22 +3600,6 @@ private def progressAllSinkAsync (pc : LeanIn.Runtime.PinnedConn)
   let runtimes ← h2SinkIO connection.sinkStreamsRef.get
   progressAllSinkFrom pc connection runtimes 0 state
 
-/-- Spawn a child on this connection's owner lane and wait until its first step has started
-there before returning. A spawned child's first step is enqueued on the worker's local queue, so
-spawning a second child before the first starts would displace the first into the worker's
-work-stealing ring; another carrier could then take and fire that step under its own worker
-identity, where the owner-lane check refuses it and the child never runs. Waiting for each child
-to start keeps every child's first step in the non-stealable LIFO slot, and once started its later
-resumptions return through the owner's pinned lane. -/
-private def spawnStarted {α : Type} (body : LeanIn.Runtime.Pinned α) :
-    LeanIn.Runtime.Pinned (LeanIn.Runtime.PinnedTask α) := do
-  let started : LeanIn.Task.Slot Unit ← LeanIn.Runtime.Pinned.liftIO LeanIn.Task.Slot.new
-  let task ← LeanIn.Runtime.Pinned.spawn
-    (show LeanIn.Runtime.Pinned α from do
-      let _ ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Task.Slot.complete started ())
-      body)
-  let _ ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await started)
-  pure task
 
 /-- Create the connection's bounded targeted event handoff ring (`LaneHandoff.Mpsc`) on first
 off-owner need and spawn its owner-lane reader child. A connection whose inline handlers and
@@ -3623,7 +3607,7 @@ responses complete on the owner lane never creates a ring or reader child. The r
 owner-lane reader bytes/eof, owner-lane response-pump completion wakes and concurrent off-owner
 inline sink `sinkReady`/`responseFailed` notifications with multi-waiter full-queue backpressure;
 because `StreamJob` is single-producer/single-owner with one parked producer and no equivalent
-multi-producer full-queue handoff, this ring is not replaced with `StreamJob` under v0.34.0. -/
+multi-producer full-queue handoff, this ring is not replaced with `StreamJob` under v0.34.1. -/
 private def ensureInlineEventsPinned (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) :
     LeanIn.Runtime.Pinned LeanIn.Runtime.LaneHandoff.Mpsc := do
@@ -3643,7 +3627,7 @@ private def ensureInlineEventsPinned (pc : LeanIn.Runtime.PinnedConn)
       LeanIn.Runtime.PinnedConn.liftIO do
         let current ← LeanIn.Runtime.OwnerLaneCell.get cell
         LeanIn.Runtime.OwnerLaneCell.set cell { current with eventsRing := some ring }
-      let _ ← spawnStarted (inlineReaderLoopPinned pc connection ring)
+      let _ ← LeanIn.Runtime.Pinned.spawn (inlineReaderLoopPinned pc connection ring)
       pure ring
 
 /-- Save or clear one inline stream's owner-lane response pump state. -/
@@ -5865,7 +5849,7 @@ pump runs on the owner lane with `BlockingPool.spawnBlockingDirect` continuation
 the owner lane, and the connection lazily creates one bounded targeted event handoff ring with an
 owner-lane reader child only when an off-owner completion (or an inline sink producer wake)
 needs one, so the owner keeps processing frames and observes a peer reset or GOAWAY during a
-live response and drops the pump. On v0.34.0 the inline reader takes a point-in-time
+live response and drops the pump. On v0.34.1 the inline reader takes a point-in-time
 `PinnedConn.state` snapshot and reads through the eager `PinnedConn.recvOnDeliverRoute`
 (no-controls default) or `PinnedConn.recvWithPinned` (caller controls), each with its unchanged
 fallback; `PinnedConn.readEvent` is not used for the default read because its fallback delegates

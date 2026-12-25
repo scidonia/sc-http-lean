@@ -8,8 +8,8 @@ and under **Historical benchmark naming** below. Every figure in the historical 
 development-loop sections below is a workstation development-loop baseline recorded from an
 executed run, while the v0.27.0 reference-instance section records the leased-instance rows; the
 fixture behavior checks and drivers assert output shapes only and never assert measured values,
-while the document-shape phase asserts recorded documentation facts only. The current LeanIn pin is `v0.34.0` at commit
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`. The recorded baseline rows below are historical
+while the document-shape phase asserts recorded documentation facts only. The current LeanIn pin is `v0.34.1` at commit
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`. The recorded baseline rows below are historical
 workstation development-loop baselines from an earlier pin, recorded and never asserted; the
 historical LeanIn `v0.26.0` final re-run at commit
 `8e75510b78165c89c7d1f1207c4e1de42dc093f8` is recorded under

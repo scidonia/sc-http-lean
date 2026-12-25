@@ -46,7 +46,7 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`. A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history. The earlier `v0.30.0` pin at commit `6d07ef3f43296b257f7798846d05a051069c976c`, `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+The current LeanIn pin is `v0.34.1` at commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099`. A recorded LeanIn v0.34.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history. The earlier `v0.30.0` pin at commit `6d07ef3f43296b257f7798846d05a051069c976c`, `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 and `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` are preserved as history,
 and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
 response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
@@ -86,7 +86,7 @@ standardized wall and CPU metrics, is recorded under **Recorded workstation deve
 matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows
 are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTP/2 client DATA coalescing benchmark at LeanIn `v0.34.0`, comparing additive retaining and non-retaining coalescing modes (`coalesceChunkSize := some 65536`) against the default retaining and non-retaining modes, is recorded under **Recorded HTTP/2 client DATA coalescing benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback server TLS serving reference run at LeanIn `v0.34.0` with `sc_tls` `v0.9.0`, comparing TLS H1/H2 against cleartext H1/H2 on the same host and workload, is recorded under **Recorded loopback server TLS H1/H2 vs cleartext serving benchmark (LeanIn v0.34.0, sc_tls v0.9.0)**; its rows are workstation development-loop diagnostics, recorded and never asserted.
 
-A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
+A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**; earlier sections are preserved as history.
 
 ## Construction
 
@@ -9111,6 +9111,45 @@ claimed. The recorded `v0.30.0` section and earlier sections and rows remain pre
 and are not re-measured by this pin move. Re-measure this section whenever the LeanIn pin, loader
 commands, or bench-serving changes.
 
+## Recorded LeanIn v0.34.1 pin adoption and runtime verification
+
+This section records the LeanIn `v0.34.1` pin adoption and the removal of the three local
+spawn-start workaround helpers. All figures and results are recorded as observed and never
+asserted in bench drivers.
+
+### Pin, upstream adoption, and source removal
+
+LeanIn `v0.34.1` is at commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099` (tag `v0.34.1`, merge
+commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, release commit `0f8324dc97`); `sc_tls` remains
+`v0.9.0` at commit `d6496a88f9a08288b9fb418a40144095175deb86` unchanged. Upstream #325 places
+`LeanIn.Runtime.Pinned.spawn`'s child first step on the owner pinned lane with no public API or
+awaitability change. The three local spawn-start workaround helpers and their doc comments in
+`packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`, `Server.lean` and `H2.lean` are
+removed, and their eight uses (six in `WebSocket.lean`, one in `Server.lean` and one in `H2.lean`)
+call plain `LeanIn.Runtime.Pinned.spawn`; no public route or API changes. LeanIn-bearing Lake
+workspaces (seven): `bench`, `packages/http-server-leanin`,
+`packages/http-server-leanin/check/contracts`, `packages/transport-leanin`,
+`packages/websocket-leanin`, `tests/proxy` and `tests/suite`. Materialized LeanIn checkouts in all
+seven workspaces read back `8fd028ee28d00368e40c2fcfad1c31258f4ef099`.
+
+### Observed builds and shape contract
+
+`lake build` in `packages/http-server-leanin` ran 442 jobs and exited 0; root `lake build` ran 55
+jobs and exited 0. The focused shape contract `bench/contracts/leanin-0341-shape.sh` reported 8
+passed, 0 failed and exited 0 on the worktree; against isolated base `9422d1d` it reported 5
+passed, 3 failed and exited 1, failing the stale `v0.34.0` declaration and manifest rows and the
+removed-helper absence row.
+
+### Limits, reference-instance status, and cadence
+
+These are workstation development-loop results on a shared host; values are recorded, never
+asserted. They make no release or canonical claim, and no reference-instance rows are recorded or
+claimed. The focused route contracts, repeated sibling-isolation runs, and full standard gate are
+not asserted in this section; only the pin and adoption facts, observed builds, and shape-contract
+results above are recorded here. The recorded `v0.34.0` section and earlier sections and rows
+remain preserved as history and are not re-measured by this pin move. Re-measure this section
+whenever the LeanIn pin, loader commands, or bench-serving changes.
+
 ## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)
 
 This section records the H2A adoption of the LeanIn `v0.30.0` eager/ready owner-lane fast path
@@ -9804,9 +9843,13 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   bodyful deterministic finite 502 refusal with a bodyless control, while H2 downstream
   request-body streaming/duplex remains a public-primitive composition gap for a follow-up.
   Mailbox adoption remains deferred as above.
-- **Pins.** LeanIn `v0.34.0` at commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d` is the current
-  pin and `sc_tls` `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2` is unchanged.
-  LeanIn `v0.34.0` carries the `#315` `Pinned.finally` owner-stop teardown cleanup, `#316`
+- **Pins.** LeanIn `v0.34.1` at commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099` is the current
+  pin and `sc_tls` `v0.9.0` at commit `d6496a88f9a08288b9fb418a40144095175deb86` is unchanged.
+  LeanIn `v0.34.1` carries upstream #325 `Pinned.spawn` first-step owner-lane placement with the
+  three local spawn-start workaround helpers removed from `HttpServerLeanin/WebSocket.lean`,
+  `Server.lean` and `H2.lean` and no public API or awaitability change, recorded under
+  **Recorded LeanIn v0.34.1 pin adoption and runtime verification**. LeanIn `v0.34.0` carries the
+  `#315` `Pinned.finally` owner-stop teardown cleanup, `#316`
   teardown-safe delivery, `#319` `FastRecvState` allocation trim, and the `#298`/`#302` bounded
   fast paths; the P2 streaming teardown adopts `Pinned.finally` and removes the inline
   try/catch wrapper, follow-up `#233` adopts the `#316` `Submitted.start`/`SelectArm.submitted`/

@@ -511,9 +511,11 @@ recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v
 the P3 client streaming surface is recorded under **Recorded v0.27.0 streaming proxy primitives
 and fixture (LeanIn v0.30.0)**; mailbox route adoption and speedups remain deferred (`#298`
 option 2+1 / scope ruling, `#302`/`#316`), unmatched-thread rows are diagnostic-only and
-matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.34.0` is the
-current pin with the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302` bounded fast paths
-recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
+matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.34.1` is the
+current pin with upstream #325 `Pinned.spawn` first-step owner-lane placement, the removal of the
+three local spawn-start workarounds in `packages/http-server-leanin`, and the `#315`/`#316`
+teardown fixes and `#319`/`#298`/`#302` bounded fast paths recorded under **Recorded LeanIn
+v0.34.1 pin adoption and runtime verification**.
 
 The final v0.27.0 matched-thread reference instance client rows, including the partial
 `bodyless`/`small` coverage and the `anchor-hyper` H2 failure, are recorded in `docs/PERFORMANCE.md`
@@ -525,12 +527,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.34.0` release (`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), which contains
+check executable needs. LeanIn is the `v0.34.1` release (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -665,6 +667,15 @@ ratio, throughput or weak-memory claim is made. Existing `PinnedClient` uses and
 feature is adopted. The pin, audit, stop-drain SC7 red/green evidence, focused contract results
 and verification commands for this pin are recorded in `docs/PERFORMANCE.md` under
 **Recorded LeanIn v0.34.0 pin adoption and runtime verification**.
+
+The `v0.34.1` release from `v0.34.0` carries upstream #325, which places
+`LeanIn.Runtime.Pinned.spawn`'s child first step on the owner pinned lane with no public API or
+awaitability change. The three local spawn-start workaround helpers in
+`packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`, `Server.lean` and `H2.lean` are
+removed in favor of plain `LeanIn.Runtime.Pinned.spawn`, with no route or public API change and
+`sc_tls` unchanged at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The pin, #325
+adoption, workaround removal and observed shape/build results are recorded in `docs/PERFORMANCE.md`
+under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**.
 
 ## API
 
@@ -867,7 +878,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.34.0` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.34.1` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the

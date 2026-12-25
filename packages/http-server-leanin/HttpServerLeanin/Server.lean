@@ -2922,23 +2922,6 @@ private def teardownStreamingDriver (pc : LeanIn.Runtime.PinnedConn)
   pinnedCallback pc (LeanIn.Runtime.StreamJob.cancel rt.job)
   pinnedCallback pc (LeanIn.Runtime.WakeRegistration.close rt.registration)
 
-/-- Spawn a child on this connection's owner lane and wait until its first step has started
-there before returning. A spawned child's first step is enqueued on the worker's local queue, so
-spawning a second child before the first starts would displace the first into the worker's
-work-stealing ring; another carrier could then take and fire that step under its own worker
-identity, where the owner-lane check refuses it and the child never runs. Waiting for each child
-to start keeps every child's first step in the non-stealable LIFO slot, and once started its later
-resumptions return through the owner's pinned lane. -/
-private def spawnStarted {α : Type} (body : LeanIn.Runtime.Pinned α) :
-    LeanIn.Runtime.Pinned (LeanIn.Runtime.PinnedTask α) := do
-  let started : LeanIn.Task.Slot Unit ← LeanIn.Runtime.Pinned.liftIO LeanIn.Task.Slot.new
-  let task ← LeanIn.Runtime.Pinned.spawn
-    (show LeanIn.Runtime.Pinned α from do
-      let _ ← LeanIn.Runtime.Pinned.liftIO (LeanIn.Task.Slot.complete started ())
-      body)
-  let _ ← LeanIn.Runtime.Pinned.awaitTask (LeanIn.Task.Slot.await started)
-  pure task
-
 /-- Finish one streaming response plan: drain the request body first so the connection policy and
 byte-cap/trailer-cap suppression match the existing writer, validate and commit the head, then run
 the producer under the owner-lane driver. Head-only responses commit the head alone and never run
@@ -3015,7 +2998,7 @@ private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
               ownerPc := ownerPc, readSlotRef := readSlotRef, jobSlotRef := jobSlotRef }
           let retained := rest?.getD ByteArray.empty
           let driver : LeanIn.Runtime.Pinned (Option ByteArray) := do
-            let child ← spawnStarted
+            let child ← LeanIn.Runtime.Pinned.spawn
               (streamingProducerChild pc plan sink doneJoin)
             LeanIn.Runtime.Pinned.liftIO (childRef.set (some child))
             streamingDriverLoop pc rt prepared plan.trailers retained requestLimits 0
