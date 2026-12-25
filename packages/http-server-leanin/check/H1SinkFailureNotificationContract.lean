@@ -2,8 +2,9 @@
   H1 streaming-sink failure-notification contract: the public
   `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` route accepts an additive trailing
   optional `onBodyFailure : IO.Error → IO Unit` callback, invoked once on the owner lane for each
-  contained request-head failure, not invoked for an answered malformed-head 400 refusal, silent
-  under the default no-op call form, and group-fatal when the callback itself throws.
+  contained per-connection failure (head read, pre-head handler or response-plan refusal, and
+  post-head streaming producer failure), not invoked for an answered malformed-head 400 refusal,
+  silent under the default no-op call form, and group-fatal when the callback itself throws.
 
   Actor: a check-owned loopback HTTP/1.1 client on `127.0.0.1` with an ephemeral port, driving
   the public `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` route with a check-owned
@@ -32,6 +33,22 @@
        then throws makes the route return that exact callback error while the connection reads zero
        response bytes; a same-run non-throwing-callback control serves its exact 200 and returns
        `.ok ()`.
+    NF5 `pre-head-callback-notified` — supplied-callback route runs each contain one pre-head
+       failure and serve a same-run valid sibling: a handler throw and an informational-status 101
+       streaming plan refusal (without running the producer) each report their exact error once to
+       the callback, read zero response bytes, serve the sibling's exact 200, and return route
+       `.ok ()`; the default no-op call form with the same handler throw contains it, reads zero
+       response bytes, serves the sibling's exact 200, and returns `.ok ()`.
+    NF6 `post-head-producer-callback-notified` — a supplied callback on a producer that writes one
+       piece and then throws reports the exact producer error once; the failing connection reads
+       the committed 200 chunked head and only that one chunk frame without a terminal chunk or
+       complete response; a same-run valid sibling serves its exact 200; the producer writes once;
+       and the route returns `.ok ()`.
+    NF7 `callback-error-precedence-handler-producer` — a callback that records the contained error
+       once and then throws makes the route return that exact callback error for both a handler
+       failure (zero response bytes) and a post-head producer failure (committed head plus one
+       chunk); a same-run non-throwing-callback control serves its exact 200, runs its handler
+       once, and leaves the callback register empty.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h1-sink-failure-notification-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h1-sink-failure-notification-contract'
@@ -771,6 +788,363 @@ def runNf4 : IO Bool := do
       ok := (← checkSibling200 s!"{label} control sibling" wire) && ok
   pure ok
 
+/-! ## NF5: callback notified on pre-head handler and plan failures -/
+
+def nf5Label : String := "NF5 pre-head-callback-notified"
+def nf5HandlerError : IO.Error := IO.userError "H1SinkNotify handler boom"
+def nf5PlanError : IO.Error :=
+  IO.userError "the response status 101 is informational; this route writes one final response"
+
+def runNf5HandlerSupplied : IO Bool := do
+  let label := nf5Label ++ " handler-throw-supplied"
+  let throwTarget := "/nf5a-throw"
+  let okTarget := "/nf5a-ok"
+  let targets ← IO.mkRef (#[] : Array String)
+  let response ← responseWithLength 200 siblingBody
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let target := request.head.target
+    pinnedIO (targets.modify fun seen => seen.push target)
+    let _ ← request.body.next
+    if target == throwTarget then
+      throw nf5HandlerError
+    else if target == okTarget then
+      pure (.finite response)
+    else
+      throw (.userError s!"the NF5 handler received an unexpected target {target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let failing ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest throwTarget)
+    let sibling ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest okTarget)
+    pure (failing, sibling)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let run ← withGroupSinkRoute 2 handler client
+    (onBodyFailure? := some (fun error => mutexPush failures error))
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the handler saw the throw then the valid sibling"
+    (#[throwTarget, okTarget] : Array String) (← targets.get)) && ok
+  ok := (← checkOneFailure
+    s!"{label}: the callback receives the exact handler error once"
+    nf5HandlerError (← mutexRead failures)) && ok
+  match ← checkClientOk s!"{label}: the client exchanges complete" run.clientResult with
+  | none => ok := false
+  | some (failingWire, siblingWire) => do
+      ok := (← checkEqBytes
+        s!"{label}: the failing connection reads zero response bytes"
+        ByteArray.empty failingWire) && ok
+      ok := (← checkSibling200 s!"{label} sibling" siblingWire) && ok
+  pure ok
+
+def runNf5PlanSupplied : IO Bool := do
+  let label := nf5Label ++ " plan-refusal-supplied"
+  let refuseTarget := "/nf5b-refuse"
+  let okTarget := "/nf5b-ok"
+  let targets ← IO.mkRef (#[] : Array String)
+  let producerRuns ← IO.mkRef (0 : Nat)
+  let response ← responseWithLength 200 siblingBody
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let target := request.head.target
+    pinnedIO (targets.modify fun seen => seen.push target)
+    let _ ← request.body.next
+    if target == refuseTarget then
+      let refuseHead : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 101 }, headers := #[] }
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun _ => do
+        pinnedIO (producerRuns.modify fun count => count + 1)
+      pure (.streaming refuseHead { trailers := #[], produce := producer })
+    else if target == okTarget then
+      pure (.finite response)
+    else
+      throw (.userError s!"the NF5 plan handler received an unexpected target {target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let failing ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest refuseTarget)
+    let sibling ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest okTarget)
+    pure (failing, sibling)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let run ← withGroupSinkRoute 2 handler client
+    (onBodyFailure? := some (fun error => mutexPush failures error))
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the handler saw the refusal then the valid sibling"
+    (#[refuseTarget, okTarget] : Array String) (← targets.get)) && ok
+  ok := (← checkEq s!"{label}: the pre-head refusal never runs the producer"
+    0 (← producerRuns.get)) && ok
+  ok := (← checkOneFailure
+    s!"{label}: the callback receives the exact informational-status error once"
+    nf5PlanError (← mutexRead failures)) && ok
+  match ← checkClientOk s!"{label}: the client exchanges complete" run.clientResult with
+  | none => ok := false
+  | some (failingWire, siblingWire) => do
+      ok := (← checkEqBytes
+        s!"{label}: the refused connection reads zero response bytes"
+        ByteArray.empty failingWire) && ok
+      ok := (← checkSibling200 s!"{label} sibling" siblingWire) && ok
+  pure ok
+
+def runNf5HandlerDefault : IO Bool := do
+  let label := nf5Label ++ " handler-throw-default-noop"
+  let throwTarget := "/nf5c-throw"
+  let okTarget := "/nf5c-ok"
+  let targets ← IO.mkRef (#[] : Array String)
+  let response ← responseWithLength 200 siblingBody
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let target := request.head.target
+    pinnedIO (targets.modify fun seen => seen.push target)
+    let _ ← request.body.next
+    if target == throwTarget then
+      throw nf5HandlerError
+    else if target == okTarget then
+      pure (.finite response)
+    else
+      throw (.userError s!"the NF5 default handler received an unexpected target {target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let failing ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest throwTarget)
+    let sibling ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest okTarget)
+    pure (failing, sibling)
+  let run ← withGroupSinkRoute 2 handler client
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the handler saw the throw then the valid sibling"
+    (#[throwTarget, okTarget] : Array String) (← targets.get)) && ok
+  match ← checkClientOk s!"{label}: the client exchanges complete" run.clientResult with
+  | none => ok := false
+  | some (failingWire, siblingWire) => do
+      ok := (← checkEqBytes
+        s!"{label}: the failing connection reads zero response bytes"
+        ByteArray.empty failingWire) && ok
+      ok := (← checkSibling200 s!"{label} sibling" siblingWire) && ok
+  pure ok
+
+def runNf5 : IO Bool := do
+  let handlerSuppliedOk ← runNf5HandlerSupplied
+  let planSuppliedOk ← runNf5PlanSupplied
+  let handlerDefaultOk ← runNf5HandlerDefault
+  pure (handlerSuppliedOk && planSuppliedOk && handlerDefaultOk)
+
+/-! ## NF6: callback notified on a post-head streaming producer failure -/
+
+def nf6Label : String := "NF6 post-head-producer-callback-notified"
+def nf6StreamTarget : String := "/nf6-stream"
+def nf6OkTarget : String := "/nf6-ok"
+def nf6ProducerPiece : ByteArray := "H1SinkNotify piece".toUTF8
+def nf6ProducerError : IO.Error := IO.userError "H1SinkNotify stream boom"
+
+def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+
+def hexDigits (n : Nat) : String :=
+  let rec go (n : Nat) (acc : List Char) : List Char :=
+    if n < 16 then hexDigit n :: acc
+    else go (n / 16) (hexDigit (n % 16) :: acc)
+  String.ofList (go n [])
+
+def chunkFrame (piece : ByteArray) : ByteArray :=
+  (hexDigits piece.size ++ "\r\n").toUTF8 ++ piece ++ "\r\n".toUTF8
+
+def checkThat (label detail : String) (condition : Bool) : IO Bool :=
+  if condition then do
+    reportPass label
+    pure true
+  else do
+    reportFailure label detail
+    pure false
+
+/-- A failed streaming response commits its 200 chunked head, writes only the already-written
+piece chunk, and closes without a terminal chunk or complete response. -/
+def checkStreamingFailureWire (label : String) (piece : ByteArray)
+    (wire : ByteArray) : IO Bool := do
+  match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) wire with
+  | .error error => do
+      reportFailure s!"{label}: the failed streaming response head parses" (reprStr error)
+      pure false
+  | .ok (head, rest) => do
+      let mut ok := true
+      ok := (← checkEq s!"{label}: committed head status is 200" 200 head.status.code) && ok
+      ok := (← checkEq s!"{label}: committed head declares chunked Transfer-Encoding"
+        (#["chunked"] : Array String) (headerValues head.headers "transfer-encoding")) && ok
+      ok := (← checkEq s!"{label}: committed head carries exactly one Connection: close"
+        (#["close"] : Array String) (headerValues head.headers "connection")) && ok
+      ok := (← checkEqBytes s!"{label}: only the one already-written piece chunk follows the head"
+        (chunkFrame piece) rest) && ok
+      ok := (← checkThat
+        s!"{label}: the failed streaming response is not a complete response"
+        "the failed streaming wire decoded as a complete response"
+        (match decodeResponse wire with
+         | .ok _ => false
+         | .error _ => true)) && ok
+      pure ok
+
+def runNf6 : IO Bool := do
+  let label := nf6Label
+  let writes ← IO.mkRef (0 : Nat)
+  let response ← responseWithLength 200 siblingBody
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let _ ← request.body.next
+    if request.head.target == nf6StreamTarget then
+      let streamHead : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[] }
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let _ ← ResponseSink.write sink nf6ProducerPiece
+        pinnedIO (writes.modify fun count => count + 1)
+        throw nf6ProducerError
+      pure (.streaming streamHead { trailers := #[], produce := producer })
+    else if request.head.target == nf6OkTarget then
+      pure (.finite response)
+    else
+      throw (.userError s!"the NF6 handler received an unexpected target {request.head.target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    let failing ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest nf6StreamTarget)
+    let sibling ← withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest nf6OkTarget)
+    pure (failing, sibling)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let run ← withGroupSinkRoute 2 handler client
+    (onBodyFailure? := some (fun error => mutexPush failures error))
+  let mut ok := true
+  ok := (← checkGroupRouteOk label run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the producer wrote once before throwing" 1 (← writes.get)) && ok
+  ok := (← checkOneFailure
+    s!"{label}: the callback receives the exact producer error once"
+    nf6ProducerError (← mutexRead failures)) && ok
+  match ← checkClientOk s!"{label}: the client exchanges complete" run.clientResult with
+  | none => ok := false
+  | some (failingWire, siblingWire) => do
+      ok := (← checkStreamingFailureWire s!"{label} failing connection"
+        nf6ProducerPiece failingWire) && ok
+      ok := (← checkSibling200 s!"{label} sibling" siblingWire) && ok
+  pure ok
+
+/-! ## NF7: throwing callback remains group-fatal on handler and producer failures -/
+
+def nf7Label : String := "NF7 callback-error-precedence-handler-producer"
+def nf7CallbackError : IO.Error := IO.userError "H1SinkNotify callback boom"
+def nf7HandlerError : IO.Error := IO.userError "H1SinkNotify handler boom"
+def nf7ProducerError : IO.Error := IO.userError "H1SinkNotify stream boom"
+def nf7ProducerPiece : ByteArray := "H1SinkNotify piece".toUTF8
+
+def runNf7Handler : IO Bool := do
+  let label := nf7Label ++ " handler-failure"
+  let throwTarget := "/nf7a-throw"
+  let targets ← IO.mkRef (#[] : Array String)
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    pinnedIO (targets.modify fun seen => seen.push request.head.target)
+    let _ ← request.body.next
+    if request.head.target == throwTarget then
+      throw nf7HandlerError
+    else
+      throw (.userError s!"the NF7 handler received an unexpected target {request.head.target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray :=
+    withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest throwTarget)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let failingCallback : IO.Error → IO Unit := fun error => do
+    mutexPush failures error
+    throw nf7CallbackError
+  let run ← withGroupSinkRoute 1 handler client
+    (onBodyFailure? := some failingCallback)
+  let mut ok := true
+  ok := (← checkGroupRouteFailed
+    s!"{label}: the callback throw becomes the exact group-fatal route error"
+    nf7CallbackError run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the handler ran once for the failed request"
+    (#[throwTarget] : Array String) (← targets.get)) && ok
+  ok := (← checkOneFailure
+    s!"{label}: the callback recorded the exact handler error once"
+    nf7HandlerError (← mutexRead failures)) && ok
+  match ← checkClientOk s!"{label}: the failed connection exchange completes"
+      run.clientResult with
+  | none => ok := false
+  | some wire => do
+      ok := (← checkEqBytes
+        s!"{label}: the failed connection reads zero response bytes"
+        ByteArray.empty wire) && ok
+  pure ok
+
+def runNf7Producer : IO Bool := do
+  let label := nf7Label ++ " producer-failure"
+  let streamTarget := "/nf7b-stream"
+  let writes ← IO.mkRef (0 : Nat)
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let _ ← request.body.next
+    if request.head.target == streamTarget then
+      let streamHead : StreamingResponseHead :=
+        { version := Version.http11, status := { code := 200 }, headers := #[] }
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let _ ← ResponseSink.write sink nf7ProducerPiece
+        pinnedIO (writes.modify fun count => count + 1)
+        throw nf7ProducerError
+      pure (.streaming streamHead { trailers := #[], produce := producer })
+    else
+      throw (.userError s!"the NF7 producer handler received an unexpected target {request.head.target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray :=
+    withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest streamTarget)
+  let failures ← Std.Mutex.new (#[] : Array IO.Error)
+  let failingCallback : IO.Error → IO Unit := fun error => do
+    mutexPush failures error
+    throw nf7CallbackError
+  let run ← withGroupSinkRoute 1 handler client
+    (onBodyFailure? := some failingCallback)
+  let mut ok := true
+  ok := (← checkGroupRouteFailed
+    s!"{label}: the callback throw becomes the exact group-fatal route error"
+    nf7CallbackError run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the producer wrote once before throwing"
+    1 (← writes.get)) && ok
+  ok := (← checkOneFailure
+    s!"{label}: the callback recorded the exact producer error once"
+    nf7ProducerError (← mutexRead failures)) && ok
+  match ← checkClientOk s!"{label}: the failed connection exchange completes"
+      run.clientResult with
+  | none => ok := false
+  | some wire => do
+      ok := (← checkStreamingFailureWire s!"{label} failing connection"
+        nf7ProducerPiece wire) && ok
+  pure ok
+
+def runNf7 : IO Bool := do
+  let handlerOk ← runNf7Handler
+  let producerOk ← runNf7Producer
+  -- Same-run valid control route with a non-throwing supplied callback.
+  let label := nf7Label ++ " valid-control"
+  let okTarget := "/nf7-ok"
+  let targets ← IO.mkRef (#[] : Array String)
+  let response ← responseWithLength 200 siblingBody
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let target := request.head.target
+    pinnedIO (targets.modify fun seen => seen.push target)
+    let _ ← request.body.next
+    if target == okTarget then
+      pure (.finite response)
+    else
+      throw (.userError s!"the NF7 control handler received an unexpected target {target}")
+  let client (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray :=
+    withClient port fun client =>
+      sendCloseRequestReadAll client (h1CloseRequest okTarget)
+  let controlFailures ← Std.Mutex.new (#[] : Array IO.Error)
+  let controlCallback : IO.Error → IO Unit := fun error => mutexPush controlFailures error
+  let run ← withGroupSinkRoute 1 handler client
+    (onBodyFailure? := some controlCallback)
+  let mut ok := true
+  ok := (← checkGroupRouteOk s!"{label}: the non-throwing-callback control returns .ok ()"
+    run.routeResult) && ok
+  ok := (← checkEq s!"{label}: the control handler ran once"
+    (#[okTarget] : Array String) (← targets.get)) && ok
+  ok := (← checkNoFailures s!"{label}: the control callback stays empty"
+    (← mutexRead controlFailures)) && ok
+  match ← checkClientOk s!"{label}: the control exchange completes"
+      run.clientResult with
+  | none => ok := false
+  | some wire => do
+      ok := (← checkSibling200 s!"{label} control sibling" wire) && ok
+  pure (handlerOk && producerOk && ok)
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -785,10 +1159,13 @@ def runAll : IO UInt32 := do
   let nf2 ← runSafe nf2Label runNf2
   let nf3 ← runSafe nf3Label runNf3
   let nf4 ← runSafe nf4Label runNf4
+  let nf5 ← runSafe nf5Label runNf5
+  let nf6 ← runSafe nf6Label runNf6
+  let nf7 ← runSafe nf7Label runNf7
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   IO.println s!"H1 sink failure notification contract: {passes} PASS, {failures} FAIL"
-  if nf1 && nf2 && nf3 && nf4 && failures == 0 then do
+  if nf1 && nf2 && nf3 && nf4 && nf5 && nf6 && nf7 && failures == 0 then do
     IO.println "H1 sink failure notification contract: all assertions passed"
     pure 0
   else do

@@ -3088,15 +3088,16 @@ private def finishUpgradePinned {cap : Nat} (io : ConnectionIo)
           pure none
 
 /-- How a connection body treats the request head and its failures. An ordinary pinned route
-throws a malformed-head error and lets head-phase failures fail the route; a streaming-sink route
-answers a malformed head with the fixed 400, and the group sink route contains head-phase
-failures to the connection and reports them to its optional callback. -/
+throws a malformed-head error and lets per-connection failures fail the route; a streaming-sink
+route answers a malformed head with the fixed 400, and the group sink route contains head-phase
+and handler/finish failures to the connection and reports them to its optional callback. -/
 private structure SinkHeadPolicy where
   /-- Answer a malformed request head with the fixed bounded 400 refusal instead of throwing. -/
   answerMalformed : Bool := false
-  /-- Contain head-phase failures (head read and refusal writes) to this connection. -/
+  /-- Contain per-connection failures (head read and refusal writes, then handler and finish) to
+  this connection. -/
   containFailures : Bool := false
-  /-- Report each contained head-phase failure once on the owner lane. A callback throw is not
+  /-- Report each contained per-connection failure once on the owner lane. A callback throw is not
   caught and fails the connection body, matching the single sink route's callback precedence. -/
   onContainedFailure : Option (IO.Error → IO Unit) := none
 
@@ -3197,18 +3198,31 @@ private partial def handleConnectionPinned {Result : Type}
   match phase with
   | .done => pure ()
   | .dispatch head requestScan afterHead cursor => do
-      let result ←
-        try
-          handle head cursor
-        catch error => do
-          cursor.release pc
-          throw error
-      let finished ←
+      let dispatch : LeanIn.Runtime.Pinned (Option ByteArray) := do
+        let result ←
+          try
+            handle head cursor
+          catch error => do
+            cursor.release pc
+            throw error
         try
           finish head requestScan afterHead cursor result
         catch error => do
           cursor.release pc
           throw error
+      let finished ←
+        if policy.containFailures then
+          try
+            dispatch
+          catch error => do
+            match policy.onContainedFailure with
+            | some notify => do
+                let _ ← pinnedCallback pc (notify error)
+                pure ()
+            | none => pure ()
+            pure none
+        else
+          dispatch
       match finished with
       | some rest =>
           handleConnectionPinned pool clock controls handle finish requestLimits io rest policy
