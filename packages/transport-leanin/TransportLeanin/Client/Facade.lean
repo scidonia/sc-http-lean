@@ -416,6 +416,7 @@ def Client.openStream (client : Client) (request : Request)
                               | .ok reqCb =>
                                   Internal.Backend.openStreamRaw reqCb.binding reqCb.backend
                                     reqCb.controls req kind limit options.retainBody
+                                    options.coalesceChunkSize
                   Internal.openPolicyStream binding settings openRaw request kind options
                     impl.config.maxBodyBytes
 

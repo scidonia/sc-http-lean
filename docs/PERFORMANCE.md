@@ -84,7 +84,7 @@ commit `2e237c19616f0ec0ce7f6679edb3f77584a47df7`; metadata timestamp `2026-12-2
 covering the `--matrix matched` client-vs-anchor and loadgen-anchor-server-ceiling rows with
 standardized wall and CPU metrics, is recorded under **Recorded workstation development-loop
 matched-client reference matrix (2026-12-22)**. The v0.27.0 implementation surface is recorded under **Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)**, **Recorded H1Q queued placement and rehome (LeanIn v0.30.0)**, **Recorded v0.27.0 streaming proxy primitives and fixture (LeanIn v0.30.0)**, **Recorded v0.27.0 WebSocket client surface (LeanIn v0.30.0)**, and **Recorded v0.27.0 client work (LeanIn v0.30.0)**, with current scope rulings under **Scope rulings and open follow-ups**; the v0.27.0 matched-thread reference record is recorded under **Recorded v0.27.0 matched-thread reference instance (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper comparison. A recorded workstation loopback non-retaining HTTP/1.1 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across standalone, two-worker and origin-pool routes, is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTPS/TLS client benchmark at LeanIn `v0.34.0`, comparing explicit `.http2` TLS multiplexing against `.http1` TLS pooling through `TransportLeanin.Client`, is recorded under **Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)**; its rows
-are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback server TLS serving reference run at LeanIn `v0.34.0` with `sc_tls` `v0.9.0`, comparing TLS H1/H2 against cleartext H1/H2 on the same host and workload, is recorded under **Recorded loopback server TLS H1/H2 vs cleartext serving benchmark (LeanIn v0.34.0, sc_tls v0.9.0)**; its rows are workstation development-loop diagnostics, recorded and never asserted.
+are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback non-retaining HTTP/2 client streaming benchmark at LeanIn `v0.34.0`, comparing default retaining and opt-in non-retaining `.streaming` rows across bounded SSE, large-body and paused-consumer workloads, is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback HTTP/2 client DATA coalescing benchmark at LeanIn `v0.34.0`, comparing additive retaining and non-retaining coalescing modes (`coalesceChunkSize := some 65536`) against the default retaining and non-retaining modes, is recorded under **Recorded HTTP/2 client DATA coalescing benchmark (LeanIn v0.34.0)**; its rows are workstation development-loop diagnostics and no measured value is asserted. A recorded workstation loopback server TLS serving reference run at LeanIn `v0.34.0` with `sc_tls` `v0.9.0`, comparing TLS H1/H2 against cleartext H1/H2 on the same host and workload, is recorded under **Recorded loopback server TLS H1/H2 vs cleartext serving benchmark (LeanIn v0.34.0, sc_tls v0.9.0)**; its rows are workstation development-loop diagnostics, recorded and never asserted.
 
 A final workstation development-loop verification at LeanIn `v0.26.1` with sc_tls `v0.8.0`, covering the measured code state, host and cgroup construction, exact commands, incomplete shared-scaling rows under issue `#217`, H1 old-shape and callgrind rows, H2 callgrind and stage attribution, paired client fast-path and client scaling rows, and limitations, is recorded under **Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)**; earlier final sections are preserved as history. A recorded LeanIn v0.28.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.28.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.1 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.1 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.2 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.2 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.29.3 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.29.3 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.30.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.30.0 pin adoption and runtime verification**; earlier sections are preserved as history. A recorded LeanIn v0.34.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**; earlier sections are preserved as history.
 
@@ -11039,6 +11039,162 @@ resumption, tickets, SNI, OCSP or CRL; H2 over TLS uses fixed `.inline` owner-la
 preserved; WSS handover carries the TLS session with no raw TCP access; and no thresholds are
 asserted. Re-measure this section when the server TLS routes, the LeanIn or sc_tls pin, or the
 TLS serving bench drivers change.
+
+## Recorded HTTP/2 client DATA coalescing benchmark (LeanIn v0.34.0)
+
+This section records a workstation loopback run of the additive HTTP/2 client DATA coalescing
+modes (`StreamOptions.coalesceChunkSize := some 65536`) beside the default retaining
+(`options := {}`) and non-retaining (`options := { retainBody := false }`) HTTP/2 `.streaming`
+modes through the public `TransportLeanin.Client` route. The measured source is the working
+tree carrying the coalescing implementation, contract and benchmark changes over base git head
+`ba242028e580eae56c02fe5a2a3803c3e08a144e`; the recorded `git_head` metadata field names that
+base commit because those changes were uncommitted at measurement. The section records 24 rows from a
+`sse,large,paused` run over modes
+`retain,no-retain,retain-coalesce,no-retain-coalesce` and 2 rows from a 16 MiB `large` run over
+modes `no-retain,no-retain-coalesce`. The coalescing modes exercise the same driver, peer,
+workloads, stream counts, frame sizes, warmup and round shape as the non-retaining HTTP/2
+benchmark above: `retain-coalesce` uses `{ coalesceChunkSize := some 65536 }`, and
+`no-retain-coalesce` uses `{ retainBody := false, coalesceChunkSize := some 65536 }`; the
+default `--modes` remains `retain,no-retain`. All rows are workstation development-loop
+diagnostics; measured values are recorded, never asserted, and no thresholds are asserted. Raw
+`h2bmeta` and `h2bench` rows were kept outside the repository and are not committed.
+
+Construction: both commands ran on 2026-12-25 from the repository root in one dev-shell
+invocation each, at LeanIn pin `v0.34.0` and sc_tls pin `v0.9.0`, with pinning `none`, on host
+`guanyin` (Linux `6.18.68` x86_64, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`,
+Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`). Command A recorded
+`/proc/loadavg` first field `9.06` before and `9.08` after at `2026-12-25T20:09:28Z` with
+workloads `sse,large,paused`, modes
+`retain,no-retain,retain-coalesce,no-retain-coalesce`, `--sizes 1,4`, SSE stream counts
+`8,16,32`, and one measured round per row after one discard warmup pass. Command B recorded
+`9.07` before and `9.22` after at `2026-12-25T20:11:19Z` with workload `large` only, modes
+`no-retain,no-retain-coalesce`, `--sizes 16`, and the same warmup and round settings. Each row
+ran one worker with one public `Client` configured `protocol := .http2` and
+`maxConnections := 1`, so every stream in a row shared one HTTP/2 connection against a fresh
+loopback peer per pass. All rows recorded `execution=interpreted`; the peer is cleartext h2c
+only. The two commands were:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+  --workloads sse,large,paused --modes retain,no-retain,retain-coalesce,no-retain-coalesce \
+  --routes h2c --sse-streams 8,16,32 --sse-frames 256 --sse-frame-bytes 128 \
+  --sse-interval-ms 1 --sizes 1,4 --paused-bytes 4194304 --chunk-bytes 16384 \
+  --rounds 1 --warmup 1 --out <external raw output directory>/h2-coalesce-full
+nix develop "path:$PWD" -c bash bench/scripts/run-client-http2-nonretaining-bench.sh \
+  --workloads large --modes no-retain,no-retain-coalesce --routes h2c --sizes 16 \
+  --chunk-bytes 16384 --rounds 1 --warmup 1 \
+  --out <external raw output directory>/h2-coalesce-16mib
+```
+
+Provenance: script `bench/scripts/run-client-http2-nonretaining-bench.sh` sha256
+`7bb1ff8bbfe234b9d955b2b82d613fafe2b518917af110702652ad1339efb2cc`; driver template
+`bench/scripts/client-http2-streaming-driver.lean` sha256
+`ad417cf209139044c86c9c8e07b0e3ba3df38ac293301fa6e1301befed653213`; loopback peer
+`bench/scripts/http2-streaming-peer.c` sha256
+`8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5`. The cited base git head
+names the implementation source state over which the working tree was measured; the harness
+script, driver template and loopback peer are the bytes under `bench/scripts` identified by the
+sha256 values above. Raw outputs stay external and untracked. The shape contract
+`bench/contracts/performance-doc-shape.sh` checks the document's structure, commands and
+provenance only and asserts no measured values.
+
+Observed `h2bmeta` fields (`out_dir` is redacted to the external placeholder; metadata keys and
+values are recorded as observed):
+
+| key | command A (full) | command B (16 MiB) |
+| --- | --- | --- |
+| timestamp | 2026-12-25T20:09:28Z | 2026-12-25T20:11:19Z |
+| host | guanyin | guanyin |
+| kernel / arch / nproc | 6.18.68 / x86_64 / 32 | 6.18.68 / x86_64 / 32 |
+| cpu_model | AMD Ryzen 9 7950X3D 16-Core Processor | AMD Ryzen 9 7950X3D 16-Core Processor |
+| lean_version | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) |
+| lean_commit | eb6cafb7290e8bd5f2937522d8d804f58f02bafc | eb6cafb7290e8bd5f2937522d8d804f58f02bafc |
+| git_head | ba242028e580eae56c02fe5a2a3803c3e08a144e | ba242028e580eae56c02fe5a2a3803c3e08a144e |
+| leanin_pin / sc_tls_pin / pinning | v0.34.0 / v0.9.0 / none | v0.34.0 / v0.9.0 / none |
+| load_before / load_after | 9.06 / 9.08 | 9.07 / 9.22 |
+| workloads / modes / routes | sse,large,paused / retain,no-retain,retain-coalesce,no-retain-coalesce / h2c | large / no-retain,no-retain-coalesce / h2c |
+| sse_streams / sse_frames / sse_frame_bytes / sse_interval_ms | 8,16,32 / 256 / 128 / 1 | 8 / 256 / 128 / 1 |
+| sizes / paused_bytes / chunk_bytes | 1,4 / 4194304 / 16384 | 16 / 4194304 / 16384 |
+| rounds / warmup / execution / certs | 1 / 1 / interpreted / none | 1 / 1 / interpreted / none |
+| out_dir | <external raw output directory>/h2-coalesce-full | <external raw output directory>/h2-coalesce-16mib |
+| script_sha256 | 7bb1ff8bbfe234b9d955b2b82d613fafe2b518917af110702652ad1339efb2cc | 7bb1ff8bbfe234b9d955b2b82d613fafe2b518917af110702652ad1339efb2cc |
+| driver_sha256 | ad417cf209139044c86c9c8e07b0e3ba3df38ac293301fa6e1301befed653213 | ad417cf209139044c86c9c8e07b0e3ba3df38ac293301fa6e1301befed653213 |
+| peer_sha256 | 8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5 | 8b82e90e70a6b79142e368f7aa934e9276ac02a274ee846de8a1d6b7d3b5f4d5 |
+| cadence | re-measure when the HTTP/2 client streaming path, flow-control/transport code, LeanIn pin, or the benchmark driver/peer/script changes | re-measure when the HTTP/2 client streaming path, flow-control/transport code, LeanIn pin, or the benchmark driver/peer/script changes |
+| caveat | same-host loopback workstation diagnostic; interpreted Lean driver; process-level RSS/CPU with no allocation or copy counter; bounded SSE frame count and pacing, not a provider-duration session; measured values are recorded, never asserted | same-host loopback workstation diagnostic; interpreted Lean driver; process-level RSS/CPU with no allocation or copy counter; bounded SSE frame count and pacing, not a provider-duration session; measured values are recorded, never asserted |
+
+Recorded `h2bench` rows (row-local units are in the column headers; `selector` is
+`streams=<n>` for SSE rows, `<n> MiB` for large rows, and
+`streams=<n>, active=<n>, paused=<n>` for paused rows; `total_bytes` is the row's summed
+response application bytes, `client_cpu_s` is process `/proc/self/stat` utime+stime over the
+measured stream window, and `rss_peak_kib` is process `VmHWM` from `/proc/self/status`; the 24
+command A rows are followed by the 2 command B 16 MiB rows):
+
+| workload | mode | route | selector | frames_per_stream | total_bytes | wall_s (s) | mib_per_s (MiB/s) | frames_per_s (frames/s) | client_cpu_s (s) | rss_peak_kib (KiB) |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sse | retain | client-1w-h2c | streams=8 | 256 | 262144 | 0.348 | 0.718 | 5882.823 | 0.340 | 1740632 |
+| sse | retain | client-1w-h2c | streams=16 | 256 | 524288 | 0.711 | 0.703 | 5763.045 | 0.690 | 1740212 |
+| sse | retain | client-1w-h2c | streams=32 | 256 | 1048576 | 1.599 | 0.625 | 5123.570 | 1.560 | 1742940 |
+| sse | no-retain | client-1w-h2c | streams=8 | 256 | 262144 | 0.420 | 0.595 | 4873.746 | 0.420 | 1740020 |
+| sse | no-retain | client-1w-h2c | streams=16 | 256 | 524288 | 0.900 | 0.556 | 4551.920 | 0.870 | 1739644 |
+| sse | no-retain | client-1w-h2c | streams=32 | 256 | 1048576 | 2.010 | 0.497 | 4074.628 | 1.960 | 1739968 |
+| sse | retain-coalesce | client-1w-h2c | streams=8 | 256 | 262144 | 0.358 | 0.697 | 5713.513 | 0.340 | 1740000 |
+| sse | retain-coalesce | client-1w-h2c | streams=16 | 256 | 524288 | 0.757 | 0.661 | 5412.665 | 0.750 | 1740908 |
+| sse | retain-coalesce | client-1w-h2c | streams=32 | 256 | 1048576 | 1.668 | 0.600 | 4911.791 | 1.630 | 1742316 |
+| sse | no-retain-coalesce | client-1w-h2c | streams=8 | 256 | 262144 | 0.450 | 0.555 | 4547.146 | 0.430 | 1739336 |
+| sse | no-retain-coalesce | client-1w-h2c | streams=16 | 256 | 524288 | 0.985 | 0.508 | 4158.628 | 0.970 | 1740412 |
+| sse | no-retain-coalesce | client-1w-h2c | streams=32 | 256 | 1048576 | 2.079 | 0.481 | 3940.029 | 2.030 | 1740484 |
+| large | retain | client-1w-h2c | 1 MiB | 64 | 1048576 | 0.027 | 36.578 | 2340.984 | 0.020 | 1742404 |
+| large | retain | client-1w-h2c | 4 MiB | 256 | 4194304 | 0.075 | 53.379 | 3416.270 | 0.060 | 1748864 |
+| large | no-retain | client-1w-h2c | 1 MiB | 64 | 1048576 | 0.027 | 36.800 | 2355.220 | 0.040 | 1740220 |
+| large | no-retain | client-1w-h2c | 4 MiB | 256 | 4194304 | 0.083 | 48.109 | 3078.975 | 0.080 | 1740244 |
+| large | retain-coalesce | client-1w-h2c | 1 MiB | 64 | 1048576 | 0.111 | 8.971 | 574.150 | 0.110 | 1742496 |
+| large | retain-coalesce | client-1w-h2c | 4 MiB | 256 | 4194304 | 0.073 | 54.908 | 3514.093 | 0.080 | 1749848 |
+| large | no-retain-coalesce | client-1w-h2c | 1 MiB | 64 | 1048576 | 0.030 | 33.664 | 2154.485 | 0.030 | 1739488 |
+| large | no-retain-coalesce | client-1w-h2c | 4 MiB | 256 | 4194304 | 0.083 | 48.463 | 3101.633 | 0.080 | 1739188 |
+| paused | retain | client-1w-h2c | streams=2, active=1, paused=1 | 256 | 8388608 | 0.212 | 37.738 | 2415.243 | 0.220 | 1754580 |
+| paused | no-retain | client-1w-h2c | streams=2, active=1, paused=1 | 256 | 8388608 | 0.161 | 49.723 | 3182.270 | 0.150 | 1738540 |
+| paused | retain-coalesce | client-1w-h2c | streams=2, active=1, paused=1 | 256 | 8388608 | 0.137 | 58.264 | 3728.895 | 0.140 | 1753828 |
+| paused | no-retain-coalesce | client-1w-h2c | streams=2, active=1, paused=1 | 256 | 8388608 | 0.166 | 48.332 | 3093.230 | 0.160 | 1739784 |
+| large | no-retain | client-1w-h2c | 16 MiB | 1024 | 16777216 | 0.309 | 51.748 | 3311.902 | 0.300 | 1738292 |
+| large | no-retain-coalesce | client-1w-h2c | 16 MiB | 1024 | 16777216 | 0.317 | 50.480 | 3230.746 | 0.310 | 1740148 |
+
+Observations: in this single-round interpreted sample the coalescing rows sit within the same
+spread as their base modes and show no consistent direction. At each SSE stream count the
+`retain-coalesce` and `no-retain-coalesce` rows recorded slightly longer wall times than `retain`
+and `no-retain` respectively; the large-body rows were mixed (the 1 MiB `retain-coalesce` row
+recorded a lower `mib_per_s` than `retain`, while the 4 MiB rows were close), and the paused
+rows recorded `0.137` s for `retain-coalesce` beside `0.212` s for `retain` and `0.166` s for
+`no-retain-coalesce` beside `0.161` s for `no-retain`. These are single-round workstation
+diagnostics; no direction of effect, speedup or regression is asserted.
+
+Delivered pieces and memory: the `h2bench` schema has no delivered-piece-count column;
+`frames_per_stream` counts wire DATA frames and is identical between each base mode and its
+coalesce counterpart for the same workload and size. Delivered `.data` piece reduction is pinned
+by the coalescing behavior contract, not measured by this benchmark. `rss_peak_kib` is
+process-level `VmHWM`; no public allocation or copy counter exists, and the benchmark observes
+process RSS and CPU only.
+
+Limits and cadence: these are same-host loopback workstation development-loop diagnostic rows
+with one measured round per cell, one worker and one connection per row, an interpreted Lean
+driver (`execution=interpreted`), process-level RSS (`VmRSS`/`VmHWM`) and CPU
+(`/proc/self/stat` ticks), no allocation or copy counter and no delivered-piece-count column;
+they are not canonical reference-instance figures and measured values are recorded, never
+asserted. The SSE workload is bounded at 256 frames of 128 bytes per stream with 1 ms pacing
+across 8, 16 and 32 streams, not a provider-duration SSE session, and makes no network/WAN or
+provider-duration claim. The paused workload is one paused 4 MiB stream plus one active 4 MiB
+sibling per row, not an exhaustive many-paused-stream stress test. The coalescing target is
+65,536 octets, but non-retaining coalescing can merge only already-queued unacknowledged data
+bounded by the 65,535-octet stream receive window, so with 16 KiB DATA frames at most 3 frames
+(49,152 octets) are queued for one merged batch; retaining mode's immediate credit allows a
+4x16 KiB/64 KiB target batch, and no 64 KiB inbound DATA frame is possible under the client's
+advertised 16,384-octet frame limit. The loopback peer is cleartext h2c and does not implement
+TLS; verified TLS HTTP/2 shares the same `H2Connection` handle path and its correctness is
+covered by its behavior contract, not by a TLS coalescing benchmark row here. A same-workload
+HTTP/1.1 comparison was not measured in this section. Host load was around 9.06-9.08 for
+command A and 9.07-9.22 for command B, with pinning `none`. Re-measure this section when the
+HTTP/2 client streaming path, its coalescing, flow-control or transport code, the LeanIn pin,
+or the benchmark driver, peer or script changes.
 
 ## Historical benchmark naming
 

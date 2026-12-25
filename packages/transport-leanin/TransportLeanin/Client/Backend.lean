@@ -401,10 +401,11 @@ def Backend.runBuffered (binding : OwnerBinding) (backend : Backend)
   | _ => runBufferedDispatch binding backend controls request limit
 
 private def openStreamRawH2 (conn : H2Connection) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool)
+    (coalesceChunkSize : Option Nat) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
-  match ← H2Connection.openStream conn request kind limit retainBody with
+  match ← H2Connection.openStream conn request kind limit retainBody coalesceChunkSize with
   | .error err => pure (.error (.stream (.transport err)))
   | .ok handle =>
       pure (.ok (.h2 conn handle kind limit))
@@ -448,20 +449,22 @@ private def openStreamRawH1 (binding : OwnerBinding) (pool : H1Pool)
 
 private def openStreamRawSelected (binding : OwnerBinding) (backend : SelectedBackend)
     (controls : IO TransportLeanin.Controls) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool)
+    (coalesceChunkSize : Option Nat) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
   match backend with
-  | .h2 conn _ => openStreamRawH2 conn request kind limit retainBody
+  | .h2 conn _ => openStreamRawH2 conn request kind limit retainBody coalesceChunkSize
   | .h1 pool _ => openStreamRawH1 binding pool controls request kind limit
 
 private def openStreamRawDispatch (binding : OwnerBinding) (backend : Backend)
     (controls : IO TransportLeanin.Controls) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool)
+    (coalesceChunkSize : Option Nat) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
   match backend with
-  | .h2 conn _ => openStreamRawH2 conn request kind limit retainBody
+  | .h2 conn _ => openStreamRawH2 conn request kind limit retainBody coalesceChunkSize
   | .h1 pool _ => openStreamRawH1 binding pool controls request kind limit
   | .adaptive _ => pure (.error (.stream (.transport .closed)))
 
@@ -469,7 +472,9 @@ private def openStreamRawDispatch (binding : OwnerBinding) (backend : Backend)
 subscription and streaming streams; streaming emits the final response head before body DATA,
 then DATA pieces, optional trailers and end through `StreamHandle.next?`, and with
 `retainBody := false` a `.streaming` response is non-retaining (metadata/trailers with an empty
-body from `await`, stream credit acknowledged on consumption). HTTP/1.1 serves await-only and
+body from `await`, stream credit acknowledged on consumption). On HTTP/2 `.streaming`,
+`coalesceChunkSize := some n` with `n > 0` coalesces already-queued consecutive DATA events up
+to `n` payload octets at pop time; HTTP/1.1 and other kinds ignore it. HTTP/1.1 serves await-only and
 streaming; streaming acquires an `H1Pool` lease, runs `Connection.start ... .keepAlive` on the
 owner lane and delivers the head before pulling `Stream.read?` pieces, with keep-alive reuse on
 completion and close-on-abandon. HTTP/1.1 `.streaming` is request-body write-first: the rendered
@@ -478,7 +483,8 @@ refuses `.duplex` and `.subscription` typed before any pool work. An adaptive ba
 single verified ALPN selection first and dispatches to the selected protocol. -/
 def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
     (controls : IO TransportLeanin.Controls) (request : Request)
-    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true) :
+    (kind : Http.Session.StreamKind) (limit : Nat) (retainBody : Bool := true)
+    (coalesceChunkSize : Option Nat := none) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
   match backend with
@@ -487,7 +493,10 @@ def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
       | .error err => pure (.error (.stream (.transport err)))
       | .ok selected =>
           openStreamRawSelected binding selected controls request kind limit retainBody
-  | _ => openStreamRawDispatch binding backend controls request kind limit retainBody
+            coalesceChunkSize
+  | _ =>
+      openStreamRawDispatch binding backend controls request kind limit retainBody
+        coalesceChunkSize
 
 /-- Open one stream of `kind` and wrap its raw handle in the owner-bound public handle. -/
 def Backend.openStream (binding : OwnerBinding) (backend : Backend)

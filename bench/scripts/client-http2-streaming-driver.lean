@@ -1,7 +1,8 @@
 /-
   Loopback HTTP/2 client streaming benchmark driver for the public `TransportLeanin.Client`
-  route: default retaining `.streaming` (`options := {}`) versus opt-in non-retaining
-  (`options := { retainBody := false }`).
+  route: default retaining `.streaming` (`options := {}`), opt-in non-retaining
+  (`options := { retainBody := false }`), and additive retaining/non-retaining coalescing modes
+  (`coalesceChunkSize := some 65536`).
 
   Actor: `N` Lean caller tasks pinned on one benchmark-owned `LeanIn.Runtime.Executor` worker,
   sharing one `TransportLeanin.Client` with `protocol := .http2` and `maxConnections := 1`, so
@@ -25,8 +26,9 @@
   status 200, version major 2 and exact headers; ordered non-empty `.data` pieces whose sizes
   sum to the configured body bytes and whose first/middle/last bytes match the deterministic
   SSE or repeated-chunk pattern at their offsets; exact trailers; `.end`; a following `.ok none`;
-  and the terminal `await` (full patterned body for `retain`, empty body with exact metadata and
-  trailers for `no-retain`). Any mismatch or failure increments `failed`, is reported on stderr
+  and the terminal `await` (full patterned body for `retain` and `retain-coalesce`, empty body
+  with exact metadata and trailers for `no-retain` and `no-retain-coalesce`). Any mismatch or
+  failure increments `failed`, is reported on stderr
   and exits nonzero. The driver emits real observed values and asserts no measured value.
 
   Output: exactly one keyed `h2driver` row on stdout; the caller adds the peer-observed accept
@@ -295,7 +297,7 @@ def checkTerminal (opts : Options) (spec : Spec) (label : String)
     some s!"{label}: await headers {reprStr (headerPairs response.headers)}, expected {reprStr spec.headers}"
   else if headerPairs response.trailers != spec.trailers then
     some s!"{label}: await trailers {reprStr (headerPairs response.trailers)}, expected {reprStr spec.trailers}"
-  else if opts.mode == "no-retain" then
+  else if opts.mode == "no-retain" || opts.mode == "no-retain-coalesce" then
     if response.body.size != 0 then
       some s!"{label}: non-retaining await body has {response.body.size} bytes, expected 0"
     else
@@ -444,7 +446,11 @@ def Signal.await (signal : Signal) : LeanIn.Task.Async Unit :=
   awaitJoinCell signal.cell
 
 def streamOptions (mode : String) : Http.Session.StreamOptions :=
-  if mode == "no-retain" then { retainBody := false } else {}
+  match mode with
+  | "no-retain" => { retainBody := false }
+  | "retain-coalesce" => { coalesceChunkSize := some 65536 }
+  | "no-retain-coalesce" => { retainBody := false, coalesceChunkSize := some 65536 }
+  | _ => {}
 
 def requestFor (opts : Options) (path : String) : Request :=
   { method := .get
@@ -681,7 +687,7 @@ def formatRow (opts : Options) (result : RunResult) : String :=
   s!"h2driver workload={opts.workload} mode={opts.mode} route={opts.route} streams={streams} active_streams={activeStreams} paused_streams={pausedStreams} frames_per_stream={framesPerStream} total_frames={totalFrames} body_bytes_per_stream={bodyPerStream} total_bytes={totalBytes} wall_s={wallS} mib_per_s={mibPerS} frames_per_s={framesPerS} client_cpu_s={clientCpuS} cpu_s_per_mib={cpuSPerMib} rss_before_kib={result.rssBeforeKib} rss_paused_kib={result.rssPausedKib} rss_after_kib={result.rssAfterKib} rss_peak_kib={result.rssPeakKib} execution=interpreted chunk_bytes={opts.chunkBytes} interval_ms={opts.intervalMs} completed={result.completed} failed={result.failed}"
 
 def usage : String :=
-  "usage: Driver.lean --port <n> --host <name> --scheme <http|https> --ca <path> --workload <sse|large|paused> --mode <retain|no-retain> --route <client-1w-h2c|client-1w-tls-h2> --streams <n> --frames <n> --frame-bytes <n> --body-bytes <n> --chunk-bytes <n> --interval-ms <n> --clkTck <n> [--help]"
+  "usage: Driver.lean --port <n> --host <name> --scheme <http|https> --ca <path> --workload <sse|large|paused> --mode <retain|no-retain|retain-coalesce|no-retain-coalesce> --route <client-1w-h2c|client-1w-tls-h2> --streams <n> --frames <n> --frame-bytes <n> --body-bytes <n> --chunk-bytes <n> --interval-ms <n> --clkTck <n> [--help]"
 
 private def parseNat (flag value : String) : Except String Nat :=
   match value.toNat? with
@@ -740,8 +746,9 @@ def validateOptions (opts : Options) : Except String Unit := do
     throw s!"--scheme must be http or https, got {reprStr opts.scheme}"
   if opts.workload != "sse" && opts.workload != "large" && opts.workload != "paused" then
     throw s!"--workload must be sse, large or paused, got {reprStr opts.workload}"
-  if opts.mode != "retain" && opts.mode != "no-retain" then
-    throw s!"--mode must be retain or no-retain, got {reprStr opts.mode}"
+  if opts.mode != "retain" && opts.mode != "no-retain" &&
+      opts.mode != "retain-coalesce" && opts.mode != "no-retain-coalesce" then
+    throw s!"--mode must be retain, no-retain, retain-coalesce or no-retain-coalesce, got {reprStr opts.mode}"
   if opts.route != "client-1w-h2c" && opts.route != "client-1w-tls-h2" then
     throw s!"--route must be client-1w-h2c or client-1w-tls-h2, got {reprStr opts.route}"
   if opts.route == "client-1w-h2c" && opts.scheme != "http" then
