@@ -41,7 +41,7 @@ The root package has no dependencies, and its import closure contains neither `L
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
 `websocket-leanin`, `http-server-leanin`, the nested contracts package, `bench`, `tests/suite` and
-`tests/proxy` pin LeanIn at `v0.34.0`.
+`tests/proxy` pin LeanIn at `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
 
 ## The core
 

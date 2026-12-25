@@ -152,12 +152,12 @@ clock (`TransportLeanin.Takeover.readOrigin?`) and enforces it around each carri
 the carrier through `TransportLeanin.Takeover.readWith?` with the stop token and the remaining
 whole-millisecond bound. The carrier read in turn is the runtime's cancelable receive:
 `LeanIn.Net.Tcp.recv?` and `LeanIn.Net.Tcp.PinnedClient.recv?` reach
-`LeanIn.Net.ReadSlot.recv?`, which at LeanIn v0.34.0 races its readiness, stop, and optional
+`LeanIn.Net.ReadSlot.recv?`, which at the pinned LeanIn v0.34.1 release races its readiness, stop, and optional
 deadline watcher handles with `Runtime.Leaf.race` (`LeanIn/Net/Transport.lean`). `docs/interface.md`
 describes `Runtime.Leaf.race` as `Task.select` followed by cancellation of every non-winner. A
 stop or a spent budget releases the receive admission and leaves the client and carrier usable.
 
-LeanIn v0.34.0 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select` over
+The pinned LeanIn v0.34.1 release documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select` over
 `SelectArm.cell` and `SelectArm.timer` arms (`docs/async-guide.md`, section "Spawn, select, and a
 timer"; `docs/interface.md` §4; `LeanIn/Runtime/VM.lean` `SelectArm`/`select`), with homogeneous
 `select!` as `Task.select` sum sugar and, for arbitrary heterogeneous awaited operations, the
@@ -235,6 +235,15 @@ surface (LeanIn v0.30.0)**; the fixture is test-only and no NATS protocol policy
 shipped. The final v0.27.0 matched-thread reference instance WebSocket client scenarios and 32-arm
 serving rows are recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 matched-thread
 reference instance (LeanIn v0.34.0)**.
+
+LeanIn `v0.34.1` is the current pin: it carries upstream #325, which places
+`LeanIn.Runtime.Pinned.spawn`'s child first step on the owner pinned lane with no public API or
+awaitability change, and removes the three local spawn-start workaround helpers from
+`packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`, `Server.lean` and `H2.lean`; this
+package's read and write behavior is unchanged, and `sc_tls` stays at `v0.9.0`
+(`d6496a88f9a08288b9fb418a40144095175deb86`). The pin, #325 adoption and observed results are
+recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.34.1 pin adoption and runtime
+verification**.
 
 Eighteen standalone contracts under `check/` pin the package's behavior:
 `CloseAdmissionContract`, `CloseTimeoutContract`, `CloseWhileReadContract`,

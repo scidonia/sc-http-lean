@@ -2,7 +2,7 @@
 
 ## Scope and environment
 
-- Current LeanIn pin: `v0.34.0` in `packages/transport-leanin/lakefile.lean`. These measurements were taken against the LeanIn `v0.30.0` baseline at the revisions below; the current pin carries the bounded `#302` fast paths, while the larger representation/compiler changes below remain open.
+- Current LeanIn pin: `v0.34.1` in `packages/transport-leanin/lakefile.lean`. These measurements were taken against the LeanIn `v0.30.0` baseline at the revisions below; the current pin carries the bounded `#302` fast paths, while the larger representation/compiler changes below remain open.
 - Measurements are same-host loopback development-loop figures, not canonical reference-instance figures.
 - Base revision: `2992c0af62245f98508cd56d87dab438233283e0`.
 - Optimized revision: `7f0778d8617959e1b785a6ca8ff82c556007eebf`.
@@ -131,7 +131,7 @@ Values are base -> optimized, ratio optimized/base.
 
 ## Remaining overhead classification and LeanIn API asks
 
-All remaining overheads below are anchored to the measured LeanIn v0.30.0 baseline or to client facade code outside the optimized LeanIn APIs; the current pin is `v0.34.0`, which carries the bounded `#302` fast paths while the representation/compiler changes remain open.
+All remaining overheads below are anchored to the measured LeanIn v0.30.0 baseline or to client facade code outside the optimized LeanIn APIs; the current pin is `v0.34.1`, which carries the bounded `#302` fast paths while the representation/compiler changes remain open.
 
 ### 1. General zero-allocation `Pinned.liftIO` and `Pinned` representation (LeanIn #302)
 
