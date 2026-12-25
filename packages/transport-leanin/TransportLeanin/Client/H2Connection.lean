@@ -99,13 +99,21 @@ private def resultToResponse (result : Http.H2.Result) : Response :=
     body := result.body
     trailers := result.trailers }
 
+/-- The typed client error for a protocol refusal that has its own vocabulary, if any. -/
+private def budgetErrorOfProtocol? (error : Http.H2.ProtocolError) : Option Error :=
+  match error with
+  | .tooManyFrames limit => some (.h2ResponseFrameBudgetExceeded limit)
+  | _ => none
+
 private def errorOfStreamOutcome : Http.H2.StreamError → Error
   | .transport .closed => .connectionLost "the HTTP/2 connection closed"
   | .transport (.readFailed detail) => .connectionLost detail
   | .transport (.writeFailed detail) =>
       .connectionLost s!"writing to the HTTP/2 connection failed: {detail}"
   | .protocol error =>
-      .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
+      match budgetErrorOfProtocol? error with
+      | some mapped => mapped
+      | none => .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
   | .hpack error =>
       .transport (.receiveFailed s!"HTTP/2 header-compression refusal: {reprStr error}")
   | .unsupportedRequest detail =>
@@ -126,7 +134,9 @@ private def errorOfExchange : Http.H2.ExchangeError → Error
   | .transport (.writeFailed detail) =>
       .connectionLost s!"writing to the HTTP/2 connection failed: {detail}"
   | .protocol error =>
-      .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
+      match budgetErrorOfProtocol? error with
+      | some mapped => mapped
+      | none => .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
   | .hpack error =>
       .transport (.receiveFailed s!"HTTP/2 header-compression refusal: {reprStr error}")
   | .unsupportedRequest detail =>
@@ -140,7 +150,10 @@ private def connectionErrorOfStreamError (error : Http.H2.StreamError) : Error :
       | .readFailed detail => .connectionLost detail
       | .writeFailed detail =>
           .connectionLost s!"writing to the HTTP/2 connection failed: {detail}"
-  | .protocol e => .connectionLost s!"HTTP/2 protocol refusal: {reprStr e}"
+  | .protocol e =>
+      match budgetErrorOfProtocol? e with
+      | some mapped => mapped
+      | none => .connectionLost s!"HTTP/2 protocol refusal: {reprStr e}"
   | .hpack e => .connectionLost s!"HTTP/2 header-compression refusal: {reprStr e}"
   | .unsupportedRequest detail => .connectionLost detail
   | .cancelled => .connectionLost "the stream was cancelled"

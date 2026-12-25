@@ -345,3 +345,14 @@ lean_exe «transport-leanin-tls-h2-client-contract» where
   root := `TlsH2ClientContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The pinned HTTP/2 retaining response-frame-budget behavior contract: the public
+`TransportLeanin.Client` `Standalone`/`Client` routes drive an over-budget 16 MiB retaining
+response and assert the typed budget refusal at streaming `next?`, streaming and await-only
+`await`, and buffered `run`, connection/stream scoping with a replacement connection, an 8 MiB
+retaining success control, and a 16 MiB non-retaining success control against the check-owned
+in-process loopback h2c peer on `127.0.0.1`. Its root module arrives with the check source, and
+the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-retaining-budget-contract» where
+  root := `ClientH2RetainingBudgetContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
