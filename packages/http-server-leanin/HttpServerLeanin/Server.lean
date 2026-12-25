@@ -3556,20 +3556,33 @@ def serve {cap : Nat} {Context : Type}
     count? forceHandoff announce readControls
 
 /-- Serve HTTP/1 response plans on LeanIn's pinned group-carrier route. The parameters, request
-limits, refusals, connection reuse policy and failure containment are `serveH1CarrierGroupPinnedStreaming`'s;
-the handler receives a `PinnedStreamingRequest`, whose body cursor also exposes a chunked request
-trailer section before `end`, and returns a `ResponsePlan`. A `.finite` plan is written exactly as
-`serveH1CarrierGroupPinnedStreaming` writes its response, while a `.streaming` plan commits and
-flushes its head on the connection's owner lane, then runs its producer against an opaque
-`ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and `status` operations are serviced by
-the connection's owner-lane driver through a capacity-1 `StreamJob`, a retained `Submitted` read wait
-started over `PinnedConn.recvAsync`, and a retained `Submitted` job wait started over
-`StreamJob.awaitOwner`, raced with producer completion in `selectOwner` and canceled/drained before
-return.
+limits, refusals, connection reuse policy, keep-alive/close and finite-plan behavior are
+`serveH1CarrierGroupPinnedStreaming`'s; the handler receives a `PinnedStreamingRequest`, whose body
+cursor also exposes a chunked request trailer section before `end`, and returns a `ResponsePlan`.
+A `.finite` plan is written exactly as `serveH1CarrierGroupPinnedStreaming` writes its response,
+while a `.streaming` plan commits and flushes its head on the connection's owner lane, then runs
+its producer against an opaque `ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and
+`status` operations are serviced by the connection's owner-lane driver through a capacity-1
+`StreamJob`, a retained `Submitted` read wait started over `PinnedConn.recvAsync`, and a retained
+`Submitted` job wait started over `StreamJob.awaitOwner`, raced with producer completion in
+`selectOwner` and canceled/drained before return.
 The streaming path never uses the route's blocking pool: a gated stream holds no pool worker.
 Response trailers are validated before any response byte and written after the chunked terminal
 chunk; peer close or reset closes the sink, cancels the producer and ends the connection without a
-terminal chunk. -/
+terminal chunk.
+
+Per-connection failures are contained to that connection while its siblings and the accept group
+keep serving, so a count-bounded route returns `.ok ()`. A malformed request head is answered with
+the fixed bounded HTTP/1.1 `400` response (`Content-Length: 0`, `Connection: close`) and closes the
+connection; a truncated head or peer close, a head-read timeout, a closed connection during head
+read, a pre-head handler or response-plan failure, and a post-head streaming producer failure close
+only that connection, with zero response bytes before commitment and no terminal chunk after
+commitment. Each such contained failure is reported once to the additive trailing optional
+`onBodyFailure : IO.Error → IO Unit` (default `fun _ => pure ()`) on the connection's owner lane;
+the default no-op is silent, an answered malformed-head `400` refusal is not reported, and a
+failure raised by the callback itself is not contained and remains group-fatal. Listener,
+startup, accept and executor-stop failures are also group-fatal and surface as the route's
+error. -/
 def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : PinnedResponsePlanHandler Context)

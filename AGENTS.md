@@ -696,6 +696,32 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and
   `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted. The current opt-in H2 bodyful composition adds `serveH2CarrierGroupPinnedStreamingSink`'s trailing `(ownerLaneHandler : Bool := false)` parameter and `H2BodyReader.toBodySource : H2BodyReader → IO Http.BodySource`: `ownerLaneHandler := true` runs a bodyful `.mailbox` handler as a plain `Task.Async` receiver through `connection.spawnWorker` with the firing worker's owner-lane identity while keeping the mailbox channel, cursor, bounded capacity, pending queue, credit reporting and reset/GOAWAY drain unchanged (default `false` keeps the existing compiled receiver behavior); `toBodySource` allocates a fresh single-use source claim in `IO`, exposes a `length := none` off-owner pullable `Http.BodySource` with trailers mapped to `.end` and reset/GOAWAY/error preserved as `.error`, and composes with upstream `Standalone.openStream` kind `.streaming` for incremental request-body forwarding with response head/status/headers pass-through (`.duplex` remains raw piece-level only). The fixture's PX9 rows cover H2-to-H1 and H2-to-H2 live bodyful forwarding, `.streaming` head pass-through with a concurrent open request body, bodyless and default-gap controls, and downstream reset-mid-body scoping, using a dedicated test-only upstream-client executor worker-0 owner lane separate from the single-worker server route executor; PX7 remains the default-dispatch gap/bodyless control.
 
+- Streaming-response-sink failure containment. On the two H1 sink routes, per-connection failures
+  are contained: a malformed request head is answered with a fixed bounded HTTP/1.1 `400` response
+  (no reflected bytes, no body, `Connection: close`) and closes only that connection, truncated,
+  timed-out or closed head reads and pre-head handler/plan failures write zero response bytes,
+  and post-head streaming producer failures leave the committed head and already-written pieces
+  without a terminal chunk while siblings and the accept group keep serving and the route result
+  stays `.ok ()`. The single sink route reports each contained error once on the owner lane to its
+  required `onBodyFailure`; the group sink route takes only an additive trailing optional
+  `onBodyFailure : IO.Error → IO Unit := fun _ => pure ()` invoked once on the owner lane with the
+  exact error for each contained per-connection failure (an answered malformed-head `400` is a
+  request refusal and invokes neither callback; the default no-op is documented silent
+  containment; a callback throw remains group-fatal); listener, bind, startup, accept and
+  executor-stop failures remain group-fatal and surface as the route's error. The three H2
+  streaming-sink routes were assessed against the same containment matrix and need no source
+  change: pre-head handler/plan failures are stream-local `RST_STREAM` plus `onFailure`, post-head
+  response-source failures are connection-level `GOAWAY`/`failAll` reported through `onFailure`,
+  malformed/read/EOF/stop failures are handled inside the connection runtime, and
+  listener/accept/executor failures remain group-fatal. The contracts
+  `http-server-leanin-h1-sink-head-containment-contract` (80 PASS assertions across rows HC1–HC4),
+  `http-server-leanin-h1-sink-producer-containment-contract` (76 PASS assertions across rows
+  PC1–PC4) and `http-server-leanin-h1-sink-failure-notification-contract` (115 PASS assertions
+  across rows NF1–NF7) pin these behaviors, and the revised
+  `http-server-leanin-proxy-streaming-sink-contract` keeps 1316 PASS assertions across rows
+  PS1–PS10 with its PS1/PS2/PS4 group-route pre-head refusal rows asserting contained per-connection
+  refusal and route `.ok ()`.
+
 - Server-side TLS routes. `HttpServerLeanin.Tls` (re-exported by `HttpServerLeanin`) adds the
   public server-side TLS vocabulary and routes: `ServerTlsConfig` (`serverCertFile`,
   `serverKeyFile`, `caFile : Option String := none`, `requireClientCert : Bool := false`,
@@ -1502,7 +1528,8 @@ Run every command through the flake from the repository root.
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 pinned-buffered group
   contract, the H1 single-queued contract, the H1 single-pinned streaming contract, the H1
-  fast-path adoption contract, the H1 route fast-path contract, the proxy streaming-sink contract, the HTTP/2
+  fast-path adoption contract, the H1 route fast-path contract, the proxy streaming-sink contract,
+  the H1 sink head containment, producer containment and failure notification contracts, the HTTP/2
   inline fast-path, shared-serve and caller-owned serve contracts, and the import-closure check
   run from the package directory;
   each route check binds
@@ -1546,6 +1573,12 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-route-fastpath-contract &&
     lake build http-server-leanin-proxy-streaming-sink-contract &&
     lake exe http-server-leanin-proxy-streaming-sink-contract &&
+    lake build http-server-leanin-h1-sink-head-containment-contract &&
+    lake exe http-server-leanin-h1-sink-head-containment-contract &&
+    lake build http-server-leanin-h1-sink-producer-containment-contract &&
+    lake exe http-server-leanin-h1-sink-producer-containment-contract &&
+    lake build http-server-leanin-h1-sink-failure-notification-contract &&
+    lake exe http-server-leanin-h1-sink-failure-notification-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-h2-inline-fastpath-contract &&
@@ -1666,6 +1699,34 @@ Run every command through the flake from the repository root.
   handover continuation bytes are pinned across rows R1–R6 (including R4-e, R5-f, R5-g and R6 finite streaming-response-sink route parity); it
   prints 1135 PASS assertions for the route fast-path contract and one `PASS`/`FAIL` line per assertion, exiting nonzero on failure.
   The `http-server-leanin-proxy-streaming-sink-contract` drives the five H1/H2 streaming-response-sink sibling routes over check-owned loopback, covering H1/H2 head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset across both dispatch selections; it prints 1316 PASS assertions across rows PS1–PS10 and asserts no measured values.
+  The revised `http-server-leanin-proxy-streaming-sink-contract` keeps 1316 PASS assertions across
+  rows PS1–PS10 and now asserts the PS1/PS2/PS4 group-route pre-head refusals are contained per
+  connection, leaving the group route at `.ok ()` while preserving the same wire outcomes.
+  The H1 sink head-containment contract drives the public
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` and
+  `HttpServerLeanin.serveH1SinglePinnedStreamingSink` routes over check-owned loopback: malformed
+  bare-LF and long malformed request lines answered with the fixed 55-octet bounded `400` response
+  (no reflected bytes, `Content-Length: 0`, `Connection: close`) beside a same-run valid sibling
+  200 with route `.ok ()` and no callback invoked for an answered `400`; a truncated head plus
+  write-half close, a HarnessClock head-read timeout and a full close during head read each close
+  with zero response bytes, serve a sibling 200, keep both routes at `.ok ()` and report the exact
+  error once to the single route's required `onBodyFailure`; it prints 80 PASS across rows HC1–HC4
+  and asserts no measured values.
+  The H1 sink producer-containment contract drives both H1 sink routes over check-owned loopback:
+  a pre-head handler throw, an informational `101` plan refusal with no producer run, a post-head
+  streaming producer failure that writes one piece then throws (client sees the committed 200
+  chunked head plus only one chunk frame and no terminal chunk, with a live sibling completing
+  200), and group-fatal `p = 0`/`p = 2` startup controls beside a bundled valid `p = 1` contained
+  failure; both routes stay `.ok ()` and the single route reports the exact error once; it prints
+  76 PASS across rows PC1–PC4 and asserts no measured values.
+  The H1 sink failure-notification contract drives the group sink route's additive trailing
+  optional `onBodyFailure : IO.Error → IO Unit := fun _ => pure ()` over rows NF1–NF7: a supplied
+  callback receives the exact error once on the owner lane for head, handler and plan failures and
+  for a post-head producer failure with a live sibling; an answered malformed `400` invokes no
+  callback; the default no-op is silent containment; a throwing callback remains group-fatal with
+  the exact callback error and one registered contained error, beside a same-run valid control; it
+  prints 115 PASS across rows NF1–NF7 and asserts no measured values.
+
   The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
   `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
   entry with loopback client streaming over a check-owned loopback peer, the public
@@ -1686,7 +1747,8 @@ Run every command through the flake from the repository root.
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the H1
   single-pinned streaming contract, the H1 fast-path adoption contract, the H1 route fast-path
-  contract, the proxy streaming-sink contract, the WebSocket server component contract, the HTTP/2 inline
+  contract, the proxy streaming-sink contract, the H1 sink head-containment, producer-containment
+  and failure-notification contracts, the WebSocket server component contract, the HTTP/2 inline
   fast-path contract's module, the HTTP/2
   shared-serve contract's module, the HTTP/2 caller-owned serve contract's module, the HTTP/2
   pinned raw-op contract's module and `c12`'s check module for it, without running the `c12`
