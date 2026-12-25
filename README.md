@@ -160,6 +160,22 @@ opt into the bounded prefetch fast path with `inlineResponsePrefetch`.
 Request limits (`RequestLimits`), refusals (`431`, `400`, `413`, `501`), keep-alive policy, and
 per-connection failure containment are shared with `serveH1SinglePinnedBuffered`: a connection
 failure is contained, reported once to the required `onBodyFailure`, and the route keeps serving.
+On the two H1 streaming-response-sink sibling routes, per-connection failures are contained with the
+route keeping `.ok ()`: a malformed request head is answered with a fixed bounded `400` response
+(no reflected bytes, no body, `Connection: close`) and closes only that connection; truncated,
+timed-out or closed head reads and pre-head handler/plan failures write zero response bytes; and
+post-head streaming producer failures leave the committed head and already-written pieces without
+a terminal chunk while siblings continue. The single sink route reports each contained error once
+to its required `onBodyFailure` (an answered malformed-head `400` is a request refusal and is not
+reported); the group sink route takes an additive trailing optional
+`onBodyFailure : IO.Error → IO Unit := fun _ => pure ()` invoked once on the owner lane for each
+contained per-connection failure (the default no-op is documented silent containment; an answered
+malformed-head `400` invokes neither callback; a callback throw remains group-fatal). Listener,
+bind, startup, accept and executor-stop failures remain group-fatal. The H2 streaming-sink routes
+were assessed against the same matrix and need no source change: pre-head handler/plan failures
+are stream-local `RST_STREAM`, post-head response-source failures are connection-level
+`GOAWAY`/`failAll` reported through `onFailure`, malformed/read/EOF/stop failures are handled
+inside the connection runtime, and listener/accept/executor failures remain group-fatal.
 A `ServerContext` built with `Runtime.withCarrierLoop` carries a client pool tied to exactly that
 loop; the pinned routes take the caller's own handler context. The package also provides the
 reusable WebSocket server component `HttpServerLeanin.WebSocket` and `Std.Http`-shaped
@@ -173,6 +189,15 @@ The streaming response sink and its test-only consumer fixture are pinned by
 `http-server-leanin-proxy-streaming-sink-contract`, which records 1316 assertions across PS1–PS10
 for head flush, no lookahead, pieces, trailers, cancel, finite parity, N=20 concurrency and
 bounded backpressure, credit and reset.
+
+The H1 sink per-connection containment, bounded malformed-head `400`, post-head producer abort and
+group optional failure callback are pinned by
+`http-server-leanin-h1-sink-head-containment-contract` (80 assertions across HC1–HC4),
+`http-server-leanin-h1-sink-producer-containment-contract` (76 assertions across PC1–PC4) and
+`http-server-leanin-h1-sink-failure-notification-contract` (115 assertions across NF1–NF7); the
+revised `http-server-leanin-proxy-streaming-sink-contract` keeps 1316 assertions across PS1–PS10
+with its group-route pre-head refusal rows now asserting contained per-connection refusal and
+route `.ok ()`.
 
 The H1P owner-lane adoption on LeanIn `v0.30.0` satisfies the approved revision-11 acceptance
 criterion: the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex,

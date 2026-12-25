@@ -466,13 +466,17 @@ private def makeHeaderValue (name value : String) : Except IO.Error Http.Header 
 /-! ## Reading the request head -/
 
 /-- What one head read observed: a clean end of the connection between requests, a head over the
-route's configured head-byte or field-count bound, or a parsed head with the bytes after it. -/
+route's configured head-byte or field-count bound, a head the parser refused, or a parsed head
+with the bytes after it. -/
 private inductive HeadRead where
   /-- The peer closed between requests without starting another request. -/
   | endOfConnection
   /-- No complete head fits the configured head-byte cap, or the head carries more field lines
   than the configured cap. The route answers 431 and closes before dispatching. -/
   | limit
+  /-- The head bytes are not a request head this server accepts. A route that answers refusals
+  writes a fixed 400 and closes when the peer is still readable; the others throw the error. -/
+  | malformed (error : Http.H1.Error)
   /-- A parsed head and the bytes after it, for the body reader. -/
   | ok (head : Http.H1.RequestHead) (rest : ByteArray)
 
@@ -615,6 +619,11 @@ field-count bound before any request is parsed: 431 Request Header Fields Too La
 a close. The route writes the connection field itself. -/
 private def headLimitRefusal : Http.Server.Response :=
   { version := Version.http11, status := { code := 431 }, headers := #[], body := none }
+
+/-- The final response a route writes for a malformed request head: a fixed HTTP/1.1 400 with no
+body and a close. No request byte is reflected; the route writes the connection field itself. -/
+private def malformedHeadRefusal : Http.Server.Response :=
+  { version := Version.http11, status := { code := 400 }, headers := #[], body := none }
 
 /-! ## The buffered route's request and response bodies
 
@@ -1185,6 +1194,8 @@ private def handleHeadResult {Context : Type} (conn : LeanIn.Runtime.Conn)
   match headResult with
   | .error error => settleExchange slot (.error error)
   | .ok .endOfConnection => settleExchange slot (.ok .finished)
+  | .ok (.malformed error) =>
+      settleExchange slot (.error (.userError s!"malformed request head: {reprStr error}"))
   | .ok .limit =>
       let prepared ← prepareResponseBuffered .get none headLimitRefusal
       exchangeRespond slot prepared
@@ -1503,8 +1514,8 @@ private def pinnedBlocking {α : Type} (pc : LeanIn.Runtime.PinnedConn)
 
 /-- Read one request head on the accepted connection's owner lane. The semantics are the
 buffered route's: a clean end between requests, a head over the configured head-byte or
-field-count bound, or a parsed head with the bytes after it. Each receive uses the route's clock
-and per-call controls directly through `PinnedConn.recvWithPinned`. -/
+field-count bound, a head the parser refused, or a parsed head with the bytes after it. Each
+receive uses the route's clock and per-call controls directly through `PinnedConn.recvWithPinned`. -/
 private partial def readHeadPinned (io : ConnectionIo)
     (clock : LeanIn.Runtime.Clock) (controls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits) (input : ByteArray) :
@@ -1536,7 +1547,7 @@ private partial def readHeadPinned (io : ConnectionIo)
               throw (.userError (netMessage error))
           | .error (.tls failure) =>
               throw (.userError s!"server TLS read failed: {reprStr failure}")
-      | _ => throw (.userError s!"malformed request head: {reprStr error}")
+      | _ => pure (.malformed error)
 
 /-- The cap error the handler's reader reports after the admitted octets. -/
 private def bodyCapDetail (maxBytes : Nat) : String :=
@@ -3076,6 +3087,80 @@ private def finishUpgradePinned {cap : Nat} (io : ConnectionIo)
           handOverPinned io pool clock controls onRefusal framing afterHead handover
           pure none
 
+/-- How a connection body treats the request head and its failures. An ordinary pinned route
+throws a malformed-head error and lets per-connection failures fail the route; a streaming-sink
+route answers a malformed head with the fixed 400, and the group sink route contains head-phase
+and handler/finish failures to the connection and reports them to its optional callback. -/
+private structure SinkHeadPolicy where
+  /-- Answer a malformed request head with the fixed bounded 400 refusal instead of throwing. -/
+  answerMalformed : Bool := false
+  /-- Contain per-connection failures (head read and refusal writes, then handler and finish) to
+  this connection. -/
+  containFailures : Bool := false
+  /-- Report each contained per-connection failure once on the owner lane. A callback throw is not
+  caught and fails the connection body, matching the single sink route's callback precedence. -/
+  onContainedFailure : Option (IO.Error → IO Unit) := none
+
+/-- One connection's parsed head ready for dispatch, or a head phase that finished the connection. -/
+private inductive HeadPhaseOutcome where
+  /-- The head phase ended the connection: a clean end, a limit or framing refusal, or an
+  answered malformed head. -/
+  | done
+  /-- A parsed head, its framing scan, the bytes after it, and the live or empty body cursor. -/
+  | dispatch (head : Http.H1.RequestHead) (requestScan : RequestHeadScan)
+      (afterHead : ByteArray) (cursor : RequestCursor)
+
+/-- Run one connection's head phase: read one request head, write any head-based refusal, and
+build the body cursor. A malformed head is answered with the fixed 400 under the policy's
+`answerMalformed` and otherwise thrown with its exact text. -/
+private def handleConnectionHeadPinned
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (requestLimits : RequestLimits)
+    (io : ConnectionIo) (pending : ByteArray) (policy : SinkHeadPolicy) :
+    LeanIn.Runtime.Pinned HeadPhaseOutcome := do
+  let pc := ConnectionIo.owner io
+  match ← readHeadPinned io clock controls requestLimits pending with
+  | .endOfConnection => pure .done
+  | .limit => do
+      let _ ← writeResponsePinned io pool .get none headLimitRefusal
+      pure .done
+  | .malformed error =>
+      if policy.answerMalformed then do
+        let _ ← writeResponsePinned io pool .get none malformedHeadRefusal
+        pure .done
+      else
+        throw (.userError s!"malformed request head: {reprStr error}")
+  | .ok head afterHead => do
+      let requestScan := requestHeadScan head
+      match requestScan.refusal? with
+      | some status => do
+          let _ ← writeResponsePinned io pool head.method none
+            (refusalResponse head status)
+          pure .done
+      | none => do
+          if requestScan.fixedBodyOverLimit requestLimits then do
+            -- A declared fixed length beyond the body cap is refused with 413 and a close
+            -- before the body is read and before the handler runs.
+            let _ ← writeResponsePinned io pool head.method none
+              (refusalResponse head { code := 413 })
+            pure .done
+          else do
+            let cursor ←
+              if requestScan.bodyless then
+                pure (RequestCursor.empty afterHead)
+              else do
+                let decoder ←
+                  match requestScan.decoder? with
+                  | .ok state => pure state
+                  | .error error =>
+                      throw (.userError s!"request body framing refused: {reprStr error}")
+                let live ← pinnedLiftIO pc
+                  (PinnedBodyCursor.new io clock controls requestLimits.wire
+                    requestLimits.maxBodyBytes decoder afterHead)
+                pure (RequestCursor.live live)
+            pure (.dispatch head requestScan afterHead cursor)
+
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
 `handle` a request cursor on the connection's owner lane, and let `finish` write the result. A
 bodyless request has the `.empty afterHead` cursor, whose next observation is `.end` with no
@@ -3093,58 +3178,55 @@ private partial def handleConnectionPinned {Result : Type}
     (finish : Http.H1.RequestHead → RequestHeadScan → ByteArray → RequestCursor → Result →
       LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
-    (io : ConnectionIo) (pending : ByteArray) :
+    (io : ConnectionIo) (pending : ByteArray)
+    (policy : SinkHeadPolicy := {}) :
     LeanIn.Runtime.Pinned Unit := do
   let pc := ConnectionIo.owner io
-  match ← readHeadPinned io clock controls requestLimits pending with
-  | .endOfConnection => pure ()
-  | .limit => do
-      let _ ← writeResponsePinned io pool .get none headLimitRefusal
-      pure ()
-  | .ok head afterHead => do
-      let requestScan := requestHeadScan head
-      match requestScan.refusal? with
-      | some status => do
-          let _ ← writeResponsePinned io pool head.method none
-            (refusalResponse head status)
-          pure ()
-      | none => do
-          if requestScan.fixedBodyOverLimit requestLimits then do
-            -- A declared fixed length beyond the body cap is refused with 413 and a close
-            -- before the body is read and before the handler runs.
-            let _ ← writeResponsePinned io pool head.method none
-              (refusalResponse head { code := 413 })
+  let phase ←
+    if policy.containFailures then
+      try
+        handleConnectionHeadPinned pool clock controls requestLimits io pending policy
+      catch error => do
+        match policy.onContainedFailure with
+        | some notify => do
+            let _ ← pinnedCallback pc (notify error)
             pure ()
-          else do
-            let cursor ←
-              if requestScan.bodyless then
-                pure (RequestCursor.empty afterHead)
-              else do
-                let decoder ←
-                  match requestScan.decoder? with
-                  | .ok state => pure state
-                  | .error error =>
-                      throw (.userError s!"request body framing refused: {reprStr error}")
-                let live ← pinnedLiftIO pc
-                  (PinnedBodyCursor.new io clock controls requestLimits.wire
-                    requestLimits.maxBodyBytes decoder afterHead)
-                pure (RequestCursor.live live)
-            let result ←
-              try
-                handle head cursor
-              catch error => do
-                cursor.release pc
-                throw error
-            let finished ←
-              try
-                finish head requestScan afterHead cursor result
-              catch error => do
-                cursor.release pc
-                throw error
-            match finished with
-            | some rest =>
-                handleConnectionPinned pool clock controls handle finish requestLimits io rest
+        | none => pure ()
+        pure .done
+    else
+      handleConnectionHeadPinned pool clock controls requestLimits io pending policy
+  match phase with
+  | .done => pure ()
+  | .dispatch head requestScan afterHead cursor => do
+      let dispatch : LeanIn.Runtime.Pinned (Option ByteArray) := do
+        let result ←
+          try
+            handle head cursor
+          catch error => do
+            cursor.release pc
+            throw error
+        try
+          finish head requestScan afterHead cursor result
+        catch error => do
+          cursor.release pc
+          throw error
+      let finished ←
+        if policy.containFailures then
+          try
+            dispatch
+          catch error => do
+            match policy.onContainedFailure with
+            | some notify => do
+                let _ ← pinnedCallback pc (notify error)
+                pure ()
             | none => pure ()
+            pure none
+        else
+          dispatch
+      match finished with
+      | some rest =>
+          handleConnectionPinned pool clock controls handle finish requestLimits io rest policy
+      | none => pure ()
 
 /-- Run a pinned route on LeanIn's group-carrier entrypoint with the route's per-call read
 controls: create the route's hooks and blocking pool, resolve the clock and receive controls once
@@ -3474,20 +3556,33 @@ def serve {cap : Nat} {Context : Type}
     count? forceHandoff announce readControls
 
 /-- Serve HTTP/1 response plans on LeanIn's pinned group-carrier route. The parameters, request
-limits, refusals, connection reuse policy and failure containment are `serveH1CarrierGroupPinnedStreaming`'s;
-the handler receives a `PinnedStreamingRequest`, whose body cursor also exposes a chunked request
-trailer section before `end`, and returns a `ResponsePlan`. A `.finite` plan is written exactly as
-`serveH1CarrierGroupPinnedStreaming` writes its response, while a `.streaming` plan commits and
-flushes its head on the connection's owner lane, then runs its producer against an opaque
-`ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and `status` operations are serviced by
-the connection's owner-lane driver through a capacity-1 `StreamJob`, a retained `Submitted` read wait
-started over `PinnedConn.recvAsync`, and a retained `Submitted` job wait started over
-`StreamJob.awaitOwner`, raced with producer completion in `selectOwner` and canceled/drained before
-return.
+limits, refusals, connection reuse policy, keep-alive/close and finite-plan behavior are
+`serveH1CarrierGroupPinnedStreaming`'s; the handler receives a `PinnedStreamingRequest`, whose body
+cursor also exposes a chunked request trailer section before `end`, and returns a `ResponsePlan`.
+A `.finite` plan is written exactly as `serveH1CarrierGroupPinnedStreaming` writes its response,
+while a `.streaming` plan commits and flushes its head on the connection's owner lane, then runs
+its producer against an opaque `ResponseSink` whose `ready`, `write`, `end`, `waitClosed` and
+`status` operations are serviced by the connection's owner-lane driver through a capacity-1
+`StreamJob`, a retained `Submitted` read wait started over `PinnedConn.recvAsync`, and a retained
+`Submitted` job wait started over `StreamJob.awaitOwner`, raced with producer completion in
+`selectOwner` and canceled/drained before return.
 The streaming path never uses the route's blocking pool: a gated stream holds no pool worker.
 Response trailers are validated before any response byte and written after the chunked terminal
 chunk; peer close or reset closes the sink, cancels the producer and ends the connection without a
-terminal chunk. -/
+terminal chunk.
+
+Per-connection failures are contained to that connection while its siblings and the accept group
+keep serving, so a count-bounded route returns `.ok ()`. A malformed request head is answered with
+the fixed bounded HTTP/1.1 `400` response (`Content-Length: 0`, `Connection: close`) and closes the
+connection; a truncated head or peer close, a head-read timeout, a closed connection during head
+read, a pre-head handler or response-plan failure, and a post-head streaming producer failure close
+only that connection, with zero response bytes before commitment and no terminal chunk after
+commitment. Each such contained failure is reported once to the additive trailing optional
+`onBodyFailure : IO.Error → IO Unit` (default `fun _ => pure ()`) on the connection's owner lane;
+the default no-op is silent, an answered malformed-head `400` refusal is not reported, and a
+failure raised by the callback itself is not contained and remains group-fatal. Listener,
+startup, accept and executor-stop failures are also group-fatal and surface as the route's
+error. -/
 def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : PinnedResponsePlanHandler Context)
@@ -3495,7 +3590,8 @@ def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : ReadControls := {}) :
+    (readControls : ReadControls := {})
+    (onBodyFailure : IO.Error → IO Unit := fun _ => pure ()) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
@@ -3503,7 +3599,9 @@ def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
         (fun head cursor => handler handlerContext
           { head := head, body := { next := cursor.nextStreaming } })
         (finishPlanPinned pc pool clock recvControls requestLimits) requestLimits
-        (ConnectionIo.raw pc) ByteArray.empty)
+        (ConnectionIo.raw pc) ByteArray.empty
+        { answerMalformed := true, containFailures := true
+          onContainedFailure := some onBodyFailure })
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
 written exactly as `serveH1CarrierGroupPinnedStreaming` writes it: an exact attested eager fixed
@@ -5419,6 +5517,7 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
         { head := head, body := { next := cursor.nextStreaming } })
       (finishPlanPinned pc pool clock controls requestLimits) requestLimits
       (ConnectionIo.raw pc) ByteArray.empty
+      { answerMalformed := true }
   catch error =>
     pinnedCallback pc (onBodyFailure error)
 
@@ -5870,6 +5969,7 @@ private partial def handleConnectionBufferedPinned
     readHeadPinned (ConnectionIo.raw pc) clock controls requestLimits pending
   match headResult with
   | .endOfConnection => pure ()
+  | .malformed error => throw (.userError s!"malformed request head: {reprStr error}")
   | .limit =>
       let _persist ← respondBufferedPinned pc .get none headLimitRefusal
       pure ()
@@ -6988,6 +7088,7 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
   let io := ConnectionIo.raw pc
   match ← readHeadPinned io route.clock route.recvControls route.requestLimits pending with
   | .endOfConnection => pure ()
+  | .malformed error => throw (.userError s!"malformed request head: {reprStr error}")
   | .limit => do
       if ← pinnedLiftIO pc route.coordinator.isStopped then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
@@ -8063,6 +8164,7 @@ private partial def inlineHandleDispatchedConnection {cap : Nat} {Context : Type
   let io := ConnectionIo.raw pc
   match ← readHeadPinned io route.clock route.recvControls route.requestLimits pending with
   | .endOfConnection => pure ()
+  | .malformed error => throw (.userError s!"malformed request head: {reprStr error}")
   | .limit => do
       if ← pinnedLiftIO pc route.coordinator.isStoppedFast then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)

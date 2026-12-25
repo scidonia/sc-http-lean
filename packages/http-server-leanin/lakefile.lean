@@ -389,6 +389,38 @@ lean_exe «http-server-leanin-h1-route-fastpath-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The H1 streaming-sink head containment contract: loopback scenarios through the public
+`HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` and
+`HttpServerLeanin.serveH1SinglePinnedStreamingSink` routes observe malformed-head 400 refusals,
+truncated/timed-out/closed head containment, sibling service, route results and callback
+handling. It is not a default target and links with the same native arguments as the route
+checks. -/
+lean_exe «http-server-leanin-h1-sink-head-containment-contract» where
+  root := `H1SinkHeadContainmentContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 streaming-sink failure notification contract: loopback scenarios through the public
+`HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` route observe its additive optional
+`onBodyFailure` callback on contained head failures, its silence for answered malformed-400
+refusals and under the default no-op call form, and its group-fatal callback-error precedence.
+It is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-sink-failure-notification-contract» where
+  root := `H1SinkFailureNotificationContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 streaming-sink producer containment contract: loopback scenarios through the public
+`HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` and
+`HttpServerLeanin.serveH1SinglePinnedStreamingSink` routes observe pre-head handler and
+response-plan failure containment, post-head streaming producer failure wire behavior, sibling
+service, route results, callback reporting and group-fatal startup refusals. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-sink-producer-containment-contract» where
+  root := `H1SinkProducerContainmentContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The streaming response-sink route contract: check-owned loopback clients and an HTTP/2 peer
 drive the public owner-lane streaming response sink/plan routes of both protocols, observing head
 commitment before producers, backpressured pieces, trailers, request trailers, close/reset/stop

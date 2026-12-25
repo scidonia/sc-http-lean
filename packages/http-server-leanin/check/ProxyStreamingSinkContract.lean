@@ -26,12 +26,14 @@
        the decoded body is exactly the concatenation of the written pieces; a fixed declared
        `Content-Length` control writes its exact length, while over-supplied and under-supplied
        bodies close the connection after the committed head and after the accepted bytes with no
-       complete response, each beside a same-run valid exact-length control.
+       complete response, contained per connection with the group route returning `.ok ()` after
+       the fixed-length mismatch, each beside a same-run valid exact-length control.
     PS2 `h1-trailers-and-request-trailers` — a chunked streaming plan with declared trailers
        (`x-trail-a: one`, `x-trail-b: two`) delivers exactly those parsed trailer fields in order
        after the terminal chunk; a fixed-length, no-body and HEAD plan declaring trailers is
-       refused before any response byte with the route's failure row beside a valid chunked
-       trailer control; a chunked request carrying `x-req-a: alpha` and `x-req-b: beta` delivers
+       refused before any response byte, contained per connection with the group route returning
+       `.ok ()` beside a valid chunked trailer control; a chunked request carrying
+       `x-req-a: alpha` and `x-req-b: beta` delivers
        to `PinnedStreamingRequest.body.next` pieces whose concatenation equals the sent body,
        then `.trailers` fields equal to the sent request trailers, then `.end`, while a chunked
        request without trailers emits no `.trailers` observation and ends.
@@ -48,9 +50,9 @@
        control, and bodyless/HEAD controls open nothing; HEAD, 204, 205 and 304 plans commit the
        head with no body and never run the producer; informational status, handler
        `Transfer-Encoding`, duplicate and non-decimal `Content-Length`, 204 `Content-Length` and
-       nonzero 205 `Content-Length` are refused before any response byte with the route's failure
-       row beside a same-run valid control, while handler `Connection` fields are stripped and
-       the route owns the connection field.
+       nonzero 205 `Content-Length` are refused before any response byte, contained per connection
+       with the group route returning `.ok ()` beside a same-run valid control, while handler
+       `Connection` fields are stripped and the route owns the connection field.
     PS5 `h2-head-commit-no-lookahead-pieces` — a streaming response plan commits its HEADERS
        without `END_STREAM` while the producer is gated, emits each write's DATA immediately in
        order with no lookahead, emits no DATA for an empty write, ends with an empty final DATA
@@ -713,16 +715,6 @@ def checkGroupRouteOk (label : String) (routeResult : Except IO.Error Unit) : IO
         s!"observed error {describeErrorText error}"
       pure false
 
-def checkGroupRouteStopped (label : String) (routeResult : Except IO.Error Unit) : IO Bool :=
-  match routeResult with
-  | .error _ => do
-      reportPass s!"{label}: the route reports the refusal failure"
-      pure true
-  | .ok () => do
-      reportFailure s!"{label}: the route reports the refusal failure"
-        "the route completed without reporting an error"
-      pure false
-
 def checkClientOk {α : Type} (label : String) (result : Except IO.Error α) :
     IO (Option α) :=
   match result with
@@ -970,7 +962,7 @@ def runPs1Mismatch (label : String) (mismatchTarget : String)
     pure (controlWire, mismatchWire)
   let run ← withGroupSinkRoute 2 handler client
   let mut ok := true
-  ok := (← checkGroupRouteStopped s!"{label}: the mismatch stops the route with its failure row"
+  ok := (← checkGroupRouteOk s!"{label}: the contained mismatch leaves the route at .ok ()"
     run.routeResult) && ok
   match ← checkClientOk s!"{label}: control and mismatch exchanges complete" run.clientResult with
   | none => pure false
@@ -1107,7 +1099,7 @@ def runPs2TrailerRefusal (label : String) (controlRequest refusalRequest : Strin
     pure (controlWire, refusalWire)
   let run ← withGroupSinkRoute 2 handler client
   let mut ok := true
-  ok := (← checkGroupRouteStopped s!"{label}: refusal stops the route with its failure row"
+  ok := (← checkGroupRouteOk s!"{label}: the contained refusal leaves the route at .ok ()"
     run.routeResult) && ok
   match ← checkClientOk s!"{label}: control and refusal exchanges complete" run.clientResult with
   | none => pure false
@@ -1732,7 +1724,7 @@ def runPs4PolicyRefusal (label : String) (refusalHead : IO StreamingResponseHead
     pure (controlWire, refusalWire)
   let run ← withGroupSinkRoute 2 handler client
   let mut ok := true
-  ok := (← checkGroupRouteStopped s!"{label}: the refusal stops the route with its failure row"
+  ok := (← checkGroupRouteOk s!"{label}: the contained refusal leaves the route at .ok ()"
     run.routeResult) && ok
   match ← checkClientOk s!"{label}: valid control and refusal exchanges complete" run.clientResult with
   | none => pure false
