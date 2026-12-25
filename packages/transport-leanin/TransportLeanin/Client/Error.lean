@@ -43,6 +43,10 @@ inductive Error where
   | connectionLost (detail : String)
   /-- A GOAWAY left this stream unprocessed above the reported last stream identifier. -/
   | goAwayUnprocessed (lastStreamId : UInt32)
+  /-- An HTTP/2 response exceeded the per-response frame budget `limit`; the connection ended
+  with the peer-protocol refusal (`ProtocolError.tooManyFrames limit`) rather than a transport
+  loss. This refusal is connection-level, not a per-stream application failure. -/
+  | h2ResponseFrameBudgetExceeded (limit : Nat)
   /-- The adapter's typed transport failure. -/
   | transport (error : TransportLeanin.Error)
   /-- The request signer refused before any request byte was written. -/
@@ -66,6 +70,8 @@ def Error.toString : Error → String
   | .connectionLost detail => s!"connection lost: {detail}"
   | .goAwayUnprocessed lastStreamId =>
       s!"the peer reported GOAWAY leaving stream {lastStreamId} unprocessed"
+  | .h2ResponseFrameBudgetExceeded limit =>
+      s!"HTTP/2 response frame budget exceeded: {limit} frames"
   | .transport error => error.toString
   | .signer error => s!"signer refused: {Http.Client.SignerFailure.describe error}"
 

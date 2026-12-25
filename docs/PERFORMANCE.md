@@ -4618,7 +4618,7 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
   also leaves in-flight frames that fragment the next stream's frames on a reused connection.
   The 1024-frame budget bounds a retaining response's frames (HEADERS, DATA and trailers);
   non-retaining responses exempt DATA frames from that budget while HEADERS, trailers and
-  CONTINUATION remain bounded.
+  CONTINUATION remain bounded. With the production budget unchanged at 1024 frames, an over-budget retaining response through the `TransportLeanin.Client` facade surfaces the typed `h2ResponseFrameBudgetExceeded 1024` refusal (rendered `HTTP/2 response frame budget exceeded: 1024 frames`), a connection-level protocol refusal that ends the connection and fails its active streams typed, classified permanent with no replay and distinct from `connectionLost` and `receiveFailed`; a later request opens a replacement connection.
   LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix,
   which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each
   operation uses a fresh arm-specific client instance for its worker lane (`Standalone` for

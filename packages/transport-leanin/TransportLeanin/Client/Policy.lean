@@ -37,10 +37,12 @@ structure PolicySettings where
 
 /-- Classify an adapter error for the retry policy: GOAWAY-unprocessed and active transport loss
 are retryable (subject to the request's idempotence and the signer replay gate), while drain
-deadline, lifecycle, busy, body-bound, owner and protocol refusals are permanent. -/
+deadline, lifecycle, busy, body-bound, owner, protocol refusals and the HTTP/2 response frame
+budget refusal are permanent with no replay. -/
 def classifyError : Error → Http.Session.RetryClass
   | .goAwayUnprocessed _ => .retryable
   | .connectionLost _ => .retryable
+  | .h2ResponseFrameBudgetExceeded _ => .permanent
   | .transport error =>
       match error with
       | .resolveFailed _ => .retryable

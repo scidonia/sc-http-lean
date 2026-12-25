@@ -272,7 +272,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
 - The LeanIn client facade is `TransportLeanin.Client`, imported directly as `import TransportLeanin.Client` because the package root `TransportLeanin` does not re-export it. The
   facade exposes `Error` (typed classes `protocolRefused`, `unresolvedDestination`,
   `wrongDestination`, `unboundContext`, `wrongWorker`, `wrongExecutor`, `busy`, `closing`,
-  `closed`, `drainDeadline`, `connectionLost`, `goAwayUnprocessed`, `transport` and `signer`,
+  `closed`, `drainDeadline`, `connectionLost`, `goAwayUnprocessed`,
+  `h2ResponseFrameBudgetExceeded`, `transport` and `signer`,
   with one-line `Error.toString`/`ToString Error`), the configuration vocabulary
   (`ConnectionConfig`, `PoolKey`, `ConnectionConfig.poolKey`, `Config`, `Standalone.Config`),
   opaque `Client`, opaque `OriginPool`, opaque `Standalone` and the owner-bound `StreamHandle`;
@@ -296,7 +297,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   typed `busy` overflow before write. On HTTP/2 a peer GOAWAY reports streams above
   `lastStreamId` as typed `goAwayUnprocessed`, drains streams at or below it without overlapping
   a replacement connection, and honours `drainDeadlineMs`; transport loss fails active work with
-  typed `connectionLost` without silent replay; the HTTP/2 connection actor keeps one outstanding
+  typed `connectionLost` without silent replay; an over-budget retaining HTTP/2 response
+  (exceeding `Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`) fails every active stream
+  on that connection with the typed `h2ResponseFrameBudgetExceeded 1024` connection-level
+  protocol refusal, classified permanent with no replay, and a later request opens a replacement
+  connection; the HTTP/2 connection actor keeps one outstanding
   spawned read arm per connection lane, and ordinary opens, pulls, request-body chunk/end/fail
   offers and close wake the lane without cancelling a live native read, so a completion the
   carrier has already accepted is delivered as response HEADERS/DATA rather than discarded under
@@ -415,7 +420,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   by key without merging workers, and a failed first negotiation is not cached, so a later
   request retries one fresh handshake. After selection there is no protocol fallback: an H2
   replacement offers ALPN `["h2"]` only, H2 failures stay typed connection loss/GOAWAY
-  drain/reset, and an unoffered adaptive selection fails the handshake as
+  drain/reset/frame-budget refusal, and an unoffered adaptive selection fails the handshake as
   `Failure.transport (.transport (.tlsFailed .handshake))` (a defensive other selection maps to
   `unsupportedAlpn protocol`). Explicit `.http1` uses the bounded HTTP/1.1 TLS pool with ALPN
   `["http/1.1"]`; a zero `recvChunkSize` on the adaptive or `.http1` TLS route is typed
@@ -2814,6 +2819,28 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-http2-non-retaining-contract && lake exe transport-leanin-client-http2-non-retaining-contract'
   ```
 
+- `transport-leanin` client HTTP/2 retaining response-frame-budget contract.
+  `transport-leanin-client-h2-retaining-budget-contract` (`check/ClientH2RetainingBudgetContract.lean`,
+  root module `ClientH2RetainingBudgetContract`, `srcDir := "check"`, `lake_exe` linking
+  `-luv -lssl -lcrypto`) runs from the package directory against a check-owned in-process loopback
+  h2c peer on `127.0.0.1` ephemeral ports, with deterministic gates and no external process,
+  fixture file, C peer, TLS, public network, wall-clock sleep, elapsed-time assertion or private
+  state. Its four rows are `HB1` (the `Http.H2.maxFramesPerStreamResponse == 1024` constant and a
+  16 MiB retaining over-budget response refused with the typed `h2ResponseFrameBudgetExceeded 1024`
+  error at streaming `next?`, streaming and await-only `await`, and buffered `run` on `Standalone`
+  and `Client`, with sticky repeated calls and no replay), `HB2` (a concurrent sibling on the same
+  connection observes the same typed refusal, no client per-stream `RST_STREAM` is sent, the
+  connection ends, and a later request succeeds on a replacement connection), `HB3` (an 8 MiB
+  retaining response within the budget succeeds with exact head, 512 DATA pieces, trailers, full
+  body and connection reuse) and `HB4` (a 16 MiB `retainBody := false` non-retaining response
+  succeeds with all 1024 DATA pieces, credit updates, empty cached `await` body and no client
+  `RST_STREAM`). Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits
+  nonzero on any failure:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-retaining-budget-contract && lake exe transport-leanin-client-h2-retaining-budget-contract'
+  ```
+
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
   unreachable from outside the package — `Connection`, `Stream`, `Takeover`, `Exchange`, and the
   outbound dispatcher's `Session`, `StreamHandle`, `DuplexHandle`, and `SubscriptionHandle` —
@@ -3615,7 +3642,9 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). That 1024-frame budget bounds a
   retaining response (HEADERS, DATA and trailers); non-retaining responses exempt DATA frames
   while header blocks keep the budget, and the HTTP/2 benchmark uses 1/4 MiB paired
-  retain/no-retain rows plus a 16 MiB non-retaining-only row. It documents the LeanIn H2
+  retain/no-retain rows plus a 16 MiB non-retaining-only row. An over-budget retaining response
+  surfaces through the client facade as the typed connection-level permanent
+  `h2ResponseFrameBudgetExceeded 1024` refusal with no replay. It documents the LeanIn H2
   backpressure validated 96 KiB prefix plus cancel finding, the pending canonical reference-instance
   baseline, and the final v0.26.0 workstation development-loop verification rows (including
   paired client fast-path and client scaling rows) in `docs/PERFORMANCE.md` under **Focused

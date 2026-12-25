@@ -254,9 +254,11 @@ entries keyed by `PoolKey`.
 `Error` is an inductive refusal and lifecycle vocabulary whose constructors are kept distinct:
 `protocolRefused (Http.Protocol.Refusal)`, `unresolvedDestination (Url)`, `wrongDestination (expected actual : Http.Client.Origin)`, `unboundContext`, `wrongWorker (expected actual : Http.Session.OwnerToken)`, `wrongExecutor`, `busy (detail : String)`, `closing`, `closed`,
 `drainDeadline`, `connectionLost (detail : String)`, `goAwayUnprocessed (lastStreamId : UInt32)`,
-`transport (TransportLeanin.Error)` and `signer (Http.Client.SignerFailure)`. `Error.toString`
-and the `ToString Error` instance render one line naming the class and detail; a prose detail
-never stands in for a class.
+`h2ResponseFrameBudgetExceeded (limit : Nat)`, `transport (TransportLeanin.Error)` and
+`signer (Http.Client.SignerFailure)`. `Error.toString` and the `ToString Error` instance render
+one line naming the class and detail (for example
+`HTTP/2 response frame budget exceeded: 1024 frames` for `.h2ResponseFrameBudgetExceeded 1024`);
+a prose detail never stands in for a class.
 
 `Http.Session.StreamOptions` carries the defaulted per-call controls `followRedirects := true`,
 `maxBodyBytes := none`, `ownerGuard := .shared` and the additive `retainBody := true`; the
@@ -306,7 +308,17 @@ or followed across a replay-preserving redirect, while a body-dropping redirect 
 without reopening the source. On HTTP/2 a peer GOAWAY reports streams above `lastStreamId` as
 typed `goAwayUnprocessed`, drains streams at or below it without overlapping a replacement
 connection, and honours `drainDeadlineMs`; a transport loss fails active work with typed
-`connectionLost` without silent replay. The HTTP/2 connection actor keeps one outstanding
+`connectionLost` without silent replay. The production per-response frame budget remains
+`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` frames for a retaining response
+(HEADERS, DATA and trailers), while non-retaining `.streaming` DATA frames are exempt and header
+blocks keep the budget. When a retaining response exceeds that budget, the connection-level
+HTTP/2 protocol refusal ends the connection and fails every active stream on it with the typed
+`h2ResponseFrameBudgetExceeded 1024` refusal instead of `connectionLost`, `receiveFailed` or a
+per-stream `.bodyTooLarge` refusal; the outcome is sticky on repeated `next?`/`await` calls,
+classifies permanent with no replay, and a later request opens a replacement connection. An
+8 MiB retaining response (within the budget) succeeds with the full body, and a 16 MiB
+`retainBody := false` non-retaining response succeeds because DATA frames are exempt from the
+frame budget. The HTTP/2 connection actor keeps one outstanding
 spawned read arm per connection lane: ordinary opens, `next?` pulls, request-body
 chunk/end/fail offers and close wake the lane without cancelling a live native read, so a
 completion the carrier has already accepted is delivered as response HEADERS/DATA instead of
@@ -327,7 +339,8 @@ offer ALPN `["http/1.1"]` only). No probe connection or second handshake is open
 selection is cached per `(worker, origin, PoolKey)` with a single-flight first negotiation, and a
 failed first negotiation is not cached, so a later request retries one fresh handshake. After
 selection there is no protocol fallback: an H2 replacement offers ALPN `["h2"]` only and H2
-failures stay typed connection loss, GOAWAY drain or reset; adaptive H1 serves await-only and
+failures stay typed connection loss, GOAWAY drain, reset or response frame-budget refusal;
+adaptive H1 serves await-only and
 `.streaming` (retaining and non-retaining) and refuses `.duplex`/`.subscription` typed
 `.unsupportedKind` before pool work. On explicit `.http2`, a `run` call refuses an unoffered ALPN
 selection at the handshake as typed
@@ -453,7 +466,9 @@ contract `check/ClientStreamingContract.lean`, the non-retaining HTTP/1.1 stream
 `transport-leanin-client-non-retaining-stream-contract`
 (`check/ClientNonRetainingStreamContract.lean`), the HTTP/2 non-retaining streaming contract
 `transport-leanin-client-http2-non-retaining-contract`
-(`check/ClientHttp2NonRetainingContract.lean`) and the verified TLS HTTP/2 contract
+(`check/ClientHttp2NonRetainingContract.lean`), the HTTP/2 retaining response-frame-budget
+contract `transport-leanin-client-h2-retaining-budget-contract`
+(`check/ClientH2RetainingBudgetContract.lean`) and the verified TLS HTTP/2 contract
 `transport-leanin-tls-h2-client-contract` (`check/TlsH2ClientContract.lean`, loopback peer
 `check/TlsH2Peer.c`); the client facade benchmark is `bench/contracts/client-facade-bench.sh`,
 the large-body non-retaining benchmark is `bench/scripts/run-client-large-body.sh`, the HTTP/2
@@ -1294,6 +1309,32 @@ nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
   lake build transport-leanin-client-http2-non-retaining-contract &&
   lake exe transport-leanin-client-http2-non-retaining-contract'
+```
+
+The HTTP/2 retaining response-frame-budget contract is
+`transport-leanin-client-h2-retaining-budget-contract`
+(`check/ClientH2RetainingBudgetContract.lean`, root module `ClientH2RetainingBudgetContract`,
+`srcDir := "check"`, `lake_exe` linking `-luv -lssl -lcrypto`). It runs from the package
+directory against a check-owned in-process loopback h2c peer on `127.0.0.1` ephemeral ports with
+deterministic gates and no external process, fixture file, C peer, TLS, public network,
+wall-clock sleep, elapsed-time assertion or private state. Its four rows are `HB1` (the
+`Http.H2.maxFramesPerStreamResponse == 1024` constant and a 16 MiB retaining over-budget
+response refused with the typed `h2ResponseFrameBudgetExceeded 1024` error at streaming `next?`,
+streaming and await-only `await`, and buffered `run` on `Standalone` and `Client`, with sticky
+repeated calls and no replay), `HB2` (connection/stream scoping: a concurrent sibling on the
+same connection observes the same typed refusal, no client per-stream `RST_STREAM` is sent, the
+connection ends, and a later request succeeds on a replacement connection), `HB3` (an 8 MiB
+retaining response within the budget succeeds with the exact head, 512 DATA pieces, trailers,
+full body and connection reuse) and `HB4` (a 16 MiB `retainBody := false` non-retaining
+response succeeds with all 1024 DATA pieces, credit updates, empty cached `await` body and no
+client `RST_STREAM`). Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable
+exits nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-client-h2-retaining-budget-contract &&
+  lake exe transport-leanin-client-h2-retaining-budget-contract'
 ```
 
 The client HTTP/2 duplex receive-cancellation contract is
