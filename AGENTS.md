@@ -184,8 +184,10 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `Http.Client.Origin` is canonical by construction through its private constructor and
   `Origin.ofUrl?`, which lowercases scheme and host, uses the effective port, ignores path and
   query, and refuses non-`http`/`https` schemes and empty hosts. Destination configuration holds
-  protocol preference, connection-level TLS/mTLS/verification settings, retry, redirect and body
-  limits, and derives its plan through `Http.Protocol.decide`. `RequestBuilder` keeps whole-body
+  protocol preference, connection-level TLS/mTLS/verification settings (`Http.Client.TlsConfig`
+  carries `verification`, optional `clientIdentity`, optional `serverName : Option String := none`
+  and `postHandshakeAuth`), retry, redirect and body limits, and derives its plan through
+  `Http.Protocol.decide`. `RequestBuilder` keeps whole-body
   bytes and a body source mutually exclusive by construction and `fromRequest` refuses a
   conflicting `Request` with the `Request.bodyConflict?` detail. `HeaderPolicy.merge` lets request
   fields override defaults ASCII-case-insensitively in deterministic lowercased-name order, and
@@ -205,6 +207,34 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `tests/client/ClientCoreContract.lean`, `tests/client/SignerContract.lean` and
   `tests/client/StreamContract.lean` under Checks and open no socket, read no clock, and start
   no peer.
+
+- Client TLS server-name override. `Http.Client.TlsConfig.serverName : Option String := none`
+  is the connection-level TLS identity override, exposed on the adapters as
+  `TransportLeanin.Config.tlsServerName : Option String := none` and
+  `TransportStd.Config.tlsServerName : Option String := none`, each with
+  `Config.tlsVerificationHost (config) (urlHost) := config.tlsServerName.getD urlHost`;
+  `WebSocketLeanin.Config` and `WebSocketStd.Config` carry the override through their embedded
+  `transport` configuration with no separate WebSocket field. When `some name`, TLS SNI and
+  peer-certificate verification use that name while the URL authority still names the connection
+  address, resolver input, canonical origin, redirect/credential policy, and HTTP/WebSocket `Host`
+  header; `none` verifies the URL host as before. The override is never DNS-resolved, and
+  `resolver` resolves only the URL authority, so the resolver/hosts workaround that mapped a
+  certificate DNS name to loopback is superseded. `Http.Client.TlsConfig.validServerName` accepts
+  a non-empty ASCII DNS hostname of dot-separated labels of 1 to 63 letters, digits, or hyphens,
+  each starting and ending with a letter or digit, at most 253 bytes total, with no leading or
+  trailing dot or empty label; IPv4 dotted-decimal matches, while an IPv6 literal, whitespace or
+  control/NUL characters, non-ASCII text, `_`, `:`, `/`, an edge hyphen, an empty string, and
+  overlong labels or names are invalid. Every `https`/`wss` route validates a configured override
+  before any resolver lookup or socket and reuses the existing typed setup refusal: direct
+  `TransportLeanin` `Error.tlsFailed (Tls.Error.setup)`, client facade
+  `.transport (.tlsFailed .setup)`, `TransportStd.Error.tls .setup`, and `WebSocketStd.connect`
+  phase `.setup` with cause `.transport (.tls .setup)`; a wrong override, or no override against
+  a certificate that does not name the URL host, fails at the handshake as `hostnameMismatch`, an
+  untrusted or unreadable CA as `untrustedCa`/`caFile`, and
+  mTLS client identity and mandatory verification are unaffected. `ConnectionConfig.tls` and
+  `PoolKey.tls` carry `serverName` with the rest of `TlsConfig`, so configurations differing only
+  in `serverName` never share a connection or pool entry while `resolver` remains excluded from
+  `PoolKey`. `sc_tls` is unchanged at `v0.9.0`.
 
 - `Http.Session` request signing is configured by defaulted `Config.profile`,
   `Config.signer : Option Http.Client.RequestSigner` and `Config.now : IO Nat := pure 0`; `now`
@@ -248,9 +278,14 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `Client.new` decides the pure `plan` first under `{ http1 := true }` capabilities
   (`.negotiate` over `https` plans HTTP/1.1 with ALPN `["http/1.1"]`, cleartext without ALPN,
   and explicit `.http2`/`.http3` return `.protocolRefused` before any socket), derives the
-  adapter config from `destination.tls` and the plan ALPN, and allocates empty state with no
-  connection opened and no clock read. `Client.run` preflights the request origin
-  (`unresolvedDestination`, `foreignOrigin`) before any connection or write, then drives
+  adapter config from `destination.tls` (including `tlsServerName := destination.tls.serverName`)
+  and the plan ALPN, and allocates empty state with no connection opened and no clock read.
+  `Client.run` preflights the request origin
+  (`unresolvedDestination`, `foreignOrigin`) before any connection or write; an invalid `https`
+  `destination.tls.serverName` returns `.transport (.transport (.tls .setup))` before any resolver
+  lookup or socket, a valid override drives TLS SNI and verification while the URL authority
+  remains the resolution/connect address and `Host` header, and a wrong override, or no override
+  against a certificate that does not name the URL host, returns `hostnameMismatch`. It then drives
   `Http.Session.Session.runWithBodyLimit` with `destination.maxBodyBytes` (no fallback to the
   unbounded route; a missing carrier bounded capability maps to `.cannotEnforceBodyBound`), the
   destination retry policy and redirect limits, and the configured profile, signer and `now`.
@@ -278,11 +313,19 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   (`ConnectionConfig`, `PoolKey`, `ConnectionConfig.poolKey`, `Config`, `Standalone.Config`),
   opaque `Client`, opaque `OriginPool`, opaque `Standalone` and the owner-bound `StreamHandle`;
   no `Subclient` declaration exists. `ConnectionConfig` defaults to `.negotiate` protocol, empty
-  `TlsConfig`/`Limits`, `recvChunkSize := 65536`, `connectTimeout := 10000 ms` and the default
-  resolver; `ConnectionConfig.poolKey` combines canonical origin with protocol, TLS, limits,
-  `recvChunkSize` and `connectTimeoutMs` while excluding path, query, headers and the
-  function-valued resolver, so configs differing only in resolver share an entry and use the
-  opening owner's resolver. `Config` defaults to `maxConnections := 1`, `pendingLimit := 64`,
+  `TlsConfig` (whose `serverName : Option String := none` is the optional TLS SNI/verification
+  identity override) and `Limits`, `recvChunkSize := 65536`, `connectTimeout := 10000 ms` and the
+  default resolver; `ConnectionConfig.poolKey` combines canonical origin with protocol, TLS
+  (including `tls.serverName`), limits, `recvChunkSize` and `connectTimeoutMs` while excluding
+  path, query, headers and the function-valued resolver, so configs differing only in resolver
+  share an entry and use the opening owner's resolver, while configs differing only in
+  `tls.serverName` never share a connection or pool entry. `Backend.create` validates an `https`
+  `tls.serverName` before constructing any backend, refusing an invalid value as
+  `.transport (.tlsFailed .setup)` before any socket or resolver lookup; `Backend.exchangeConfigFor`
+  and H2 setup carry the override, including adopted/replacement H2 connections, while the URL
+  authority remains the connect/resolver/Host authority; a wrong override, or no override against
+  a certificate that does not name the URL host, is `hostnameMismatch`. `Config` defaults to
+  `maxConnections := 1`, `pendingLimit := 64`,
   `drainDeadlineMs := 5000`, `maxBodyBytes := Http.Wire.defaultMaxBodyBytes`, empty retry and
   redirect limits, no profile or signer, `now := pure 0` and `pool := none`. `Client.new` is
   `IO (Except Error Client)`, validates only a configured pool's executor and open state, and
@@ -417,7 +460,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
 - Verified TLS HTTP/2 and adaptive HTTPS `.negotiate` on the pooled/multiplexed
   `TransportLeanin.Client` routes (`Client`, `Standalone`, `OriginPool`): explicit `.http2`
   establishes one `sc_tls` session per worker/destination (or shared pool entry) with the
-  configured `caFile`, optional paired client identity and ALPN offer `["h2"]`, multiplexes
+  configured `caFile`, optional paired client identity, optional `tlsServerName`/`serverName`
+  override or URL-host verification identity, and ALPN offer `["h2"]`, multiplexes
   concurrent streams and reuses that connection, and preserves flow control,
   reset/GOAWAY/failure scoping, cancel/deadline signals and typed connection loss; a raw
   transport end without `close_notify` is connection loss, never a clean HTTP/2 end. A `run`
@@ -426,8 +470,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `Failure.transport (.transport (.unsupportedAlpn "none"))`, a defensive selection other than
   `h2` as `Failure.transport (.transport (.unsupportedAlpn protocol))`, an untrusted CA or
   hostname mismatch as `Failure.transport (.transport (.tlsFailed .untrustedCa))` or
-  `Failure.transport (.transport (.tlsFailed .hostnameMismatch))`, and a zero `recvChunkSize` on
-  `Standalone` construction as `.error (.transport .invalidRecvChunkSize)` and on first use for
+  `Failure.transport (.transport (.tlsFailed .hostnameMismatch))`, an invalid `https` override as
+  `.transport (.tlsFailed .setup)` before any socket or resolver lookup, and a zero `recvChunkSize`
+  on `Standalone` construction as `.error (.transport .invalidRecvChunkSize)` and on first use for
   the lazy `Client`; there is no silent HTTP/1.1 fallback or second connection attempt. HTTPS
   `.negotiate` performs one verified TLS handshake offering ALPN `["h2", "http/1.1"]` on the
   first request (no probe connection or second handshake): `h2` selects one HTTP/2 connection
@@ -447,7 +492,10 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `.unsupportedKind` before pool work; H2 serves all four kinds. Cleartext `.negotiate`/`.http2`
   keep h2c prior knowledge and H1 routes are unchanged; the one-shot
   `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `H2.Carrier`,
-  `H2.Pool` and `H2.Outbound` stay cleartext h2c; `TransportStd` is unchanged; verified TLS
+  `H2.Pool` and `H2.Outbound` stay cleartext h2c; `TransportStd` and `WebSocketStd` implement the
+  same `tlsServerName` override parity with `.tls .setup` validation before any resolver lookup or
+  socket (WebSocketStd phase `.setup` with cause `.transport (.tls .setup)`) and Upgrade `Host`
+  from the URL authority; verified TLS
   HTTP/2 serves the same non-retaining `.streaming` mode and semantics over ALPN `h2` with no
   silent fallback, covered by the extended TLS contract (`tls-h2-non-retaining-streaming`) and
   the HTTP/2 benchmark's cleartext h2c rows (TLS benchmark rows not measured); adaptive
@@ -2214,6 +2262,51 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build transport-std-h2-carrier-check && lake exe transport-std-h2-carrier-check'
   ```
 
+- `transport-std` TLS server-name override contract.
+  `transport-std-tls-server-name-contract` (`check/TlsServerNameContract.lean`, root module
+  `TlsServerNameContract`, `srcDir := "check"`; loopback peer `check/TlsServerNamePeer.c`) is a
+  native executable target linking `-lssl -lcrypto` and runs from the package directory after
+  generating runtime certificates and compiling the peer into a temporary directory outside the
+  repository (a CA, an untrusted CA, a server leaf with
+  `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`, and a client CA and identity for
+  mTLS), binding only `127.0.0.1` and using no public network. It requires
+  `TRANSPORT_STD_TLS_SERVER_NAME_PEER` and `TRANSPORT_STD_TLS_SERVER_NAME_CERTS`. Its nineteen
+  rows are `direct-exchange-override-success`, `direct-open-exchange-override-success`,
+  `direct-connect-override-success`, `direct-h2carrier-connect-override-success`,
+  `direct-negotiation-preserves-override`, `direct-no-override-hostname-mismatch`,
+  `direct-wrong-override-hostname-mismatch`, `direct-untrusted-ca-refusal`,
+  `direct-invalid-override-setup`, `direct-mtls-identity-preserved`,
+  `direct-default-none-preserved`, `client-negotiate-override-success`,
+  `client-http1-override-success`, `client-no-override-hostname-mismatch`,
+  `client-wrong-override-hostname-mismatch`, `client-untrusted-ca-refusal`,
+  `client-invalid-override-setup`, `client-mtls-preserved` and `client-default-none-preserved`;
+  they assert exact typed success and refusal outcomes, peer SNI, `Host`, ALPN and client subject
+  against `127.0.0.1:<port>` or `localhost:<port>`, resolver lookups only for `127.0.0.1`, and
+  zero resolver calls and accepted sockets for invalid overrides. Each row prints `PASS <id>` or
+  `FAIL <id>: detail`; the executable exits nonzero on failure.
+
+  ```bash
+  nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+    set -e
+    cd packages/transport-std
+    artifacts=$(mktemp -d /tmp/transport-std-tls-server-name.XXXXXX)
+    trap "rm -rf \"$artifacts\"" EXIT
+    mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=transport-std tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=transport-std tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=transport-std tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+    printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+    openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=transport-std tls server-name client/O=Scidonia Check"
+    printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+    openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-peer" check/TlsServerNamePeer.c -lssl -lcrypto
+    lake build transport-std-tls-server-name-contract
+    TRANSPORT_STD_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-peer" TRANSPORT_STD_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe transport-std-tls-server-name-contract
+  '
+  ```
+
 - `transport-std` protocol negotiation contract. The standalone contract
   `packages/transport-std/check/ProtocolNegotiationContract.lean` has no `lake_exe` target and
   imports both `TransportStd.Negotiation` and `TransportLeanin.Negotiation`, so it runs through
@@ -2563,6 +2656,95 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c timeout --kill-after=1s 60s bash -c 'cd packages/transport-leanin && artifacts=$(mktemp -d /tmp/transport-leanin-tls-h2.XXXXXX) && trap "rm -rf \"$artifacts\"" EXIT && mkdir -p "$artifacts/certificates" && cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-h2-peer" check/TlsH2Peer.c -lssl -lcrypto && lake build transport-leanin-tls-h2-client-contract && TRANSPORT_LEANIN_TLS_PEER="$artifacts/tls-h2-peer" TRANSPORT_LEANIN_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-h2-client-contract'
+  ```
+
+- `transport-leanin` TLS server-name override direct contract.
+  `transport-leanin-tls-server-name-contract` (`check/TlsServerNameContract.lean`, root module
+  `TlsServerNameContract`, `srcDir := "check"`; loopback peer `check/TlsServerNamePeer.c`) is a
+  native executable target linking `-luv -lssl -lcrypto` and runs from the package directory after
+  generating runtime certificates and compiling the peer into a temporary directory outside the
+  repository (a CA, an untrusted CA, a server leaf with
+  `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`, a bad CA file, and a client CA and
+  identity for mTLS), binding only `127.0.0.1` and using no public network. It requires
+  `TRANSPORT_LEANIN_TLS_SERVER_NAME_PEER` and `TRANSPORT_LEANIN_TLS_SERVER_NAME_CERTS`. Its eight
+  rows are `h1-direct-override-success`, `h1-no-override-hostname-mismatch`,
+  `h1-wrong-override-hostname-mismatch`, `h1-untrusted-ca-refusal`,
+  `h1-invalid-override-setup`, `h1-negotiation-preserves-override`,
+  `h1-mtls-identity-preserved` and `h1-default-none-preserved`; they assert typed
+  `TransportLeanin.Error` success and refusals, peer-observed `Host`, SNI and client subject,
+  resolver lookups only for `127.0.0.1`, and zero resolver calls and accepted sockets for invalid
+  overrides. Each row prints `PASS <id>` or `FAIL <id>: detail`; the executable exits nonzero on
+  failure.
+
+  ```bash
+  nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+    set -e
+    cd packages/transport-leanin
+    artifacts=$(mktemp -d /tmp/transport-leanin-tls-server-name.XXXXXX)
+    trap "rm -rf \"$artifacts\"" EXIT
+    mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    printf "not a pem certificate\n" > "$certs/bad-ca.crt"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+    printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+    openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=transport-leanin tls server-name client/O=Scidonia Check"
+    printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+    openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-peer" check/TlsServerNamePeer.c -lssl -lcrypto
+    lake build transport-leanin-tls-server-name-contract
+    TRANSPORT_LEANIN_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-peer" TRANSPORT_LEANIN_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-server-name-contract
+  '
+  ```
+
+- `transport-leanin` TLS server-name override client contract.
+  `transport-leanin-tls-server-name-client-contract` (`check/TlsServerNameClientContract.lean`,
+  root module `TlsServerNameClientContract`, `srcDir := "check"`; loopback peer
+  `check/TlsServerNameClientPeer.c`) is a native executable target linking `-luv -lssl -lcrypto`
+  and runs from the package directory after generating runtime certificates and compiling the peer
+  into a temporary directory outside the repository (a CA, an untrusted CA, a server leaf with
+  `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`, a bad CA file, and a client CA and
+  identity for mTLS), binding only `127.0.0.1` and using no public network. It requires
+  `TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_PEER` and
+  `TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_CERTS`. Its thirteen rows are
+  `client-standalone-override-protocol-matrix`, `client-client-override-protocol-matrix`,
+  `client-originpool-override-protocol-matrix`, `client-no-override-hostname-mismatch`,
+  `client-wrong-override-hostname-mismatch`, `client-untrusted-ca-refusal`,
+  `client-invalid-override-setup`, `client-mtls-override-success-preserved`,
+  `client-default-none-preserved`,
+  `client-poolkey-equality-includes-server-name-excludes-resolver`,
+  `client-standalone-different-overrides-isolated`, `client-originpool-same-override-shared` and
+  `client-originpool-different-overrides-isolated`; they drive `Standalone`, `Client` and
+  `OriginPool` across explicit `.http2`, adaptive `.negotiate` and explicit `.http1`, asserting
+  typed success and exact error constructors, per-connection SNI, `Host`/`:authority` from the URL
+  authority, resolver lookups only for `127.0.0.1`, mTLS identity, zero resolver calls and
+  accepted sockets for invalid overrides, and pool-key isolation by `tls.serverName` with the
+  resolver still excluded. Each row prints `PASS <id>` or `FAIL <id>: detail`; the executable
+  exits nonzero on failure.
+
+  ```bash
+  nix develop "path:$PWD" -c timeout --kill-after=1s 240s bash -c '
+    set -e
+    cd packages/transport-leanin
+    artifacts=$(mktemp -d /tmp/transport-leanin-tls-server-name-client.XXXXXX)
+    trap "rm -rf \"$artifacts\"" EXIT
+    mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    printf "not a pem certificate\n" > "$certs/bad-ca.crt"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+    printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+    openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=transport-leanin tls server-name client/O=Scidonia Check"
+    printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+    openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-client-peer" check/TlsServerNameClientPeer.c -lssl -lcrypto
+    lake build transport-leanin-tls-server-name-client-contract
+    TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_PEER="$artifacts/tls-server-name-client-peer" TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-server-name-client-contract
+  '
   ```
 
 - `transport-leanin` pinned-receive contract. Runs from the package directory through
@@ -3145,6 +3327,40 @@ Run every command through the flake from the repository root.
     lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/<Name>.lean'
   ```
 
+- `websocket-leanin` TLS server-name override `wss` contract.
+  `websocket-leanin-tls-server-name-contract` (`check/TlsServerNameWssContract.lean`, root module
+  `TlsServerNameWssContract`, `srcDir := "check"`; loopback peer
+  `check/TlsServerNameWssPeer.c`) is a native executable target linking `-luv -lssl -lcrypto` and
+  runs from the package directory after generating runtime certificates and compiling the peer
+  into a temporary directory outside the repository (a CA and a server leaf with
+  `SAN DNS:service.example.test,DNS:localhost`), binding only `127.0.0.1` and using no public
+  network. It requires `WEBSOCKET_LEANIN_TLS_SERVER_NAME_PEER` and
+  `WEBSOCKET_LEANIN_TLS_SERVER_NAME_CERTS`. Its four rows are
+  `wss-override-upgrade-and-echo`, `wss-no-override-hostname-mismatch`,
+  `wss-wrong-override-hostname-mismatch` and `wss-invalid-override-setup`; they assert public
+  `WebSocketLeanin.connect`/`sendText`/`receive?`/`close` success and exact
+  `WebSocketLeanin.Error` refusals, the Upgrade `Host: 127.0.0.1:<port>` header, echo round-trip,
+  resolver lookups only for `127.0.0.1`, and zero resolver calls and accepted sockets for invalid
+  overrides. Each row prints `PASS <id>` or `FAIL <id>: detail`; the executable exits nonzero on
+  failure.
+
+  ```bash
+  nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+    set -e
+    cd packages/websocket-leanin
+    artifacts=$(mktemp -d /tmp/websocket-leanin-tls-server-name.XXXXXX)
+    trap "rm -rf \"$artifacts\"" EXIT
+    mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=websocket-leanin tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+    printf "subjectAltName=DNS:service.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+    openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-wss-peer" check/TlsServerNameWssPeer.c -lssl -lcrypto
+    lake build websocket-leanin-tls-server-name-contract
+    WEBSOCKET_LEANIN_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-wss-peer" WEBSOCKET_LEANIN_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe websocket-leanin-tls-server-name-contract
+  '
+  ```
+
 - Loopback interop harness smoke. This is a developer validation harness for the interop
   suites under `tests/interop/`, not a supported client route. It starts nghttpd (h2c) and
   nginx (TLS) on dynamically allocated `127.0.0.1` ports with a temporary document root,
@@ -3173,6 +3389,47 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packages/websocket-std/check/SessionCoreContract.lean && lake env lean --run packages/websocket-std/check/SessionPolicyParityContract.lean'
+  ```
+
+- `websocket-std` TLS server-name override `wss` contract.
+  `websocket-std-tls-server-name-contract` (`check/TlsServerNameWssContract.lean`, root module
+  `TlsServerNameWssContract`, `srcDir := "check"`; loopback peer
+  `check/TlsServerNameWssPeer.c`) is a native executable target linking `-lssl -lcrypto` and runs
+  from the package directory after generating runtime certificates and compiling the peer into a
+  temporary directory outside the repository (a CA, an untrusted CA, a server leaf with
+  `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`, and a client CA and identity for
+  mTLS), binding only `127.0.0.1` and using no public network. It requires
+  `WEBSOCKET_STD_TLS_SERVER_NAME_PEER` and `WEBSOCKET_STD_TLS_SERVER_NAME_CERTS`. Its seven rows
+  are `wss-override-upgrade-and-echo`, `wss-no-override-hostname-mismatch`,
+  `wss-wrong-override-hostname-mismatch`, `wss-untrusted-ca-refusal`,
+  `wss-invalid-override-setup`, `wss-mtls-preserved` and `wss-default-none-preserved`; they
+  assert exact `ConnectFailure` phases and causes (including phase `.setup` with cause
+  `.transport (.tls .setup)` for invalid overrides and phase `.tlsHandshake` with the typed
+  `hostnameMismatch`/`untrustedCa` cause), the Upgrade `Host: 127.0.0.1:<port>` or
+  `localhost:<port>` header, echo round-trip, peer SNI and client subject, and zero accepted
+  sockets for invalid overrides. Each row prints `PASS <id>` or `FAIL <id>: detail`; the
+  executable exits nonzero on failure.
+
+  ```bash
+  nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+    set -e
+    cd packages/websocket-std
+    artifacts=$(mktemp -d /tmp/websocket-std-tls-server-name.XXXXXX)
+    trap "rm -rf \"$artifacts\"" EXIT
+    mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=websocket-std tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=websocket-std tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=websocket-std tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+    printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+    openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+    openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=websocket-std tls server-name client/O=Scidonia Check"
+    printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+    openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-wss-peer" check/TlsServerNameWssPeer.c -lssl -lcrypto
+    lake build websocket-std-tls-server-name-contract
+    WEBSOCKET_STD_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-wss-peer" WEBSOCKET_STD_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe websocket-std-tls-server-name-contract
+  '
   ```
 
 - HTTP/1.1 interop against nginx. The suite starts one nginx on three dynamically allocated

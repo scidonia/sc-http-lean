@@ -471,12 +471,13 @@ private structure SharedState where
   seed : Option TransportLeanin.Internal.AdaptiveTlsSeed := none
 
 /-- The TLS inputs one HTTP/2 connection episode is configured with: the same CA anchor, optional
-client identity pair, ALPN offer and plaintext read geometry the one-shot https route uses, plus
-whether the negotiated protocol must be `h2`. -/
+client identity pair, server-name override, ALPN offer and plaintext read geometry the one-shot
+https route uses, plus whether the negotiated protocol must be `h2`. -/
 private structure TlsSetup where
   caFile : Option String := none
   clientCertFile : Option String := none
   clientKeyFile : Option String := none
+  serverName : Option String := none
   alpn : Array String := #[]
   recvChunkSize : Nat := 0
   requireH2Alpn : Bool := true
@@ -2665,7 +2666,7 @@ private def laneBody (pc : Carrier) (shared : H2Shared) :
     | none => pure (.ok ())
     | some setup =>
         match ← pinnedIO (Tls.Session.new {
-            host := shared.host
+            host := setup.serverName.getD shared.host
             caFile := setup.caFile
             clientCertFile := setup.clientCertFile
             clientKeyFile := setup.clientKeyFile
@@ -3031,7 +3032,8 @@ private def H2Connection.createImpl {cap : Nat} (e : LeanIn.Runtime.Executor cap
     (tlsAlpn? : Option (Array String)) (caFile : Option String)
     (clientCertFile : Option String) (clientKeyFile : Option String)
     (recvChunkSize : Nat) (requireH2Alpn : Bool)
-    (seed : Option TransportLeanin.Internal.AdaptiveTlsSeed := none) : IO H2Connection := do
+    (seed : Option TransportLeanin.Internal.AdaptiveTlsSeed := none)
+    (tlsServerName : Option String := none) : IO H2Connection := do
   let state ← Std.Mutex.new ({ seed := seed } : SharedState)
   let tlsCell ← IO.mkRef (none : Option TlsLane)
   let tlsSetup? :=
@@ -3040,6 +3042,7 @@ private def H2Connection.createImpl {cap : Nat} (e : LeanIn.Runtime.Executor cap
     | some alpn => some { caFile := caFile
                           clientCertFile := clientCertFile
                           clientKeyFile := clientKeyFile
+                          serverName := tlsServerName
                           alpn := alpn
                           recvChunkSize := recvChunkSize
                           requireH2Alpn := requireH2Alpn }
@@ -3060,8 +3063,10 @@ private def H2Connection.createImpl {cap : Nat} (e : LeanIn.Runtime.Executor cap
 
 /-- Construct the per-worker HTTP/2 connection actor for a destination. No socket is opened
 until the first stream is submitted. `tlsAlpn?` selects a verified TLS lane offering those ALPN
-protocols in order; `none` keeps the cleartext h2c prior-knowledge carrier. The caller starts
-`H2Connection.actorLoop` on the owner worker's pinned lane and retains its `PinnedEntry`. -/
+protocols in order; `none` keeps the cleartext h2c prior-knowledge carrier. `tlsServerName`
+overrides the TLS verification and SNI host while `host` remains the resolver and connect
+address. The caller starts `H2Connection.actorLoop` on the owner worker's pinned lane and
+retains its `PinnedEntry`. -/
 def H2Connection.create {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (worker : Nat) (host : String) (port : Nat) (resolver : LeanIn.Net.Resolver)
     (connectTimeout : Std.Time.Millisecond.Offset) (pendingLimit drainDeadlineMs maxBodyBytes : Nat)
@@ -3069,24 +3074,27 @@ def H2Connection.create {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (tlsAlpn? : Option (Array String) := none)
     (caFile : Option String := none) (clientCertFile : Option String := none)
     (clientKeyFile : Option String := none) (recvChunkSize : Nat := 0)
-    (requireH2Alpn : Bool := true) : IO H2Connection :=
+    (requireH2Alpn : Bool := true)
+    (tlsServerName : Option String := none) : IO H2Connection :=
   H2Connection.createImpl e worker host port resolver connectTimeout pendingLimit drainDeadlineMs
     maxBodyBytes controls tlsAlpn? caFile clientCertFile clientKeyFile recvChunkSize
-    requireH2Alpn
+    requireH2Alpn (tlsServerName := tlsServerName)
 
 /-- Construct the per-worker HTTP/2 connection actor from an already-verified TLS handshake seed:
 the first episode adopts the live pinned client and session without a second handshake, and later
-replacement episodes offer ALPN `["h2"]` only with `requireH2Alpn := true`. No socket is opened at
-construction; the caller starts `H2Connection.actorLoop` on the owner worker's pinned lane. -/
+replacement episodes offer ALPN `["h2"]` only with `requireH2Alpn := true` and keep
+`tlsServerName` for their own TLS setup. No socket is opened at construction; the caller starts
+`H2Connection.actorLoop` on the owner worker's pinned lane. -/
 def H2Connection.createAdopted {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (worker : Nat) (host : String) (port : Nat) (resolver : LeanIn.Net.Resolver)
     (connectTimeout : Std.Time.Millisecond.Offset) (pendingLimit drainDeadlineMs maxBodyBytes : Nat)
     (controls : IO TransportLeanin.Controls)
     (caFile : Option String) (clientCertFile : Option String) (clientKeyFile : Option String)
-    (seed : TransportLeanin.Internal.AdaptiveTlsSeed) : IO H2Connection :=
+    (seed : TransportLeanin.Internal.AdaptiveTlsSeed)
+    (tlsServerName : Option String := none) : IO H2Connection :=
   H2Connection.createImpl e worker host port resolver connectTimeout pendingLimit drainDeadlineMs
     maxBodyBytes controls (some #["h2"]) caFile clientCertFile clientKeyFile
-    seed.recvChunkSize true (some seed)
+    seed.recvChunkSize true (some seed) tlsServerName
 
 /-- The manager actor body for one HTTP/2 connection. Runs on the owner worker's pinned lane and
 opens connection episodes lazily on demand. -/

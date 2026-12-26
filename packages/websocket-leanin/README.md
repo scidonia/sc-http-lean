@@ -9,6 +9,26 @@ receive reads server frames, answers pings with pongs, reassembles a fragmented 
 `Config.maxMessageBytes` and `Config.maxMessageFragments`, validates UTF-8 over the assembled text,
 and performs the close handshake; a close frame is answered and the carrier is released.
 
+## TLS server-name override
+
+`WebSocketLeanin.Config.transport` is a `TransportLeanin.Config`, so its
+`tlsServerName : Option String := none` field is the `wss` TLS server-name override with no
+separate WebSocket field. With `some name`, the carrier's TLS SNI and peer-certificate
+verification use that valid DNS name while the WebSocket request URL and the Upgrade `Host` header
+remain the URL authority (`Host: <url-host>:<port>`), and `none` verifies the URL host as before.
+The override is never DNS-resolved: `Config.transport.resolver` resolves only the URL authority,
+and the resolver/hosts workaround that mapped a certificate DNS name to loopback is superseded.
+A valid name is a non-empty ASCII DNS hostname of dot-separated labels of 1 to 63 letters, digits,
+or hyphens, starting and ending with a letter or digit, at most 253 bytes total, with no leading or
+trailing dot or empty label; IPv4 dotted-decimal matches, while an IPv6 literal, whitespace,
+control or NUL characters, non-ASCII text, `_`, `:`, `/`, an edge hyphen, an empty string, and
+overlong labels or names are invalid. `connect` validates an invalid `https` (`wss`) override
+before any resolver lookup or socket, returning `Error.transport (.tlsFailed .setup)`; a wrong
+override, or no override against a certificate that does not name the URL host, fails before the
+upgrade with `Error.transport (.tlsFailed .hostnameMismatch)`, an untrusted or unreadable CA
+remains `.untrustedCa` or `.caFile`, and mTLS client identity and
+server chain verification are unaffected. The shared `sc_tls` pin is unchanged at `v0.9.0`.
+
 ## Canonical session core
 
 The client's frame, admission, close, and reassembly decisions live in the pure
@@ -267,6 +287,37 @@ final argument, and `SocketConnectContract` takes the compiled loopback peer pat
 `ClientReceiveConfigContract`, `SendMailboxContract`, and `PumpContract` take no argument. The
 contract files' headers carry the compile and run details.
 
+The `wss` TLS server-name override contract is `websocket-leanin-tls-server-name-contract`
+(`check/TlsServerNameWssContract.lean`, root module `TlsServerNameWssContract`,
+`srcDir := "check"`; loopback peer `check/TlsServerNameWssPeer.c`) and runs from the package
+directory as its own `lake_exe` linking `-luv -lssl -lcrypto`. It requires
+`WEBSOCKET_LEANIN_TLS_SERVER_NAME_PEER` and `WEBSOCKET_LEANIN_TLS_SERVER_NAME_CERTS`; the
+certificate material is generated at run time with `openssl` in a temporary directory outside the
+repository (a CA and a server leaf with `SAN DNS:service.example.test,DNS:localhost`), and the peer
+binds only `127.0.0.1`. Its four rows are `wss-override-upgrade-and-echo`,
+`wss-no-override-hostname-mismatch`, `wss-wrong-override-hostname-mismatch` and
+`wss-invalid-override-setup`; they assert typed `WebSocketLeanin.Error` success and refusals,
+the Upgrade `Host: 127.0.0.1:<port>` header, echo round-trip, resolver lookups only for
+`127.0.0.1`, and zero resolver calls and accepted sockets for invalid overrides. Each row prints
+`PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+  set -e
+  cd packages/websocket-leanin
+  artifacts=$(mktemp -d /tmp/websocket-leanin-tls-server-name.XXXXXX)
+  trap "rm -rf \"$artifacts\"" EXIT
+  mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=websocket-leanin tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+  printf "subjectAltName=DNS:service.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+  openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-wss-peer" check/TlsServerNameWssPeer.c -lssl -lcrypto
+  lake build websocket-leanin-tls-server-name-contract
+  WEBSOCKET_LEANIN_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-wss-peer" WEBSOCKET_LEANIN_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe websocket-leanin-tls-server-name-contract
+'
+```
+
 The pure session core is pinned by two contracts under `packages/websocket-std/check/`:
 `SessionCoreContract.lean` exercises the neutral transitions under both policies, and
 `SessionPolicyParityContract.lean` compares `Policy.ordered` and `Policy.exclusive` on identical
@@ -280,7 +331,10 @@ nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run packa
 ## Failures
 
 A failed connect, send, receive, or close reports `WebSocketLeanin.Error`: `.transport` wraps the
-`TransportLeanin.Error` cause (deadline, cancellation, receive failure, TLS refusal), `.protocol`
+`TransportLeanin.Error` cause (deadline, cancellation, receive failure, TLS refusal such as
+`.tlsFailed .setup` for an invalid `tlsServerName` before any socket or `.tlsFailed .hostnameMismatch`
+for a wrong override, or no override against a certificate that does not name the URL host),
+`.protocol`
 is an RFC 6455 or handshake violation, `.messageLimit` and `.fragmentLimit` are the configured
 bounds, `.busy` is the local admission refusal (a second concurrent receive, or a close or send
 fenced by close admission), and `.cleanupFailed` keeps the operation's failure and the carrier

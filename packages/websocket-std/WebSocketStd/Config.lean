@@ -5,8 +5,9 @@
   timeout, exchange deadline, cancellation handle, and TLS trust. That configuration's deadline
   bounds the connect and the upgrade exchange, and does not survive the takeover. TLS behavior is
   the carrier's: a `wss` exchange verifies the peer's chain and hostname through the shared
-  session, with the platform trust store and an optional caller CA file, and verification cannot
-  be turned off here.
+  session, with the platform trust store, an optional caller CA file, and an optional
+  `transport.tlsServerName` override for SNI and name verification, and verification cannot be
+  turned off here.
 -/
 import Std.Time
 import TransportStd

@@ -53,3 +53,13 @@ lean_exe «websocket-leanin-check» where
   root := `Main
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned TLS server-name override behavior contract for the `wss` route: a runtime-generated
+CA and DNS-name leaf over a loopback TLS WebSocket echo peer, a recording resolver that serves only
+`127.0.0.1`, and the public `WebSocketLeanin.connect` / `sendText` / `receive?` / `close` outcomes.
+Its root module arrives with the check source, and the executable links the same system libraries
+as `websocket-leanin-check`. -/
+lean_exe «websocket-leanin-tls-server-name-contract» where
+  root := `TlsServerNameWssContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

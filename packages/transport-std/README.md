@@ -21,7 +21,7 @@ default offer `#[]` is unchanged and does not include it. `TransportStd.Negotiat
 explicit `.http2` on `https` uses `H2Carrier.connect` with the `h2`-only offer; explicit `.http1`
 offers only `http/1.1`; cleartext carries HTTP/1.1), and returns a typed refusal before any socket
 or carrier work for `.http2` on cleartext, `.http3`, and non-`http`/`https` schemes. The existing
-routes read only their existing fields and `tlsAlpn`. The one-shot route hands such a carrier to
+routes read only their existing fields, `tlsServerName`, and `tlsAlpn`. The one-shot route hands such a carrier to
 the existing one-stream
 `Http.H2.exchange` instead of the HTTP/1.1 engine. It carries one stream, with no multiplexing and
 no general flow control. `exchange` returns the handle before any h2 frame is written, so the
@@ -40,6 +40,26 @@ through the root facade. Its capabilities are HTTP/1.1 only: `.negotiate` over `
 HTTP/1.1 with the `["http/1.1"]` ALPN offer, cleartext `.negotiate` plans HTTP/1.1 without ALPN,
 and explicit `.http2` or `.http3` is refused typed before any socket. The existing one-shot
 `TransportStd.Negotiation.open` h2 route is unchanged.
+
+`TransportStd.Config.tlsServerName : Option String := none` is the optional server-name override
+for SNI and peer-certificate verification over `https`; `Config.tlsVerificationHost config urlHost`
+returns the override when present and the URL host otherwise. With `some name`, TLS verification
+uses that valid DNS name while the connection address, resolver input, canonical origin,
+redirect/credential policy, and HTTP/WebSocket `Host` header still come from the URL authority;
+`none` verifies the URL host as before. The override is never DNS-resolved, so `resolver` resolves
+only the URL authority. The resolver/hosts workaround that mapped a certificate DNS name to
+loopback is superseded. An invalid `https` override is refused in `openCarrier` before any resolver
+lookup or socket as `Error.tls .setup` (through `TransportStd.Client.run` as
+`Failure.transport (.transport (.tls .setup))` and through `WebSocketStd.connect` as phase
+`.setup` with cause `.transport (.tls .setup)`); a wrong override, or no override against a
+certificate that does not name the URL host, fails at the handshake as
+`Error.tls .hostnameMismatch`, an untrusted or unreadable CA as `.untrustedCa` or `.caFile`,
+and mTLS identity is unaffected. `Config.tlsServerName` is validated as a non-empty ASCII DNS
+hostname of dot-separated labels of 1 to 63 letters, digits, or hyphens, each starting and ending
+with a letter or digit, at most 253 bytes total, with no leading or trailing dot or empty label;
+IPv4 dotted-decimal matches, while an IPv6 literal, whitespace or control/NUL characters,
+non-ASCII text, `_`, `:`, `/`, an edge hyphen, an empty string, and overlong labels or names are
+invalid. The shared `sc_tls` pin is unchanged at `v0.9.0`.
 
 ## Requirements
 
@@ -87,14 +107,15 @@ change the reset fallback above.
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
-| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, `tlsAlpn` (default `#[]`), and `protocol : Http.Protocol.Preference := .negotiate` (consulted by `TransportStd.Negotiation`; the existing routes ignore it). |
+| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsServerName : Option String := none`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, `tlsAlpn` (default `#[]`), and `protocol : Http.Protocol.Preference := .negotiate` (consulted by `TransportStd.Negotiation`; the existing routes ignore it). |
+| `Config.tlsVerificationHost : Config → String → String` | Returns the TLS verification and SNI host: the configured `tlsServerName` when present, otherwise the URL host. The connection address, resolver input, origin, redirect/credential policy, and `Host` header stay the URL authority. |
 | `TransportStd.Negotiation.capabilities` | What the adapter carries: HTTP/1.1 over `http` and `https`, and HTTP/2 over TLS (`http1 := true`, `h2OverTls := true`); no cleartext h2c route. |
 | `TransportStd.Negotiation.plan` / `configure` | `plan : Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` decides from `Config.protocol`, the URL scheme, and `capabilities`; `configure : Config → Http.Protocol.Plan → Config` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged. |
 | `TransportStd.Negotiation.open : Config → Request → IO (Except TransportStd.Negotiation.Error TransportStd.Negotiation.Opened)` | Plans and opens one exchange. A typed refusal is `.error (.refused refusal)` before any socket or carrier work; explicit `.http2` over `https` drives `H2Carrier.connect` and returns `.ok (.h2Carrier carrier)` with a setup/ALPN `ConnectError` mapped to `.error (.h2Carrier error)`; every other supported plan drives `exchange` and returns `.ok (.exchange exchange)` with a `TransportStd.Error` mapped to `.error (.exchange error)`. |
 | `TransportStd.Negotiation.Error` / `Opened` | `Error` is `.refused Http.Protocol.Refusal`, `.exchange TransportStd.Error`, or `.h2Carrier TransportStd.H2Carrier.ConnectError`; `Opened` is `.exchange TransportStd.Exchange` or `.h2Carrier TransportStd.H2Carrier`, both existing handles unchanged. |
 | `TransportStd.Client` | Import the module directly as `TransportStd.Client`; the package root `TransportStd` facade does not re-export it. It defines `Error`, `Config`, `capabilities`, `plan`, the opaque `Client` type, and `Client.new`, `Client.newPerWorker`, `Client.run`, and `Client.close`. |
 | `TransportStd.Client.Error` | `protocolRefused Http.Protocol.Refusal`, `unresolvedDestination Http.Url`, `foreignOrigin (expected actual : Http.Client.Origin)`, `closed`, `perWorkerUnsupported`, `cannotEnforceBodyBound`, or `transport TransportStd.Error`; `deriving Repr, BEq`, with `Error.toString` and a `ToString` instance that delegates `.transport` to `TransportStd.Error.toString`. `cannotEnforceBodyBound` is the typed projection of the carrier seam's bounded-capability refusal. |
-| `TransportStd.Client.Config` | `destination : Http.Client.DestinationConfig` (canonical origin, protocol preference, connection TLS/mTLS/verification in `destination.tls`, retry policy, redirect limits, and whole-response `maxBodyBytes`), the adapter engine settings `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, and the session hooks `profile : Option Http.Client.Profile`, `signer : Option Http.Client.RequestSigner`, `now : IO Nat := pure 0`. TLS settings come only from `destination.tls`. |
+| `TransportStd.Client.Config` | `destination : Http.Client.DestinationConfig` (canonical origin, protocol preference, connection TLS/mTLS/verification in `destination.tls`, including `TlsConfig.serverName` as the SNI/verification override, retry policy, redirect limits, and whole-response `maxBodyBytes`), the adapter engine settings `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, and the session hooks `profile : Option Http.Client.Profile`, `signer : Option Http.Client.RequestSigner`, `now : IO Nat := pure 0`. TLS settings come only from `destination.tls`. |
 | `TransportStd.Client.capabilities` / `plan` | `capabilities` is `{ http1 := true }` (HTTP/1.1 only, no h2 or h2c). `plan : Config → Except Http.Protocol.Refusal Http.Protocol.Plan` is pure (`DestinationConfig.protocolPlan capabilities`): `.negotiate` over `https` plans HTTP/1.1 with ALPN `["http/1.1"]`, cleartext `.negotiate` plans HTTP/1.1 with no ALPN, and explicit `.http2`/`.http3` return the typed refusal without I/O. The one-shot `TransportStd.Negotiation.open` h2 route is unchanged. |
 | `TransportStd.Client.Client` | Opaque public type: no public constructor, field, eliminator, or recursor; every value comes from `Client.new` or `Client.newPerWorker`. |
 | `TransportStd.Client.Client.new` / `Client.newPerWorker` | `new : Config → IO (Except Error Client)` decides `plan` first and returns `.error (.protocolRefused refusal)` before any socket; on success it derives the adapter `Config` from the engine settings, `destination.tls`, and the plan ALPN, builds the carrier, and allocates empty state with no connection opened and no clock read. `newPerWorker : Config → IO (Except Error Client)` always returns `.error .perWorkerUnsupported` without opening a socket. |
@@ -143,7 +164,14 @@ returns the typed `Error.alpnMismatch` without writing the HTTP request. When th
 one-stream HTTP/2 exchange. `TransportStd.Negotiation.configure` replaces `tlsAlpn` with the plan's
 offer (`["h2", "http/1.1"]` for `.negotiate` over TLS, `["h2"]` for explicit `.http2` over TLS,
 `["http/1.1"]` for explicit `.http1` over TLS, and `[]` for cleartext); the default field and
-direct-route behavior remain unchanged.
+direct-route behavior remain unchanged. `Config.tlsServerName` is carried unchanged by
+`TransportStd.Negotiation.configure` and validated in `openCarrier` before any resolver lookup or
+socket; an invalid `https` override returns `Error.tls .setup`, while a wrong override, or no
+override against a certificate that does not name the URL host, returns
+`Error.tls .hostnameMismatch`. With a valid override the TLS session's verification and
+SNI host is the override (`Config.tlsVerificationHost request.url.host`) while the resolver,
+connection address, origin, and `Host` header still use `request.url`; the override is never
+resolved.
 
 With both identity paths set, the session presents the certificate when the peer requests one. The
 one-shot HTTP/1.1 `exchange`, `H2Carrier.connect`, and a connection opened by `connect` and reused
@@ -198,9 +226,15 @@ and callers import `TransportStd.Client` directly.
 `["http/1.1"]` ALPN offer and cleartext `.negotiate` plans HTTP/1.1 with no ALPN offer. Explicit
 `.http2` (TLS or cleartext) and `.http3` are refused as `Error.protocolRefused` before any socket is
 allocated; the separate one-shot `TransportStd.Negotiation.open` route keeps its h2 behavior. On
-success, TLS verification, client identity, and post-handshake authentication come from
-`DestinationConfig.tls`, the ALPN offer from the plan, and the engine settings from `Client.Config`;
-no name resolution, connect, or clock read happens until a run.
+success, TLS verification, the optional server-name override (`DestinationConfig.tls.serverName`
+mapped to `TransportStd.Config.tlsServerName`), client identity, and post-handshake authentication
+come from `DestinationConfig.tls`, the ALPN offer from the plan, and the engine settings from
+`Client.Config`; no name resolution, connect, or clock read happens until a run. A `run` with an
+invalid `https` override returns `Failure.transport (.transport (.tls .setup))` before any resolver
+lookup or socket; with a valid override the URL authority still names the resolution/connect
+address and `Host` header, while SNI and verification use the override, and a wrong override, or
+no override against a certificate that does not name the URL host, returns the typed
+`hostnameMismatch`.
 
 `Client.run` binds each request to the configured `destination.origin` before any connection or
 write: a URL with no canonical `http`/`https` origin returns `Failure.transport (.unresolvedDestination url)`, and a different origin returns `Failure.transport (.foreignOrigin expected actual)`. Same-origin redirect hops are followed within `destination.redirectLimits`.
@@ -398,6 +432,50 @@ nix develop "path:$PWD" -c bash -c '
   cd packages/transport-std &&
   lake build transport-std-h2-carrier-check &&
   lake exe transport-std-h2-carrier-check
+'
+```
+
+The TLS server-name override contract `transport-std-tls-server-name-contract`
+(`check/TlsServerNameContract.lean`, root module `TlsServerNameContract`, `srcDir := "check"`;
+loopback peer `check/TlsServerNamePeer.c`) is a native executable target linking `-lssl -lcrypto`;
+build and run it by name from the package directory. It requires
+`TRANSPORT_STD_TLS_SERVER_NAME_PEER` and `TRANSPORT_STD_TLS_SERVER_NAME_CERTS`; the certificate
+material is generated at run time with `openssl` in a temporary directory outside the repository
+(a CA, an untrusted CA, a server leaf with `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`,
+and a client CA and identity for mTLS), and the peer binds only `127.0.0.1`. Its nineteen rows are
+`direct-exchange-override-success`, `direct-open-exchange-override-success`,
+`direct-connect-override-success`, `direct-h2carrier-connect-override-success`,
+`direct-negotiation-preserves-override`, `direct-no-override-hostname-mismatch`,
+`direct-wrong-override-hostname-mismatch`, `direct-untrusted-ca-refusal`,
+`direct-invalid-override-setup`, `direct-mtls-identity-preserved`,
+`direct-default-none-preserved`, `client-negotiate-override-success`,
+`client-http1-override-success`, `client-no-override-hostname-mismatch`,
+`client-wrong-override-hostname-mismatch`, `client-untrusted-ca-refusal`,
+`client-invalid-override-setup`, `client-mtls-preserved` and `client-default-none-preserved`. They
+assert typed success and `Error.tls`/`ConnectFailure`/`Http.Session.Failure` refusals, peer-observed
+SNI, `Host`, ALPN and client subject, resolver lookups only for `127.0.0.1`, and zero resolver
+calls and accepted sockets for invalid overrides. Each row prints `PASS <id>` or
+`FAIL <id>: detail` and the executable exits nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+  set -e
+  cd packages/transport-std
+  artifacts=$(mktemp -d /tmp/transport-std-tls-server-name.XXXXXX)
+  trap "rm -rf \"$artifacts\"" EXIT
+  mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=transport-std tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=transport-std tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=transport-std tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+  printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+  openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=transport-std tls server-name client/O=Scidonia Check"
+  printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+  openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-peer" check/TlsServerNamePeer.c -lssl -lcrypto
+  lake build transport-std-tls-server-name-contract
+  TRANSPORT_STD_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-peer" TRANSPORT_STD_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe transport-std-tls-server-name-contract
 '
 ```
 

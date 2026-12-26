@@ -71,6 +71,7 @@ import LeanIn.Runtime.Blocking
 import LeanIn.Task.Error
 import Std.Sync.Mutex
 import Tls
+import Http.Client.Config
 import Http.Engine
 import Http.Policy.Reuse
 import TransportLeanin.Config
@@ -954,7 +955,7 @@ private def openTlsSession (config : Config) (url : Url) (transport : Transport)
   let ended ← liftIO (IO.mkRef false)
   let session ←
     match ← liftIO (Tls.Session.new {
-        host := url.host
+        host := config.tlsVerificationHost url.host
         caFile := config.caFile
         clientCertFile := config.tlsClientCertFile
         clientKeyFile := config.tlsClientKeyFile
@@ -1910,9 +1911,9 @@ decision, and the carrier stays an opaque handle. -/
 def Connection.clientKind (connection : Connection) : ClientKind :=
   (toImpl connection).clientKind
 
-/-- Validate `request` for the exchange seam: parse the scheme and port, refuse a zero TLS read
-geometry on `https`, and render the request header and body through the engine before any socket is
-made. -/
+/-- Validate `request` for the exchange seam: parse the scheme and port, refuse an invalid TLS
+server-name override and a zero TLS read geometry on `https`, and render the request header and
+body through the engine before any socket is made. -/
 private def validateRequest (config : Config) (request : Request) :
     EA (String × UInt16 × Bool) := do
   let scheme := request.url.scheme.toLower
@@ -1927,6 +1928,12 @@ private def validateRequest (config : Config) (request : Request) :
         | .error error => throw error
         | .ok port => pure (port, true)
     | other => throw (.unsupportedScheme other)
+  if secure then
+    match config.tlsServerName with
+    | some name =>
+        if !Http.Client.TlsConfig.validServerName name then
+          throw (.tlsFailed .setup)
+    | none => pure ()
   if secure && config.recvChunkSize == 0 then
     throw .invalidRecvChunkSize
   match requestBytes (Http.Engine.start config.limits request

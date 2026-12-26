@@ -3,8 +3,9 @@
 
   A `Config` carries only what the adapter performs: the engine's head and trailer bounds, the size
   of one parked read, the exchange-wide deadline, the carrier-setup timeout, the cancellation
-  handle, the trust an `https` exchange verifies against, an optional client identity the TLS
-  session presents, and whether that session offers TLS 1.3 post-handshake authentication. It
+  handle, the trust an `https` exchange verifies against, an optional server-name override for SNI
+  and peer-certificate verification, an optional client identity the TLS session presents, and
+  whether that session offers TLS 1.3 post-handshake authentication. It
   carries no timer of its own: the
   deadline is measured by one exchange from the moment it starts, and a cancelled exchange stops at
   a parked read or at the next phase boundary. Setup waiting is bounded by the earlier of the setup
@@ -44,6 +45,12 @@ structure Config where
   /-- The certificate-authority file an `https` exchange adds to the platform trust store. `none`
   trusts only the platform roots. Verification of the peer's certificate is not optional. -/
   tlsCaFile : Option String := none
+  /-- Optional TLS server name used for SNI and peer-certificate verification over `https` instead
+  of the URL authority. The connection address, resolver input, canonical origin,
+  redirect/credential policy, and `Host` header still come from the URL authority, and the name is
+  never resolved. An invalid name is refused as `.tls .setup` before any socket or resolver work;
+  `none` verifies against the URL host as before. -/
+  tlsServerName : Option String := none
   /-- A PEM client certificate presented when the TLS peer requests one, supplied together with
   `tlsClientKeyFile`. `none` on both fields keeps the session's server-only behaviour; supplying
   only one of the pair is refused as `Tls.Error.setup` before the handshake. A client certificate
@@ -83,5 +90,15 @@ structure Config where
   routes (`exchange`, `openExchange`, `connect`, `H2Carrier.connect`) read only their existing
   fields and `tlsAlpn`; `TransportStd.Negotiation.configure` sets `tlsAlpn` from the plan. -/
   protocol : Http.Protocol.Preference := .negotiate
+
+namespace Config
+
+/-- The host the TLS session verifies and sends as SNI: the configured `tlsServerName` override
+when present, otherwise the URL host. The connection address and `Host` header stay the URL
+authority. -/
+def tlsVerificationHost (config : Config) (urlHost : String) : String :=
+  config.tlsServerName.getD urlHost
+
+end Config
 
 end TransportStd

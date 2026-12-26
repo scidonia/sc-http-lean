@@ -14,7 +14,7 @@
   `openExchange` wrap the existing HTTP/1.1 routes under `planHttp1`: one-shot `.negotiate` falls
   back to HTTP/1.1 there and cleartext still offers no ALPN extension, so explicit `.http2` on
   `https` stays refused on that route. `planH2c` decides the h2c-only view before any socket.
-  Existing routes are unchanged and read only their existing fields and `tlsAlpn`.
+  Existing routes are unchanged and read only their existing fields, `tlsServerName`, and `tlsAlpn`.
 -/
 import Http.Protocol
 import TransportLeanin.Config

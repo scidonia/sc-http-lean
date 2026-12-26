@@ -10734,10 +10734,27 @@ first negotiation, no probe or second handshake, no post-selection protocol fall
 replacement offers ALPN `["h2"]` only) and a failed first negotiation not cached; explicit
 `.http1` keeps the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; the one-shot
 `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only; `TransportLeanin.H2.Carrier`,
-`H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` is unchanged; HTTP/2
+`H2.Pool` and `H2.Outbound` stay unchanged and cleartext; `TransportStd` and `WebSocketStd`
+carry the same `tlsServerName` override with `.tls .setup` validation before any resolver lookup
+or socket (WebSocketStd phase `.setup` with cause `.transport (.tls .setup)`) and Upgrade `Host`
+from the URL authority; HTTP/2
 non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming`
 route (`retainBody := false`) with its benchmark recorded under **Recorded non-retaining HTTP/2
-client streaming benchmark (LeanIn v0.34.0)**; and `postHandshakeAuth` remains unmapped.
+client streaming benchmark (LeanIn v0.34.0)**; and `postHandshakeAuth` remains unmapped. The
+client TLS server-name override is `Http.Client.TlsConfig.serverName` on the pooled/multiplexed
+`TransportLeanin.Client`/`Standalone`/`OriginPool` routes (exposed as
+`TransportLeanin.Config.tlsServerName` on the direct routes and `TransportStd.Config.tlsServerName`
+on `TransportStd`/`WebSocketStd`): when `some name`, a valid DNS hostname is used for TLS SNI and
+peer-certificate verification while the URL authority remains the connect address, resolver
+input, origin, redirect/credential policy, and HTTP/WebSocket `Host` header; `none` preserves
+URL-host verification. The override is never DNS-resolved; invalid overrides (empty,
+whitespace/control/NUL, non-ASCII, `_`, `:`, `/`, edge hyphen, empty label, leading/trailing dot,
+overlong label or name, IPv6 literal) are refused before any resolver lookup or socket as the
+typed TLS setup refusal; a wrong override, or no override against a certificate that does not
+name the URL host, is `hostnameMismatch`, an untrusted or unreadable CA is `untrustedCa` or
+`caFile`, mTLS identity is unaffected, `PoolKey` includes
+`serverName` with the resolver excluded, and `sc_tls` is unchanged at `v0.9.0`. The resolver/hosts
+workaround that mapped a certificate DNS name to loopback is superseded.
 Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the benchmark
 peer/driver changes.
 

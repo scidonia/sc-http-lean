@@ -6,8 +6,9 @@
   capabilities, so an unsupported preference or scheme returns a typed refusal before any socket
   work; `.negotiate` over `https` plans HTTP/1.1 with the `["http/1.1"]` ALPN offer, and explicit
   `.http2` or `.http3` is refused typed. A successful plan derives the adapter configuration
-  (including TLS verification, client identity, post-handshake authentication, ALPN and protocol)
-  from `DestinationConfig` and builds the existing `TransportStd.pooledCarrier`, opening no
+  (including TLS verification, the server-name override, client identity, post-handshake
+  authentication, ALPN and protocol) from `DestinationConfig` and builds the existing
+  `TransportStd.pooledCarrier`, opening no
   connection until the first run.
 
   `Client.run` binds the request to the configured destination origin before any connection or
@@ -164,6 +165,7 @@ def Client.new (config : Config) : IO (Except Error Client) := do
         connectTimeout := config.connectTimeout
         cancel := config.cancel
         tlsCaFile := config.destination.tls.verification.caFile
+        tlsServerName := config.destination.tls.serverName
         tlsClientCertFile := config.destination.tls.clientIdentity.map (·.certFile)
         tlsClientKeyFile := config.destination.tls.clientIdentity.map (·.keyFile)
         tlsPostHandshakeAuth := config.destination.tls.postHandshakeAuth

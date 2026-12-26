@@ -13561,7 +13561,9 @@ explicit-http1@@@explicit `.http1` keeps the bounded HTTP/1.1 TLS pool with ALPN
 no-fallback@@@offers ALPN `["h2"]` with no silent HTTP/1.1 fallback
 one-shot@@@the one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS only
 h2-cleartext@@@`H2.Pool` and `H2.Outbound` stay unchanged and cleartext
-std-unchanged@@@`TransportStd` is unchanged
+std-override@@@`TransportStd` and `WebSocketStd` carry the same `tlsServerName` override with `.tls .setup` validation before any resolver lookup or socket (WebSocketStd phase `.setup` with cause `.transport (.tls .setup)`) and Upgrade `Host` from the URL authority
+server-name-override@@@The client TLS server-name override is `Http.Client.TlsConfig.serverName` on the pooled/multiplexed
+resolver-workaround@@@The resolver/hosts workaround that mapped a certificate DNS name to loopback is superseded.
 h2-streaming-followup@@@HTTP/2 non-retaining large-body streaming is served by the `TransportLeanin.Client` HTTP/2 `.streaming` route (`retainBody := false`) with its benchmark recorded under **Recorded non-retaining HTTP/2 client streaming benchmark (LeanIn v0.34.0)**
 post-handshake-auth@@@`postHandshakeAuth` remains unmapped
 cadence@@@Re-measure this section when the client TLS/H2 path, LeanIn or sc_tls pin, or the benchmark peer/driver changes.

@@ -76,6 +76,7 @@
 -/
 import Std.Async
 import Std.Sync.Mutex
+import Http.Client.Config
 import Http.Engine
 import Http.H2
 import Http.H2Driver
@@ -2597,7 +2598,10 @@ private def alpnCarried (acceptance : AlpnAcceptance) (protocol : String) : Bool
   | .http11OrH2 => protocol == "http/1.1" || protocol == "h2"
 
 /-- Open a carrier for the request's authority: resolve, connect, and, for `https`, perform the
-verified TLS handshake. Name resolution and every connect attempt share the one setup bound.
+verified TLS handshake. An `https` request's configured `tlsServerName` is validated before any
+resolution or socket work, and is the session's verification identity while the URL authority
+still names the connection address and `Host`. Name resolution and every connect attempt share the
+one setup bound.
 The engine state is the sink for a deadline or cancellation signal observed before or during
 resolution, connection, or the handshake. Nothing of a request or a response is written or read
 here. Every failure before the TLS session starts is `.setup`, and every TLS session or handshake
@@ -2613,6 +2617,11 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
   match portFor scheme request.url with
   | .error error => return .error ⟨.setup, error⟩
   | .ok port => do
+      match config.tlsServerName with
+      | some name =>
+          if scheme == "https" && !Http.Client.TlsConfig.validServerName name then
+            return .error ⟨.setup, .tls .setup⟩
+      | none => pure ()
       match ← setupBoundaryStop hooks state deadlineAt config.cancel with
       | some error => return .error ⟨.setup, error⟩
       | none => pure ()
@@ -2642,7 +2651,7 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                   pure (.ok (none : Option Tls.Session))
                 else do
                   match ← Tls.Session.new {
-                      host := request.url.host
+                      host := config.tlsVerificationHost request.url.host
                       caFile := config.tlsCaFile
                       clientCertFile := config.tlsClientCertFile
                       clientKeyFile := config.tlsClientKeyFile

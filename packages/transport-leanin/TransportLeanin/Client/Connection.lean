@@ -2,10 +2,10 @@
   Connection-level configuration and compatibility key for the LeanIn client facade.
 
   `PoolKey` is the compatibility key an `OriginPool` entry is shared by: the canonical origin
-  plus the connection security, protocol and transport configuration. Path, query and request
-  headers never participate, and the function-valued `resolver` is deliberately excluded (two
-  configurations differing only in resolver share an entry and use the resolver of the entry's
-  opening owner).
+  plus the connection security, protocol and transport configuration, including the TLS
+  server-name override carried by `TlsConfig.serverName`. Path, query and request headers never
+  participate, and the function-valued `resolver` is deliberately excluded (two configurations
+  differing only in resolver share an entry and use the resolver of the entry's opening owner).
 -/
 import Http.Client.Config
 import Http.Wire.Types
@@ -23,7 +23,8 @@ function-valued. -/
 structure ConnectionConfig where
   /-- Strategy-level protocol preference. -/
   protocol : Http.Protocol.Preference := .negotiate
-  /-- Connection-level TLS/mTLS/verification settings. -/
+  /-- Connection-level TLS/mTLS/verification settings, including the optional TLS server-name
+  override used for SNI and peer-certificate verification. -/
   tls : Http.Client.TlsConfig := {}
   /-- Wire head and trailer limits. -/
   limits : Http.Wire.Limits := {}
@@ -41,7 +42,8 @@ structure PoolKey where
   origin : Http.Client.Origin
   /-- Protocol preference. -/
   protocol : Http.Protocol.Preference
-  /-- TLS/mTLS/verification settings. -/
+  /-- TLS/mTLS/verification settings, including the TLS server-name override for SNI and
+  peer-certificate verification. -/
   tls : Http.Client.TlsConfig
   /-- Wire limits. -/
   limits : Http.Wire.Limits
@@ -52,7 +54,8 @@ structure PoolKey where
 deriving Repr, BEq, DecidableEq
 
 /-- The connection configuration's compatibility key for `origin`. Two configurations that differ
-only in their resolver produce the same key. -/
+only in their resolver produce the same key; configurations with different TLS server-name
+overrides produce different keys. -/
 def ConnectionConfig.poolKey (config : ConnectionConfig) (origin : Http.Client.Origin) : PoolKey :=
   let millis := config.connectTimeout.toInt
   { origin := origin
