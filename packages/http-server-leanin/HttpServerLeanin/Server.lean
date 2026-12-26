@@ -1,4 +1,5 @@
 import HttpServerLeanin.Context
+import HttpServerLeanin.H1
 import HttpServerLeanin.Tls
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Upgrade
@@ -613,6 +614,16 @@ request's own version, the refusal status, no body, and a close. -/
 private def refusalResponse (head : Http.H1.RequestHead) (status : Http.Status) :
     Http.Server.Response :=
   { version := head.version, status := status, headers := #[], body := none }
+
+/-- Whether the request head's `Expect` field lists the `100-continue` token, using the same
+comma-split, ASCII-trim, lowercased token test as `HttpServerLeanin.H1.expectsContinue` over this
+package's `Http.H1.RequestHead`. -/
+private def expectsContinueHead (head : Http.H1.RequestHead) : Bool :=
+  match head.header? "expect" with
+  | none => false
+  | some value =>
+      (value.splitOn ",").any fun token =>
+        token.trimAscii.toString.toLower == "100-continue"
 
 /-- The final response a route writes for a request head over its configured head-byte or
 field-count bound before any request is parsed: 431 Request Header Fields Too Large, no body, and
@@ -3083,6 +3094,13 @@ private structure SinkHeadPolicy where
   /-- Report each contained per-connection failure once on the owner lane. A callback throw is not
   caught and fails the connection body, matching the single sink route's callback precedence. -/
   onContainedFailure : Option (IO.Error → IO Unit) := none
+  /-- The route's `Expect: 100-continue` policy: `none` leaves the route's behavior unchanged,
+  `some true` sends the automatic `100 Continue` interim before dispatch, and `some false`
+  refuses an expecting bodyful request with the final `417` before dispatch. The decision is made
+  after admission's `400`, `501`, `431` and `413` refusals, and only for a bodyful request whose
+  `Expect` field lists the `100-continue` token; a bodyless request, an unknown token, or no
+  `Expect` is unchanged. -/
+  autoContinue? : Option Bool := none
 
 /-- One connection's parsed head ready for dispatch, or a head phase that finished the connection. -/
 private inductive HeadPhaseOutcome where
@@ -3129,20 +3147,30 @@ private def handleConnectionHeadPinned
               (refusalResponse head { code := 413 })
             pure .done
           else do
-            let cursor ←
-              if requestScan.bodyless then
-                pure (RequestCursor.empty afterHead)
-              else do
-                let decoder ←
-                  match requestScan.decoder? with
-                  | .ok state => pure state
-                  | .error error =>
-                      throw (.userError s!"request body framing refused: {reprStr error}")
-                let live ← pinnedLiftIO pc
-                  (PinnedBodyCursor.new io clock controls requestLimits.wire
-                    requestLimits.maxBodyBytes decoder afterHead)
-                pure (RequestCursor.live live)
-            pure (.dispatch head requestScan afterHead cursor)
+            let expecting : Bool := !requestScan.bodyless && expectsContinueHead head
+            if expecting && (policy.autoContinue? == some false) then do
+              -- A refusing policy answers the expecting bodyful request with the final 417
+              -- before any body read, cursor allocation, or handler dispatch.
+              let _ ← writeResponsePinned io pool head.method none
+                (refusalResponse head { code := 417 })
+              pure .done
+            else do
+              if expecting && (policy.autoContinue? == some true) then
+                connectionSend io HttpServerLeanin.H1.continueBytes
+              let cursor ←
+                if requestScan.bodyless then
+                  pure (RequestCursor.empty afterHead)
+                else do
+                  let decoder ←
+                    match requestScan.decoder? with
+                    | .ok state => pure state
+                    | .error error =>
+                        throw (.userError s!"request body framing refused: {reprStr error}")
+                  let live ← pinnedLiftIO pc
+                    (PinnedBodyCursor.new io clock controls requestLimits.wire
+                      requestLimits.maxBodyBytes decoder afterHead)
+                  pure (RequestCursor.live live)
+              pure (.dispatch head requestScan afterHead cursor)
 
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
 `handle` a request cursor on the connection's owner lane, and let `finish` write the result. A
@@ -3565,7 +3593,20 @@ commitment. Each such contained failure is reported once to the additive trailin
 the default no-op is silent, an answered malformed-head `400` refusal is not reported, and a
 failure raised by the callback itself is not contained and remains group-fatal. Listener,
 startup, accept and executor-stop failures are also group-fatal and surface as the route's
-error. -/
+error.
+
+`Expect: 100-continue` is answered by the additive trailing optional
+`autoContinue : Bool := true`. When it is `true` (the default), a bodyful request whose `Expect`
+field lists the `100-continue` token (comma-split, trimmed, ASCII case-insensitive, the
+`HttpServerLeanin.H1.expectsContinue` rule) is sent exactly `HttpServerLeanin.H1.continueBytes` on
+the connection before the handler runs or its body cursor is built. When it is `false`, such a
+request is answered before any body read, cursor allocation, or handler invocation with the final
+`417` refusal (`Content-Length: 0`, one `Connection: close`, empty reason phrase) and the
+connection closes, with no report to `onBodyFailure`. Admission runs first and unchanged, so a
+`400`, `501`, `431` or `413` refusal is written and closed with no `100`; a bodyless request, an
+unknown `Expect` token, or no `Expect` leaves the route's behavior unchanged with no `100` and no
+`417`, and a bodyless request carrying `Expect` is not refused. No interim is written after a
+final response head. -/
 def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : PinnedResponsePlanHandler Context)
@@ -3574,7 +3615,8 @@ def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
     (readControls : ReadControls := {})
-    (onBodyFailure : IO.Error → IO Unit := fun _ => pure ()) :
+    (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
+    (autoContinue : Bool := true) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
@@ -3584,7 +3626,8 @@ def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
         (finishPlanPinned pc pool clock recvControls requestLimits) requestLimits
         (ConnectionIo.raw pc) ByteArray.empty
         { answerMalformed := true, containFailures := true
-          onContainedFailure := some onBodyFailure })
+          onContainedFailure := some onBodyFailure
+          autoContinue? := some autoContinue })
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
 written exactly as `serveH1CarrierGroupPinnedStreaming` writes it: an exact attested eager fixed
@@ -5488,6 +5531,7 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
     (context : Context) (handler : PinnedResponsePlanHandler Context)
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
+    (autoContinue : Bool)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
   match onAccepted? with
   | none => pure ()
@@ -5500,7 +5544,7 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
         { head := head, body := { next := cursor.nextStreaming } })
       (finishPlanPinned pc pool clock controls requestLimits) requestLimits
       (ConnectionIo.raw pc) ByteArray.empty
-      { answerMalformed := true }
+      { answerMalformed := true, autoContinue? := some autoContinue }
   catch error =>
     pinnedCallback pc (onBodyFailure error)
 
@@ -5516,7 +5560,20 @@ retained `Submitted` `StreamJob.awaitOwner` job wait, and `selectOwner` loop, ca
 return, without submitting any streaming work
 to the route's width-4 blocking pool. The blocking pool remains for finite `BodySource`
 compatibility and is shut down after the route returns or throws exactly as in
-`serveH1SinglePinnedStreaming`. -/
+`serveH1SinglePinnedStreaming`.
+
+`Expect: 100-continue` is answered by the additive trailing optional
+`autoContinue : Bool := true`. When it is `true` (the default), a bodyful request whose `Expect`
+field lists the `100-continue` token (comma-split, trimmed, ASCII case-insensitive, the
+`HttpServerLeanin.H1.expectsContinue` rule) is sent exactly `HttpServerLeanin.H1.continueBytes` on
+the connection before the handler runs or its body cursor is built. When it is `false`, such a
+request is answered before any body read, cursor allocation, or handler invocation with the final
+`417` refusal (`Content-Length: 0`, one `Connection: close`, empty reason phrase) and the
+connection closes, with no report to `onBodyFailure`. Admission runs first and unchanged, so a
+`400`, `501`, `431` or `413` refusal is written and closed with no `100`; a bodyless request, an
+unknown `Expect` token, or no `Expect` leaves the route's behavior unchanged with no `100` and no
+`417`, and a bodyless request carrying `Expect` is not refused. No interim is written after a
+final response head. -/
 def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
     (loop : LeanIn.Runtime.Io.CarrierLoop)
     (executor : LeanIn.Runtime.Executor cap)
@@ -5529,7 +5586,8 @@ def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none)
-    (readControls : ReadControls := {}) :
+    (readControls : ReadControls := {})
+    (autoContinue : Bool := true) :
     IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
@@ -5537,7 +5595,7 @@ def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     fun pc =>
       serveSinglePinnedStreamingSinkConnection pool clock controls requestLimits
-        handlerContext handler onBodyFailure onAccepted? pc
+        handlerContext handler onBodyFailure onAccepted? autoContinue pc
   let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
     try
       pure (.ok (← LeanIn.Runtime.servePinned loop executor hooks address count? announce body))

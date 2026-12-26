@@ -156,7 +156,13 @@ LeanIn client adds mailboxes, batch sends, retained-offset views, a background p
 - `serveH1CarrierGroupPinnedDispatch` and `serveH1CarrierGroupPinnedDispatchWithReport` — dispatch
   seam choosing inline owner-lane execution or a bounded mailbox, with teardown report
 - `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink` — streaming
-  response sinks (`ResponseSink`, `PinnedResponsePlan`)
+  response sinks (`ResponseSink`, `PinnedResponsePlan`) with an additive trailing
+  `autoContinue : Bool := true` option: default sends exactly
+  `HttpServerLeanin.H1.continueBytes` for a valid bodyful `Expect: 100-continue` before dispatch,
+  while `false` answers that request with the final `417` refusal (`Content-Length: 0`, one
+  `Connection: close`, empty reason phrase) without reading the body or dispatching the handler;
+  bodyless, unknown `Expect` and no `Expect` are unchanged, admission `400`/`501`/`431`/`413`
+  refusals precede the continue decision with no `100`, and HTTP/2 routes never write an interim
 
 **HTTP/2 (h2c)**
 
@@ -225,6 +231,17 @@ group optional failure callback are pinned by
 revised `http-server-leanin-proxy-streaming-sink-contract` keeps 1316 assertions across PS1–PS10
 with its group-route pre-head refusal rows now asserting contained per-connection refusal and
 route `.ok ()`.
+
+The H1 streaming-sink `Expect: 100-continue` policy on
+`serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink` is pinned by
+`http-server-leanin-h1-sink-expect-continue-contract` (397 assertions across EC1–EC10): default
+`autoContinue := true` sends the exact `HttpServerLeanin.H1.continueBytes` interim before the
+handler or body reader waits, `autoContinue := false` answers a bodyful `Expect: 100-continue`
+request with the final `417` refusal (`Content-Length: 0`, one `Connection: close`, empty reason
+phrase, no body read or handler dispatch and no `onBodyFailure` report), admission refusals
+(`400`/`501`/`431`/`413`) precede the continue decision and an over-limit fixed body keeps its
+existing `413`, bodyless/unknown/no-`Expect` requests are unchanged, no interim is written after a
+final response head, and HTTP/2 routes emit no interim.
 
 The H1P owner-lane adoption on LeanIn `v0.30.0` satisfies the approved revision-11 acceptance
 criterion: the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex,

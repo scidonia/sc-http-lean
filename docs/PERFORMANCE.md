@@ -9613,6 +9613,20 @@ streaming-response-sink route parity; H2K6/H2K7 cover streaming-sink zero-window
 write-slice/resume and reset-during-credit-wait rows, and H2R3/H2R4 cover streaming-sink
 reset/GOAWAY cancellation on both dispatch selections.
 
+The H1 streaming-response-sink `Expect: 100-continue` contract
+`http-server-leanin-h1-sink-expect-continue-contract` records 397 PASS assertions across rows
+EC1–EC10 with no measured values asserted: on `serveH1CarrierGroupPinnedStreamingSink` and
+`serveH1SinglePinnedStreamingSink`, the additive trailing `autoContinue : Bool := true` sends
+exactly `HttpServerLeanin.H1.continueBytes` for a valid bodyful `Expect: 100-continue` request
+before the handler or body cursor waits, while `autoContinue := false` answers such a request with
+the final `417` refusal (`Content-Length: 0`, one `Connection: close`, empty reason phrase)
+without reading the body, dispatching the handler or reporting to `onBodyFailure`; admission
+`400`/`501`/`431`/`413` refusals precede the continue decision with no `100` and an over-limit
+fixed body keeps its existing `413`; bodyless, unknown-`Expect` and no-`Expect` requests are
+unchanged; no interim follows a final response head; and HTTP/2 routes emit no interim. Re-run
+the contract whenever either H1 sink route, the `Expect` policy or the shared
+`HttpServerLeanin.H1.continueBytes` literal changes.
+
 P3 client early head and incremental streaming: `.streaming` delivers `StreamEvent.head` before
 body DATA, incremental non-empty `.data` pieces, optional non-empty `.trailers` and `.end`; HTTP/1.1
 incremental response streaming carries the write-first limit for non-streaming request bodies
