@@ -11620,9 +11620,10 @@ classifies `.engine .invalidState` write refusal as retryable congestion; the
 upload-flow-control row is unpaced and preserves only the `sendBufferBytes`/`bodyTooLarge`
 retry (7 retries recorded). No thresholds are asserted: measured values are recorded and never
 asserted. These are same-host loopback workstation development-loop diagnostics with one
-measured round per arm, one connection per arm except `reuse-idle` (one reused connection),
-runtime-generated loopback credentials, loopback only with no public network, and not
-reference-instance figures.
+measured round per arm, one connection per request scenario arm except `reuse-idle` (one
+reused connection) and one fresh connection per handshake in `handshake`, runtime-generated
+loopback credentials, loopback only with no public network, and not reference-instance
+figures.
 
 Cadence: re-measure this section when the `TransportQuic` adapter, `Http.H3`, the
 leanin-quic pin, or the benchmark peer, driver, or runner script changes.
