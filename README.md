@@ -522,6 +522,8 @@ The library is Apache-2.0; see `LICENSE` and `NOTICE`.
   streaming, TLS HTTP/2 and route contracts
 - [transport-std](packages/transport-std/README.md) — `Std.Async` client adapter and standalone
   client
+- [transport-quic](packages/transport-quic/README.md) — standalone HTTP/3 client over
+  leanin-quic's `QuicDriver`, pure `Http.H3` core, pins and loopback checks
 - [websocket-leanin](packages/websocket-leanin/README.md) — long-lived WebSocket client surface,
   mailboxes, batching, views and pump
 - [websocket-std](packages/websocket-std/README.md) — `Std.Async` WebSocket client
