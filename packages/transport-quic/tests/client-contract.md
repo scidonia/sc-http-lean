@@ -72,26 +72,117 @@ Scenario headings are the pinned behavior-contract register; the executable scen
   last. `Client.observation` reports no active requests or buffered response bytes and not
   closed after completion, and `Client.shutdown`/peer shutdown completes cleanly.
 
-### H3S1 — concurrent streams and dynamic QPACK response decode (future scenario slot)
+### H3S1 — concurrent streams and dynamic QPACK blocked response
 
-_Future scenario slot (not yet pinned)._ Multiple concurrent handles on one client receive their
-own interleaved responses; a response field section blocked on a server dynamic-table insert
-resolves from the server encoder stream within configured limits.
+- **Actor:** a client application opening two concurrent requests and a server peer using a
+  dynamic QPACK encoder stream and named release gates.
+- **Boundary:** public `TransportQuic.Client.start`, `Client.openRequest`, `RequestHandle.next?`,
+  `Client.observation`, `Client.shutdown`, `Error`, `ResponseEvent`, over the check-owned
+  `PeerExt` loopback HTTP/3 peer (`PeerExtScript` dynamic capacity/inserts/headers,
+  `sendHeadBeforeInserts`, `insertGate`, `afterHeadSignal`, `responseGate`, `bodyChunkGates`,
+  `chunkSignals`, `PeerExtObservation`).
+- **Outcome:** on one connection the client opens two concurrent request handles with distinct
+  client-bidirectional stream ids `0` and `4`, and the peer observes both request streams. The
+  dynamic response (`/dynamic`) sends its blocked HEADERS before the server encoder-stream
+  inserts (`dynamicCapacity 220`, inserts `x-dyn: alpha` and `x-dyn2: beta`, response field
+  section indexed on both, `sendHeadBeforeInserts`, `insertGate "dyn-insert"`, signal
+  `dyn-head-sent`), and the peer wire log records `head-sent:<stream>` before
+  `insert-sent:<stream>:x-dyn` with no dynamic insert sent when the blocked head arrives. While
+  the dynamic inserts stay gated, the plain sibling response (`/plain`, gate `plain-start`,
+  status 201, header `x-plain: yes`, body `plain-body`, trailer `x-end: plain`) completes its
+  ordered events `.head`, `.data`, `.trailers`, `.completed` and the dynamic response remains
+  pending and uncompleted. Releasing `dyn-insert` resolves the blocked response to `.head` status
+  200 with headers `x-static: one`, `x-dyn: alpha`, `x-dyn2: beta`, `.data dynamic-`, `.data
+  body`, `.trailers [x-end: dynamic]`, `.completed`; a following `next?` returns `none`; the
+  client sends a Section Acknowledgment for the dynamic stream on its decoder stream; both peer
+  responses complete and the peer records no error. No wall-clock sleeps are used; the peer is
+  reached only on loopback.
 
-### H3S2 — per-stream cancellation, deadline, reset, and STOP_SENDING (future scenario slot)
+### H3S2 — per-stream cancellation, deadline, reset, and STOP_SENDING
 
-_Future scenario slot (not yet pinned)._ Cancelling or timing out one handle emits
-`H3_REQUEST_CANCELLED` reset/STOP_SENDING for that stream only while siblings complete; peer
-reset/STOP_SENDING map to typed handle errors.
+- **Actor:** a client application cancelling or timing out one request while a sibling is
+  active, and a peer sending `RESET_STREAM`/`STOP_SENDING`.
+- **Boundary:** public `Client.openRequest`, `RequestHandle.{next?,sendBody,cancel}`,
+  `RequestOptions.deadline`, `Client.observation`, `Error`, over the check-owned `PeerExt` peer
+  (`resetRequestStream`, `stopSendingRequestStream`, `serverResets`/`serverStops`/`resets`
+  observations, gates).
+- **Outcome:** cancel: an incremental POST `/cancel` with a partial body is cancelled while a
+  gated sibling `/sibling` is active; `RequestHandle.cancel` succeeds, the cancelled handle's
+  `next?` raises typed `Error.streamCancelled`, the peer observes `RESET_STREAM` code `0x10c`
+  (`H3_REQUEST_CANCELLED`) on that stream, the sibling completes its `.head x-sib: yes` / `.data
+  sibling-ok` / `.completed` events, a new `/after-cancel` request completes on the same
+  connection, the peer error is none, and shutdown cleans up. Explicit deadline: a POST
+  `/deadline` with `RequestOptions.deadline := some (now + 50_000_000)` is driven by
+  `HarnessClock` (no wall clock); its handle's `next?` raises typed `Error.deadline`, the peer
+  observes reset `0x10c`, the gated sibling completes, a later `/after-deadline` request
+  completes on the same connection, and the peer error is none. Peer terminals: peer
+  `RESET_STREAM` `0x105` maps the handle's `next?` to typed `Error.streamReset 0x105`, peer
+  `STOP_SENDING` `0x10c` maps to typed `Error.stopSending 0x10c`, the connection remains usable
+  for `/after-peer-term`, the peer records its own reset/STOP_SENDING, and the peer error is
+  none. **Narrowing:** no assertion requires the peer to observe client-sent `STOP_SENDING` on
+  cancel or deadline, because peer `STOP_SENDING` is not independently observable alongside
+  `RESET_STREAM` through the public `StreamHandle` surface unless the peer attempts a send; H3S2
+  asserts the peer-observed
+  `RESET_STREAM` `0x10c` on cancel and deadline and separately asserts the typed client
+  `Error.stopSending` when the peer sends `STOP_SENDING`, with no staged cut and no weakened
+  reset or typed-terminal assertion.
 
-### H3S3 — flow control and bounded backpressure (future scenario slot)
+### H3S3 — flow control and bounded backpressure
 
-_Future scenario slot (not yet pinned)._ With a paused response consumer, buffered response bytes
-stay within `Limits.maxBufferedResponseBytes` while peer stream credit blocks further data and a
-sibling proceeds; request body sends under constrained credit make bounded progress.
+- **Actor:** a slow response consumer pausing one request while a sibling proceeds, and an
+  uploader sending incremental body chunks under constrained QUIC credit.
+- **Boundary:** public `Client.openRequest`, `RequestHandle.{next?,sendBody,finishBody}`,
+  `Client.observation` (`bufferedResponseBytes`, `activeRequests`), `Limits`
+  (`maxBufferedResponseBytes`, `maxFrameSize`, `maxData`, `maxStreamData`, `sendBufferBytes`),
+  `Error.bodyTooLarge`, over the check-owned `PeerExt` peer (`serverSendBufferBytes`, per-chunk
+  gates/signals, `responseChunksStarted`/`responseChunksSent`/`responseBytesSent`,
+  `maxData`/stream-credit configuration, request body observation).
+- **Outcome:** paused response: with client `maxBufferedResponseBytes = 1024`,
+  `maxFrameSize = 512`, `maxData = 8192`, `maxStreamData = 4096`, `sendBufferBytes = 1024` and
+  peer `serverSendBufferBytes = 1024`, the large response (32×512-byte chunks, gate at chunk 5)
+  delivers its head before the consumer pauses; after the peer sends the first four chunks and
+  holds, a sibling `/large-sibling` completes while the large consumer is paused;
+  `Client.observation.bufferedResponseBytes ≤ 1024`; the large response does not complete.
+  Releasing `large-continue` shows the peer starts a chunk it has not yet sent (send blocked on
+  QUIC flow control/send-buffer capacity), the peer sent a bounded prefix `< 32 * 512` bytes, a
+  probe `/large-probe` completes while the large send stays blocked, client buffered bytes
+  remain `≤ 1024`, and the peer records no error. Constrained upload: with peer `maxData` and
+  initial stream credit `1024` and client `sendBufferBytes = 4096`, `maxFrameSize = 256`, an
+  incremental POST `/upload` sends 16×256 = 4096 bytes via `sendBody` with bounded retry on
+  `Error.bodyTooLarge` and peer request-progress awaits; each retry is bounded (no infinite
+  loop); a single 8192-byte `sendBody` is refused typed `Error.bodyTooLarge 4096`; `finishBody`
+  completes the stream; the response `.head x-upload: ok` / `.data uploaded` / `.completed`
+  arrives; the peer observes the exact 4096-byte body and records no error. No wall-clock sleeps
+  or elapsed-time assertions are used; the peer is reached only on loopback.
 
-### H3S4 — GOAWAY, close/drain, idle timeout, and connection errors (future scenario slot)
+### H3S4 — GOAWAY, close/drain, idle timeout, and connection errors
 
-_Future scenario slot (not yet pinned)._ GOAWAY last-stream scoping marks higher requests typed
-unprocessed while lower complete; `Client.close`/`drain` graceful close is idempotent; idle
-timeout and mid-stream connection loss surface as distinct typed errors on active handles.
+- **Actor:** a client application and peer exercising GOAWAY scoping, graceful close/drain, idle
+  timeout, and mid-stream connection close.
+- **Boundary:** public `Client.openRequest`, `RequestHandle.next?`, `Client.close`,
+  `Client.drain`, `Client.observation` (`closed`), `Error.goAway`, `Error.closed`,
+  `Error.idleTimeout`, `Error.connectionClosed`, over the check-owned `PeerExt` peer
+  (`sendGoAway`, `closeConnectionApplication`, `idleTimeoutMs`, gates, `goAwaySent`,
+  `connectionClosed`, `closeCode`, `closeSource`).
+- **Outcome:** GOAWAY: two active requests `/low` (gated release) and `/high` (never released);
+  the peer sends GOAWAY with last stream id `0`; the high handle's `next?` raises typed
+  `Error.goAway 0`, the low handle completes `.head` / `.data low-ok` / `.completed`, the peer
+  records `goAwaySent = some 0` and the low completion, and the peer error is none. Close/drain:
+  with one active held request, `Client.close` is idempotent (two calls succeed), the peer
+  observes connection close with code `0x100` (`H3_NO_ERROR`) and source `peer`; `HarnessClock`
+  drains the close timer; `Client.drain` is idempotent (two calls succeed);
+  `Client.observation.closed = true`; the active handle's `next?` raises typed `Error.closed`; a
+  new `openRequest` after close raises typed `Error.closed`; the peer records connection closed
+  with code `0x100`, then shuts down. Idle timeout: peer `idleTimeoutMs = 1000` with an active
+  held request; `HarnessClock` advances to `now + 2s` until `Client.observation.closed`, the
+  active handle's `next?` raises typed `Error.idleTimeout`, observation is closed, and peer/client
+  are cleaned up. Mid-stream connection close: with an active held request, the peer closes the
+  connection with application code `0x42` and reason `peer-close`; the active handle's `next?`
+  raises typed `Error.connectionClosed 0x42`; observation is closed, the clock is driven, the
+  peer records connection closed, and cleanup completes. **Honest limits:** there is no abrupt
+  transport-loss injection in these loopback scenarios; the mid-stream connection-close scenario
+  uses a peer application `CONNECTION_CLOSE` (`0x42`), so client transport-loss classification is
+  not separately pinned here; and a local submit after GOAWAY maps to typed
+  `Error.requestRefused` (production behavior; H3S4 exercises GOAWAY accounting on already-open
+  high/low handles rather than a post-GOAWAY new request). No wall-clock sleeps or elapsed-time
+  assertions are used; the peer is reached only on loopback.

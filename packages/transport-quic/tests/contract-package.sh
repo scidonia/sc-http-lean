@@ -45,8 +45,10 @@ for path in \
   "$pkg/check/Main.lean" \
   "$pkg/check/TransportQuicCheck/Support.lean" \
   "$pkg/check/TransportQuicCheck/Peer.lean" \
+  "$pkg/check/TransportQuicCheck/PeerExt.lean" \
   "$pkg/check/TransportQuicCheck/Contracts.lean" \
   "$pkg/check/TransportQuicCheck/Contracts/Baseline.lean" \
+  "$pkg/check/TransportQuicCheck/Contracts/Extended.lean" \
   "$pkg/tests/check.sh" \
   "$pkg/tests/contract-package.sh" \
   "$pkg/tests/package-contract.md" \

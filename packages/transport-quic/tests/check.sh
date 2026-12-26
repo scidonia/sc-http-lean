@@ -115,7 +115,7 @@ run_group() {
   ( cd "$pkg_root" && lake exe transport-quic-check --group "$group" )
 }
 
-all_groups=(H3T1 H3R1)
+all_groups=(H3T1 H3R1 H3S1 H3S2 H3S3 H3S4)
 
 if [[ "$#" -eq 0 ]]; then
   status=0
@@ -127,7 +127,7 @@ if [[ "$#" -eq 0 ]]; then
   exit "$status"
 elif [[ "$#" -eq 2 && "$1" == "--group" ]]; then
   case "$2" in
-    H3T1|H3R1)
+    H3T1|H3R1|H3S1|H3S2|H3S3|H3S4)
       run_group "$2"
       ;;
     *)

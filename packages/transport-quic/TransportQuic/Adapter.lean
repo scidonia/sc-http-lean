@@ -102,6 +102,9 @@ structure AdapterState where
   /-- HTTP/3 events produced by adapter-side driver outcomes (stream resets, connection loss)
   waiting to be fed to the pure engine. -/
   pendingEvents : List Http.H3.Connection.Event := []
+  /-- The earliest per-request deadline already armed with the driver, so an unchanged deadline
+  is not re-armed on every turn. -/
+  armedDeadline : Option Quic.Time := none
 
 /-- One client session: the owner lane, the driver handle, the owner-lane adapter state, the
 off-lane observation cell, the captured owner-route push for resolving parked joins, and the
@@ -792,9 +795,8 @@ partial def fireDeadlines (ctx : TurnContext)
       | none => pure ()
     pure current
 
-private def scheduleWakes (ctx : TurnContext) (st : AdapterState) : IO Unit := do
+private def scheduleWakes (ctx : TurnContext) (st : AdapterState) : IO AdapterState := do
   let needsTurn := !st.commands.isEmpty || !st.pendingEvents.isEmpty
-    || st.localStreams.toList.any (fun streamState => streamState.openPending || !streamState.queue.isEmpty)
   if needsTurn then
     TurnContext.requestTurn ctx
   let earliest := st.requests.toList.foldl (fun acc request =>
@@ -806,9 +808,20 @@ private def scheduleWakes (ctx : TurnContext) (st : AdapterState) : IO Unit := d
           | some current => some (min current deadline)
           | none => some deadline
       | none => acc) none
-  match earliest with
-  | some deadline => TurnContext.requestTurnAt ctx deadline
-  | none => pure ()
+  let armed ←
+    match earliest with
+    | none => pure none
+    | some deadline =>
+        match st.armedDeadline with
+        | some existing =>
+            if existing == deadline then pure (some existing)
+            else
+              TurnContext.requestTurnAt ctx deadline
+              pure (some deadline)
+        | none =>
+            TurnContext.requestTurnAt ctx deadline
+            pure (some deadline)
+  pure { st with armedDeadline := armed }
 
 private def writeObservation (obsMutex : Std.Mutex Observation) (st : AdapterState) : IO Unit := do
   let active := (st.requests.toList.filter (fun request => !request.terminal)).length
@@ -854,7 +867,7 @@ partial def runTurn (stateRef : IO.Ref AdapterState)
   st ← fireDeadlines ctx pushItem batch.now st
   st ← flushStreams ctx st
   st ← drainPending 16 ctx pushItem st
-  scheduleWakes ctx st
+  st ← scheduleWakes ctx st
   stateRef.set st
   writeObservation obsMutex st
   pure (.ok ())

@@ -7,8 +7,10 @@ Scenario headings are the package contract register; the shell assertions live i
 
 - **Actor:** a package consumer building a fresh copy of the repository offline.
 - **Boundary:** `packages/transport-quic/lakefile.lean`, `lake-manifest.json`,
-  `tests/fixtures/*.bundle`, `tests/contract-package.sh`, and the built
-  `transport-quic-check` executable.
+  `tests/fixtures/*.bundle`, `tests/contract-package.sh`,
+  `check/TransportQuicCheck/PeerExt.lean`,
+  `check/TransportQuicCheck/Contracts/Extended.lean`, and the built `transport-quic-check`
+  executable.
 - **Outcome:** the package `lakefile.lean` pins `http` from `../..`, `«quic-driver»` from
   `https://github.com/scidonia/leanin-quic.git` at
   `c0e1c747cc8051aea057573b5f2c1610e278fc1a` with subdirectory `packages/quic-driver`, and a
@@ -40,7 +42,7 @@ Scenario headings are the package contract register; the shell assertions live i
   each rewritten URL and its ref, and the negative control `example.invalid` is refused by
   `GIT_ALLOW_PROTOCOL=file`; materialized checkout revisions match the four pins and
   `leanin-core/lakefile.lean` and `QuicDriver/Loop.lean` are present; the check executable runs
-  and reports passing groups.
+  all six registered groups (`H3T1`, `H3R1`, `H3S1`–`H3S4`) and reports passing groups.
 
 The shell contract `tests/contract-package.sh` carries the assertions; this file is the
 scenario register.

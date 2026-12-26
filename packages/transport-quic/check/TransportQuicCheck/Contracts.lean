@@ -1,5 +1,6 @@
 import TransportQuicCheck
 import TransportQuicCheck.Contracts.Baseline
+import TransportQuicCheck.Contracts.Extended
 
 /-!
 # Public-API behavior groups
@@ -12,7 +13,7 @@ namespace TransportQuicCheck
 namespace Contracts
 
 def groups : List CheckGroup :=
-  [ Baseline.connectGroup, Baseline.requestGroup ]
+  [ Baseline.connectGroup, Baseline.requestGroup ] ++ Extended.groups
 
 end Contracts
 end TransportQuicCheck
