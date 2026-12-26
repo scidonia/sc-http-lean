@@ -39,7 +39,7 @@ structure Field where
   name : ByteArray
   /-- The field value octets. -/
   value : ByteArray
-  deriving BEq
+  deriving Inhabited, BEq
 
 namespace Field
 

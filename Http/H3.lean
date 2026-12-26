@@ -19,14 +19,20 @@
     lowercase token-name and field-value validation, the connection-specific field refusals and
     the `te: trailers` rule, request, response and trailer pseudo-header validation, and the
     RFC 9114 §4.2.2 field-section size bound.
+  * `Http.H3.Qpack` is the RFC 9204 QPACK codec: the 99-entry static table, bounded Huffman and
+    prefixed-integer/string primitives, the dynamic table and Required Insert Count
+    arithmetic, the connection-level decoder with incremental encoder-stream instructions,
+    dynamic inserts and blocked field sections, the static-table/literal-only field-section
+    encoder, and typed errors mapped to the QPACK error codes.
 
   Nothing here opens a socket, reads a clock, or imports a runtime, a driver, or an effectful
   module: a consumer can carry these bytes over any transport it already owns. This module is
-  a codec, not a connection; it does not sequence streams, apply flow control, compress field
-  sections, or exchange frames.
+  a codec, not a connection; it does not sequence streams, apply flow control, or exchange
+  frames.
 -/
 import Http.H3.VarInt
 import Http.H3.Error
 import Http.H3.Settings
 import Http.H3.Frame
 import Http.H3.Field
+import Http.H3.Qpack
