@@ -2,13 +2,18 @@
 # shellcheck disable=SC2329
 # Contract: the documented client-side HTTP/3 surface, pins, check commands, honest limits,
 # pure-codec benchmark rows, and absence of premature route advertisement agree with the
-# repository's H3 sources and bench targets.
+# repository's H3 sources and bench targets. H3D2 additionally pins the client protocol
+# policy facts in the six protocol documents and the absence of hidden Alt-Svc/QUIC/UDP/H3
+# paths in the client policy sources.
 #
 # Actor: a reader of README.md, AGENTS.md, docs/PERFORMANCE.md, and docs/THIRD_PARTY.md,
-# and a developer running the pure H3 codec benchmarks.
-# Boundary: the four documents' bytes, the three bench/H3*.lean sources, the H3 contract
-# scenario text, and bench/lakefile.lean target declarations. No source is compiled and no
-# benchmark is run here; measured values are never asserted.
+# the three transport READMEs, and a developer running the pure H3 codec benchmarks and the
+# shape check.
+# Boundary: the documents' bytes, the three bench/H3*.lean sources, the client policy
+# sources (Http/Protocol.lean, Http/Client/, Http/Session/,
+# packages/transport-leanin/TransportLeanin/, packages/transport-std/TransportStd/), the H3
+# contract scenario text, and bench/lakefile.lean target declarations. No source is compiled
+# and no benchmark is run here; measured values are never asserted.
 # Outcome: the documents state the pure Http.H3 core and standalone TransportQuic adapter,
 # the leanin-quic pin c0e1c747cc8051aea057573b5f2c1610e278fc1a and inherited LeanIn v0.30.0 /
 # sc_tls v0.8.0 / sc-crypto-ffi v0.2.0 revisions, the core and package check commands, the
@@ -18,6 +23,14 @@
 # and the shape and reproduction commands. The documents and new H3 sources contain no
 # premature Http.Client/HTTP/3 or server-route claim, no independent-peer claim, no changed
 # Http.Protocol .http3 decision, and no local session/path identifiers or escape artifacts.
+# The six protocol documents state default `.negotiate` HTTP/2 eligibility with HTTP/1.1
+# fallback in one ALPN handshake, H3 explicit opt-in only, typed `.http3` refusal, no
+# Alt-Svc/UDP/QUIC probe while H3 is disabled, TransportQuic as the only explicit H3 route
+# over UDP/QUIC separate from the TCP/TLS H1/H2 routes, no silent fallback/upgrade, and the
+# pure policy helpers where documented. After stripping Lean block (including nested doc)
+# and line comments, the client policy source code contains no Alt-Svc, QUIC/QuicDriver/
+# TransportQuic, UDP/Net.Udp, or `"h3"` token; the H3D2 affirmative, negative, clean, and
+# comment-stripper preservation controls prove the detector and stripper on the same run.
 # Same-run positive and negative self-controls prove the presence detectors and absence
 # detectors before the repository files are inspected.
 # Run from the repository root.
@@ -27,8 +40,16 @@ fail=0
 docs=(README.md AGENTS.md docs/PERFORMANCE.md docs/THIRD_PARTY.md)
 h3_sources=(bench/H3FrameDecode.lean bench/H3QpackDecode.lean bench/H3QpackEncode.lean)
 h3_contract=bench/contracts/h3-client-contract.md
+policy_docs=(README.md AGENTS.md docs/PERFORMANCE.md packages/transport-leanin/README.md packages/transport-std/README.md packages/transport-quic/README.md)
 
 for file in "${docs[@]}" "${h3_sources[@]}" "$h3_contract" bench/lakefile.lean; do
+  if [ ! -f "$file" ]; then
+    printf 'FAIL files: %s does not exist\n' "$file" >&2
+    exit 1
+  fi
+done
+
+for file in "${policy_docs[@]}"; do
   if [ ! -f "$file" ]; then
     printf 'FAIL files: %s does not exist\n' "$file" >&2
     exit 1
@@ -376,5 +397,321 @@ done
 if [ "$bench_import_fail" -eq 0 ]; then
   printf 'PASS bench-deps: pure H3 bench sources import only the root http package and Bench\n'
 fi
+
+# --- H3D2: client protocol policy documentation and client-policy source absence ---
+strip_lean_comments() {
+  awk '
+  BEGIN { state = 0; depth = 0 }
+  {
+    line = $0
+    n = length(line)
+    out = ""
+    i = 1
+    while (i <= n) {
+      c = substr(line, i, 1)
+      c2 = (i < n) ? substr(line, i, 2) : ""
+      if (state == 0) {
+        if (c2 == "/-") {
+          state = 1
+          depth = 1
+          out = out " "
+          i += 2
+          continue
+        }
+        if (c2 == "--") {
+          state = 2
+          i += 2
+          continue
+        }
+        if (c == "\"") {
+          state = 3
+          out = out c
+          i += 1
+          continue
+        }
+        out = out c
+        i += 1
+        continue
+      }
+      if (state == 1) {
+        if (c2 == "/-") {
+          depth += 1
+          i += 2
+          continue
+        }
+        if (c2 == "-/") {
+          depth -= 1
+          i += 2
+          if (depth == 0) state = 0
+          continue
+        }
+        i += 1
+        continue
+      }
+      if (state == 2) {
+        i = n + 1
+        continue
+      }
+      if (state == 3) {
+        out = out c
+        if (c == "\\") {
+          if (i < n) {
+            out = out substr(line, i + 1, 1)
+            i += 2
+            continue
+          }
+          i += 1
+          continue
+        }
+        if (c == "\"") {
+          state = 0
+          i += 1
+          continue
+        }
+        i += 1
+        continue
+      }
+    }
+    if (state == 2) state = 0
+    print out
+  }' "$1"
+}
+
+detects_hidden_h3_path() {
+  local file="$1"
+  grep -qiE -- 'alt-svc|altsvc' "$file" ||
+    grep -qiE -- 'quic|quicdriver|transportquic' "$file" ||
+    grep -qiE -- '(^|[^A-Za-z0-9_])udp([^A-Za-z0-9_]|$)' "$file" ||
+    grep -qiE -- '"h3"' "$file" ||
+    grep -qE -- '(^|[^A-Za-z0-9_])(QuicDriver|Net\.Udp)([^A-Za-z0-9_]|$)' "$file"
+}
+
+# Same-run controls for the source-absence detector and comment stripper.
+cat >"$control_tmp/affirmative-alt-svc.lean" <<'EOF'
+def x := "alt-svc"
+EOF
+strip_lean_comments "$control_tmp/affirmative-alt-svc.lean" >"$control_tmp/affirmative-alt-svc.stripped"
+if detects_hidden_h3_path "$control_tmp/affirmative-alt-svc.stripped"; then
+  printf 'PASS self-control: source-absence detector flags code string Alt-Svc token\n'
+else
+  printf 'FAIL self-control: source-absence detector missed code Alt-Svc token\n' >&2
+  fail=1
+fi
+
+cat >"$control_tmp/affirmative-quic.lean" <<'EOF'
+import QuicDriver
+def y := "h3"
+def addr : Net.Udp := default
+EOF
+strip_lean_comments "$control_tmp/affirmative-quic.lean" >"$control_tmp/affirmative-quic.stripped"
+if detects_hidden_h3_path "$control_tmp/affirmative-quic.stripped"; then
+  printf 'PASS self-control: source-absence detector flags QuicDriver/Net.Udp identifiers and "h3" literal\n'
+else
+  printf 'FAIL self-control: source-absence detector missed QuicDriver/Net.Udp or "h3" code token\n' >&2
+  fail=1
+fi
+
+cat >"$control_tmp/negative-comments.lean" <<'EOF'
+/-! Alt-Svc QUIC UDP TransportQuic "h3" QuicDriver Net.Udp -/
+/- outer comment
+  /- nested alt-svc quic udp "h3" -/
+  still outer QuicDriver
+-/
+def clean := 1 -- line comment alt-svc quic udp "h3" QuicDriver Net.Udp
+EOF
+strip_lean_comments "$control_tmp/negative-comments.lean" >"$control_tmp/negative-comments.stripped"
+if ! detects_hidden_h3_path "$control_tmp/negative-comments.stripped"; then
+  printf 'PASS self-control: source-absence detector ignores block, nested/doc, and line comment tokens\n'
+else
+  printf 'FAIL self-control: source-absence detector flagged comment-only tokens\n' >&2
+  fail=1
+fi
+
+cat >"$control_tmp/clean-code.lean" <<'EOF'
+def protocol := "http/1.1"
+def negotiate := "h2"
+EOF
+strip_lean_comments "$control_tmp/clean-code.lean" >"$control_tmp/clean-code.stripped"
+if ! detects_hidden_h3_path "$control_tmp/clean-code.stripped"; then
+  printf 'PASS self-control: source-absence detector accepts clean client policy code\n'
+else
+  printf 'FAIL self-control: source-absence detector flagged clean code\n' >&2
+  fail=1
+fi
+
+cat >"$control_tmp/strip-mixed.lean" <<'EOF'
+/- block comment quic -/
+def keepToken := "alt-svc" -- trailing comment quic
+EOF
+strip_lean_comments "$control_tmp/strip-mixed.lean" >"$control_tmp/strip-mixed.stripped"
+if grep -qF -- 'def keepToken := "alt-svc"' "$control_tmp/strip-mixed.stripped" &&
+  ! grep -qiE -- 'quic' "$control_tmp/strip-mixed.stripped" &&
+  detects_hidden_h3_path "$control_tmp/strip-mixed.stripped"; then
+  printf 'PASS self-control: comment stripper removes comments and preserves code tokens\n'
+else
+  printf 'FAIL self-control: comment stripper corrupted code tokens or kept comment tokens\n' >&2
+  fail=1
+fi
+
+# Actual source-absence check over client policy sources.
+policy_source_roots=(Http/Client Http/Session packages/transport-leanin/TransportLeanin packages/transport-std/TransportStd)
+policy_sources=("Http/Protocol.lean")
+for root in "${policy_source_roots[@]}"; do
+  if [ ! -d "$root" ]; then
+    printf 'FAIL client-policy-source-absence: directory %s does not exist\n' "$root" >&2
+    fail=1
+    continue
+  fi
+  while IFS= read -r file; do
+    policy_sources+=("$file")
+  done < <(find "$root" -type f -name '*.lean' | sort)
+done
+
+source_absence_fail=0
+source_checked=0
+for source in "${policy_sources[@]}"; do
+  if [ ! -f "$source" ]; then
+    printf 'FAIL client-policy-source-absence: %s does not exist\n' "$source" >&2
+    source_absence_fail=1
+    fail=1
+    continue
+  fi
+  source_checked=$((source_checked + 1))
+  stripped="$control_tmp/stripped-$source_checked.lean"
+  strip_lean_comments "$source" >"$stripped"
+  if detects_hidden_h3_path "$stripped"; then
+    printf 'FAIL client-policy-source-absence: %s code contains a hidden Alt-Svc/QUIC/UDP/H3 token\n' "$source" >&2
+    grep -niE -- 'alt-svc|altsvc|quic|transportquic|(^|[^A-Za-z0-9_])udp([^A-Za-z0-9_]|$)|"h3"|QuicDriver|Net\.Udp' "$stripped" | head -5 >&2
+    source_absence_fail=1
+    fail=1
+  fi
+done
+if [ "$source_absence_fail" -eq 0 ]; then
+  printf 'PASS client-policy-source-absence: %d client policy sources contain no Alt-Svc/QUIC/UDP/H3 token after comment stripping\n' "$source_checked"
+fi
+
+# Required documented client protocol policy facts.
+check_literals readme-protocol-policy-facts README.md \
+  'TransportQuic' \
+  '["h2", "http/1.1"]' \
+  '["http/1.1"]' \
+  'Http.Protocol.Preference.isAutomatic' \
+  'Http.Protocol.Preference.requestsHttp3' \
+  'Http.Protocol.automaticAlpn' \
+  'Http.Client.DestinationConfig.requestsHttp3'
+
+check_regexes readme-protocol-policy README.md \
+  'where HTTP/2 over TLS is carried.{0,80}offers.{0,20}\["h2", "http/1\.1"\].{0,60}HTTP/2 with HTTP/1\.1 fallback in one ALPN handshake.{0,160}(route or capability set|capability set).{0,80}\["http/1\.1"\]' \
+  '\.negotiate.{0,80}excludes HTTP/3' \
+  'never (offers|selects)[^.]{0,80}(HTTP/3|h3)' \
+  'explicit opt-in (client-side )?HTTP/3' \
+  'only explicit opt-in HTTP/3' \
+  'typed.{0,60}\.http3.{0,60}refus' \
+  'Alt-Svc.{0,120}UDP/QUIC.{0,120}while HTTP/3 is disabled' \
+  'TCP/TLS HTTP/1\.1 and HTTP/2 routes.{0,300}UDP/QUIC' \
+  'silent fallback from HTTP/3 to HTTP/2.{0,120}(silent )?upgrade from HTTP/2 to HTTP/3' \
+  'ALPN.{0,10}h3'
+
+check_literals agents-protocol-policy-facts AGENTS.md \
+  'TransportQuic' \
+  '["h2", "http/1.1"]' \
+  '["http/1.1"]' \
+  'Http.Protocol.Preference.isAutomatic' \
+  'Http.Protocol.Preference.requestsHttp3' \
+  'Http.Protocol.automaticAlpn' \
+  'Http.Client.DestinationConfig.requestsHttp3'
+
+check_regexes agents-protocol-policy AGENTS.md \
+  'where HTTP/2 over TLS is carried.{0,80}offers.{0,20}\["h2", "http/1\.1"\].{0,60}HTTP/2 with HTTP/1\.1 fallback in one ALPN handshake.{0,160}(route or capability set|capability set).{0,80}\["http/1\.1"\]' \
+  '\.negotiate.{0,80}excludes HTTP/3' \
+  'never (offers|selects)[^.]{0,80}(HTTP/3|h3)' \
+  'explicit opt-in (client-side )?HTTP/3' \
+  'only explicit opt-in HTTP/3' \
+  'typed.{0,60}\.http3.{0,60}refus' \
+  'Alt-Svc.{0,120}UDP/QUIC.{0,120}while HTTP/3 is disabled' \
+  'TCP/TLS HTTP/1\.1 and HTTP/2 routes.{0,300}UDP/QUIC' \
+  'silent fallback from HTTP/3 to HTTP/2.{0,120}(silent )?upgrade from HTTP/2 to HTTP/3' \
+  'ALPN.{0,10}h3'
+
+check_literals performance-protocol-policy-facts docs/PERFORMANCE.md \
+  'TransportQuic' \
+  '["h2", "http/1.1"]'
+
+check_regexes performance-protocol-policy docs/PERFORMANCE.md \
+  'where HTTP/2 over TLS is carried.{0,80}offers.{0,20}\["h2", "http/1\.1"\].{0,60}HTTP/2 with HTTP/1\.1 fallback in one ALPN handshake.{0,160}(route or capability set|capability set).{0,80}\["http/1\.1"\]' \
+  '\.negotiate.{0,80}excludes HTTP/3' \
+  'never (offers|selects)[^.]{0,80}(HTTP/3|h3)' \
+  'explicit opt-in (client-side )?HTTP/3' \
+  'typed.{0,60}\.http3.{0,60}refus' \
+  'Alt-Svc.{0,120}UDP/QUIC.{0,120}while HTTP/3 is disabled' \
+  'TCP/TLS HTTP/1\.1 and HTTP/2 routes.{0,300}UDP/QUIC' \
+  'silent fallback from HTTP/3 to HTTP/2.{0,120}(silent )?upgrade from HTTP/2 to HTTP/3' \
+  'ALPN.{0,10}h3'
+
+check_literals leanin-protocol-policy-facts packages/transport-leanin/README.md \
+  'TransportQuic' \
+  '["h2", "http/1.1"]' \
+  '["http/1.1"]' \
+  'Http.Protocol.Preference.isAutomatic' \
+  'Http.Protocol.Preference.requestsHttp3' \
+  'Http.Protocol.automaticAlpn' \
+  'Http.Client.DestinationConfig.requestsHttp3'
+
+check_regexes leanin-protocol-policy packages/transport-leanin/README.md \
+  'where HTTP/2 over TLS is carried.{0,80}offers.{0,20}\["h2", "http/1\.1"\].{0,60}HTTP/2 with HTTP/1\.1 fallback in one ALPN handshake.{0,160}(route or capability set|capability set).{0,80}\["http/1\.1"\]' \
+  '\.negotiate.{0,80}excludes HTTP/3' \
+  'never (offers|selects)[^.]{0,80}(HTTP/3|h3)' \
+  'explicit opt-in (client-side )?HTTP/3' \
+  'typed.{0,60}\.http3.{0,60}refus' \
+  'Alt-Svc.{0,120}UDP/QUIC.{0,120}while HTTP/3 is disabled' \
+  'separate standalone.{0,80}explicit opt-in HTTP/3 client over UDP/QUIC' \
+  'silent fallback from HTTP/3 to HTTP/2.{0,120}(silent )?upgrade from HTTP/2 to HTTP/3' \
+  'ALPN.{0,10}h3'
+
+check_literals std-protocol-policy-facts packages/transport-std/README.md \
+  'TransportQuic' \
+  '["h2", "http/1.1"]' \
+  '["http/1.1"]' \
+  'Http.Protocol.Preference.isAutomatic' \
+  'Http.Protocol.Preference.requestsHttp3' \
+  'Http.Protocol.automaticAlpn' \
+  'Http.Client.DestinationConfig.requestsHttp3'
+
+check_regexes std-protocol-policy packages/transport-std/README.md \
+  'where HTTP/2 over TLS is carried.{0,80}offers.{0,20}\["h2", "http/1\.1"\].{0,60}HTTP/2 with HTTP/1\.1 fallback in one ALPN handshake.{0,160}(route or capability set|capability set).{0,80}\["http/1\.1"\]' \
+  '\.negotiate.{0,80}excludes HTTP/3' \
+  'never (offers|selects)[^.]{0,80}(HTTP/3|h3)' \
+  'explicit opt-in (client-side )?HTTP/3' \
+  'typed.{0,60}\.http3.{0,60}refus' \
+  'Alt-Svc.{0,120}UDP/QUIC.{0,120}while HTTP/3 is disabled' \
+  'TransportStd.{0,120}no HTTP/3 route' \
+  'one-shot.{0,120}TransportStd\.Negotiation\.open.{0,120}TransportStd\.exchange.{0,200}where HTTP/2 over TLS is carried' \
+  'TransportStd\.Client.{0,80}HTTP/1\.1-only capabilities.{0,200}\.negotiate.{0,80}plans HTTP/1\.1.{0,80}\["http/1\.1"\]' \
+  'cleartext plans HTTP/1\.1 with no ALPN' \
+  'explicit .{0,4}\.http2.{0,10}\.http3.{0,80}refused typed before any socket' \
+  'openExchange.{0,80}connect.{0,120}reused carrier.{0,120}accept only .{0,10}http/1\.1.{0,80}refuse .{0,10}h2.{0,40}Error\.alpnMismatch' \
+  'separate.{0,40}TransportQuic.{0,200}UDP/QUIC' \
+  'silent fallback from HTTP/3 to HTTP/2.{0,120}(silent )?upgrade from HTTP/2 to HTTP/3' \
+  'ALPN.{0,10}h3'
+
+check_literals quic-protocol-policy-facts packages/transport-quic/README.md \
+  'TransportQuic' \
+  '["h2", "http/1.1"]' \
+  '["http/1.1"]' \
+  'TlsConfig.alpnProtocols' \
+  '#["h3"]' \
+  'Error.alpnRefused'
+
+check_regexes quic-protocol-policy packages/transport-quic/README.md \
+  'where HTTP/2 over TLS is carried.{0,80}offers.{0,20}\["h2", "http/1\.1"\].{0,60}HTTP/2 with HTTP/1\.1 fallback in one ALPN handshake.{0,160}(route or capability set|capability set).{0,80}\["http/1\.1"\]' \
+  '\.negotiate.{0,80}excludes HTTP/3' \
+  'never (offers|selects)[^.]{0,80}(HTTP/3|h3)' \
+  'explicit opt-in (client-side )?HTTP/3' \
+  'only explicit opt-in HTTP/3' \
+  'typed.{0,60}\.http3.{0,60}refus' \
+  'Alt-Svc.{0,120}UDP/QUIC.{0,120}while HTTP/3 is disabled' \
+  'TCP/TLS HTTP/1\.1 and HTTP/2 routes.{0,200}UDP/QUIC' \
+  'silent fallback from HTTP/3 to HTTP/2.{0,120}(silent )?upgrade from HTTP/2 to HTTP/3' \
+  'ALPN.{0,10}h3'
 
 exit "$fail"

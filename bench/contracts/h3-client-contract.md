@@ -1,4 +1,4 @@
-# HTTP/3 client documentation and benchmark shape contract (H3D1, H3B1)
+# HTTP/3 client documentation and benchmark shape contract (H3D1, H3D2, H3B1)
 
 Scenario headings are the shape-contract register; the shell assertions live in
 `bench/contracts/h3-client-shape.sh`. Behavior contracts for the pure codec, connection
@@ -35,6 +35,41 @@ premature route advertisement only.
   session/path identifiers and no escape artifacts. The shape script proves its literal,
   regex, heading, and absence detectors with same-run affirmative and negative controls
   before inspecting these files.
+
+### H3D2 - documented client protocol policy and source absence for hidden H3 paths
+
+- **Actor:** a reader of `README.md`, `AGENTS.md`, `docs/PERFORMANCE.md`,
+  `packages/transport-leanin/README.md`, `packages/transport-std/README.md`, and
+  `packages/transport-quic/README.md`, and a developer running the shape check.
+- **Boundary:** the bytes of those six documents, `bench/contracts/h3-client-contract.md`,
+  the source bytes of `Http/Protocol.lean`, `Http/Client/`, `Http/Session/`,
+  `packages/transport-leanin/TransportLeanin/`, `packages/transport-std/TransportStd/`,
+  and `bench/contracts/h3-client-shape.sh`. No source is compiled and no runtime behavior
+  is asserted directly; the shape script proves its presence and source-absence detectors
+  with same-run controls.
+- **Outcome:** the documents state that default `.negotiate` excludes HTTP/3 and, where
+  HTTP/2 over TLS is carried, offers `["h2", "http/1.1"]` (HTTP/2 with HTTP/1.1 fallback in
+  one ALPN handshake), while a route or capability set carrying only HTTP/1.1 offers
+  `["http/1.1"]` and cleartext keeps the existing choice; HTTP/3 is explicit opt-in only
+  and automatic negotiation never offers or selects it; the typed `.reserved .http3`
+  refusal is preserved; `TransportStd` scopes the adaptive offer to the one-shot
+  `TransportStd.Negotiation.open`/`TransportStd.exchange` route over `https` where HTTP/2
+  over TLS is carried, while `TransportStd.Client` has HTTP/1.1-only capabilities and
+  plans HTTP/1.1 with ALPN `["http/1.1"]` (cleartext no ALPN) and refuses explicit
+  `.http2`/`.http3` typed, and `openExchange`/`connect`/reused carriers accept only
+  `http/1.1` or no ALPN and refuse `h2` as `Error.alpnMismatch`; opening no Alt-Svc
+  discovery, UDP, or QUIC probe or connection while HTTP/3 is disabled; `TransportQuic`
+  is the only explicit HTTP/3 client route, separate from the TCP/TLS HTTP/1.1 and HTTP/2
+  `TransportLeanin`/`TransportStd` routes and carried over UDP/QUIC with ALPN `h3` as the
+  default (`TlsConfig.alpnProtocols` defaults to `#["h3"]`); and there is no silent
+  HTTP/3 to HTTP/2 fallback or HTTP/2 to HTTP/3 upgrade. They name the pure policy helpers
+  `Http.Protocol.Preference.isAutomatic`, `Http.Protocol.Preference.requestsHttp3`,
+  `Http.Protocol.automaticAlpn`, and `Http.Client.DestinationConfig.requestsHttp3` where
+  documented. The shape script strips Lean block comments (including nested doc comments)
+  and line comments from the client policy sources and proves the resulting code contains
+  no Alt-Svc, QUIC/`QuicDriver`/`TransportQuic`, UDP/`Net.Udp`, or `"h3"` token, with
+  same-run affirmative, negative, clean, and comment-stripper code-preservation controls.
+  Existing H3D1 and H3B1 facts and guards stay green.
 
 ### H3B1 - pure H3 codec benchmark rows with construction, limits, and cadence
 

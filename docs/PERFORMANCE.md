@@ -9821,6 +9821,20 @@ adapters, LeanIn pin, or benchmark driver changes.
 This current-prose section records the approved scope rulings, issue dispositions, and open
 follow-ups for the `v0.27.0` release; historical sections and rows remain preserved as recorded.
 
+- **Client protocol policy.** Default `.negotiate` excludes HTTP/3: where HTTP/2 over TLS is
+  carried it offers `["h2", "http/1.1"]` (HTTP/2 with HTTP/1.1 fallback in one ALPN handshake), a
+  route or capability set carrying only HTTP/1.1 offers `["http/1.1"]`, and cleartext keeps the
+  existing h2c prior-knowledge/HTTP/1.1 choice. It never offers, selects, or upgrades to HTTP/3,
+  opens no Alt-Svc discovery, and opens no UDP/QUIC probe or connection while HTTP/3 is disabled.
+  `Http.Protocol.decide .http3` and its `TransportLeanin`/`TransportStd` wrappers keep the typed
+  `.reserved .http3` refusal before any socket, pool, or carrier work; explicit `.http2`/`.http1`
+  pin their transport; there is no silent fallback from HTTP/3 to HTTP/2 after choosing HTTP/3
+  and no silent upgrade from HTTP/2 to HTTP/3. `TransportLeanin.Client`/`Standalone`/`OriginPool`
+  and `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes, while `TransportQuic`
+  (`packages/transport-quic`) is the standalone explicit opt-in HTTP/3 client over UDP/QUIC with
+  ALPN `h3`, still not wired into `Http.Client` or `Http.Protocol` until unified integration.
+  This policy records no benchmark rows or measured values.
+
 - **Strict lock-free scope ruling approved (2026-12-23).** The owner-lane eager/ready fast path is
   lock-free: attested eager/fixed response sources, already-buffered or parse-pending bodyless
   requests, and ready owner-lane send/receive carry no per-request route/runtime mutex, condvar,
@@ -9831,6 +9845,7 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   `pinnedTaken` `2/req`, downstream inline `Task.Cancel.new` `2` `Std.Mutex` allocs/req), with
   adverse rows disclosed. No blanket strict sequential lock-free, zero-allocation, or speedup
   claim is made.
+
 - **Mailbox route adoption deferred.** Mailbox route adoption and speedups remain deferred
   (#298 option 2+1 / scope ruling, #302, #316); the existing merged E1/H2R mailbox behavior and
   rows are preserved and not claimed lock-free or faster. The dispatch mailbox selection keeps
@@ -9838,12 +9853,14 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   LeanIn `v0.34.0` carries the bounded owner-wake fast path for `StreamJob`/`Mpsc` and bounded
   client and internal fast paths, while `StreamMailbox` list bookkeeping and broader #302 asks
   remain deferred.
+
 - **Matched-thread comparisons only.** Matched-thread rows are the only accepted Node and hyper
   comparison; unmatched-thread rows (including single-process `node-h1` rows) are
   diagnostic-only and are never headline or acceptance evidence. The v0.27.0 matched-thread
   reference record is recorded under **Recorded v0.27.0 matched-thread reference instance
   (LeanIn v0.34.0)**, and matched-thread rows there are the only accepted Node and hyper
   comparison.
+
 - **Issue disposition recommendations.** `#142`/`#143` are recommended to close once final
   acceptance holds and the matched-thread reference rows recorded under **Recorded v0.27.0
   matched-thread reference instance (LeanIn v0.34.0)** are in place, with `#319` tracked as the
@@ -9857,6 +9874,7 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   bodyful deterministic finite 502 refusal with a bodyless control, while H2 downstream
   request-body streaming/duplex remains a public-primitive composition gap for a follow-up.
   Mailbox adoption remains deferred as above.
+
 - **Pins.** LeanIn `v0.34.1` at commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099` is the current
   pin and `sc_tls` `v0.9.0` at commit `d6496a88f9a08288b9fb418a40144095175deb86` is unchanged.
   LeanIn `v0.34.1` carries upstream #325 `Pinned.spawn` first-step owner-lane placement with the

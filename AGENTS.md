@@ -187,13 +187,23 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `Action`, `step`, `failAll`). The module family imports no `LeanIn`, `Std.Async`, `IO`
   surface, `QuicDriver` or `Quic` module, and `import Http.H3` stays effect-free. There is no
   `Http.Client` integration and no `Http.Protocol` integration: `Http.Protocol.decide .http3`
-  keeps its typed `.http3` refusal.
+  keeps its typed `.http3` refusal. `TransportQuic` is the standalone explicit opt-in HTTP/3
+  client over UDP/QUIC with ALPN `h3`; the default `.negotiate` preference never offers, selects,
+  or probes HTTP/3, opens no Alt-Svc discovery or UDP/QUIC probe or connection while HTTP/3 is
+  disabled, and performs no silent fallback from HTTP/3 to HTTP/2 or upgrade from HTTP/2 to
+  HTTP/3. Until unified integration, `TransportLeanin.Client`/`Standalone`/`OriginPool` and
+  `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes.
 
   The standalone adapter `packages/transport-quic` exposes `TransportQuic` (`Client`,
   `RequestHandle`, `TlsConfig`, `Limits`, `ClientConfig`, `RequestOptions`, `ResponseHead`,
   `ResponseEvent`, `Observation`, typed `Error`) over leanin-quic's `QuicDriver` at
   `c0e1c747cc8051aea057573b5f2c1610e278fc1a`; it is not part of `Http.Client` and no
-  server-side HTTP/3 route is shipped. It drives the pure engine from the connection owner lane,
+  server-side HTTP/3 route is shipped. It is the only explicit opt-in HTTP/3 client route: a caller
+  selects it by configuring the standalone adapter over UDP/QUIC with ALPN `h3`
+  (`TlsConfig.alpnProtocols` defaults to `#["h3"]`), and an ALPN offer that omits `h3` is refused
+  locally as `Error.alpnRefused`. The default `.negotiate` preference never selects or probes
+  HTTP/3 or opens a UDP/QUIC connection while HTTP/3 is disabled, and there is no silent fallback
+  from HTTP/3 to HTTP/2 or upgrade from HTTP/2 to HTTP/3. It drives the pure engine from the connection owner lane,
   owns ALPN `h3`, typed TLS/certificate/ALPN refusals, client control and QPACK unidirectional
   streams, concurrent bidirectional request streams, incremental request/response bodies,
   bounded buffering/backpressure, per-request cancel/deadline with reset/STOP_SENDING,
@@ -215,7 +225,15 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   protocol preference, connection-level TLS/mTLS/verification settings (`Http.Client.TlsConfig`
   carries `verification`, optional `clientIdentity`, optional `serverName : Option String := none`
   and `postHandshakeAuth`), retry, redirect and body limits, and derives its plan through
-  `Http.Protocol.decide`. `RequestBuilder` keeps whole-body
+  `Http.Protocol.decide`. The pure policy helpers
+  `Http.Protocol.Preference.isAutomatic`, `Http.Protocol.Preference.requestsHttp3`,
+  `Http.Protocol.automaticAlpn`, and `Http.Client.DestinationConfig.requestsHttp3` classify the
+  preference and the single automatic ALPN offer without adding a stored configuration field;
+  default `.negotiate` excludes HTTP/3 and, where HTTP/2 over TLS is carried, offers
+  `["h2", "http/1.1"]` (HTTP/2 with HTTP/1.1 fallback in one ALPN handshake), while a route or
+  capability set carrying only HTTP/1.1 offers `["http/1.1"]`; it opens no Alt-Svc discovery or
+  UDP/QUIC probe or connection while HTTP/3 is disabled, while explicit `.http3` keeps the typed
+  `.reserved .http3` refusal and no silent fallback or upgrade exists. `RequestBuilder` keeps whole-body
   bytes and a body source mutually exclusive by construction and `fromRequest` refuses a
   conflicting `Request` with the `Request.bodyConflict?` detail. `HeaderPolicy.merge` lets request
   fields override defaults ASCII-case-insensitively in deterministic lowercased-name order, and
@@ -502,8 +520,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `.transport (.tlsFailed .setup)` before any socket or resolver lookup, and a zero `recvChunkSize`
   on `Standalone` construction as `.error (.transport .invalidRecvChunkSize)` and on first use for
   the lazy `Client`; there is no silent HTTP/1.1 fallback or second connection attempt. HTTPS
-  `.negotiate` performs one verified TLS handshake offering ALPN `["h2", "http/1.1"]` on the
-  first request (no probe connection or second handshake): `h2` selects one HTTP/2 connection
+  `.negotiate` performs one verified TLS handshake offering ALPN `["h2", "http/1.1"]` (never
+  `h3`) on the first request (no probe connection or second handshake): `h2` selects one HTTP/2 connection
   actor adopting that already-handshaked connection, and `http/1.1` or no ALPN seeds the bounded
   HTTP/1.1 TLS pool with that connection (later pool connections offer ALPN `["http/1.1"]`
   only). The selection is cached per `(worker, origin, PoolKey)` with single-flight first
@@ -532,7 +550,13 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `TransportLeanin.Config`. `Negotiation.capabilities` reports `h2OverTls := true`, `plan` on
   `https` selects `http2`/`tls` with ALPN `["h2"]` for explicit `.http2` and with ALPN
   `["h2", "http/1.1"]` plus `fallback := some .http1` for `.negotiate`, `planHttp1` still
-  refuses explicit `.http2` on `https`, and `prepare` follows `plan`.
+  refuses explicit `.http2` on `https`, and `prepare` follows `plan`. The policy offer never
+  contains `h3`: adaptive `.negotiate` opens no Alt-Svc discovery or UDP/QUIC probe or connection
+  while HTTP/3 is disabled, explicit `.http3` returns the typed `.reserved .http3` refusal before
+  any socket, pool, or carrier work, and there is no silent fallback from HTTP/3 to HTTP/2 or
+  upgrade from HTTP/2 to HTTP/3. `TransportLeanin.Client`/`Standalone`/`OriginPool` and
+  `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes; `TransportQuic` is the standalone
+  explicit opt-in HTTP/3 client over UDP/QUIC with ALPN `h3` until unified integration.
 
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
@@ -2450,6 +2474,26 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build TransportStd && cd ../../tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+  ```
+
+- `transport-std` pure client protocol policy contract. The contract
+  `packages/transport-std/check/ProtocolPolicyContract.lean` has no `lake_exe` target and is a
+  pure contract over `Http.Protocol` and `Http.Client` policy values: it opens no socket, reads
+  no clock, starts no peer, and imports no runtime. It prints one `PASS PP<n>` or
+  `FAIL PP<n>: ...` line per row for PP1-PP6 and exits nonzero on mismatch: PP1 classifies
+  `Http.Protocol.Preference.isAutomatic` and `Http.Protocol.Preference.requestsHttp3` over all
+  four preferences; PP2 checks `Http.Protocol.automaticAlpn` (`["h2", "http/1.1"]` with HTTP/2
+  over TLS, `["http/1.1"]` for HTTP/1.1 only, `#[]` otherwise) never contains `"h3"` over all
+  capability combinations; PP3 checks `.negotiate` plans select only HTTP/1.1 or HTTP/2 with the
+  automatic ALPN offer and no `.http3` selection or fallback; PP4 checks explicit `.http3`
+  returns `.error (.reserved .http3)` with a paired `.http1` control; PP5 checks
+  `Http.Client.DestinationConfig.requestsHttp3` is false for `.negotiate`/`.http1`/`.http2` and
+  true only for `.http3`, with `protocolPlan` h3-free for accepted preferences and
+  `.reserved .http3` for explicit `.http3`; PP6 checks no plan
+  silently selects `.http3`, upgrades to it, or gives `.http2` a fallback. Its command is:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'lake build && lake env lean --run packages/transport-std/check/ProtocolPolicyContract.lean'
   ```
 
 - `transport-std` standalone client contract. The standalone contract
