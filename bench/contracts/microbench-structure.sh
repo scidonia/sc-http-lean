@@ -68,7 +68,10 @@ for spec in \
   "bench-h1-head-parse parseRequestHead" \
   "bench-h2-frame-decode decodeHeader decode" \
   "bench-hpack-encode encodeHeaderList encodeHeadersDynamic" \
-  "bench-hpack-decode decodeHeaders"; do
+  "bench-hpack-decode decodeHeaders" \
+  "bench-h3-frame-decode decodeHeader decode" \
+  "bench-h3-qpack-decode decodeFieldSection decodeDynamicInsert" \
+  "bench-h3-qpack-encode encodeFieldSection"; do
   # shellcheck disable=SC2086
   set -- $spec
   exe="$1"

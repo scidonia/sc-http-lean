@@ -7,7 +7,7 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twenty-five benchmark contract commands (including the h1
+# Outcome: each of the twenty-six benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the WebSocket client
 # shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
@@ -16,8 +16,8 @@
 # overhead shape command, the client facade performance investigation shape
 # command, the client scaling and cluster anchors shape command, the client
 # fast-path paired harness shape command, the route-matrix shape command, the
-# streaming proxy fixture shape command, and
-# the inventory shape command)
+# streaming proxy fixture shape command, the H3 client documentation and benchmark
+# shape command, and the inventory shape command)
 # appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
@@ -458,6 +458,7 @@ for cmd in \
   bench/contracts/client-fastpath-shape.sh \
   bench/contracts/route-matrix-shape.sh \
   'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' \
+  bench/contracts/h3-client-shape.sh \
   bench/contracts/agents-inventory.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
@@ -590,8 +591,14 @@ if [ "${client_scaling_block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: client-scaling-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${client_scaling_block_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+h3_shape_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh' || true)"
+if [ "${h3_shape_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h3-client-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h3_shape_block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twenty-five bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-six bench contract commands listed exactly once\n'
 fi
 
 route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"

@@ -178,6 +178,34 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and the multiplexer's reading, serialized writing, task topology and per-stream completion
   cells. `import Http.H2` stays effect-free.
 
+- The HTTP/3 pure core is `Http/H3.lean` with `Http/H3/{VarInt,Error,Settings,Frame,Field,Qpack,Request,Connection}.lean`
+  and the pure QPACK modules under `Http/H3/Qpack/`. It holds RFC 9114 variable-length integers,
+  error codes, SETTINGS, frames and field/message validation; RFC 9204 QPACK's static table,
+  bounded Huffman wrapper, dynamic table, static-table/literal-only field-section encoder, and
+  decoder with encoder-stream dynamic inserts, blocked streams and decoder-stream instructions;
+  request/response values; and the deterministic client connection engine (`State`, `Event`,
+  `Action`, `step`, `failAll`). The module family imports no `LeanIn`, `Std.Async`, `IO`
+  surface, `QuicDriver` or `Quic` module, and `import Http.H3` stays effect-free. There is no
+  `Http.Client` integration and no `Http.Protocol` integration: `Http.Protocol.decide .http3`
+  keeps its typed `.http3` refusal.
+
+  The standalone adapter `packages/transport-quic` exposes `TransportQuic` (`Client`,
+  `RequestHandle`, `TlsConfig`, `Limits`, `ClientConfig`, `RequestOptions`, `ResponseHead`,
+  `ResponseEvent`, `Observation`, typed `Error`) over leanin-quic's `QuicDriver` at
+  `c0e1c747cc8051aea057573b5f2c1610e278fc1a`; it is not part of `Http.Client` and no
+  server-side HTTP/3 route is shipped. It drives the pure engine from the connection owner lane,
+  owns ALPN `h3`, typed TLS/certificate/ALPN refusals, client control and QPACK unidirectional
+  streams, concurrent bidirectional request streams, incremental request/response bodies,
+  bounded buffering/backpressure, per-request cancel/deadline with reset/STOP_SENDING,
+  GOAWAY/close/idle mapping, and an owner-lane `wrongLane` refusal. No independent HTTP/3 peer
+  is available in the dev shell; the QPACK encoder is static-table/literal-only and emits no
+  dynamic inserts; `Request.ofHttp` refuses `Http.Request.bodySource` with
+  `Error.unsupportedRequest` (whole bodies or explicit `RequestHandle.sendBody` are supported);
+  0-RTT, session resumption, server push, extended CONNECT, WebTransport/DATAGRAM, connection
+  migration, h3-29 and Retry generation are out of scope. An ALPN mismatch hangs upstream under
+  `QuicDriver`'s DRV8 handshake behavior; the adapter refuses an offer that omits `h3` locally as
+  `Error.alpnRefused` and does not drive a mismatched peer to a hang.
+
 - The pure client core is `Http/Client.lean` with `Http/Client/Config.lean`,
   `Http/Client/Request.lean`, `Http/Client/HeaderPolicy.lean`, `Http/Client/Profile.lean` and
   `Http/Client/Signer.lean`.
@@ -1475,6 +1503,56 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
+  ```
+
+- Pure HTTP/3 core contracts (`tests/h3/`). Each check is ordinary non-`module` Lean, drives
+  public `Http.H3` entries over in-memory values only (no socket, clock, peer or public
+  network), prints one `PASS`/`FAIL` line per assertion, and exits nonzero on a mismatch:
+
+  - `H3F1` frame/settings/varint/field codec: `tests/h3/FrameContract.lean`
+  - `H3P1` import closure, declaration purity and reserved `.http3` preference:
+    `tests/h3/ImportClosureCheck.lean`
+  - `H3Q1` QPACK static/literal codec: `tests/h3/QpackContract.lean`
+  - `H3Q2` QPACK dynamic inserts, blocked streams and decoder-stream instructions:
+    `tests/h3/QpackDynamicContract.lean`
+  - `H3N1`/`H3N2` pure connection engine, cancellation, deadline and GOAWAY:
+    `tests/h3/ConnectionContract.lean`
+
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/h3/FrameContract.lean
+  nix develop "path:$PWD" -c lake env lean --run tests/h3/ImportClosureCheck.lean
+  nix develop "path:$PWD" -c lake env lean --run tests/h3/QpackContract.lean
+  nix develop "path:$PWD" -c lake env lean --run tests/h3/QpackDynamicContract.lean
+  nix develop "path:$PWD" -c lake env lean --run tests/h3/ConnectionContract.lean
+  ```
+
+- `transport-quic` offline provisioning and loopback client contracts. The standalone package
+  `packages/transport-quic` pins `leanin-quic` at
+  `c0e1c747cc8051aea057573b5f2c1610e278fc1a` (package subdirectory `packages/quic-driver`) and
+  declares a direct top-level `leanin` `v0.30.0`
+  (`6d07ef3f43296b257f7798846d05a051069c976c`) workaround so the inherited `leanin-core` path
+  entry resolves inside the materialized checkout without editing upstream; its inherited pins
+  are `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) and `sc-crypto-ffi`
+  `v0.2.0` (`8541e02454cc9202f4bc681607d2ef726efc6662`). `H3PKG1` is the offline provisioning
+  contract: a fresh temporary copy excluding `.git` and `.lake` builds offline from the four
+  tracked fixture bundles under `packages/transport-quic/tests/fixtures/` using bare
+  repositories, `url.file://` git URL rewrites, `GIT_ALLOW_PROTOCOL=file`, and no `lake update`;
+  it verifies the honest pins, materialized revisions and unchanged manifest. `H3T1`, `H3R1`
+  and `H3S1`-`H3S4` run through the package check executable against a check-owned minimal
+  HTTP/3 server peer over `QuicDriver.Server` on loopback UDP with runtime-generated OpenSSL
+  credentials (test-only, never exported from `TransportQuic`) and deterministic gates/harness
+  clock: loopback ALPN `h3`, CA/mTLS and typed ALPN/certificate/config refusals; basic
+  request/response with whole and incremental bodies, trailers and `Http.Request` mapping;
+  concurrent streams with server dynamic QPACK inserts and blocked field sections; per-stream
+  cancel/deadline/reset/STOP_SENDING; bounded backpressure and constrained upload; GOAWAY,
+  close/drain, idle timeout and connection close. No independent HTTP/3 peer is available in the
+  dev shell; an ALPN mismatch hangs upstream under `QuicDriver` DRV8 and the adapter refuses an
+  offer omitting `h3` locally.
+
+  ```bash
+  nix develop "path:$PWD" -c bash packages/transport-quic/tests/contract-package.sh
+  nix develop "path:$PWD" -c bash packages/transport-quic/tests/check.sh
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-quic && lake exe transport-quic-check --group H3T1'
   ```
 
 - Server request heads and response heads in the shared core (the LeanIn adapter's route checks
@@ -3614,8 +3692,9 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   bash bench/contracts/devshell-toolchains.sh
   ```
 
-- Microbench structure: asserts the four microbench executables build natively and print
-  per-arm per-pass ns/op with arms alternating A B A B:
+- Microbench structure: asserts the seven microbench executables (including the three HTTP/3
+  pure-codec executables) build natively and print per-arm per-pass ns/op with arms alternating
+  A B A B:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
@@ -4258,6 +4337,15 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```
 
+- H3 client documentation and benchmark shape: asserts the documented `Http.H3` core and
+  `TransportQuic` surface, exact `leanin-quic` and inherited pins, core/package check commands,
+  honest limits, and pure-codec benchmark rows, with same-run positive and negative controls
+  and guards against premature route, peer, or protocol advertisement and local identifiers:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
+  ```
+
 - Inventory shape: asserts `AGENTS.md`'s benchmark check inventory lists every benchmark
   contract command exactly once (with selected commands in the appended advisory block), keeps
   the advisory statement, `docs/PERFORMANCE.md` pointer, and route/check facts, and guards
@@ -4305,14 +4393,31 @@ package appears in the ordinary build graph.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-  `v0.8.0` adds record-free TLS 1.3 `Tls.Handshake` for future QUIC/h3 work, which this
-  repository does not adopt; `Tls.Session` behavior is unchanged, and the bridge requires
+  `v0.8.0` adds record-free TLS 1.3 `Tls.Handshake`; the direct packages stay on `v0.9.0` and do
+  not adopt it, while `packages/transport-quic` inherits `sc_tls` `v0.8.0` through leanin-quic
+  for its QUIC/TLS 1.3 handshake. `Tls.Session` behavior is unchanged, and the bridge requires
   OpenSSL >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
   `v0.9.0` adds `Tls.Server` (`Tls.Server.Context`, `Tls.Server.Session`, `Tls.Server.AlpnPolicy`
   and the typed `Tls.Server.Error` constructors): the server-side TLS 1.3 context and
   per-connection record session the `http-server-leanin` TLS routes use. The client
   `Tls.Session`/`Tls.Handshake` behavior is unchanged, and the bridge still requires OpenSSL
   3.5.0 or later at compile time (the dev shell provides OpenSSL 3.5.8).
+
+- `packages/transport-quic` is a separate Lake package for the client-side HTTP/3 adapter. It
+  pins `leanin-quic` at `c0e1c747cc8051aea057573b5f2c1610e278fc1a` (package subdirectory
+  `packages/quic-driver`) and declares a direct top-level `leanin` at `v0.30.0`
+  (`6d07ef3f43296b257f7798846d05a051069c976c`) so the inherited `leanin-core` path entry resolves
+  inside the materialized checkout without editing upstream; its inherited pins are `sc_tls`
+  `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) and `sc-crypto-ffi` `v0.2.0`
+  (`8541e02454cc9202f4bc681607d2ef726efc6662`). The four tracked fixture bundles under
+  `packages/transport-quic/tests/fixtures/` provision these pins offline for
+  `packages/transport-quic/tests/contract-package.sh`; no existing package, `bench`,
+  `tests/suite` or `tests/proxy` manifest requires `transport-quic`, so the existing LeanIn
+  `v0.34.1` and `sc_tls` `v0.9.0` pins are unchanged. There is no `Http.Client` integration and
+  no server-side HTTP/3 route; `Http.Protocol.decide .http3` keeps its typed `.http3` refusal.
+  The QPACK encoder is static-table/literal-only and emits no dynamic inserts; no independent
+  HTTP/3 peer is available in the dev shell. An ALPN mismatch hangs upstream under `QuicDriver`
+  DRV8; the adapter refuses an offer omitting `h3` locally as `Error.alpnRefused`.
 
 - `transport-leanin`, `websocket-leanin`, `http-server-leanin`, the nested
   `http-server-leanin/check/contracts` package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
