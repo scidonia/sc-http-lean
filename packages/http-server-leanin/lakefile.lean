@@ -421,6 +421,16 @@ lean_exe «http-server-leanin-h1-sink-producer-containment-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The H1 streaming-sink `Expect: 100-continue` policy contract: loopback scenarios through the
+public `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` and
+`HttpServerLeanin.serveH1SinglePinnedStreamingSink` routes observe the `Expect: 100-continue`
+policy for accepted, refused and unsupported requests (rows EC1-EC10). It is not a default target
+and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-sink-expect-continue-contract» where
+  root := `H1SinkExpectContinueContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The streaming response-sink route contract: check-owned loopback clients and an HTTP/2 peer
 drive the public owner-lane streaming response sink/plan routes of both protocols, observing head
 commitment before producers, backpressured pieces, trailers, request trailers, close/reset/stop

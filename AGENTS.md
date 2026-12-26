@@ -745,6 +745,27 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   PS1–PS10 with its PS1/PS2/PS4 group-route pre-head refusal rows asserting contained per-connection
   refusal and route `.ok ()`.
 
+- H1 streaming-sink `Expect: 100-continue` policy. Both H1 streaming-response-sink sibling routes
+  take an additive trailing optional `autoContinue : Bool := true` (on the group route after the
+  trailing `onBodyFailure`; on the single route after `readControls`, with the required
+  `onBodyFailure` position unchanged). With the default `true`, a bodyful request whose `Expect`
+  field lists the `100-continue` token (comma-split, trimmed, ASCII case-insensitive, the
+  `HttpServerLeanin.H1.expectsContinue` rule) receives exactly
+  `HttpServerLeanin.H1.continueBytes` on the connection before the handler runs or its body cursor
+  is built. With `autoContinue := false`, such a request is answered before any body read, cursor
+  allocation or handler invocation with the final `417` refusal (`Content-Length: 0`, one
+  `Connection: close`, empty reason phrase), the connection closes, and `onBodyFailure` is not
+  invoked (an answered request refusal). Admission runs first and unchanged: framing/malformed
+  `400`, unsupported final coding `501`, head/field bounds `431` and fixed body over
+  `RequestLimits.maxBodyBytes` `413` are written and closed with no `100`, and an over-limit fixed
+  body keeps its existing `413`. A bodyless request (including `Content-Length: 0`), an unknown
+  `Expect` token or no `Expect` leaves the route's behavior unchanged with no `100` and no `417`;
+  no interim is written after a final response head, and HTTP/2 routes never write an HTTP/1.1
+  interim. Before this option the two routes sent no interim for `Expect: 100-continue` and had no
+  `417` path: the `417` refusal is the explicit `autoContinue := false` behavior rather than a
+  preserved refusal. The contract `http-server-leanin-h1-sink-expect-continue-contract` pins these
+  rows EC1–EC10 in 397 PASS assertions with no measured values asserted.
+
 - Server-side TLS routes. `HttpServerLeanin.Tls` (re-exported by `HttpServerLeanin`) adds the
   public server-side TLS vocabulary and routes: `ServerTlsConfig` (`serverCertFile`,
   `serverKeyFile`, `caFile : Option String := none`, `requireClientCert : Bool := false`,
@@ -1603,6 +1624,8 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-sink-producer-containment-contract &&
     lake build http-server-leanin-h1-sink-failure-notification-contract &&
     lake exe http-server-leanin-h1-sink-failure-notification-contract &&
+    lake build http-server-leanin-h1-sink-expect-continue-contract &&
+    lake exe http-server-leanin-h1-sink-expect-continue-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-h2-inline-fastpath-contract &&
@@ -1750,6 +1773,23 @@ Run every command through the flake from the repository root.
   callback; the default no-op is silent containment; a throwing callback remains group-fatal with
   the exact callback error and one registered contained error, beside a same-run valid control; it
   prints 115 PASS across rows NF1–NF7 and asserts no measured values.
+  The H1 sink expect-continue contract drives both H1 sink routes over check-owned loopback with
+  the additive trailing `autoContinue : Bool := true` option: a client that sends only a bodyful
+  `Expect: 100-continue` head receives the exact `HttpServerLeanin.H1.continueBytes` interim
+  before sending its body and then the exact final 200 (EC1); head and body in one write reads
+  the exact interim first and the same final response as a no-Expect control (EC2); no-Expect
+  controls read zero interim bytes (EC3); `autoContinue := false` answers with the exact 55-octet
+  `417` refusal (`Content-Length: 0`, one `Connection: close`, empty reason phrase, zero interim
+  bytes, zero handler invocations and zero `onBodyFailure` reports) beside an enabled control
+  (EC4); an over-limit fixed body keeps the exact 55-octet `413` refusal with zero interim bytes
+  beside an in-limit expecting control (EC5); unknown and bodyless `Expect` get no interim while a
+  mixed-case comma list containing `100-continue` gets the interim then the same final 200 (EC6);
+  streaming plans emit `continueBytes` followed by the same streaming head, chunk frames, terminal
+  chunk and trailers as a no-Expect control (EC7); a contained producer failure keeps the interim,
+  committed head and one chunk without a terminal chunk beside sibling 200 and `.ok ()` (EC8);
+  keep-alive and `Connection: close` after an Expect exchange are preserved (EC9); and an HTTP/2
+  `expect: 100-continue` request receives only final HEADERS/DATA frames with no informational 100
+  HEADERS frame (EC10); it prints 397 PASS across rows EC1–EC10 and asserts no measured values.
 
   The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
   `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
