@@ -14,9 +14,13 @@
   use and selects an HTTP/2 connection actor or the seeded bounded H1 TLS pool (for `http/1.1` or
   no ALPN), explicit `.http1` selects the bounded HTTP/1.1 TLS pool, explicit `.http2` on `https`
   selects one verified TLS HTTP/2 connection actor with ALPN `h2` and no silent fallback, and
-  `.http3` and unsupported schemes return typed `protocolRefused`. The selection belongs to
-  this standalone instance only, never to a global cache, and two standalones of one origin
-  keep independent connections. `Standalone` never touches an `OriginPool`.
+  `.http3` and unsupported schemes return typed `protocolRefused`. `.negotiate` is the single
+  adaptive H2/H1 ALPN handshake and never offers `h3`; `.http3` is explicit-only and refused
+  typed before any socket or pool work. This client is the TCP/TLS HTTP/1.1 and HTTP/2 route
+  while `TransportQuic` is the separate UDP/QUIC explicit HTTP/3 route until unified
+  integration. The selection belongs to this standalone instance only, never to a global cache,
+  and two standalones of one origin keep independent connections. `Standalone` never touches an
+  `OriginPool`.
 
   `run` and `openStream` apply the destination's profile, signer, retry and redirect policy
   through the shared Async policy engine. `run` returns a bounded response; `openStream`

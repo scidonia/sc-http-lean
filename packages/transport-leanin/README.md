@@ -8,6 +8,11 @@ The pooled and multiplexed `TransportLeanin.Client` routes (`Client`, `Standalon
 also carry verified TLS HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection,
 and under adaptive HTTPS `.negotiate`, which chooses one HTTP/2 connection actor or a seeded
 bounded HTTP/1.1 TLS pool from a single verified TLS ALPN handshake offering `["h2", "http/1.1"]`.
+The adaptive `.negotiate` offer never contains `h3`: it opens no Alt-Svc discovery or UDP/QUIC
+probe or connection while HTTP/3 is disabled, explicit `.http3` keeps the typed `.reserved .http3`
+refusal before any socket, pool, or carrier work, and there is no silent fallback from
+HTTP/3 to HTTP/2 or upgrade from HTTP/2 to HTTP/3. `TransportQuic` is the separate standalone
+explicit opt-in HTTP/3 client over UDP/QUIC with ALPN `h3` until unified integration.
 
 The exchange's carrier seam is built from a `Transport` record: one cancelable bounded read, one
 send-all write, and one release, with the TCP clients' own outcome shapes. Every stop and
@@ -252,7 +257,20 @@ headers never participate, and the function-valued `resolver` is excluded: two c
 differing only in resolver share an entry and use the resolver of the entry's opening owner,
 while configurations differing only in `tls.serverName` never share a connection or pool entry.
 `PoolKey` derives `Repr`, `BEq` and `DecidableEq`; `ConnectionConfig` derives no `Repr` or `BEq`
-because `resolver` is function-valued.
+because `resolver` is function-valued. `ConnectionConfig.protocol` and `PoolKey.protocol` carry
+the same `Http.Protocol.Preference` as `Http.Client.DestinationConfig.protocol` and
+`TransportStd.Config.protocol`; no separate HTTP/3 capability knob exists. The default
+`.negotiate` excludes HTTP/3: where HTTP/2 over TLS is carried it offers `["h2", "http/1.1"]`
+(HTTP/2 with HTTP/1.1 fallback in one ALPN handshake), a route or capability set carrying only
+HTTP/1.1 offers `["http/1.1"]`, and cleartext keeps the existing h2c prior-knowledge/HTTP/1.1
+choice. It never offers, selects, or upgrades to HTTP/3 and opens no Alt-Svc discovery or
+UDP/QUIC probe or connection while HTTP/3 is disabled. Pure helpers `Http.Protocol.Preference.isAutomatic`,
+`Http.Protocol.Preference.requestsHttp3`, `Http.Protocol.automaticAlpn`, and
+`Http.Client.DestinationConfig.requestsHttp3` expose the policy. Explicit `.http3` returns the
+typed `.reserved .http3` refusal before any socket, pool, or carrier work; explicit `.http2` and
+`.http1` pin their transport; there is no silent fallback from HTTP/3 to HTTP/2 or upgrade from
+HTTP/2 to HTTP/3. `TransportQuic` remains the standalone explicit opt-in HTTP/3 client over
+UDP/QUIC with ALPN `h3` until unified integration.
 
 `Config` carries `connection : ConnectionConfig := {}`, `retry : Http.Policy.Retry.Policy Nat := {}`, `redirectLimits : Http.Policy.Redirect.Limits := {}`, `maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes`, `maxConnections : Nat := 1`, `pendingLimit : Nat := 64`,
 `drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none`, `now : IO Nat := pure 0` and `pool : Option OriginPool := none`. `maxConnections` bounds the HTTP/1.1 connections one worker opens per
@@ -721,6 +739,7 @@ under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**.
 | `TransportLeanin.Negotiation.planWith : Http.Protocol.Capabilities → Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` | Decides the plan from `Config.protocol`, the destination scheme (`http`/`https`; any other scheme is `.unsupportedScheme`), and the supplied capabilities. `plan` uses `capabilities`: on `https`, explicit `.http2` plans `http2`/`tls` with ALPN `["h2"]` and no fallback, `.negotiate` plans `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1`, and `.http1` plans `http1`/`tls` with ALPN `["http/1.1"]`; cleartext `.negotiate` and `.http2` select h2c prior knowledge. The pooled/multiplexed client routes resolve the `.negotiate` plan over `https` by one verified TLS handshake offering the plan's ALPN list and select the HTTP/2 actor for `h2` or the seeded bounded HTTP/1.1 TLS pool for `http/1.1` or no ALPN; explicit `.http2` uses the TLS HTTP/2 actor and explicit `.http1` the bounded HTTP/1.1 TLS pool. `planHttp1` uses `http1Capabilities` (so it still refuses explicit `.http2` on `https`), and `planH2c` uses `h2cCapabilities`. |
 | `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field, including `tlsServerName`, unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. `prepare` follows `plan`, so explicit `.http2` on `https` returns the `http2`/`tls` plan with configured `tlsAlpn := #["h2"]`, and `.negotiate` on `https` returns the configured `http2`/`tls` fallback plan (`fallback := some .http1`), whose pooled/multiplexed backend selects the protocol from the first handshake. |
 | `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | The one-shot exchange routes plan under `planHttp1` first and stay HTTP/1.1-engine routes: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1 TLS on `https`, explicit `.http2` on `https` is refused typed, `.http3` is reserved); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. The pooled/multiplexed client routes do not go through this one-shot wrapper; HTTPS `.negotiate` there selects H2 or the seeded H1 TLS pool from one verified TLS handshake. |
+| `Http.Protocol` | The pure decision surface: `Preference`, `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, `decide`, and the policy helpers `Preference.isAutomatic`, `Preference.requestsHttp3` and `automaticAlpn`; no IO, clock, socket, or runtime. `decide .http3` returns the typed `.reserved .http3` refusal, and automatic `.negotiate` never offers `h3`. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange; `Outbound.connect` applies `clock`, `stop`, `readDeadline` and `deadlineAt` to its handshake and dispatcher-lane connection reads. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -881,7 +900,11 @@ HTTP/2 non-retaining large-body streaming is served by the `TransportLeanin.Clie
 receive-window bound, exempt DATA frames, empty-body `await`, and the omission of a 16 MiB
 retaining benchmark row because the 1024-frame response budget counts its DATA and header
 frames).
-`TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` remain cleartext h2c-only.
+`TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` remain cleartext h2c-only. The adaptive
+`.negotiate` offer never contains `h3`, and no Alt-Svc discovery or UDP/QUIC probe or connection
+exists while HTTP/3 is disabled; explicit `.http3` is refused as the typed `.reserved .http3`
+before any socket, pool, or carrier work, and `TransportQuic` is the separate standalone explicit
+opt-in HTTP/3 client over UDP/QUIC with ALPN `h3` until unified integration.
 
 ## Deadlines and cancellation limits
 

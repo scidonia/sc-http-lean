@@ -11,7 +11,10 @@
   peer-certificate verification, a client identity is a certificate and key pair, and
   TLS 1.3 post-handshake authentication is off by default. Retry, redirect and body limits reuse
   the existing policy and wire defaults, and the protocol plan is decided by `Http.Protocol.decide`
-  from the destination's strategy and security. Nothing here opens a connection or reads a clock.
+  from the destination's strategy and security. The default `.negotiate` preference is HTTP/2-
+  eligible with HTTP/1.1 fallback and never requests HTTP/3; only an explicit `.http3` preference
+  does, and `protocolPlan` still returns the typed `.reserved .http3` refusal. Nothing here opens
+  a connection, probes Alt-Svc, or reads a clock.
 -/
 import Http.Value
 import Http.Policy.Redirect
@@ -113,7 +116,8 @@ end TlsConfig
 a canonical `Origin` value, since that type cannot be built noncanonically from outside. -/
 structure DestinationConfig where
   origin : Origin
-  /-- Strategy-level protocol preference; never a per-request field. -/
+  /-- Strategy-level protocol preference; never a per-request field. The default `.negotiate` is
+  HTTP/2-eligible with HTTP/1.1 fallback and excludes HTTP/3; only an explicit `.http3` opts in. -/
   protocol : Http.Protocol.Preference := .negotiate
   /-- Connection-level TLS/mTLS/verification config. -/
   tls : TlsConfig := {}
@@ -132,8 +136,17 @@ URL has no accepted canonical origin. -/
 def ofUrl? (url : Url) : Option DestinationConfig :=
   (Origin.ofUrl? url).map fun origin => { origin }
 
+/-- Whether this destination explicitly opts into HTTP/3. Only an explicit `.http3` preference
+returns `true`; the default `.negotiate`, `.http1`, and `.http2` return `false` and never open
+QUIC or UDP or probe Alt-Svc. `protocolPlan` still refuses `.http3` as `.reserved .http3` until a
+unified HTTP/3 client route exists. -/
+def requestsHttp3 (config : DestinationConfig) : Bool :=
+  Http.Protocol.Preference.requestsHttp3 config.protocol
+
 /-- Decide the protocol plan for this destination from its strategy and the caller's adapter
-capabilities through `Http.Protocol.decide` and `Origin.security`. -/
+capabilities through `Http.Protocol.decide` and `Origin.security`. Automatic `.negotiate` plans
+exclude HTTP/3, and an explicit `.http3` preference keeps the typed `.reserved .http3` refusal
+with no silent fallback. -/
 def protocolPlan (config : DestinationConfig) (caps : Http.Protocol.Capabilities)
     : Except Http.Protocol.Refusal Http.Protocol.Plan :=
   Http.Protocol.decide config.protocol (Origin.security config.origin) caps

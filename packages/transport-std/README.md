@@ -29,6 +29,29 @@ caller's first `nextEvent` drives the connection preface, the request write, and
 returning the head. `openExchange`, `connect`, and every route over a reused carrier accept only
 `http/1.1` or no ALPN selection, and refuse `h2` as `Error.alpnMismatch`.
 
+Client protocol policy applies across the adapter's routes, with the adaptive offer scoped by
+route capabilities. The automatic `.negotiate` preference excludes HTTP/3 everywhere and opens
+no Alt-Svc discovery or UDP/QUIC probe or connection while HTTP/3 is disabled; explicit `.http3`
+returns the typed `.reserved .http3` refusal before any socket or carrier work; there is no
+silent fallback from HTTP/3 to HTTP/2 after choosing HTTP/3 and no silent upgrade from HTTP/2 to
+HTTP/3. On the one-shot `TransportStd.Negotiation.open` / `TransportStd.exchange` route over
+`https` where HTTP/2 over TLS is carried, automatic `.negotiate` offers `["h2", "http/1.1"]`
+(HTTP/2 with HTTP/1.1 fallback in one ALPN handshake) and never offers `h3`; a route or
+capability set carrying only HTTP/1.1 offers `["http/1.1"]`, and cleartext keeps the existing
+HTTP/1.1 choice. `TransportStd.Client` has HTTP/1.1-only capabilities (`{ http1 := true }`), so
+`.negotiate` over `https` plans HTTP/1.1 with ALPN `["http/1.1"]` (cleartext plans HTTP/1.1 with
+no ALPN), and explicit `.http2`/`.http3` are refused typed before any socket. `openExchange`,
+`connect`, and every route over a reused carrier accept only `http/1.1` or no ALPN selection and
+refuse `h2` as `Error.alpnMismatch`. `TransportStd` has no HTTP/3 route and no hidden
+UDP/QUIC/Alt-Svc path. The standalone explicit opt-in HTTP/3 client is the separate
+`TransportQuic` adapter (`packages/transport-quic`) over UDP/QUIC with ALPN `h3`, not wired into
+`Http.Client` or `Http.Protocol` until unified integration. The pure policy helpers are
+`Http.Protocol.Preference.isAutomatic`, `Http.Protocol.Preference.requestsHttp3`,
+`Http.Protocol.automaticAlpn`, and `Http.Client.DestinationConfig.requestsHttp3`; the same
+preference is carried by `DestinationConfig.protocol`, `TransportStd.Config.protocol`, and the
+LeanIn client's `ConnectionConfig.protocol`/`PoolKey.protocol`, with no new stored field or
+capability knob.
+
 On the HTTP/1.1 route the response body is streamed rather than assembled. Each `Event.body`
 contains one nonempty chunk as the transport delivered it; a caller that needs a whole body
 accumulates it itself. On the negotiated `h2` route, the pull after the head returns the one
@@ -107,7 +130,7 @@ change the reset fallback above.
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
-| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsServerName : Option String := none`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, `tlsAlpn` (default `#[]`), and `protocol : Http.Protocol.Preference := .negotiate` (consulted by `TransportStd.Negotiation`; the existing routes ignore it). |
+| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsServerName : Option String := none`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, `tlsAlpn` (default `#[]`), and `protocol : Http.Protocol.Preference := .negotiate` (consulted by `TransportStd.Negotiation`; the existing routes ignore it). The default `.negotiate` excludes HTTP/3 and opens no Alt-Svc or UDP/QUIC path; explicit `.http3` is refused typed before any socket or carrier work. |
 | `Config.tlsVerificationHost : Config → String → String` | Returns the TLS verification and SNI host: the configured `tlsServerName` when present, otherwise the URL host. The connection address, resolver input, origin, redirect/credential policy, and `Host` header stay the URL authority. |
 | `TransportStd.Negotiation.capabilities` | What the adapter carries: HTTP/1.1 over `http` and `https`, and HTTP/2 over TLS (`http1 := true`, `h2OverTls := true`); no cleartext h2c route. |
 | `TransportStd.Negotiation.plan` / `configure` | `plan : Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` decides from `Config.protocol`, the URL scheme, and `capabilities`; `configure : Config → Http.Protocol.Plan → Config` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged. |
@@ -121,7 +144,7 @@ change the reset fallback above.
 | `TransportStd.Client.Client.new` / `Client.newPerWorker` | `new : Config → IO (Except Error Client)` decides `plan` first and returns `.error (.protocolRefused refusal)` before any socket; on success it derives the adapter `Config` from the engine settings, `destination.tls`, and the plan ALPN, builds the carrier, and allocates empty state with no connection opened and no clock read. `newPerWorker : Config → IO (Except Error Client)` always returns `.error .perWorkerUnsupported` without opening a socket. |
 | `TransportStd.Client.Client.run : Client → Request → IO (Except (Http.Session.Failure Error) Response)` | Runs one request through `Http.Session.Session.runWithBodyLimit` with `destination.maxBodyBytes`, `destination.retry`, `destination.redirectLimits`, and the configured profile/signer/now over the client's single serialized connection; see Standalone client below. |
 | `TransportStd.Client.Client.close : Client → IO (Option Error)` | Idempotently marks the client closed, closes any retained connection through the carrier, and returns a non-clean close as `some (.transport error)`; a clean close and every repeated close return `none`. Later runs return `.closed` before any connection or write. |
-| `Http.Protocol` | The pure decision surface imported by this seam: `Preference`, `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, and `decide`; no IO, clock, socket, or runtime. |
+| `Http.Protocol` | The pure decision surface imported by this seam: `Preference`, `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, `decide`, and the policy helpers `Preference.isAutomatic`, `Preference.requestsHttp3` and `automaticAlpn`; no IO, clock, socket, or runtime. `.http3` returns the typed `.reserved .http3` refusal, and automatic `.negotiate` never offers `h3`. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, engine protocol, and one-stream HTTP/2 exchange failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
@@ -164,7 +187,11 @@ returns the typed `Error.alpnMismatch` without writing the HTTP request. When th
 one-stream HTTP/2 exchange. `TransportStd.Negotiation.configure` replaces `tlsAlpn` with the plan's
 offer (`["h2", "http/1.1"]` for `.negotiate` over TLS, `["h2"]` for explicit `.http2` over TLS,
 `["http/1.1"]` for explicit `.http1` over TLS, and `[]` for cleartext); the default field and
-direct-route behavior remain unchanged. `Config.tlsServerName` is carried unchanged by
+direct-route behavior remain unchanged. That offer never contains `h3`, and `TransportStd` keeps no
+HTTP/3 route and no hidden Alt-Svc or UDP/QUIC path; explicit `.http3` is refused as the typed
+`.reserved .http3` before any socket or carrier work, and no silent fallback from HTTP/3 to HTTP/2
+or upgrade from HTTP/2 to HTTP/3 exists. `TransportQuic` is the separate explicit opt-in HTTP/3
+client over UDP/QUIC with ALPN `h3` until unified integration. `Config.tlsServerName` is carried unchanged by
 `TransportStd.Negotiation.configure` and validated in `openCarrier` before any resolver lookup or
 socket; an invalid `https` override returns `Error.tls .setup`, while a wrong override, or no
 override against a certificate that does not name the URL host, returns

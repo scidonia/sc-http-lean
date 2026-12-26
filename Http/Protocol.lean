@@ -3,23 +3,47 @@
 
   A client states what protocol it prefers, what security the destination has, and which
   protocols the adapter carries; this module decides the protocol to use and the exact ALPN
-  offer or cleartext mode to apply. Nothing here opens a socket or reads a clock: the decision
-  is a value, and an adapter returns its typed refusal before any carrier work when the
-  preference or scheme cannot be served.
+  offer or cleartext mode to apply.
+
+  Client protocol policy: automatic `.negotiate` is HTTP/2-eligible with HTTP/1.1 fallback in one
+  ALPN handshake and excludes HTTP/3; its ALPN offer never contains `h3`. HTTP/3 is explicit
+  opt-in only and is never auto-selected; `.http3` is a typed reserved refusal. There is no silent
+  fallback or upgrade between HTTP/2 and HTTP/3, and no Alt-Svc discovery or UDP/QUIC probing at
+  this layer. Nothing here opens a socket or reads a clock: the decision is a value, and an
+  adapter returns its typed refusal before any carrier work when the preference or scheme cannot
+  be served.
 -/
 import Http.Value
 
 namespace Http.Protocol
 
 /-- What a client asks the adapter to negotiate. `.negotiate` picks the best protocol the
-destination and adapter support; `.http1`, `.http2`, and `.http3` force one protocol and refuse
-typed when the adapter does not carry it. -/
+destination and adapter support (HTTP/2 with HTTP/1.1 fallback over TLS in one ALPN handshake,
+never HTTP/3); `.http1`, `.http2`, and `.http3` force one protocol and refuse typed when the
+adapter does not carry it. `.http3` is the only explicit HTTP/3 opt-in. -/
 inductive Preference where
   | negotiate
   | http1
   | http2
   | http3
 deriving Repr, BEq, DecidableEq
+
+namespace Preference
+
+/-- Whether `preference` asks the adapter to choose automatically (`.negotiate`).
+Automatic negotiation selects HTTP/2 over TLS with HTTP/1.1 fallback in one ALPN handshake (or
+the carried cleartext h2c/HTTP/1.1 choice) and never selects HTTP/3. -/
+def isAutomatic : Preference → Bool
+  | .negotiate => true
+  | .http1 | .http2 | .http3 => false
+
+/-- Whether `preference` explicitly opts in to HTTP/3. Only `.http3` does; `.negotiate`,
+`.http1`, and `.http2` never select HTTP/3 and no route upgrades HTTP/2 to HTTP/3. -/
+def requestsHttp3 : Preference → Bool
+  | .http3 => true
+  | .negotiate | .http1 | .http2 => false
+
+end Preference
 
 /-- The protocol a plan selected to carry the exchange. -/
 inductive Selected where
@@ -71,6 +95,14 @@ structure Plan where
   fallback : Option Selected := none
 deriving Repr, BEq
 
+/-- The ALPN offer automatic `.negotiate` negotiation sends in its single `https` handshake:
+`["h2", "http/1.1"]` when HTTP/2 over TLS is carried (with HTTP/1.1 fallback), `["http/1.1"]`
+when only HTTP/1.1 is carried, and `#[]` when neither is carried. It never contains `"h3"`. -/
+def automaticAlpn (caps : Capabilities) : Array String :=
+  if caps.h2OverTls then #["h2", "http/1.1"]
+  else if caps.http1 then #["http/1.1"]
+  else #[]
+
 /-- The security of a destination URL: `http` and `https` (case-insensitive) are carried, and
 any other scheme is refused before any carrier work. -/
 def securityOfUrl (url : Url) : Except Refusal Security :=
@@ -83,9 +115,11 @@ def securityOfUrl (url : Url) : Except Refusal Security :=
 
 `.http1` selects HTTP/1.1 when carried and offers `http/1.1` over TLS. `.http2` over TLS needs
 `h2OverTls` and offers only `h2`; on cleartext it prefers h2c upgrade over prior knowledge.
-`.http3` is reserved and always refused. `.negotiate` picks h2 over TLS with the offer
-`["h2", "http/1.1"]` and an h1.1 fallback, prefers h2c upgrade then prior knowledge on
-cleartext, and falls back to HTTP/1.1 when it is carried. -/
+`.http3` is reserved and always refused as `.error (.reserved .http3)` with no silent fallback.
+`.negotiate` picks h2 over TLS with the offer from `automaticAlpn caps` (`["h2", "http/1.1"]`)
+and an h1.1 fallback, prefers h2c upgrade then prior knowledge on cleartext, and falls back to
+HTTP/1.1 when it is carried. Automatic negotiation never selects or offers `h3`, and no plan
+upgrades HTTP/2 to HTTP/3. -/
 def decide (preference : Preference) (security : Security)
     (caps : Capabilities) : Except Refusal Plan :=
   match preference, security with
@@ -113,9 +147,9 @@ def decide (preference : Preference) (security : Security)
   | .negotiate, .tls =>
       if caps.h2OverTls then
         .ok { selected := .http2, security := .tls
-              alpn := #["h2", "http/1.1"], fallback := some .http1 }
+              alpn := automaticAlpn caps, fallback := some .http1 }
       else if caps.http1 then
-        .ok { selected := .http1, security := .tls, alpn := #["http/1.1"] }
+        .ok { selected := .http1, security := .tls, alpn := automaticAlpn caps }
       else
         .error (.unsupported .negotiate .tls)
   | .negotiate, .cleartext =>

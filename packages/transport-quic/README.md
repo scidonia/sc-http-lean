@@ -2,7 +2,17 @@
 
 A standalone client-side HTTP/3 adapter over leanin-quic's `QuicDriver` and the pure `Http.H3`
 core in the root `http` package. The package exposes `TransportQuic` for callers that already run
-on a LeanIn carrier and own a QUIC endpoint through `QuicDriver`. It does not integrate with
+on a LeanIn carrier and own a QUIC endpoint through `QuicDriver`. This is the only explicit
+opt-in HTTP/3 client route: a caller selects it by configuring the standalone adapter over
+UDP/QUIC with ALPN `h3` (`TlsConfig.alpnProtocols` defaults to `#["h3"]`), and an ALPN offer that
+omits `h3` is refused locally as `Error.alpnRefused`. The default `.negotiate` preference
+excludes HTTP/3 and never probes it: where HTTP/2 over TLS is carried it offers `["h2", "http/1.1"]`
+(HTTP/2 with HTTP/1.1 fallback in one ALPN handshake), a route or capability set carrying only
+HTTP/1.1 offers `["http/1.1"]`, and it opens no Alt-Svc discovery or UDP/QUIC probe or connection
+while HTTP/3 is disabled. There is no silent fallback from HTTP/3 to HTTP/2 or upgrade from
+HTTP/2 to HTTP/3. `TransportLeanin.Client`/`Standalone`/`OriginPool` and `TransportStd` are the
+TCP/TLS HTTP/1.1 and HTTP/2 routes; until unified integration this adapter is the separate
+UDP/QUIC HTTP/3 client. It does not integrate with
 `Http.Client` or `Http.Protocol`; `Http.Protocol.decide .http3` keeps its typed `.http3` refusal,
 and no server-side HTTP/3 route is shipped. There is no independent HTTP/3 peer in the dev shell;
 loopback contracts use the check-owned H3 peer in this package.
@@ -31,7 +41,8 @@ All protocol state is owner-lane bound; operations from another lane return type
 
 - `Client.start` / `Client.connect` validate the configuration, open the QUIC/TLS 1.3 connection
   with ALPN `h3`, wait for establishment, and start the client control and QPACK unidirectional
-  streams.
+  streams. The route is explicit opt-in: `TlsConfig.alpnProtocols` defaults to `#["h3"]`, and an
+  ALPN offer that omits `h3` is refused locally as `Error.alpnRefused` before driving a peer.
 - `Client.openRequest` / `Client.openHttpRequest` open a client bidirectional request stream and
   return a `RequestHandle`. Whole bodies, streaming request bodies, incremental response events
   (`head`, `data`, `trailers`, `completed`), trailers, response head/body ordering, cancellation,
@@ -106,4 +117,9 @@ nix develop "path:$PWD" -c bash -c \
   tested on already-open handles.
 - 0-RTT, session resumption, server push, extended CONNECT, WebTransport/DATAGRAM, connection
   migration, h3-29, Retry generation, server-side HTTP/3, and `Http.Client`/`Http.Protocol`
-  integration are out of scope.
+  integration are out of scope. Until unified integration, this adapter is the only explicit
+  opt-in HTTP/3 client route over UDP/QUIC with ALPN `h3`, while `TransportLeanin.Client`/
+  `Standalone`/`OriginPool` and `TransportStd` remain the TCP/TLS HTTP/1.1 and HTTP/2 routes; the
+  default `.negotiate` preference never offers, selects, or probes HTTP/3, opens no Alt-Svc
+  discovery or UDP/QUIC probe or connection while HTTP/3 is disabled, and no silent fallback from
+  HTTP/3 to HTTP/2 or upgrade from HTTP/2 to HTTP/3 exists.

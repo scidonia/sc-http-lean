@@ -36,7 +36,7 @@ directories; `AGENTS.md` lists every package and check command.
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes, h2c HTTP/2 routes, streaming-response sinks, WebSocket server component, non-canonical server-side TLS H1/H2/WSS routes, `Std.Http` compatibility routes |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 WebSocket client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 WebSocket client with mailboxes, batching, views and a background pump |
-| `packages/transport-quic` | LeanIn via leanin-quic `QuicDriver` | Client-side HTTP/3 over the pure `Http.H3` core: standalone `TransportQuic` `Client`/`RequestHandle` adapter; not integrated with `Http.Client` or `Http.Protocol`, no server HTTP/3 |
+| `packages/transport-quic` | LeanIn via leanin-quic `QuicDriver` | Explicit opt-in client-side HTTP/3 over the pure `Http.H3` core: standalone `TransportQuic` `Client`/`RequestHandle` adapter; not integrated with `Http.Client` or `Http.Protocol`, no server HTTP/3 |
 
 The root package has no dependencies, and its import closure contains neither `LeanIn` nor
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
@@ -141,12 +141,34 @@ To send a request, pick a client package:
   `RequestHandle.sendBody`/`finishBody`/`next?`/`cancel`/`setDeadline`, `close`/`drain`/`shutdown`,
   and `observation`). It uses ALPN `h3`, typed configuration/TLS/ALPN/certificate refusals,
   concurrent bidirectional request streams and client control/QPACK unidirectional streams,
-  incremental response events and bounded receive/send buffering. It is not wired into
-  `Http.Client` or `Http.Protocol`: `Http.Protocol.decide .http3` keeps its typed `.http3`
-  refusal, and no server-side HTTP/3 route is shipped.
+  incremental response events and bounded receive/send buffering. It is the only explicit opt-in
+  HTTP/3 client: the default `.negotiate` preference never offers, selects, or probes HTTP/3, an
+  offer that omits `h3` is refused locally as `Error.alpnRefused`, and there is no silent fallback
+  from HTTP/3 to HTTP/2 or upgrade from HTTP/2 to HTTP/3. It is not wired into `Http.Client` or
+  `Http.Protocol`: `Http.Protocol.decide .http3` keeps its typed `.http3` refusal, and no
+  server-side HTTP/3 route is shipped.
 
-- Protocol preference lives in `Config.protocol` (default `.negotiate`) and the
-  `TransportStd.Negotiation` / `TransportLeanin.Negotiation` decision functions.
+- Client protocol policy. `Http.Protocol.Preference` is the single protocol preference carried
+  by `Http.Client.DestinationConfig.protocol`, `TransportStd.Config.protocol`, and
+  `TransportLeanin.Config.protocol` (including
+  `TransportLeanin.Client.ConnectionConfig.protocol`/`PoolKey.protocol`). Default `.negotiate`
+  excludes HTTP/3 and, where HTTP/2 over TLS is carried, offers `["h2", "http/1.1"]` (HTTP/2 with
+  HTTP/1.1 fallback in one ALPN handshake); a route or capability set carrying only HTTP/1.1
+  offers `["http/1.1"]`, and cleartext keeps the existing h2c prior-knowledge/HTTP/1.1 choice. It
+  never offers, selects, or upgrades to HTTP/3 and opens no Alt-Svc discovery or UDP/QUIC probe or
+  connection while HTTP/3 is disabled. `Http.Protocol.decide .http3` and its
+  `TransportLeanin`/`TransportStd` wrappers keep the typed `.reserved .http3` refusal before any
+  socket, pool, or carrier work; explicit `.http2`/`.http1` pin their transport; there is no
+  silent fallback from HTTP/3 to HTTP/2 after choosing HTTP/3 and no silent upgrade from HTTP/2
+  to HTTP/3. Pure policy helpers expose these classifications:
+  `Http.Protocol.Preference.isAutomatic`, `Http.Protocol.Preference.requestsHttp3`,
+  `Http.Protocol.automaticAlpn`, and `Http.Client.DestinationConfig.requestsHttp3`; no new stored
+  configuration field or capability knob exists. Until unified integration,
+  `TransportLeanin.Client`/`Standalone`/`OriginPool` and `TransportStd` are the TCP/TLS HTTP/1.1
+  and HTTP/2 routes, while `TransportQuic` (`packages/transport-quic`) is the standalone
+  explicit opt-in client-side HTTP/3 client over UDP/QUIC with ALPN `h3`. It is not wired into
+  `Http.Client` or `Http.Protocol` until unified integration, and the decision functions remain
+  `TransportStd.Negotiation` and `TransportLeanin.Negotiation`.
 
 - Request signing is configured with `Http.Session.Config.profile` and/or `Config.signer`, with
   `Config.now` supplying the timestamp sample. The session reads no clock itself; each attempt and
@@ -424,7 +446,14 @@ v0.26.1)**.
   `packages/transport-quic` adapter (`TransportQuic`) are not wired into the HTTP protocol
   decision or connection facade: there is no `Http.Client` integration and no `Http.Protocol`
   integration, and `Http.Protocol.decide .http3` keeps its typed `.http3` refusal. No
-  server-side HTTP/3 route is shipped. There is no independent HTTP/3 peer in the dev shell for
+  server-side HTTP/3 route is shipped. `TransportQuic` is the only explicit opt-in HTTP/3 client
+  route, selected only by a caller configuring the standalone adapter over UDP/QUIC with ALPN `h3`;
+  the default `.negotiate` preference never offers, selects, or probes HTTP/3, opens no Alt-Svc
+  discovery, and opens no UDP/QUIC probe or connection while HTTP/3 is disabled. There is no
+  silent fallback from HTTP/3 to HTTP/2 after choosing HTTP/3 and no silent upgrade from HTTP/2
+  to HTTP/3. Until unified integration, `TransportLeanin.Client`/`Standalone`/`OriginPool` and
+  `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes and `TransportQuic` is the separate
+  UDP/QUIC HTTP/3 client. There is no independent HTTP/3 peer in the dev shell for
   interop; the QPACK encoder is static-table/literal-only and emits no dynamic inserts (the
   decoder handles dynamic inserts and blocked streams). `Request.ofHttp` refuses
   `Http.Request.bodySource` as `Error.unsupportedRequest`; whole bodies and explicit
@@ -447,7 +476,15 @@ v0.26.1)**.
   TLS verification is mandatory: the optional server-name override uses a DNS-name identity for
   SNI and certificate verification while the URL authority remains the connect address, resolver
   input, and `Host` header; `none` preserves URL-host verification; the override is never
-  resolved; an IPv6-literal override is refused; and the resolver workaround is superseded.
+  resolved; an IPv6-literal override is refused; and the resolver workaround is superseded. The
+  default `.negotiate` preference never offers `h3`: on these TCP/TLS routes where HTTP/2 over
+  TLS is carried it offers `["h2", "http/1.1"]` (HTTP/2 with HTTP/1.1 fallback in one ALPN
+  handshake), while a route offering only HTTP/1.1 offers `["http/1.1"]`; explicit `.http3`
+  keeps the typed `.reserved .http3` refusal before any socket, pool, or carrier work; no route
+  silently upgrades HTTP/2 to HTTP/3 or falls back from HTTP/3 to HTTP/2; and no hidden Alt-Svc
+  discovery or UDP/QUIC probe or connection exists while HTTP/3 is disabled. `TransportQuic`
+  (`packages/transport-quic`) remains the standalone explicit opt-in HTTP/3 client over UDP/QUIC
+  until unified integration.
 - `Http.Session` stream policy applies retry, redirect, trace and body bounds to await-only,
   duplex, subscription and streaming streams. `.streaming` delivers the head before body DATA,
   incremental non-empty pieces, optional trailers and `.end`. HTTP/1.1 writes the request head and
