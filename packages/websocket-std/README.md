@@ -77,7 +77,22 @@ and the `isTransport`, `isProtocol`, `isDeadlineExpired`, and `isCancelled` pred
 
 TLS is the carrier's. For `wss`, the shared `sc_tls` session verifies the peer against the platform
 trust store plus an optional caller CA file (`Config.transport.tlsCaFile`), always with hostname
-verification; verification cannot be disabled here. Such a failure is phase `.tlsHandshake`, and
+verification; verification cannot be disabled here. `Config.transport.tlsServerName : Option String := none`
+is the optional TLS server-name override for SNI and peer-certificate verification: when `some name`, TLS verification uses that valid DNS name while the URL authority still names the
+resolution/connect address and the Upgrade `Host` header (`Host: <url-host>:<port>`); `none`
+verifies the URL host as before. The override is never DNS-resolved: `Config.transport.resolver`
+resolves only the URL authority, and the resolver/hosts workaround that mapped a certificate DNS
+name to loopback is superseded. A valid name is a non-empty ASCII DNS hostname of dot-separated
+labels of 1 to 63 letters, digits, or hyphens, each starting and ending with a letter or digit, at
+most 253 bytes total, with no leading or trailing dot or empty label; IPv4 dotted-decimal matches,
+while an IPv6 literal, whitespace or control/NUL characters, non-ASCII text, `_`, `:`, `/`, an
+edge hyphen, an empty string, and overlong labels or names are invalid. An invalid `wss` override
+is refused before any resolver lookup or socket as phase `.setup` with cause
+`.transport (.tls .setup)`; a wrong override, or no override against a certificate that does not
+name the URL host, is phase `.tlsHandshake` with cause `.transport (.tls .hostnameMismatch)`, an
+untrusted or unreadable CA is phase `.tlsHandshake` with
+cause `.transport (.tls .untrustedCa)` or `.caFile`, and mTLS client identity is unaffected. The
+shared `sc_tls` pin is unchanged at `v0.9.0`. Such a TLS failure is phase `.tlsHandshake`, and
 its `cause` is a `WebSocketStd.Error.transport` carrying the transport's own TLS cause (an
 untrusted chain, a hostname mismatch, a truncated stream). An HTTP/WebSocket upgrade refusal — a
 failed status, a malformed field, a bad accept value, or a response that does not switch protocols
@@ -212,3 +227,42 @@ local admission refusal for a conflicting receive, application send, or committe
 `.cleanupFailed` carries the failure that ended the operation together with the transport failure
 from releasing the carrier, keeping both causes. Predicates such as `isProtocol`, `isTransport`,
 `isDeadlineExpired`, and `isCancelled` read through that compound.
+
+## Build and check
+
+The TLS server-name override contract `websocket-std-tls-server-name-contract`
+(`check/TlsServerNameWssContract.lean`, root module `TlsServerNameWssContract`,
+`srcDir := "check"`; loopback peer `check/TlsServerNameWssPeer.c`) is a native executable target
+linking `-lssl -lcrypto`; build and run it by name from the package directory. It requires
+`WEBSOCKET_STD_TLS_SERVER_NAME_PEER` and `WEBSOCKET_STD_TLS_SERVER_NAME_CERTS`; the certificate
+material is generated at run time with `openssl` in a temporary directory outside the repository
+(a CA, an untrusted CA, a server leaf with `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`,
+and a client CA and identity for mTLS), and the peer binds only `127.0.0.1`. Its seven rows are
+`wss-override-upgrade-and-echo`, `wss-no-override-hostname-mismatch`,
+`wss-wrong-override-hostname-mismatch`, `wss-untrusted-ca-refusal`, `wss-invalid-override-setup`,
+`wss-mtls-preserved` and `wss-default-none-preserved`; they assert typed `ConnectFailure` phases
+and causes, the Upgrade `Host: 127.0.0.1:<port>` header, echo round-trip, peer-observed SNI and
+client subject, and zero accepted sockets for invalid overrides. Each row prints `PASS <id>` or
+`FAIL <id>: detail` and the executable exits nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+  set -e
+  cd packages/websocket-std
+  artifacts=$(mktemp -d /tmp/websocket-std-tls-server-name.XXXXXX)
+  trap "rm -rf \"$artifacts\"" EXIT
+  mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=websocket-std tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=websocket-std tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=websocket-std tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+  printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+  openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=websocket-std tls server-name client/O=Scidonia Check"
+  printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+  openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-wss-peer" check/TlsServerNameWssPeer.c -lssl -lcrypto
+  lake build websocket-std-tls-server-name-contract
+  WEBSOCKET_STD_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-wss-peer" WEBSOCKET_STD_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe websocket-std-tls-server-name-contract
+'
+```

@@ -103,8 +103,18 @@ def exchangeConfigFor (endpoint : EndpointConfig) (alpn : Array String) :
     caFile := endpoint.connection.tls.verification.caFile
     tlsClientCertFile := endpoint.connection.tls.clientIdentity.map fun id => id.certFile
     tlsClientKeyFile := endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
+    tlsServerName := endpoint.connection.tls.serverName
     tlsAlpn := alpn
     protocol := endpoint.connection.protocol }
+
+/-- Whether the endpoint's TLS server-name override is acceptable for its security: an `https`
+origin with a configured override requires `Http.Client.TlsConfig.validServerName`; `http` origins
+and `none` pass. -/
+private def validTlsServerName (endpoint : EndpointConfig) : Bool :=
+  match endpoint.connection.tls.serverName with
+  | none => true
+  | some name =>
+      endpoint.origin.security != .tls || Http.Client.TlsConfig.validServerName name
 
 private def poolBackend {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : OwnerBinding)
     (endpoint : EndpointConfig) (controls : IO TransportLeanin.Controls)
@@ -119,74 +129,80 @@ private def poolBackend {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding :
   | .error err => pure (.error err)
   | .ok entry => pure (.ok (.h1 pool entry))
 
-/-- Create a backend for `endpoint` on the owner lane. The protocol is planned first with the
-adapter's capabilities; unsupported preferences and schemes return `protocolRefused` before any
-socket. Cleartext `.negotiate`/`.http2` select one h2c prior-knowledge actor with no TLS; explicit
-`.http2` on `https` selects one verified TLS HTTP/2 actor offering only ALPN `h2`; `.negotiate`
-on `https` builds the adaptive state whose first request performs one verified TLS handshake
-offering `["h2", "http/1.1"]` and selects H2 (`h2`) or the seeded bounded H1 TLS pool
-(`http/1.1` or no ALPN); `.http1` uses that H1 TLS pool unchanged. A zero `recvChunkSize` on the
-explicit TLS HTTP/2 route is refused typed before connecting, while on the adaptive route it is
-refused typed on first use. The owner-lane actor is started with `Runtime.Pinned.start` and
-retained as a `PinnedEntry`. -/
+/-- Create a backend for `endpoint` on the owner lane. An `https` origin with a configured server
+name override that fails `Http.Client.TlsConfig.validServerName` returns
+`.transport (.tlsFailed .setup)` before any socket or backend is constructed. The protocol is
+planned first with the adapter's capabilities; unsupported preferences and schemes return
+`protocolRefused` before any socket. Cleartext `.negotiate`/`.http2` select one h2c
+prior-knowledge actor with no TLS; explicit `.http2` on `https` selects one verified TLS HTTP/2
+actor offering only ALPN `h2`; `.negotiate` on `https` builds the adaptive state whose first
+request performs one verified TLS handshake offering `["h2", "http/1.1"]` and selects H2 (`h2`)
+or the seeded bounded H1 TLS pool (`http/1.1` or no ALPN); `.http1` uses that H1 TLS pool
+unchanged. A zero `recvChunkSize` on the explicit TLS HTTP/2 route is refused typed before
+connecting, while on the adaptive route it is refused typed on first use. The owner-lane actor is
+started with `Runtime.Pinned.start` and retained as a `PinnedEntry`. -/
 def Backend.create {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : OwnerBinding)
     (endpoint : EndpointConfig) (controls : IO TransportLeanin.Controls) :
     LeanIn.Task.Async (Except Error Backend) := do
-  let probeUrl := originUrl endpoint.origin
-  let probe : Request := { method := .get, url := probeUrl }
-  let base := exchangeConfigFor endpoint #[]
-  match TransportLeanin.Negotiation.plan base probe with
-  | .error refusal => pure (.error (.protocolRefused refusal))
-  | .ok plan =>
-      match plan.selected with
-      | .http2 =>
-          if plan.security == .tls then
-            match plan.fallback with
-            | some _ =>
-                -- `.negotiate` over https: single adaptive handshake selecting H2 or seeded H1.
-                match TransportLeanin.Negotiation.planHttp1 base probe with
-                | .error refusal => pure (.error (.protocolRefused refusal))
-                | .ok h1Plan =>
-                    let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({} : AdaptiveState))
-                    pure (.ok (.adaptive {
-                      binding := binding
-                      endpoint := endpoint
-                      controls := controls
-                      plan := plan
-                      h1Plan := h1Plan
-                      push := LeanIn.Runtime.sharedPush e
-                      state := state }))
-            | none =>
-                if endpoint.connection.recvChunkSize == 0 then
-                  pure (.error (.transport (.invalidRecvChunkSize)))
-                else
-                  let caFile := endpoint.connection.tls.verification.caFile
-                  let clientCertFile :=
-                    endpoint.connection.tls.clientIdentity.map fun id => id.certFile
-                  let clientKeyFile :=
-                    endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
-                  let conn ← LeanIn.Task.Async.ofIO
-                    (H2Connection.create e binding.worker
-                      endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
-                      endpoint.connection.connectTimeout endpoint.pendingLimit
-                      endpoint.drainDeadlineMs endpoint.maxBodyBytes controls
-                      (some plan.alpn) caFile clientCertFile clientKeyFile
-                      endpoint.connection.recvChunkSize.toNat true)
-                  match ← startEntry e (H2Connection.actorLoop e conn) with
-                  | .error err => pure (.error err)
-                  | .ok entry => pure (.ok (.h2 conn entry))
-          else
-            let conn ← LeanIn.Task.Async.ofIO
-              (H2Connection.create e binding.worker
-                endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
-                endpoint.connection.connectTimeout endpoint.pendingLimit
-                endpoint.drainDeadlineMs endpoint.maxBodyBytes controls)
-            match ← startEntry e (H2Connection.actorLoop e conn) with
-            | .error err => pure (.error err)
-            | .ok entry => pure (.ok (.h2 conn entry))
-      | .http1 =>
-          poolBackend e binding endpoint controls plan probe
-      | .http3 => pure (.error (.protocolRefused (.reserved .http3)))
+  if !validTlsServerName endpoint then
+    pure (.error (.transport (.tlsFailed .setup)))
+  else
+    let probeUrl := originUrl endpoint.origin
+    let probe : Request := { method := .get, url := probeUrl }
+    let base := exchangeConfigFor endpoint #[]
+    match TransportLeanin.Negotiation.plan base probe with
+    | .error refusal => pure (.error (.protocolRefused refusal))
+    | .ok plan =>
+        match plan.selected with
+        | .http2 =>
+            if plan.security == .tls then
+              match plan.fallback with
+              | some _ =>
+                  -- `.negotiate` over https: single adaptive handshake selecting H2 or seeded H1.
+                  match TransportLeanin.Negotiation.planHttp1 base probe with
+                  | .error refusal => pure (.error (.protocolRefused refusal))
+                  | .ok h1Plan =>
+                      let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({} : AdaptiveState))
+                      pure (.ok (.adaptive {
+                        binding := binding
+                        endpoint := endpoint
+                        controls := controls
+                        plan := plan
+                        h1Plan := h1Plan
+                        push := LeanIn.Runtime.sharedPush e
+                        state := state }))
+              | none =>
+                  if endpoint.connection.recvChunkSize == 0 then
+                    pure (.error (.transport (.invalidRecvChunkSize)))
+                  else
+                    let caFile := endpoint.connection.tls.verification.caFile
+                    let clientCertFile :=
+                      endpoint.connection.tls.clientIdentity.map fun id => id.certFile
+                    let clientKeyFile :=
+                      endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
+                    let tlsServerName := endpoint.connection.tls.serverName
+                    let conn ← LeanIn.Task.Async.ofIO
+                      (H2Connection.create e binding.worker
+                        endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+                        endpoint.connection.connectTimeout endpoint.pendingLimit
+                        endpoint.drainDeadlineMs endpoint.maxBodyBytes controls
+                        (some plan.alpn) caFile clientCertFile clientKeyFile
+                        endpoint.connection.recvChunkSize.toNat true tlsServerName)
+                    match ← startEntry e (H2Connection.actorLoop e conn) with
+                    | .error err => pure (.error err)
+                    | .ok entry => pure (.ok (.h2 conn entry))
+            else
+              let conn ← LeanIn.Task.Async.ofIO
+                (H2Connection.create e binding.worker
+                  endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+                  endpoint.connection.connectTimeout endpoint.pendingLimit
+                  endpoint.drainDeadlineMs endpoint.maxBodyBytes controls)
+              match ← startEntry e (H2Connection.actorLoop e conn) with
+              | .error err => pure (.error err)
+              | .ok entry => pure (.ok (.h2 conn entry))
+        | .http1 =>
+            poolBackend e binding endpoint controls plan probe
+        | .http3 => pure (.error (.protocolRefused (.reserved .http3)))
 
 /-! ## Adaptive first negotiation -/
 
@@ -224,7 +240,7 @@ private def negotiateAdaptiveOnOwner (adaptive : AdaptiveBackend) :
                   adaptive.endpoint.connection.tls.verification.caFile
                   (adaptive.endpoint.connection.tls.clientIdentity.map fun id => id.certFile)
                   (adaptive.endpoint.connection.tls.clientIdentity.map fun id => id.keyFile)
-                  seed)
+                  seed adaptive.endpoint.connection.tls.serverName)
               match ← startEntry e (H2Connection.actorLoop e conn) with
               | .error err =>
                   let _ ← LeanIn.Net.Tcp.PinnedClient.close seed.client

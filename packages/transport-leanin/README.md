@@ -236,13 +236,23 @@ existing `Pool` and `H2` surfaces are unchanged.
 ### Configuration and errors
 
 `ConnectionConfig` carries the connection-level settings for one destination: `protocol : Http.Protocol.Preference := .negotiate`, `tls : Http.Client.TlsConfig := {}`, `limits : Http.Wire.Limits := {}`, `recvChunkSize : UInt64 := 65536`, `connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000` and `resolver : LeanIn.Net.Resolver := default`.
+`Http.Client.TlsConfig` carries `verification : Http.Client.Verification := {}` (`caFile`),
+`clientIdentity : Option Http.Client.ClientIdentity := none`, `serverName : Option String := none`
+and `postHandshakeAuth : Bool := false`. `serverName` is the connection-level TLS server-name
+override for SNI and peer-certificate verification: when `some name` (a valid DNS hostname per
+`Http.Client.TlsConfig.validServerName`), TLS verification uses that name while the URL authority
+still names the connection address, resolver input, canonical origin, redirect/credential
+policy, and HTTP/WebSocket `Host` header; `none` verifies the URL host as before. The override is
+never DNS-resolved, and an invalid value is refused before any resolver lookup or socket with the
+transport's `Error.tlsFailed (Tls.Error.setup)` (wrapped by the client error channel).
 `ConnectionConfig.poolKey config origin` builds the `PoolKey` compatibility key: the canonical
-`origin` plus `protocol`, `tls`, `limits`, `recvChunkSize` and `connectTimeoutMs` (whole
-milliseconds, non-positive clamped to zero). Path, query and request headers never participate,
-and the function-valued `resolver` is excluded: two configurations differing only in resolver
-share an entry and use the resolver of the entry's opening owner. `PoolKey` derives `Repr`,
-`BEq` and `DecidableEq`; `ConnectionConfig` derives no `Repr` or `BEq` because `resolver` is
-function-valued.
+`origin` plus `protocol`, `tls` (including `serverName`), `limits`, `recvChunkSize` and
+`connectTimeoutMs` (whole milliseconds, non-positive clamped to zero). Path, query and request
+headers never participate, and the function-valued `resolver` is excluded: two configurations
+differing only in resolver share an entry and use the resolver of the entry's opening owner,
+while configurations differing only in `tls.serverName` never share a connection or pool entry.
+`PoolKey` derives `Repr`, `BEq` and `DecidableEq`; `ConnectionConfig` derives no `Repr` or `BEq`
+because `resolver` is function-valued.
 
 `Config` carries `connection : ConnectionConfig := {}`, `retry : Http.Policy.Retry.Policy Nat := {}`, `redirectLimits : Http.Policy.Redirect.Limits := {}`, `maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes`, `maxConnections : Nat := 1`, `pendingLimit : Nat := 64`,
 `drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none`, `now : IO Nat := pure 0` and `pool : Option OriginPool := none`. `maxConnections` bounds the HTTP/1.1 connections one worker opens per
@@ -348,8 +358,9 @@ cancelled only at terminal teardown, while read deadlines, per-stream cancel/dea
 flow control, owner-lane access and typed failures keep their existing behavior.
 
 On `https`, the pooled/multiplexed routes share the same verified TLS inputs
-(`ConnectionConfig.tls.verification.caFile`, the optional paired client certificate/key and the
-plan's ALPN offer): explicit `.http2` selects one verified TLS HTTP/2 connection per worker and
+(`ConnectionConfig.tls.verification.caFile`, the optional paired client certificate/key, the
+optional `ConnectionConfig.tls.serverName` override for SNI and peer-certificate verification,
+and the plan's ALPN offer): explicit `.http2` selects one verified TLS HTTP/2 connection per worker and
 destination offering only ALPN `["h2"]`, with no silent HTTP/1.1 fallback; explicit `.http1`
 selects the bounded HTTP/1.1 TLS pool with ALPN `["http/1.1"]`; cleartext `.negotiate` and
 `.http2` keep plaintext h2c prior knowledge with no TLS or ALPN. HTTPS `.negotiate` performs one
@@ -371,7 +382,21 @@ selection at the handshake as typed
 `h2` selects H2, `http/1.1` or no ALPN selects H1, an unoffered selection fails the handshake as
 `Failure.transport (.transport (.tlsFailed .handshake))`, and any other selection maps to the
 defensive `Failure.transport (.transport (.unsupportedAlpn protocol))` (unreachable through a
-compliant TLS stack). An untrusted CA or hostname mismatch is
+compliant TLS stack). With `ConnectionConfig.tls.serverName := some name`, the valid DNS name is
+the session's SNI and peer-certificate identity on every pooled/multiplexed route
+(`Standalone`, `Client`, `OriginPool`, adaptive `.negotiate`, explicit `.http2`/`.http1`) while
+the URL authority still names the connection address, resolver input, canonical origin,
+redirect/credential policy, and `Host` header; `none` verifies the URL host. The override is
+never DNS-resolved, is preserved across H2 replacement connections, and is part of `PoolKey`
+through `tls` while the resolver remains excluded, so different overrides never share a pool
+entry or connection. An invalid override is refused before any resolver lookup or socket as
+`.error (.transport (.tlsFailed .setup))` from `Standalone.new`, as
+`Failure.transport (.transport (.tlsFailed .setup))` from `Client.run`/`OriginPool`, or as
+`.stream (.transport (.tlsFailed .setup))` from `Client.openStream`; a wrong override, or no
+override against a certificate that does not name the URL host, is `hostnameMismatch`, an
+untrusted or unreadable CA is `untrustedCa` or `caFile`, and mTLS identity
+is unaffected. The resolver/hosts workaround that mapped a certificate DNS name to loopback is
+superseded; `resolver` resolves only the URL authority. An untrusted CA or hostname mismatch is
 `Failure.transport (.transport (.tlsFailed .untrustedCa))` or
 `Failure.transport (.transport (.tlsFailed .hostnameMismatch))`; a zero `recvChunkSize` on the
 explicit TLS HTTP/2 route is refused before connecting as
@@ -409,9 +434,9 @@ every worker lane.
 an empty pool with no socket and no entry. Entries are keyed by `(worker, PoolKey)` and
 refcounted per referencing `Client`: clients on the same worker with the same key share one
 connection backend, and a differing key never shares. `ConnectionConfig.poolKey` includes the
-protocol, TLS configuration, wire limits, `recvChunkSize` and connect budget, so clients differing
-in any of these do not share; clients with matching keys share one backend, including a verified
-TLS HTTP/2 connection under explicit `.http2`. `Client.close` decrements the references it
+protocol, TLS configuration (including `TlsConfig.serverName`), wire limits, `recvChunkSize` and
+connect budget, so clients differing in any of these do not share; clients with matching keys
+share one backend, including a verified TLS HTTP/2 connection under explicit `.http2`. `Client.close` decrements the references it
 holds and closes an entry when its last reference drops. `OriginPool.close (pool : OriginPool) : IO Unit` refuses new retains and uses with typed `closed`, closes entries as their references
 drop, and is idempotent. `Standalone` never touches a pool.
 
@@ -690,10 +715,11 @@ under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**.
 | `Stream.response : Http.StreamResponse` | The final head, available before any body byte. |
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
-| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), the host resolver (`resolver`, `LeanIn.Net.Resolver.default` by default), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), the protocol preference (`protocol : Http.Protocol.Preference := .negotiate`; consulted by `TransportLeanin.Negotiation`), and ALPN offer (`tlsAlpn`). `Config` derives no `Repr` or `BEq` instance because `resolver` is function-valued. |
+| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), the host resolver (`resolver`, `LeanIn.Net.Resolver.default` by default), CA trust anchor (`caFile`), optional TLS server-name override (`tlsServerName : Option String := none`, used for SNI and peer-certificate verification over `https` while the URL authority still names the connection address, resolver input, origin, redirect/credential policy, and `Host` header; never resolved; invalid values refused as `Error.tlsFailed (Tls.Error.setup)` before any resolver lookup or socket), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), the protocol preference (`protocol : Http.Protocol.Preference := .negotiate`; consulted by `TransportLeanin.Negotiation`), and ALPN offer (`tlsAlpn`). `Config` derives no `Repr` or `BEq` instance because `resolver` is function-valued. |
+| `Config.tlsVerificationHost : Config → String → String` | Returns the TLS verification and SNI host: the configured `tlsServerName` when present, otherwise the URL host. The connection address, resolver input, origin, redirect/credential policy, and `Host` header stay the URL authority. |
 | `TransportLeanin.Negotiation.capabilities` / `http1Capabilities` / `h2cCapabilities` | The route capabilities: `capabilities` carries `http1` over `http` and `https`, `h2OverTls`, and `h2cPriorKnowledge` (`h2cUpgrade := false`); `http1Capabilities` carries only `http1`; `h2cCapabilities` carries only `h2cPriorKnowledge`. |
 | `TransportLeanin.Negotiation.planWith : Http.Protocol.Capabilities → Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` | Decides the plan from `Config.protocol`, the destination scheme (`http`/`https`; any other scheme is `.unsupportedScheme`), and the supplied capabilities. `plan` uses `capabilities`: on `https`, explicit `.http2` plans `http2`/`tls` with ALPN `["h2"]` and no fallback, `.negotiate` plans `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1`, and `.http1` plans `http1`/`tls` with ALPN `["http/1.1"]`; cleartext `.negotiate` and `.http2` select h2c prior knowledge. The pooled/multiplexed client routes resolve the `.negotiate` plan over `https` by one verified TLS handshake offering the plan's ALPN list and select the HTTP/2 actor for `h2` or the seeded bounded HTTP/1.1 TLS pool for `http/1.1` or no ALPN; explicit `.http2` uses the TLS HTTP/2 actor and explicit `.http1` the bounded HTTP/1.1 TLS pool. `planHttp1` uses `http1Capabilities` (so it still refuses explicit `.http2` on `https`), and `planH2c` uses `h2cCapabilities`. |
-| `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. `prepare` follows `plan`, so explicit `.http2` on `https` returns the `http2`/`tls` plan with configured `tlsAlpn := #["h2"]`, and `.negotiate` on `https` returns the configured `http2`/`tls` fallback plan (`fallback := some .http1`), whose pooled/multiplexed backend selects the protocol from the first handshake. |
+| `TransportLeanin.Negotiation.configure : Config → Http.Protocol.Plan → Config` / `prepare : Config → Request → Except Http.Protocol.Refusal (Http.Protocol.Plan × Config)` | `configure` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field, including `tlsServerName`, unchanged; `prepare` returns the overall `plan` paired with the configured value, or the typed refusal before any carrier work. `prepare` follows `plan`, so explicit `.http2` on `https` returns the `http2`/`tls` plan with configured `tlsAlpn := #["h2"]`, and `.negotiate` on `https` returns the configured `http2`/`tls` fallback plan (`fallback := some .http1`), whose pooled/multiplexed backend selects the protocol from the first handshake. |
 | `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | The one-shot exchange routes plan under `planHttp1` first and stay HTTP/1.1-engine routes: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1 TLS on `https`, explicit `.http2` on `https` is refused typed, `.http3` is reserved); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. The pooled/multiplexed client routes do not go through this one-shot wrapper; HTTPS `.negotiate` there selects H2 or the seeded H1 TLS pool from one verified TLS handshake. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange; `Outbound.connect` applies `clock`, `stop`, `readDeadline` and `deadlineAt` to its handshake and dispatcher-lane connection reads. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
@@ -774,13 +800,33 @@ is ever reported as an end of input.
 
 ## TLS
 
-`https` creates a `Tls.Session` for the URL's host. Verification has no off switch: the session
+`https` creates a `Tls.Session` for the URL's host by default. With
+`Config.tlsServerName := some name`, the session is created with
+`Config.tlsVerificationHost url.host` (the override, or the URL host under `none`), so SNI and
+peer-certificate verification use the valid DNS name while the connection address, resolver
+input, canonical origin, redirect/credential policy, and `Host` header still come from the URL
+authority; `none` preserves URL-host verification. The override is never DNS-resolved, and
+`resolver` resolves only the URL authority. The resolver/hosts workaround that mapped a
+certificate DNS name to loopback is superseded. Verification has no off switch: the session
 checks the chain against the platform store plus `Config.caFile`, checks the peer name against
-the URL host, and requires TLS 1.2 or later. The platform store is the file and directory OpenSSL
-resolves from `SSL_CERT_FILE`, `SSL_CERT_DIR` and its compiled-in defaults, and with neither
-override in effect and no certificate in the effective trust file, the first distribution bundle
-that yields one is used. A refused setup, chain, name, or protocol is `Error.tlsFailed`; a
-missing or unreadable trust anchor is the same class.
+the URL host or configured override, and requires TLS 1.2 or later. The platform store is the
+file and directory OpenSSL resolves from `SSL_CERT_FILE`, `SSL_CERT_DIR` and its compiled-in
+defaults, and with neither override in effect and no certificate in the effective trust file, the
+first distribution bundle that yields one is used. A refused setup, chain, name, or protocol is
+`Error.tlsFailed`; a missing or unreadable trust anchor is the same class.
+
+`Config.tlsServerName` accepts a non-empty ASCII DNS hostname of dot-separated labels, each 1 to
+63 characters of ASCII letters, digits, or hyphen, starting and ending with a letter or digit,
+at most 253 bytes total, with no leading or trailing dot and no empty label. Dotted-decimal IPv4
+matches the grammar; an IPv6 literal, whitespace or control/NUL characters, non-ASCII text, `_`,
+`:`, `/`, a leading or trailing hyphen, the empty string, an empty label, and overlong labels or
+names are invalid. Both the direct routes (`validateRequest`, before any resolver lookup or
+socket) and the pooled/multiplexed routes (`Backend.create`, before any socket) validate an
+`https` override and refuse an invalid value as `Error.tlsFailed (Tls.Error.setup)` (wrapped as
+`.transport (.tlsFailed .setup)` through the client facade). Without an override the same
+certificate by IP fails at the handshake as `Error.tlsFailed (Tls.Error.hostnameMismatch)`, as
+does a wrong override; an untrusted or unreadable CA remains `.untrustedCa` or `.caFile`, and
+mTLS client identity and server chain verification are unchanged.
 
 The optional `Config.tlsClientCertFile` and `Config.tlsClientKeyFile` must be supplied together;
 both default to `none`, preserving server-only client-auth behavior. A one-sided pair is
@@ -808,8 +854,8 @@ never as a completed HTTP message. `Error.isTlsTruncated` names that case.
 The paragraphs above describe the one-shot HTTP/1.1 exchange route, which stays HTTP/1.1-only, so
 `openStream`/`openExchange` still refuse explicit `.http2` over `https`. The pooled/multiplexed
 `Client`, `Standalone` and `OriginPool` routes reuse the same verified TLS session inputs
-(`caFile`, the paired client certificate/key, the URL-host check, TLS 1.2 or later and the ALPN
-offer): explicit `.http2` establishes one verified TLS HTTP/2 connection actor with the offer
+(`caFile`, the paired client certificate/key, the optional `serverName`/`tlsServerName` override
+or URL-host check, TLS 1.2 or later and the ALPN offer): explicit `.http2` establishes one verified TLS HTTP/2 connection actor with the offer
 `["h2"]`, a `run` call refuses an unoffered selection at the handshake as
 `Failure.transport (.transport (.tlsFailed .handshake))`, an absent selection as
 `Failure.transport (.transport (.unsupportedAlpn "none"))`, and a defensive selection other than
@@ -1103,6 +1149,91 @@ focused command is in `AGENTS.md`:
 
 ```bash
 nix develop "path:$PWD" -c timeout --kill-after=1s 60s bash -c 'cd packages/transport-leanin && artifacts=$(mktemp -d /tmp/transport-leanin-tls-h2.XXXXXX) && trap "rm -rf \"$artifacts\"" EXIT && mkdir -p "$artifacts/certificates" && cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-h2-peer" check/TlsH2Peer.c -lssl -lcrypto && lake build transport-leanin-tls-h2-client-contract && TRANSPORT_LEANIN_TLS_PEER="$artifacts/tls-h2-peer" TRANSPORT_LEANIN_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-h2-client-contract'
+```
+
+The TLS server-name override contract for the direct `https` routes is
+`transport-leanin-tls-server-name-contract` (`check/TlsServerNameContract.lean`, root module
+`TlsServerNameContract`, `srcDir := "check"`; loopback peer `check/TlsServerNamePeer.c`) and runs
+from the package directory as its own `lake_exe` linking `-luv -lssl -lcrypto`. It requires
+`TRANSPORT_LEANIN_TLS_SERVER_NAME_PEER` and `TRANSPORT_LEANIN_TLS_SERVER_NAME_CERTS`; the
+certificate material is generated at run time with `openssl` in a temporary directory outside the
+repository (a CA, an untrusted CA, a server leaf with `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`,
+a bad CA file, and a client CA and identity for mTLS), and the peer binds only `127.0.0.1`. Its
+eight rows are `h1-direct-override-success`, `h1-no-override-hostname-mismatch`,
+`h1-wrong-override-hostname-mismatch`, `h1-untrusted-ca-refusal`, `h1-invalid-override-setup`,
+`h1-negotiation-preserves-override`, `h1-mtls-identity-preserved` and
+`h1-default-none-preserved`; they assert typed success and error outcomes, resolver lookups only
+for `127.0.0.1`, peer-observed `Host`, SNI and client subject, and zero resolver calls and
+accepted sockets for invalid overrides. Each row prints `PASS <id>` or `FAIL <id>: detail` and
+the executable exits nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
+  set -e
+  cd packages/transport-leanin
+  artifacts=$(mktemp -d /tmp/transport-leanin-tls-server-name.XXXXXX)
+  trap "rm -rf \"$artifacts\"" EXIT
+  mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  printf "not a pem certificate\n" > "$certs/bad-ca.crt"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+  printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+  openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=transport-leanin tls server-name client/O=Scidonia Check"
+  printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+  openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-peer" check/TlsServerNamePeer.c -lssl -lcrypto
+  lake build transport-leanin-tls-server-name-contract
+  TRANSPORT_LEANIN_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-peer" TRANSPORT_LEANIN_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-server-name-contract
+'
+```
+
+The TLS server-name override contract for the public client facade is
+`transport-leanin-tls-server-name-client-contract` (`check/TlsServerNameClientContract.lean`,
+root module `TlsServerNameClientContract`, `srcDir := "check"`; loopback peer
+`check/TlsServerNameClientPeer.c`) and runs from the package directory as its own `lake_exe`
+linking `-luv -lssl -lcrypto`. It requires `TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_PEER` and
+`TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_CERTS`; the certificate material is generated at run time
+with `openssl` in a temporary directory outside the repository (a CA, an untrusted CA, a server
+leaf with `SAN DNS:service.example.test,DNS:alt.example.test,DNS:localhost`, a bad CA file, and a
+client CA and identity for mTLS), and the peer binds only `127.0.0.1`. Its thirteen rows are
+`client-standalone-override-protocol-matrix`, `client-client-override-protocol-matrix`,
+`client-originpool-override-protocol-matrix`, `client-no-override-hostname-mismatch`,
+`client-wrong-override-hostname-mismatch`, `client-untrusted-ca-refusal`,
+`client-invalid-override-setup`, `client-mtls-override-success-preserved`,
+`client-default-none-preserved`,
+`client-poolkey-equality-includes-server-name-excludes-resolver`,
+`client-standalone-different-overrides-isolated`, `client-originpool-same-override-shared` and
+`client-originpool-different-overrides-isolated`; they drive `Standalone`, `Client` and
+`OriginPool` across explicit `.http2`, adaptive `.negotiate` and explicit `.http1`, asserting
+typed success and error outcomes, per-connection SNI, `Host`/`:authority` from the URL authority,
+resolver lookups only for `127.0.0.1`, mTLS identity, zero resolver calls and accepted sockets for
+invalid overrides, and pool-key isolation by `tls.serverName` with resolver still excluded. Each
+row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 240s bash -c '
+  set -e
+  cd packages/transport-leanin
+  artifacts=$(mktemp -d /tmp/transport-leanin-tls-server-name-client.XXXXXX)
+  trap "rm -rf \"$artifacts\"" EXIT
+  mkdir -p "$artifacts/certificates"; certs="$artifacts/certificates"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/ca.key" -out "$certs/ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/untrusted-ca.key" -out "$certs/untrusted-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name untrusted CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client-ca.key" -out "$certs/client-ca.crt" -days 2 -subj "/CN=transport-leanin tls server-name client CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+  printf "not a pem certificate\n" > "$certs/bad-ca.crt"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/server.key" -out "$certs/server.csr" -subj "/CN=service.example.test"
+  printf "subjectAltName=DNS:service.example.test,DNS:alt.example.test,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > "$certs/server.ext"
+  openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.crt" -CAkey "$certs/ca.key" -CAcreateserial -out "$certs/server.crt" -days 2 -sha256 -extfile "$certs/server.ext"
+  openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$certs/client.key" -out "$certs/client.csr" -subj "/CN=transport-leanin tls server-name client/O=Scidonia Check"
+  printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > "$certs/client.ext"
+  openssl x509 -req -in "$certs/client.csr" -CA "$certs/client-ca.crt" -CAkey "$certs/client-ca.key" -CAcreateserial -out "$certs/client.crt" -days 2 -sha256 -extfile "$certs/client.ext"
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-client-peer" check/TlsServerNameClientPeer.c -lssl -lcrypto
+  lake build transport-leanin-tls-server-name-client-contract
+  TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_PEER="$artifacts/tls-server-name-client-peer" TRANSPORT_LEANIN_TLS_SERVER_NAME_CLIENT_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-server-name-client-contract
+'
 ```
 
 The client facade benchmark `bench/contracts/client-facade-bench.sh` runs from the repository

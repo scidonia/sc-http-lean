@@ -7,7 +7,8 @@
   constructor is private, so every public value comes from `Origin.ofUrl?` with readable fields.
 
   Connection-level security lives here and never on a request: TLS verification is always enabled
-  with an optional additional CA bundle, a client identity is a certificate and key pair, and
+  with an optional additional CA bundle and an optional server-name override for SNI and
+  peer-certificate verification, a client identity is a certificate and key pair, and
   TLS 1.3 post-handshake authentication is off by default. Retry, redirect and body limits reuse
   the existing policy and wire defaults, and the protocol plan is decided by `Http.Protocol.decide`
   from the destination's strategy and security. Nothing here opens a connection or reads a clock.
@@ -76,9 +77,37 @@ deriving Repr, BEq, DecidableEq
 structure TlsConfig where
   verification : Verification := {}
   clientIdentity : Option ClientIdentity := none
+  /-- Optional TLS server name used for SNI and peer-certificate verification instead of the URL
+  authority. `none` verifies the connection against the URL host as before; the authority still
+  names the connection address, origin, redirect/credential policy, and `Host` header. The
+  override is a DNS server name and is never resolved. -/
+  serverName : Option String := none
   /-- Whether TLS 1.3 post-handshake authentication is offered, default `false`. -/
   postHandshakeAuth : Bool := false
 deriving Repr, BEq, DecidableEq
+
+namespace TlsConfig
+
+/-- Whether `name` is a valid DNS server name for `TlsConfig.serverName`: a non-empty ASCII
+hostname of dot-separated labels, each 1–63 characters of ASCII letters, digits, or hyphens,
+starting and ending with a letter or digit, with a total length of at most 253 bytes, no leading
+or trailing dot, and no empty label. Dotted-decimal IPv4 matches the grammar; an IPv6 literal,
+whitespace or control characters, non-ASCII text, `_`, `:`, `/`, a leading or trailing hyphen, the
+empty string, and an overlong name do not. -/
+def validServerName (name : String) : Bool :=
+  let isAlnum (c : Char) : Bool :=
+    ('A' ≤ c && c ≤ 'Z') || ('a' ≤ c && c ≤ 'z') || ('0' ≤ c && c ≤ '9')
+  let validLabel (label : String) : Bool :=
+    let chars := label.toList
+    let bounded := chars.length ≥ 1 && chars.length ≤ 63
+    let edges :=
+      match chars.head?, chars.getLast? with
+      | some first, some last => isAlnum first && isAlnum last
+      | _, _ => false
+    bounded && edges && chars.all (fun c => isAlnum c || c == '-')
+  !name.isEmpty && name.length ≤ 253 && (name.splitOn ".").all validLabel
+
+end TlsConfig
 
 /-- Pure destination configuration keyed by canonical origin. Its public constructor accepts only
 a canonical `Origin` value, since that type cannot be built noncanonically from outside. -/

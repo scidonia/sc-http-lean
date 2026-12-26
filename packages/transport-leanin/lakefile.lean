@@ -366,3 +366,23 @@ lean_exe «transport-leanin-client-h2-coalesce-contract» where
   root := `ClientH2CoalesceContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned TLS server-name override behavior contract for the direct `https` routes: a
+runtime-generated CA and DNS-name leaf over a loopback TLS peer, a recording resolver that serves
+only `127.0.0.1`, and the public `openStream`, `openExchange`, `connect`, `Negotiation`, mTLS, and
+refusal outcomes. Its root module arrives with the check source, and the executable links the
+same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-tls-server-name-contract» where
+  root := `TlsServerNameContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned TLS server-name override behavior contract for the public client facade: the
+`Standalone`, `Client` and `OriginPool` routes over a loopback TLS peer for the five protocol/ALPN
+modes, typed hostname, CA and invalid-override refusals, mTLS and default `none`, pure `PoolKey`
+equality, and per-connection/SNI isolation and sharing. Its root module arrives with the check
+source, and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-tls-server-name-client-contract» where
+  root := `TlsServerNameClientContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

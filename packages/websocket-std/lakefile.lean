@@ -50,3 +50,10 @@ lean_exe «websocket-std-check» where
   srcDir := "check"
   extraDepTargets := #[`«websocket-std-check-support»]
   moreLinkArgs := #["-lssl", "-lcrypto"]
+
+/-- The TLS server-name override contract executable: WebSocketStd wss rows against runtime-
+certified loopback peers. -/
+lean_exe «websocket-std-tls-server-name-contract» where
+  root := `TlsServerNameWssContract
+  srcDir := "check"
+  moreLinkArgs := #["-lssl", "-lcrypto"]

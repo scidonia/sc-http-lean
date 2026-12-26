@@ -1173,8 +1173,9 @@ validation, and the carrier's name resolution and TCP connect, are `.setup`; TLS
 and handshake failures for `wss` are `.tlsHandshake`; every failure after the transport connection
 succeeds, including writing the upgrade request, reading and validating the response, and taking
 over the carrier, is `.httpUpgrade`. The failure's rendering is the phase name, `": "`, and the
-cause's unchanged rendering. TLS trust — the platform roots plus an optional caller CA file,
-always with hostname verification — is exactly the transport's. -/
+  cause's unchanged rendering. TLS trust — the platform roots plus an optional caller CA file and
+  an optional `config.transport.tlsServerName` override for SNI and hostname verification — is
+  exactly the transport's. -/
 def connect (config : Config) (url : String) : IO (Except ConnectFailure Client) := do
   match Url.parse? url with
   | none => pure (.error ⟨.setup, .protocol s!"invalid websocket URL: {url}"⟩)

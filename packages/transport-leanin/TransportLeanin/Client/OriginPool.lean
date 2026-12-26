@@ -3,7 +3,8 @@
 
   An `OriginPool` holds refcounted per-worker entries keyed by `(worker, PoolKey)`; the
   `PoolKey` is the canonical origin plus the connection security, protocol and transport
-  configuration (resolver excluded). Multiple `Client`s that reference the pool and use the
+  configuration, including the TLS server-name override carried by `TlsConfig.serverName`
+  (resolver excluded). Multiple `Client`s that reference the pool and use the
   same key on the same worker share one connection backend; a differing key never shares.
   `Client.close` decrements the entries it referenced and an entry closes when its last
   reference drops. `OriginPool.close` refuses new retains/uses with the typed `closed` error

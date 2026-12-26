@@ -96,6 +96,29 @@ To send a request, pick a client package:
   verified TLS HTTP/2 on `Client`/`Standalone`/`OriginPool` under explicit `.http2`; HTTPS
   `.negotiate` on those pooled/multiplexed routes performs one verified TLS ALPN `["h2", "http/1.1"]`
   handshake and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool.
+- Client TLS server-name override: `Http.Client.TlsConfig.serverName : Option String := none` is
+  exposed as `TransportLeanin.Config.tlsServerName : Option String := none` and
+  `TransportStd.Config.tlsServerName : Option String := none` (with
+  `Config.tlsVerificationHost`), and the WebSocket clients pass it through
+  `Config.transport.tlsServerName`. When `some name`, TLS SNI and peer-certificate verification
+  use that DNS name while the URL authority still names the connection address, the resolver
+  input, the canonical origin, redirect/credential policy, and the HTTP/WebSocket `Host` header;
+  `none` verifies the URL host as before. The override is never DNS-resolved. A valid name is a
+  non-empty ASCII DNS hostname of dot-separated labels of 1 to 63 letters, digits, or hyphens,
+  each starting and ending with a letter or digit, at most 253 bytes total, with no leading or
+  trailing dot or empty label; IPv4 dotted-decimal matches, while an IPv6 literal, whitespace,
+  control or NUL characters, non-ASCII text, `_`, `:`, `/`, an edge hyphen, an empty string, and
+  overlong labels or names are invalid. An invalid `https` override is refused before any
+  resolver lookup or socket as the typed setup refusal (`Error.tlsFailed .setup`,
+  `Error.tls .setup`, the client facade's `.transport (.tlsFailed .setup)`, or WebSocketStd
+  phase `.setup` with cause `.transport (.tls .setup)`); a wrong override, or no override against
+  a certificate that does not name the URL host, fails as the existing `hostnameMismatch`, an
+  untrusted or unreadable CA as `untrustedCa` or `caFile`,
+  and mTLS client identity is unaffected. On the pooled/multiplexed client, the override is part
+  of `PoolKey` through `TlsConfig`, so different overrides never share a pool entry while the
+  resolver stays excluded. The resolver/hosts workaround that mapped a certificate DNS name to
+  loopback is superseded; `resolver` resolves only the URL authority, and `sc_tls` is unchanged
+  at `v0.9.0`.
 - Protocol preference lives in `Config.protocol` (default `.negotiate`) and the
   `TransportStd.Negotiation` / `TransportLeanin.Negotiation` decision functions.
 - Request signing is configured with `Http.Session.Config.profile` and/or `Config.signer`, with
@@ -360,9 +383,13 @@ v0.26.1)**.
   and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool, caching the
   choice per `(worker, origin, PoolKey)` with no post-selection fallback. One-shot exchange routes
   stay HTTP/1.1 TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay cleartext, `TransportStd` is
-  HTTP/1.1, HTTP/2 supports non-retaining `.streaming` with `StreamOptions.retainBody := false`
-  and additive `StreamOptions.coalesceChunkSize` DATA-piece coalescing, and `postHandshakeAuth`
-  is unmapped in `TransportLeanin.Config`.
+  HTTP/1.1 with the same `tlsServerName` override, HTTP/2 supports non-retaining `.streaming`
+  with `StreamOptions.retainBody := false` and additive `StreamOptions.coalesceChunkSize`
+  DATA-piece coalescing, and `postHandshakeAuth` is unmapped in `TransportLeanin.Config`. Client
+  TLS verification is mandatory: the optional server-name override uses a DNS-name identity for
+  SNI and certificate verification while the URL authority remains the connect address, resolver
+  input, and `Host` header; `none` preserves URL-host verification; the override is never
+  resolved; an IPv6-literal override is refused; and the resolver workaround is superseded.
 - `Http.Session` stream policy applies retry, redirect, trace and body bounds to await-only,
   duplex, subscription and streaming streams. `.streaming` delivers the head before body DATA,
   incremental non-empty pieces, optional trailers and `.end`. HTTP/1.1 writes the request head and

@@ -68,3 +68,10 @@ lean_exe «transport-std-h2-carrier-check» where
   root := `H2CarrierCheck
   srcDir := "check"
   moreLinkArgs := opensslLinkArgs
+
+/-- The TLS server-name override contract executable: TransportStd direct and Client rows against
+runtime-certified loopback peers. -/
+lean_exe «transport-std-tls-server-name-contract» where
+  root := `TlsServerNameContract
+  srcDir := "check"
+  moreLinkArgs := opensslLinkArgs

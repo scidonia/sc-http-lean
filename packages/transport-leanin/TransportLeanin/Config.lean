@@ -2,9 +2,10 @@
   What one exchange is told about its response bounds, its reads, and its TLS verification.
 
   There is no switch that disables certificate verification: the shared `Tls.Session` verifies the
-  chain and the peer name, and this adapter exposes the trust anchor, an optional client identity,
-  and the ALPN offer it adds to that verification. A missing or failing anchor is a typed TLS
-  refusal, never a silent downgrade.
+  chain and the peer name, and this adapter exposes the trust anchor, an optional server-name
+  override for SNI and name verification, an optional client identity, and the ALPN offer it adds
+  to that verification. A missing or failing anchor is a typed TLS refusal, never a silent
+  downgrade.
 -/
 import Http.Protocol
 import Http.Wire.Types
@@ -68,6 +69,12 @@ structure Config where
   key that does not match its certificate is refused as
   `Error.tlsFailed (Tls.Error.clientKeyCheck)`. -/
   tlsClientKeyFile : Option String := none
+  /-- Optional TLS server name used for SNI and peer-certificate verification over `https`
+  instead of the URL authority. The connection address, resolver input, canonical origin,
+  redirect/credential policy, and `Host` header still come from the URL authority, and the name is
+  never resolved. An invalid name is refused as `Error.tlsFailed (Tls.Error.setup)` before any
+  socket or resolver work; `none` verifies against the URL host as before. -/
+  tlsServerName : Option String := none
   /-- The ALPN protocols offered on an `https` exchange, in preference order. The session sends
   them in this order and the adapter does not reorder them. -/
   tlsAlpn : Array String := #["http/1.1"]
@@ -77,6 +84,16 @@ structure Config where
   routes (`openStream`, `openExchange`, `connect`, and the H2 routes) read only their existing
   fields and `tlsAlpn`; `TransportLeanin.Negotiation.configure` sets `tlsAlpn` from the plan. -/
   protocol : Http.Protocol.Preference := .negotiate
+
+namespace Config
+
+/-- The host the TLS session verifies and sends as SNI: the configured `tlsServerName` override
+when present, otherwise the URL host. The connection address and `Host` header stay the URL
+authority. -/
+def tlsVerificationHost (config : Config) (urlHost : String) : String :=
+  config.tlsServerName.getD urlHost
+
+end Config
 
 /-- The runtime seams, cancellation token, and bounds one exchange runs under.
 
