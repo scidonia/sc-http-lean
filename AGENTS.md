@@ -4383,8 +4383,11 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
 - H3 client documentation and benchmark shape: asserts the documented `Http.H3` core and
   `TransportQuic` surface, exact `leanin-quic` and inherited pins, core/package check commands,
-  honest limits, and pure-codec benchmark rows, with same-run positive and negative controls
-  and guards against premature route, peer, or protocol advertisement and local identifiers:
+  honest limits, and pure-codec benchmark rows, plus the H3D2 client protocol policy facts in
+  `README.md`, `AGENTS.md`, `docs/PERFORMANCE.md`, and the transport READMEs and the
+  comment-stripped source absence of Alt-Svc/QUIC/UDP/`h3` tokens in the client policy sources,
+  with same-run positive and negative controls and guards against premature route, peer, or
+  protocol advertisement and local identifiers:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
