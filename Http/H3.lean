@@ -24,11 +24,16 @@
     arithmetic, the connection-level decoder with incremental encoder-stream instructions,
     dynamic inserts and blocked field sections, the static-table/literal-only field-section
     encoder, and typed errors mapped to the QPACK error codes.
+  * `Http.H3.Request` holds the pure request, response-event and per-request outcome values,
+    request pseudo-header field construction, and request-head validation.
+  * `Http.H3.Connection` is the deterministic client connection engine: `State`, `Event`,
+    `Action`, `step`, and `failAll` sequence request streams, control and QPACK streams,
+    SETTINGS, GOAWAY, cancellation, deadline, and typed connection failures.
 
   Nothing here opens a socket, reads a clock, or imports a runtime, a driver, or an effectful
-  module: a consumer can carry these bytes over any transport it already owns. This module is
-  a codec, not a connection; it does not sequence streams, apply flow control, or exchange
-  frames.
+  module: a consumer can carry these bytes over any transport it already owns. The codec and
+  connection engine make no transport calls themselves; an adapter performs the actions the
+  connection engine returns.
 -/
 import Http.H3.VarInt
 import Http.H3.Error
@@ -36,3 +41,5 @@ import Http.H3.Settings
 import Http.H3.Frame
 import Http.H3.Field
 import Http.H3.Qpack
+import Http.H3.Request
+import Http.H3.Connection
