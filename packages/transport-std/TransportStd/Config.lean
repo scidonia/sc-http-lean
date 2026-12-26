@@ -10,6 +10,11 @@
   deadline is measured by one exchange from the moment it starts, and a cancelled exchange stops at
   a parked read or at the next phase boundary. Setup waiting is bounded by the earlier of the setup
   timeout and the exchange deadline; the native lookup and connect themselves are not cancelled.
+
+  Protocol policy: `.negotiate` is the single adaptive HTTP/2/HTTP/1.1 ALPN handshake and never
+  offers `h3`; `.http3` is explicit-only and refused typed before any socket or carrier work.
+  This adapter is the TCP/TLS HTTP/1.1 and HTTP/2 route while `TransportQuic` is the separate
+  UDP/QUIC explicit HTTP/3 route until unified integration.
 -/
 import Http.Protocol
 import Http.Wire.Types
@@ -84,11 +89,12 @@ structure Config where
   `TransportStd.H2Carrier.connect` does not read this field: that route offers only `h2` and
   refuses any other selection as `H2Carrier.ConnectError.alpnMismatch`. -/
   tlsAlpn : Array String := #[]
-  /-- The protocol preference consulted by `TransportStd.Negotiation`. `.negotiate` chooses the
-  best protocol the destination and adapter support, while `.http1`, `.http2`, and `.http3`
-  force one and return a typed refusal before any socket work when it is unsupported. Existing
-  routes (`exchange`, `openExchange`, `connect`, `H2Carrier.connect`) read only their existing
-  fields and `tlsAlpn`; `TransportStd.Negotiation.configure` sets `tlsAlpn` from the plan. -/
+  /-- The protocol preference consulted by `TransportStd.Negotiation`. `.negotiate` is the single
+  adaptive HTTP/2 with HTTP/1.1 fallback ALPN handshake and never offers `h3`; `.http1` and
+  `.http2` force one protocol; `.http3` is explicit-only and refused typed before any socket or
+  carrier work. Existing routes (`exchange`, `openExchange`, `connect`, `H2Carrier.connect`) read
+  only their existing fields and `tlsAlpn`; `TransportStd.Negotiation.configure` sets `tlsAlpn`
+  from the plan. -/
   protocol : Http.Protocol.Preference := .negotiate
 
 namespace Config

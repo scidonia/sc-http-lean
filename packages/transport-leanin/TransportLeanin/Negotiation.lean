@@ -4,9 +4,13 @@
   This seam turns a `Config.protocol` preference and a request destination into a pure
   `Http.Protocol.Plan` and applies that plan to the existing routes. This adapter carries
   HTTP/1.1 over `http` and `https`, cleartext h2c prior knowledge, and verified TLS HTTP/2 with
-  ALPN `h2` on the pooled/multiplexed client routes; `.http3` is refused typed before any carrier
-  work. The overall `plan` reports `http2`/`tls` with ALPN `["h2"]` for explicit `.http2` on
-  `https`, and `http2`/`tls` with ALPN `["h2", "http/1.1"]` and `fallback := some .http1` for
+  ALPN `h2` on the pooled/multiplexed client routes; `.http3` is explicit-only and refused typed
+  before any carrier work, never auto-selected. The policy is that `.negotiate` is the single
+  adaptive H2/H1 ALPN handshake and never offers `h3`; `TransportLeanin.Client` is the TCP/TLS
+  HTTP/1.1 and HTTP/2 route while `TransportQuic` is the separate UDP/QUIC explicit HTTP/3 route
+  until unified integration. The overall `plan` reports `http2`/`tls` with ALPN `["h2"]` for
+  explicit `.http2` on `https`, and `http2`/`tls` with ALPN `["h2", "http/1.1"]` and
+  `fallback := some .http1` for
   `.negotiate` on `https` (the pooled/multiplexed backend performs one verified TLS handshake
   offering that list and selects an HTTP/2 actor for `h2` or its bounded HTTP/1.1 TLS pool for
   `http/1.1` or no ALPN); cleartext `.negotiate` and `.http2` select h2c prior knowledge.

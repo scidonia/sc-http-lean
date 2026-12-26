@@ -6,6 +6,10 @@
   server-name override carried by `TlsConfig.serverName`. Path, query and request headers never
   participate, and the function-valued `resolver` is deliberately excluded (two configurations
   differing only in resolver share an entry and use the resolver of the entry's opening owner).
+  `ConnectionConfig` and `PoolKey` carry the same `Http.Protocol.Preference` consistently;
+  `.negotiate` is the single adaptive H2/H1 ALPN handshake that never offers `h3`, `.http3` is
+  explicit-only and refused typed before any socket or pool entry, and this client is the TCP/TLS
+  HTTP/1.1 and HTTP/2 route while `TransportQuic` is the separate UDP/QUIC explicit HTTP/3 route.
 -/
 import Http.Client.Config
 import Http.Wire.Types
@@ -21,7 +25,9 @@ open Http
 limits, TLS plaintext read geometry, connect budget and resolver. No `Repr`/`BEq`: `resolver` is
 function-valued. -/
 structure ConnectionConfig where
-  /-- Strategy-level protocol preference. -/
+  /-- Strategy-level protocol preference, carried unchanged into `PoolKey.protocol`. The default
+  `.negotiate` is the adaptive H2/H1 ALPN handshake and never offers `h3`; `.http3` is
+  explicit-only and refused typed before any socket or pool work. -/
   protocol : Http.Protocol.Preference := .negotiate
   /-- Connection-level TLS/mTLS/verification settings, including the optional TLS server-name
   override used for SNI and peer-certificate verification. -/
@@ -40,7 +46,7 @@ security, protocol and transport configuration. The resolver is function-valued 
 structure PoolKey where
   /-- Canonical destination origin. -/
   origin : Http.Client.Origin
-  /-- Protocol preference. -/
+  /-- Protocol preference, matching the connection configuration's `protocol`. -/
   protocol : Http.Protocol.Preference
   /-- TLS/mTLS/verification settings, including the TLS server-name override for SNI and
   peer-certificate verification. -/

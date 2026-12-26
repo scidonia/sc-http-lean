@@ -9,6 +9,10 @@
   Construction plans the protocol through `Negotiation.plan` and opens no socket; the actor and,
   for an adaptive backend, the first negotiation open lazily on the first request. All socket and
   protocol state stays on the owner lane; a selected protocol never falls back to the other.
+  The client protocol policy is `.negotiate` as the single adaptive H2/H1 ALPN handshake that
+  never offers `h3`; `.http3` is explicit-only and refused typed before any socket or pool work;
+  `TransportLeanin.Client` is the TCP/TLS HTTP/1.1 and HTTP/2 route while `TransportQuic` is the
+  separate UDP/QUIC explicit HTTP/3 route until unified integration.
 
   HTTP/1.1 `.streaming` is request-body write-first: `Connection.start` writes the rendered
   request head and the whole request body or `bodySource` before the response head is read, so

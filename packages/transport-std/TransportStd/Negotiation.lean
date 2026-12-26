@@ -7,9 +7,12 @@
   the one-shot HTTP/2 exchange or falls back to HTTP/1.1. Explicit `.http2` on `https` uses
   `TransportStd.H2Carrier.connect`, which offers only `h2` and refuses any other selection before
   a request byte is written. Cleartext carries HTTP/1.1 only; `.http2` on cleartext and `.http3`
-  are refused typed before any socket or carrier work. Existing routes are unchanged and read
-  only their existing fields and `tlsAlpn`; callers reach this seam through
-  `TransportStd.Negotiation`.
+  are refused typed before any socket or carrier work. `.negotiate` is the single adaptive H2/H1
+  ALPN handshake and never offers `h3`; `.http3` is explicit-only and refused typed before any
+  socket or carrier work, never auto-selected. This adapter is the TCP/TLS HTTP/1.1 and HTTP/2
+  route while `TransportQuic` is the separate UDP/QUIC explicit HTTP/3 route until unified
+  integration. Existing routes are unchanged and read only their existing fields and `tlsAlpn`;
+  callers reach this seam through `TransportStd.Negotiation`.
 -/
 import Http.Protocol
 import TransportStd.Config
