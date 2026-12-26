@@ -157,18 +157,19 @@ file states the upstream project, release, license, and blob it came from, and p
 - Project: `leanin-quic`
 - Copyright: 2026, Scidonia Limited (see the upstream `NOTICE`)
 - Upstream: <https://github.com/scidonia/leanin-quic>
-- Pinned commit: `c0e1c747cc8051aea057573b5f2c1610e278fc1a` (package subdirectory
+- Pinned commit: `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`,
+  annotated tag object `b136c2018a5ff37a22aacbefd343013cda65ed35`, package subdirectory
   `packages/quic-driver`)
 - License: Apache License 2.0 (see the upstream `LICENSE` and `NOTICE`)
 
 `packages/transport-quic` consumes the upstream `packages/quic-driver` package from this commit;
 no leanin-quic source is copied into this repository. The upstream driver's inherited pins are:
 
-- `leanin`: `v0.30.0`, commit `6d07ef3f43296b257f7798846d05a051069c976c`
+- `leanin`: `v0.34.1`, commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099`
   (<https://github.com/scidonia/leanin>), Apache License 2.0; `packages/transport-quic` declares
   a direct top-level `leanin` requirement at this pin so the inherited `leanin-core` path entry
   resolves inside the materialized checkout without editing upstream.
-- `sc-tls-lean` (`sc_tls`): `v0.8.0`, commit `766d720d0cc55416b634772b192f807265c2e6c2`
+- `sc-tls-lean` (`sc_tls`): `v0.9.0`, commit `d6496a88f9a08288b9fb418a40144095175deb86`
   (<https://github.com/scidonia/sc-tls-lean>), Apache License 2.0.
 - `sc-crypto-ffi` from `sc-crypto-lean`: `v0.2.0`, commit
   `8541e02454cc9202f4bc681607d2ef726efc6662` (<https://github.com/scidonia/sc-crypto-lean>,
@@ -178,7 +179,7 @@ The four fixture bundles under `packages/transport-quic/tests/fixtures/` are tra
 provisioning inputs for `packages/transport-quic/tests/contract-package.sh`; they are copies of
 the upstream bundles and are not built or linked as source:
 
-- `leanin-quic-c0e1c747cc8051aea057573b5f2c1610e278fc1a.bundle`
-- `leanin-v0.30.0.bundle`
-- `sc-tls-lean-v0.8.0.bundle`
+- `leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle`
+- `leanin-v0.34.1.bundle`
+- `sc-tls-lean-v0.9.0.bundle`
 - `sc-crypto-lean-v0.2.0.bundle`

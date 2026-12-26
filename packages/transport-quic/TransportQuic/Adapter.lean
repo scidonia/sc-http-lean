@@ -422,6 +422,13 @@ partial def flushQueue (ctx : TurnContext) (st : AdapterState) (h3Id : Nat) :
                             queuedBytes := satSub streamState.queuedBytes bytes.size }
                         flushQueue ctx (setLocal st h3Id next) h3Id
                   | .deferred _ => pure st
+                  | .refused (.engine .invalidState) =>
+                      -- QUIC congestion admission refuses a write while the in-flight window is
+                      -- full instead of parking it. Keep the queued write and its accounting
+                      -- intact: the incoming ACK packets drive later live-hook turns, which retry
+                      -- `flushStreams` once congestion window is available. This is not a
+                      -- connection failure.
+                      pure st
                   | .refused error =>
                       let next :=
                         { streamState with

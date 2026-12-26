@@ -459,6 +459,7 @@ require_command contract-matrix 'bench/contracts/serving-matrix-shape.sh'
 require_command contract-anchors 'bench/contracts/anchor-servers.sh'
 require_command contract-dispatcher 'bench/contracts/dispatcher-shape.sh'
 require_command contract-h3-shape 'bench/contracts/h3-client-shape.sh'
+require_command contract-h3-bench-shape 'bench/contracts/h3-client-bench-shape.sh'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS reproducing: real invocations named\n'
 fi
@@ -14357,6 +14358,530 @@ if ! ad_check_guards "$doc"; then
 fi
 if [ "$ad_group_fail" -eq 0 ]; then
   printf 'PASS section-ad: adaptive ALPN benchmark heading, construction/host/command/provenance/limits/cadence facts, unchanged peer sha256 relation, 4-row table with row-local unit/construction cells, and section guards present\n'
+fi
+
+# --- Recorded workstation development-loop HTTP/3 end-to-end client benchmark section ---
+h3e2e_pure_heading='## Recorded workstation development-loop HTTP/3 pure-codec microbenchmarks'
+h3e2e_heading='## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic c0e1c747, provisional)'
+h3e2e_hist_heading='## Historical benchmark naming'
+h3e2e_lakefile='packages/transport-quic/lakefile.lean'
+h3e2e_quic_pin="$(sed -n 's/.*require «quic-driver» from git "[^"]*" @ "\([^"]*\)".*/\1/p' "$h3e2e_lakefile" | head -n 1)"
+h3e2e_pin_provisional=0
+if [ "$h3e2e_quic_pin" = "c0e1c747cc8051aea057573b5f2c1610e278fc1a" ]; then
+  h3e2e_pin_provisional=1
+fi
+h3e2e_table_header='| Round | Scenario | Arm | Concurrency | Requests | Completed | Failed | Cancelled | Deadline exceeded | Reset | Body bytes | Upload bytes | Wall s (s) | Req/s (req/s) | Req/s unit and construction | MiB/s (MiB/s) | MiB/s unit and construction | p50_us (us) | p99_us (us) | Latency unit and construction | handshake_us (us) | Handshake unit and construction | Connections | Handshakes | Client CPU (s) | Client CPU unit and construction | Client RSS peak (KiB) | Client RSS unit and construction | Execution | Pin status |'
+h3e2e_peer_header='| Round | Accepted connections | Requests | Request body bytes | Response body bytes | Resets | Stops | Peer CPU (s) | Peer CPU unit and construction | Peer RSS peak (KiB) | Peer RSS unit and construction |'
+h3e2e_section() {
+  awk -v h="$h3e2e_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+h3e2e_section_flat() {
+  h3e2e_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+h3e2e_line_of() {
+  awk -v h="$1" '$0 == h {print NR; exit}' "$2"
+}
+h3e2e_section_rows() {
+  local path="$1" header="$2"
+  awk -v h="$h3e2e_heading" -v hdr="$header" '
+    $0 == h {sec=1; next}
+    sec && /^## / {exit}
+    sec && $0 == hdr {on=1; next}
+    on && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)*[[:space:]]*\|$/) next
+      print
+      next
+    }
+    on {exit}
+  ' "$path"
+}
+h3e2e_final_heading_of() {
+  grep -E '^## Recorded workstation development-loop HTTP/3 end-to-end client benchmark \(.*final\)$' "$1" |
+    grep -vF 'provisional' | head -n 1
+}
+h3e2e_final_section_rows() {
+  local path="$1" header="$2" final_heading
+  final_heading="$(h3e2e_final_heading_of "$path" || true)"
+  [ -n "$final_heading" ] || return 0
+  awk -v h="$final_heading" -v hdr="$header" '
+    $0 == h {sec=1; next}
+    sec && /^## / {exit}
+    sec && $0 == hdr {on=1; next}
+    on && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)*[[:space:]]*\|$/) next
+      print
+      next
+    }
+    on {exit}
+  ' "$path"
+}
+h3e2e_required_facts() {
+  cat <<'H3E2E_FACTS'
+heading-token@@@HTTP/3 end-to-end client benchmark
+provisional@@@provisional
+pending-final@@@pending-final
+pin-short@@@leanin-quic c0e1c747
+pin-full@@@c0e1c747cc8051aea057573b5f2c1610e278fc1a
+pin-status@@@pin_status=provisional
+host@@@Host
+kernel@@@kernel
+cpu@@@CPU
+lean@@@Lean
+git-head@@@git head
+load@@@load
+pins-leanin@@@leanin v0.30.0
+pins-tls@@@sc_tls v0.8.0
+pins-crypto@@@sc-crypto-ffi v0.2.0
+certs-runtime@@@runtime-generated
+certs-ca@@@loopback CA
+certs-dns@@@DNS:localhost
+certs-mtls@@@mTLS
+peer-owned@@@benchmark-owned
+peer-loopback@@@loopback-only
+peer-independent@@@not an independent HTTP/3 implementation
+qpack@@@QPACK
+qpack-static@@@static-table/literal-only
+lane@@@one owner lane
+processes@@@separate client and peer processes
+workload-requests@@@requests=10
+workload-warmup@@@warmup=0
+workload-rounds@@@rounds=1
+workload-large@@@large-mib 1,4
+workload-idle@@@idle-ms 10
+workload-timeout@@@timeout-seconds 600
+command@@@nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh
+provenance-sha@@@sha256
+provenance-script@@@bench/scripts/run-h3-client-bench.sh
+provenance-sources@@@packages/transport-quic/bench/
+raw@@@bench/results/
+schema-meta@@@h3bench-meta
+schema-peer@@@h3bench-peer
+scenario-handshake@@@handshake
+scenario-small@@@small-request
+scenario-concurrent@@@concurrent
+scenario-large@@@large-body
+scenario-paused@@@paused-backpressure
+scenario-upload@@@upload-flow-control
+scenario-cancel@@@cancel-deadline-reset
+scenario-reuse@@@reuse-idle
+metric-p50@@@p50_us
+metric-p99@@@p99_us
+metric-handshake@@@handshake_us
+metric-req@@@req_per_s
+metric-mib@@@mib_per_s
+metric-client-cpu@@@client_cpu_s
+metric-peer-cpu@@@peer_cpu_s
+metric-client-rss@@@client_rss_peak_kib
+metric-peer-rss@@@peer_rss_peak_kib
+unit-req@@@req/s; completed / wall_s
+unit-mib@@@MiB/s; body_bytes / wall_s / 1048576
+unit-latency@@@us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event
+unit-handshake@@@us; around Client.start
+unit-client-cpu@@@s; /proc/self/stat utime+stime delta over the measured window
+unit-client-rss@@@KiB; /proc/self/status VmHWM
+unit-peer-cpu@@@s; /proc/<peer_pid>/stat delta over the measured pass
+unit-peer-rss@@@KiB; /proc/<peer_pid>/status VmHWM at round end
+h1h2-cite@@@Recorded HTTPS/TLS client H2 vs H1 benchmark
+h1h2-not-apples@@@not an apples-to-apples
+h1h2-tcp@@@TCP+TLS
+h1h2-udp@@@UDP+QUIC
+h1h2-peer@@@C TLS peer
+h1h2-hpack@@@HPACK
+limits-independent@@@no independent HTTP/3 peer
+limits-22@@@leanin-quic#22
+limits-quadratic@@@quadratic
+limits-16mib@@@16 MiB
+limits-16mib-supported@@@supported but not recorded
+limits-paused@@@paused 4 MiB
+limits-80s@@@80 s
+limits-datagram@@@maxDatagramSize
+limits-pacing@@@pacing
+limits-retry@@@retry
+limits-254@@@#254
+limits-congestion@@@congestion
+limits-no-threshold@@@no thresholds
+limits-not-reference@@@not reference-instance
+cadence@@@re-measure this section when
+cadence-adapter@@@adapter
+cadence-h3@@@Http.H3
+cadence-pins@@@leanin-quic pin
+cadence-peer@@@benchmark peer
+H3E2E_FACTS
+}
+h3e2e_check_headings() {
+  local path="$1" pure_count prov_count pure_line prov_line hist_line final_count final_line final_heading
+  pure_count="$(grep -cxF -- "$h3e2e_pure_heading" "$path" || true)"
+  prov_count="$(grep -cxF -- "$h3e2e_heading" "$path" || true)"
+  if [ "${pure_count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-h3e2e: pure-codec HTTP/3 heading appears %s times, expected exactly 1\n' "${pure_count:-0}" >&2
+    return 1
+  fi
+  if [ "${prov_count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-h3e2e: provisional HTTP/3 end-to-end heading appears %s times, expected exactly 1\n' "${prov_count:-0}" >&2
+    return 1
+  fi
+  pure_line="$(h3e2e_line_of "$h3e2e_pure_heading" "$path")"
+  prov_line="$(h3e2e_line_of "$h3e2e_heading" "$path")"
+  hist_line="$(h3e2e_line_of "$h3e2e_hist_heading" "$path")"
+  if [ -z "$pure_line" ] || [ -z "$prov_line" ] || [ -z "$hist_line" ] ||
+    [ "$pure_line" -ge "$prov_line" ] || [ "$prov_line" -ge "$hist_line" ]; then
+    printf 'FAIL headings-h3e2e: provisional end-to-end heading not ordered after pure-codec HTTP/3 and before Historical benchmark naming\n' >&2
+    return 1
+  fi
+  final_count="$(grep -E '^## Recorded workstation development-loop HTTP/3 end-to-end client benchmark \(.*final\)$' "$path" |
+    grep -vF 'provisional' | awk 'END {print NR}')"
+  if [ "$h3e2e_pin_provisional" -eq 1 ]; then
+    if [ "${final_count:-0}" -ne 0 ]; then
+      printf 'FAIL headings-h3e2e: final heading present while lakefile pins leanin-quic c0e1c747\n' >&2
+      return 1
+    fi
+    if ! h3e2e_section "$path" | grep -qiF -- 'pending-final'; then
+      printf 'FAIL headings-h3e2e: provisional section lacks explicit pending-final note\n' >&2
+      return 1
+    fi
+  else
+    if [ "${final_count:-0}" -ne 1 ]; then
+      printf 'FAIL headings-h3e2e: lakefile pin moved past c0e1c747 but final heading count is %s, expected 1\n' "${final_count:-0}" >&2
+      return 1
+    fi
+    final_heading="$(grep -E '^## Recorded workstation development-loop HTTP/3 end-to-end client benchmark \(.*final\)$' "$path" |
+      grep -vF 'provisional' | head -n 1)"
+    final_line="$(h3e2e_line_of "$final_heading" "$path")"
+    if [ -z "$final_line" ] || [ "$final_line" -le "$prov_line" ] || [ "$final_line" -ge "$hist_line" ]; then
+      printf 'FAIL headings-h3e2e: final end-to-end heading not ordered between provisional heading and Historical benchmark naming\n' >&2
+      return 1
+    fi
+    local final_body final_needle
+    final_body="$(awk -v h="$final_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+    for final_needle in 'pin_status=final' 'sha256' 'h3bench'; do
+      if ! printf '%s' "$final_body" | grep -qF -- "$final_needle"; then
+        printf 'FAIL headings-h3e2e: final section lacks %s\n' "$final_needle" >&2
+        return 1
+      fi
+    done
+  fi
+  return 0
+}
+h3e2e_check_provisional_facts() {
+  local path="$1" flat line needle label bad=0
+  flat="$(h3e2e_section_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-h3e2e: provisional end-to-end benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if ! printf '%s' "$flat" | grep -qiF -- "$needle"; then
+      printf 'FAIL facts-h3e2e: missing %s (%s)\n' "$label" "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(h3e2e_required_facts)"
+  return "$bad"
+}
+h3e2e_check_table() {
+  local path="$1" rows count row needle rows_flat missing
+  if ! h3e2e_section "$path" | grep -qxF -- "$h3e2e_table_header"; then
+    printf 'FAIL tables-h3e2e: h3bench table header missing or altered\n' >&2
+    return 1
+  fi
+  if ! h3e2e_section "$path" | grep -qxF -- "$h3e2e_peer_header"; then
+    printf 'FAIL tables-h3e2e: h3bench-peer table header missing or altered\n' >&2
+    return 1
+  fi
+  rows="$(h3e2e_section_rows "$path" "$h3e2e_table_header")"
+  count="$(printf '%s\n' "$rows" | grep -c '^|' || true)"
+  if [ "${count:-0}" -lt 14 ]; then
+    printf 'FAIL tables-h3e2e: h3bench table has %s data rows, expected at least 14\n' "${count:-0}" >&2
+    return 1
+  fi
+  missing=0
+  while IFS= read -r row; do
+    [ -z "$row" ] && continue
+    if ! [[ $row =~ ^\|[[:space:]]*[0-9]+[[:space:]]*\| ]]; then
+      missing=$((missing + 1))
+      continue
+    fi
+    for needle in \
+      'req/s; completed / wall_s' \
+      'MiB/s; body_bytes / wall_s / 1048576' \
+      'us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event' \
+      'us; around Client.start' \
+      's; /proc/self/stat utime+stime delta over the measured window' \
+      'KiB; /proc/self/status VmHWM' \
+      '| native | provisional |'; do
+      if [[ $row != *"$needle"* ]]; then
+        missing=$((missing + 1))
+        break
+      fi
+    done
+  done <<<"$rows"
+  if [ "$missing" -ne 0 ]; then
+    printf 'FAIL tables-h3e2e: %s h3bench data rows lack a numeric start or row-local unit/construction cell\n' "$missing" >&2
+    return 1
+  fi
+  rows_flat=" $(printf '%s\n' "$rows" | tr '\n' ' ') "
+  for needle in \
+    '| handshake |' '| small-request |' '| concurrent | c1 |' '| concurrent | c4 |' \
+    '| concurrent | c16 |' '| concurrent | c32 |' '| large-body | 1mib |' '| large-body | 4mib |' \
+    '| paused-backpressure | paused |' '| upload-flow-control | upload |' \
+    '| cancel-deadline-reset | cancel |' '| cancel-deadline-reset | deadline |' \
+    '| cancel-deadline-reset | reset |' '| reuse-idle | reuse |'; do
+    if [[ $rows_flat != *"$needle"* ]]; then
+      printf 'FAIL tables-h3e2e: missing recorded row for %s\n' "$needle" >&2
+      return 1
+    fi
+  done
+  if [[ $rows_flat == *'| 16mib |'* ]]; then
+    printf 'FAIL tables-h3e2e: provisional table records a 16mib row, but the 16 MiB arm is supported and not recorded\n' >&2
+    return 1
+  fi
+  rows="$(h3e2e_section_rows "$path" "$h3e2e_peer_header")"
+  count="$(printf '%s\n' "$rows" | grep -c '^|' || true)"
+  if [ "${count:-0}" -lt 1 ]; then
+    printf 'FAIL tables-h3e2e: h3bench-peer table has no data rows\n' >&2
+    return 1
+  fi
+  while IFS= read -r row; do
+    [ -z "$row" ] && continue
+    if ! [[ $row =~ ^\|[[:space:]]*[0-9]+[[:space:]]*\| ]] ||
+      [[ $row != *'s; /proc/<peer_pid>/stat delta over the measured pass'* ]] ||
+      [[ $row != *'KiB; /proc/<peer_pid>/status VmHWM at round end'* ]]; then
+      printf 'FAIL tables-h3e2e: h3bench-peer row lacks numeric start or row-local CPU/RSS unit and construction cells\n' >&2
+      return 1
+    fi
+  done <<<"$rows"
+  return 0
+}
+h3e2e_check_final() {
+  local path="$1" final_heading final_body rows count row
+  final_heading="$(h3e2e_final_heading_of "$path" || true)"
+  if [ -z "$final_heading" ]; then
+    printf 'FAIL final-h3e2e: final end-to-end heading missing while lakefile pin is not c0e1c747\n' >&2
+    return 1
+  fi
+  final_body="$(awk -v h="$final_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  if ! printf '%s\n' "$final_body" | grep -qxF -- "$h3e2e_table_header"; then
+    printf 'FAIL final-h3e2e: final h3bench table header missing or altered\n' >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$final_body" | grep -qxF -- "$h3e2e_peer_header"; then
+    printf 'FAIL final-h3e2e: final h3bench-peer table header missing or altered\n' >&2
+    return 1
+  fi
+  rows="$(h3e2e_final_section_rows "$path" "$h3e2e_table_header")"
+  count="$(printf '%s\n' "$rows" | grep -c '^|' || true)"
+  if [ "${count:-0}" -lt 14 ]; then
+    printf 'FAIL final-h3e2e: final h3bench table has %s data rows, expected at least 14\n' "${count:-0}" >&2
+    return 1
+  fi
+  while IFS= read -r row; do
+    [ -z "$row" ] && continue
+    if [[ $row =~ \|[[:space:]]*provisional[[:space:]]*\| ]]; then
+      printf 'FAIL final-h3e2e: final h3bench table contains a provisional-labelled data row\n' >&2
+      return 1
+    fi
+    if [[ ! $row =~ \|[[:space:]]*final[[:space:]]*\|[[:space:]]*$ ]]; then
+      printf 'FAIL final-h3e2e: final h3bench data row does not end with | final |\n' >&2
+      return 1
+    fi
+  done <<<"$rows"
+  if ! printf '%s\n' "$final_body" | grep -qF -- 'bench/scripts/run-h3-client-bench.sh'; then
+    printf 'FAIL final-h3e2e: final section lacks runner path provenance\n' >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$final_body" | grep -qF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh'; then
+    printf 'FAIL final-h3e2e: final section lacks rerun command provenance\n' >&2
+    return 1
+  fi
+  if [ -z "$h3e2e_quic_pin" ] || ! printf '%s\n' "$final_body" | grep -qF -- "$h3e2e_quic_pin"; then
+    printf 'FAIL final-h3e2e: final section lacks the final lakefile pin %s\n' "$h3e2e_quic_pin" >&2
+    return 1
+  fi
+  return 0
+}
+h3e2e_guard_process_vocab() {
+  h3e2e_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+h3e2e_guard_local_path() {
+  h3e2e_section "$1" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+h3e2e_guard_escape() {
+  h3e2e_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+h3e2e_guard_threshold_claim() {
+  h3e2e_section_flat "$1" | grep -qiE '\b(row|rows|result|results|benchmark|benchmarks|upload|download|throughput|latency|handshake|req_per_s|mib_per_s|p50|p99|cpu|rss)\b[^.]{0,100}\b(must|should|shall) (be|stay|remain) (above|below|under|at least|at most|over|exceed)\b|\b(must|should|shall) (be|stay|remain) (above|below|under|at least|at most|over|exceed)\b[^.]{0,100}\b(threshold|MiB/s|req/s|us|ns|%)|\bfails? (when|if)\b[^.]{0,160}\b(above|below|under|at least|at most)\b'
+}
+h3e2e_guard_public_network_claim() {
+  h3e2e_section_flat "$1" | grep -qiE '\b(runs?|benchmarks?|measures?|executes?) (over|on|against|through) (a |an |the )?(public (network|internet)|remote public)|\bpublic (network|internet)\b[^.]{0,80}\b(HTTP/3 )?(server|endpoint)\b'
+}
+h3e2e_guard_measured_assertion() {
+  h3e2e_section "$1" | grep -qiE '\b(asserts? (a |an )?measured|measured (value|values?) (are|is) asserted)\b'
+}
+h3e2e_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(h3e2e_section "$path")" ]; then
+    printf 'FAIL guards-h3e2e: end-to-end benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  if h3e2e_guard_process_vocab "$path"; then
+    printf 'FAIL guards-h3e2e: process or plan vocabulary in end-to-end benchmark section\n' >&2
+    bad=1
+  fi
+  if h3e2e_guard_local_path "$path"; then
+    printf 'FAIL guards-h3e2e: machine-local, scratch, or /tmp path in end-to-end benchmark section\n' >&2
+    bad=1
+  fi
+  if h3e2e_guard_escape "$path"; then
+    printf 'FAIL guards-h3e2e: escape artifact in end-to-end benchmark section\n' >&2
+    bad=1
+  fi
+  if h3e2e_guard_threshold_claim "$path"; then
+    printf 'FAIL guards-h3e2e: threshold claim in end-to-end benchmark section\n' >&2
+    bad=1
+  fi
+  if h3e2e_guard_public_network_claim "$path"; then
+    printf 'FAIL guards-h3e2e: public-network claim in end-to-end benchmark section\n' >&2
+    bad=1
+  fi
+  if h3e2e_guard_measured_assertion "$path"; then
+    printf 'FAIL guards-h3e2e: declared measured assertion in end-to-end benchmark section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+h3e2e_tmp="$(mktemp -d)"
+h3e2e_control_fail=0
+h3e2e_check_control() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-h3e2e: %s detector result unexpected\n' "$name" >&2
+    h3e2e_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-h3e2e: %s\n' "$name"
+}
+h3e2e_absence_control() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
+  if ! "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  if "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-h3e2e: %s detector result unexpected\n' "$name" >&2
+    h3e2e_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-h3e2e: %s\n' "$name"
+}
+h3e2e_clean="$h3e2e_tmp/clean.md"
+cp -- "$doc" "$h3e2e_clean"
+if grep -qF -- "$h3e2e_heading" "$h3e2e_clean"; then
+  h3e2e_check_control clean-headings h3e2e_check_headings "$h3e2e_clean" "$h3e2e_clean" clean-pass
+  h3e2e_check_control clean-facts h3e2e_check_provisional_facts "$h3e2e_clean" "$h3e2e_clean" clean-pass
+  h3e2e_check_control clean-table h3e2e_check_table "$h3e2e_clean" "$h3e2e_clean" clean-pass
+  h3e2e_check_control clean-guards h3e2e_check_guards "$h3e2e_clean" "$h3e2e_clean" clean-pass
+  awk -v h="$h3e2e_heading" '$0 == h {next} {print}' "$h3e2e_clean" >"$h3e2e_tmp/dirty-missing-section.md"
+  h3e2e_check_control missing-section h3e2e_check_headings "$h3e2e_tmp/dirty-missing-section.md" "$h3e2e_clean" dirty-fail
+  awk -v h="$h3e2e_heading" '$0 == h {print "## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic c0e1c747, pending)"; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-missing-provisional-label.md"
+  h3e2e_check_control missing-provisional-label h3e2e_check_headings "$h3e2e_tmp/dirty-missing-provisional-label.md" "$h3e2e_clean" dirty-fail
+  nv_remove_literal 'req/s; completed / wall_s' "$h3e2e_clean" "$h3e2e_tmp/dirty-missing-unit.md"
+  h3e2e_check_control missing-unit-construction h3e2e_check_table "$h3e2e_tmp/dirty-missing-unit.md" "$h3e2e_clean" dirty-fail
+  if [ "$h3e2e_pin_provisional" -eq 1 ]; then
+    awk -v h="$h3e2e_hist_heading" -v f='## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic bumped, final)' \
+      '$0 == h {print f; print ""} {print}' "$h3e2e_clean" >"$h3e2e_tmp/dirty-fake-final.md"
+    h3e2e_check_control fake-final-on-provisional-pin h3e2e_check_headings "$h3e2e_tmp/dirty-fake-final.md" "$h3e2e_clean" dirty-fail
+  else
+    h3e2e_check_control clean-final h3e2e_check_final "$h3e2e_clean" "$h3e2e_clean" clean-pass
+    final_heading="$(h3e2e_final_heading_of "$h3e2e_clean" || true)"
+    awk -v h="$final_heading" -v hdr="$h3e2e_table_header" '
+      $0 == h {in_final=1; next}
+      in_final && /^## / {in_final=0}
+      in_final && $0 == hdr {next}
+      {print}
+    ' "$h3e2e_clean" >"$h3e2e_tmp/dirty-final-missing-table.md"
+    h3e2e_check_control final-missing-table h3e2e_check_final \
+      "$h3e2e_tmp/dirty-final-missing-table.md" "$h3e2e_clean" dirty-fail
+    awk -v h="$final_heading" '
+      $0 == h {in_final=1; print; next}
+      in_final && /^## / {in_final=0}
+      in_final && !changed && $0 ~ /\| final \|$/ {
+        sub(/\|[[:space:]]*final[[:space:]]*\|$/, "| provisional |")
+        changed=1
+      }
+      {print}
+    ' "$h3e2e_clean" >"$h3e2e_tmp/dirty-final-provisional-row.md"
+    h3e2e_check_control final-provisional-row h3e2e_check_final \
+      "$h3e2e_tmp/dirty-final-provisional-row.md" "$h3e2e_clean" dirty-fail
+    awk -v h="$final_heading" -v pin="$h3e2e_quic_pin" '
+      $0 == h {in_final=1; print; next}
+      in_final && /^## / {in_final=0}
+      in_final && ($0 ~ /bench\/scripts\/run-h3-client-bench\.sh/ || index($0, pin) > 0) {next}
+      {print}
+    ' "$h3e2e_clean" >"$h3e2e_tmp/dirty-final-missing-rerun-provenance.md"
+    h3e2e_check_control final-missing-rerun-provenance h3e2e_check_final \
+      "$h3e2e_tmp/dirty-final-missing-rerun-provenance.md" "$h3e2e_clean" dirty-fail
+  fi
+  awk -v h="$h3e2e_heading" '$0 == h {print; print "The upload row must stay above 100 MiB/s."; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-threshold.md"
+  h3e2e_absence_control threshold-claim h3e2e_guard_threshold_claim "$h3e2e_tmp/dirty-threshold.md" "$h3e2e_clean"
+  awk -v h="$h3e2e_heading" '$0 == h {print; print "The benchmark runs against a public internet HTTP/3 server."; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-public-network.md"
+  h3e2e_absence_control public-network-claim h3e2e_guard_public_network_claim "$h3e2e_tmp/dirty-public-network.md" "$h3e2e_clean"
+  awk -v h="$h3e2e_heading" '$0 == h {print; print "synthetic planner note"; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-vocab.md"
+  h3e2e_absence_control process-vocabulary h3e2e_guard_process_vocab "$h3e2e_tmp/dirty-vocab.md" "$h3e2e_clean"
+  awk -v h="$h3e2e_heading" '$0 == h {print; print "synthetic /tmp/example path"; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-local-path.md"
+  h3e2e_absence_control local-path h3e2e_guard_local_path "$h3e2e_tmp/dirty-local-path.md" "$h3e2e_clean"
+  awk -v h="$h3e2e_heading" -v e='\\u2014' '$0 == h {print; print e; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-escape.md"
+  h3e2e_absence_control escape-artifact h3e2e_guard_escape "$h3e2e_tmp/dirty-escape.md" "$h3e2e_clean"
+  awk -v h="$h3e2e_heading" '$0 == h {print; print "the benchmark asserts measured values"; next} {print}' \
+    "$h3e2e_clean" >"$h3e2e_tmp/dirty-measured-assertion.md"
+  h3e2e_absence_control measured-assertion h3e2e_guard_measured_assertion \
+    "$h3e2e_tmp/dirty-measured-assertion.md" "$h3e2e_clean"
+fi
+if [ "$h3e2e_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-h3e2e: end-to-end benchmark section detector controls failed\n' >&2
+  fail=1
+fi
+rm -rf -- "$h3e2e_tmp"
+
+h3e2e_group_fail=0
+if ! h3e2e_check_headings "$doc"; then
+  fail=1
+  h3e2e_group_fail=1
+fi
+if ! h3e2e_check_provisional_facts "$doc"; then
+  fail=1
+  h3e2e_group_fail=1
+fi
+if ! h3e2e_check_table "$doc"; then
+  fail=1
+  h3e2e_group_fail=1
+fi
+if [ "$h3e2e_pin_provisional" -eq 0 ]; then
+  if ! h3e2e_check_final "$doc"; then
+    fail=1
+    h3e2e_group_fail=1
+  fi
+fi
+if ! h3e2e_check_guards "$doc"; then
+  fail=1
+  h3e2e_group_fail=1
+fi
+if [ "$h3e2e_group_fail" -eq 0 ]; then
+  if [ "$h3e2e_pin_provisional" -eq 0 ]; then
+    printf 'PASS section-h3e2e: provisional and final HTTP/3 end-to-end client benchmark headings, construction/provenance/command facts, 14-row h3bench tables with row-local units and constructions, final exact table headers, final-labelled data rows and rerun provenance, peer summary tables, H1/H2 and limit facts, cadence, and section guards present\n'
+  else
+    printf 'PASS section-h3e2e: provisional HTTP/3 end-to-end client benchmark heading order, construction/provenance/command facts, 14-row h3bench and peer summary tables with row-local units and constructions, H1/H2 and limit facts, cadence, and section guards present\n'
+  fi
 fi
 
 exit "$fail"

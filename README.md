@@ -41,20 +41,35 @@ directories; `AGENTS.md` lists every package and check command.
 The root package has no dependencies, and its import closure contains neither `LeanIn` nor
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
-`websocket-leanin`, `http-server-leanin`, the nested contracts package, `bench`, `tests/suite` and
-`tests/proxy` pin LeanIn at `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
+`websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested contracts
+package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.34.1`
+(`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
 
 The client-side HTTP/3 work is separate: the pure `Http.H3` core (RFC 9114 frames and SETTINGS,
 RFC 9204 QPACK with dynamic-insert decoding, request/response validation, and the pure connection
 engine) stays dependency-free in root `http`, while the standalone `packages/transport-quic`
 package exposes `TransportQuic` over leanin-quic's `QuicDriver` pinned at
-`c0e1c747cc8051aea057573b5f2c1610e278fc1a` (with its inherited `leanin` `v0.30.0` at
-`6d07ef3f43296b257f7798846d05a051069c976c`, `sc_tls` `v0.8.0` at
-`766d720d0cc55416b634772b192f807265c2e6c2`, and `sc-crypto-ffi` `v0.2.0` at
+`1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`, with its inherited `leanin`
+`v0.34.1` at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls` `v0.9.0` at
+`d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi` `v0.2.0` at
 `8541e02454cc9202f4bc681607d2ef726efc6662`). The package declares a direct top-level `leanin`
-`v0.30.0` requirement because the inherited `leanin-core` path entry in the upstream driver
+`v0.34.1` requirement because the inherited `leanin-core` path entry in the upstream driver
 manifest resolves inside the materialized `leanin` checkout without editing leanin-quic. Its four
 fixture bundles under `packages/transport-quic/tests/fixtures/` provide offline provisioning.
+
+The end-to-end HTTP/3 client benchmark is loopback-only and runs through
+`bench/scripts/run-h3-client-bench.sh` against a benchmark-owned loopback peer (not an
+independent HTTP/3 peer; no public network). It covers handshake, small request, concurrent
+streams, large bodies, paused backpressure, upload flow control, cancel/deadline/reset, and
+reuse/idle. Provisional rows (leanin-quic `c0e1c747`) and the honest limits (upstream
+`leanin-quic#22` quadratic stream receive, QPACK static-table/literal-only encoder, peer write
+pacing/retry, and the sc-http-lean `#254` adapter congestion-refusal retry) are recorded in
+`docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3 end-to-end client
+benchmark (leanin-quic c0e1c747, provisional)**, and the final rows at leanin-quic `1dedd4dd`
+(`v0.2.0`) are recorded under **Recorded workstation development-loop HTTP/3 end-to-end client
+benchmark (leanin-quic 1dedd4dd, final)**; measured values are recorded and never asserted.
+The shape commands are `bench/contracts/h3-client-shape.sh` and
+`bench/contracts/h3-client-bench-shape.sh`.
 
 ## The core
 
@@ -455,7 +470,10 @@ v0.26.1)**.
   `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes and `TransportQuic` is the separate
   UDP/QUIC HTTP/3 client. There is no independent HTTP/3 peer in the dev shell for
   interop; the QPACK encoder is static-table/literal-only and emits no dynamic inserts (the
-  decoder handles dynamic inserts and blocked streams). `Request.ofHttp` refuses
+  decoder handles dynamic inserts and blocked streams). The loopback end-to-end benchmark rows
+  and their non-apples-to-apples H1/H2 comparison are workstation development-loop diagnostics,
+  not reference-instance figures; measured values are recorded and never asserted.
+  `Request.ofHttp` refuses
   `Http.Request.bodySource` as `Error.unsupportedRequest`; whole bodies and explicit
   `RequestHandle.sendBody` are supported. 0-RTT, session resumption, server push, extended
   CONNECT, WebTransport/DATAGRAM, connection migration, h3-29 and Retry generation are out of
@@ -554,6 +572,8 @@ nix develop "path:$PWD" -c lake env lean --run tests/h3/ConnectionContract.lean
 nix develop "path:$PWD" -c bash packages/transport-quic/tests/contract-package.sh
 nix develop "path:$PWD" -c bash packages/transport-quic/tests/check.sh
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-quic && lake exe transport-quic-check --group H3T1'
+nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --help
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
 ```
 
 The pure rows are `H3F1` (`tests/h3/FrameContract.lean`), `H3P1`
@@ -561,8 +581,10 @@ The pure rows are `H3F1` (`tests/h3/FrameContract.lean`), `H3P1`
 (`tests/h3/QpackDynamicContract.lean`), and `H3N1`/`H3N2`
 (`tests/h3/ConnectionContract.lean`); `H3PKG1` is the offline provisioning contract at
 `packages/transport-quic/tests/contract-package.sh`, and the loopback client rows `H3T1`,
-`H3R1`, and `H3S1`-`H3S4` run through `packages/transport-quic/tests/check.sh` or one group
+`H3R1`, and `H3S1`-`H3S5` run through `packages/transport-quic/tests/check.sh` or one group
 at a time with `cd packages/transport-quic && lake exe transport-quic-check --group <id>`.
+`H3S5` covers the congestion-refusal retry on an unpaced incremental upload and the typed
+oversized-chunk and peer `STOP_SENDING` controls.
 
 The LeanIn client facade, verification and streaming contracts run from the package directory:
 

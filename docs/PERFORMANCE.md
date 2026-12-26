@@ -11332,6 +11332,327 @@ The shape contract command is:
 nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
 ```
 
+## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic c0e1c747, provisional)
+
+This section records the HTTP/3 end-to-end client benchmark over the public
+`TransportQuic.Client` / `RequestHandle` surface and the benchmark-owned loopback HTTP/3 peer,
+for the provisional leanin-quic c0e1c747 pin. These rows are workstation development-loop
+diagnostics, not canonical reference-instance figures; raw `h3bench-meta`, `h3bench`, and
+`h3bench-peer` rows stay external and untracked.
+
+Pending-final note: these rows are provisional at leanin-quic c0e1c747 (full commit
+`c0e1c747cc8051aea057573b5f2c1610e278fc1a`), so every row carries `pin_status=provisional`;
+final rows await the scheduled leanin-quic pin bump and will be recorded in a separate final
+section, and these provisional rows are never relabelled final. This is the explicit
+pending-final condition while `packages/transport-quic/lakefile.lean` still pins
+`«quic-driver»` at `c0e1c747cc8051aea057573b5f2c1610e278fc1a`.
+
+Construction: the run used `bench/scripts/run-h3-client-bench.sh` from the repository root in
+one dev-shell invocation at `2026-12-26T14:18:49Z` on host `guanyin` (Linux `6.18.68` x86_64,
+`nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`) at git head
+`bc5e87940d979c8c252f47c77e65daa76932060a`, with `/proc/loadavg` first field `9.50` before and
+`9.77` after the measured rows and `pinning=none` (`peer=none;client=none`). The pins are
+`leanin-quic` at `c0e1c747cc8051aea057573b5f2c1610e278fc1a`, `leanin v0.30.0` at
+`6d07ef3f43296b257f7798846d05a051069c976c`, `sc_tls v0.8.0` at
+`766d720d0cc55416b634772b192f807265c2e6c2`, and `sc-crypto-ffi v0.2.0` at
+`8541e02454cc9202f4bc681607d2ef726efc6662`. The runner generated loopback CA,
+`DNS:localhost` server leaf, and client identity (mTLS) credentials with `openssl` in a
+temporary directory outside the repository (no credential is written into the repository), and
+ran separate client and peer processes: a benchmark-owned loopback-only HTTP/3 peer process
+(`--role peer`, bound to `127.0.0.1:0`) and a client process, over one owner lane with the
+QPACK encoder static-table/literal-only. The loopback peer is benchmark-owned and not an
+independent HTTP/3 implementation. Workload parameters were `requests=10`, `warmup=0`,
+`rounds=1`, `--large-mib 1,4`, `--idle-ms 10`, and `--timeout-seconds 600`; the scenario list was
+`handshake,small-request,concurrent,large-body,paused-backpressure,upload-flow-control,cancel-deadline-reset,reuse-idle`,
+with `large-body` arms `1mib` and `4mib`; the 16 MiB arm is supported by the harness but not
+recorded here because of the upstream quadratic stream receive path.
+
+Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --requests 10 --warmup 0 --rounds 1 --large-mib 1,4 --idle-ms 10 --timeout-seconds 600 --out <external raw output directory>/h3-client-bench-provisional
+```
+
+Raw outputs stayed in the external untracked output directory passed to `--out` (the default is
+the untracked `bench/results/h3-client-bench/`): `metadata.txt`, `rows.txt`, and the per-round
+`round1-peer.out`/`round1-peer.err` and `round1-client.out`/`round1-client.err` files. The
+authoritative raw files for these rows are `metadata.txt` and `rows.txt`. The raw row key
+orders are `h3bench-meta` keys (`timestamp`, `host`, `kernel`, `arch`, `nproc`, `cpu_model`,
+`lean_version`, `lean_commit`, `git_head`, `leanin_quic_pin`, `leanin_pin`, `sc_tls_pin`,
+`sc_crypto_pin`, `pin_status`, `pinning`, `load_before`, `load_after`, `rounds`, `warmup`,
+`scenarios`, `execution`, `out_dir`, `cadence`, `caveat`), `h3bench` keys (`round`, `scenario`,
+`arm`, `concurrency`, `requests`, `completed`, `failed`, `cancelled`, `deadline_exceeded`,
+`reset`, `body_bytes`, `upload_bytes`, `wall_s`, `req_per_s`, `mib_per_s`, `p50_us`, `p99_us`,
+`handshake_us`, `connections`, `handshakes`, `client_cpu_s`, `client_rss_peak_kib`,
+`execution`, `pin_status`), and `h3bench-peer` keys (`round`, `accepted_connections`,
+`requests`, `request_body_bytes`, `response_body_bytes`, `resets`, `stops`, `peer_cpu_s`,
+`peer_rss_peak_kib`).
+
+Provenance: runner script `bench/scripts/run-h3-client-bench.sh` sha256
+`fa50bd341637658a6474485cac1ce629d8d018e90cb86d55c2a82ced56bac21c`;
+`packages/transport-quic/bench/TransportQuicBench.lean` sha256
+`750b2e112423350035c62474f61a3632d86a6c8ba859b83a3edbd02829be5aab`;
+`packages/transport-quic/bench/TransportQuicBenchMain.lean` sha256
+`fb1d02376d860a10ca6a19c81b05b792697b49fcf828838473d768369398cc74`;
+`packages/transport-quic/bench/TransportQuicBenchSupport.lean` sha256
+`275a6804fe581986e442949e782e8872cf176f2fab9da4192a413e3b5ca6b1f7`;
+`packages/transport-quic/bench/TransportQuicBench/Driver.lean` sha256
+`c76dda5dcd65dd498ff05665bf95d42f51b17af0e24997b37693d5e798575c78`;
+`packages/transport-quic/bench/TransportQuicBench/Metrics.lean` sha256
+`7ebf7fb3dcfae61d3cd0fc666b6d2ac5be2c73f782d05e5d21659558070cb540`;
+`packages/transport-quic/bench/TransportQuicBench/Peer.lean` sha256
+`b26b840878d07cf5abe0c7225c281a4e8213113b5882dcafcd53b433c6293dd3`;
+`packages/transport-quic/bench/TransportQuicBench/Support.lean` sha256
+`5543b3df8d5e66ed0ef54ebc5aac69064d0d85697f929e65b753add059e0f5e5`;
+`packages/transport-quic/TransportQuic/Adapter.lean` sha256
+`17ff9cc34bdb3b311f4c7009eeeaf722f6c8f072078ca155e30a7b06db920a30`; and
+`packages/transport-quic/lakefile.lean` sha256
+`56e2c45d269365ecd3855869506376fcad7b3eef3ef333bf2669ded86e4bdd79`. The cited git head
+`bc5e87940d979c8c252f47c77e65daa76932060a` names the implementation source state the rows
+exercise; `Support.lean` byte-pinned above is the measured working-tree harness-clock fix
+(bounding harness-clock advancement to the target instead of the 30 s idle timer). The shape
+contracts check this section's structure, commands, and provenance only and assert no measured
+value.
+
+Recorded rows (each cell records the row-local unit and construction):
+
+| Round | Scenario | Arm | Concurrency | Requests | Completed | Failed | Cancelled | Deadline exceeded | Reset | Body bytes | Upload bytes | Wall s (s) | Req/s (req/s) | Req/s unit and construction | MiB/s (MiB/s) | MiB/s unit and construction | p50_us (us) | p99_us (us) | Latency unit and construction | handshake_us (us) | Handshake unit and construction | Connections | Handshakes | Client CPU (s) | Client CPU unit and construction | Client RSS peak (KiB) | Client RSS unit and construction | Execution | Pin status |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | --- | ---: | --- | --- | --- |
+| 1 | handshake | handshake | 1 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 0 | 0.226897 | 44.072753 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 20985 | 26935 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 20985 | `us; around Client.start` | 10 | 10 | 0.120000 | `s; /proc/self/stat utime+stime delta over the measured window` | 83388 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | small-request | small | 1 | 10 | 10 | 0 | 0 | 0 | 0 | 2560 | 0 | 0.044983 | 222.301712 | `req/s; completed / wall_s` | 0.054272 | `MiB/s; body_bytes / wall_s / 1048576` | 3928 | 7089 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 24621 | `us; around Client.start` | 1 | 1 | 0.030000 | `s; /proc/self/stat utime+stime delta over the measured window` | 85564 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | concurrent | c1 | 1 | 10 | 10 | 0 | 0 | 0 | 0 | 2560 | 0 | 0.051843 | 192.888613 | `req/s; completed / wall_s` | 0.047091 | `MiB/s; body_bytes / wall_s / 1048576` | 4502 | 8079 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 21852 | `us; around Client.start` | 1 | 1 | 0.030000 | `s; /proc/self/stat utime+stime delta over the measured window` | 96028 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | concurrent | c4 | 4 | 10 | 10 | 0 | 0 | 0 | 0 | 2560 | 0 | 0.048624 | 205.658035 | `req/s; completed / wall_s` | 0.050209 | `MiB/s; body_bytes / wall_s / 1048576` | 16642 | 24368 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 21828 | `us; around Client.start` | 1 | 1 | 0.030000 | `s; /proc/self/stat utime+stime delta over the measured window` | 96052 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | concurrent | c16 | 16 | 10 | 10 | 0 | 0 | 0 | 0 | 2560 | 0 | 0.026567 | 376.395047 | `req/s; completed / wall_s` | 0.091893 | `MiB/s; body_bytes / wall_s / 1048576` | 16550 | 26499 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 21943 | `us; around Client.start` | 1 | 1 | 0.020000 | `s; /proc/self/stat utime+stime delta over the measured window` | 96060 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | concurrent | c32 | 32 | 10 | 10 | 0 | 0 | 0 | 0 | 2560 | 0 | 0.028158 | 355.138127 | `req/s; completed / wall_s` | 0.086703 | `MiB/s; body_bytes / wall_s / 1048576` | 17879 | 28074 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 45223 | `us; around Client.start` | 1 | 1 | 0.020000 | `s; /proc/self/stat utime+stime delta over the measured window` | 96076 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | large-body | 1mib | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 1048576 | 0 | 5.205711 | 0.192096 | `req/s; completed / wall_s` | 0.192096 | `MiB/s; body_bytes / wall_s / 1048576` | 5205710 | 5205710 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 51681 | `us; around Client.start` | 1 | 1 | 5.160000 | `s; /proc/self/stat utime+stime delta over the measured window` | 191852 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | large-body | 4mib | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 4194304 | 0 | 76.384202 | 0.013091 | `req/s; completed / wall_s` | 0.052366 | `MiB/s; body_bytes / wall_s / 1048576` | 76384201 | 76384201 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 27247 | `us; around Client.start` | 1 | 1 | 75.950000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | paused-backpressure | paused | 1 | 2 | 2 | 0 | 0 | 0 | 0 | 4194560 | 0 | 76.195496 | 0.026248 | `req/s; completed / wall_s` | 0.052499 | `MiB/s; body_bytes / wall_s / 1048576` | 105943 | 76195675 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 25016 | `us; around Client.start` | 1 | 1 | 75.790000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | upload-flow-control | upload | 1 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 327680 | 15.101330 | 0.662193 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 1341683 | 2621472 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 25719 | `us; around Client.start` | 1 | 1 | 0.290000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | cancel-deadline-reset | cancel | 1 | 10 | 10 | 0 | 10 | 0 | 0 | 0 | 0 | 0.002141 | 4668.582030 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 211 | 240 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 1263729 | `us; around Client.start` | 1 | 1 | 0.000000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | cancel-deadline-reset | deadline | 1 | 10 | 10 | 0 | 0 | 10 | 0 | 0 | 0 | 0.002450 | 4080.073898 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 240 | 270 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 1741840 | `us; around Client.start` | 1 | 1 | 0.000000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | cancel-deadline-reset | reset | 1 | 10 | 10 | 0 | 0 | 0 | 10 | 0 | 0 | 2.661012 | 3.757967 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 177167 | 733168 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 1836957 | `us; around Client.start` | 1 | 1 | 0.020000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+| 1 | reuse-idle | reuse | 1 | 10 | 10 | 0 | 0 | 0 | 0 | 2560 | 0 | 4.470691 | 2.236790 | `req/s; completed / wall_s` | 0.000546 | `MiB/s; body_bytes / wall_s / 1048576` | 365475 | 861457 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 101538 | `us; around Client.start` | 1 | 1 | 0.040000 | `s; /proc/self/stat utime+stime delta over the measured window` | 432780 | `KiB; /proc/self/status VmHWM` | native | provisional |
+
+Peer summary row (the per-round `h3bench-peer` summary, with runner-measured peer CPU and peak
+RSS; each cell records the row-local unit and construction):
+
+| Round | Accepted connections | Requests | Request body bytes | Response body bytes | Resets | Stops | Peer CPU (s) | Peer CPU unit and construction | Peer RSS peak (KiB) | Peer RSS unit and construction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| 1 | 23 | 104 | 327680 | 9452850 | 20 | 0 | 92.600000 | `s; /proc/<peer_pid>/stat delta over the measured pass` | 113656 | `KiB; /proc/<peer_pid>/status VmHWM at round end` |
+
+Observations from client diagnostic stderr: `diag paused-backpressure buffered_response_bytes=65520 limit=98304 bounded=true` (the paused consumer's buffered
+response stayed at 65520 octets, bounded by the 98304-octet `maxBufferedResponseBytes` limit)
+and `diag upload-flow-control upload_retries=7` (seven typed `bodyTooLarge` retries across the
+upload arm); peer stderr was empty. The completed rows recorded `failed=0` for every arm,
+including `cancel-deadline-reset` arms `cancel` (10 cancelled), `deadline` (10
+deadline-exceeded), and `reset` (10 resets), and the peer accepted 23 connections, 104
+requests, 327680 request body bytes, 9452850 response body bytes, 20 resets, and 0 stops.
+
+H1/H2 comparison: the existing `## Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)` section records workstation loopback HTTPS rows for HTTP/2 over a reused TLS
+connection against HTTP/1.1 over a bounded TLS pool through the public
+`TransportLeanin.Client`; it is cited here as recorded context and was not re-run for this
+section. This is not an apples-to-apples same-run comparison: H1/H2 run over TCP+TLS while H3
+runs over UDP+QUIC; the H1/H2 peer is a C TLS peer while this section's peer is the
+benchmark-owned Lean HTTP/3 peer; H1/H2 use HPACK while the H3 encoder is
+static-table/literal-only; the harnesses and clocks differ (the H1/H2 driver is interpreted,
+this run is a native executable with its own timing and clock setup); the H3 rows drive one
+owner lane; and the recording times and host loads differ. The H1/H2 rows and their provenance
+are those recorded in the existing section.
+
+Limits: no independent HTTP/3 peer is available in the dev shell; this section's loopback
+peer is benchmark-owned and not an independent HTTP/3 implementation, and it is never exported
+from `TransportQuic` or used as a product server route. The QPACK encoder is
+static-table/literal-only and emits no dynamic inserts. Upstream `leanin-quic#22` has a
+quadratic stream receive path: the 16 MiB arm is supported but not recorded here, and paused
+4 MiB took roughly 80 s. The benchmark peer paces its direct stream writes and retries
+congestion and flow-control refusals with a bounded 1 ms yield, uses `maxDatagramSize=40000`
+with 40000-octet write pieces and 32760/32768-octet response chunk pacing so a loopback UDP
+burst does not overflow the client receive buffer; these are observed benchmark-peer
+workarounds, not product behavior. The adapter's sc-http-lean #254 congestion-refusal fix
+classifies `.engine .invalidState` write refusal as retryable congestion; the
+upload-flow-control row is unpaced and preserves only the `sendBufferBytes`/`bodyTooLarge`
+retry (7 retries recorded). No thresholds are asserted: measured values are recorded and never
+asserted. These are same-host loopback workstation development-loop diagnostics with one
+measured round per arm, one connection per arm except `reuse-idle` (one reused connection),
+runtime-generated loopback credentials, loopback only with no public network, and not
+reference-instance figures.
+
+Cadence: re-measure this section when the `TransportQuic` adapter, `Http.H3`, the
+leanin-quic pin, or the benchmark peer, driver, or runner script changes. Re-measure before
+relabelling these rows final; final rows are recorded in a separate section only after the
+leanin-quic pin bump lands, and the `c0e1c747` rows are never relabelled final.
+
+The shape contract commands are:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
+```
+
+## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic 1dedd4dd, final)
+
+This section records the final HTTP/3 end-to-end client benchmark over the public
+`TransportQuic.Client` / `RequestHandle` surface and the benchmark-owned loopback HTTP/3 peer,
+for the leanin-quic `1dedd4dd` pin (release tag `v0.2.0`). These rows are workstation
+development-loop diagnostics, not canonical reference-instance figures; raw `h3bench-meta`,
+`h3bench`, and `h3bench-peer` rows stay external and untracked. The earlier `leanin-quic c0e1c747` provisional section above is preserved as history: these final rows carry
+`pin_status=final`, and the provisional rows are never relabelled final.
+
+Construction: the run used `bench/scripts/run-h3-client-bench.sh` from the repository root in
+one dev-shell invocation at `2026-12-26T15:23:59Z` on host `guanyin` (Linux `6.18.68` x86_64,
+`nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, Lean `4.35.0` at commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`) at git head
+`996ab962922bb93907f055dd5503556aaf968619`, with `/proc/loadavg` first field `9.56` before and
+`10.10` after the measured rows and `pinning=none`. The pins are `leanin-quic` at
+`1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (tag `v0.2.0`), `leanin v0.34.1` at
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls v0.9.0` at
+`d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi v0.2.0` at
+`8541e02454cc9202f4bc681607d2ef726efc6662`. The runner generated loopback CA,
+`DNS:localhost` server leaf, and client identity (mTLS) credentials with `openssl` in a
+temporary directory outside the repository (no credential is written into the repository), and
+ran separate client and peer processes: a benchmark-owned loopback-only HTTP/3 peer process
+(`--role peer`, bound to `127.0.0.1:0`) and a client process, over one owner lane with the
+QPACK encoder static-table/literal-only. The loopback peer is benchmark-owned and not an
+independent HTTP/3 implementation. Workload parameters were `requests=32`, `warmup=0`,
+`rounds=1`, `--large-mib 1,4`, `--idle-ms 10`, and `--timeout-seconds 600`; the scenario list was
+`handshake,small-request,concurrent,large-body,paused-backpressure,upload-flow-control,cancel-deadline-reset,reuse-idle`,
+with `large-body` arms `1mib` and `4mib`; the 16 MiB arm is supported by the harness but not
+recorded here because of the upstream quadratic stream receive path.
+
+`concurrency` is the number of spawned stream tasks on the one connection, each drawing
+requests from the shared total: with `requests=32` the concurrent arms `c1`/`c4`/`c16`/`c32`
+run 1/4/16/32 concurrent streams respectively (the earlier provisional `c0e1c747` rows used
+`requests=10` and are historical).
+
+Clock construction: `handshake`, `small-request`, `concurrent`, `large-body`,
+`cancel-deadline-reset`, and `reuse-idle` use a `HarnessClock` with explicit deadline/idle
+advancement, and the target-pinned no-op marker timer prevents advancement from overshooting
+the idle timer; `paused-backpressure` and `upload-flow-control` use a shifted live clock
+starting near zero with async 5 ms / 1 ms sleeps for real-timer backpressure retries so the
+shifted origin avoids an immediate idle timeout.
+
+Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --requests 32 --warmup 0 --rounds 1 --large-mib 1,4 --idle-ms 10 --timeout-seconds 600 --out <external raw output directory>/h3-client-bench-final4
+```
+
+Raw outputs stayed in the external untracked output directory passed to `--out` (the default is
+the untracked `bench/results/h3-client-bench/`): `metadata.txt`, `rows.txt`, and the per-round
+`round1-peer.out`/`round1-peer.err` and `round1-client.out`/`round1-client.err` files. The
+authoritative raw files for these rows are `metadata.txt` and `rows.txt`. The raw row key
+orders are `h3bench-meta` keys (`timestamp`, `host`, `kernel`, `arch`, `nproc`, `cpu_model`,
+`lean_version`, `lean_commit`, `git_head`, `leanin_quic_pin`, `leanin_pin`, `sc_tls_pin`,
+`sc_crypto_pin`, `pin_status`, `pinning`, `load_before`, `load_after`, `rounds`, `warmup`,
+`scenarios`, `execution`, `out_dir`, `cadence`, `caveat`), `h3bench` keys (`round`, `scenario`,
+`arm`, `concurrency`, `requests`, `completed`, `failed`, `cancelled`, `deadline_exceeded`,
+`reset`, `body_bytes`, `upload_bytes`, `wall_s`, `req_per_s`, `mib_per_s`, `p50_us`, `p99_us`,
+`handshake_us`, `connections`, `handshakes`, `client_cpu_s`, `client_rss_peak_kib`,
+`execution`, `pin_status`), and `h3bench-peer` keys (`round`, `accepted_connections`,
+`requests`, `request_body_bytes`, `response_body_bytes`, `resets`, `stops`, `peer_cpu_s`,
+`peer_rss_peak_kib`).
+
+Provenance: runner script `bench/scripts/run-h3-client-bench.sh` sha256
+`a6a8fa93b441d0f9ed6e842a2c301b8ba700131e0712b7c5ce13d3006b92bcbb`;
+`packages/transport-quic/bench/TransportQuicBench.lean` sha256
+`750b2e112423350035c62474f61a3632d86a6c8ba859b83a3edbd02829be5aab`;
+`packages/transport-quic/bench/TransportQuicBenchMain.lean` sha256
+`fb1d02376d860a10ca6a19c81b05b792697b49fcf828838473d768369398cc74`;
+`packages/transport-quic/bench/TransportQuicBenchSupport.lean` sha256
+`275a6804fe581986e442949e782e8872cf176f2fab9da4192a413e3b5ca6b1f7`;
+`packages/transport-quic/bench/TransportQuicBench/Driver.lean` sha256
+`c76dda5dcd65dd498ff05665bf95d42f51b17af0e24997b37693d5e798575c78`;
+`packages/transport-quic/bench/TransportQuicBench/Metrics.lean` sha256
+`7ebf7fb3dcfae61d3cd0fc666b6d2ac5be2c73f782d05e5d21659558070cb540`;
+`packages/transport-quic/bench/TransportQuicBench/Peer.lean` sha256
+`b26b840878d07cf5abe0c7225c281a4e8213113b5882dcafcd53b433c6293dd3`;
+`packages/transport-quic/bench/TransportQuicBench/Support.lean` sha256
+`5543b3df8d5e66ed0ef54ebc5aac69064d0d85697f929e65b753add059e0f5e5`;
+`packages/transport-quic/TransportQuic/Adapter.lean` sha256
+`17ff9cc34bdb3b311f4c7009eeeaf722f6c8f072078ca155e30a7b06db920a30`; and
+`packages/transport-quic/lakefile.lean` sha256
+`bca2caba26d43d213394381bbbc2e6a1498b36ffd0af54873175a6769f48fdec`. The cited git head
+`996ab962922bb93907f055dd5503556aaf968619` names the clean committed state the rows exercise;
+the byte-pinned runner, bench sources, adapter, and lakefile sha256 values above identify the
+measured bytes including the pin bump to leanin-quic `1dedd4dd` and the `Support.lean`
+harness-clock fix. The shape contracts check this section's structure, commands, and provenance
+only and assert no measured value.
+
+Recorded rows (each cell records the row-local unit and construction):
+
+| Round | Scenario | Arm | Concurrency | Requests | Completed | Failed | Cancelled | Deadline exceeded | Reset | Body bytes | Upload bytes | Wall s (s) | Req/s (req/s) | Req/s unit and construction | MiB/s (MiB/s) | MiB/s unit and construction | p50_us (us) | p99_us (us) | Latency unit and construction | handshake_us (us) | Handshake unit and construction | Connections | Handshakes | Client CPU (s) | Client CPU unit and construction | Client RSS peak (KiB) | Client RSS unit and construction | Execution | Pin status |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | --- | ---: | --- | --- | --- |
+| 1 | handshake | handshake | 1 | 32 | 32 | 0 | 0 | 0 | 0 | 0 | 0 | 0.701629 | 45.608134 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 20051 | 28525 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 20051 | `us; around Client.start` | 32 | 32 | 0.350000 | `s; /proc/self/stat utime+stime delta over the measured window` | 84004 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | small-request | small | 1 | 32 | 32 | 0 | 0 | 0 | 0 | 8192 | 0 | 0.398175 | 80.366482 | `req/s; completed / wall_s` | 0.019620 | `MiB/s; body_bytes / wall_s / 1048576` | 11597 | 24307 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 27994 | `us; around Client.start` | 1 | 1 | 0.180000 | `s; /proc/self/stat utime+stime delta over the measured window` | 84392 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | concurrent | c1 | 1 | 32 | 32 | 0 | 0 | 0 | 0 | 8192 | 0 | 0.481248 | 66.493760 | `req/s; completed / wall_s` | 0.016233 | `MiB/s; body_bytes / wall_s / 1048576` | 14465 | 33374 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 23711 | `us; around Client.start` | 1 | 1 | 0.200000 | `s; /proc/self/stat utime+stime delta over the measured window` | 94588 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | concurrent | c4 | 4 | 32 | 32 | 0 | 0 | 0 | 0 | 8192 | 0 | 0.490560 | 65.231484 | `req/s; completed / wall_s` | 0.015925 | `MiB/s; body_bytes / wall_s / 1048576` | 63068 | 69323 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 21225 | `us; around Client.start` | 1 | 1 | 0.200000 | `s; /proc/self/stat utime+stime delta over the measured window` | 94480 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | concurrent | c16 | 16 | 32 | 32 | 0 | 0 | 0 | 0 | 8192 | 0 | 0.380060 | 84.197109 | `req/s; completed / wall_s` | 0.020555 | `MiB/s; body_bytes / wall_s / 1048576` | 95631 | 284354 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 42423 | `us; around Client.start` | 1 | 1 | 0.180000 | `s; /proc/self/stat utime+stime delta over the measured window` | 94572 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | concurrent | c32 | 32 | 32 | 32 | 0 | 0 | 0 | 0 | 8192 | 0 | 0.184827 | 173.133984 | `req/s; completed / wall_s` | 0.042269 | `MiB/s; body_bytes / wall_s / 1048576` | 105608 | 184688 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 160124 | `us; around Client.start` | 1 | 1 | 0.130000 | `s; /proc/self/stat utime+stime delta over the measured window` | 94576 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | large-body | 1mib | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 1048576 | 0 | 4.973355 | 0.201071 | `req/s; completed / wall_s` | 0.201071 | `MiB/s; body_bytes / wall_s / 1048576` | 4973354 | 4973354 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 342087 | `us; around Client.start` | 1 | 1 | 4.910000 | `s; /proc/self/stat utime+stime delta over the measured window` | 193904 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | large-body | 4mib | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 4194304 | 0 | 74.684860 | 0.013389 | `req/s; completed / wall_s` | 0.053558 | `MiB/s; body_bytes / wall_s / 1048576` | 74684859 | 74684859 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 24595 | `us; around Client.start` | 1 | 1 | 74.260000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | paused-backpressure | paused | 1 | 2 | 2 | 0 | 0 | 0 | 0 | 4194560 | 0 | 75.514111 | 0.026485 | `req/s; completed / wall_s` | 0.052973 | `MiB/s; body_bytes / wall_s / 1048576` | 98662 | 75514287 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 22096 | `us; around Client.start` | 1 | 1 | 75.120000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | upload-flow-control | upload | 1 | 32 | 32 | 0 | 0 | 0 | 0 | 0 | 1048576 | 171.490867 | 0.186598 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 4437574 | 12372368 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 23137 | `us; around Client.start` | 1 | 1 | 1.310000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | cancel-deadline-reset | cancel | 1 | 32 | 32 | 0 | 32 | 0 | 0 | 0 | 0 | 0.008773 | 3647.272711 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 259 | 417 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 5389902 | `us; around Client.start` | 1 | 1 | 0.010000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | cancel-deadline-reset | deadline | 1 | 32 | 32 | 0 | 0 | 32 | 0 | 0 | 0 | 0.010633 | 3009.495616 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 314 | 498 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 21555730 | `us; around Client.start` | 1 | 1 | 0.010000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | cancel-deadline-reset | reset | 1 | 32 | 32 | 0 | 0 | 0 | 32 | 0 | 0 | 0.075455 | 424.091442 | `req/s; completed / wall_s` | 0.000000 | `MiB/s; body_bytes / wall_s / 1048576` | 2118 | 5723 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 8510596 | `us; around Client.start` | 1 | 1 | 0.030000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+| 1 | reuse-idle | reuse | 1 | 32 | 32 | 0 | 0 | 0 | 0 | 8192 | 0 | 0.227720 | 140.523386 | `req/s; completed / wall_s` | 0.034307 | `MiB/s; body_bytes / wall_s / 1048576` | 6390 | 10526 | `us; nearest-rank ceil(p/100*n) over per-request durations from just before openRequest until the terminal event` | 21308 | `us; around Client.start` | 1 | 1 | 0.180000 | `s; /proc/self/stat utime+stime delta over the measured window` | 439228 | `KiB; /proc/self/status VmHWM` | native | final |
+
+Peer summary row (the per-round `h3bench-peer` summary, with runner-measured peer CPU and peak
+RSS; each cell records the row-local unit and construction):
+
+| Round | Accepted connections | Requests | Request body bytes | Response body bytes | Resets | Stops | Peer CPU (s) | Peer CPU unit and construction | Peer RSS peak (KiB) | Peer RSS unit and construction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| 1 | 45 | 324 | 1048576 | 9486752 | 64 | 0 | 306.920000 | `s; /proc/<peer_pid>/stat delta over the measured pass` | 157320 | `KiB; /proc/<peer_pid>/status VmHWM at round end` |
+
+Observations from client diagnostic stderr: `diag paused-backpressure buffered_response_bytes=65520 limit=98304 bounded=true` (the paused consumer's buffered
+response stayed at 65520 octets, bounded by the 98304-octet `maxBufferedResponseBytes` limit)
+and `diag upload-flow-control upload_retries=7` (seven typed `bodyTooLarge` retries across the
+upload arm); peer stderr was empty. The completed rows recorded `failed=0` for every arm,
+including `cancel-deadline-reset` arms `cancel` (32 cancelled), `deadline` (32
+deadline-exceeded), and `reset` (32 resets), and the peer accepted 45 connections, 324
+requests, 1048576 request body bytes, 9486752 response body bytes, 64 resets, and 0 stops.
+
+H1/H2 comparison: the existing `## Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)` section records workstation loopback HTTPS rows for HTTP/2 over a reused TLS
+connection against HTTP/1.1 over a bounded TLS pool through the public
+`TransportLeanin.Client`; it is cited here as recorded context and was not re-run for this
+section. This is not an apples-to-apples same-run comparison: H1/H2 run over TCP+TLS while H3
+runs over UDP+QUIC; the H1/H2 peer is a C TLS peer while this section's peer is the
+benchmark-owned Lean HTTP/3 peer; H1/H2 use HPACK while the H3 encoder is
+static-table/literal-only; the harnesses and clocks differ (the H1/H2 driver is interpreted,
+this run is a native executable with its own timing and clock setup); the H3 rows drive one
+owner lane; and the recording times and host loads differ. The H1/H2 rows and their provenance
+are those recorded in the existing section.
+
+Limits: no independent HTTP/3 peer is available in the dev shell; this section's loopback
+peer is benchmark-owned and not an independent HTTP/3 implementation, and it is never exported
+from `TransportQuic` or used as a product server route. The QPACK encoder is
+static-table/literal-only and emits no dynamic inserts. Upstream `leanin-quic#22` has a
+quadratic stream receive path: the 16 MiB arm is supported but not recorded here, and paused
+4 MiB took roughly 80 s. The benchmark peer paces its direct stream writes and retries
+congestion and flow-control refusals with a bounded 1 ms yield, uses `maxDatagramSize=40000`
+with 40000-octet write pieces and 32760/32768-octet response chunk pacing so a loopback UDP
+burst does not overflow the client receive buffer; these are observed benchmark-peer
+workarounds, not product behavior. The adapter's sc-http-lean #254 congestion-refusal fix
+classifies `.engine .invalidState` write refusal as retryable congestion; the
+upload-flow-control row is unpaced and preserves only the `sendBufferBytes`/`bodyTooLarge`
+retry (7 retries recorded). No thresholds are asserted: measured values are recorded and never
+asserted. These are same-host loopback workstation development-loop diagnostics with one
+measured round per arm, one connection per request scenario arm except `reuse-idle` (one
+reused connection) and one fresh connection per handshake in `handshake`, runtime-generated
+loopback credentials, loopback only with no public network, and not reference-instance
+figures.
+
+Cadence: re-measure this section when the `TransportQuic` adapter, `Http.H3`, the
+leanin-quic pin, or the benchmark peer, driver, or runner script changes.
+
+The shape contract commands are:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
+```
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
@@ -11915,6 +12236,15 @@ flake.
     lake exe bench-h3-qpack-encode'
   ```
 
+- HTTP/3 end-to-end client benchmark (loopback only, benchmark-owned peer; final leanin-quic
+  1dedd4dd rows and preserved c0e1c747 provisional historical rows; measured values are
+  recorded and never asserted):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --help
+  nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --requests 32 --warmup 0 --rounds 1 --large-mib 1,4 --idle-ms 10 --timeout-seconds 600 --out <external raw output directory>/h3-client-bench-final
+  ```
+
 - The pinned behavior checks for the benchmark surface:
 
   ```bash
@@ -11934,6 +12264,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
   ```
 
 - HTTP/2 inline connection overhead measurement (paired callgrind profiles for `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline`, stage decomposition for `h2-carrier-group-pinned-streaming-dispatch-inline`, `h2-carrier-group-pinned-streaming-inline`, and `h2-carrier-group-pinned-streaming`, and focused `h2-carrier-group-pinned-streaming-inline-n` n=1,2,4,8 scaling rows under the `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` scope; the before tree is exported with `git archive a26530314985d48f1e318b790d381ffb8439464a` and each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` (`v0.26.1`) and `sc_tls` `766d720d0cc55416b634772b192f807265c2e6c2` (`v0.8.0`), verified with `git rev-parse`, and both trees build `bench-serving` and `bench-h2-stage` with their own flake; paired scaling options are `--arms`, `--server-a`, `--server-b`, `--git-head-a`, `--git-head-b`, `--leanin-a`, and `--leanin-b`, and `run-stage-decomposition.sh` accepts `--server-bin`, `--no-build`, and `--git-head`; the recorded rows, host metadata, limits, and cadence are under **Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**):
