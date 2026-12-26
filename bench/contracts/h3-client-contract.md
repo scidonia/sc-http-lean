@@ -1,4 +1,4 @@
-# HTTP/3 client documentation and benchmark shape contract (H3D1, H3B1)
+# HTTP/3 client documentation and benchmark shape contract (H3D1, H3B1, H3D2, H3B4)
 
 Scenario headings are the shape-contract register; the shell assertions live in
 `bench/contracts/h3-client-shape.sh`. Behavior contracts for the pure codec, connection
@@ -60,3 +60,60 @@ premature route advertisement only.
   not on unrelated pin moves. `docs/PERFORMANCE.md` carries the exact `lake exe` reproduction
   commands and the shape command. The shape contract asserts these facts and the presence
   of the bench sources and targets without asserting any measured value.
+
+### H3D2 — documented end-to-end HTTP/3 client benchmark rows, shape contract, and honest limits
+
+- **Actor:** a reader of `README.md`, `AGENTS.md`, `docs/PERFORMANCE.md`,
+  `docs/THIRD_PARTY.md`, and `packages/transport-quic/README.md`, and a developer running
+  the end-to-end HTTP/3 client benchmark and its shape commands.
+- **Boundary:** the document bytes, `bench/contracts/h3-client-shape.sh`,
+  `bench/contracts/performance-doc-shape.sh`, and `bench/contracts/agents-inventory.sh` exit
+  status and output, the benchmark sources under `packages/transport-quic/bench/`, the
+  `transport-quic-bench` and `TransportQuicBenchSupport` declarations in
+  `packages/transport-quic/lakefile.lean`, `bench/scripts/run-h3-client-bench.sh`, and the
+  contract registers. The document shape scripts run no benchmark and assert no measured
+  value; the separate `bench/contracts/h3-client-bench-shape.sh` contract drives the tiny
+  bounded loopback run over the executable and runner process boundary.
+- **Outcome:** `docs/PERFORMANCE.md` records the provisional
+  `## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic c0e1c747, provisional)` section after the pure-codec HTTP/3 section and before
+  `## Historical benchmark naming`, with the host/kernel/CPU/Lean/pin construction, git
+  head, runtime-generated loopback CA + `DNS:localhost` server leaf + client mTLS
+  credentials, loopback-only benchmark-owned peer (not an independent HTTP/3
+  implementation), QPACK static-table/literal-only encoder, one owner lane, separate client
+  and peer processes, workload parameters, command line, sha256 provenance of the runner
+  script and benchmark sources, raw outputs under untracked `bench/results/`, one recorded
+  row per measured `(round, scenario, arm)` with the `h3bench`/`h3bench-peer` schema tokens
+  and row-local unit and construction cells for latency, throughput, wall time, CPU, peak
+  RSS, handshake, and counts, the honest non-apples-to-apples H1/H2 comparison citing
+  `## Recorded HTTPS/TLS client H2 vs H1 benchmark (LeanIn v0.34.0)`, the limits (no
+  independent HTTP/3 peer, `leanin-quic#22` quadratic stream receive with the 16 MiB arm
+  supported but not recorded and paused 4 MiB roughly 80 s, peer write pacing/retry and
+  indexed datagram handling, the sc-http-lean `#254` adapter congestion-refusal fix, no
+  thresholds asserted, workstation loopback diagnostics and not reference-instance figures),
+  and the re-measurement cadence for adapter, `Http.H3`, `leanin-quic` pin, peer, driver, or
+  runner changes. The provisional section carries an explicit pending-final note while the
+  pin is `c0e1c747...`, and a final section labelled `final` with `pin_status=final` rows
+  appears only after the pin bump. `AGENTS.md` and `README.md` point to the recorded
+  section, limits, benchmark command, and shape commands; `packages/transport-quic/README.md`
+  adds the benchmark section, command, shape command, H3S5 check group, and congestion-fix
+  note. The shape scripts prove their presence detectors and absence guards (no premature
+  `Http.Client` HTTP/3 or server-route or independent-peer claim, no `.http3` protocol
+  change, no threshold assertion, no public-network benchmark claim, no local session or
+  path identifiers, no escape artifacts) with same-run positive and negative controls before
+  inspecting the repository files.
+
+### H3B4 — pure-codec H3 benchmark preservation
+
+- **Actor:** a developer relying on the existing pure-codec HTTP/3 benchmark rows and their
+  shape contracts.
+- **Boundary:** `bench/H3FrameDecode.lean`, `bench/H3QpackDecode.lean`,
+  `bench/H3QpackEncode.lean`, the `bench-h3-frame-decode`, `bench-h3-qpack-decode`, and
+  `bench-h3-qpack-encode` target declarations in `bench/lakefile.lean`,
+  `bench/contracts/microbench-structure.sh`, and the pure-codec assertions in
+  `bench/contracts/h3-client-shape.sh`. The end-to-end benchmark adds separate sources
+  under `packages/transport-quic/bench/` and does not modify the pure-codec rows, sources,
+  or targets.
+- **Outcome:** the three pure-codec H3 sources, targets, documented rows, and shape
+  assertions remain unchanged and green alongside the end-to-end benchmark; the
+  documentation and shape additions assert the pure-codec executables and targets are
+  preserved and assert no pure-codec or end-to-end measured value.

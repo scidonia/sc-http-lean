@@ -7,7 +7,7 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twenty-six benchmark contract commands (including the h1
+# Outcome: each of the twenty-seven benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the WebSocket client
 # shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
@@ -17,7 +17,8 @@
 # command, the client scaling and cluster anchors shape command, the client
 # fast-path paired harness shape command, the route-matrix shape command, the
 # streaming proxy fixture shape command, the H3 client documentation and benchmark
-# shape command, and the inventory shape command)
+# shape command, the HTTP/3 end-to-end client benchmark shape command, and the
+# inventory shape command)
 # appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
@@ -459,6 +460,7 @@ for cmd in \
   bench/contracts/route-matrix-shape.sh \
   'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh' \
   bench/contracts/h3-client-shape.sh \
+  bench/contracts/h3-client-bench-shape.sh \
   bench/contracts/agents-inventory.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
@@ -597,8 +599,20 @@ if [ "${h3_shape_block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: h3-client-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h3_shape_block_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+h3_bench_shape_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh' || true)"
+if [ "${h3_bench_shape_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h3-client-bench-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h3_bench_shape_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h3_bench_shape_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh' "$doc" || true)"
+if [ "${h3_bench_shape_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h3-client-bench-shape contract command appears %d times in the document, expected exactly 1\n' "${h3_bench_shape_doc_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twenty-six bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twenty-seven bench contract commands listed exactly once\n'
 fi
 
 route_matrix_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/route-matrix-shape.sh' || true)"
@@ -698,6 +712,15 @@ require_block_fact proxy-streaming-bounded-runner 'bounded 180s runner'
 require_block_fact proxy-streaming-stdout-out-identity 'stdout/`--out` identity'
 require_block_fact proxy-streaming-output-shape 'output shape only with measured values never asserted'
 require_block_fact proxy-streaming-command 'nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh'
+require_block_fact h3bench-bullet '- HTTP/3 end-to-end client benchmark shape:'
+require_block_fact h3bench-runner '`bench/scripts/run-h3-client-bench.sh`'
+require_block_fact h3bench-executable '`transport-quic-bench`'
+require_block_fact h3bench-rows '`h3bench-meta`'
+require_block_fact h3bench-peer '`h3bench-peer`'
+require_block_fact h3bench-grammar 'keyed `h3bench` row grammar'
+require_block_fact h3bench-loopback 'loopback'
+require_block_fact h3bench-no-values 'never asserting measured values'
+require_block_fact h3bench-command 'nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
 fi

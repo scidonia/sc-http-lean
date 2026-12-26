@@ -1538,21 +1538,37 @@ Run every command through the flake from the repository root.
   tracked fixture bundles under `packages/transport-quic/tests/fixtures/` using bare
   repositories, `url.file://` git URL rewrites, `GIT_ALLOW_PROTOCOL=file`, and no `lake update`;
   it verifies the honest pins, materialized revisions and unchanged manifest. `H3T1`, `H3R1`
-  and `H3S1`-`H3S4` run through the package check executable against a check-owned minimal
+  and `H3S1`-`H3S5` run through the package check executable against a check-owned minimal
   HTTP/3 server peer over `QuicDriver.Server` on loopback UDP with runtime-generated OpenSSL
   credentials (test-only, never exported from `TransportQuic`) and deterministic gates/harness
   clock: loopback ALPN `h3`, CA/mTLS and typed ALPN/certificate/config refusals; basic
   request/response with whole and incremental bodies, trailers and `Http.Request` mapping;
   concurrent streams with server dynamic QPACK inserts and blocked field sections; per-stream
   cancel/deadline/reset/STOP_SENDING; bounded backpressure and constrained upload; GOAWAY,
-  close/drain, idle timeout and connection close. No independent HTTP/3 peer is available in the
-  dev shell; an ALPN mismatch hangs upstream under `QuicDriver` DRV8 and the adapter refuses an
-  offer omitting `h3` locally.
+  close/drain, idle timeout and connection close; and `H3S5` congestion-refusal retry on an
+  unpaced incremental upload (sc-http-lean `#254`), where `.engine .invalidState` write refusal
+  is retryable without closing the connection while oversized-chunk and peer `STOP_SENDING`
+  refusals stay typed. No independent HTTP/3 peer is available in the dev shell; an ALPN
+  mismatch hangs upstream under `QuicDriver` DRV8 and the adapter refuses an offer omitting `h3`
+  locally. The HTTP/3 end-to-end client benchmark lives in `packages/transport-quic/bench/`
+  (native executable `transport-quic-bench` with `TransportQuicBenchSupport`) and runs from the
+  repository root through `bench/scripts/run-h3-client-bench.sh` against a benchmark-owned
+  loopback peer on `127.0.0.1` with runtime-generated CA/server/client mTLS credentials, one
+  owner lane, separate client and peer processes, and QPACK static-table/literal-only. Its
+  scenarios (`handshake`, `small-request`, `concurrent` c1/c4/c16/c32, `large-body`,
+  `paused-backpressure`, `upload-flow-control`, `cancel-deadline-reset`, `reuse-idle`) and
+  honest limits (no independent HTTP/3 peer, upstream `leanin-quic#22` quadratic stream receive
+  with the 16 MiB arm supported but not recorded and paused 4 MiB roughly 80 s, peer write
+  pacing/retry with bounded indexed datagram handling, `#254` congestion-refusal retry) are
+  recorded in `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3
+  end-to-end client benchmark (leanin-quic c0e1c747, provisional)**; measured values are
+  recorded and never asserted.
 
   ```bash
   nix develop "path:$PWD" -c bash packages/transport-quic/tests/contract-package.sh
   nix develop "path:$PWD" -c bash packages/transport-quic/tests/check.sh
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-quic && lake exe transport-quic-check --group H3T1'
+  nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --help
   ```
 
 - Server request heads and response heads in the shared core (the LeanIn adapter's route checks
@@ -4344,6 +4360,24 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
+  ```
+
+- HTTP/3 end-to-end client benchmark shape: asserts `bench/scripts/run-h3-client-bench.sh`
+  builds and runs the native `transport-quic-bench` executable and its benchmark-owned loopback
+  peer (separate peer and client processes on `127.0.0.1`, runtime-generated CA/server/client
+  mTLS credentials, no public network) in a tiny bounded run, checking the fixed-order
+  `h3bench-meta` block, the keyed `h3bench` row grammar (declared scenario and arm order, key
+  order, numeric formats, count relations, connection/handshake bindings, and `pin_status`
+  from the lakefile pin), and the per-round `h3bench-peer` summary row, with help and
+  invalid-CLI refusals before build or peer start, raw files under `--out` including the
+  default untracked `bench/results/` path, temporary credential cleanup, certificate absence,
+  no leftover peer process, and same-run positive and negative parser/refusal/cleanup controls;
+  the behavior contract additionally demonstrates the unpaced upload completing through the
+  `#254` congestion-refusal retry, asserting output shape and deterministic relations only and
+  never asserting measured values:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
   ```
 
 - Inventory shape: asserts `AGENTS.md`'s benchmark check inventory lists every benchmark

@@ -56,6 +56,18 @@ package exposes `TransportQuic` over leanin-quic's `QuicDriver` pinned at
 manifest resolves inside the materialized `leanin` checkout without editing leanin-quic. Its four
 fixture bundles under `packages/transport-quic/tests/fixtures/` provide offline provisioning.
 
+The end-to-end HTTP/3 client benchmark is loopback-only and runs through
+`bench/scripts/run-h3-client-bench.sh` against a benchmark-owned loopback peer (not an
+independent HTTP/3 peer; no public network). It covers handshake, small request, concurrent
+streams, large bodies, paused backpressure, upload flow control, cancel/deadline/reset, and
+reuse/idle. Provisional rows (leanin-quic `c0e1c747`) and the honest limits (upstream
+`leanin-quic#22` quadratic stream receive, QPACK static-table/literal-only encoder, peer write
+pacing/retry, and the sc-http-lean `#254` adapter congestion-refusal retry) are recorded in
+`docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3 end-to-end client
+benchmark (leanin-quic c0e1c747, provisional)**; measured values are recorded and never
+asserted. The shape commands are `bench/contracts/h3-client-shape.sh` and
+`bench/contracts/h3-client-bench-shape.sh`.
+
 ## The core
 
 The pure part of the library is small to read and has no I/O:
@@ -426,7 +438,10 @@ v0.26.1)**.
   integration, and `Http.Protocol.decide .http3` keeps its typed `.http3` refusal. No
   server-side HTTP/3 route is shipped. There is no independent HTTP/3 peer in the dev shell for
   interop; the QPACK encoder is static-table/literal-only and emits no dynamic inserts (the
-  decoder handles dynamic inserts and blocked streams). `Request.ofHttp` refuses
+  decoder handles dynamic inserts and blocked streams). The loopback end-to-end benchmark rows
+  and their non-apples-to-apples H1/H2 comparison are workstation development-loop diagnostics,
+  not reference-instance figures; measured values are recorded and never asserted.
+  `Request.ofHttp` refuses
   `Http.Request.bodySource` as `Error.unsupportedRequest`; whole bodies and explicit
   `RequestHandle.sendBody` are supported. 0-RTT, session resumption, server push, extended
   CONNECT, WebTransport/DATAGRAM, connection migration, h3-29 and Retry generation are out of
@@ -517,6 +532,8 @@ nix develop "path:$PWD" -c lake env lean --run tests/h3/ConnectionContract.lean
 nix develop "path:$PWD" -c bash packages/transport-quic/tests/contract-package.sh
 nix develop "path:$PWD" -c bash packages/transport-quic/tests/check.sh
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-quic && lake exe transport-quic-check --group H3T1'
+nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --help
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
 ```
 
 The pure rows are `H3F1` (`tests/h3/FrameContract.lean`), `H3P1`
@@ -524,8 +541,10 @@ The pure rows are `H3F1` (`tests/h3/FrameContract.lean`), `H3P1`
 (`tests/h3/QpackDynamicContract.lean`), and `H3N1`/`H3N2`
 (`tests/h3/ConnectionContract.lean`); `H3PKG1` is the offline provisioning contract at
 `packages/transport-quic/tests/contract-package.sh`, and the loopback client rows `H3T1`,
-`H3R1`, and `H3S1`-`H3S4` run through `packages/transport-quic/tests/check.sh` or one group
+`H3R1`, and `H3S1`-`H3S5` run through `packages/transport-quic/tests/check.sh` or one group
 at a time with `cd packages/transport-quic && lake exe transport-quic-check --group <id>`.
+`H3S5` covers the congestion-refusal retry on an unpaced incremental upload and the typed
+oversized-chunk and peer `STOP_SENDING` controls.
 
 The LeanIn client facade, verification and streaming contracts run from the package directory:
 

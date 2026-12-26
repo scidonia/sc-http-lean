@@ -235,24 +235,37 @@ def yieldClock (clock : LeanIn.Runtime.Clock) : IOAsync Unit :=
   LeanIn.Task.EAsync.ofAsync (clock.sleep 0)
 
 /-- Advance the harness clock through pending deadlines up to `target`, yielding whenever no
-timer is pending yet so the driver loop can arm the next one, bounded by `fuel`. -/
-partial def driveClock (hc : LeanIn.Runtime.HarnessClock)
+timer is pending yet so the driver loop can arm the next one, bounded by `fuel`.
+
+A no-op timer at `target` pins the advance: `HarnessClock.advance` always moves to the
+earliest pending timer, and without a timer at `target` an engine idle/PTO timer scheduled
+past the request deadline would be advanced to directly, overshooting `target` and firing an
+idle timeout instead of the request deadline. -/
+def driveClock (hc : LeanIn.Runtime.HarnessClock)
     (clock : LeanIn.Runtime.Clock) (target : Nat)
     (isDone : IO Bool := pure false) (fuel : Nat := 256) : IOAsync Unit := do
-  match fuel with
-  | 0 => pure ()
-  | fuel + 1 =>
-      if ← liftIO isDone then pure ()
-      else
-        let now ← liftIO (LeanIn.Runtime.HarnessClock.now hc)
-        if now >= target then pure ()
+  let now ← liftIO (LeanIn.Runtime.HarnessClock.now hc)
+  if target > now then
+    let _ ← liftIO (BaseIO.toIO (LeanIn.Runtime.HarnessClock.schedule hc target (pure ())))
+  driveClockGo hc clock target isDone fuel
+where
+  driveClockGo (hc : LeanIn.Runtime.HarnessClock)
+      (clock : LeanIn.Runtime.Clock) (target : Nat)
+      (isDone : IO Bool) (fuel : Nat) : IOAsync Unit := do
+    match fuel with
+    | 0 => pure ()
+    | fuel + 1 =>
+        if ← liftIO isDone then pure ()
         else
-          let pending ← liftIO (LeanIn.Runtime.HarnessClock.pending hc)
-          if pending > 0 then
-            let _ ← liftIO (LeanIn.Runtime.HarnessClock.advance hc)
+          let now ← liftIO (LeanIn.Runtime.HarnessClock.now hc)
+          if now >= target then pure ()
           else
-            yieldClock clock
-          driveClock hc clock target isDone fuel
+            let pending ← liftIO (LeanIn.Runtime.HarnessClock.pending hc)
+            if pending > 0 then
+              let _ ← liftIO (LeanIn.Runtime.HarnessClock.advance hc)
+            else
+              yieldClock clock
+            driveClockGo hc clock target isDone fuel
 
 /-- Schedule a no-op timer at `target` on the harness clock and advance to it. -/
 def advanceClockTo (hc : LeanIn.Runtime.HarnessClock) (target : Nat) : IOAsync Unit := do

@@ -18,6 +18,14 @@
 # and the shape and reproduction commands. The documents and new H3 sources contain no
 # premature Http.Client/HTTP/3 or server-route claim, no independent-peer claim, no changed
 # Http.Protocol .http3 decision, and no local session/path identifiers or escape artifacts.
+#
+# H3D2/H3B4 extension: the documents also record the end-to-end HTTP/3 client benchmark
+# (provisional leanin-quic c0e1c747 section, construction, rows, honest H1/H2 comparison,
+# limits, cadence, pending-final condition), the benchmark executable `transport-quic-bench`
+# and runner `bench/scripts/run-h3-client-bench.sh`, and package README benchmark/honest
+# limit facts, while the pure-codec H3 benchmark sources, targets, and rows stay preserved.
+# Threshold-claim and public-network-claim guards are proved with same-run controls before
+# the repository files are inspected. No measured value is asserted.
 # Same-run positive and negative self-controls prove the presence detectors and absence
 # detectors before the repository files are inspected.
 # Run from the repository root.
@@ -27,8 +35,27 @@ fail=0
 docs=(README.md AGENTS.md docs/PERFORMANCE.md docs/THIRD_PARTY.md)
 h3_sources=(bench/H3FrameDecode.lean bench/H3QpackDecode.lean bench/H3QpackEncode.lean)
 h3_contract=bench/contracts/h3-client-contract.md
+h3_e2e_sources=(
+  packages/transport-quic/bench/TransportQuicBench.lean
+  packages/transport-quic/bench/TransportQuicBenchMain.lean
+  packages/transport-quic/bench/TransportQuicBenchSupport.lean
+  packages/transport-quic/bench/TransportQuicBench/Driver.lean
+  packages/transport-quic/bench/TransportQuicBench/Metrics.lean
+  packages/transport-quic/bench/TransportQuicBench/Peer.lean
+  packages/transport-quic/bench/TransportQuicBench/Support.lean
+)
+h3_e2e_contract=bench/contracts/h3-client-bench-contract.md
+h3_e2e_files=(
+  "${h3_e2e_sources[@]}"
+  bench/scripts/run-h3-client-bench.sh
+  bench/contracts/h3-client-bench-shape.sh
+  bench/contracts/microbench-structure.sh
+  "$h3_e2e_contract"
+  packages/transport-quic/lakefile.lean
+  packages/transport-quic/README.md
+)
 
-for file in "${docs[@]}" "${h3_sources[@]}" "$h3_contract" bench/lakefile.lean; do
+for file in "${docs[@]}" "${h3_sources[@]}" "$h3_contract" bench/lakefile.lean "${h3_e2e_files[@]}"; do
   if [ ! -f "$file" ]; then
     printf 'FAIL files: %s does not exist\n' "$file" >&2
     exit 1
@@ -157,6 +184,16 @@ guard_escape_artifacts() {
   grep -qF -e '\u2014' -e '\u2192' "$1"
 }
 
+guard_threshold_claim() {
+  contains_regex "$1" \
+    '\b(row|rows|result|results|benchmark|benchmarks|upload|download|throughput|latency|handshake|req_per_s|mib_per_s|p50|p99|cpu|rss)\b[^.]{0,100}\b(must|should|shall) (be|stay|remain) (above|below|under|at least|at most|over|exceed)\b|\b(must|should|shall) (be|stay|remain) (above|below|under|at least|at most|over|exceed)\b[^.]{0,100}\b(threshold|MiB/s|req/s|us|ns|%)|\bfails? (when|if)\b[^.]{0,160}\b(above|below|under|at least|at most)\b'
+}
+
+guard_public_network_claim() {
+  contains_regex "$1" \
+    '\b(runs?|benchmarks?|measures?|executes?) (over|on|against|through) (a |an |the )?(public (network|internet)|remote public)|\bpublic (network|internet)\b[^.]{0,80}\b(HTTP/3 )?(server|endpoint)\b'
+}
+
 check_absence_control() {
   local name="$1" detector="$2" dirty="$3" clean="$4"
   if ! "$detector" "$dirty"; then
@@ -220,16 +257,40 @@ write_dirty_control "$control_tmp/dirty-escape-arrow.md" '\u2192'
 check_absence_control escape-artifact-u2192 guard_escape_artifacts \
   "$control_tmp/dirty-escape-arrow.md" "$control_clean"
 
+printf '%s\n' 'Measured values are recorded and no thresholds are asserted.' \
+  >"$control_tmp/clean-threshold.md"
+printf '%s\n' 'The upload row must stay above 100 MiB/s.' \
+  >"$control_tmp/dirty-threshold.md"
+check_absence_control threshold-claim guard_threshold_claim \
+  "$control_tmp/dirty-threshold.md" "$control_tmp/clean-threshold.md"
+
+printf '%s\n' 'The benchmark runs loopback-only on 127.0.0.1 and uses no public network.' \
+  >"$control_tmp/clean-public-network.md"
+printf '%s\n' 'The benchmark runs against a public internet HTTP/3 server.' \
+  >"$control_tmp/dirty-public-network.md"
+check_absence_control public-network-claim guard_public_network_claim \
+  "$control_tmp/dirty-public-network.md" "$control_tmp/clean-public-network.md"
+
 # --- Actual absence guards on documents and the new H3 bench/contract files ---
 guards_fail=0
-for file in "${docs[@]}" "${h3_sources[@]}" "$h3_contract"; do
+for file in \
+  "${docs[@]}" \
+  packages/transport-quic/README.md \
+  "${h3_sources[@]}" \
+  "${h3_e2e_sources[@]}" \
+  bench/scripts/run-h3-client-bench.sh \
+  bench/contracts/h3-client-bench-shape.sh \
+  "$h3_e2e_contract" \
+  "$h3_contract"; do
   for guard in \
     guard_http_client_h3_claim \
     guard_server_route_claim \
     guard_independent_peer_claim \
     guard_protocol_h3_claim \
     guard_local_session_identifiers \
-    guard_escape_artifacts; do
+    guard_escape_artifacts \
+    guard_threshold_claim \
+    guard_public_network_claim; do
     if "$guard" "$file"; then
       printf 'FAIL guards: %s matched in %s\n' "$guard" "$file" >&2
       guards_fail=1
@@ -238,7 +299,7 @@ for file in "${docs[@]}" "${h3_sources[@]}" "$h3_contract"; do
   done
 done
 if [ "$guards_fail" -eq 0 ]; then
-  printf 'PASS guards: no premature route/peer/protocol claim, local identifier, or escape artifact\n'
+  printf 'PASS guards: no premature route/peer/protocol claim, threshold claim, public-network claim, local identifier, or escape artifact\n'
 fi
 
 # --- Required documented facts ---
@@ -326,6 +387,107 @@ check_regexes performance-construction-limits-cadence docs/PERFORMANCE.md \
   '(re-measure|re-measured|re-measurement)[^.]{0,240}(H3|HTTP/3|QPACK)|(H3|HTTP/3|QPACK)[^.]{0,240}(re-measure|re-measured|re-measurement)' \
   'unrelated pin'
 
+# --- H3D2 documented end-to-end HTTP/3 client benchmark facts ---
+if contains_line_regex docs/PERFORMANCE.md '^## Recorded workstation development-loop HTTP/3 end-to-end client benchmark .*leanin-quic c0e1c747.*provisional'; then
+  printf 'PASS performance-e2e-heading: provisional HTTP/3 end-to-end client benchmark heading present in docs/PERFORMANCE.md\n'
+else
+  printf 'FAIL performance-e2e-heading: docs/PERFORMANCE.md has no level-2 provisional leanin-quic c0e1c747 HTTP/3 end-to-end client benchmark heading\n' >&2
+  fail=1
+fi
+
+check_literals performance-e2e-names docs/PERFORMANCE.md \
+  'leanin-quic c0e1c747' \
+  'bench/scripts/run-h3-client-bench.sh' \
+  'bench/contracts/h3-client-bench-shape.sh' \
+  'h3bench-meta' \
+  'h3bench' \
+  'h3bench-peer' \
+  'handshake' \
+  'small-request' \
+  'concurrent' \
+  'large-body' \
+  'paused-backpressure' \
+  'upload-flow-control' \
+  'cancel-deadline-reset' \
+  'reuse-idle' \
+  'p50_us' \
+  'p99_us' \
+  'handshake_us' \
+  'req_per_s' \
+  'mib_per_s' \
+  'client_cpu_s' \
+  'peer_cpu_s' \
+  'client_rss_peak_kib' \
+  'peer_rss_peak_kib' \
+  'sha256' \
+  'bench/results/' \
+  'pin_status=provisional' \
+  'pending-final' \
+  'leanin-quic#22' \
+  '#254'
+
+check_regexes performance-e2e-construction-limits-cadence docs/PERFORMANCE.md \
+  'runtime-generated' \
+  'DNS:localhost' \
+  'mTLS' \
+  'loopback-only' \
+  'benchmark-owned' \
+  'not an? independent (HTTP/3|H3) (implementation|peer)' \
+  'static-table/literal-only|static/literal-only' \
+  'one owner lane' \
+  'separate client and peer processes' \
+  'requests=10' \
+  'warmup=0' \
+  'rounds=1' \
+  'Recorded HTTPS/TLS client H2 vs H1 benchmark' \
+  'not (an )?apples-to-apples' \
+  'no independent (HTTP/3|H3) peer' \
+  'quadratic|O\(n\^2\)' \
+  '16 MiB[^.]{0,160}(supported|not recorded)|supported[^.]{0,120}not recorded' \
+  'paused[^.]{0,200}4 MiB|4 MiB[^.]{0,200}paused' \
+  '(~|roughly|about) 80 s|80 s' \
+  'maxDatagramSize' \
+  'pacing|retry' \
+  'congestion' \
+  'no thresholds' \
+  'not (a )?reference-instance|not canonical reference-instance' \
+  're-measure[^.]{0,320}(TransportQuic|adapter)[^.]{0,320}(Http\.H3|leanin-quic|peer|driver|runner)|re-measure[^.]{0,320}(Http\.H3|leanin-quic pin|benchmark peer)'
+
+check_literals package-readme-bench packages/transport-quic/README.md \
+  'bench/scripts/run-h3-client-bench.sh' \
+  'bench/contracts/h3-client-bench-shape.sh' \
+  'transport-quic-bench' \
+  'H3S5' \
+  '#254'
+
+check_regexes package-readme-bench-limits packages/transport-quic/README.md \
+  'loopback' \
+  'no independent (HTTP/3|H3) peer' \
+  'static-table/literal-only|static/literal-only' \
+  'leanin-quic#22' \
+  'congestion[^.]{0,200}(refus|retry)|refus[^.]{0,120}congestion'
+
+check_regexes readme-e2e README.md \
+  'HTTP/3 end-to-end client benchmark' \
+  'bench/scripts/run-h3-client-bench.sh' \
+  'bench/contracts/h3-client-bench-shape.sh' \
+  'H3S5' \
+  'leanin-quic#22' \
+  'no thresholds|never asserted|recorded, never asserted'
+
+check_literals agents-e2e AGENTS.md \
+  'H3S5' \
+  'bench/scripts/run-h3-client-bench.sh' \
+  'bench/contracts/h3-client-bench-shape.sh' \
+  '#254' \
+  'leanin-quic#22'
+
+check_regexes agents-e2e-facts AGENTS.md \
+  'congestion[^.]{0,200}(refus|retry)|refus[^.]{0,120}congestion' \
+  'HTTP/3 end-to-end client benchmark' \
+  'loopback' \
+  'no thresholds|never asserted|recorded, never asserted'
+
 check_literals third-party-pins docs/THIRD_PARTY.md \
   'leanin-quic' \
   'c0e1c747cc8051aea057573b5f2c1610e278fc1a' \
@@ -365,6 +527,63 @@ check_literals qpack-encode-source bench/H3QpackEncode.lean \
   'import Bench' \
   'Http.H3.Qpack.Encoder.encodeFieldSection'
 
+# --- H3D2 end-to-end benchmark source, target, and runner shape ---
+check_literals bench-package-lakefile packages/transport-quic/lakefile.lean \
+  'lean_lib TransportQuicBenchSupport' \
+  'lean_exe «transport-quic-bench»'
+
+check_literals bench-e2e-runner bench/scripts/run-h3-client-bench.sh \
+  '--requests' \
+  '--rounds' \
+  '--warmup' \
+  '--scenarios' \
+  '--large-mib' \
+  '--idle-ms' \
+  '--out' \
+  '--timeout-seconds' \
+  '--client-cpus' \
+  '--peer-cpus' \
+  '--help' \
+  'H3BENCH_CLIENT_CERT' \
+  'H3BENCH_CLIENT_KEY' \
+  'flock'
+
+check_literals bench-e2e-main packages/transport-quic/bench/TransportQuicBenchMain.lean \
+  '--role peer' \
+  '--role client' \
+  'H3BENCH_CLIENT_CERT' \
+  'H3BENCH_CLIENT_KEY' \
+  'h3bench-peer'
+
+check_literals bench-e2e-driver packages/transport-quic/bench/TransportQuicBench/Driver.lean \
+  'allScenarios' \
+  'paused-backpressure' \
+  'upload-flow-control' \
+  'cancel-deadline-reset' \
+  'reuse-idle'
+
+check_literals bench-e2e-peer packages/transport-quic/bench/TransportQuicBench/Peer.lean \
+  'QuicDriver.Server' \
+  '127.0.0.1' \
+  'maxDatagramSize := 40000' \
+  'retryableSendError' \
+  'h3bench-peer'
+
+check_literals bench-e2e-metrics packages/transport-quic/bench/TransportQuicBench/Metrics.lean \
+  'h3bench round=' \
+  'p50_us' \
+  'p99_us' \
+  'client_cpu_s' \
+  'client_rss_peak_kib' \
+  'execution=native' \
+  'pin_status'
+
+# --- H3B4 pure-codec H3 benchmark preservation ---
+check_literals bench-microbench-h3 bench/contracts/microbench-structure.sh \
+  'bench-h3-frame-decode' \
+  'bench-h3-qpack-decode' \
+  'bench-h3-qpack-encode'
+
 bench_import_fail=0
 for source in "${h3_sources[@]}"; do
   if grep -qE '^import (LeanIn|QuicDriver|Quic|TransportQuic|Std\.Async)|^open .*(LeanIn|QuicDriver|TransportQuic|Std\.Async)' "$source"; then
@@ -375,6 +594,10 @@ for source in "${h3_sources[@]}"; do
 done
 if [ "$bench_import_fail" -eq 0 ]; then
   printf 'PASS bench-deps: pure H3 bench sources import only the root http package and Bench\n'
+fi
+
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h3-bench-h3b4: pure-codec H3 bench sources, targets, and microbench structure preserved\n'
 fi
 
 exit "$fail"

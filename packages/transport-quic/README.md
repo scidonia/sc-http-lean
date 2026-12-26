@@ -82,11 +82,51 @@ nix develop "path:$PWD" -c bash -c \
   loopback groups: `H3T1` (ALPN, failure-free mTLS connect, typed configuration/TLS/ALPN/cert
   refusals), `H3R1` (single request/response, bodies, trailers, event order), `H3S1` (concurrent
   responses and dynamic QPACK blocked response), `H3S2` (cancel, deadline, peer reset/STOP_SENDING),
-  `H3S3` (bounded paused response and constrained upload), and `H3S4` (GOAWAY, close/drain, idle
-  timeout, connection close).
+  `H3S3` (bounded paused response and constrained upload), `H3S4` (GOAWAY, close/drain, idle
+  timeout, connection close), and `H3S5` (congestion-refusal retry on an unpaced incremental
+  upload with typed oversized-chunk and peer `STOP_SENDING` fatal-refusal controls; the
+  adapter's sc-http-lean `#254` write-refusal retry fix).
 - Pure core contracts live in the root package under `tests/h3/`: `FrameContract.lean` (`H3F1`),
   `QpackContract.lean` (`H3Q1`), `QpackDynamicContract.lean` (`H3Q2`), `ConnectionContract.lean`
   (`H3N1`/`H3N2`), and `ImportClosureCheck.lean` (`H3P1`).
+
+## Benchmark
+
+The package builds the native `transport-quic-bench` executable and `TransportQuicBenchSupport`
+library from `packages/transport-quic/bench/`; the repository-root runner
+`bench/scripts/run-h3-client-bench.sh` builds offline from the tracked fixture bundles and drives
+the benchmark:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh --help
+nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh \
+  --requests 10 --rounds 1 --warmup 0 --large-mib 1,4 --idle-ms 10 \
+  --out bench/results/h3-client-bench
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-bench-shape.sh
+```
+
+The runner generates a fresh loopback CA, a `DNS:localhost` server leaf, and a client identity
+(mTLS) with `openssl` in a temporary directory outside the repository, starts a separate
+benchmark-owned loopback HTTP/3 peer process (`--role peer`, bound to `127.0.0.1:0`), and drives
+the client over one owner lane with the QPACK encoder static-table/literal-only. Scenarios cover
+`handshake`, `small-request`, `concurrent` arms `c1`/`c4`/`c16`/`c32`, `large-body` arms in MiB,
+`paused-backpressure`, `upload-flow-control`, `cancel-deadline-reset` arms
+`cancel`/`deadline`/`reset`, and `reuse-idle`, emitting `h3bench-meta`, `h3bench`, and
+`h3bench-peer` rows; raw outputs stay under untracked `bench/results/`. The recorded provisional
+rows (leanin-quic `c0e1c747`, pending final rows after the pin bump) and honest limits live in
+`docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3 end-to-end client
+benchmark (leanin-quic c0e1c747, provisional)**; measured values are recorded and never
+asserted. The shape contracts are `bench/contracts/h3-client-shape.sh` and
+`bench/contracts/h3-client-bench-shape.sh`.
+
+The benchmark is a workstation loopback diagnostic, not a reference-instance baseline: the
+peer is benchmark-owned and loopback-only, not an independent HTTP/3 implementation; the QPACK
+encoder is static-table/literal-only; upstream `leanin-quic#22` has a quadratic stream receive
+path (the 16 MiB arm is supported but not recorded, and paused 4 MiB takes roughly 80 s); the
+peer paces writes, retries congestion/flow-control refusals with bounded indexed datagram
+handling (`maxDatagramSize := 40000`, 32760/32768-octet chunks); and the adapter treats
+`.engine .invalidState` write refusal as retryable congestion (sc-http-lean `#254`) so the
+unpaced upload completes. No thresholds are asserted.
 
 ## Limits
 
