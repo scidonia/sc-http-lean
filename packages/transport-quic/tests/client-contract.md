@@ -1,4 +1,4 @@
-# `TransportQuic` client behavior contract (H3T1, H3R1, H3S1–H3S4)
+# `TransportQuic` client behavior contract (H3T1, H3R1, H3S1–H3S5)
 
 Scenario headings are the pinned behavior-contract register; the executable scenarios live in
 `check/TransportQuicCheck/Contracts/`.
@@ -183,3 +183,28 @@ Scenario headings are the pinned behavior-contract register; the executable scen
   `Error.requestRefused` (production behavior; H3S4 exercises GOAWAY accounting on already-open
   high/low handles rather than a post-GOAWAY new request). No wall-clock sleeps or elapsed-time
   assertions are used; the peer is reached only on loopback.
+
+### H3S5 — congestion-refusal retry on unpaced incremental upload with fatal-refusal controls
+
+- **Actor:** a caller using the public `TransportQuic.Client` / `RequestHandle` API against the
+  check-owned loopback HTTP/3 peer (`PeerExt` over `QuicDriver.Server`), with runtime-generated
+  OpenSSL CA and server credentials and a `LeanIn.Runtime.HarnessClock`.
+- **Boundary:** public `TransportQuic.Client.start`, `Client.openRequest`,
+  `RequestHandle.sendBody` / `finishBody` / `next?`, `Client.observation`, typed
+  `TransportQuic.Error`, and the peer's decoded request observation and stream controls
+  (`PeerExt.stopSendingRequestStream`, request progress); process exit status and the group's
+  `PASS` / `FAIL` output. No private adapter state is read, no socket leaves loopback, and no
+  wall-clock sleep or elapsed-time assertion is used.
+- **Outcome:** with peer receive windows of 65536 octets and client `sendBufferBytes = 4096`,
+  `maxFrameSize = 1024`, an incremental-body POST `/upload-congestion` sends 32 x 1024-octet
+  chunks without wall-clock pacing, retrying only typed `Error.bodyTooLarge` at the configured
+  send bound after peer request progress; `finishBody` then yields response events `.head 200
+  [x-upload: ok]`, `.data uploaded`, `.completed`, the peer observes the exact 32768-octet
+  body, `Client.observation` reports `closed = false` with the driver established, and a
+  following small GET on the same connection completes normally. On the same connection, an
+  oversized 8192-octet chunk on a fresh incremental upload handle returns typed
+  `Error.bodyTooLarge 4096` without being swallowed or retried and the connection stays usable.
+  An incremental upload stream to `/upload-refused` whose request the peer observes, after which
+  the peer sends STOP_SENDING with code `0x10c`, surfaces typed `Error.stopSending 0x10c` on the
+  handle rather than completion or congestion retry, the peer records its STOP_SENDING, and the
+  following small GET completes with no peer error.

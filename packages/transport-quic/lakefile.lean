@@ -58,3 +58,16 @@ lean_exe «transport-quic-check» where
   srcDir := "check"
   extraDepTargets := #[`TransportQuicCheckSupport]
   moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]
+
+/-- Support modules for the HTTP/3 client benchmark under `bench/`. Not a default target. -/
+lean_lib TransportQuicBenchSupport where
+  srcDir := "bench"
+  globs := #[.one `TransportQuicBenchSupport, .one `TransportQuicBench,
+    .submodules `TransportQuicBench]
+
+/-- The runnable HTTP/3 client benchmark (`--role peer|client`), rooted under `bench/`. -/
+lean_exe «transport-quic-bench» where
+  root := `TransportQuicBenchMain
+  srcDir := "bench"
+  extraDepTargets := #[`TransportQuicBenchSupport]
+  moreLinkArgs := #["-lssl", "-lcrypto", "-luv"]
