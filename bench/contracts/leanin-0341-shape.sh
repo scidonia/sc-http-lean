@@ -13,6 +13,11 @@ TARGET_REV="8fd028ee28d00368e40c2fcfad1c31258f4ef099"
 OLD_TAG="v0.34.0"
 OLD_REV="49e73fd50da0d53ab2f9dbf07b659b24ef84397d"
 LEANIN_URL="https://github.com/scidonia/leanin"
+# The upstream leanin-quic manifest spells the same repository URL with a `.git` suffix; accept
+# that equivalent spelling for the top-level workaround requirement.
+leanin_url_ok() {
+  [ "$1" = "$LEANIN_URL" ] || [ "$1" = "$LEANIN_URL.git" ]
+}
 LEANIN_CORE_DIR=".lake/packages/leanin/leanin-core"
 
 SC_TLS_TAG="v0.9.0"
@@ -23,6 +28,7 @@ expected_leanin_lakefiles=(
   "packages/http-server-leanin/check/contracts/lakefile.lean"
   "packages/http-server-leanin/lakefile.lean"
   "packages/transport-leanin/lakefile.lean"
+  "packages/transport-quic/lakefile.lean"
   "packages/websocket-leanin/lakefile.lean"
   "tests/proxy/lakefile.lean"
   "tests/suite/lakefile.lean"
@@ -33,6 +39,7 @@ expected_leanin_manifests=(
   "packages/http-server-leanin/check/contracts/lake-manifest.json"
   "packages/http-server-leanin/lake-manifest.json"
   "packages/transport-leanin/lake-manifest.json"
+  "packages/transport-quic/lake-manifest.json"
   "packages/websocket-leanin/lake-manifest.json"
   "tests/proxy/lake-manifest.json"
   "tests/suite/lake-manifest.json"
@@ -196,7 +203,7 @@ scan_leanin_lakefile_findings() {
     [ -z "$rel" ] && continue
     while IFS=$'\t' read -r lineno tag url; do
       [ -z "$lineno" ] && continue
-      if [ "$url" != "$LEANIN_URL" ]; then
+      if ! leanin_url_ok "$url"; then
         printf '%s:%s requires leanin at <wrong-url> (expected %s)\n' \
           "$rel" "$lineno" "$TARGET_TAG"
       elif [ "$tag" != "$TARGET_TAG" ]; then
@@ -244,7 +251,7 @@ scan_leanin_manifest_findings() {
         if [ "$entry_type" != "git" ]; then
           printf '%s leanin type=%s (expected git)\n' "$rel" "$entry_type"
         fi
-        if [ "$entry_url" != "$LEANIN_URL" ]; then
+        if ! leanin_url_ok "$entry_url"; then
           printf '%s leanin URL is %s (expected %s)\n' "$rel" "$entry_url" "$LEANIN_URL"
         fi
         if [ "$entry_rev" != "$TARGET_REV" ] || [ "$entry_input" != "$TARGET_TAG" ]; then

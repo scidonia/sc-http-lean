@@ -70,7 +70,6 @@ timeout_seconds=300
 
 work_dir=""
 peer_pid=""
-peer_fd=""
 peer_out=""
 peer_err=""
 lock_fd=""
@@ -231,7 +230,10 @@ for candidate in "${declared_scenarios[@]}"; do
   fi
 done
 [ "${#selected_scenarios[@]}" -gt 0 ] || fail "--scenarios selected no scenarios"
-scenarios_csv="$(IFS=,; printf '%s' "${selected_scenarios[*]}")"
+scenarios_csv="$(
+  IFS=,
+  printf '%s' "${selected_scenarios[*]}"
+)"
 
 cd "$root" || fail "cannot enter repository root $root"
 
@@ -262,10 +264,10 @@ done
 
 pkg="packages/transport-quic"
 fixtures="$pkg/tests/fixtures"
-leanin_bundle="$fixtures/leanin-v0.30.0.bundle"
-tls_bundle="$fixtures/sc-tls-lean-v0.8.0.bundle"
+leanin_bundle="$fixtures/leanin-v0.34.1.bundle"
+tls_bundle="$fixtures/sc-tls-lean-v0.9.0.bundle"
 crypto_bundle="$fixtures/sc-crypto-lean-v0.2.0.bundle"
-quic_bundle="$fixtures/leanin-quic-c0e1c747cc8051aea057573b5f2c1610e278fc1a.bundle"
+quic_bundle="$fixtures/leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle"
 for bundle in "$leanin_bundle" "$tls_bundle" "$crypto_bundle" "$quic_bundle"; do
   [ -s "$bundle" ] || fail "missing fixture bundle: $bundle"
 done
@@ -277,7 +279,8 @@ leanin_pin="$(sed -n 's/.*require leanin from git ".*" @ "\([^"]*\)".*/\1/p' \
   "$pkg/lakefile.lean" | head -n 1)"
 [ -n "$quic_pin" ] || fail "could not read the quic-driver pin from $pkg/lakefile.lean"
 [ -n "$leanin_pin" ] || fail "could not read the leanin pin from $pkg/lakefile.lean"
-pins_out="$(python3 - "$pkg/lake-manifest.json" <<'PY'
+pins_out="$(
+  python3 - "$pkg/lake-manifest.json" <<'PY'
 import json
 import sys
 with open(sys.argv[1], encoding="utf-8") as handle:
@@ -445,14 +448,27 @@ prepare_quic_bare() {
 # Reuse the already-materialized dependency checkouts when present so repeated runs do not
 # re-fetch dependencies or replay their build jobs; otherwise materialize the tracked fixture
 # bundles into a stable per-package mirror cache (persisted under gitignored `.lake/`) so the
-# mirror URL does not change from run to run.
+# mirror URL does not change from run to run. Reuse requires each checkout's HEAD to match the
+# pinned revision so a stale pin materialization is refreshed instead of reused.
+quic_pin_rev="1dedd4dd56bb7dcdd9072ad612bf157817d77ae8"
+leanin_pin_rev="8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+tls_pin_rev="d6496a88f9a08288b9fb418a40144095175deb86"
+crypto_pin_rev="8541e02454cc9202f4bc681607d2ef726efc6662"
+checkout_at() {
+  local dir="$1" pinned="$2" current
+  [ -d "$dir/.git" ] || return 1
+  current="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+  [ "$current" = "$pinned" ]
+}
 mirror_root="$pkg/.lake/offline-mirrors"
 if [ -f "$pkg/.lake/packages/quic-driver/packages/quic-driver/lakefile.lean" ] &&
   [ -f "$pkg/.lake/packages/leanin/leanin-core/lakefile.lean" ] &&
-  [ -d "$pkg/.lake/packages/tls/.git" ] &&
-  [ -d "$pkg/.lake/packages/sc-crypto-ffi/.git" ]; then
-  ( cd "$root/$pkg" && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
-    GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 lake build transport-quic-bench ) >&2 ||
+  checkout_at "$pkg/.lake/packages/quic-driver" "$quic_pin_rev" &&
+  checkout_at "$pkg/.lake/packages/leanin" "$leanin_pin_rev" &&
+  checkout_at "$pkg/.lake/packages/tls" "$tls_pin_rev" &&
+  checkout_at "$pkg/.lake/packages/sc-crypto-ffi" "$crypto_pin_rev"; then
+  (cd "$root/$pkg" && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    GIT_ALLOW_PROTOCOL=file GIT_TERMINAL_PROMPT=0 lake build transport-quic-bench) >&2 ||
     fail "offline build of transport-quic-bench failed"
 else
   mkdir -p "$root/$mirror_root" || fail "could not create the offline mirror cache"
@@ -481,14 +497,10 @@ else
     fi
     prepare_quic_bare "$bare" "$bundle" "$pinned"
   }
-  ensure_tagged_bare "$bare_crypto" "$root/$crypto_bundle" "v0.2.0" \
-    "8541e02454cc9202f4bc681607d2ef726efc6662"
-  ensure_tagged_bare "$bare_tls" "$root/$tls_bundle" "v0.8.0" \
-    "766d720d0cc55416b634772b192f807265c2e6c2"
-  ensure_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.30.0" \
-    "6d07ef3f43296b257f7798846d05a051069c976c"
-  ensure_quic_bare "$bare_quic" "$root/$quic_bundle" \
-    "c0e1c747cc8051aea057573b5f2c1610e278fc1a"
+  ensure_tagged_bare "$bare_crypto" "$root/$crypto_bundle" "v0.2.0" "$crypto_pin_rev"
+  ensure_tagged_bare "$bare_tls" "$root/$tls_bundle" "v0.9.0" "$tls_pin_rev"
+  ensure_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.34.1" "$leanin_pin_rev"
+  ensure_quic_bare "$bare_quic" "$root/$quic_bundle" "$quic_pin_rev"
 
   rewrite_git_env=(
     env
@@ -506,7 +518,7 @@ else
     GIT_ALLOW_PROTOCOL=file
     GIT_TERMINAL_PROMPT=0
   )
-  ( cd "$root/$pkg" && "${rewrite_git_env[@]}" lake build transport-quic-bench ) >&2 ||
+  (cd "$root/$pkg" && "${rewrite_git_env[@]}" lake build transport-quic-bench) >&2 ||
     fail "offline build of transport-quic-bench failed"
 fi
 
@@ -562,7 +574,10 @@ summary_value() {
   local token
   for token in $line; do
     case "$token" in
-    "$key"=*) printf '%s' "${token#*=}"; return 0 ;;
+    "$key"=*)
+      printf '%s' "${token#*=}"
+      return 0
+      ;;
     esac
   done
   return 1

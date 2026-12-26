@@ -41,18 +41,19 @@ directories; `AGENTS.md` lists every package and check command.
 The root package has no dependencies, and its import closure contains neither `LeanIn` nor
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
-`websocket-leanin`, `http-server-leanin`, the nested contracts package, `bench`, `tests/suite` and
-`tests/proxy` pin LeanIn at `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
+`websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested contracts
+package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.34.1`
+(`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
 
 The client-side HTTP/3 work is separate: the pure `Http.H3` core (RFC 9114 frames and SETTINGS,
 RFC 9204 QPACK with dynamic-insert decoding, request/response validation, and the pure connection
 engine) stays dependency-free in root `http`, while the standalone `packages/transport-quic`
 package exposes `TransportQuic` over leanin-quic's `QuicDriver` pinned at
-`c0e1c747cc8051aea057573b5f2c1610e278fc1a` (with its inherited `leanin` `v0.30.0` at
-`6d07ef3f43296b257f7798846d05a051069c976c`, `sc_tls` `v0.8.0` at
-`766d720d0cc55416b634772b192f807265c2e6c2`, and `sc-crypto-ffi` `v0.2.0` at
+`1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`, with its inherited `leanin`
+`v0.34.1` at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls` `v0.9.0` at
+`d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi` `v0.2.0` at
 `8541e02454cc9202f4bc681607d2ef726efc6662`). The package declares a direct top-level `leanin`
-`v0.30.0` requirement because the inherited `leanin-core` path entry in the upstream driver
+`v0.34.1` requirement because the inherited `leanin-core` path entry in the upstream driver
 manifest resolves inside the materialized `leanin` checkout without editing leanin-quic. Its four
 fixture bundles under `packages/transport-quic/tests/fixtures/` provide offline provisioning.
 
@@ -64,8 +65,10 @@ reuse/idle. Provisional rows (leanin-quic `c0e1c747`) and the honest limits (ups
 `leanin-quic#22` quadratic stream receive, QPACK static-table/literal-only encoder, peer write
 pacing/retry, and the sc-http-lean `#254` adapter congestion-refusal retry) are recorded in
 `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3 end-to-end client
-benchmark (leanin-quic c0e1c747, provisional)**; measured values are recorded and never
-asserted. The shape commands are `bench/contracts/h3-client-shape.sh` and
+benchmark (leanin-quic c0e1c747, provisional)**, and the final rows at leanin-quic `1dedd4dd`
+(`v0.2.0`) are recorded under **Recorded workstation development-loop HTTP/3 end-to-end client
+benchmark (leanin-quic 1dedd4dd, final)**; measured values are recorded and never asserted.
+The shape commands are `bench/contracts/h3-client-shape.sh` and
 `bench/contracts/h3-client-bench-shape.sh`.
 
 ## The core

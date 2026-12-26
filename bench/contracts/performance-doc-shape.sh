@@ -14395,6 +14395,26 @@ h3e2e_section_rows() {
     on {exit}
   ' "$path"
 }
+h3e2e_final_heading_of() {
+  grep -E '^## Recorded workstation development-loop HTTP/3 end-to-end client benchmark \(.*final\)$' "$1" |
+    grep -vF 'provisional' | head -n 1
+}
+h3e2e_final_section_rows() {
+  local path="$1" header="$2" final_heading
+  final_heading="$(h3e2e_final_heading_of "$path" || true)"
+  [ -n "$final_heading" ] || return 0
+  awk -v h="$final_heading" -v hdr="$header" '
+    $0 == h {sec=1; next}
+    sec && /^## / {exit}
+    sec && $0 == hdr {on=1; next}
+    on && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)*[[:space:]]*\|$/) next
+      print
+      next
+    }
+    on {exit}
+  ' "$path"
+}
 h3e2e_required_facts() {
   cat <<'H3E2E_FACTS'
 heading-token@@@HTTP/3 end-to-end client benchmark
@@ -14634,6 +14654,53 @@ h3e2e_check_table() {
   done <<<"$rows"
   return 0
 }
+h3e2e_check_final() {
+  local path="$1" final_heading final_body rows count row
+  final_heading="$(h3e2e_final_heading_of "$path" || true)"
+  if [ -z "$final_heading" ]; then
+    printf 'FAIL final-h3e2e: final end-to-end heading missing while lakefile pin is not c0e1c747\n' >&2
+    return 1
+  fi
+  final_body="$(awk -v h="$final_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  if ! printf '%s\n' "$final_body" | grep -qxF -- "$h3e2e_table_header"; then
+    printf 'FAIL final-h3e2e: final h3bench table header missing or altered\n' >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$final_body" | grep -qxF -- "$h3e2e_peer_header"; then
+    printf 'FAIL final-h3e2e: final h3bench-peer table header missing or altered\n' >&2
+    return 1
+  fi
+  rows="$(h3e2e_final_section_rows "$path" "$h3e2e_table_header")"
+  count="$(printf '%s\n' "$rows" | grep -c '^|' || true)"
+  if [ "${count:-0}" -lt 14 ]; then
+    printf 'FAIL final-h3e2e: final h3bench table has %s data rows, expected at least 14\n' "${count:-0}" >&2
+    return 1
+  fi
+  while IFS= read -r row; do
+    [ -z "$row" ] && continue
+    if [[ "$row" =~ \|[[:space:]]*provisional[[:space:]]*\| ]]; then
+      printf 'FAIL final-h3e2e: final h3bench table contains a provisional-labelled data row\n' >&2
+      return 1
+    fi
+    if [[ ! "$row" =~ \|[[:space:]]*final[[:space:]]*\|[[:space:]]*$ ]]; then
+      printf 'FAIL final-h3e2e: final h3bench data row does not end with | final |\n' >&2
+      return 1
+    fi
+  done <<<"$rows"
+  if ! printf '%s\n' "$final_body" | grep -qF -- 'bench/scripts/run-h3-client-bench.sh'; then
+    printf 'FAIL final-h3e2e: final section lacks runner path provenance\n' >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$final_body" | grep -qF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-h3-client-bench.sh'; then
+    printf 'FAIL final-h3e2e: final section lacks rerun command provenance\n' >&2
+    return 1
+  fi
+  if [ -z "$h3e2e_quic_pin" ] || ! printf '%s\n' "$final_body" | grep -qF -- "$h3e2e_quic_pin"; then
+    printf 'FAIL final-h3e2e: final section lacks the final lakefile pin %s\n' "$h3e2e_quic_pin" >&2
+    return 1
+  fi
+  return 0
+}
 h3e2e_guard_process_vocab() {
   h3e2e_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
 }
@@ -14729,6 +14796,36 @@ if grep -qF -- "$h3e2e_heading" "$h3e2e_clean"; then
     awk -v h="$h3e2e_hist_heading" -v f='## Recorded workstation development-loop HTTP/3 end-to-end client benchmark (leanin-quic bumped, final)' \
       '$0 == h {print f; print ""} {print}' "$h3e2e_clean" >"$h3e2e_tmp/dirty-fake-final.md"
     h3e2e_check_control fake-final-on-provisional-pin h3e2e_check_headings "$h3e2e_tmp/dirty-fake-final.md" "$h3e2e_clean" dirty-fail
+  else
+    h3e2e_check_control clean-final h3e2e_check_final "$h3e2e_clean" "$h3e2e_clean" clean-pass
+    final_heading="$(h3e2e_final_heading_of "$h3e2e_clean" || true)"
+    awk -v h="$final_heading" -v hdr="$h3e2e_table_header" '
+      $0 == h {in_final=1; next}
+      in_final && /^## / {in_final=0}
+      in_final && $0 == hdr {next}
+      {print}
+    ' "$h3e2e_clean" >"$h3e2e_tmp/dirty-final-missing-table.md"
+    h3e2e_check_control final-missing-table h3e2e_check_final \
+      "$h3e2e_tmp/dirty-final-missing-table.md" "$h3e2e_clean" dirty-fail
+    awk -v h="$final_heading" '
+      $0 == h {in_final=1; print; next}
+      in_final && /^## / {in_final=0}
+      in_final && !changed && $0 ~ /\| final \|$/ {
+        sub(/\|[[:space:]]*final[[:space:]]*\|$/, "| provisional |")
+        changed=1
+      }
+      {print}
+    ' "$h3e2e_clean" >"$h3e2e_tmp/dirty-final-provisional-row.md"
+    h3e2e_check_control final-provisional-row h3e2e_check_final \
+      "$h3e2e_tmp/dirty-final-provisional-row.md" "$h3e2e_clean" dirty-fail
+    awk -v h="$final_heading" -v pin="$h3e2e_quic_pin" '
+      $0 == h {in_final=1; print; next}
+      in_final && /^## / {in_final=0}
+      in_final && ($0 ~ /bench\/scripts\/run-h3-client-bench\.sh/ || index($0, pin) > 0) {next}
+      {print}
+    ' "$h3e2e_clean" >"$h3e2e_tmp/dirty-final-missing-rerun-provenance.md"
+    h3e2e_check_control final-missing-rerun-provenance h3e2e_check_final \
+      "$h3e2e_tmp/dirty-final-missing-rerun-provenance.md" "$h3e2e_clean" dirty-fail
   fi
   awk -v h="$h3e2e_heading" '$0 == h {print; print "The upload row must stay above 100 MiB/s."; next} {print}' \
     "$h3e2e_clean" >"$h3e2e_tmp/dirty-threshold.md"
@@ -14769,12 +14866,22 @@ if ! h3e2e_check_table "$doc"; then
   fail=1
   h3e2e_group_fail=1
 fi
+if [ "$h3e2e_pin_provisional" -eq 0 ]; then
+  if ! h3e2e_check_final "$doc"; then
+    fail=1
+    h3e2e_group_fail=1
+  fi
+fi
 if ! h3e2e_check_guards "$doc"; then
   fail=1
   h3e2e_group_fail=1
 fi
 if [ "$h3e2e_group_fail" -eq 0 ]; then
-  printf 'PASS section-h3e2e: provisional HTTP/3 end-to-end client benchmark heading order, construction/provenance/command facts, 14-row h3bench and peer summary tables with row-local units and constructions, H1/H2 and limit facts, cadence, and section guards present\n'
+  if [ "$h3e2e_pin_provisional" -eq 0 ]; then
+    printf 'PASS section-h3e2e: provisional and final HTTP/3 end-to-end client benchmark headings, construction/provenance/command facts, 14-row h3bench tables with row-local units and constructions, final exact table headers, final-labelled data rows and rerun provenance, peer summary tables, H1/H2 and limit facts, cadence, and section guards present\n'
+  else
+    printf 'PASS section-h3e2e: provisional HTTP/3 end-to-end client benchmark heading order, construction/provenance/command facts, 14-row h3bench and peer summary tables with row-local units and constructions, H1/H2 and limit facts, cadence, and section guards present\n'
+  fi
 fi
 
 exit "$fail"

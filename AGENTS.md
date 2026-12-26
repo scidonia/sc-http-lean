@@ -192,7 +192,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   The standalone adapter `packages/transport-quic` exposes `TransportQuic` (`Client`,
   `RequestHandle`, `TlsConfig`, `Limits`, `ClientConfig`, `RequestOptions`, `ResponseHead`,
   `ResponseEvent`, `Observation`, typed `Error`) over leanin-quic's `QuicDriver` at
-  `c0e1c747cc8051aea057573b5f2c1610e278fc1a`; it is not part of `Http.Client` and no
+  `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8`; it is not part of `Http.Client` and no
   server-side HTTP/3 route is shipped. It drives the pure engine from the connection owner lane,
   owns ALPN `h3`, typed TLS/certificate/ALPN refusals, client control and QPACK unidirectional
   streams, concurrent bidirectional request streams, incremental request/response bodies,
@@ -1528,11 +1528,12 @@ Run every command through the flake from the repository root.
 
 - `transport-quic` offline provisioning and loopback client contracts. The standalone package
   `packages/transport-quic` pins `leanin-quic` at
-  `c0e1c747cc8051aea057573b5f2c1610e278fc1a` (package subdirectory `packages/quic-driver`) and
-  declares a direct top-level `leanin` `v0.30.0`
-  (`6d07ef3f43296b257f7798846d05a051069c976c`) workaround so the inherited `leanin-core` path
+  `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`, package subdirectory
+  `packages/quic-driver`) and
+  declares a direct top-level `leanin` `v0.34.1`
+  (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`) workaround so the inherited `leanin-core` path
   entry resolves inside the materialized checkout without editing upstream; its inherited pins
-  are `sc_tls` `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) and `sc-crypto-ffi`
+  are `sc_tls` `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`) and `sc-crypto-ffi`
   `v0.2.0` (`8541e02454cc9202f4bc681607d2ef726efc6662`). `H3PKG1` is the offline provisioning
   contract: a fresh temporary copy excluding `.git` and `.lake` builds offline from the four
   tracked fixture bundles under `packages/transport-quic/tests/fixtures/` using bare
@@ -1561,7 +1562,9 @@ Run every command through the flake from the repository root.
   with the 16 MiB arm supported but not recorded and paused 4 MiB roughly 80 s, peer write
   pacing/retry with bounded indexed datagram handling, `#254` congestion-refusal retry) are
   recorded in `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3
-  end-to-end client benchmark (leanin-quic c0e1c747, provisional)**; measured values are
+  end-to-end client benchmark (leanin-quic c0e1c747, provisional)**, and the final rows at
+  leanin-quic `1dedd4dd` (`v0.2.0`) are recorded under **Recorded workstation development-loop
+  HTTP/3 end-to-end client benchmark (leanin-quic 1dedd4dd, final)**; measured values are
   recorded and never asserted.
 
   ```bash
@@ -4392,10 +4395,10 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. All seven LeanIn-bearing manifests
+The adapter and server packages pin their native dependencies. All eight LeanIn-bearing manifests
 directly pin LeanIn at the same `v0.34.1` tag: `transport-leanin`, `http-server-leanin`,
-`websocket-leanin`, the nested `http-server-leanin/check/contracts` package, `bench`,
-`tests/suite` and `tests/proxy`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
+`websocket-leanin`, `packages/transport-quic`, the nested `http-server-leanin/check/contracts`
+package, `bench`, `tests/suite` and `tests/proxy`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
 `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core`, and no `«leanin-core-proofs»`
 package appears in the ordinary build graph.
 
@@ -4427,9 +4430,9 @@ package appears in the ordinary build graph.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-  `v0.8.0` adds record-free TLS 1.3 `Tls.Handshake`; the direct packages stay on `v0.9.0` and do
-  not adopt it, while `packages/transport-quic` inherits `sc_tls` `v0.8.0` through leanin-quic
-  for its QUIC/TLS 1.3 handshake. `Tls.Session` behavior is unchanged, and the bridge requires
+  `v0.8.0` adds record-free TLS 1.3 `Tls.Handshake`; the direct packages stay on `v0.9.0`, and
+  `packages/transport-quic` inherits `sc_tls` `v0.9.0` through leanin-quic `v0.2.0` for its
+  QUIC/TLS 1.3 handshake. `Tls.Session` behavior is unchanged, and the bridge requires
   OpenSSL >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
   `v0.9.0` adds `Tls.Server` (`Tls.Server.Context`, `Tls.Server.Session`, `Tls.Server.AlpnPolicy`
   and the typed `Tls.Server.Error` constructors): the server-side TLS 1.3 context and
@@ -4438,11 +4441,12 @@ package appears in the ordinary build graph.
   3.5.0 or later at compile time (the dev shell provides OpenSSL 3.5.8).
 
 - `packages/transport-quic` is a separate Lake package for the client-side HTTP/3 adapter. It
-  pins `leanin-quic` at `c0e1c747cc8051aea057573b5f2c1610e278fc1a` (package subdirectory
-  `packages/quic-driver`) and declares a direct top-level `leanin` at `v0.30.0`
-  (`6d07ef3f43296b257f7798846d05a051069c976c`) so the inherited `leanin-core` path entry resolves
+  pins `leanin-quic` at `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`,
+  package subdirectory
+  `packages/quic-driver`) and declares a direct top-level `leanin` at `v0.34.1`
+  (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`) so the inherited `leanin-core` path entry resolves
   inside the materialized checkout without editing upstream; its inherited pins are `sc_tls`
-  `v0.8.0` (`766d720d0cc55416b634772b192f807265c2e6c2`) and `sc-crypto-ffi` `v0.2.0`
+  `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`) and `sc-crypto-ffi` `v0.2.0`
   (`8541e02454cc9202f4bc681607d2ef726efc6662`). The four tracked fixture bundles under
   `packages/transport-quic/tests/fixtures/` provision these pins offline for
   `packages/transport-quic/tests/contract-package.sh`; no existing package, `bench`,
@@ -4453,7 +4457,7 @@ package appears in the ordinary build graph.
   HTTP/3 peer is available in the dev shell. An ALPN mismatch hangs upstream under `QuicDriver`
   DRV8; the adapter refuses an offer omitting `h3` locally as `Error.alpnRefused`.
 
-- `transport-leanin`, `websocket-leanin`, `http-server-leanin`, the nested
+- `transport-leanin`, `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested
   `http-server-leanin/check/contracts` package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
   `v0.34.1` release tag (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`). It carries
   `cancelled` in
@@ -4922,16 +4926,18 @@ package appears in the ordinary build graph.
   `8fd028ee28d00368e40c2fcfad1c31258f4ef099` (tag `v0.34.1`, merge commit
   `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, release commit `0f8324dc97`), carrying upstream #325,
   which places `LeanIn.Runtime.Pinned.spawn`'s child first step on the owner pinned lane with no
-  public API or awaitability change. All seven LeanIn-bearing lakefiles declare LeanIn directly at
-  `v0.34.1`, and all seven manifests record LeanIn rev
-  `8fd028ee28d00368e40c2fcfad1c31258f4ef099` and inputRev `v0.34.1` with the inherited
-  `«leanin-core»` entry at `.lake/packages/leanin/leanin-core` and no `«leanin-core-proofs»`
-  entry; `sc_tls` is unchanged at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The three
+  public API or awaitability change. The v0.34.1 adoption verified all seven LeanIn-bearing
+  lakefiles and manifests then present, and the `packages/transport-quic` pin bump brings the set
+  to all eight LeanIn-bearing lakefiles declaring LeanIn directly at `v0.34.1` and all eight
+  manifests recording LeanIn rev `8fd028ee28d00368e40c2fcfad1c31258f4ef099` and inputRev
+  `v0.34.1` with the inherited `«leanin-core»` entry at
+  `.lake/packages/leanin/leanin-core` and no `«leanin-core-proofs»` entry; `sc_tls` is unchanged
+  at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The three
   local `spawnStarted` helpers and their doc comments in
   `packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`, `Server.lean` and `H2.lean` are
   removed, and all eight uses (six in `WebSocket.lean`, one in `Server.lean` and one in `H2.lean`)
   call plain `LeanIn.Runtime.Pinned.spawn`; no public route or API changes. The materialized LeanIn
-  checkouts in all seven workspaces read back `8fd028ee28d00368e40c2fcfad1c31258f4ef099`;
+  checkouts in all seven workspaces verified at adoption read back `8fd028ee28d00368e40c2fcfad1c31258f4ef099`;
   `packages/http-server-leanin` `lake build` ran 442 jobs and exited 0 and root `lake build` ran 55
   jobs and exited 0. The pin, #325 adoption, workaround removal and observed shape/build results
   are recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.34.1 pin adoption and runtime

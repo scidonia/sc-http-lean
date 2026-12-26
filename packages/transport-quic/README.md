@@ -51,17 +51,17 @@ All protocol state is owner-lane bound; operations from another lane return type
 ## Dependency pins and offline provisioning
 
 The package requires the pure `http` package from `../..` and leanin-quic's `quic-driver` package
-from its repository at commit `c0e1c747cc8051aea057573b5f2c1610e278fc1a`
-(`packages/quic-driver`). Its inherited dependency pins are leanin `v0.30.0` at
-`6d07ef3f43296b257f7798846d05a051069c976c`, sc-tls-lean `v0.8.0` at
-`766d720d0cc55416b634772b192f807265c2e6c2`, and sc-crypto-ffi `v0.2.0` at
+from its repository at commit `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`,
+`packages/quic-driver`). Its inherited dependency pins are leanin `v0.34.1` at
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`, sc-tls-lean `v0.9.0` at
+`d6496a88f9a08288b9fb418a40144095175deb86`, and sc-crypto-ffi `v0.2.0` at
 `8541e02454cc9202f4bc681607d2ef726efc6662`. The package also declares a direct top-level leanin
-requirement at `v0.30.0` so the upstream driver manifest's inherited `leanin-core` path entry
+requirement at `v0.34.1` so the upstream driver manifest's inherited `leanin-core` path entry
 resolves inside the materialized leanin checkout without editing leanin-quic.
 
 Four fixture bundles under `tests/fixtures/` provide offline provisioning for a fresh copy:
-`leanin-quic-c0e1c747cc8051aea057573b5f2c1610e278fc1a.bundle`, `leanin-v0.30.0.bundle`,
-`sc-tls-lean-v0.8.0.bundle`, and `sc-crypto-lean-v0.2.0.bundle`. No upstream source is copied into
+`leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle`, `leanin-v0.34.1.bundle`,
+`sc-tls-lean-v0.9.0.bundle`, and `sc-crypto-lean-v0.2.0.bundle`. No upstream source is copied into
 this repository.
 
 ## Checks
@@ -113,10 +113,12 @@ the client over one owner lane with the QPACK encoder static-table/literal-only.
 `paused-backpressure`, `upload-flow-control`, `cancel-deadline-reset` arms
 `cancel`/`deadline`/`reset`, and `reuse-idle`, emitting `h3bench-meta`, `h3bench`, and
 `h3bench-peer` rows; raw outputs stay under untracked `bench/results/`. The recorded provisional
-rows (leanin-quic `c0e1c747`, pending final rows after the pin bump) and honest limits live in
-`docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3 end-to-end client
-benchmark (leanin-quic c0e1c747, provisional)**; measured values are recorded and never
-asserted. The shape contracts are `bench/contracts/h3-client-shape.sh` and
+rows (leanin-quic `c0e1c747`, kept as historical/provisional after the pin bump) and honest
+limits live in `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/3
+end-to-end client benchmark (leanin-quic c0e1c747, provisional)**, and the final rows at
+leanin-quic `1dedd4dd` (`v0.2.0`) are recorded under **Recorded workstation development-loop
+HTTP/3 end-to-end client benchmark (leanin-quic 1dedd4dd, final)**; measured values are
+recorded and never asserted. The shape contracts are `bench/contracts/h3-client-shape.sh` and
 `bench/contracts/h3-client-bench-shape.sh`.
 
 The benchmark is a workstation loopback diagnostic, not a reference-instance baseline: the

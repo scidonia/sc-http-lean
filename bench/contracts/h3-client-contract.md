@@ -16,9 +16,10 @@ premature route advertisement only.
   QPACK encoding/decoding with dynamic inserts, request/response validation, and the pure
   connection engine) and the standalone `packages/transport-quic` client surface
   `TransportQuic` (not an `Http.Client` integration and not a server route). They record the
-  leanin-quic pin `c0e1c747cc8051aea057573b5f2c1610e278fc1a` and the inherited pins
-  `leanin` `v0.30.0` at `6d07ef3f43296b257f7798846d05a051069c976c`, `sc_tls` `v0.8.0` at
-  `766d720d0cc55416b634772b192f807265c2e6c2`, and `sc-crypto-ffi` `v0.2.0` at
+  leanin-quic pin `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (tag `v0.2.0`) and the
+  inherited pins `leanin` `v0.34.1` at
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls` `v0.9.0` at
+  `d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi` `v0.2.0` at
   `8541e02454cc9202f4bc681607d2ef726efc6662`, plus the four offline fixture bundle names.
   They name the pure-core check files (`tests/h3/FrameContract.lean`,
   `tests/h3/QpackContract.lean`, `tests/h3/QpackDynamicContract.lean`,

@@ -3,8 +3,9 @@ open Lake DSL
 
 /-!
 The `transport-quic` package: a standalone client-side HTTP/3 adapter over leanin-quic's
-`QuicDriver` at commit `c0e1c747cc8051aea057573b5f2c1610e278fc1a`, plus a check harness and a
-check-owned minimal HTTP/3 server peer.
+`QuicDriver` at commit `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`,
+carrying the LeanIn `v0.34.1` and sc-tls-lean `v0.9.0` pin bump and its receive-path report),
+plus a check harness and a check-owned minimal HTTP/3 server peer.
 
 The package pins the upstream driver by git commit and package subdirectory. The driver's own
 path requirements (`quic` from `../..`, and the `quic-crypto`, `leanin-quic`, `quic-tls`
@@ -31,14 +32,14 @@ drives. -/
 require http from "../.."
 
 /-- The pinned leanin-quic connection driver, consumed from its package subdirectory at the
-required commit. -/
-require «quic-driver» from git "https://github.com/scidonia/leanin-quic.git" @ "c0e1c747cc8051aea057573b5f2c1610e278fc1a" / "packages/quic-driver"
+required commit (release tag `v0.2.0`). -/
+require «quic-driver» from git "https://github.com/scidonia/leanin-quic.git" @ "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8" / "packages/quic-driver"
 
 /-- Top-level pin for the transitive runtime whose checked-in manifest carries the inherited
 `«leanin-core»` path entry Lake cannot rebase out of a git-subdirectory package: pinning
 `leanin` here lets its own `leanin-core` path requirement resolve inside the materialized
 `leanin.git` checkout. -/
-require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.30.0"
+require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.34.1"
 
 /-- The public adapter library, rooted at `TransportQuic`. -/
 @[default_target]

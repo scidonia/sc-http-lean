@@ -10,8 +10,8 @@
 # scenario text, and bench/lakefile.lean target declarations. No source is compiled and no
 # benchmark is run here; measured values are never asserted.
 # Outcome: the documents state the pure Http.H3 core and standalone TransportQuic adapter,
-# the leanin-quic pin c0e1c747cc8051aea057573b5f2c1610e278fc1a and inherited LeanIn v0.30.0 /
-# sc_tls v0.8.0 / sc-crypto-ffi v0.2.0 revisions, the core and package check commands, the
+# the leanin-quic pin 1dedd4dd56bb7dcdd9072ad612bf157817d77ae8 and inherited LeanIn v0.34.1 /
+# sc_tls v0.9.0 / sc-crypto-ffi v0.2.0 revisions, the core and package check commands, the
 # honest limits (no independent H3 peer in the dev shell, QPACK encoder static/literal only,
 # no Http.Client integration, ALPN mismatch upstream hang/local configuration refusal), the
 # three pure-codec benchmark executables and arms with construction, limits, and cadence,
@@ -307,7 +307,7 @@ check_literals readme-surface README.md \
   'Http.H3' \
   'packages/transport-quic' \
   'TransportQuic' \
-  'c0e1c747cc8051aea057573b5f2c1610e278fc1a'
+  '1dedd4dd56bb7dcdd9072ad612bf157817d77ae8'
 
 check_regexes readme-limits README.md \
   'no independent (HTTP/3|H3) peer' \
@@ -337,11 +337,11 @@ check_literals agents-commands AGENTS.md \
 
 check_literals agents-pins AGENTS.md \
   'leanin-quic' \
-  'c0e1c747cc8051aea057573b5f2c1610e278fc1a' \
-  'v0.30.0' \
-  '6d07ef3f43296b257f7798846d05a051069c976c' \
-  'v0.8.0' \
-  '766d720d0cc55416b634772b192f807265c2e6c2' \
+  '1dedd4dd56bb7dcdd9072ad612bf157817d77ae8' \
+  'v0.34.1' \
+  '8fd028ee28d00368e40c2fcfad1c31258f4ef099' \
+  'v0.9.0' \
+  'd6496a88f9a08288b9fb418a40144095175deb86' \
   'v0.2.0' \
   '8541e02454cc9202f4bc681607d2ef726efc6662'
 
@@ -490,18 +490,18 @@ check_regexes agents-e2e-facts AGENTS.md \
 
 check_literals third-party-pins docs/THIRD_PARTY.md \
   'leanin-quic' \
-  'c0e1c747cc8051aea057573b5f2c1610e278fc1a' \
-  'v0.30.0' \
-  '6d07ef3f43296b257f7798846d05a051069c976c' \
-  'v0.8.0' \
-  '766d720d0cc55416b634772b192f807265c2e6c2' \
+  '1dedd4dd56bb7dcdd9072ad612bf157817d77ae8' \
+  'v0.34.1' \
+  '8fd028ee28d00368e40c2fcfad1c31258f4ef099' \
+  'v0.9.0' \
+  'd6496a88f9a08288b9fb418a40144095175deb86' \
   'v0.2.0' \
   '8541e02454cc9202f4bc681607d2ef726efc6662' \
   'sc-tls-lean' \
   'sc-crypto-ffi' \
-  'leanin-quic-c0e1c747cc8051aea057573b5f2c1610e278fc1a.bundle' \
-  'leanin-v0.30.0.bundle' \
-  'sc-tls-lean-v0.8.0.bundle' \
+  'leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle' \
+  'leanin-v0.34.1.bundle' \
+  'sc-tls-lean-v0.9.0.bundle' \
   'sc-crypto-lean-v0.2.0.bundle'
 
 # --- Bench source and lake target shape ---

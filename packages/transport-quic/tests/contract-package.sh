@@ -8,10 +8,10 @@ cd "$root"
 pkg="packages/transport-quic"
 manifest="$pkg/lake-manifest.json"
 fixtures="$pkg/tests/fixtures"
-leanin_bundle="$fixtures/leanin-v0.30.0.bundle"
-tls_bundle="$fixtures/sc-tls-lean-v0.8.0.bundle"
+leanin_bundle="$fixtures/leanin-v0.34.1.bundle"
+tls_bundle="$fixtures/sc-tls-lean-v0.9.0.bundle"
 crypto_bundle="$fixtures/sc-crypto-lean-v0.2.0.bundle"
-quic_bundle="$fixtures/leanin-quic-c0e1c747cc8051aea057573b5f2c1610e278fc1a.bundle"
+quic_bundle="$fixtures/leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle"
 
 fail() {
   printf 'FAIL H3PKG1: %s\n' "$*" >&2
@@ -81,12 +81,12 @@ grep -Eq '^[[:space:]]*precompileImports[[:space:]]*:=[[:space:]]*true[[:space:]
 
 grep -Fxq 'require http from "../.."' "$pkg/lakefile.lean" ||
   fail 'packages/transport-quic/lakefile.lean does not require http from "../.."'
-grep -Fq 'require «quic-driver» from git "https://github.com/scidonia/leanin-quic.git" @ "c0e1c747cc8051aea057573b5f2c1610e278fc1a" / "packages/quic-driver"' \
+grep -Fq 'require «quic-driver» from git "https://github.com/scidonia/leanin-quic.git" @ "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8" / "packages/quic-driver"' \
   "$pkg/lakefile.lean" ||
-  fail "packages/transport-quic/lakefile.lean does not pin quic-driver at c0e1c747cc8051aea057573b5f2c1610e278fc1a / packages/quic-driver"
-grep -Fq 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.30.0"' \
+  fail "packages/transport-quic/lakefile.lean does not pin quic-driver at 1dedd4dd56bb7dcdd9072ad612bf157817d77ae8 / packages/quic-driver"
+grep -Fq 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.34.1"' \
   "$pkg/lakefile.lean" ||
-  fail 'packages/transport-quic/lakefile.lean does not require the direct top-level leanin pin at v0.30.0'
+  fail 'packages/transport-quic/lakefile.lean does not require the direct top-level leanin pin at v0.34.1'
 
 grep -Eq '^[[:space:]]*lean_lib TransportQuic([[:space:]]|$)' "$pkg/lakefile.lean" ||
   fail "packages/transport-quic/lakefile.lean does not declare lean_lib TransportQuic"
@@ -135,22 +135,22 @@ git_expected = {
     "«quic-driver»": {
         "url": "https://github.com/scidonia/leanin-quic.git",
         "subDir": "packages/quic-driver",
-        "inputRev": "c0e1c747cc8051aea057573b5f2c1610e278fc1a",
-        "rev": "c0e1c747cc8051aea057573b5f2c1610e278fc1a",
+        "inputRev": "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8",
+        "rev": "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8",
         "inherited": False,
     },
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.30.0",
-        "rev": "6d07ef3f43296b257f7798846d05a051069c976c",
+        "inputRev": "v0.34.1",
+        "rev": "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
         "inherited": False,
     },
     "tls": {
         "url": "https://github.com/scidonia/sc-tls-lean.git",
         "subDir": None,
-        "inputRev": "v0.8.0",
-        "rev": "766d720d0cc55416b634772b192f807265c2e6c2",
+        "inputRev": "v0.9.0",
+        "rev": "d6496a88f9a08288b9fb418a40144095175deb86",
         "inherited": True,
     },
     "«sc-crypto-ffi»": {
@@ -305,16 +305,16 @@ prepare_quic_bare() {
 
 prepare_tagged_bare "$bare_crypto" "$root/$crypto_bundle" "v0.2.0" \
   "8541e02454cc9202f4bc681607d2ef726efc6662"
-prepare_tagged_bare "$bare_tls" "$root/$tls_bundle" "v0.8.0" \
-  "766d720d0cc55416b634772b192f807265c2e6c2"
-prepare_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.30.0" \
-  "6d07ef3f43296b257f7798846d05a051069c976c"
+prepare_tagged_bare "$bare_tls" "$root/$tls_bundle" "v0.9.0" \
+  "d6496a88f9a08288b9fb418a40144095175deb86"
+prepare_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.34.1" \
+  "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
 prepare_quic_bare "$bare_quic" "$root/$quic_bundle" \
-  "c0e1c747cc8051aea057573b5f2c1610e278fc1a"
-git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.30.0^{tree}" |
+  "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8"
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.34.1^{tree}" |
   grep -Fxq 'leanin-core' ||
   fail "bundle $leanin_bundle tree does not contain the leanin-core package directory"
-git -C "$bare_leanin" cat-file -e "refs/tags/v0.30.0:leanin-core/lakefile.lean" 2>/dev/null ||
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.34.1:leanin-core/lakefile.lean" 2>/dev/null ||
   fail "bundle $leanin_bundle tree does not contain leanin-core/lakefile.lean"
 
 mkdir -p "$tree" || fail "could not create temporary repository copy"
@@ -363,9 +363,9 @@ control_urls=(
 )
 control_revs=(
   "8541e02454cc9202f4bc681607d2ef726efc6662"
-  "766d720d0cc55416b634772b192f807265c2e6c2"
-  "6d07ef3f43296b257f7798846d05a051069c976c"
-  "c0e1c747cc8051aea057573b5f2c1610e278fc1a"
+  "d6496a88f9a08288b9fb418a40144095175deb86"
+  "8fd028ee28d00368e40c2fcfad1c31258f4ef099"
+  "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8"
 )
 for index in 0 1 2 3; do
   url="${control_urls[$index]}"
@@ -423,10 +423,10 @@ while IFS= read -r gitdir; do
 done < <(find "$tree/$pkg/.lake/packages" -maxdepth 5 -name .git -print 2>/dev/null)
 
 for dep_spec in \
-  "quic-driver:c0e1c747cc8051aea057573b5f2c1610e278fc1a" \
+  "quic-driver:1dedd4dd56bb7dcdd9072ad612bf157817d77ae8" \
   "sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662" \
-  "leanin:6d07ef3f43296b257f7798846d05a051069c976c" \
-  "tls:766d720d0cc55416b634772b192f807265c2e6c2"; do
+  "leanin:8fd028ee28d00368e40c2fcfad1c31258f4ef099" \
+  "tls:d6496a88f9a08288b9fb418a40144095175deb86"; do
   dep_name="${dep_spec%%:*}"
   dep_pin="${dep_spec#*:}"
   printf '%s' "$compiled_revs" | grep -Fxq "$dep_pin" ||
