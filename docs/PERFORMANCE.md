@@ -11239,6 +11239,50 @@ command A and 9.07-9.22 for command B, with pinning `none`. Re-measure this sect
 HTTP/2 client streaming path, its coalescing, flow-control or transport code, the LeanIn pin,
 or the benchmark driver, peer or script changes.
 
+## Recorded workstation development-loop HTTP/3 pure-codec microbenchmarks
+
+These rows are pure-codec microbenchmarks of the client-side HTTP/3 codec in `Http.H3`, run as
+native executables through `lake exe` from the `bench` package (never `lean --run`). They use
+fixed in-memory workloads only: 10000 calls per pass, two separately timed passes per arm (A B A
+B for two-arm executables; the single arm twice for one-arm executables), input selected by the
+iteration index in a rotation so the compiler cannot hoist a closed pure computation, every timed
+call sanity-checked and checksummed into a total of 10000, and no socket, file, public network,
+or clock other than the harness timer. `ns/op` is the pass elapsed nanoseconds divided by 10000;
+the headline is the median across the two passes (midpoint) with min-max, passes are shown raw
+and never averaged. Each executable requires only root `http` and the shared `Bench` harness; no
+adapter native library is linked.
+
+Limits: these rows measure pure codec decode/encode calls only. They are not end-to-end HTTP/3
+client or server throughput, include no QUIC/TLS handshake, no socket or driver cost, and no
+independent HTTP/3 peer is available in the dev shell for interop. The QPACK encoder is
+static-table/literal-only and emits no dynamic inserts; the QPACK `decodeDynamicInsert` arm uses
+one fixed dynamic insert and a fresh deterministic decoder state per call.
+
+Cadence: re-measure these rows when the H3 frame or QPACK codec code changes or a new HTTP/3
+client version lands; do not re-measure them on unrelated pin moves.
+
+| Row | Arm | Median ns/op (min-max) | Pass 1 | Pass 2 | Construction delta |
+| --- | --- | --- | --- | --- | --- |
+| `bench-h3-frame-decode` | `decodeHeader` | 154.5 (145-164) | 164 | 145 | `Http.H3.Frame.decodeHeader` over four fixed frame headers in the representative DATA/HEADERS/SETTINGS/GOAWAY buffer at offsets 0, 7, 24, 31, in a rotation selected by the iteration index; one op covers four header decodes |
+| `bench-h3-frame-decode` | `decode` | 497 (486-508) | 486 | 508 | `Http.H3.Frame.decode` over the same four fixed frames (SETTINGS, HEADERS, DATA, GOAWAY) in rotated order; one op covers four frame decodes |
+| `bench-h3-qpack-decode` | `decodeFieldSection` | 376.5 (331-422) | 422 | 331 | `Http.H3.Qpack.Decoder.decodeFieldSection` over one of four fixed static/literal blocks with a fresh decoder state per call; one block per op |
+| `bench-h3-qpack-decode` | `decodeDynamicInsert` | 801 (796-806) | 806 | 796 | `Http.H3.Qpack.Decoder.feedEncoderStream` plus `decodeFieldSection` over one of four fixed dynamic-insert workloads with a fresh deterministic decoder state per call; one feed-and-decode per op |
+| `bench-h3-qpack-encode` | `encodeFieldSection` | 1768 (1734-1802) | 1802 | 1734 | `Http.H3.Qpack.Encoder.encodeFieldSection` over one of four fixed 9-field header lists with the static-table/literal-only encoder; one list per op |
+
+Reproduction commands (from the repository root):
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-h3-frame-decode' &&
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-h3-qpack-decode' &&
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-h3-qpack-encode'
+```
+
+The shape contract command is:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
+```
+
 ## Historical benchmark naming
 
 Historical benchmark records in this document preserve measured values, row labels, host
@@ -11816,7 +11860,10 @@ flake.
     lake exe bench-h1-head-parse &&
     lake exe bench-h2-frame-decode &&
     lake exe bench-hpack-encode &&
-    lake exe bench-hpack-decode'
+    lake exe bench-hpack-decode &&
+    lake exe bench-h3-frame-decode &&
+    lake exe bench-h3-qpack-decode &&
+    lake exe bench-h3-qpack-encode'
   ```
 
 - The pinned behavior checks for the benchmark surface:
@@ -11837,6 +11884,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/h3-client-shape.sh
   ```
 
 - HTTP/2 inline connection overhead measurement (paired callgrind profiles for `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline`, stage decomposition for `h2-carrier-group-pinned-streaming-dispatch-inline`, `h2-carrier-group-pinned-streaming-inline`, and `h2-carrier-group-pinned-streaming`, and focused `h2-carrier-group-pinned-streaming-inline-n` n=1,2,4,8 scaling rows under the `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` scope; the before tree is exported with `git archive a26530314985d48f1e318b790d381ffb8439464a` and each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` (`v0.26.1`) and `sc_tls` `766d720d0cc55416b634772b192f807265c2e6c2` (`v0.8.0`), verified with `git rev-parse`, and both trees build `bench-serving` and `bench-h2-stage` with their own flake; paired scaling options are `--arms`, `--server-a`, `--server-b`, `--git-head-a`, `--git-head-b`, `--leanin-a`, and `--leanin-b`, and `run-stage-decomposition.sh` accepts `--server-bin`, `--no-build`, and `--git-head`; the recorded rows, host metadata, limits, and cadence are under **Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**):

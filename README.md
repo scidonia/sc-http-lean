@@ -1,7 +1,7 @@
 # sc-http-lean
 
-An HTTP/1.1 and HTTP/2 library for Lean 4: a pure, runtime-agnostic protocol core with separate
-client and server packages over `Std.Async` and LeanIn.
+An HTTP/1.1 and HTTP/2 library with a client-side HTTP/3 core for Lean 4: a pure, runtime-agnostic
+protocol core with separate client and server packages over `Std.Async` and LeanIn.
 
 The core owns the values, wire codecs, exchange state machine, retry/redirect policy, session and
 pool logic, RFC 6455 WebSocket codecs, and protocol negotiation. It opens no socket, reads no
@@ -36,12 +36,25 @@ directories; `AGENTS.md` lists every package and check command.
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes, h2c HTTP/2 routes, streaming-response sinks, WebSocket server component, non-canonical server-side TLS H1/H2/WSS routes, `Std.Http` compatibility routes |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 WebSocket client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 WebSocket client with mailboxes, batching, views and a background pump |
+| `packages/transport-quic` | LeanIn via leanin-quic `QuicDriver` | Client-side HTTP/3 over the pure `Http.H3` core: standalone `TransportQuic` `Client`/`RequestHandle` adapter; not integrated with `Http.Client` or `Http.Protocol`, no server HTTP/3 |
 
 The root package has no dependencies, and its import closure contains neither `LeanIn` nor
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
 `websocket-leanin`, `http-server-leanin`, the nested contracts package, `bench`, `tests/suite` and
 `tests/proxy` pin LeanIn at `v0.34.1` (`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
+
+The client-side HTTP/3 work is separate: the pure `Http.H3` core (RFC 9114 frames and SETTINGS,
+RFC 9204 QPACK with dynamic-insert decoding, request/response validation, and the pure connection
+engine) stays dependency-free in root `http`, while the standalone `packages/transport-quic`
+package exposes `TransportQuic` over leanin-quic's `QuicDriver` pinned at
+`c0e1c747cc8051aea057573b5f2c1610e278fc1a` (with its inherited `leanin` `v0.30.0` at
+`6d07ef3f43296b257f7798846d05a051069c976c`, `sc_tls` `v0.8.0` at
+`766d720d0cc55416b634772b192f807265c2e6c2`, and `sc-crypto-ffi` `v0.2.0` at
+`8541e02454cc9202f4bc681607d2ef726efc6662`). The package declares a direct top-level `leanin`
+`v0.30.0` requirement because the inherited `leanin-core` path entry in the upstream driver
+manifest resolves inside the materialized `leanin` checkout without editing leanin-quic. Its four
+fixture bundles under `packages/transport-quic/tests/fixtures/` provide offline provisioning.
 
 ## The core
 
@@ -59,6 +72,7 @@ The pure part of the library is small to read and has no I/O:
 | `Http.Protocol` | Protocol preference and decision: HTTP/1.1, h2c, HTTP/2 over TLS with ALPN, typed `.http3` refusal |
 | `Http.Time` | Pure UTC formatting (RFC 1123, ISO 8601 basic date/date-time) |
 | `Http.WebSocket` | RFC 6455 handshake, frames, message reassembly, server-direction codecs, send queue, byte views, shared session core |
+| `Http.H3` | Pure HTTP/3 core: RFC 9114 variable-length integers, frames, SETTINGS, error codes and field/message validation; RFC 9204 QPACK static table, static/literal field-section encoder, dynamic-insert decoder, dynamic table and blocked streams; request/response values and the deterministic pure client connection engine |
 
 The session and pool are not pure: `Http.Session` performs effects only through the injected
 transport and `Config` hooks (carrier I/O, clock, sleep, jitter, trace), and `Http.Session.Pool`
@@ -96,6 +110,14 @@ To send a request, pick a client package:
   verified TLS HTTP/2 on `Client`/`Standalone`/`OriginPool` under explicit `.http2`; HTTPS
   `.negotiate` on those pooled/multiplexed routes performs one verified TLS ALPN `["h2", "http/1.1"]`
   handshake and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool.
+- `TransportQuic`: standalone client-side HTTP/3 over leanin-quic's `QuicDriver`, exported by
+  `packages/transport-quic` (`Client.start`/`connect`, `openRequest`/`openHttpRequest`,
+  `RequestHandle.sendBody`/`finishBody`/`next?`/`cancel`/`setDeadline`, `close`/`drain`/`shutdown`,
+  and `observation`). It uses ALPN `h3`, typed configuration/TLS/ALPN/certificate refusals,
+  concurrent bidirectional request streams and client control/QPACK unidirectional streams,
+  incremental response events and bounded receive/send buffering. It is not wired into
+  `Http.Client` or `Http.Protocol`: `Http.Protocol.decide .http3` keeps its typed `.http3`
+  refusal, and no server-side HTTP/3 route is shipped.
 - Protocol preference lives in `Config.protocol` (default `.negotiate`) and the
   `TransportStd.Negotiation` / `TransportLeanin.Negotiation` decision functions.
 - Request signing is configured with `Http.Session.Config.profile` and/or `Config.signer`, with
@@ -352,6 +374,19 @@ v0.26.1)**.
 
 - `Http.Client` is a pure client core and carries no connection or lifecycle handle; connection
   state stays with the adapters.
+- HTTP/3 is a client-side first cut. The pure `Http.H3` core and the standalone
+  `packages/transport-quic` adapter (`TransportQuic`) are not wired into the HTTP protocol
+  decision or connection facade: there is no `Http.Client` integration and no `Http.Protocol`
+  integration, and `Http.Protocol.decide .http3` keeps its typed `.http3` refusal. No
+  server-side HTTP/3 route is shipped. There is no independent HTTP/3 peer in the dev shell for
+  interop; the QPACK encoder is static-table/literal-only and emits no dynamic inserts (the
+  decoder handles dynamic inserts and blocked streams). `Request.ofHttp` refuses
+  `Http.Request.bodySource` as `Error.unsupportedRequest`; whole bodies and explicit
+  `RequestHandle.sendBody` are supported. 0-RTT, session resumption, server push, extended
+  CONNECT, WebTransport/DATAGRAM, connection migration, h3-29 and Retry generation are out of
+  scope. An ALPN mismatch hangs upstream under `QuicDriver`'s DRV8 handshake behavior; the
+  adapter refuses an offer that omits `h3` locally as `Error.alpnRefused` and does not drive a
+  mismatched peer to a hang.
 - The client adapters speak HTTP/1.1 over their exchange routes. `transport-leanin` opens HTTP/2
   streams over one pinned connection (`h2Pool`, `H2.Outbound`) and verified TLS HTTP/2 on
   `TransportLeanin.Client`/`Standalone`/`OriginPool` under explicit `.http2` with ALPN `h2`, typed
@@ -420,6 +455,27 @@ nix develop "path:$PWD" -c lake env lean --run tests/client/ClientCoreContract.l
 nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
 nix develop "path:$PWD" -c lake env lean --run tests/client/StreamContract.lean
 ```
+
+The pure HTTP/3 core contracts and the standalone client package checks are:
+
+```bash
+nix develop "path:$PWD" -c lake env lean --run tests/h3/FrameContract.lean
+nix develop "path:$PWD" -c lake env lean --run tests/h3/ImportClosureCheck.lean
+nix develop "path:$PWD" -c lake env lean --run tests/h3/QpackContract.lean
+nix develop "path:$PWD" -c lake env lean --run tests/h3/QpackDynamicContract.lean
+nix develop "path:$PWD" -c lake env lean --run tests/h3/ConnectionContract.lean
+nix develop "path:$PWD" -c bash packages/transport-quic/tests/contract-package.sh
+nix develop "path:$PWD" -c bash packages/transport-quic/tests/check.sh
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-quic && lake exe transport-quic-check --group H3T1'
+```
+
+The pure rows are `H3F1` (`tests/h3/FrameContract.lean`), `H3P1`
+(`tests/h3/ImportClosureCheck.lean`), `H3Q1` (`tests/h3/QpackContract.lean`), `H3Q2`
+(`tests/h3/QpackDynamicContract.lean`), and `H3N1`/`H3N2`
+(`tests/h3/ConnectionContract.lean`); `H3PKG1` is the offline provisioning contract at
+`packages/transport-quic/tests/contract-package.sh`, and the loopback client rows `H3T1`,
+`H3R1`, and `H3S1`-`H3S4` run through `packages/transport-quic/tests/check.sh` or one group
+at a time with `cd packages/transport-quic && lake exe transport-quic-check --group <id>`.
 
 The LeanIn client facade, verification and streaming contracts run from the package directory:
 

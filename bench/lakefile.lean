@@ -3,8 +3,9 @@ open Lake DSL
 
 /-!
 The micro-benchmark package for the pure wire codecs: the HTTP/1.1 request-head parser, the
-HTTP/2 frame codec, and the HPACK encoder and decoder. Each executable drives one fixed
-in-memory workload on a native binary and prints two separately timed passes.
+HTTP/2 frame codec, the HPACK encoder and decoder, and the HTTP/3 frame and QPACK codecs. Each
+executable drives one fixed in-memory workload on a native binary and prints two separately
+timed passes.
 
 The pure-codec executables need only the root `http` package and link no adapter native
 library; the serving-route executable drives the LeanIn adapter packages directly.
@@ -61,6 +62,24 @@ lean_exe «bench-hpack-encode» where
 @[default_target]
 lean_exe «bench-hpack-decode» where
   root := `HpackDecode
+  srcDir := "."
+
+/-- HTTP/3 frame header and frame decoding. -/
+@[default_target]
+lean_exe «bench-h3-frame-decode» where
+  root := `H3FrameDecode
+  srcDir := "."
+
+/-- QPACK field-section decoding with static/literal and dynamic-insert workloads. -/
+@[default_target]
+lean_exe «bench-h3-qpack-decode» where
+  root := `H3QpackDecode
+  srcDir := "."
+
+/-- QPACK field-section encoding with the static-table/literal-only encoder. -/
+@[default_target]
+lean_exe «bench-h3-qpack-encode» where
+  root := `H3QpackEncode
   srcDir := "."
 
 /-- The serving-route server executable: one mode per `{h1, h2} × {serveH1CarrierGroupPinnedStreaming, serveH1SinglePinnedBuffered,

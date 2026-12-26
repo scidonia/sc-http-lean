@@ -151,3 +151,34 @@ file states the upstream project, release, license, and blob it came from, and p
   the streaming handler are adapted to this package's driver and body types.
 - **`Compat.lean`**: the buffered stock-handler and body conversion is adapted to the package's
   `VM` driver and H1 route.
+
+## leanin-quic (client-side HTTP/3 QUIC driver)
+
+- Project: `leanin-quic`
+- Copyright: 2026, Scidonia Limited (see the upstream `NOTICE`)
+- Upstream: <https://github.com/scidonia/leanin-quic>
+- Pinned commit: `c0e1c747cc8051aea057573b5f2c1610e278fc1a` (package subdirectory
+  `packages/quic-driver`)
+- License: Apache License 2.0 (see the upstream `LICENSE` and `NOTICE`)
+
+`packages/transport-quic` consumes the upstream `packages/quic-driver` package from this commit;
+no leanin-quic source is copied into this repository. The upstream driver's inherited pins are:
+
+- `leanin`: `v0.30.0`, commit `6d07ef3f43296b257f7798846d05a051069c976c`
+  (<https://github.com/scidonia/leanin>), Apache License 2.0; `packages/transport-quic` declares
+  a direct top-level `leanin` requirement at this pin so the inherited `leanin-core` path entry
+  resolves inside the materialized checkout without editing upstream.
+- `sc-tls-lean` (`sc_tls`): `v0.8.0`, commit `766d720d0cc55416b634772b192f807265c2e6c2`
+  (<https://github.com/scidonia/sc-tls-lean>), Apache License 2.0.
+- `sc-crypto-ffi` from `sc-crypto-lean`: `v0.2.0`, commit
+  `8541e02454cc9202f4bc681607d2ef726efc6662` (<https://github.com/scidonia/sc-crypto-lean>,
+  subdirectory `packages/sc-crypto-ffi`), Apache License 2.0.
+
+The four fixture bundles under `packages/transport-quic/tests/fixtures/` are tracked offline
+provisioning inputs for `packages/transport-quic/tests/contract-package.sh`; they are copies of
+the upstream bundles and are not built or linked as source:
+
+- `leanin-quic-c0e1c747cc8051aea057573b5f2c1610e278fc1a.bundle`
+- `leanin-v0.30.0.bundle`
+- `sc-tls-lean-v0.8.0.bundle`
+- `sc-crypto-lean-v0.2.0.bundle`
