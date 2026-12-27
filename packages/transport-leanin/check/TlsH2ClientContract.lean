@@ -371,9 +371,13 @@ def isGoAwayUnprocessedStream (lastStreamId : UInt32) :
 
 def isResetStream (code : UInt32) :
     Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
-  | .stream (.transport (.transport (.receiveFailed detail))) =>
-      detail == s!"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset code)}"
+  | .stream (.transport (.streamProtocol (.reset actualCode))) => actualCode == code
   | _ => false
+
+def resetFailureDescription (code : UInt32) : String :=
+  let failure : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error :=
+    .stream (.transport (.streamProtocol (.reset code)))
+  reprStr failure
 
 def isCancelledStream : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
   | .stream (.cancelled) => true
@@ -1699,7 +1703,7 @@ def runRow7ResetPhase (exe : String) (certs : CertPaths) : IO (List String) := d
               let bId? ← StreamHandle.streamId? b
               let _ ← noteFailures failRef
                 (expectStreamFailure s!"{label} A await" (isResetStream 7)
-                    s!"StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset 7)}\")))"
+                    (resetFailureDescription 7)
                     aResult
                   ++ expectStreamOk s!"{label} B await" 200 2 "reset-b".toUTF8 bResult)
               let afterOut ← Standalone.run standalone
@@ -2628,13 +2632,13 @@ def runNonRetainingResetPhase (exe : String) (certs : CertPaths) : IO (List Stri
               let aAwait ← StreamHandle.await a
               let _ ← noteFailures failRef
                 (expectStreamFailure s!"{label} /nr-reset-a next?" (isResetStream 7)
-                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: ProtocolError.reset 7\")))"
+                    (resetFailureDescription 7)
                     aNext
                   ++ expectStreamFailure s!"{label} /nr-reset-a sticky next?" (isResetStream 7)
-                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: ProtocolError.reset 7\")))"
+                    (resetFailureDescription 7)
                     aNext2
                   ++ expectStreamFailure s!"{label} /nr-reset-a await" (isResetStream 7)
-                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: ProtocolError.reset 7\")))"
+                    (resetFailureDescription 7)
                     aAwait)
               let bHead ← StreamHandle.next? b
               let bData ← StreamHandle.next? b
@@ -3937,7 +3941,7 @@ def runAdaptiveResetPhase (exe : String) (certs : CertPaths) : IO (List String) 
               let bId? ← StreamHandle.streamId? b
               let _ ← noteFailures failRef
                 (expectStreamFailure s!"{label} A await" (isResetStream 7)
-                    s!"StreamPolicyFailure .stream (.transport (.transport (.receiveFailed \"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset 7)}\")))"
+                    (resetFailureDescription 7)
                     aResult
                   ++ expectStreamOk s!"{label} B await" 200 2 "reset-b".toUTF8 bResult)
               let afterOut ← Standalone.run standalone

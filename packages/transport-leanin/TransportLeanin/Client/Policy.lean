@@ -35,13 +35,15 @@ structure PolicySettings where
   redirectLimits : Http.Policy.Redirect.Limits := {}
   maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes
 
-/-- Classify an adapter error for the retry policy: GOAWAY-unprocessed and active transport loss
-are retryable (subject to the request's idempotence and the signer replay gate), while drain
+/-- Classify an adapter error for the retry policy: GOAWAY-unprocessed, a typed HTTP/2 protocol
+refusal (such as a peer reset) and active transport loss are retryable (subject to the request's
+idempotence and the signer replay gate; no new automatic non-idempotent replay), while drain
 deadline, lifecycle, busy, body-bound, owner, protocol refusals and the HTTP/2 response frame
 budget refusal are permanent with no replay. -/
 def classifyError : Error → Http.Session.RetryClass
   | .goAwayUnprocessed _ => .retryable
   | .connectionLost _ => .retryable
+  | .streamProtocol _ => .retryable
   | .h2ResponseFrameBudgetExceeded _ => .permanent
   | .transport error =>
       match error with

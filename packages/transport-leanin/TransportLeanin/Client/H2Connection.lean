@@ -124,7 +124,8 @@ private def resultToResponse (result : Http.H2.Result) : Response :=
     body := result.body
     trailers := result.trailers }
 
-/-- The typed client error for a protocol refusal that has its own vocabulary, if any. -/
+/-- The typed client error for a protocol refusal that has its own vocabulary, if any. Every other
+peer protocol refusal keeps its whole typed cause as `Error.streamProtocol`. -/
 private def budgetErrorOfProtocol? (error : Http.H2.ProtocolError) : Option Error :=
   match error with
   | .tooManyFrames limit => some (.h2ResponseFrameBudgetExceeded limit)
@@ -138,7 +139,7 @@ private def errorOfStreamOutcome : Http.H2.StreamError → Error
   | .protocol error =>
       match budgetErrorOfProtocol? error with
       | some mapped => mapped
-      | none => .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
+      | none => .streamProtocol error
   | .hpack error =>
       .transport (.receiveFailed s!"HTTP/2 header-compression refusal: {reprStr error}")
   | .unsupportedRequest detail =>
@@ -161,7 +162,7 @@ private def errorOfExchange : Http.H2.ExchangeError → Error
   | .protocol error =>
       match budgetErrorOfProtocol? error with
       | some mapped => mapped
-      | none => .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
+      | none => .streamProtocol error
   | .hpack error =>
       .transport (.receiveFailed s!"HTTP/2 header-compression refusal: {reprStr error}")
   | .unsupportedRequest detail =>
@@ -178,7 +179,7 @@ private def connectionErrorOfStreamError (error : Http.H2.StreamError) : Error :
   | .protocol e =>
       match budgetErrorOfProtocol? e with
       | some mapped => mapped
-      | none => .connectionLost s!"HTTP/2 protocol refusal: {reprStr e}"
+      | none => .streamProtocol e
   | .hpack e => .connectionLost s!"HTTP/2 header-compression refusal: {reprStr e}"
   | .unsupportedRequest detail => .connectionLost detail
   | .cancelled => .connectionLost "the stream was cancelled"

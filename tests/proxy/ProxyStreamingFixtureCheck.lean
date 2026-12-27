@@ -1490,9 +1490,8 @@ def expectedPostHeadDetail (upstream : UpstreamProtocol) (failure : OriginFailur
         TransportLeanin.Client.Error.transport
           (TransportLeanin.Error.protocolFailed Http.Engine.Failure.deadlineExpired)
     | .h2, .reset _ =>
-        TransportLeanin.Client.Error.transport
-          (TransportLeanin.Error.receiveFailed
-            "HTTP/2 protocol refusal: Http.H2.ProtocolError.reset 8")
+        TransportLeanin.Client.Error.streamProtocol
+          (Http.H2.ProtocolError.reset 8)
     | .h2, .closeConnection =>
         TransportLeanin.Client.Error.connectionLost "the HTTP/2 peer closed the connection"
     | .h2, .goAway _ _ =>

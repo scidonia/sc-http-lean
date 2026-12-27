@@ -378,11 +378,24 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   facade exposes `Error` (typed classes `protocolRefused`, `unresolvedDestination`,
   `wrongDestination`, `unboundContext`, `wrongWorker`, `wrongExecutor`, `busy`, `closing`,
   `closed`, `drainDeadline`, `connectionLost`, `goAwayUnprocessed`,
-  `h2ResponseFrameBudgetExceeded`, `transport` and `signer`,
-  with one-line `Error.toString`/`ToString Error`), the configuration vocabulary
+  `h2ResponseFrameBudgetExceeded`, `streamProtocol (error : Http.H2.ProtocolError)`, `transport`
+  and `signer`, with one-line `Error.toString`/`ToString Error`), the configuration vocabulary
   (`ConnectionConfig`, `PoolKey`, `ConnectionConfig.poolKey`, `Config`, `Standalone.Config`),
   opaque `Client`, opaque `OriginPool`, opaque `Standalone` and the owner-bound `StreamHandle`;
-  no `Subclient` declaration exists. `ConnectionConfig` defaults to `.negotiate` protocol, empty
+  no `Subclient` declaration exists. `.streamProtocol error` preserves the whole typed
+  `Http.H2.ProtocolError` and renders `HTTP/2 protocol refusal: {reprStr error}` in one line;
+  `.protocol (.tooManyFrames limit)` keeps the existing `h2ResponseFrameBudgetExceeded limit`
+  mapping, the other constructors and representations are unchanged, and the protocol mapping is
+  applied consistently on the stream, exchange and connection-error paths. The retry classifier
+  marks `.streamProtocol _` retryable, preserving the prior flattened `receiveFailed` behavior,
+  while non-idempotent replay remains governed by request idempotence/replayability and signer
+  `allowRetry`. `Error.unprocessedFor? (streamId : UInt32) : Error → Bool` is pure and matches
+  `Http.Session.h2Unprocessed?`: true for typed `.streamProtocol (.reset 0x7)` (REFUSED_STREAM)
+  and for GOAWAY above `streamId` (including `.goAwayUnprocessed lastStreamId`), and false for
+  other resets, GOAWAY at or below `streamId`, non-protocol errors and a handle with no allocated
+  stream id. The owner-checked `StreamHandle.unprocessed? (handle) (error)` returns
+  `LeanIn.Task.Async (Except (StreamPolicyFailure Error) Bool)` bound to the handle's current
+  stream id, and `StreamHandle` remains opaque. `ConnectionConfig` defaults to `.negotiate` protocol, empty
   `TlsConfig` (whose `serverName : Option String := none` is the optional TLS SNI/verification
   identity override) and `Limits`, `recvChunkSize := 65536`, `connectTimeout := 10000 ms` and the
   default resolver; `ConnectionConfig.poolKey` combines canonical origin with protocol, TLS
@@ -408,8 +421,9 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   destination with `SETTINGS_MAX_CONCURRENT_STREAMS` admission and a bounded FIFO pending queue,
   while HTTP/1.1 uses a bounded `maxConnections` pool with lazy growth, bounded FIFO queue and
   typed `busy` overflow before write. On HTTP/2 a peer GOAWAY reports streams above
-  `lastStreamId` as typed `goAwayUnprocessed`, drains streams at or below it without overlapping
-  a replacement connection, and honours `drainDeadlineMs`; transport loss fails active work with
+  `lastStreamId` as typed `goAwayUnprocessed` (also classified unprocessed by
+  `Error.unprocessedFor?` and `StreamHandle.unprocessed?`), drains streams at or below it without
+  overlapping a replacement connection, and honours `drainDeadlineMs`; transport loss fails active work with
   typed `connectionLost` without silent replay; an over-budget retaining HTTP/2 response
   (exceeding `Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`) fails every active stream
   on that connection with the typed `h2ResponseFrameBudgetExceeded 1024` connection-level
@@ -492,9 +506,12 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `Http.H2.Multiplexer.stepObserved` through `H2Connection.nextEvent`; pooled `Client`
   (`Config.pool`) and the generic `Http.Session.Pool` carrier-stream path serve the same event
   order. `StreamHandle` is opaque and owner-bound: `streamId?`, `next?`,
-  `await`, `complete`, `cancel` and `deadline` each observe the current owner lane before touching
-  the adapter (`.refusal .unboundContext` for an absent lane, `.refusal .wrongWorker` for another
-  worker or executor), never migrate, and deliver pieces and results on the opening owner lane;
+  `await`, `complete`, `cancel`, `deadline` and `unprocessed?` each observe the current owner
+  lane before touching the adapter (`.refusal .unboundContext` for an absent lane,
+  `.refusal .wrongWorker` for another worker or executor), never migrate, and deliver pieces
+  and results on the opening owner lane; `unprocessed?` reports whether a typed
+  `Error` proves the handle's current stream unprocessed, returning `false` when no stream
+  identifier is allocated;
   `next?` pulls `.piece` data/trailers for `.duplex`, `.message` for `.subscription`, and
   `.head`/`.data`/`.trailers`/`.end` for `.streaming`; `await` drains the body under
   `options.maxBodyBytes` or the destination/client default and returns the terminal `Response`
@@ -1754,7 +1771,8 @@ Run every command through the flake from the repository root.
   loopback HTTP/1.1 and h2c downstream/upstream cells against scripted origin peers with in-process
   gates and the injected harness clock; it covers delayed-token head/no-lookahead ordering,
   headers/status/trailers, more than four concurrent streams, bounded backpressure and credit,
-  cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/`RequestLimits`, the
+  cancel/abort, upstream reset/timeout/GOAWAY mapping (the `.h2` reset expectation matches typed
+  `TransportLeanin.Client.Error.streamProtocol (.reset 8)`), H1 request streaming/`RequestLimits`, the
   H2 bodyful deterministic finite 502 refusal with a bodyless control (PX7 default-dispatch control),
   connection reuse/drain, and PX9 opt-in live H2 request-body forwarding and `.streaming` head
   pass-through rows with bodyless, default-gap and reset-scoping controls and a dedicated test-only
@@ -2953,13 +2971,15 @@ Run every command through the flake from the repository root.
   `adaptive-tls-refusals`. The non-retaining row covers the
   `h2-nonretaining` events/empty-DATA omission/trailers/cached empty-body `await` with connection
   reuse and default retaining control, non-retaining `h2-signal-cancel` and `deadline`, and
-  `h2-reset` path-bound `nr-reset-b`/`nr-after` with typed reset failure, `isResetStream 7` and
-  reuse; the adaptive rows cover one-handshake ALPN selection and H2/H1 adoption
+  `h2-reset` path-bound `nr-reset-b`/`nr-after` with typed `.streamProtocol (.reset 7)` failure
+  matched structurally by `isResetStream 7` and reuse; the adaptive rows cover one-handshake ALPN
+  selection and H2/H1 adoption
   (`adaptive-negotiate-*`), unoffered-selection refusal taxonomy beside explicit `.http2`
   controls, per-worker `Client` caching and `OriginPool` shared decision, adaptive H2
   non-retaining SSE multiplex, GOAWAY/connection-loss replacement with H2-only offers,
-  reset/cancel/deadline scoping, adaptive H1 pool growth/FIFO/typed stream refusals, adaptive H1
-  streaming retain/abandon, close idempotence and drain deadlines, and adaptive TLS
+  typed `.streamProtocol` reset matching and GOAWAY scoping, cancel/deadline scoping, adaptive H1
+  pool growth/FIFO/typed stream refusals, adaptive H1 streaming retain/abandon, close idempotence
+  and drain deadlines, and adaptive TLS
   refusals/zero geometry/truncation; `check/TlsH2Peer.c` adds the `serve-adaptive`,
   `serve-adaptive-h1`, `serve-h1-no-alpn`, `serve-h1-multi`, `serve-alternating`,
   `serve-hold-handshake`, `serve-h2-sse` and refusal modes while keeping its prior modes. It
@@ -3391,8 +3411,9 @@ Run every command through the flake from the repository root.
   `http2nr-await-semantics`, `http2nr-max-body-bytes`, `http2nr-end-reuse`,
   `http2nr-nonstreaming-refusals`, `http2nr-concurrent-large-range`,
   `http2nr-long-lived-sse-over-frame-cap`, `http2nr-slow-consumer-backpressure`,
-  `http2nr-goaway-drain-loss-scoping` (cancel/deadline/reset scoping, GOAWAY drain, drain
-  deadline and connection loss phases) and `http2nr-large-range-slow-reader`. Each row prints
+  `http2nr-goaway-drain-loss-scoping` (cancel/deadline/reset scoping with reset failures matched
+  structurally as typed `Error.streamProtocol (.reset 7)`, GOAWAY drain, drain deadline and
+  connection loss phases) and `http2nr-large-range-slow-reader`. Each row prints
   `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure:
 
   ```bash
@@ -3420,9 +3441,10 @@ Run every command through the flake from the repository root.
   sticky refusal, single stream-scoped `RST_STREAM` CANCEL, sibling progress, connection reuse,
   exact and under-bound acceptance and cached await semantics), `HC6` (non-retaining summed wire
   credit including padding, no stream credit before consumption, padded coalesced delivery and
-  flat memory over a long coalesced stream), `HC7` (peer reset, GOAWAY, caller cancel/deadline
-  and abrupt loss with queued coalesced data, preserving queued delivery and exact typed
-  terminal scoping) and `HC8` (default retaining and non-retaining per-frame preservation
+  flat memory over a long coalesced stream), `HC7` (peer reset matched structurally as typed
+  `Error.streamProtocol (.reset 7)`, GOAWAY, caller cancel/deadline and abrupt loss with queued
+  coalesced data, preserving queued delivery and exact typed terminal scoping) and `HC8`
+  (default retaining and non-retaining per-frame preservation
   controls, HTTP/1.1 unchanged with and without the option, and the cleartext/TLS scope note).
   Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any
   failure:
@@ -3488,8 +3510,9 @@ Run every command through the flake from the repository root.
   retaining response within the budget succeeds with exact head, 512 DATA pieces, trailers, full
   body and connection reuse) and `HB4` (a 16 MiB `retainBody := false` non-retaining response
   succeeds with all 1024 DATA pieces, credit updates, empty cached `await` body and no client
-  `RST_STREAM`). Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits
-  nonzero on any failure:
+  `RST_STREAM`). Its reset helper matches the typed `Error.streamProtocol (.reset code)`
+  constructor rather than rendered prose. Each row prints `PASS <id>` or `FAIL <id>: detail` and
+  the executable exits nonzero on any failure:
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-retaining-budget-contract && lake exe transport-leanin-client-h2-retaining-budget-contract'
@@ -3545,6 +3568,33 @@ Run every command through the flake from the repository root.
     TRANSPORT_LEANIN_ASYNC_PEER="$ARTIFACTS/async-embed-peer" \
     TRANSPORT_LEANIN_ASYNC_CERTS="$ARTIFACTS/certificates" \
       lake exe transport-leanin-async-embed-contract'
+  ```
+
+- `transport-leanin` client HTTP/2 protocol-error contract.
+  `transport-leanin-client-h2-protocol-error-contract` (`check/ClientH2ProtocolErrorContract.lean`,
+  root module `ClientH2ProtocolErrorContract`, `srcDir := "check"`, `lake_exe` linking
+  `-luv -lssl -lcrypto`) runs from the package directory against the tracked plaintext loopback
+  HTTP/2 peer `fixtures/h2/h2-peer.c` compiled into a temporary directory outside the repository
+  (peer modes `two-stream-reset` and `two-stream-goaway`, binding `127.0.0.1` on an ephemeral port,
+  with no public network or TLS), taking the peer executable from `TRANSPORT_LEANIN_PEER` or the
+  program argument. It uses harness-clock controls and retry pinned to one attempt. Its three rows
+  are `h2-protocol-error-values` (public `Error.streamProtocol` preserves the whole typed
+  `Http.H2.ProtocolError`, its one-line `toString` is `HTTP/2 protocol refusal: {reprStr error}`,
+  existing `Error` representations and `toString` arms are unchanged, and `Error.unprocessedFor?`
+  implements the reset-7, other-reset, GOAWAY above/at-or-below and non-protocol truth table),
+  `h2-protocol-error-reset-loopback` (peer mode `two-stream-reset` resets stream 1 with code 7;
+  the caller receives typed `.streamProtocol (.reset 7)` with the one-line rendered detail,
+  `StreamHandle.unprocessed?` is true for the returned error and false for `.reset 8`, and the
+  stream-3 sibling completes with status 201 and body `sibling`) and
+  `h2-protocol-error-goaway-loopback` (peer mode `two-stream-goaway` sends GOAWAY code 11 with
+  `lastStreamId 1`; stream 3 receives typed `.goAwayUnprocessed 1`, `StreamHandle.unprocessed?`
+  is true above `lastStreamId 1` for both `.goAwayUnprocessed 1` and
+  `.streamProtocol (.goAway 11 1)` and false on the at-or-below stream-1 handle, and cleanup is
+  deterministic). Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits
+  nonzero on any failure:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && artifacts=$(mktemp -d /tmp/transport-leanin-h2-protocol-error.XXXXXX) && trap "rm -rf \"$artifacts\"" EXIT && cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto && lake build transport-leanin-client-h2-protocol-error-contract && TRANSPORT_LEANIN_PEER="$artifacts/h2-peer" lake exe transport-leanin-client-h2-protocol-error-contract'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
@@ -4241,7 +4291,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   nix develop "path:$PWD" -c bash bench/contracts/websocket-client-shape.sh
   ```
 
-- Streaming proxy fixture shape: asserts the streaming proxy fixture check `tests/proxy/ProxyStreamingFixtureCheck.lean` and the four-cell benchmark `bench/scripts/run-proxy-streaming.sh` with its Node loopback SSE upstream `bench/scripts/proxy-upstream.mjs` and shape contract `bench/contracts/proxy-streaming-shape.sh`; the test-only fixture composes the public streaming-sink routes and streaming client in application-shaped code with no library proxy route, policy, or configuration, covering delayed-token head/no-lookahead ordering, headers/status/trailers, more than four concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY mapping, H1 request streaming/`RequestLimits`, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain, while the v0.27.0 recorded coverage reports H2 request-body streaming/duplex as unsupported over the public primitives and the current fixture adds PX9 opt-in live H2 request-body forwarding and `.streaming` head pass-through rows with bodyless, default-gap and reset-scoping controls using a dedicated test-only upstream-client executor lane; the shape contract runs positive and negative parser self-controls before a bounded 180s runner, requires the four fixed cell rows `h1_to_h1`, `h1_to_h2`, `h2_to_h1`, `h2_to_h2` plus the summary in exact key order with fixed counts and stdout/`--out` identity, and asserts fixture/bench output shape only with measured values never asserted:
+- Streaming proxy fixture shape: asserts the streaming proxy fixture check `tests/proxy/ProxyStreamingFixtureCheck.lean` and the four-cell benchmark `bench/scripts/run-proxy-streaming.sh` with its Node loopback SSE upstream `bench/scripts/proxy-upstream.mjs` and shape contract `bench/contracts/proxy-streaming-shape.sh`; the test-only fixture composes the public streaming-sink routes and streaming client in application-shaped code with no library proxy route, policy, or configuration, covering delayed-token head/no-lookahead ordering, headers/status/trailers, more than four concurrent streams, bounded backpressure and credit, cancel/abort, upstream reset/timeout/GOAWAY mapping (typed `.streamProtocol (.reset 8)` reset expectation), H1 request streaming/`RequestLimits`, the H2 bodyful deterministic finite 502 refusal with a bodyless control, and connection reuse/drain, while the v0.27.0 recorded coverage reports H2 request-body streaming/duplex as unsupported over the public primitives and the current fixture adds PX9 opt-in live H2 request-body forwarding and `.streaming` head pass-through rows with bodyless, default-gap and reset-scoping controls using a dedicated test-only upstream-client executor lane; the shape contract runs positive and negative parser self-controls before a bounded 180s runner, requires the four fixed cell rows `h1_to_h1`, `h1_to_h2`, `h2_to_h1`, `h2_to_h2` plus the summary in exact key order with fixed counts and stdout/`--out` identity, and asserts fixture/bench output shape only with measured values never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/proxy-streaming-shape.sh

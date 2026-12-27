@@ -3,11 +3,15 @@
 
   Each class is its own constructor: a protocol refusal, an unresolved or foreign destination,
   owner-lane refusals, queue and lifecycle states, transport loss, a GOAWAY-unprocessed stream,
-  the adapter's typed transport error and the signer refusal. A prose detail never stands in for
-  a class, and `toString` renders one line.
+  the adapter's typed transport error, the peer's typed HTTP/2 protocol refusal and the signer
+  refusal. A prose detail never stands in for a class, and `toString` renders one line.
+  `Error.unprocessedFor?` reports whether an error proves the peer left a given stream
+  unprocessed, matching `Http.Session.h2Unprocessed?` for typed protocol refusals and preserving
+  `Error.goAwayUnprocessed`'s last-stream comparison.
 -/
 import Http.Client.Config
 import Http.Client.Signer
+import Http.H2.Exchange
 import Http.Protocol
 import Http.Session.Transport
 import Http.Value
@@ -50,6 +54,10 @@ inductive Error where
   /-- The configured HTTP/2 receive-window settings were refused before any socket work; the
   detail names the invalid field, its accepted interval and the observed value. -/
   | invalidH2ReceiveWindow (detail : String)
+  /-- The peer's HTTP/2 protocol refusal, preserving the whole typed `Http.H2.ProtocolError`
+  (a stream reset code, a GOAWAY last-stream identifier, or a framing/flow-control refusal)
+  rather than flattening it into a prose detail. -/
+  | streamProtocol (error : Http.H2.ProtocolError)
   /-- The adapter's typed transport failure. -/
   | transport (error : TransportLeanin.Error)
   /-- The request signer refused before any request byte was written. -/
@@ -77,8 +85,20 @@ def Error.toString : Error → String
       s!"HTTP/2 response frame budget exceeded: {limit} frames"
   | .invalidH2ReceiveWindow detail =>
       s!"invalid HTTP/2 receive window settings: {detail}"
+  | .streamProtocol error => s!"HTTP/2 protocol refusal: {reprStr error}"
   | .transport error => error.toString
   | .signer error => s!"signer refused: {Http.Client.SignerFailure.describe error}"
+
+/-- Whether `error` proves the peer did not process the request on stream `streamId`, so the
+request may be replayed even when its method is not idempotent. A typed reset with code `0x7`
+(`REFUSED_STREAM`, RFC 9113 §7.2.2) proves it; a protocol GOAWAY proves it only for a stream
+above its last-stream identifier, matching `Http.Session.h2Unprocessed?`. The typed
+`goAwayUnprocessed lastStreamId` keeps the same comparison, and every other error — other reset
+codes, a GOAWAY at or below `lastStreamId`, and non-protocol errors — is `false`. -/
+def Error.unprocessedFor? (streamId : UInt32) : Error → Bool
+  | .streamProtocol error => Http.Session.h2Unprocessed? streamId (.protocol error)
+  | .goAwayUnprocessed lastStreamId => streamId > lastStreamId
+  | _ => false
 
 instance : ToString Error := ⟨Error.toString⟩
 

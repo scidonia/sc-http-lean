@@ -28,7 +28,9 @@
   consecutive DATA events up to `n` application payload octets at pop time, without waiting for
   network data; `none` and `some 0` keep per-piece delivery, HTTP/1.1 ignores the option, and
   non-`.streaming` kinds do not coalesce. Replacement and redirect attempts carry the option
-  with the other per-call stream options.
+  with the other per-call stream options. `StreamHandle.unprocessed?` reports, owner-checked,
+  whether an error proves the peer left this handle's allocated stream unprocessed, returning
+  `false` when no stream identifier is allocated.
 
   An HTTP/1.1 `.streaming` handle acquires an `H1Pool` lease and runs
   `Connection.start ... .keepAlive` on the owner lane, then delivers `next?` as the response
@@ -1047,6 +1049,28 @@ def streamId? (handle : StreamHandle) :
       | .policy pb =>
           let raw ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get).raw)
           Internal.rawStreamId? impl.binding raw
+
+/-- Whether `error` proves the peer left this handle's allocated stream unprocessed, using the
+handle's current raw attempt's stream identifier and matching `Http.Session.h2Unprocessed?`
+semantics bound to that identifier. Returns `false` when the handle has no allocated stream
+identifier. Owner-checked; the handle remains opaque. -/
+def unprocessed? (handle : StreamHandle) (error : Error) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Bool) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      let id? ←
+        match impl.backend with
+        | .raw backend => Internal.rawStreamId? impl.binding backend
+        | .policy pb =>
+            let raw ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get).raw)
+            Internal.rawStreamId? impl.binding raw
+      match id? with
+      | .error failure => pure (.error failure)
+      | .ok none => pure (.ok false)
+      | .ok (some streamId) => pure (.ok (Error.unprocessedFor? streamId error))
 
 /-- Pull the next incremental stream event. Await-only streams never consult the incremental
 surface. Owner-checked. -/

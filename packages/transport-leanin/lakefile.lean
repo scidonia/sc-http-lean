@@ -419,3 +419,14 @@ lean_exe «transport-leanin-async-embed-contract» where
   root := `AsyncEmbedContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned typed HTTP/2 protocol-cause behavior contract: public
+`TransportLeanin.Client.Error` `streamProtocol`/`unprocessedFor?` values and public
+`Standalone`/`StreamHandle` `unprocessed?`/`await` outcomes over the tracked loopback h2c peer
+modes `two-stream-reset` and `two-stream-goaway`, with a retry budget of one attempt and
+harness-clock controls. Its root module arrives with the check source, and the executable links
+the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-protocol-error-contract» where
+  root := `ClientH2ProtocolErrorContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
