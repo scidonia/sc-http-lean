@@ -14884,4 +14884,228 @@ if [ "$h3e2e_group_fail" -eq 0 ]; then
   fi
 fi
 
+# --- Recorded workstation development-loop mixed HTTP/2 and HTTP/1.1 client benchmark section ---
+mx_h_prefix='## Recorded workstation development-loop mixed HTTP/2 and HTTP/1.1 client benchmark'
+mx_section() {
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {on=1; next} on && /^## / {exit} on' "$1"
+}
+mx_section_flat() {
+  mx_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+mx_check_heading() {
+  local path="$1" count
+  count="$(awk -v p="$mx_h_prefix" 'index($0, p) == 1 {n++} END {print n+0}' "$path")"
+  if [ "${count:-0}" -ne 1 ]; then
+    printf 'FAIL headings-mx: mixed benchmark section heading prefix appears %s times, expected exactly 1\n' "${count:-0}" >&2
+    return 1
+  fi
+  if [ -z "$(mx_section "$path")" ]; then
+    printf 'FAIL headings-mx: mixed benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  return 0
+}
+mx_required_facts() {
+  cat <<'MX_FACTS'
+script@@@bench/scripts/run-client-h2-mixed-bench.sh
+peer@@@bench/scripts/http2-mixed-peer.c
+driver@@@bench/scripts/client-h2-mixed-driver.lean
+shape@@@bench/contracts/h2-client-flow-shape.sh
+meta-row@@@h2mixmeta
+mix-row@@@h2mix
+script-sha@@@script_sha256
+driver-sha@@@driver_sha256
+peer-sha@@@peer_sha256
+git-head@@@git_head
+certs@@@certs=generated
+public-network@@@public_network=none
+execution@@@execution=interpreted
+out@@@--out
+loopback-addr@@@127.0.0.1
+flock@@@flock /run/current-system/sw/bin/flock /tmp/maren-heavy-build.lock
+p50@@@p50_us
+p99@@@p99_us
+ttfb-p50@@@ttfb_p50_us
+ttfb-p99@@@ttfb_p99_us
+connections@@@connections
+peer-bytes@@@peer_bytes
+stream-window@@@h2_stream_window
+connection-window@@@h2_connection_window
+update-threshold@@@h2_update_threshold
+coalesce@@@coalesce_chunk_size
+loopback@@@loopback
+runtime-generated@@@runtime-generated
+openssl@@@openssl
+MX_FACTS
+}
+mx_check_facts() {
+  local path="$1" flat line needle label bad=0
+  flat="$(mx_section_flat "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-mx: mixed benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ $flat != *"$needle"* ]]; then
+      printf 'FAIL facts-mx: missing %s (%s)\n' "$label" "$needle" >&2
+      bad=1
+    fi
+  done <<<"$(mx_required_facts)"
+  if ! mx_section "$path" | grep -qiE 're-measure'; then
+    printf 'FAIL facts-mx: missing re-measure cadence wording\n' >&2
+    bad=1
+  fi
+  if ! mx_section "$path" | grep -qiE 'no thresholds|never asserted|not asserted|no measured threshold'; then
+    printf 'FAIL facts-mx: missing no-thresholds wording\n' >&2
+    bad=1
+  fi
+  if ! mx_section "$path" | grep -qiE 'runtime-generated|openssl'; then
+    printf 'FAIL facts-mx: missing runtime-generated/openssl certificate wording\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+mx_row_count() {
+  mx_section "$1" | awk '
+    /^\| row \| workers \| concurrency \|/ { in_table = 1; next }
+    in_table && /^\|/ {
+      if ($0 ~ /^\|[[:space:]]*:?-+:?([[:space:]]*\|[[:space:]]*:?-+:?)*[[:space:]]*\|$/) next
+      count++
+      next
+    }
+    in_table { in_table = 0 }
+    END { print count + 0 }
+  '
+}
+mx_check_rows() {
+  local path="$1" count
+  count="$(mx_row_count "$path")"
+  if [ "$count" -ne 28 ]; then
+    printf 'FAIL rows-mx: recorded h2mix table has %s data rows, expected 28\n' "$count" >&2
+    return 1
+  fi
+  return 0
+}
+mx_guard_process_vocab() {
+  mx_section "$1" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
+}
+mx_guard_local_path() {
+  mx_section "$1" | sed 's#/tmp/maren-heavy-build\.lock##g' | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/' -e '/tmp/'
+}
+mx_guard_escape() {
+  mx_section "$1" | grep -qF -e '\u2014' -e '\u2192'
+}
+mx_guard_measured_assertion() {
+  mx_section "$1" | grep -qiE '\b(asserts? (a |an )?measured|measured (value|values?) (are|is) asserted)\b'
+}
+mx_guard_threshold_claim() {
+  mx_section_flat "$1" | grep -qiE '\b(row|rows|result|results|benchmark|benchmarks|upload|download|throughput|latency|req_per_s|mib_per_s|p50|p99|ttfb|cpu|rss|connections)\b[^.]{0,100}\b(must|should|shall) (be|stay|remain) (above|below|under|at least|at most|over|exceed)\b|\b(must|should|shall) (be|stay|remain) (above|below|under|at least|at most|over|exceed)\b[^.]{0,100}\b(threshold|MiB/s|req/s|us|ns|%)|\bfails? (when|if)\b[^.]{0,160}\b(above|below|under|at least|at most)\b'
+}
+mx_guard_public_network_claim() {
+  mx_section_flat "$1" | grep -qiE '\b(runs?|benchmarks?|measures?|executes?) (over|on|against|through) (a |an |the )?(public (network|internet)|remote public)|\bpublic (network|internet)\b[^.]{0,80}\b(HTTP/[23] )?(server|endpoint)\b'
+}
+mx_check_guards() {
+  local path="$1" bad=0
+  if [ -z "$(mx_section "$path")" ]; then
+    printf 'FAIL guards-mx: mixed benchmark section missing or empty\n' >&2
+    return 1
+  fi
+  if mx_guard_process_vocab "$path"; then
+    printf 'FAIL guards-mx: process or plan vocabulary in mixed benchmark section\n' >&2
+    bad=1
+  fi
+  if mx_guard_local_path "$path"; then
+    printf 'FAIL guards-mx: machine-local, scratch, or /tmp path in mixed benchmark section\n' >&2
+    bad=1
+  fi
+  if mx_guard_escape "$path"; then
+    printf 'FAIL guards-mx: escape artifact in mixed benchmark section\n' >&2
+    bad=1
+  fi
+  if mx_guard_measured_assertion "$path"; then
+    printf 'FAIL guards-mx: declared measured assertion in mixed benchmark section\n' >&2
+    bad=1
+  fi
+  if mx_guard_threshold_claim "$path"; then
+    printf 'FAIL guards-mx: threshold claim in mixed benchmark section\n' >&2
+    bad=1
+  fi
+  if mx_guard_public_network_claim "$path"; then
+    printf 'FAIL guards-mx: public-network claim in mixed benchmark section\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+mx_tmp="$(mktemp -d)"
+mx_control_fail=0
+mx_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = dirty-fail ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-mx: %s detector result unexpected\n' "$name" >&2
+    mx_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-mx: %s\n' "$name"
+}
+mx_clean="$mx_tmp/clean.md"
+cp -- "$doc" "$mx_clean"
+if awk -v p="$mx_h_prefix" 'index($0, p) == 1 {found=1} END {exit !found}' "$mx_clean"; then
+  mx_control_check clean-heading mx_check_heading "$mx_clean" "$mx_clean" clean-pass
+  mx_control_check clean-facts mx_check_facts "$mx_clean" "$mx_clean" clean-pass
+  mx_control_check clean-rows mx_check_rows "$mx_clean" "$mx_clean" clean-pass
+  mx_control_check clean-guards mx_check_guards "$mx_clean" "$mx_clean" clean-pass
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {next} {print}' "$mx_clean" >"$mx_tmp/dirty-missing-heading.md"
+  mx_control_check missing-heading mx_check_heading "$mx_tmp/dirty-missing-heading.md" "$mx_clean" dirty-fail
+  nv_remove_literal 'h2mixmeta' "$mx_clean" "$mx_tmp/dirty-fact.md"
+  mx_control_check missing-fact mx_check_facts "$mx_tmp/dirty-fact.md" "$mx_clean" dirty-fail
+  awk '/^\| blob-small-h1-c16-mc1 \|/ {next} {print}' "$mx_clean" >"$mx_tmp/dirty-row.md"
+  mx_control_check missing-table-row mx_check_rows "$mx_tmp/dirty-row.md" "$mx_clean" dirty-fail
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {print; print "synthetic planner note"; next} {print}' "$mx_clean" >"$mx_tmp/dirty-vocab.md"
+  mx_control_check section-vocab mx_check_guards "$mx_tmp/dirty-vocab.md" "$mx_clean" dirty-fail
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {print; print "synthetic /tmp/example path"; next} {print}' "$mx_clean" >"$mx_tmp/dirty-path.md"
+  mx_control_check section-local-path mx_check_guards "$mx_tmp/dirty-path.md" "$mx_clean" dirty-fail
+  awk -v p="$mx_h_prefix" -v e='\\u2014' 'index($0, p) == 1 {print; print e; next} {print}' "$mx_clean" >"$mx_tmp/dirty-escape.md"
+  mx_control_check section-escape mx_check_guards "$mx_tmp/dirty-escape.md" "$mx_clean" dirty-fail
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {print; print "the benchmark asserts measured values"; next} {print}' "$mx_clean" >"$mx_tmp/dirty-measured-assertion.md"
+  mx_control_check section-measured-assertion mx_check_guards "$mx_tmp/dirty-measured-assertion.md" "$mx_clean" dirty-fail
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {print; print "The upload row must stay above 100 MiB/s."; next} {print}' "$mx_clean" >"$mx_tmp/dirty-threshold.md"
+  mx_control_check section-threshold-claim mx_check_guards "$mx_tmp/dirty-threshold.md" "$mx_clean" dirty-fail
+  awk -v p="$mx_h_prefix" 'index($0, p) == 1 {print; print "The benchmark runs against a public internet HTTP/2 server."; next} {print}' "$mx_clean" >"$mx_tmp/dirty-public.md"
+  mx_control_check section-public-network-claim mx_check_guards "$mx_tmp/dirty-public.md" "$mx_clean" dirty-fail
+fi
+if [ "$mx_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-mx: mixed benchmark section detector controls failed\n' >&2
+  fail=1
+fi
+rm -rf -- "$mx_tmp"
+
+mx_group_fail=0
+if ! mx_check_heading "$doc"; then
+  fail=1
+  mx_group_fail=1
+fi
+if ! mx_check_facts "$doc"; then
+  fail=1
+  mx_group_fail=1
+fi
+if ! mx_check_rows "$doc"; then
+  fail=1
+  mx_group_fail=1
+fi
+if ! mx_check_guards "$doc"; then
+  fail=1
+  mx_group_fail=1
+fi
+if [ "$mx_group_fail" -eq 0 ]; then
+  printf 'PASS section-mx: recorded mixed HTTP/2 and HTTP/1.1 benchmark heading, script/peer/driver/shape facts, h2mixmeta/h2mix row keys, 28 recorded rows, and section guards present\n'
+fi
+
 exit "$fail"

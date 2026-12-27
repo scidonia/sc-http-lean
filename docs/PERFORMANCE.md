@@ -11288,6 +11288,269 @@ command A and 9.07-9.22 for command B, with pinning `none`. Re-measure this sect
 HTTP/2 client streaming path, its coalescing, flow-control or transport code, the LeanIn pin,
 or the benchmark driver, peer or script changes.
 
+## Recorded workstation development-loop mixed HTTP/2 and HTTP/1.1 client benchmark (LeanIn v0.34.1)
+
+This section records a workstation loopback run of `bench/scripts/run-client-h2-mixed-bench.sh`
+over the public `TransportLeanin.Client` route against the runtime-generated TLS loopback peers
+`bench/scripts/http2-mixed-peer.c` and the driver template
+`bench/scripts/client-h2-mixed-driver.lean`. It covers the tv-fuse-shaped client mix: Blob H1
+`.negotiate` small pages (`/blob/page`, 4096 B, closed-loop 1000 requests) with the
+`maxConnections` 1/2/4/8 ladder at concurrency 16, the concurrency 8/16/32 ladder at
+`maxConnections := 4`, and the Executor workers 1/2/4/8 ladder on the representative `c16-mc4`
+arm (baseline workers 4, `pendingLimit := 64`); Blob H1 large non-retaining `.streaming` bodies
+(`/blob/large`, 16 and 64 MiB at concurrency 1/2/4); the Cosmos H2 `.streaming` mix
+(`manifest100`/`manifest500`/`slice`/`title`/`point`/`body`, weights 4:2:1:2:4:4, 120 requests)
+at concurrency 2/4/8 under the `default` (65535/65535/0) and `tuned` (262144/1048576/65536)
+receive-window profiles plus a Cosmos H1 comparison over the H1 peer; mixed shared-Executor
+traffic (400 small page GETs at concurrency 16 or 32 plus two coalesced 16 MiB large H2 streams
+and four Cosmos H2 queries); and the coalescing comparison (`coalesceChunkSize` none vs 65536)
+on H2 non-retaining streaming. The section records 28 `h2mix` rows from two lock-held
+invocations: 18 rows under `bench/results/h2-client-mixed` (9 Blob H1 small, 6 Blob H1 large,
+3 Cosmos H2 default) and 10 rows under `bench/results/h2-client-mixed-completion` (3 Cosmos H2
+tuned, 3 Cosmos H1, 2 mixed, 2 coalesce). Every row completed with `failed=0` and
+`execution=interpreted`; measured values are recorded, never asserted, and no thresholds are
+asserted. The rows are workstation development-loop diagnostics, not canonical reference-instance
+figures, and the raw files under those `bench/results/` directories are untracked run state.
+
+Construction: both invocations ran from the repository root under the shared heavy-build lock
+in dev-shell invocations at git head `b43046f41c09335e9086ed830b70f64299bdb252` (`git_head`,
+LeanIn pin `v0.34.1`, sc_tls pin `v0.9.0`, pinning `none`), with Lean `4.35.0` at commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc` on host `guanyin` (Linux `6.18.71` x86_64,
+`nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`). The completion invocation recorded
+timestamp `2026-12-27T13:35:32Z` and `/proc/loadavg` first field `5.65` before and `5.31` after
+the run; the first invocation's metadata summary was not emitted because that invocation was
+terminated after its eighteenth measured row to yield the shared lock, and its rows were taken
+under a concurrent host load spike observed around `25`/`23` outside the harness metadata (its
+`h2mixmeta` header is therefore not available). Both invocations ran `--rounds 1 --warmup 0`,
+and the 18 first-invocation `.row` files are complete and valid; the script, driver and peer
+bytes are identical between the two runs, matching the `script_sha256`, `driver_sha256` and
+`peer_sha256` values below. Each pass starts a fresh H1 (`--alpn http/1.1`) and H2 (`--alpn h2`)
+loopback TLS peer on `127.0.0.1` ephemeral ports; the peer is a C OpenSSL server with TLS >= 1.2
+and ALPN selection, serving deterministic path-selected bodies in 16384-byte DATA frames
+(HTTP/2 with credit-respecting connection and stream windows) or keep-alive HTTP/1.1
+responses. The harness builds `TransportLeanin` once, compiles the peer into a temporary
+directory outside the repository, generates the loopback CA and `DNS:localhost` leaf
+certificates with `openssl` at runtime in that temporary directory (recorded as
+`certs=generated`), copies the driver into
+`packages/transport-leanin/.lake/build/client-h2-mixed-bench/`, and removes temporary state on
+exit. Every driver passes `retainBody := false` for large/coalesce H2 streams (retaining for
+Cosmos H2/H1), uses the public `Client` `.negotiate` protocol with `maxConnections := 4` for
+the default/baseline arms (the `maxConnections` ladder arms record `1`, `2`, `4` and `8` as
+their row cells show), `pendingLimit := 64` and `recvChunkSize := 65536`, and checks exact
+status, version, bytes, pieces and terminal metadata. No public network is used
+(`public_network=none`); the optional
+450 MiB large size was not selected, so the recorded large sizes are 16 and 64 MiB.
+
+Commands (the two lock-held invocations; the first ran the default arm matrix and was terminated
+after the eighteen rows above, and the second ran the remaining ten arms with the narrowed lists
+recorded in its metadata):
+
+```bash
+flock /run/current-system/sw/bin/flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash bench/scripts/run-client-h2-mixed-bench.sh --rounds 1 --warmup 0 --out bench/results/h2-client-mixed
+flock /run/current-system/sw/bin/flock /tmp/maren-heavy-build.lock nix develop "path:$PWD" -c bash bench/scripts/run-client-h2-mixed-bench.sh \
+  --arms cosmos-h2-tuned-c2,cosmos-h2-tuned-c4,cosmos-h2-tuned-c8,cosmos-h1-c2,cosmos-h1-c4,cosmos-h1-c8,mixed-c16,mixed-c32,coalesce-none,coalesce-65536 \
+  --workers-list 4 --max-connections-list 4 --concurrency-list 2,4,8,16,32 \
+  --large-sizes 16 --rounds 1 --warmup 0 --out bench/results/h2-client-mixed-completion
+```
+
+Provenance: script `bench/scripts/run-client-h2-mixed-bench.sh` sha256
+`55e1f40302a9d15039dce4f6698e115f3898ff9bdaf4dcf756435a61cedcc1ba`; driver template
+`bench/scripts/client-h2-mixed-driver.lean` sha256
+`22e3f25d6602fb747a37ed8c12ba65e2c0fe4d07bb44254370827f83aff290ad`; loopback peer
+`bench/scripts/http2-mixed-peer.c` sha256
+`165227f9e7a79da94b02f413f96a906e044c9ac07eacdea06bd824f3db5c71eb`. Raw outputs are per-pass
+`round1-<arm>.{driver.out,driver.err,peer.out,peer.err,row}` file sets plus `metadata.txt` for
+the completion invocation. The shape contract `bench/contracts/h2-client-flow-shape.sh` checks
+the harness, peer and driver, fixed-key `h2mixmeta` and `h2mix` row grammar, loopback dry run,
+and this section's required facts and guards only, and asserts no measured values;
+`bench/contracts/performance-doc-shape.sh` checks this document's structure, commands and
+provenance only.
+
+Observed `h2mixmeta` fields for the completion invocation (the 30 fixed-order metadata keys
+recorded in `metadata.txt`; `out_dir` is redacted to the relative raw directory, and the
+metadata file carries the absolute path):
+
+| key | value |
+| --- | --- |
+| timestamp | 2026-12-27T13:35:32Z |
+| host | guanyin |
+| kernel | 6.18.71 |
+| arch | x86_64 |
+| nproc | 32 |
+| cpu_model | AMD Ryzen 9 7950X3D 16-Core Processor |
+| lean_version | Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release) |
+| git_head | b43046f41c09335e9086ed830b70f64299bdb252 |
+| leanin_pin | v0.34.1 |
+| sc_tls_pin | v0.9.0 |
+| pinning | none |
+| load_before | 5.65 |
+| load_after | 5.31 |
+| arms | cosmos-h2-tuned-c2,cosmos-h2-tuned-c4,cosmos-h2-tuned-c8,cosmos-h1-c2,cosmos-h1-c4,cosmos-h1-c8,mixed-c16,mixed-c32,coalesce-none,coalesce-65536 |
+| workers | 4 |
+| max_connections | 4 |
+| concurrency | 2,4,8,16,32 |
+| requests | per-arm-default |
+| large_sizes_mib | 16 |
+| rounds | 1 |
+| warmup | 0 |
+| certs | generated |
+| public_network | none |
+| execution | interpreted |
+| out_dir | bench/results/h2-client-mixed-completion (relative raw directory; absolute path in metadata) |
+| script_sha256 | 55e1f40302a9d15039dce4f6698e115f3898ff9bdaf4dcf756435a61cedcc1ba |
+| driver_sha256 | 22e3f25d6602fb747a37ed8c12ba65e2c0fe4d07bb44254370827f83aff290ad |
+| peer_sha256 | 165227f9e7a79da94b02f413f96a906e044c9ac07eacdea06bd824f3db5c71eb |
+| cadence | re-measure when the H2 client flow-control path, driver, peer or harness changes |
+| caveat | loopback workstation diagnostics; no thresholds |
+
+The completion metadata records `certs=generated`, `public_network=none` and
+`execution=interpreted`; every `h2mix` row also carries `execution=interpreted`.
+
+Recorded `h2mix` rows (the cells record the numeric fields in the row's fixed key order; all
+rows carry `execution=interpreted`, and each group states its fixed route and protocol):
+
+Row-local units and construction: `wall_s` is the driver's monotonic elapsed seconds over the
+measured window; `mib_per_s = total_bytes / (1048576 * wall_s)`;
+`requests_per_s = completed / wall_s`; `ttfb_p50_us` and `ttfb_p99_us` are nearest-rank
+(`ceil(p/100 * n)` over per-request time-to-response-head durations in microseconds), and for
+buffered rows the recorded `ttfb` equals the full response duration rather than a
+response-head timestamp; `p50_us` and `p99_us` are nearest-rank over per-request total
+durations from just before `Client.run` (buffered) or `Client.openStream` (streaming) until
+the terminal event, in microseconds; `pieces_per_stream = piece_count / completed`;
+`piece_count` is the summed delivered response body pieces (streaming rows; buffered Blob small
+rows record 0);
+`client_cpu_s` is the `/proc/self/stat` utime+stime delta divided by `clkTck` over the measured
+window; `cpu_s_per_mib = client_cpu_s / (total_bytes / 1048576)`; `rss_before_kib` and
+`rss_after_kib` are `/proc/self/status` `VmRSS` before and after, and `rss_peak_kib` is
+`VmHWM`; `connections` is the sum of the peers' observed `accepts` (`peer summary` lines from
+the H1 and H2 peers), `max_active` is the sum of the peers' `max_active` observations,
+`peer_h2_streams` and `peer_h1_requests` are the peers' observed stream/request counts, and
+`peer_bytes` is the peers' summed served body bytes. The mixed counters record
+`large_active_small_done` (small GET completions observed while at least one large H2 stream
+was active), `large_small_max_gap_us` (maximum monotone gap between those small completions, in
+microseconds), and `large_pieces_during_small` (large H2 DATA pieces delivered while at least
+one small GET was in flight). Settings `coalesce_chunk_size`, `h2_stream_window`,
+`h2_connection_window` and `h2_update_threshold` are the driver request/configuration values
+(0 = no coalescing, default windows 65535/65535/0, tuned windows 262144/1048576/65536).
+
+Blob H1 small rows (workload=blob-small, route=h1, protocol=http1; 9 rows from the first
+invocation, 4096-byte `/blob/page` GETs, 1000 requests per row):
+
+| row | workers | concurrency | max_connections | pending_limit | requests | completed | failed | body_bytes | total_bytes | wall_s (s) | mib_per_s (MiB/s) | requests_per_s (req/s) | ttfb_p50_us (us) | ttfb_p99_us (us) | p50_us (us) | p99_us (us) | pieces_per_stream | piece_count | rss_before_kib (KiB) | rss_after_kib (KiB) | rss_peak_kib (KiB) | client_cpu_s (s) | cpu_s_per_mib (CPU-s/MiB) | large_active_small_done | large_small_max_gap_us (us) | large_pieces_during_small | coalesce_chunk_size (B) | h2_stream_window (B) | h2_connection_window (B) | h2_update_threshold (B) | connections (accepts) | max_active | peer_h2_streams | peer_h1_requests | peer_bytes (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| blob-small-h1-c16-mc1 | 4 | 16 | 1 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.339 | 11.536 | 2953.150 | 4041.560 | 26092.293 | 4041.560 | 26092.293 | 0.000 | 0 | 1774352 | 1793792 | 1793792 | 1.110 | 0.284 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 0 | 1000 | 4096000 |
+| blob-small-h1-c16-mc2 | 4 | 16 | 2 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.495 | 7.899 | 2022.022 | 5351.127 | 27343.570 | 5351.127 | 27343.570 | 0.000 | 0 | 1768004 | 1796352 | 1796352 | 1.640 | 0.420 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 8 | 8 | 0 | 1000 | 4096000 |
+| blob-small-h1-c16-mc4 | 4 | 16 | 4 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.355 | 10.996 | 2814.970 | 3299.023 | 51211.769 | 3299.023 | 51211.769 | 0.000 | 0 | 1767956 | 1802004 | 1802004 | 1.100 | 0.282 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 15 | 15 | 0 | 1000 | 4096000 |
+| blob-small-h1-c16-mc8 | 4 | 16 | 8 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.283 | 13.780 | 3527.793 | 2931.272 | 41053.882 | 2931.272 | 41053.882 | 0.000 | 0 | 1770156 | 1805216 | 1805216 | 0.920 | 0.236 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 16 | 16 | 0 | 1000 | 4096000 |
+| blob-small-h1-c8-mc4 | 4 | 8 | 4 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.304 | 12.836 | 3286.110 | 1640.850 | 10667.408 | 1640.850 | 10667.408 | 0.000 | 0 | 1767768 | 1793944 | 1793944 | 0.870 | 0.223 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 8 | 8 | 0 | 1000 | 4096000 |
+| blob-small-h1-c32-mc4 | 4 | 32 | 4 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.341 | 11.469 | 2936.174 | 7924.988 | 58519.237 | 7924.988 | 58519.237 | 0.000 | 0 | 1765636 | 1800808 | 1800808 | 1.160 | 0.297 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 16 | 16 | 0 | 1000 | 4096000 |
+| blob-small-h1-c16-mc4-w1 | 1 | 16 | 4 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.738 | 5.295 | 1355.449 | 10966.107 | 45311.373 | 10966.107 | 45311.373 | 0.000 | 0 | 1767620 | 1782156 | 1782156 | 0.740 | 0.189 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 0 | 1000 | 4096000 |
+| blob-small-h1-c16-mc4-w2 | 2 | 16 | 4 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.565 | 6.913 | 1769.650 | 7584.187 | 52287.439 | 7584.187 | 52287.439 | 0.000 | 0 | 1767912 | 1789916 | 1789916 | 0.850 | 0.218 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 8 | 8 | 0 | 1000 | 4096000 |
+| blob-small-h1-c16-mc4-w8 | 8 | 16 | 4 | 64 | 1000 | 1000 | 0 | 4096000 | 4096000 | 0.503 | 7.769 | 1988.801 | 5227.241 | 56168.081 | 5227.241 | 56168.081 | 0.000 | 0 | 1772696 | 1818240 | 1818240 | 2.780 | 0.712 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 16 | 16 | 0 | 1000 | 4096000 |
+
+Blob H1 large rows (workload=blob-large, route=h1, protocol=http1; 6 rows from the first
+invocation, non-retaining `.streaming` `/blob/large` bodies at 16 and 64 MiB, concurrency 1/2/4):
+
+| row | workers | concurrency | max_connections | pending_limit | requests | completed | failed | body_bytes | total_bytes | wall_s (s) | mib_per_s (MiB/s) | requests_per_s (req/s) | ttfb_p50_us (us) | ttfb_p99_us (us) | p50_us (us) | p99_us (us) | pieces_per_stream | piece_count | rss_before_kib (KiB) | rss_after_kib (KiB) | rss_peak_kib (KiB) | client_cpu_s (s) | cpu_s_per_mib (CPU-s/MiB) | large_active_small_done | large_small_max_gap_us (us) | large_pieces_during_small | coalesce_chunk_size (B) | h2_stream_window (B) | h2_connection_window (B) | h2_update_threshold (B) | connections (accepts) | max_active | peer_h2_streams | peer_h1_requests | peer_bytes (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| blob-large-s16-c1 | 4 | 1 | 4 | 64 | 1 | 1 | 0 | 16777216 | 16777216 | 0.138 | 116.359 | 7.272 | 16649.408 | 16649.408 | 136890.005 | 136890.005 | 1024.000 | 1024 | 1770064 | 1783312 | 1783312 | 0.140 | 0.009 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 1 | 1 | 0 | 1 | 16777216 |
+| blob-large-s16-c2 | 4 | 2 | 4 | 64 | 2 | 2 | 0 | 33554432 | 33554432 | 0.167 | 191.639 | 11.977 | 19512.510 | 20501.706 | 155456.840 | 166085.233 | 1024.000 | 2048 | 1770128 | 1789960 | 1789960 | 0.310 | 0.010 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 2 | 2 | 0 | 2 | 33554432 |
+| blob-large-s16-c4 | 4 | 4 | 4 | 64 | 4 | 4 | 0 | 67108864 | 67108864 | 0.492 | 130.151 | 8.134 | 26741.649 | 27084.142 | 475664.501 | 490113.130 | 1024.000 | 4096 | 1770192 | 1799064 | 1799064 | 1.730 | 0.027 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 0 | 4 | 67108864 |
+| blob-large-s64-c1 | 4 | 1 | 4 | 64 | 1 | 1 | 0 | 67108864 | 67108864 | 0.510 | 125.492 | 1.961 | 25981.428 | 25981.428 | 509106.926 | 509106.926 | 4096.000 | 4096 | 1759540 | 1772788 | 1772788 | 0.500 | 0.008 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 1 | 1 | 0 | 1 | 67108864 |
+| blob-large-s64-c2 | 4 | 2 | 4 | 64 | 2 | 2 | 0 | 134217728 | 134217728 | 0.682 | 187.654 | 2.932 | 22174.526 | 23025.590 | 667192.307 | 681233.200 | 4096.000 | 8192 | 1772072 | 1789832 | 1789832 | 1.310 | 0.010 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 2 | 2 | 0 | 2 | 134217728 |
+| blob-large-s64-c4 | 4 | 4 | 4 | 64 | 4 | 4 | 0 | 268435456 | 268435456 | 1.525 | 167.816 | 2.622 | 22606.740 | 24182.947 | 1489895.563 | 1523695.052 | 4096.000 | 16384 | 1770292 | 1795180 | 1795188 | 5.640 | 0.022 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 0 | 4 | 268435456 |
+
+Cosmos H2 default and tuned rows (workload=cosmos-h2, route=h2, protocol=h2; the 3 `default`
+rows are from the first invocation and the 3 `tuned` rows are from the completion invocation,
+120 requests per row):
+
+| row | workers | concurrency | max_connections | pending_limit | requests | completed | failed | body_bytes | total_bytes | wall_s (s) | mib_per_s (MiB/s) | requests_per_s (req/s) | ttfb_p50_us (us) | ttfb_p99_us (us) | p50_us (us) | p99_us (us) | pieces_per_stream | piece_count | rss_before_kib (KiB) | rss_after_kib (KiB) | rss_peak_kib (KiB) | client_cpu_s (s) | cpu_s_per_mib (CPU-s/MiB) | large_active_small_done | large_small_max_gap_us (us) | large_pieces_during_small | coalesce_chunk_size (B) | h2_stream_window (B) | h2_connection_window (B) | h2_update_threshold (B) | connections (accepts) | max_active | peer_h2_streams | peer_h1_requests | peer_bytes (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cosmos-h2-default-c2 | 4 | 2 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.735 | 19.805 | 163.302 | 1580.214 | 28145.876 | 5583.300 | 82011.980 | 8.625 | 1035 | 1747652 | 1771160 | 1771160 | 1.340 | 0.092 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 2 | 2 | 120 | 0 | 15260608 |
+| cosmos-h2-default-c4 | 4 | 4 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.894 | 16.271 | 134.159 | 4964.189 | 43543.685 | 17583.449 | 190769.001 | 8.625 | 1035 | 1738896 | 1771772 | 1771772 | 3.210 | 0.221 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 120 | 0 | 15260608 |
+| cosmos-h2-default-c8 | 4 | 8 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.884 | 16.465 | 135.762 | 9805.232 | 50144.896 | 25399.145 | 487392.650 | 19.567 | 2348 | 1749352 | 1786216 | 1786216 | 3.000 | 0.206 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 120 | 0 | 15260608 |
+| cosmos-h2-tuned-c2 | 4 | 2 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.526 | 27.695 | 228.352 | 1432.731 | 24581.719 | 4575.951 | 44462.168 | 8.325 | 999 | 1770144 | 1800012 | 1800012 | 0.930 | 0.064 | 0 | 0.000 | 0 | 0 | 262144 | 1048576 | 65536 | 2 | 2 | 120 | 0 | 15260608 |
+| cosmos-h2-tuned-c4 | 4 | 4 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.616 | 23.618 | 194.740 | 4183.242 | 26488.774 | 8660.005 | 164845.953 | 8.325 | 999 | 1767840 | 1815048 | 1815048 | 2.180 | 0.150 | 0 | 0.000 | 0 | 0 | 262144 | 1048576 | 65536 | 4 | 4 | 120 | 0 | 15260608 |
+| cosmos-h2-tuned-c8 | 4 | 8 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.485 | 29.994 | 247.307 | 10659.826 | 46268.962 | 15673.681 | 173985.791 | 8.325 | 999 | 1767912 | 1811148 | 1811148 | 1.310 | 0.090 | 0 | 0.000 | 0 | 0 | 262144 | 1048576 | 65536 | 4 | 4 | 120 | 0 | 15260608 |
+
+Cosmos H1 comparison rows (workload=cosmos-h1, route=h1, protocol=http1; 3 rows from the
+completion invocation, 120 requests per row over the keep-alive H1 peer):
+
+| row | workers | concurrency | max_connections | pending_limit | requests | completed | failed | body_bytes | total_bytes | wall_s (s) | mib_per_s (MiB/s) | requests_per_s (req/s) | ttfb_p50_us (us) | ttfb_p99_us (us) | p50_us (us) | p99_us (us) | pieces_per_stream | piece_count | rss_before_kib (KiB) | rss_after_kib (KiB) | rss_peak_kib (KiB) | client_cpu_s (s) | cpu_s_per_mib (CPU-s/MiB) | large_active_small_done | large_small_max_gap_us (us) | large_pieces_during_small | coalesce_chunk_size (B) | h2_stream_window (B) | h2_connection_window (B) | h2_update_threshold (B) | connections (accepts) | max_active | peer_h2_streams | peer_h1_requests | peer_bytes (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cosmos-h1-c2 | 4 | 2 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.186 | 78.286 | 645.493 | 648.757 | 20363.680 | 1541.999 | 24674.385 | 8.325 | 999 | 1767788 | 1810172 | 1810172 | 0.340 | 0.023 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 2 | 2 | 0 | 120 | 15260608 |
+| cosmos-h1-c4 | 4 | 4 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.165 | 88.282 | 727.917 | 896.518 | 23314.423 | 2861.233 | 35138.920 | 8.325 | 999 | 1770028 | 1833708 | 1833708 | 0.600 | 0.041 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 4 | 4 | 0 | 120 | 15260608 |
+| cosmos-h1-c8 | 4 | 8 | 4 | 64 | 120 | 120 | 0 | 15260608 | 15260608 | 0.169 | 86.280 | 711.413 | 1310.468 | 62059.896 | 3213.224 | 72356.329 | 8.325 | 999 | 1772820 | 1857468 | 1857468 | 0.460 | 0.032 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 8 | 8 | 0 | 120 | 15260608 |
+
+Mixed shared-Executor rows (workload=mixed, route=mixed, protocol=mixed; 2 rows from the
+completion invocation; 400 small H1 `/blob/page` GETs at concurrency 16 or 32 plus 2 coalesced
+16 MiB non-retaining large H2 streams and 4 Cosmos H2 queries on one shared Executor and Client,
+406 requests total, `coalesce_chunk_size=65536`, default H2 windows):
+
+| row | workers | concurrency | max_connections | pending_limit | requests | completed | failed | body_bytes | total_bytes | wall_s (s) | mib_per_s (MiB/s) | requests_per_s (req/s) | ttfb_p50_us (us) | ttfb_p99_us (us) | p50_us (us) | p99_us (us) | pieces_per_stream | piece_count | rss_before_kib (KiB) | rss_after_kib (KiB) | rss_peak_kib (KiB) | client_cpu_s (s) | cpu_s_per_mib (CPU-s/MiB) | large_active_small_done | large_small_max_gap_us (us) | large_pieces_during_small | coalesce_chunk_size (B) | h2_stream_window (B) | h2_connection_window (B) | h2_update_threshold (B) | connections (accepts) | max_active | peer_h2_streams | peer_h1_requests | peer_bytes (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mixed-c16 | 4 | 16 | 4 | 64 | 406 | 406 | 0 | 35520512 | 35520512 | 2.167 | 15.631 | 187.345 | 8600.731 | 166815.704 | 8600.731 | 174887.166 | 5.103 | 2072 | 1772228 | 1810896 | 1817680 | 4.250 | 0.125 | 400 | 16272.954 | 243 | 65536 | 65535 | 65535 | 0 | 17 | 17 | 6 | 400 | 35520512 |
+| mixed-c32 | 4 | 32 | 4 | 64 | 406 | 406 | 0 | 35520512 | 35520512 | 1.684 | 20.116 | 241.095 | 23489.777 | 117393.723 | 23489.777 | 154818.517 | 5.103 | 2072 | 1770192 | 1814476 | 1820300 | 3.680 | 0.109 | 400 | 33908.694 | 106 | 65536 | 65535 | 65535 | 0 | 20 | 20 | 6 | 400 | 35520512 |
+
+Coalesce H2 rows (workload=coalesce, route=h2, protocol=h2; 2 rows from the completion
+invocation; 4 non-retaining 16 MiB `/blob/large` requests at concurrency 1, `coalesceChunkSize`
+none (0) vs 65536):
+
+| row | workers | concurrency | max_connections | pending_limit | requests | completed | failed | body_bytes | total_bytes | wall_s (s) | mib_per_s (MiB/s) | requests_per_s (req/s) | ttfb_p50_us (us) | ttfb_p99_us (us) | p50_us (us) | p99_us (us) | pieces_per_stream | piece_count | rss_before_kib (KiB) | rss_after_kib (KiB) | rss_peak_kib (KiB) | client_cpu_s (s) | cpu_s_per_mib (CPU-s/MiB) | large_active_small_done | large_small_max_gap_us (us) | large_pieces_during_small | coalesce_chunk_size (B) | h2_stream_window (B) | h2_connection_window (B) | h2_update_threshold (B) | connections (accepts) | max_active | peer_h2_streams | peer_h1_requests | peer_bytes (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| coalesce-none | 4 | 1 | 4 | 64 | 4 | 4 | 0 | 67108864 | 67108864 | 3.345 | 19.133 | 1.196 | 1873.260 | 20464.823 | 833920.652 | 842841.306 | 1025.000 | 4100 | 1770256 | 1786060 | 1786064 | 3.350 | 0.052 | 0 | 0.000 | 0 | 0 | 65535 | 65535 | 0 | 1 | 1 | 4 | 0 | 67108864 |
+| coalesce-65536 | 4 | 1 | 4 | 64 | 4 | 4 | 0 | 67108864 | 67108864 | 3.437 | 18.622 | 1.164 | 2106.885 | 20127.509 | 865470.326 | 884903.449 | 1025.000 | 4100 | 1770120 | 1783396 | 1783400 | 3.440 | 0.054 | 0 | 0.000 | 0 | 65536 | 65535 | 65535 | 0 | 1 | 1 | 4 | 0 | 67108864 |
+
+Observations: all rows recorded `failed=0` and completed their request counts. In this
+single-round interpreted sample the Blob H1 small ladder at concurrency 16 and 4 workers recorded
+`requests_per_s` 2953.150 (`max_connections=1`), 2022.022 (2), 2814.970 (4) and 3527.793 (8),
+with peer-observed `connections` 4, 8, 15 and 16 respectively; the concurrency 8/16/32 rows at
+`max_connections=4` recorded 3286.110, 2814.970 and 2936.174 req/s, and the workers 1/2/4/8 rows
+on `c16-mc4` recorded 1355.449, 1769.650, 2814.970 and 1988.801 req/s with peer-observed
+connections 4, 8, 15 and 16. The Blob H1 large rows recorded `mib_per_s` 116.359, 191.639 and
+130.151 for 16 MiB at concurrency 1/2/4 and 125.492, 187.654 and 167.816 for 64 MiB, with
+`pieces_per_stream` 1024.000 and 4096.000 and peer-observed connections 1, 2 and 4 per size.
+The Cosmos H2 default rows recorded `mib_per_s` 19.805, 16.271 and 16.465 (163.302, 134.159 and
+135.762 req/s) at concurrency 2/4/8 and the tuned rows recorded 27.695, 23.618 and 29.994
+(228.352, 194.740 and 247.307 req/s) at the same concurrency settings; the default and tuned
+rows come from different invocations and different host-load states (the default rows under the
+first invocation's concurrent load, the tuned rows at completion load 5.65/5.31), so they are
+not a same-session paired comparison and no direction of effect or speedup is asserted. The
+Cosmos H2 rows also recorded `pieces_per_stream` 8.625/1035 pieces for default c2/c4, 19.567/2348
+for default c8, and 8.325/999 for each tuned profile. The Cosmos H1 comparison rows from the
+completion invocation recorded `mib_per_s` 78.286, 88.282 and 86.280 (645.493, 727.917 and
+711.413 req/s) with peer-observed connections 2, 4 and 8; they use the HTTP/1.1 transport over
+the H1 peer and are not an apples-to-apples H2 multiplexing comparison, and no speedup or
+regression is asserted. The mixed rows recorded `requests_per_s` 187.345 (c16) and 241.095
+(c32), `mib_per_s` 15.631 and 20.116, peer-observed `connections` 17 and 20 (13 + 4 and 16 + 4
+across the H1 and H2 peers), `peer_h2_streams=6` and `peer_h1_requests=400`; both rows recorded
+`large_active_small_done=400`, so every small GET completed while at least one large H2 stream
+was active, with `large_small_max_gap_us` 16272.954 (c16) and 33908.694 (c32) and
+`large_pieces_during_small` 243 and 106. The coalesce rows recorded `piece_count=4100` and
+`pieces_per_stream=1025.000` for both none and 65536 (wall 3.345 vs 3.437 s, `mib_per_s` 19.133
+vs 18.622), so no delivered piece-count change was observed in this sample; coalescing merges
+only already-queued pieces, and a fast loopback consumer can observe no piece-count change.
+
+RSS and CPU: across all 28 rows `rss_before_kib` was 1738896-1774352 KiB and `rss_peak_kib` was
+1771160-1857468 KiB (about 1.66-1.69 GiB before and 1.69-1.77 GiB peak), the interpreted Lean
+driver and runtime baseline; `client_cpu_s` was 0.140-5.640 s and `cpu_s_per_mib` was
+0.008-0.712 CPU-s/MiB across the rows, with the higher per-MiB values on the small-body and
+high-concurrency rows. Process-level `VmRSS`/`VmHWM` and `/proc/self/stat` CPU only are observed;
+there is no allocation or copy counter.
+
+Limits and cadence: these are same-host loopback workstation development-loop diagnostic rows
+with one measured round per arm (`rounds=1`), zero discard warmup passes (`warmup=0`), an
+interpreted Lean driver (`execution=interpreted`), TLS over loopback `127.0.0.1` with
+runtime-generated/`openssl` certificates (`certs=generated`), no public network
+(`public_network=none`), no allocation or copy counter, and no thresholds asserted; they are not
+canonical reference-instance figures and measured values are recorded, never asserted. The
+first invocation's rows were taken under concurrent host load (observed around 25/23 outside its
+unemitted metadata) and the completion invocation recorded load 5.65 before and 5.31 after; the
+optional 450 MiB large size was not recorded. Coalescing merges only already-queued pieces, so a
+fast loopback consumer can observe no piece-count change, and no coalescing speedup or
+regression is asserted. Re-measure this section when the H2 client flow-control path, the
+driver, the peer or the harness changes.
+
 ## Recorded workstation development-loop HTTP/3 pure-codec microbenchmarks
 
 These rows are pure-codec microbenchmarks of the client-side HTTP/3 codec in `Http.H3`, run as
