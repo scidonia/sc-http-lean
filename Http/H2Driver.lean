@@ -15,13 +15,16 @@
   closes it after the driver returns either outcome.
 
   The client sends the 24-octet connection preface followed by its SETTINGS, and nothing else,
-  before it reads the server's SETTINGS. Its SETTINGS carries only `ENABLE_PUSH: 0`, because
-  this client cannot accept a pushed stream and because RFC 9113 §6.5.2 lets a client forbid
-  push. Every server SETTINGS acknowledgement is written; a later SETTINGS frame is acknowledged
-  too. The server's initial `SETTINGS_MAX_FRAME_SIZE` bounds what the client may send and governs
-  request HEADERS and DATA framing; a received frame is checked against the client's own
-  advertised limit, the protocol default of 16,384 octets, because that is the value the client's
-  SETTINGS leaves in force.
+  before it reads the server's SETTINGS. Its default SETTINGS carries only `ENABLE_PUSH: 0`,
+  because this client cannot accept a pushed stream and because RFC 9113 §6.5.2 lets a client
+  forbid push. `Multiplexer.newWithConfig` accepts `ReceiveWindowSettings`: when configured it
+  appends `SETTINGS_INITIAL_WINDOW_SIZE` and writes a stream-0 `WINDOW_UPDATE` raising the
+  connection receive window, in that order after the preface; `Multiplexer.new` and the one-shot
+  route keep the default preface and SETTINGS byte-identical. Every server SETTINGS
+  acknowledgement is written; a later SETTINGS frame is acknowledged too. The server's initial
+  `SETTINGS_MAX_FRAME_SIZE` bounds what the client may send and governs request HEADERS and DATA
+  framing; a received frame is checked against the client's own advertised limit, the protocol
+  default of 16,384 octets, because that is the value the client's SETTINGS leaves in force.
 
   `exchange` drives the pure one-shot machine in `Http.H2.Stream`: it reads a frame, applies
   `step`, writes any control frames the step returns, and stops at `END_STREAM` or the frame
@@ -539,23 +542,62 @@ private def bodySenderGuarded (mux : Multiplexer) (handle : StreamHandle)
       s!"the request body sender failed: {toString error}")
     pure ()
 
-/-- Open a multiplexer over an already-established connection: send the client connection preface
-and SETTINGS, read and acknowledge the server's initial SETTINGS, then start the single reader.
-No request can be submitted before the handshake completes, so the reader starts on a connection
-whose server SETTINGS is already known. -/
-def new (carrier : Carrier) : IO (Except ExchangeError Multiplexer) := do
-  match ← sendPreface carrier with
-  | .error error => pure (.error error)
+/-- Encode the connection preface, the client SETTINGS for `receive`, and the optional stream-0
+`WINDOW_UPDATE` that raises the connection receive window, in that order. -/
+private def initialClientBytes (receive : ReceiveWindowSettings) :
+    Except ExchangeError ByteArray := do
+  let settingsFrame ←
+    match Codec.Settings.frame (clientSettingsFor receive) with
+    | .error error => throw (.protocol (.malformedSettings error))
+    | .ok frame => pure frame
+  let settingsBytes ←
+    match Codec.encode settingsFrame with
+    | .error error => throw (.protocol (.malformedFrame error))
+    | .ok bytes => pure bytes
+  match initialConnectionWindowUpdate? receive with
+  | none => pure (connectionPreface ++ settingsBytes)
+  | some frame =>
+      match Codec.encode frame with
+      | .error error => throw (.protocol (.malformedFrame error))
+      | .ok bytes => pure (connectionPreface ++ settingsBytes ++ bytes)
+
+/-- Open a multiplexer over an already-established connection with the client's receive-window
+configuration: validate `receive` before any carrier write or read, send the client connection
+preface, the SETTINGS for `clientSettingsFor receive`, and the optional stream-0 `WINDOW_UPDATE`
+for `initialConnectionWindowUpdate? receive` in that order, read and acknowledge the server's
+initial SETTINGS, then start the single reader seeded with `initialStateWith receive server`. An
+invalid configuration is refused as `ExchangeError.unsupportedRequest` before any carrier
+operation. No request can be submitted before the handshake completes, so the reader starts on a
+connection whose server SETTINGS is already known. -/
+def newWithConfig (receive : ReceiveWindowSettings) (carrier : Carrier) :
+    IO (Except ExchangeError Multiplexer) := do
+  match receive.validate with
+  | .error detail =>
+      pure (.error (.unsupportedRequest
+        s!"invalid HTTP/2 receive window settings: {detail}"))
   | .ok () =>
-    match ← readInitialSettings carrier with
+    match initialClientBytes receive with
     | .error error => pure (.error error)
-    | .ok server =>
-      let state ← Std.Mutex.new (initialState server)
-      let sendReady ← Std.Condvar.new
-      let completions ← IO.mkRef (#[] : Array (UInt32 × Completion))
-      let mux : Multiplexer := { carrier, state, sendReady, completions }
-      let _ ← IO.asTask (readLoopGuarded mux)
-      pure (.ok mux)
+    | .ok bytes =>
+      match ← sendBytes carrier bytes with
+      | .error error => pure (.error error)
+      | .ok () =>
+        match ← readInitialSettings carrier with
+        | .error error => pure (.error error)
+        | .ok server =>
+          let state ← Std.Mutex.new (initialStateWith receive server)
+          let sendReady ← Std.Condvar.new
+          let completions ← IO.mkRef (#[] : Array (UInt32 × Completion))
+          let mux : Multiplexer := { carrier, state, sendReady, completions }
+          let _ ← IO.asTask (readLoopGuarded mux)
+          pure (.ok mux)
+
+/-- Open a multiplexer over an already-established connection with the default receive-window
+configuration: send the client connection preface and default SETTINGS, read and acknowledge the
+server's initial SETTINGS, then start the single reader. The wire bytes and initial state are
+identical to `newWithConfig defaultReceiveWindowSettings carrier`. -/
+def new (carrier : Carrier) : IO (Except ExchangeError Multiplexer) :=
+  newWithConfig defaultReceiveWindowSettings carrier
 
 /-- Submit one request on `mux` and return its `StreamHandle`. The request HEADERS frame is
 written in the same critical section that allocates the next odd stream identifier, so the

@@ -112,14 +112,17 @@
   `WINDOW_UPDATE`. A local connection write failure that closes the multiplexer wakes a sender
   parked on zero credit, so it rechecks the closed connection and terminates instead of waiting
   forever.
-  The client advertises no `INITIAL_WINDOW_SIZE`, so both receive windows start at 65,535 octets.
-  The core charges each received DATA frame's full wire payload, including padding, at the
-  connection and stream levels, and returns that credit with matching stream and connection
-  `WINDOW_UPDATE` frames as it consumes the frame; DATA that arrives for an already-retired
-  stream returns only connection credit. A response's DATA is accumulated until its stream ends,
-  with no incremental body surface and no body-size negotiation. The multiplexed route adds no
-  priority scheduling, no server push, and no congestion-control tuning, and it promises no
-  fairness, stream arrival order, or completion order.
+  By default the client advertises no `INITIAL_WINDOW_SIZE`, so both receive windows start at
+  65,535 octets; a caller-supplied `ReceiveWindowSettings` may advertise
+  `SETTINGS_INITIAL_WINDOW_SIZE`, raise the connection receive window with a stream-0
+  `WINDOW_UPDATE`, and batch returned credit. The core charges each received DATA frame's full
+  wire payload, including padding, at the connection and stream levels, and returns that credit
+  with matching stream and connection `WINDOW_UPDATE` frames as it consumes the frame; DATA that
+  arrives for an already-retired stream returns only connection credit. A response's DATA is
+  accumulated until its stream ends, with no incremental body surface and no body-size
+  negotiation. The multiplexed route adds no priority scheduling, no server push, and no
+  congestion-control tuning, and it promises no fairness, stream arrival order, or completion
+  order.
 
   The one-shot reader is bounded: one response may occupy at most 1,024 frames, and each inbound
   frame is read with a 16,384-octet payload limit (`Codec.defaultMaxFrameSize`), so one

@@ -12,6 +12,7 @@
   HTTP/1.1 and HTTP/2 route while `TransportQuic` is the separate UDP/QUIC explicit HTTP/3 route.
 -/
 import Http.Client.Config
+import Http.H2.Connection
 import Http.Wire.Types
 import Http.Protocol
 import LeanIn.Net.Resolver
@@ -38,6 +39,14 @@ structure ConnectionConfig where
   recvChunkSize : UInt64 := 65536
   /-- The total connect budget. -/
   connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
+  /-- HTTP/2 receive-window scaling and credit batching. Accepted forms:
+  `initialStreamWindowSize` in `1..2147483647`, `connectionReceiveWindow` in
+  `65535..2147483647` (it cannot shrink below the protocol initial connection window), and
+  `windowUpdateThreshold` in `0..2147483647`; an invalid value is refused typed
+  `Error.invalidH2ReceiveWindow` before any socket work. Applies only when an HTTP/2 route or
+  session is selected; HTTP/1.1 routes ignore it. The default keeps the 65,535-octet windows and
+  immediate credit return. -/
+  h2ReceiveWindow : Http.H2.ReceiveWindowSettings := {}
   /-- The host resolver. Function-valued, so excluded from `PoolKey`. -/
   resolver : LeanIn.Net.Resolver := LeanIn.Net.Resolver.default
 
@@ -57,6 +66,9 @@ structure PoolKey where
   recvChunkSize : UInt64
   /-- Connect budget in whole milliseconds. -/
   connectTimeoutMs : Nat
+  /-- HTTP/2 receive-window configuration, matching the connection configuration's
+  `h2ReceiveWindow`. -/
+  h2ReceiveWindow : Http.H2.ReceiveWindowSettings := {}
 deriving Repr, BEq, DecidableEq
 
 /-- The connection configuration's compatibility key for `origin`. Two configurations that differ
@@ -69,7 +81,8 @@ def ConnectionConfig.poolKey (config : ConnectionConfig) (origin : Http.Client.O
     tls := config.tls
     limits := config.limits
     recvChunkSize := config.recvChunkSize
-    connectTimeoutMs := if millis ≤ 0 then 0 else millis.toNat }
+    connectTimeoutMs := if millis ≤ 0 then 0 else millis.toNat
+    h2ReceiveWindow := config.h2ReceiveWindow }
 
 namespace Internal
 

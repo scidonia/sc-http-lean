@@ -21,7 +21,8 @@
   trailers and an empty body (cached on repeated `await`). Crossing `maxBodyBytes` returns a
   sticky `.refusal (.bodyTooLarge limit)` and resets only that stream with `RST_STREAM`
   CANCEL, so the connection and siblings stay usable. Unread non-retaining DATA on one stream
-  is bounded by the stream receive window (65,535 octets by default) and non-retaining DATA
+  is bounded by the stream receive window (65,535 octets by default, or the connection's
+  configured HTTP/2 receive window) and non-retaining DATA
   frames are exempt from the 1,024-frame response budget (header blocks keep that bound).
   With `coalesceChunkSize := some n` (`n > 0`), HTTP/2 `.streaming` coalesces already-queued
   consecutive DATA events up to `n` application payload octets at pop time, without waiting for

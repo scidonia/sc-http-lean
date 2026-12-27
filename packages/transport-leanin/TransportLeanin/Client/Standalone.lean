@@ -28,6 +28,7 @@
   and await-only, duplex, subscription and streaming HTTP/2 streams.
 -/
 import Http.Client.Config
+import Http.H2.Connection
 import Http.Client.Profile
 import Http.Client.Signer
 import Http.Session
@@ -68,6 +69,10 @@ structure Config where
   recvChunkSize : UInt64 := 65536
   /-- The total connect budget. -/
   connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
+  /-- HTTP/2 receive-window scaling and credit batching; ignored by HTTP/1.1 routes and
+  validated when an HTTP/2 route is selected. The default keeps the 65,535-octet windows and
+  immediate credit return. -/
+  h2ReceiveWindow : Http.H2.ReceiveWindowSettings := {}
   /-- The host resolver for the pinned carrier. -/
   resolver : LeanIn.Net.Resolver := LeanIn.Net.Resolver.default
   /-- The most HTTP/1.1 connections this standalone lazily grows to on its owner lane. -/
@@ -94,6 +99,7 @@ private def standaloneEndpoint (config : TransportLeanin.Client.Standalone.Confi
       limits := config.limits
       recvChunkSize := config.recvChunkSize
       connectTimeout := config.connectTimeout
+      h2ReceiveWindow := config.h2ReceiveWindow
       resolver := config.resolver }
     maxConnections := config.maxConnections
     pendingLimit := config.pendingLimit

@@ -111,6 +111,12 @@ def exchangeConfigFor (endpoint : EndpointConfig) (alpn : Array String) :
     tlsAlpn := alpn
     protocol := endpoint.connection.protocol }
 
+/-- Validate the endpoint's HTTP/2 receive-window configuration for an H2-capable plan. -/
+private def validateH2ReceiveWindow (endpoint : EndpointConfig) : Except Error Unit :=
+  match endpoint.connection.h2ReceiveWindow.validate with
+  | .ok () => .ok ()
+  | .error detail => .error (.invalidH2ReceiveWindow detail)
+
 /-- Whether the endpoint's TLS server-name override is acceptable for its security: an `https`
 origin with a configured override requires `Http.Client.TlsConfig.validServerName`; `http` origins
 and `none` pass. -/
@@ -166,44 +172,55 @@ def Backend.create {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : Owne
                   match TransportLeanin.Negotiation.planHttp1 base probe with
                   | .error refusal => pure (.error (.protocolRefused refusal))
                   | .ok h1Plan =>
-                      let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({} : AdaptiveState))
-                      pure (.ok (.adaptive {
-                        binding := binding
-                        endpoint := endpoint
-                        controls := controls
-                        plan := plan
-                        h1Plan := h1Plan
-                        push := LeanIn.Runtime.sharedPush e
-                        state := state }))
+                      match validateH2ReceiveWindow endpoint with
+                      | .error error => pure (.error error)
+                      | .ok () =>
+                          let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({} : AdaptiveState))
+                          pure (.ok (.adaptive {
+                            binding := binding
+                            endpoint := endpoint
+                            controls := controls
+                            plan := plan
+                            h1Plan := h1Plan
+                            push := LeanIn.Runtime.sharedPush e
+                            state := state }))
               | none =>
                   if endpoint.connection.recvChunkSize == 0 then
                     pure (.error (.transport (.invalidRecvChunkSize)))
                   else
-                    let caFile := endpoint.connection.tls.verification.caFile
-                    let clientCertFile :=
-                      endpoint.connection.tls.clientIdentity.map fun id => id.certFile
-                    let clientKeyFile :=
-                      endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
-                    let tlsServerName := endpoint.connection.tls.serverName
-                    let conn ← LeanIn.Task.Async.ofIO
-                      (H2Connection.create e binding.worker
-                        endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
-                        endpoint.connection.connectTimeout endpoint.pendingLimit
-                        endpoint.drainDeadlineMs endpoint.maxBodyBytes controls
-                        (some plan.alpn) caFile clientCertFile clientKeyFile
-                        endpoint.connection.recvChunkSize.toNat true tlsServerName)
-                    match ← startEntry e (H2Connection.actorLoop e conn) with
-                    | .error err => pure (.error err)
-                    | .ok entry => pure (.ok (.h2 conn entry))
+                    match validateH2ReceiveWindow endpoint with
+                    | .error error => pure (.error error)
+                    | .ok () =>
+                        let caFile := endpoint.connection.tls.verification.caFile
+                        let clientCertFile :=
+                          endpoint.connection.tls.clientIdentity.map fun id => id.certFile
+                        let clientKeyFile :=
+                          endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
+                        let tlsServerName := endpoint.connection.tls.serverName
+                        let conn ← LeanIn.Task.Async.ofIO
+                          (H2Connection.create e binding.worker
+                            endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+                            endpoint.connection.connectTimeout endpoint.pendingLimit
+                            endpoint.drainDeadlineMs endpoint.maxBodyBytes controls
+                            (some plan.alpn) caFile clientCertFile clientKeyFile
+                            endpoint.connection.recvChunkSize.toNat true tlsServerName
+                            endpoint.connection.h2ReceiveWindow)
+                        match ← startEntry e (H2Connection.actorLoop e conn) with
+                        | .error err => pure (.error err)
+                        | .ok entry => pure (.ok (.h2 conn entry))
             else
-              let conn ← LeanIn.Task.Async.ofIO
-                (H2Connection.create e binding.worker
-                  endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
-                  endpoint.connection.connectTimeout endpoint.pendingLimit
-                  endpoint.drainDeadlineMs endpoint.maxBodyBytes controls)
-              match ← startEntry e (H2Connection.actorLoop e conn) with
-              | .error err => pure (.error err)
-              | .ok entry => pure (.ok (.h2 conn entry))
+              match validateH2ReceiveWindow endpoint with
+              | .error error => pure (.error error)
+              | .ok () =>
+                  let conn ← LeanIn.Task.Async.ofIO
+                    (H2Connection.create e binding.worker
+                      endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+                      endpoint.connection.connectTimeout endpoint.pendingLimit
+                      endpoint.drainDeadlineMs endpoint.maxBodyBytes controls
+                      (receiveWindow := endpoint.connection.h2ReceiveWindow))
+                  match ← startEntry e (H2Connection.actorLoop e conn) with
+                  | .error err => pure (.error err)
+                  | .ok entry => pure (.ok (.h2 conn entry))
         | .http1 =>
             poolBackend e binding endpoint controls plan probe
         | .http3 => pure (.error (.protocolRefused (.reserved .http3)))
@@ -244,7 +261,8 @@ private def negotiateAdaptiveOnOwner (adaptive : AdaptiveBackend) :
                   adaptive.endpoint.connection.tls.verification.caFile
                   (adaptive.endpoint.connection.tls.clientIdentity.map fun id => id.certFile)
                   (adaptive.endpoint.connection.tls.clientIdentity.map fun id => id.keyFile)
-                  seed adaptive.endpoint.connection.tls.serverName)
+                  seed adaptive.endpoint.connection.tls.serverName
+                  adaptive.endpoint.connection.h2ReceiveWindow)
               match ← startEntry e (H2Connection.actorLoop e conn) with
               | .error err =>
                   let _ ← LeanIn.Net.Tcp.PinnedClient.close seed.client

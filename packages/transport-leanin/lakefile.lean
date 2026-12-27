@@ -379,6 +379,17 @@ lean_exe «transport-leanin-client-h2-coalesce-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The pinned HTTP/2 client receive-window behavior contract: public `TransportLeanin.Client`
+configuration, validation and pool-key participation, the configured connection preface
+(`INITIAL_WINDOW_SIZE` and stream-0 `WINDOW_UPDATE`), batched credit return, and many-stream
+flow-control progress against the check-owned loopback peer on `127.0.0.1`. Its root module
+arrives with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-receive-window-contract» where
+  root := `ClientH2ReceiveWindowContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The pinned TLS server-name override behavior contract for the direct `https` routes: a
 runtime-generated CA and DNS-name leaf over a loopback TLS peer, a recording resolver that serves
 only `127.0.0.1`, and the public `openStream`, `openExchange`, `connect`, `Negotiation`, mTLS, and

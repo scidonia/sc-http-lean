@@ -32,26 +32,31 @@
   windows. Buffered body bytes beyond available credit stay in the stream entry and are emitted at
   the first later event that grants credit.
 
-  On receive, the connection and stream receive windows start at 65,535 octets. Each DATA frame
-  charges its full wire payload length against both windows before padding is stripped. A DATA
-  frame exceeding either receive window is a connection-level `ProtocolError.flowControl`
-  refusal. DATA on a retired stream spends and immediately returns connection credit only.
+  On receive, the connection and stream receive windows start at 65,535 octets by default, or at
+  the configured `ReceiveWindowSettings` windows from `initialStateWith`. Each DATA frame charges
+  its full wire payload length against both windows before padding is stripped. A DATA frame
+  exceeding either peer-visible receive window is a connection-level
+  `ProtocolError.flowControl` refusal. DATA on a retired stream charges and returns connection
+  credit only. `State.connectionReceiveWindow` and `StreamReading.receiveWindow` are the
+  peer-visible remaining receive credit; `State.pendingConnectionCredit` and
+  `StreamReading.pendingReceiveCredit` are debit already consumed and eligible to return. A
+  pending batch flushes when it is positive and the batching threshold is 0, the pending amount
+  reaches the threshold, or the remaining visible window is at most the threshold.
 
   A submission chooses one of two response modes. A retaining submission (`.submit`) accumulates
   each DATA frame's application payload into the stream's body until `END_STREAM` and returns both
-  the stream and connection credit immediately with one stream `WINDOW_UPDATE` and one connection
-  `WINDOW_UPDATE`; its terminal result carries the concatenated body and trailers. A
-  non-retaining submission (`.submitNonRetaining`) stores no response body: a nonempty application
-  payload is emitted as `Observation.responseData` with `credit` equal to the frame's wire payload
-  length (padding included) for the caller to acknowledge, while an empty or padding-only payload
-  emits no observation and returns the stream credit in the same step. In both modes the
-  connection receive window is restored in the same step with one connection `WINDOW_UPDATE`, so a
-  stalled stream never holds the shared connection credit. In non-retaining mode the stream receive
-  window stays debited until `.ackResponseData` returns the withheld credit with one stream
-  `WINDOW_UPDATE`; an acknowledgement for an absent or retired stream writes no frame and changes
-  no state. Trailing HEADERS retire a non-retaining stream with an empty body and its parsed
-  trailers. A cancel, deadline, peer `RST_STREAM`, GOAWAY or `failAll` discards the stream's
-  withheld credit with the stream; connection credit was already restored.
+  the stream and connection credit by the flush rule (immediately with one stream
+  `WINDOW_UPDATE` and one connection `WINDOW_UPDATE` at threshold 0); its terminal result carries
+  the concatenated body and trailers. A non-retaining submission (`.submitNonRetaining`) stores no
+  response body: a nonempty application payload is emitted as `Observation.responseData` with
+  `credit` equal to the frame's wire payload length (padding included) for the caller to
+  acknowledge, while an empty or padding-only payload emits no observation and returns the stream
+  credit immediately. In non-retaining mode the stream receive window stays debited until
+  `.ackResponseData` returns the withheld credit by the flush rule; an acknowledgement for an
+  absent or retired stream writes no frame and changes no state. Trailing HEADERS retire a
+  non-retaining stream with an empty body and its parsed trailers. A cancel, deadline, peer
+  `RST_STREAM`, GOAWAY or `failAll` discards the stream's withheld credit with the stream;
+  connection pending credit is retained until its flush rule or cleared by `failAll`.
 
   The per-response frame budget (`maxFramesPerStreamResponse`) bounds a retaining response's
   frames, DATA included. In non-retaining mode DATA frames are exempt from that budget, because a
@@ -225,12 +230,14 @@ private structure StreamReading where
   `INITIAL_WINDOW_SIZE` can make it negative, and the sender then waits for enough
   `WINDOW_UPDATE` credit to bring it back above zero. -/
   sendWindow : Int := 0
-  /-- This stream's remaining receive credit for response DATA. It starts at the protocol
-  default, because this client advertises no `INITIAL_WINDOW_SIZE`. A retaining stream restores
-  it in the same step that consumes each DATA frame's wire payload; a non-retaining stream debits
-  it for each DATA frame and restores it only when `.ackResponseData` acknowledges the withheld
-  octets (immediately for an empty or padding-only payload). -/
+  /-- This stream's peer-visible remaining receive credit for response DATA, seeded from the
+  configured `clientInitialWindowSize` when the stream is admitted. A retaining stream returns
+  consumed credit by the flush rule; a non-retaining stream debits it for each DATA frame and
+  restores it only when `.ackResponseData` acknowledges the withheld octets (immediately for an
+  empty or padding-only payload). -/
   receiveWindow : Nat := defaultInitialWindowSize
+  /-- Stream receive credit already debited and eligible to return, awaiting the flush rule. -/
+  pendingReceiveCredit : Nat := 0
   /-- Whether this stream's response body is accumulated. `true` (`.submit`) keeps the retained
   body; `false` (`.submitNonRetaining`) stores no body and gates stream credit on acknowledgement.
   -/
@@ -285,16 +292,22 @@ structure State where
   /-- The peer's `MAX_CONCURRENT_STREAMS`, or `none` when it has named no limit. A later
   SETTINGS that names the parameter replaces it; one that omits it leaves it in force. -/
   private serverMaxConcurrentStreams : Option Nat := none
+  /-- The initial stream receive window each admitted stream starts with. -/
+  private clientInitialWindowSize : Nat := defaultInitialWindowSize
+  /-- The configured credit-batching threshold: 0 returns credit immediately. -/
+  private windowUpdateThreshold : Nat := 0
   /-- Requests whose identifiers are allocated but whose HEADERS wait for the peer's
   concurrent-stream capacity, in submission order. -/
   private queued : Array PendingSubmit := #[]
   /-- The connection-wide remaining send credit for request DATA. It starts at the protocol
   default and only `WINDOW_UPDATE` frames on stream 0 change it. -/
   private connectionSendWindow : Int := Int.ofNat defaultInitialWindowSize
-  /-- The connection-wide remaining receive credit for response DATA across every stream. It
-  starts at the protocol default and is restored as the core consumes each DATA frame's wire
-  payload. -/
+  /-- The connection-wide peer-visible remaining receive credit for response DATA across every
+  stream. It starts at the configured connection receive window and is restored by the flush
+  rule as the core consumes each DATA frame's wire payload. -/
   private connectionReceiveWindow : Nat := defaultInitialWindowSize
+  /-- Connection receive credit already debited and eligible to return, awaiting the flush rule. -/
+  private pendingConnectionCredit : Nat := 0
   /-- The one HPACK dynamic table the core threads across every header block. -/
   private table : Codec.Hpack.DynamicTable := .empty
   /-- An open fragmented header block: its stream, whether it ends the stream, and its fragments. -/
@@ -310,12 +323,21 @@ structure State where
   /-- Whether the connection has ended. A closed connection submits nothing. -/
   private closed : Bool := false
 
-/-- The initial pure state after the server's initial SETTINGS: the peer's advertised frame-size,
-initial-window and concurrent-stream limits, with every other count at its protocol default. -/
-def initialState (server : ServerSettings) : State :=
+/-- The initial pure state after the server's initial SETTINGS with the client's receive-window
+configuration: the peer's advertised frame-size, initial-window and concurrent-stream limits, the
+configured stream and connection receive windows and batching threshold. -/
+def initialStateWith (receive : ReceiveWindowSettings) (server : ServerSettings) : State :=
   { serverMaxFrameSize := server.maxFrameSize
     serverInitialWindowSize := server.initialWindowSize
-    serverMaxConcurrentStreams := server.maxConcurrentStreams }
+    serverMaxConcurrentStreams := server.maxConcurrentStreams
+    clientInitialWindowSize := receive.initialStreamWindowSize
+    connectionReceiveWindow := receive.connectionReceiveWindow
+    windowUpdateThreshold := receive.windowUpdateThreshold }
+
+/-- The initial pure state after the server's initial SETTINGS with the default receive-window
+configuration: the peer's advertised limits with every other count at its protocol default. -/
+def initialState (server : ServerSettings) : State :=
+  initialStateWith defaultReceiveWindowSettings server
 
 /-- Whether the connection has ended. -/
 def State.isClosed (state : State) : Bool :=
@@ -406,6 +428,7 @@ def failAll (state : State) (error : StreamError) :
         streams := Std.TreeMap.empty
         queued := #[]
         pending := none
+        pendingConnectionCredit := 0
         retiredHeaderFrames := 0 }
   (failed, active ++ waiting)
 
@@ -467,13 +490,37 @@ private def windowUpdateFrame (streamId : UInt32) (increment : Nat) : Codec.Fram
       #[(increment >>> 24).toUInt8, (increment >>> 16).toUInt8,
         (increment >>> 8).toUInt8, increment.toUInt8] }
 
+/-- Whether pending credit with peer-visible remaining window `window` and batching threshold
+`threshold` returns now: threshold 0 returns immediately, pending at least the threshold returns,
+and a remaining window at most the threshold returns so the peer never stalls while credit is
+pending. -/
+private def shouldFlush (window pending threshold : Nat) : Bool :=
+  pending > 0 && (threshold == 0 || pending >= threshold || window <= threshold)
+
+/-- One window's flush decision: the next visible window, remaining pending credit and the
+increment to advertise when a `WINDOW_UPDATE` is emitted. -/
+private structure FlushWindow where
+  window : Nat
+  pending : Nat
+  increment : Option Nat
+
+/-- Apply the flush rule to one window's visible credit and pending credit. -/
+private def flushWindow (window pending threshold : Nat) : FlushWindow :=
+  if shouldFlush window pending threshold then
+    { window := window + pending, pending := 0, increment := some pending }
+  else
+    { window, pending, increment := none }
+
 /-- The stream and connection WINDOW_UPDATE frames that return the credit one consumed DATA
-frame charged. A zero-length frame charges nothing, and a zero increment is a protocol error, so
-no update is emitted for it. -/
-private def receiveWindowUpdates (streamId : UInt32) (increment : Nat) :
+frame charged, in stream-then-connection order. A zero increment is a protocol error, so no
+update is emitted for it. -/
+private def receiveWindowUpdates (streamId : UInt32) (streamIncrement connIncrement : Nat) :
     Array Codec.Frame :=
-  if increment == 0 then #[]
-  else #[windowUpdateFrame streamId increment, windowUpdateFrame 0 increment]
+  let streamFrames :=
+    if streamIncrement == 0 then #[] else #[windowUpdateFrame streamId streamIncrement]
+  let connectionFrames :=
+    if connIncrement == 0 then #[] else #[windowUpdateFrame 0 connIncrement]
+  streamFrames ++ connectionFrames
 
 /-- Decode one complete header block as the head or the trailers of active stream `id`, updating
 the one connection-level dynamic table. A malformed block, an illegal pseudo-header field, or a
@@ -739,18 +786,22 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
       if retiredStream state frame.streamId then
         -- A DATA frame the peer sent before it observed the stream's end. The stream already has
         -- its outcome, but the frame still spent connection receive credit the peer is waiting
-        -- on; the core consumes it and returns that credit with a connection WINDOW_UPDATE,
+        -- on; the core charges the frame and flushes that credit by the connection flush rule,
         -- so a late frame cannot strand the connection window.
         if wire > state.connectionReceiveWindow then
           throw (.protocol (.flowControl
             "a DATA frame exceeded the connection receive window"))
         else
+          let flush := flushWindow (state.connectionReceiveWindow - wire)
+            (state.pendingConnectionCredit + wire) state.windowUpdateThreshold
           let state :=
             { state with
-                connectionReceiveWindow :=
-                  (state.connectionReceiveWindow - wire) + wire }
+                connectionReceiveWindow := flush.window
+                pendingConnectionCredit := flush.pending }
           let outbound :=
-            if wire == 0 then #[] else #[windowUpdateFrame 0 wire]
+            match flush.increment with
+            | some increment => #[windowUpdateFrame 0 increment]
+            | none => #[]
           pure { state, outbound }
       else
         throw (.protocol (.unexpectedFrame .data frame.streamId))
@@ -775,19 +826,24 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
               "a DATA frame exceeded the stream receive window"))
           else if reading.retainResponseBody then
             -- The core consumes this frame's application octets into the stream's buffered
-            -- body in this same step, so the receive credit the frame charged is returned at
-            -- once by the WINDOW_UPDATE frames emitted below.
-            let connectionWindow :=
-              (state.connectionReceiveWindow - wire) + wire
-            let streamWindow := (reading.receiveWindow - wire) + wire
+            -- body in this same step, so the receive credit the frame charged becomes pending
+            -- and is returned by the flush rule in stream-then-connection order.
+            let streamFlush := flushWindow (reading.receiveWindow - wire)
+              (reading.pendingReceiveCredit + wire) state.windowUpdateThreshold
+            let connectionFlush := flushWindow (state.connectionReceiveWindow - wire)
+              (state.pendingConnectionCredit + wire) state.windowUpdateThreshold
             let reading :=
               { reading with
                   body := reading.body.push bytes
                   frames := reading.frames + 1
-                  receiveWindow := streamWindow }
+                  receiveWindow := streamFlush.window
+                  pendingReceiveCredit := streamFlush.pending }
             let state :=
-              { state with connectionReceiveWindow := connectionWindow }
-            let outbound := receiveWindowUpdates frame.streamId wire
+              { state with
+                  connectionReceiveWindow := connectionFlush.window
+                  pendingConnectionCredit := connectionFlush.pending }
+            let outbound := receiveWindowUpdates frame.streamId
+              (streamFlush.increment.getD 0) (connectionFlush.increment.getD 0)
             if Codec.Flags.has frame.flags Codec.Flags.endStream then
               let (state, retired) := retire state frame.streamId reading
               pure { state, outbound, retired }
@@ -796,21 +852,40 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
                                   streams := updateReading state.streams frame.streamId
                                     (fun _ => reading) }, outbound }
           else
-            -- Non-retaining: the connection window is restored in this same step so a stalled
-            -- stream keeps no shared credit, while the stream window is withheld until an
+            -- Non-retaining: connection credit becomes pending and is returned by the
+            -- connection flush rule, while the stream window is withheld until an
             -- acknowledgement. No payload is stored in `reading.body`.
-            let connectionWindow :=
-              (state.connectionReceiveWindow - wire) + wire
+            let connectionFlush := flushWindow (state.connectionReceiveWindow - wire)
+              (state.pendingConnectionCredit + wire) state.windowUpdateThreshold
             let state :=
-              { state with connectionReceiveWindow := connectionWindow }
+              { state with
+                  connectionReceiveWindow := connectionFlush.window
+                  pendingConnectionCredit := connectionFlush.pending }
+            let connectionOutbound :=
+              match connectionFlush.increment with
+              | some increment => #[windowUpdateFrame 0 increment]
+              | none => #[]
             if bytes.isEmpty then
               -- An empty or padding-only DATA frame carries no application payload for a
-              -- consumer to acknowledge; restore its stream credit immediately.
-              let outbound :=
+              -- consumer to acknowledge; restore its stream credit immediately regardless of
+              -- the batch threshold so the stream cannot stall.
+              let streamFlush := flushWindow (reading.receiveWindow - wire)
+                (reading.pendingReceiveCredit + wire) 1
+              let streamOutbound :=
                 if wire == 0 then #[]
-                else #[windowUpdateFrame frame.streamId wire, windowUpdateFrame 0 wire]
+                else
+                  match streamFlush.increment with
+                  | some increment => #[windowUpdateFrame frame.streamId increment]
+                  | none => #[]
+              let outbound := streamOutbound ++ connectionOutbound
               let reading :=
-                { reading with receiveWindow := (reading.receiveWindow - wire) + wire }
+                { reading with
+                    receiveWindow :=
+                      if wire == 0 then reading.receiveWindow - wire
+                      else streamFlush.window
+                    pendingReceiveCredit :=
+                      if wire == 0 then reading.pendingReceiveCredit
+                      else streamFlush.pending }
               if Codec.Flags.has frame.flags Codec.Flags.endStream then
                 let (state, retired) := retire state frame.streamId reading
                 pure { state, outbound, retired }
@@ -821,18 +896,16 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
             else
               let reading :=
                 { reading with receiveWindow := reading.receiveWindow - wire }
-              let outbound :=
-                if wire == 0 then #[] else #[windowUpdateFrame 0 wire]
               let observed :=
                 #[Observation.responseData frame.streamId bytes wire]
               if Codec.Flags.has frame.flags Codec.Flags.endStream then
                 let (state, retired) := retire state frame.streamId reading
-                pure { state, outbound, retired, observed }
+                pure { state, outbound := connectionOutbound, retired, observed }
               else
                 pure { state := { state with
                                     streams := updateReading state.streams frame.streamId
                                       (fun _ => reading) },
-                       outbound := outbound,
+                       outbound := connectionOutbound,
                        observed := observed }
   | .windowUpdate =>
     if frame.payload.size != 4 then
@@ -916,6 +989,7 @@ private def admitQueuedAux (state : State) (fuel : Nat)
             payload := pending.block }
         let stream : StreamReading :=
           { sendWindow := Int.ofNat state.serverInitialWindowSize
+            receiveWindow := state.clientInitialWindowSize
             retainResponseBody := pending.retainResponseBody
             upload := pending.upload }
         let next : State :=
@@ -1188,10 +1262,11 @@ private def handleBodyEnd (state : State) (id : UInt32) :
           pure (final, drainActions)
 
 /-- Return `octets` of stream receive credit withheld for `streamId`. An active stream with a
-positive acknowledgement restores its receive window and emits one stream `WINDOW_UPDATE` for the
-exact octets; a zero acknowledgement or a retired, queued or absent stream leaves the state
-unchanged and writes no frame. An acknowledgement that would take the stream's receive window
-past the 31-bit flow-control maximum ends only that stream with a flow-control error, emits its
+positive acknowledgement adds the octets to its pending receive credit and flushes it by the
+stream's flush rule, emitting one stream `WINDOW_UPDATE` for the flushed amount; a zero
+acknowledgement or a retired, queued or absent stream leaves the state unchanged and writes no
+frame. An acknowledgement that would take the stream's receive window plus pending credit past
+the 31-bit flow-control maximum ends only that stream with a flow-control error, emits its
 `RST_STREAM`, publishes the error, and admits queued submissions the removal frees capacity for.
 -/
 private def handleAckResponseData (state : State) (id : UInt32) (octets : Nat) :
@@ -1202,7 +1277,8 @@ private def handleAckResponseData (state : State) (id : UInt32) (octets : Nat) :
     match findReading? state.streams id with
     | none => pure (state, #[])
     | some reading =>
-      if octets > maxFlowWindow.toNat - reading.receiveWindow then
+      if octets > maxFlowWindow.toNat - (reading.receiveWindow + reading.pendingReceiveCredit)
+      then
         let frame : Codec.Frame := ⟨.rstStream, Codec.Flags.none, id, resetPayload 3⟩
         let state := { state with streams := removeReading state.streams id }
         let (admitted, admitActions, newlyAdmitted) := admitQueuedPure state
@@ -1214,10 +1290,19 @@ private def handleAckResponseData (state : State) (id : UInt32) (octets : Nat) :
           #[Action.writeFrame frame, Action.publish id (.error error)] ++ admitActions
             ++ drainActions)
       else
-        let reading := { reading with receiveWindow := reading.receiveWindow + octets }
+        let flush := flushWindow reading.receiveWindow
+          (reading.pendingReceiveCredit + octets) state.windowUpdateThreshold
+        let reading :=
+          { reading with
+              receiveWindow := flush.window
+              pendingReceiveCredit := flush.pending }
         let state :=
           { state with streams := updateReading state.streams id (fun _ => reading) }
-        pure (state, #[Action.writeFrame (windowUpdateFrame id octets)])
+        let actions :=
+          match flush.increment with
+          | some increment => #[Action.writeFrame (windowUpdateFrame id increment)]
+          | none => #[]
+        pure (state, actions)
 
 /-- One deterministic step: same state and event give the same next state, ordered actions and
 observations. The observations carry the final response head at the transition that first records

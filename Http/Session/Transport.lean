@@ -253,7 +253,8 @@ structure StreamOptions where
   octets as delivered, padding excluded) and return a sticky `.refusal (.bodyTooLarge limit)`
   past it; HTTP/1.1 closes its carrier, while HTTP/2 resets only that stream with `RST_STREAM`
   CANCEL and keeps the connection reusable. On HTTP/2, unconsumed non-retaining data on one
-  stream is bounded by that stream's receive window (65,535 octets by default) while connection
+  stream is bounded by that stream's receive window (65,535 octets by default, or the
+  connection's configured HTTP/2 receive window) while connection
   credit is restored so sibling streams proceed, and non-retaining DATA frames are not counted
   against the 1,024-frame response budget (header blocks keep that bound); HTTP/2 suspends
   stream credit until each piece is consumed. Non-`.streaming` kinds with `retainBody := false`
@@ -266,7 +267,8 @@ structure StreamOptions where
   octets at pop time, without waiting for more network data and with no stall on a lone or
   partial queued piece. A coalesced non-retaining event carries the summed wire credit of its
   source events, so one acknowledgement restores the summed stream credit; unconsumed data
-  stays bounded by the stream's receive window (65,535 octets by default). Ignored by HTTP/1.1,
+  stays bounded by the stream's receive window (65,535 octets by default, or the connection's
+  configured HTTP/2 receive window). Ignored by HTTP/1.1,
   non-`.streaming` kinds and generic `Http.Session` transports. -/
   coalesceChunkSize : Option Nat := none
 deriving Repr, BEq, DecidableEq

@@ -47,6 +47,9 @@ inductive Error where
   with the peer-protocol refusal (`ProtocolError.tooManyFrames limit`) rather than a transport
   loss. This refusal is connection-level, not a per-stream application failure. -/
   | h2ResponseFrameBudgetExceeded (limit : Nat)
+  /-- The configured HTTP/2 receive-window settings were refused before any socket work; the
+  detail names the invalid field, its accepted interval and the observed value. -/
+  | invalidH2ReceiveWindow (detail : String)
   /-- The adapter's typed transport failure. -/
   | transport (error : TransportLeanin.Error)
   /-- The request signer refused before any request byte was written. -/
@@ -72,6 +75,8 @@ def Error.toString : Error → String
       s!"the peer reported GOAWAY leaving stream {lastStreamId} unprocessed"
   | .h2ResponseFrameBudgetExceeded limit =>
       s!"HTTP/2 response frame budget exceeded: {limit} frames"
+  | .invalidH2ReceiveWindow detail =>
+      s!"invalid HTTP/2 receive window settings: {detail}"
   | .transport error => error.toString
   | .signer error => s!"signer refused: {Http.Client.SignerFailure.describe error}"
 

@@ -36,8 +36,9 @@
   credit internally; popping that event for `nextEvent` or draining it for `await` sends one
   `.ackResponseData` command to the lane, so stream credit returns exactly once per consumed piece.
   Unconsumed response data on one non-retaining stream is bounded by that stream's receive window
-  (65,535 octets by default, a peer-compliant sender stops at zero), while the shared connection
-  credit is already restored so siblings and short calls on the connection proceed. DATA frames of
+  (65,535 octets by default, or the connection's configured HTTP/2 receive window, and a
+  peer-compliant sender stops at zero), while the shared connection credit is already restored
+  so siblings and short calls on the connection proceed. DATA frames of
   a non-retaining response are not counted against the 1,024-frame response budget; HEADERS,
   TRAILERS and CONTINUATION frames keep that header-block bound. Non-retaining `await` drains any
   unread events without retaining their bytes, acknowledges their data pieces, counts the
@@ -61,7 +62,8 @@
   octets once against `maxBodyBytes`. Empty or padding-only DATA never enters the queue and does
   not break a consecutive data sequence. Coalescing adds no persistent buffer, task or wire
   frame; unconsumed non-retaining data remains bounded by the stream receive window (65,535
-  octets by default). `none` and `some 0` keep per-piece delivery unchanged, and non-`.streaming`
+  octets by default, or the connection's configured HTTP/2 receive window). `none` and `some 0`
+  keep per-piece delivery unchanged, and non-`.streaming`
   handles ignore the option.
 
   GOAWAY is intercepted before the pure step (which refuses it as a connection error). The peer's
@@ -573,6 +575,7 @@ private structure H2Shared where
   drainDeadlineMs : Nat
   maxBodyBytes : Nat
   controls : IO TransportLeanin.Controls
+  receiveWindow : Http.H2.ReceiveWindowSettings := {}
   tlsSetup? : Option TlsSetup
   tlsCell : IO.Ref (Option TlsLane)
 
@@ -2362,16 +2365,30 @@ private def waitLane (shared : H2Shared) (ctrl : TransportLeanin.Controls)
 
 private def sendPreface (pc : Carrier) (shared : H2Shared) :
     Pinned (Except Error Unit) := do
-  match Http.H2.Codec.Settings.frame Http.H2.clientSettings with
-  | .error error =>
-      pure (.error (.connectionLost s!"the client SETTINGS are malformed: {reprStr error}"))
-  | .ok settingsFrame =>
-      match Http.H2.Codec.encode settingsFrame Http.H2.Codec.defaultMaxFrameSize with
-      | .error error =>
-          pure (.error (.connectionLost
-            s!"the client SETTINGS could not be encoded: {reprStr error}"))
-      | .ok settingsBytes =>
-          carrierSend pc shared (Http.H2.connectionPreface ++ settingsBytes)
+  match shared.receiveWindow.validate with
+  | .error detail =>
+      pure (.error (.connectionLost
+        s!"invalid HTTP/2 receive window settings: {detail}"))
+  | .ok () =>
+    match Http.H2.Codec.Settings.frame (Http.H2.clientSettingsFor shared.receiveWindow) with
+    | .error error =>
+        pure (.error (.connectionLost s!"the client SETTINGS are malformed: {reprStr error}"))
+    | .ok settingsFrame =>
+        match Http.H2.Codec.encode settingsFrame Http.H2.Codec.defaultMaxFrameSize with
+        | .error error =>
+            pure (.error (.connectionLost
+              s!"the client SETTINGS could not be encoded: {reprStr error}"))
+        | .ok settingsBytes =>
+          match Http.H2.initialConnectionWindowUpdate? shared.receiveWindow with
+          | none => carrierSend pc shared (Http.H2.connectionPreface ++ settingsBytes)
+          | some frame =>
+              match Http.H2.Codec.encode frame Http.H2.Codec.defaultMaxFrameSize with
+              | .error error =>
+                  pure (.error (.connectionLost
+                    s!"the connection WINDOW_UPDATE could not be encoded: {reprStr error}"))
+              | .ok updateBytes =>
+                  carrierSend pc shared
+                    (Http.H2.connectionPreface ++ settingsBytes ++ updateBytes)
 
 private partial def readServerSettings (pc : Carrier)
     (shared : H2Shared) (ctrl : TransportLeanin.Controls) (buffer : ByteArray) :
@@ -2684,7 +2701,7 @@ private def episodeAfterTls (pc : Carrier) (shared : H2Shared)
           let st ← get
           set { st with episodeEstablished := true, episodeError? := none }
       let laneRef ← pinnedIO (IO.mkRef ({
-        core := Http.H2.Multiplexer.initialState settings
+        core := Http.H2.Multiplexer.initialStateWith shared.receiveWindow settings
         buffer := leftover } : LaneState))
       match ← laneLoop pc shared ctrl laneRef true with
       | .ok () =>
@@ -3080,7 +3097,8 @@ private def H2Connection.createImpl {cap : Nat} (e : LeanIn.Runtime.Executor cap
     (clientCertFile : Option String) (clientKeyFile : Option String)
     (recvChunkSize : Nat) (requireH2Alpn : Bool)
     (seed : Option TransportLeanin.Internal.AdaptiveTlsSeed := none)
-    (tlsServerName : Option String := none) : IO H2Connection := do
+    (tlsServerName : Option String := none)
+    (receiveWindow : Http.H2.ReceiveWindowSettings := {}) : IO H2Connection := do
   let state ← Std.Mutex.new ({ seed := seed } : SharedState)
   let tlsCell ← IO.mkRef (none : Option TlsLane)
   let tlsSetup? :=
@@ -3105,6 +3123,7 @@ private def H2Connection.createImpl {cap : Nat} (e : LeanIn.Runtime.Executor cap
     drainDeadlineMs := drainDeadlineMs
     maxBodyBytes := maxBodyBytes
     controls := controls
+    receiveWindow := receiveWindow
     tlsSetup? := tlsSetup?
     tlsCell := tlsCell } })
 
@@ -3122,10 +3141,11 @@ def H2Connection.create {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (caFile : Option String := none) (clientCertFile : Option String := none)
     (clientKeyFile : Option String := none) (recvChunkSize : Nat := 0)
     (requireH2Alpn : Bool := true)
-    (tlsServerName : Option String := none) : IO H2Connection :=
+    (tlsServerName : Option String := none)
+    (receiveWindow : Http.H2.ReceiveWindowSettings := {}) : IO H2Connection :=
   H2Connection.createImpl e worker host port resolver connectTimeout pendingLimit drainDeadlineMs
     maxBodyBytes controls tlsAlpn? caFile clientCertFile clientKeyFile recvChunkSize
-    requireH2Alpn (tlsServerName := tlsServerName)
+    requireH2Alpn (tlsServerName := tlsServerName) (receiveWindow := receiveWindow)
 
 /-- Construct the per-worker HTTP/2 connection actor from an already-verified TLS handshake seed:
 the first episode adopts the live pinned client and session without a second handshake, and later
@@ -3138,10 +3158,11 @@ def H2Connection.createAdopted {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (controls : IO TransportLeanin.Controls)
     (caFile : Option String) (clientCertFile : Option String) (clientKeyFile : Option String)
     (seed : TransportLeanin.Internal.AdaptiveTlsSeed)
-    (tlsServerName : Option String := none) : IO H2Connection :=
+    (tlsServerName : Option String := none)
+    (receiveWindow : Http.H2.ReceiveWindowSettings := {}) : IO H2Connection :=
   H2Connection.createImpl e worker host port resolver connectTimeout pendingLimit drainDeadlineMs
     maxBodyBytes controls (some #["h2"]) caFile clientCertFile clientKeyFile
-    seed.recvChunkSize true (some seed) tlsServerName
+    seed.recvChunkSize true (some seed) tlsServerName (receiveWindow := receiveWindow)
 
 /-- The manager actor body for one HTTP/2 connection. Runs on the owner worker's pinned lane and
 opens connection episodes lazily on demand. -/
