@@ -409,3 +409,13 @@ lean_exe «transport-leanin-tls-server-name-client-contract» where
   root := `TlsServerNameClientContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused async shared-Executor embedding behavior contract: loopback TLS peers with
+runtime-generated certificates on `127.0.0.1`, one shared multi-carrier executor, and the public
+`TransportLeanin.Client`/`Standalone`/`StreamHandle` placement and owner-lane helpers. Its root
+module arrives with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-async-embed-contract» where
+  root := `AsyncEmbedContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

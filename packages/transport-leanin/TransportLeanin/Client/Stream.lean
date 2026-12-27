@@ -77,6 +77,23 @@ open Http
 
 namespace Internal
 
+/-- Map a runtime placement refusal onto the client's existing typed error classes. -/
+def mapPlacementRefusal (worker : Nat) :
+    LeanIn.Runtime.WorkerPlacementRefusal → Error
+  | .invalidWorker =>
+      .busy s!"worker placement refused: worker {worker} is outside the executor's lane range"
+  | .foreignWorker => .wrongExecutor
+  | .stoppedLane => .closed
+
+/-- Place one `Async` action on `worker`'s lane of executor `e` and await it cooperatively.
+An out-of-range, foreign or stopped placement is returned as a typed `Error`. -/
+def placeOnWorker {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap)
+    (worker : Nat) (action : LeanIn.Task.Async α) :
+    LeanIn.Task.Async (Except Error α) := do
+  match ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.Spawn.spawnOn e worker action) with
+  | .error reason => pure (.error (mapPlacementRefusal worker reason))
+  | .ok task => pure (.ok (← LeanIn.Task.Async.await task))
+
 /-- Drain one HTTP/1.1 stream into a bounded accumulator on the owner lane. -/
 partial def drainStream
     (run : {β : Type} → LeanIn.Task.Async β → LeanIn.Task.Async β)
@@ -1095,6 +1112,85 @@ def deadline (handle : StreamHandle) :
       match impl.backend with
       | .raw backend => Internal.rawDeadline impl.binding backend
       | .policy pb => Internal.policyDeadline impl.binding pb
+
+/-- Report the stream identifier from the handle's owner lane, placing the operation there when
+called from another lane or executor. -/
+def streamIdOn? (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) (Option UInt32)) := do
+  let impl := Internal.handleImpl handle
+  let binding := impl.binding
+  match binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e binding.worker (StreamHandle.streamId? handle) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
+/-- Pull the next incremental stream event from the handle's owner lane, placing the operation
+there when called from another lane or executor. -/
+def nextOn? (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error)
+        (Option Http.Session.StreamEvent)) := do
+  let impl := Internal.handleImpl handle
+  let binding := impl.binding
+  match binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e binding.worker (StreamHandle.next? handle) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
+/-- Wait for the terminal response from the handle's owner lane, placing the operation there when
+called from another lane or executor. -/
+def awaitOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Response) := do
+  let impl := Internal.handleImpl handle
+  let binding := impl.binding
+  match binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e binding.worker (StreamHandle.await handle) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
+/-- Complete the stream from the handle's owner lane, placing the operation there when called from
+another lane or executor. -/
+def completeOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let impl := Internal.handleImpl handle
+  let binding := impl.binding
+  match binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e binding.worker (StreamHandle.complete handle) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
+/-- Cancel the stream from the handle's owner lane, placing the operation there when called from
+another lane or executor. -/
+def cancelOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let impl := Internal.handleImpl handle
+  let binding := impl.binding
+  match binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e binding.worker (StreamHandle.cancel handle) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
+/-- Deliver the deadline signal from the handle's owner lane, placing the operation there when
+called from another lane or executor. -/
+def deadlineOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let impl := Internal.handleImpl handle
+  let binding := impl.binding
+  match binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e binding.worker (StreamHandle.deadline handle) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
 
 end StreamHandle
 

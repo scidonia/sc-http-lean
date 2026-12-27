@@ -361,6 +361,17 @@ def Client.run (client : Client) (request : Request) :
                             req limit
           Internal.runBuffered settings send request
 
+/-- Carry one buffered request from `worker`'s lane of the client's executor, placing the
+operation on that worker. A placement refusal is returned as `.error (.transport mapped)`. -/
+def Client.runOn (client : Client) (worker : Nat) (request : Request) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
+  let impl := Internal.clientImpl client
+  match impl.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e worker (Client.run client request) with
+      | .error error => pure (.error (.transport error))
+      | .ok outcome => pure outcome
+
 /-- Open a stream on the current owner lane. Owner refusals use the stream policy refusal
 vocabulary; profile defaults and signing apply at open, the body bound comes from `options`
 or the client default, and the returned handle is owner-bound to this worker. -/
@@ -420,6 +431,22 @@ def Client.openStream (client : Client) (request : Request)
                   Internal.openPolicyStream binding settings openRaw request kind options
                     impl.config.maxBodyBytes
 
+/-- Open a stream from `worker`'s lane of the client's executor, placing the operation on that
+worker so the returned handle is owner-bound to it. A placement refusal is returned as
+`.error (.stream (.transport mapped))`. -/
+def Client.openStreamOn (client : Client) (worker : Nat) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {}) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  let impl := Internal.clientImpl client
+  match impl.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e worker
+          (Client.openStream client request kind options) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
 /-- Close the client from an unpinned task: mark it closing first so new calls report
 `closing`, drain and close every per-worker state on its owner worker up to the configured
 deadline, release pooled references (closing entries whose last reference drops), mark the
@@ -472,6 +499,66 @@ def Client.close (client : Client) : IO (Option Error) := do
               | .ok (.ok (some error)) =>
                   if first.isNone then first := some error
               | .ok (.ok none) => pure ()
+            pure first
+
+/-- Close the client without blocking a runtime lane: mark it closing first, snapshot the
+pending and ready per-worker backends, place each backend's close on its owner worker through
+`Runtime.Spawn.spawnOn`, await them cooperatively, mark the client closed and return the first
+typed close failure or `none` idempotently. Already-stopping executors are marked closed and
+return `none`. -/
+def Client.closeAsync (client : Client) :
+    LeanIn.Task.Async (Option Error) := do
+  let impl := Internal.clientImpl client
+  match impl.executor with
+  | ⟨_, e⟩ =>
+      if ← LeanIn.Task.Async.ofIO (LeanIn.Sched.Executor.isStopping e) then
+        LeanIn.Task.Async.ofIO do
+          impl.state.atomically do
+            let st ← get
+            set { st with phase := .closed, entries := #[] }
+        pure none
+      else do
+        let entries? ← LeanIn.Task.Async.ofIO (α := Option (Array Internal.ClientEntry))
+          (impl.state.atomically do
+            let st ← get
+            match st.phase with
+            | .open =>
+                set { st with phase := .closing }
+                pure (some st.entries)
+            | .closing => pure none
+            | .closed => pure none)
+        match entries? with
+        | none => pure none
+        | some entries =>
+            let slots : List (Except Error
+                (LeanIn.Task.Task (Except Error (Option Error)))) ←
+              entries.toList.mapM fun entry => do
+                let action : LeanIn.Task.Async (Except Error (Option Error)) :=
+                  match entry.status with
+                  | .ready cb => Internal.closeClientBackend impl cb
+                  | .pending latch => do
+                      match ← latch.await with
+                      | .error _ => pure (.ok none)
+                      | .ok cb => Internal.closeClientBackend impl cb
+                match ← LeanIn.Task.Async.ofIO
+                    (LeanIn.Runtime.Spawn.spawnOn e entry.worker action) with
+                | .error reason =>
+                    pure (.error (Internal.mapPlacementRefusal entry.worker reason))
+                | .ok task => pure (.ok task)
+            let outcomes ← slots.mapM fun slot =>
+              match slot with
+              | .error error => pure (.error error)
+              | .ok task => LeanIn.Task.Async.await task
+            LeanIn.Task.Async.ofIO do
+              impl.state.atomically do
+                let st ← get
+                set { st with phase := .closed, entries := #[] }
+            let first := outcomes.foldl (fun first outcome =>
+              match first, outcome with
+              | some _, _ => first
+              | none, .error error => some error
+              | none, .ok (some error) => some error
+              | none, .ok none => none) none
             pure first
 
 end TransportLeanin.Client

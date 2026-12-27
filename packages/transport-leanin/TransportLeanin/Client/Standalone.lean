@@ -193,6 +193,15 @@ def new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
             controls := controls
             closed := closed }))
 
+/-- Construct a standalone client bound to `worker` of executor `e`, placing construction on that
+worker's lane. An out-of-range or stopped placement returns a typed `Error`. -/
+def newOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (config : Config) (controls : IO TransportLeanin.Controls) :
+    LeanIn.Task.Async (Except Error Standalone) := do
+  match ← Internal.placeOnWorker e worker (new e config controls) with
+  | .error error => pure (.error error)
+  | .ok outcome => pure outcome
+
 /-- Carry one request over the standalone's backend. The caller's task must run on the
 owner lane; a foreign or absent lane returns typed refusals before any backend or socket work.
 Profile defaults/overrides, signer, retry and redirect policy and the destination's body bound
@@ -223,6 +232,18 @@ def run (s : Standalone) (request : Request) :
                     Internal.Backend.runBuffered impl.binding impl.backend impl.controls
                       req limit
             Internal.runBuffered settings send request
+
+/-- Carry one request over the standalone's backend from `worker`'s lane of its executor.
+Placement runs on that lane, where the standalone's owner check still governs whether the request
+is accepted; a placement refusal is returned as `.error (.transport mapped)`. -/
+def runOn (s : Standalone) (worker : Nat) (request : Request) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
+  let impl := standaloneImpl s
+  match impl.binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e worker (run s request) with
+      | .error error => pure (.error (.transport error))
+      | .ok outcome => pure outcome
 
 /-- Open a response stream on the standalone's backend. The returned handle is bound to the
 opening owner lane; HTTP/1.1 serves await-only and streaming streams and refuses `.duplex`/
@@ -263,6 +284,20 @@ def openStream (s : Standalone) (request : Request)
             Internal.openPolicyStream impl.binding settings openRaw request kind options
               impl.config.destination.maxBodyBytes
 
+/-- Open a response stream on the standalone's backend from `worker`'s lane of its executor.
+Placement runs on that lane, where the standalone's owner check still governs whether the stream
+is accepted; a placement refusal is returned as `.error (.stream (.transport mapped))`. -/
+def openStreamOn (s : Standalone) (worker : Nat) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {}) :
+    LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  let impl := standaloneImpl s
+  match impl.binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e worker (openStream s request kind options) with
+      | .error error => pure (.error (.stream (.transport error)))
+      | .ok outcome => pure outcome
+
 /-- Close the standalone: owner-lane only, refuses queued work with `closing`, drains active
 work up to the configured deadline, closes the connection(s) and cancels its pinned actor.
 Idempotent. -/
@@ -281,6 +316,18 @@ def close (s : Standalone) :
         | .ok closeError? => do
             LeanIn.Task.Async.ofIO (markClosed impl)
             pure (.ok closeError?)
+
+/-- Close the standalone from `worker`'s lane of its executor, placing close there. Placement
+runs on that lane, where the standalone's owner check still governs whether close is accepted; a
+placement refusal is returned as `.error mapped`. -/
+def closeOn (s : Standalone) (worker : Nat) :
+    LeanIn.Task.Async (Except Error (Option Error)) := do
+  let impl := standaloneImpl s
+  match impl.binding.executor with
+  | ⟨_, e⟩ =>
+      match ← Internal.placeOnWorker e worker (close s) with
+      | .error error => pure (.error error)
+      | .ok outcome => pure outcome
 
 end Standalone
 
