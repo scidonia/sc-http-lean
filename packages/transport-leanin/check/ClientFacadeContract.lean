@@ -11041,9 +11041,9 @@ def H2ConnCtx.sendSplitDataFrame (ctx : H2ConnCtx) (streamId : UInt32)
       let _ ← LeanIn.Runtime.Conn.send ctx.conn ctx.hooks (encoded.extract cut encoded.size)
       ioAsync (ctx.recordFrame "server" frame)
 
-def isStreamReceiveFailed :
+def isResetStream (code : UInt32) :
     Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
-  | .stream (.transport (.transport (.receiveFailed _))) => true
+  | .stream (.transport (.streamProtocol (.reset actualCode))) => actualCode == code
   | _ => false
 
 def expectStreamMessage (label : String) (expected : String)
@@ -11792,8 +11792,8 @@ def runCF25 : IO Bool := do
                 | .ok hRst => do
                     let awaitOut ← TransportLeanin.Client.StreamHandle.await hRst
                     let _ ← noteFailures failRef
-                      (expectStreamFailure "CF25 rst-buffered await" isStreamReceiveFailed
-                        ".stream (.transport (.transport (.receiveFailed _)))" awaitOut)
+                      (expectStreamFailure "CF25 rst-buffered await" (isResetStream 8)
+                        ".stream (.transport (.streamProtocol (.reset 8)))" awaitOut)
                     let nextOut ← TransportLeanin.Client.StreamHandle.next? hRst
                     let _ ← noteFailures failRef
                       (expectStreamNextNone "CF25 rst-buffered post-failure next?" nextOut)
