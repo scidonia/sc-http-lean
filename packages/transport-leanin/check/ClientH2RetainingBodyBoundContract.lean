@@ -171,8 +171,7 @@ def isConnectionLostStream : PolicyFailure → Bool
   | _ => false
 
 def isResetStream (code : UInt32) : PolicyFailure → Bool
-  | .stream (.transport (.transport (.receiveFailed detail))) =>
-      detail == s!"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset code)}"
+  | .stream (.transport (.streamProtocol (.reset actualCode))) => actualCode == code
   | _ => false
 
 def expectStreamFailure {α : Type} (label : String)

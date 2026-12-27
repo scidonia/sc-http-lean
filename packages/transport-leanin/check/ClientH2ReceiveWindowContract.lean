@@ -169,15 +169,11 @@ def isBodyTooLargeRefusal (limit : Nat) : PolicyFailure → Bool
   | _ => false
 
 def isResetStream (code : UInt32) : PolicyFailure → Bool
-  | .stream (.transport (.transport (.receiveFailed detail))) =>
-      detail == s!"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset code)}"
+  | .stream (.transport (.streamProtocol (.reset actualCode))) => actualCode == code
   | _ => false
 
 def isFlowControlRunFailure : RunFailure → Bool
-  | .transport (.transport (.receiveFailed detail)) =>
-      containsSubstring detail "flowControl"
-  | .transport (.connectionLost detail) =>
-      containsSubstring detail "flowControl"
+  | .transport (.streamProtocol (.flowControl detail)) => !detail.isEmpty
   | _ => false
 
 def expectStandaloneCloseNone (label : String)
@@ -1238,7 +1234,7 @@ def rowPeerWindowSettings (exe : String) (certs : CertPaths) : IO Bool := do
             (requestFor "https" "localhost" peer.port "/overflow")
           let _ ← noteFailures failRef
             (expectRunFailure s!"{label} peer SETTINGS overflow" isFlowControlRunFailure
-              "Failure.transport (.transport (.receiveFailed detail containing flowControl))"
+              "Failure.transport (.streamProtocol (.flowControl detail))"
               out)
           let closeOut ← Standalone.close standalone
           let _ ← noteFailures failRef
@@ -1307,7 +1303,7 @@ def rowResetSibling (exe : String) (certs : CertPaths) : IO Bool := do
               let siblingResult ← StreamHandle.await hSibling
               let _ ← noteFailures failRef
                 (expectStreamFailure s!"{label} reset stream" (isResetStream 7)
-                    "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed reset 7)))"
+                    "StreamPolicyFailure .stream (.transport (.streamProtocol (.reset 7)))"
                     resetResult
                  ++ expectStreamOk s!"{label} reset sibling" 200 2 (patternBytes 1024)
                       siblingResult)

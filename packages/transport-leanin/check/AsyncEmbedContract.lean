@@ -1570,8 +1570,7 @@ def isGoAwayUnprocessedStream (lastStreamId : UInt32) :
 
 def isResetStream (code : UInt32) :
     Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
-  | .stream (.transport (.transport (.receiveFailed detail))) =>
-      detail == s!"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset code)}"
+  | .stream (.transport (.streamProtocol (.reset actualCode))) => actualCode == code
   | _ => false
 
 def isDrainDeadlineStream :
@@ -2198,7 +2197,7 @@ def runAE6Signals {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
                   let awR ← TransportLeanin.Client.StreamHandle.awaitOn handleR
                   let _ ← noteFailures failRef
                     (expectStreamFailure s!"{label} awaitOn peer reset" (isResetStream 7)
-                      "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed reset 7)))" awR)
+                      "StreamPolicyFailure .stream (.transport (.streamProtocol (.reset 7)))" awR)
                   let awS ← TransportLeanin.Client.StreamHandle.awaitOn handleS
                   let _ ← noteFailures failRef
                     (expectStreamOkPattern s!"{label} sibling awaitOn /page/sibReset" 2 "sibReset" 4096 awS)
