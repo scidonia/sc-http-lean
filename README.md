@@ -126,6 +126,12 @@ To send a request, pick a client package:
   verified TLS HTTP/2 on `Client`/`Standalone`/`OriginPool` under explicit `.http2`; HTTPS
   `.negotiate` on those pooled/multiplexed routes performs one verified TLS ALPN `["h2", "http/1.1"]`
   handshake and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool.
+  The additive async shared-Executor embedding helpers (`Client.runOn`/`openStreamOn`/`closeAsync`,
+  `Standalone.newOn`/`runOn`/`openStreamOn`/`closeOn`, and the owner-binding
+  `StreamHandle.streamIdOn?`/`nextOn?`/`awaitOn`/`completeOn`/`cancelOn`/`deadlineOn`) place
+  operations on a chosen or handle-owner worker through `Runtime.Spawn.spawnOn` +
+  `Task.Async.await` with no blocking bridge and no `Runtime.runOn` on the async path; placement
+  refusals map onto typed `Error` classes and handles never migrate.
 
 - HTTP/2 receive-window scaling and credit batching (release `v0.34.0`):
   `ConnectionConfig.h2ReceiveWindow` and `Standalone.Config.h2ReceiveWindow` carry the additive
@@ -630,6 +636,28 @@ The LeanIn client facade, verification and streaming contracts run from the pack
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-facade-contract && lake exe transport-leanin-client-facade-contract'
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 120s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientStreamingContract.lean'
+```
+
+The async shared-Executor embedding contract/benchmark
+(`transport-leanin-async-embed-contract`, `check/AsyncEmbedContract.lean` with loopback TLS peer
+`check/AsyncEmbedPeer.c`, rows `AE1`-`AE10`) needs `TRANSPORT_LEANIN_ASYNC_PEER` (absolute
+compiled peer path) and `TRANSPORT_LEANIN_ASYNC_CERTS` (absolute writable cert directory); the
+peer is compiled into a temporary directory outside the repository and certificates are generated
+there for loopback `127.0.0.1` TLS only:
+
+```bash
+artifacts=$(mktemp -d /tmp/transport-leanin-async-embed.XXXXXX)
+trap 'rm -rf "$artifacts"' EXIT
+mkdir -p "$artifacts/certificates"
+export ARTIFACTS="$artifacts"
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread \
+    -o "$ARTIFACTS/async-embed-peer" check/AsyncEmbedPeer.c -lssl -lcrypto &&
+  lake build transport-leanin-async-embed-contract &&
+  TRANSPORT_LEANIN_ASYNC_PEER="$ARTIFACTS/async-embed-peer" \
+  TRANSPORT_LEANIN_ASYNC_CERTS="$ARTIFACTS/certificates" \
+    lake exe transport-leanin-async-embed-contract'
 ```
 
 The independent standalone suite for `TransportStd.Client` prints one `PASS` or `FAIL` line per row

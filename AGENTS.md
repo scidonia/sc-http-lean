@@ -429,7 +429,37 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   calls report `closing`/`closed`, drains active work across owner workers up to `drainDeadlineMs`,
   closes connections, releases pooled references and closes entries whose last reference drops,
   and returns the first typed close failure or `none` idempotently; on an already-stopped executor
-  it marks the client closed and returns `none`. New `Client`/`Standalone` operations on a
+  it marks the client closed and returns `none`. The additive async shared-Executor placement
+  helpers are `Client.runOn`, `Client.openStreamOn`, `Client.closeAsync`,
+  `Standalone.newOn`, `Standalone.runOn`, `Standalone.openStreamOn`, `Standalone.closeOn` and
+  the owner-binding `StreamHandle.streamIdOn?`/`nextOn?`/`awaitOn`/`completeOn`/`cancelOn`/
+  `deadlineOn`. Each places the existing operation on the target worker (for `StreamHandle.*On`,
+  the handle's own owner binding) through public `Runtime.Spawn.spawnOn` and awaits it with
+  `Task.Async.await`, with no blocking bridge and no `Runtime.runOn` on the async path. Placement
+  refusals map by kind onto existing `Error` classes: `.invalidWorker` to `.busy` with the
+  placement detail, `.foreignWorker` to `.wrongExecutor`, and `.stoppedLane` to `.closed`, wrapped
+  as `.error (.transport mapped)` for `run`, `.error mapped` for `new`/`close`,
+  `.error (.stream (.transport mapped))` for `openStream` and `StreamHandle.*On`, and the first
+  close failure `some mapped` for `Client.closeAsync`. `Client.runOn`/`openStreamOn` target that worker's per-worker
+  `(worker, PoolKey)` state; `Standalone.runOn`/`openStreamOn`/`closeOn` on another worker return
+  typed `wrongWorker` (or `.refusal .wrongWorker`) and `newOn` binds the chosen worker;
+  `StreamHandle.*On` work from any lane or executor while direct handle operations from another
+  worker, foreign executor or unbound context keep typed `.refusal .wrongWorker`/
+  `.unboundContext`, and handles never migrate. `Client.close` remains the `IO` unpinned
+  coordinator entry refusing client worker lanes with `.busy`; `Client.closeAsync : Client → LeanIn.Task.Async (Option Error)` is callable from any task/lane, marks closing first
+  so new/queued work reports `closing`/`closed`, closes per-worker backends on their owner workers
+  concurrently, releases pooled references, returns the first typed close failure or `none`
+  idempotently, and marks an already-stopping executor closed and returns `none`;
+  `Standalone.close` remains owner-only `Task.Async` and `closeOn` places it. Use `.negotiate`
+  per endpoint (`https` offers `["h2", "http/1.1"]` in one verified TLS handshake and caches per
+  `(worker, origin, PoolKey)`): `h2` selects one multiplexed HTTP/2 connection per
+  `(worker, origin)` with `SETTINGS_MAX_CONCURRENT_STREAMS` admission and bounded FIFO,
+  `http/1.1`/no ALPN selects the bounded H1 pool with `maxConnections` lazy growth and
+  `pendingLimit` typed `busy`, and explicit `.http2` against an HTTP/1.1-only endpoint is refused
+  typed at the handshake with no fallback; `.negotiate` never offers `h3` and no H3 or policy
+  change exists. There is no cross-worker stream migration, no blocking IO bridge and no
+  `Runtime.runOn` on the async path; existing `Pool`/`Exchange`/`H2` and
+  `Http.Client`/`Http.Protocol` surfaces are unchanged. New `Client`/`Standalone` operations on a
   stopping executor report typed `closed`; parked active actor work is bounded by the pinned actor
   and `PinnedEntry` settlement rather than an independent cancellation race. `OriginPool` is
   opaque and opt-in through `Config.pool`: `OriginPool.new` creates an empty pool with no socket
@@ -3481,6 +3511,40 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-retaining-body-bound-contract && lake exe transport-leanin-client-h2-retaining-body-bound-contract'
+  ```
+
+- `transport-leanin` async shared-Executor embedding contract/benchmark.
+  `transport-leanin-async-embed-contract` (`check/AsyncEmbedContract.lean`, root module
+  `AsyncEmbedContract`, `srcDir := "check"`, `lake_exe` linking `-luv -lssl -lcrypto`) with
+  focused loopback TLS peer `check/AsyncEmbedPeer.c` drives one shared multi-carrier
+  `LeanIn.Runtime.Executor` over loopback TLS H1/H2 peers on `127.0.0.1` ephemeral ports only,
+  with no public network, and runtime-generated `openssl` certificates outside the repository.
+  It needs env `TRANSPORT_LEANIN_ASYNC_PEER` (absolute compiled peer path) and
+  `TRANSPORT_LEANIN_ASYNC_CERTS` (absolute writable cert directory); the peer is compiled into a
+  temporary directory outside the repository with
+  `cc -O2 -std=c11 -Wall -Wextra -pthread ... -lssl -lcrypto`. Rows `AE1`-`AE10` cover placement
+  helpers/refusals with signature preservation bindings, `Standalone.*On`, stream owner-lane
+  `*On` semantics, H1 pool `maxConnections` 1/2/4/8 with 4 KiB GET concurrency 8/16/32 and
+  16/64 MiB non-retaining streams, H2 multiplex concurrency 2/4/8, cancel/deadline/reset/GOAWAY
+  scoping, mixed FUSE-like lane tasks with held-gate sibling progress, per-endpoint `.negotiate`
+  H2/H1 selection with explicit `.http2`/`.http3` refusal controls, `closeAsync`
+  drain/deadline/pooled/standalone/unpinned close, and the shared matrix printing observed
+  `OBSERVE` diagnostics with no elapsed-time thresholds. Each row prints `PASS <id>` or
+  `FAIL <id>: detail` and the executable exits nonzero on any failure:
+
+  ```bash
+  artifacts=$(mktemp -d /tmp/transport-leanin-async-embed.XXXXXX)
+  trap 'rm -rf "$artifacts"' EXIT
+  mkdir -p "$artifacts/certificates"
+  export ARTIFACTS="$artifacts"
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread \
+      -o "$ARTIFACTS/async-embed-peer" check/AsyncEmbedPeer.c -lssl -lcrypto &&
+    lake build transport-leanin-async-embed-contract &&
+    TRANSPORT_LEANIN_ASYNC_PEER="$ARTIFACTS/async-embed-peer" \
+    TRANSPORT_LEANIN_ASYNC_CERTS="$ARTIFACTS/certificates" \
+      lake exe transport-leanin-async-embed-contract'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as

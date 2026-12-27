@@ -520,6 +520,10 @@ TLS contract (`tls-h2-non-retaining-streaming`) and the HTTP/2 benchmark's clear
 `TransportLeanin.H2.Carrier`, `H2.Pool` and `H2.Outbound` stay cleartext h2c-only, and the
 one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS-only.
 
+The additive placement and async-close helpers `Client.runOn`, `Client.openStreamOn` and
+`Client.closeAsync` place a request, stream open or close on a chosen worker from any task or
+lane without blocking a lane; see Async shared-Executor embedding below.
+
 `Client.close (client : Client) : IO (Option Error)` is an `IO` entry point callable from an
 unpinned task. It must not be called from one of the client executor's worker lanes: such a call
 returns `some (.busy ...)` without changing the client. Otherwise it marks the client closing
@@ -573,6 +577,10 @@ foreign executor `wrongExecutor` and another worker of the same executor `wrongW
 operations use the policy refusal vocabulary, so an absent lane is `.refusal .unboundContext`
 and another worker or executor is `.refusal .wrongWorker`.
 
+The additive helpers `Standalone.newOn`, `Standalone.runOn`, `Standalone.openStreamOn` and
+`Standalone.closeOn` place construction, a request, a stream open or close on a chosen worker
+lane of the standalone's executor; see Async shared-Executor embedding below.
+
 `Standalone.Config` carries `destination : Http.Client.DestinationConfig` (origin, protocol
 preference, TLS security, retry, redirect limits and body bound), `limits : Http.Wire.Limits := {}`, `recvChunkSize : UInt64 := 65536`, `connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000`, `h2ReceiveWindow : Http.H2.ReceiveWindowSettings := {}`, `resolver : LeanIn.Net.Resolver := default`,
 `maxConnections : Nat := 1`,
@@ -612,6 +620,104 @@ Configuration and errors). On HTTP/2 `.streaming`,
 `coalesceChunkSize` selects pop-time coalescing of already-queued consecutive `.data` events as
 described under Configuration and errors.
 
+The owner-binding placement helpers `streamIdOn?`, `nextOn?`, `awaitOn`, `completeOn`,
+`cancelOn` and `deadlineOn` place the corresponding operation on the handle's own owner binding
+and work from any lane or executor; see Async shared-Executor embedding below.
+
+### Async shared-Executor embedding
+
+`TransportLeanin.Client` supports an async shared-Executor embedding: tasks on any lane of one
+shared multi-carrier `LeanIn.Runtime.Executor` drive `Client`, `Standalone` and `StreamHandle`
+without a blocking bridge and without `Runtime.runOn`. The additive placement helpers submit the
+existing operation to the target worker through public `LeanIn.Runtime.Spawn.spawnOn` and await
+it cooperatively with `LeanIn.Task.Async.await`, so the waiting task occupies no lane:
+
+```lean
+def Client.runOn (client : Client) (worker : Nat) (request : Request) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response)
+def Client.openStreamOn (client : Client) (worker : Nat) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {}) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)
+def Client.closeAsync (client : Client) : LeanIn.Task.Async (Option Error)
+
+def Standalone.newOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (config : Config) (controls : IO TransportLeanin.Controls) :
+    LeanIn.Task.Async (Except Error Standalone)
+def Standalone.runOn (s : Standalone) (worker : Nat) (request : Request) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response)
+def Standalone.openStreamOn (s : Standalone) (worker : Nat) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {}) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)
+def Standalone.closeOn (s : Standalone) (worker : Nat) :
+    LeanIn.Task.Async (Except Error (Option Error))
+
+def StreamHandle.streamIdOn? (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) (Option UInt32))
+def StreamHandle.nextOn? (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error)
+        (Option Http.Session.StreamEvent))
+def StreamHandle.awaitOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Response)
+def StreamHandle.completeOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit)
+def StreamHandle.cancelOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit)
+def StreamHandle.deadlineOn (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit)
+```
+
+A `spawnOn` refusal maps by kind onto the existing typed `Error` classes with no new constructor:
+`.invalidWorker` (a worker outside the executor's lane range) maps to `.busy` carrying the
+placement detail, `.foreignWorker` maps to `.wrongExecutor`, and `.stoppedLane` maps to
+`.closed`. The mapped error is returned as `.error (.transport mapped)` from `Client.runOn` and
+`Standalone.runOn`, as `.error (.stream (.transport mapped))` from `Client.openStreamOn`,
+`Standalone.openStreamOn` and every `StreamHandle.*On` helper, as `.error mapped` from
+`Standalone.newOn` and `Standalone.closeOn`, and as the first close failure `some mapped` from
+`Client.closeAsync`.
+
+Owner rules: `Client.runOn` and `Client.openStreamOn` target that worker's per-worker
+`(worker, PoolKey)` state and the opened handle is owner-bound to that worker.
+`Standalone.runOn`, `Standalone.openStreamOn` and `Standalone.closeOn` still enforce the
+standalone's owner check on the placed lane, so placing them on another worker returns the
+existing typed `wrongWorker` (or `.refusal .wrongWorker` for stream operations), while
+`Standalone.newOn` binds the chosen worker as owner. `StreamHandle.*On` place the operation on
+the handle's own owner binding and work from any lane or executor; direct `streamId?`, `next?`,
+`await`, `complete`, `cancel` and `deadline` calls from another worker, a foreign executor or an
+unbound context keep their typed `.refusal .wrongWorker` or `.refusal .unboundContext`, and
+handles never migrate.
+
+Close and drain: `Client.close` remains the `IO` unpinned-coordinator entry point and refuses
+client worker lanes with `.busy`. `Client.closeAsync` is callable from any task or lane: it
+marks the client closing first so new and queued work reports `closing`/`closed`, closes each
+per-worker backend on its owner worker concurrently through `Runtime.Spawn.spawnOn` and awaits
+them cooperatively, releases pooled references, returns the first typed close failure or `none`
+idempotently, and marks an already-stopping executor closed and returns `none`.
+`Standalone.close` remains owner-only `LeanIn.Task.Async`, and `Standalone.closeOn` places it on
+a worker.
+
+For per-endpoint protocol selection use `.negotiate` per endpoint: an `https` `.negotiate`
+endpoint offers `["h2", "http/1.1"]` in one verified TLS handshake and caches the selection per
+`(worker, origin, PoolKey)`. Selection of `h2` uses one multiplexed HTTP/2 connection per
+`(worker, origin)` with `SETTINGS_MAX_CONCURRENT_STREAMS` admission and a bounded FIFO queue;
+selection of `http/1.1` or no ALPN uses the bounded HTTP/1.1 pool with `maxConnections` lazy
+growth and `pendingLimit` typed `busy`. Explicit `.http2` against an HTTP/1.1-only endpoint is
+refused typed at the handshake with no fallback. `.negotiate` never offers `h3`, and no
+HTTP/3 or protocol-policy change is made.
+
+Limits: there is no cross-worker stream migration, no blocking IO bridge and no `Runtime.runOn`
+on the async path; the existing `Pool`/`Exchange`/`H2` and `Http.Client`/`Http.Protocol`
+surfaces are unchanged.
+
 ### Verification and benchmark
 
 The facade's behavior is covered by `transport-leanin-client-facade-contract`, the HTTP/2 duplex
@@ -633,7 +739,10 @@ HTTP/2 client receive-window contract
 (`check/ClientH2ReceiveWindowContract.lean`, loopback peer
 `check/ClientH2ReceiveWindowPeer.c`) and the
 verified TLS HTTP/2 contract `transport-leanin-tls-h2-client-contract`
-(`check/TlsH2ClientContract.lean`, loopback peer `check/TlsH2Peer.c`); the client facade
+(`check/TlsH2ClientContract.lean`, loopback peer `check/TlsH2Peer.c`), and the async
+shared-Executor embedding contract/benchmark `transport-leanin-async-embed-contract`
+(`check/AsyncEmbedContract.lean`, loopback TLS peer `check/AsyncEmbedPeer.c`, rows AE1-AE10 with
+observed `OBSERVE` diagnostics and no thresholds); the client facade
 benchmark is `bench/contracts/client-facade-bench.sh`,
 the large-body non-retaining benchmark is `bench/scripts/run-client-large-body.sh`, the HTTP/2
 non-retaining benchmark is `bench/scripts/run-client-http2-nonretaining-bench.sh`, the
@@ -1643,6 +1752,41 @@ nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
   lake build transport-leanin-client-h2-coalesce-contract &&
   lake exe transport-leanin-client-h2-coalesce-contract'
+```
+
+The async shared-Executor embedding contract/benchmark is
+`transport-leanin-async-embed-contract` (`check/AsyncEmbedContract.lean`, root module
+`AsyncEmbedContract`, `srcDir := "check"`, `lake_exe` linking `-luv -lssl -lcrypto`; focused
+loopback TLS peer `check/AsyncEmbedPeer.c`). It needs an absolute compiled peer path in
+`TRANSPORT_LEANIN_ASYNC_PEER` and an absolute writable certificate directory in
+`TRANSPORT_LEANIN_ASYNC_CERTS`; the peer is compiled into a temporary directory outside the
+repository with `cc -O2 -std=c11 -Wall -Wextra -pthread ... -lssl -lcrypto`, certificates are
+generated with `openssl` at startup into that directory, peers bind only `127.0.0.1` ephemeral
+ports with no public network, and the peer and temporary directory are reaped. Its rows are
+`AE1` placement API and typed placement refusals with signature preservation bindings, `AE2`
+`Standalone.*On` placement and owner checks, `AE3` stream owner-lane `*On` semantics with typed
+foreign/unbound refusals, `AE4` HTTP/1.1 pool `maxConnections` 1/2/4/8 with 4 KiB GET
+concurrency 8/16/32 and 16/64 MiB non-retaining streams, `AE5` HTTP/2 multiplex concurrency
+2/4/8 on one connection, `AE6` cancel/deadline/reset/GOAWAY scoping, `AE7` mixed FUSE-like lane
+tasks with held-gate sibling progress, `AE8` per-endpoint `.negotiate` H2/H1 selection with
+explicit `.http2` and `.http3` refusal controls, `AE9` `closeAsync` drain/deadline/pooled/
+standalone/unpinned close, and `AE10` the shared matrix printing `OBSERVE` diagnostics with no
+elapsed-time thresholds. Each row prints `PASS <id>` or `FAIL <id>: detail` and the executable
+exits nonzero on any failure:
+
+```bash
+artifacts=$(mktemp -d /tmp/transport-leanin-async-embed.XXXXXX)
+trap 'rm -rf "$artifacts"' EXIT
+mkdir -p "$artifacts/certificates"
+export ARTIFACTS="$artifacts"
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread \
+    -o "$ARTIFACTS/async-embed-peer" check/AsyncEmbedPeer.c -lssl -lcrypto &&
+  lake build transport-leanin-async-embed-contract &&
+  TRANSPORT_LEANIN_ASYNC_PEER="$ARTIFACTS/async-embed-peer" \
+  TRANSPORT_LEANIN_ASYNC_CERTS="$ARTIFACTS/certificates" \
+    lake exe transport-leanin-async-embed-contract'
 ```
 
 The HTTP/2 receive-window pure-core contracts run from the repository root through
