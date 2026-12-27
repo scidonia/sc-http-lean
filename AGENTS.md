@@ -392,10 +392,11 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `allowRetry`. `Error.unprocessedFor? (streamId : UInt32) : Error → Bool` is pure and matches
   `Http.Session.h2Unprocessed?`: true for typed `.streamProtocol (.reset 0x7)` (REFUSED_STREAM)
   and for GOAWAY above `streamId` (including `.goAwayUnprocessed lastStreamId`), and false for
-  other resets, GOAWAY at or below `streamId`, non-protocol errors and a handle with no allocated
-  stream id. The owner-checked `StreamHandle.unprocessed? (handle) (error)` returns
+  other resets, GOAWAY at or below `streamId`, and non-protocol errors. The owner-checked
+  `StreamHandle.unprocessed? (handle) (error)` returns
   `LeanIn.Task.Async (Except (StreamPolicyFailure Error) Bool)` bound to the handle's current
-  stream id, and `StreamHandle` remains opaque. `ConnectionConfig` defaults to `.negotiate` protocol, empty
+  stream id, returning `false` when no stream identifier is allocated, and `StreamHandle`
+  remains opaque. `ConnectionConfig` defaults to `.negotiate` protocol, empty
   `TlsConfig` (whose `serverName : Option String := none` is the optional TLS SNI/verification
   identity override) and `Limits`, `recvChunkSize := 65536`, `connectTimeout := 10000 ms` and the
   default resolver; `ConnectionConfig.poolKey` combines canonical origin with protocol, TLS

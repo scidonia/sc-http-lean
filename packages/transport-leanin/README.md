@@ -299,11 +299,12 @@ protocol refusal, while non-idempotent replay remains governed by request
 idempotence/replayability and the signer `allowRetry`. `Error.unprocessedFor? (streamId : UInt32) :
 Error → Bool` is pure and matches `Http.Session.h2Unprocessed?`: true for typed
 `.streamProtocol (.reset 0x7)` (REFUSED_STREAM) and for GOAWAY above `streamId` (including
-`.goAwayUnprocessed lastStreamId`), false for other resets, GOAWAY at or below `streamId`,
-non-protocol errors and a handle with no allocated stream id. The owner-checked
+`.goAwayUnprocessed lastStreamId`), false for other resets, GOAWAY at or below `streamId`, and
+non-protocol errors. The owner-checked
 `StreamHandle.unprocessed? (handle) (error)` returns
 `LeanIn.Task.Async (Except (StreamPolicyFailure Error) Bool)` bound to the handle's current
-stream id, and `StreamHandle` remains opaque.
+stream id, returning `false` when no stream identifier is allocated, and `StreamHandle` remains
+opaque.
 
 ### HTTP/2 receive-window configuration and tv-fuse usage
 
