@@ -127,6 +127,35 @@ To send a request, pick a client package:
   `.negotiate` on those pooled/multiplexed routes performs one verified TLS ALPN `["h2", "http/1.1"]`
   handshake and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool.
 
+- HTTP/2 receive-window scaling and credit batching (release `v0.34.0`):
+  `ConnectionConfig.h2ReceiveWindow` and `Standalone.Config.h2ReceiveWindow` carry the additive
+  `Http.H2.ReceiveWindowSettings := {}` fields `initialStreamWindowSize` (accepted
+  `1..2147483647`, default 65535), `connectionReceiveWindow` (accepted `65535..2147483647`,
+  default 65535) and `windowUpdateThreshold` (accepted `0..2147483647`, default 0). Invalid
+  settings on any H2-capable plan (explicit `.http2`, cleartext h2c `.negotiate`, https adaptive
+  `.negotiate`) are refused before any socket as typed `Error.invalidH2ReceiveWindow detail`;
+  explicit `.http1` ignores the field, and `h2ReceiveWindow` is part of `PoolKey`. Defaults keep
+  the prior wire bytes and behavior: SETTINGS carries only `ENABLE_PUSH: 0`, no stream-0
+  `WINDOW_UPDATE` is sent and credit returns immediately per frame/acknowledgement. A non-default
+  stream window advertises `SETTINGS_INITIAL_WINDOW_SIZE`, a larger connection window sends one
+  stream-0 `WINDOW_UPDATE` after SETTINGS before reading the server SETTINGS, and a non-zero
+  threshold batches returned credit until the pending amount reaches the threshold or the
+  remaining window is at most the threshold (non-retaining stream credit is still never restored
+  before consumption). For tv-fuse, use `.negotiate` per endpoint (Cosmos H2, Blob HTTP/1.1
+  fallback), shared Executor workers 1/2/4/8, Blob H1 `maxConnections` 1/2/4/8 (baseline 4
+  workers x 4 = 16 connections, `pendingLimit 64`), non-retaining `.streaming` for large
+  transfers and `coalesceChunkSize := some 65536` only for H2 piece coalescing; recommended
+  profiles to measure (not claimed defaults) are `{ initialStreamWindowSize := 262144,
+  connectionReceiveWindow := 1048576, windowUpdateThreshold := 65536 }` and
+  `{ initialStreamWindowSize := 1048576, connectionReceiveWindow := 8388608,
+  windowUpdateThreshold := 262144 }`. Larger windows trade memory for flow-control headroom; see
+  the [transport-leanin README](packages/transport-leanin/README.md) for details and limits. The
+  loopback mixed HTTP/2 and HTTP/1.1 benchmark harness is
+  `bench/scripts/run-client-h2-mixed-bench.sh` (advisory shape contract
+  `bench/contracts/h2-client-flow-shape.sh`), and its rows are recorded in
+  `docs/PERFORMANCE.md` under **Recorded workstation development-loop mixed HTTP/2 and HTTP/1.1
+  client benchmark**.
+
 - Client TLS server-name override: `Http.Client.TlsConfig.serverName : Option String := none` is
   exposed as `TransportLeanin.Config.tlsServerName : Option String := none` and
   `TransportStd.Config.tlsServerName : Option String := none` (with
@@ -195,11 +224,8 @@ To send a request, pick a client package:
   `.streaming` delivers `StreamEvent.head` before body pieces, non-empty `.data` in order,
   optional non-empty `.trailers`, then `.end`; `StreamOptions.retainBody := false` selects
   non-retaining `.streaming` on HTTP/1.1 and HTTP/2 without body accumulation in the client core.
-  `TransportLeanin.Client` HTTP/2 default retaining `.streaming` enforces `maxBodyBytes`
-  incrementally per DATA application payload at arrival (padding excluded, exact bound allowed)
-  with sticky `.refusal (.bodyTooLarge limit)` on `next?`/`await` and one stream-scoped
-  `RST_STREAM` CANCEL while the connection and siblings remain usable; non-retaining `.streaming`
-  retains its existing drain behavior.
+  HTTP/2 non-retaining stream credit is withheld until consumption and bounded by the stream
+  receive window (65,535 octets by default, or the configured `h2ReceiveWindow` stream window).
   `TransportLeanin.Client` HTTP/2 `.streaming` additionally accepts
   `StreamOptions.coalesceChunkSize := some n` (`n > 0`) to merge already-queued consecutive
   same-stream `.data` pieces up to `n` payload octets at pop time; `none` and `some 0` keep
@@ -494,8 +520,10 @@ v0.26.1)**.
   choice per `(worker, origin, PoolKey)` with no post-selection fallback. One-shot exchange routes
   stay HTTP/1.1 TLS only, `H2.Carrier`/`H2.Pool`/`H2.Outbound` stay cleartext, `TransportStd` is
   HTTP/1.1 with the same `tlsServerName` override, HTTP/2 supports non-retaining `.streaming`
-  with `StreamOptions.retainBody := false` and additive `StreamOptions.coalesceChunkSize`
-  DATA-piece coalescing, and `postHandshakeAuth` is unmapped in `TransportLeanin.Config`. Client
+  with `StreamOptions.retainBody := false`, additive `StreamOptions.coalesceChunkSize`
+  DATA-piece coalescing and opt-in `h2ReceiveWindow` receive-window scaling and credit batching
+  (default 65535/65535/0 preserving prior behavior), and `postHandshakeAuth` is unmapped in
+  `TransportLeanin.Config`. Client
   TLS verification is mandatory: the optional server-name override uses a DNS-name identity for
   SNI and certificate verification while the URL authority remains the connect address, resolver
   input, and `Host` header; `none` preserves URL-host verification; the override is never
@@ -542,11 +570,9 @@ v0.26.1)**.
   keep-alive receive remains residual `#319`.
 - `serveH2SinglePinnedStreaming` and the caller-owned H1 routes own their loops and listeners and
   do not start or stop executors; their blocking pools shut down with `shutdownAndWait` and are
-  unbounded if a job never returns. HTTP/2 retaining and non-retaining `.streaming` enforce
-  `maxBodyBytes` incrementally per DATA application payload (retaining at arrival with sticky
-  refusal and stream-scoped CANCEL, keeping the connection and siblings usable), while
-  non-`.streaming` HTTP/2 kinds (e.g. `.awaitOnly`) retain post-await/policy bound behavior; no
-  HTTP/2 idle TTL, eviction or background reconnect exists by design.
+  unbounded if a job never returns. H2 `maxBodyBytes` is enforced after await/completion rather
+  than incrementally per DATA piece, and no HTTP/2 idle TTL, eviction or background reconnect
+  exists by design.
 
 ## Build and checks
 

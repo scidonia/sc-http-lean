@@ -178,6 +178,30 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   and the multiplexer's reading, serialized writing, task topology and per-stream completion
   cells. `import Http.H2` stays effect-free.
 
+- HTTP/2 client receive-window pure contracts. Three ordinary non-`module` checks under
+  `tests/h2/` drive the public pure boundary through in-memory values and carriers with no socket,
+  peer, driver, clock, filesystem or public network:
+  `tests/h2/ReceiveWindowConfigContract.lean` (`rw-config-defaults`, `rw-config-scaling`,
+  `rw-config-validation`, `rw-config-peer-settings` covering `ReceiveWindowSettings` defaults,
+  advertised `SETTINGS_INITIAL_WINDOW_SIZE` and stream-0 `WINDOW_UPDATE`, configured stream and
+  connection receive-window enforcement, inclusive/refused ranges with diagnostic details, and
+  unchanged peer SETTINGS send-window adjustment and 31-bit overflow refusal);
+  `tests/h2/CreditBatchContract.lean` (`credit-batch-default-immediate`,
+  `credit-batch-retaining-threshold`, `credit-batch-nonretaining-withhold`,
+  `credit-batch-empty-padding-retire` covering threshold-0 base order, retaining batching,
+  non-retaining withholding until acknowledgement, ack-overflow stream-scoped reset, immediate
+  empty/padding-only restore and retire/cancel/reset pending-credit discard); and
+  `tests/h2/MultiplexerReceiveWindowContract.lean` (`mux-rw-invalid-refused`,
+  `mux-rw-preface-and-order`, `mux-rw-default-new` driving `Http.H2.Multiplexer.newWithConfig` and
+  `new` over a scripted in-memory `Carrier`). Each prints one `PASS <id>` line per row and exits
+  nonzero on any FAIL:
+
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/ReceiveWindowConfigContract.lean
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/CreditBatchContract.lean
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/MultiplexerReceiveWindowContract.lean
+  ```
+
 - The HTTP/3 pure core is `Http/H3.lean` with `Http/H3/{VarInt,Error,Settings,Frame,Field,Qpack,Request,Connection}.lean`
   and the pure QPACK modules under `Http/H3/Qpack/`. It holds RFC 9114 variable-length integers,
   error codes, SETTINGS, frames and field/message validation; RFC 9204 QPACK's static table,
@@ -464,24 +488,13 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   the carrier (close-on-abandon), while HTTP/2 resets only that stream with `RST_STREAM` CANCEL
   and keeps the connection reusable; terminal outcomes stay sticky. HTTP/2 non-retaining stream
   receive credit is withheld per stream until consumption, so unconsumed data on one stream is
-  bounded by that stream's receive window (65,535 octets by default) while connection credit is
-  restored so siblings proceed; non-retaining DATA frames are exempt from the 1024-frame
-  response budget while header blocks keep it. With the default `retainBody := true`,
-  HTTP/2 `.streaming` enforces cumulative response DATA application payload octets incrementally
-  at arrival against `options.maxBodyBytes` or the destination/client limit (padding excluded;
-  the exact bound is allowed): crossing records sticky `.refusal (.bodyTooLarge limit)` on
-  `next?`/`await`, drops queued events so refusal precedes them, resets only that stream with
-  one `RST_STREAM` CANCEL, feeds the crossing frame through the retired-stream path for
-  connection credit without retaining its payload or spending active-stream frame budget, and
-  keeps the connection and siblings usable. Below-bound assembled body, metadata, trailers and
-  `await` are unchanged; padding and empty DATA, coalescing (application payload counted once
-  at arrival and pop-time merge), the 1,024-frame response budget for responses within their
-  body bound, non-retaining, reset/GOAWAY/cancel/deadline, TLS H2/h2c and H1 behavior are
-  unchanged. Non-`.streaming` HTTP/2 kinds (`.awaitOnly`, buffered, `.duplex`,
-  `.subscription`) retain their existing post-await/policy bound behavior; all H1 behavior is
-  unchanged; non-`.streaming` kinds with `retainBody := false` refuse typed
-  `.refusal (.unsupportedKind …)` before opening a stream or sending request bytes (0 accepts
-  and 0 request bytes). `coalesceChunkSize := some n` (`n > 0`)
+  bounded by that stream's receive window (65,535 octets by default, or the connection's
+  configured `h2ReceiveWindow.initialStreamWindowSize`) while connection credit is restored by
+  the connection flush rule so siblings proceed; non-retaining DATA frames are exempt from the
+  1024-frame response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`, `.awaitOnly`,
+  `.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming` kinds with
+  `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` before opening a stream or
+  sending request bytes (0 accepts and 0 request bytes). `coalesceChunkSize := some n` (`n > 0`)
   on `TransportLeanin.Client` HTTP/2 `.streaming` merges already-queued consecutive same-stream
   non-empty `.data` events at pop time into one `.data` event of at most `n` application-payload
   octets; `none` and `some 0` keep per-piece delivery, and HTTP/1.1, non-`.streaming` kinds and
@@ -494,20 +507,53 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   application-payload octets count once cumulatively against `maxBodyBytes`, and a crossing event
   records sticky `.refusal (.bodyTooLarge limit)` and resets only that stream with `RST_STREAM`
   CANCEL. Coalescing adds no persistent buffer, task or wire frame; unconsumed non-retaining data
-  stays bounded by the 65,535-octet stream receive window (at most 49,152 octets with 16 KiB
-  frames), while retaining mode's immediate credit can reach a 4x16 KiB/64 KiB target, and no
+  stays bounded by the 65,535-octet default stream receive window (at most 49,152 octets with
+  16 KiB frames, or by a configured larger `h2ReceiveWindow.initialStreamWindowSize`), while
+  retaining mode's immediate default-threshold credit can reach a 4x16 KiB/64 KiB target, and no
   64 KiB inbound DATA frame exists under the advertised 16,384-octet frame limit. Default
-  retaining HTTP/2 `.streaming` behavior below the bound, non-retaining HTTP/2 `.streaming`
-  behavior, and HTTP/1.1 behavior are unchanged; verified TLS HTTP/2 carries the option on the
-  same `H2Connection` handle path as cleartext h2c.
-  The existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
+  retaining and non-retaining HTTP/2 `.streaming` behavior and HTTP/1.1 behavior are unchanged;
+  verified TLS HTTP/2 carries the option on the same `H2Connection` handle path as cleartext h2c.
+  HTTP/2 client receive-window scaling and credit batching are opt-in through
+  `Http.H2.ReceiveWindowSettings` (`ConnectionConfig.h2ReceiveWindow` and
+  `Standalone.Config.h2ReceiveWindow`, default `{}`): `initialStreamWindowSize` accepted
+  `1..2147483647` (default 65535), `connectionReceiveWindow` accepted `65535..2147483647`
+  (default 65535; flow control cannot shrink below the protocol initial connection window) and
+  `windowUpdateThreshold` accepted `0..2147483647` (default 0, immediate return). Any H2-capable
+  plan (explicit `.http2`, cleartext h2c `.negotiate`, https adaptive `.negotiate`) validates the
+  settings before any socket, handshake or actor start and refuses invalid values typed
+  `Error.invalidH2ReceiveWindow detail`; explicit `.http1` ignores them, and `h2ReceiveWindow` is
+  part of `PoolKey`. Defaults are byte-identical to the prior wire behavior (SETTINGS only
+  `ENABLE_PUSH: 0`, no stream-0 `WINDOW_UPDATE`, threshold-0 immediate per-frame/ack credit). A
+  non-default stream window appends `SETTINGS_INITIAL_WINDOW_SIZE`; a larger connection window
+  sends one stream-0 `WINDOW_UPDATE` with increment `connectionReceiveWindow - 65535` after
+  SETTINGS and before reading the server SETTINGS. Credit flushes on
+  `pending > 0 && (threshold == 0 || pending >= threshold || remainingWindow <= threshold)` in
+  stream-then-connection order; retaining DATA returns both windows' wire credit, non-retaining
+  stream credit is withheld until `.ackResponseData` (connection credit restored independently),
+  empty or padding-only DATA restores stream credit immediately, withheld stream credit is
+  discarded with the stream on retire/cancel/deadline/RST_STREAM/GOAWAY, and an acknowledgement
+  overflow retires only that stream with `RST_STREAM` FLOW_CONTROL_ERROR. Pure helpers are
+  `ReceiveWindowSettings`, `defaultReceiveWindowSettings`, `validate`, `clientSettingsFor`,
+  `initialConnectionWindowUpdate?` and `Multiplexer.initialStateWith`; `Multiplexer.newWithConfig`
+  validates before any carrier read/write while `Multiplexer.new` and the one-shot
+  `Http.H2.exchange` stay unchanged, and peer SETTINGS send-window changes, `.negotiate` ALPN
+  policy and H3 opt-in behavior are unchanged. For tv-fuse on release `v0.34.0`, use `.negotiate`
+  per endpoint (Cosmos H2 ALPN, Blob no ALPN/HTTP/1.1 fallback), shared Executor workers 1/2/4/8
+  (baseline 4), Blob H1 pool `maxConnections` ladder 1/2/4/8 (baseline 4 workers x 4 = 16
+  connections, `pendingLimit 64`), non-retaining `.streaming` with bounded consumption and
+  `coalesceChunkSize := some 65536` only for H2 piece coalescing; recommended `h2ReceiveWindow`
+  profiles to measure (not claimed defaults, default remains 65535/65535/0) are
+  `{ initialStreamWindowSize := 262144, connectionReceiveWindow := 1048576, windowUpdateThreshold := 65536 }`
+  and `{ initialStreamWindowSize := 1048576, connectionReceiveWindow := 8388608, windowUpdateThreshold := 262144 }`;
+  larger windows raise the per-stream/aggregate memory bound and retained bodies remain bounded
+  by the response frame budget and `maxBodyBytes`. The
+  existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
   nor `Std.Async`. Honest limitations of the HTTP/2 and HTTP/1.1 facade behavior are recorded
-  with the verification suites: HTTP/2 retaining and non-retaining `.streaming` enforce the
-  cumulative `maxBodyBytes` bound incrementally per DATA application payload (retaining at
-  arrival with sticky refusal and stream-scoped CANCEL, non-retaining on `next?`/`await` drain),
-  while non-`.streaming` HTTP/2 kinds (`.awaitOnly`, buffered, `.duplex`, `.subscription`)
-  retain their existing post-await/policy bound behavior; after the first GOAWAY a repeated GOAWAY with a lower
+  with the verification suites: HTTP/2 `maxBodyBytes` is enforced after await/completion for the
+  default retaining path rather than incrementally per DATA piece, while HTTP/2 non-retaining
+  enforces the cumulative bound incrementally on `next?` and `await` drain with sticky refusal;
+  after the first GOAWAY a repeated GOAWAY with a lower
   `lastStreamId` is ignored while draining; HTTP/1.1 cancel/deadline terminal await returns a
   synthetic head response (`ok status 200 body ""`) rather than a typed terminal failure; HTTP/2
   `ConnectionConfig` `limits` is part of `PoolKey` but not applied by the HTTP/2 connection, and
@@ -2802,9 +2848,7 @@ Run every command through the flake from the repository root.
   precomputed digest, left-to-right streaming fold with end and source read error, `.wholeBytes`
   streaming refusal before source open, `.wholeOrDigest` without digest refusal, hook refusal,
   `allowRetry`/profile-only/no-signer replay gates over GOAWAY); `CV11` honest gaps and limitations
-  (h2 `.awaitOnly` non-streaming `maxBodyBytes` typed `bodyTooLarge 4` outcome observed at await
-  while retaining HTTP/2 `.streaming` enforces incrementally and is covered by
-  `transport-leanin-client-h2-retaining-body-bound-contract`, repeated lower-`lastStreamId` GOAWAY
+  (h2 `maxBodyBytes` typed outcome enforced after await, repeated lower-`lastStreamId` GOAWAY
   observed in `CV5`, h1 cancel/deadline terminal await synthetic head response known limitation,
   H2 config `limits`/`recvChunkSize` application as an inspection limitation, idle retention/no
   reconnection observed in `CV1`); and `CV12` preservation/no production changes (compile-time
@@ -2813,9 +2857,8 @@ Run every command through the flake from the repository root.
   contracts checked separately). Known limitations are not masked: `GAP CV11` is emitted only when
   the observed h1 cancel/deadline terminal awaits match the synthetic `ok status 200 body ""`
   shape (otherwise the row fails) and states the known h1 stream-policy limitation; h2
-  `.awaitOnly` (non-streaming kind) observes the typed `bodyTooLarge 4` outcome at await while
-  retaining HTTP/2 `.streaming` enforces the bound incrementally at DATA arrival (covered by
-  `transport-leanin-client-h2-retaining-body-bound-contract`); repeated lower-`lastStreamId` GOAWAY while draining is observed in
+  `maxBodyBytes` is enforced after await/completion with the typed `bodyTooLarge 4` outcome (known
+  HTTP/2 body-bound limitation); repeated lower-`lastStreamId` GOAWAY while draining is observed in
   `CV5` (the draining connection ignores it, both streams complete on the old connection and no
   replacement is accepted, with drain/no-overlap invariants holding); H2 `ConnectionConfig`
   `limits`/`recvChunkSize` application is an inspection limitation (`CV2` verifies only that they
@@ -3341,6 +3384,48 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-coalesce-contract && lake exe transport-leanin-client-h2-coalesce-contract'
   ```
 
+- `transport-leanin` client HTTP/2 receive-window contract.
+  `transport-leanin-client-h2-receive-window-contract`
+  (`check/ClientH2ReceiveWindowContract.lean`, root module `ClientH2ReceiveWindowContract`,
+  `srcDir := "check"`, `lake_exe` linking `-luv -lssl -lcrypto`) runs from the package directory
+  against the check-owned loopback TLS peer `check/ClientH2ReceiveWindowPeer.c` (compiled with
+  `cc -O2 -std=c11 -Wall -Wextra -pthread ... -lssl -lcrypto` into a temporary directory outside
+  the repository), binding only `127.0.0.1`; it requires `TRANSPORT_LEANIN_H2_RW_PEER` (absolute
+  peer path) and `TRANSPORT_LEANIN_CERTS` (a writable certificate directory outside the repository
+  where the contract generates a loopback CA and `DNS:localhost` leaf with `openssl`) and prints
+  one `PASS <id>` or `FAIL <id>: detail` line per row. Its six rows are
+  `client-rw-refusal-poolkey` (invalid `h2ReceiveWindow` refused typed with detail before any
+  peer accept on `Standalone.new` and a `Client` request, distinct `PoolKey` values for
+  configurations differing only in `h2ReceiveWindow`, and explicit `.http1` ignoring the invalid
+  H2 setting), `client-rw-many-streams` (tuned TLS `.negotiate` advertising
+  `SETTINGS_INITIAL_WINDOW_SIZE 262144` and stream-0 `WINDOW_UPDATE 1048576-65535`, 8/16/32
+  concurrent small and large `.streaming` retaining responses with exact bytes on one accepted
+  connection, fewer batched `WINDOW_UPDATE`s than DATA frames with exact restored sums, and a
+  default control advertising no `INITIAL_WINDOW_SIZE`), `client-rw-nonretaining-backpressure` (a
+  paused non-retaining stream stalling at the configured stream window while a sibling completes,
+  consumption restoring credit, `coalesceChunkSize` none vs 65536 with exact bytes and summed
+  credit, and a `maxBodyBytes` crossing as a sticky stream-scoped refusal over a reusable
+  connection), `client-rw-peer-window-settings` (zero server initial window parking an upload
+  until a peer `WINDOW_UPDATE`, tuned-window response reception, a peer SETTINGS overflow failing
+  connection-level typed, and a small peer window still receiving the tuned response),
+  `client-rw-reset-goaway-sibling` (peer `RST_STREAM`, caller cancel and caller deadline each
+  scoped to their own stream while the sibling and a later request complete on one connection)
+  and `client-rw-h1-pool-control` (`.negotiate` against an HTTP/1.1-only ALPN peer completing
+  concurrent gated requests at `maxConnections` 1/2/4/8 within the pool bound with no H3 offered
+  and H2 settings not changing H1 behavior, while explicit `.http2` refuses the H1-only peer
+  typed). Its focused command is:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-h2-rw.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-rw-peer" check/ClientH2ReceiveWindowPeer.c -lssl -lcrypto &&
+    lake build transport-leanin-client-h2-receive-window-contract &&
+    TRANSPORT_LEANIN_H2_RW_PEER="$artifacts/h2-rw-peer" TRANSPORT_LEANIN_CERTS="$artifacts/certificates" \
+      lake exe transport-leanin-client-h2-receive-window-contract'
+  ```
+
 - `transport-leanin` client HTTP/2 retaining response-frame-budget contract.
   `transport-leanin-client-h2-retaining-budget-contract` (`check/ClientH2RetainingBudgetContract.lean`,
   root module `ClientH2RetainingBudgetContract`, `srcDir := "check"`, `lake_exe` linking
@@ -3361,24 +3446,6 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-retaining-budget-contract && lake exe transport-leanin-client-h2-retaining-budget-contract'
-  ```
-
-- `transport-leanin` client HTTP/2 retaining-body-bound contract.
-  `transport-leanin-client-h2-retaining-body-bound-contract`
-  (`check/ClientH2RetainingBodyBoundContract.lean`, root module
-  `ClientH2RetainingBodyBoundContract`, `srcDir := "check"`, `lake_exe` linking
-  `-luv -lssl -lcrypto`) runs from the package directory against check-owned in-process loopback
-  h2c and H1 peers on `127.0.0.1` ephemeral ports with deterministic gates and no wall-clock
-  sleep, elapsed-time assertion, public network or private state. Its rows are `RBB1`–`RBB8`:
-  incremental crossing before completion with sticky refusal, dropped queued events and a single
-  stream-scoped `RST_STREAM` CANCEL before release/reuse; exact-bound success; padding/empty
-  DATA and application-octet-only crossing; coalescing with the bound plus a non-retaining
-  control; the retaining 1,024-frame budget control; non-retaining control; reset/GOAWAY/cancel/
-  deadline/loss scoping and sibling continuation; and H1 unaffected. Each row prints
-  `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure:
-
-  ```bash
-  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-h2-retaining-body-bound-contract && lake exe transport-leanin-client-h2-retaining-body-bound-contract'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
@@ -4216,6 +4283,39 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   `--dry-run` validates the arguments, files and tools and prints one `tls-dry-run` line without
   building, generating certificates, writing output files or starting a server, and `--help`
   prints usage; both are non-measuring smoke/validation invocations.
+
+- Mixed HTTP/2 and HTTP/1.1 loopback client benchmark: asserts `bench/scripts/run-client-h2-mixed-bench.sh`
+  (driver template `bench/scripts/client-h2-mixed-driver.lean`, loopback TLS peer
+  `bench/scripts/http2-mixed-peer.c`) runs from the repository root inside one dev-shell
+  invocation, builds `TransportLeanin` once, compiles the peer into a temporary directory outside
+  the repository, generates runtime loopback CA and `DNS:localhost` leaf certificates with
+  `openssl` there, copies the driver into
+  `packages/transport-leanin/.lake/build/client-h2-mixed-bench/` and removes temporary state on
+  exit, and starts fresh `127.0.0.1` H1 and H2 peers per pass. It covers the tv-fuse shape: Blob
+  H1 `.negotiate` small pages (4 KiB, closed-loop 1000 requests) with `maxConnections` ladder
+  1/2/4/8, concurrency 8/16/32 and Executor workers 1/2/4/8; Blob large non-retaining bodies
+  (16/64 MiB, optional `--large-sizes 16,64,450`) at concurrency 1/2/4; Cosmos H2
+  manifest/slice/title-card/point/body mix at concurrency 2/4/8 under `default`, `tuned` and
+  `large` receive-window profiles plus an H1 comparison; mixed shared-Executor traffic (16/32
+  small page GETs plus two coalesced large H2 streams and four Cosmos queries); and coalescing
+  none vs 65536 on H2 streaming non-retaining. Options are `--arms`/`--matrix`,
+  `--workers-list`, `--max-connections-list`, `--concurrency-list`, `--requests`,
+  `--large-sizes`, `--h2-profiles`, `--rounds`, `--warmup`, `--out`, `--server-cpus`,
+  `--client-cpus`, `--driver-timeout` and `--help`; it prints fixed-order `h2mixmeta` keys
+  (including `git_head`, pin values and `script_sha256`/`driver_sha256`/`peer_sha256`,
+  `certs=generated`, `public_network=none`) and one fixed-order `h2mix` row per pass with
+  workload, route, protocol, settings, latency, throughput, CPU/RSS and peer accept fields, runs
+  with no public network and asserts no measured threshold; the recorded rows live in
+  `docs/PERFORMANCE.md` under **Recorded workstation development-loop mixed HTTP/2 and HTTP/1.1
+  client benchmark**. The shape contract is
+  `bench/contracts/h2-client-flow-shape.sh`; both commands are advisory, non-gating benchmark
+  entries consistent with the benchmark surface statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h2-client-flow-shape.sh
+  flock /run/current-system/sw/bin/flock /tmp/maren-heavy-build.lock \
+    nix develop "path:$PWD" -c bash bench/scripts/run-client-h2-mixed-bench.sh --out <external raw output directory>/h2-client-mixed
+  ```
 
 - Anchor workload contract: asserts the `anchor-workloads.sh` contract exercises the
   `anchor-hyper` server workload modes (`bodyless`, `small`, `upload`, `streaming`, `duplex`,
