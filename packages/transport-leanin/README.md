@@ -296,8 +296,7 @@ the class and detail (for example `HTTP/2 response frame budget exceeded: 1024 f
 `.streamProtocol error`); a prose detail never stands in for a class. The retry classifier marks
 `.streamProtocol _` retryable, preserving the prior flattened `receiveFailed` behavior for a peer
 protocol refusal, while non-idempotent replay remains governed by request
-idempotence/replayability and the signer `allowRetry`. `Error.unprocessedFor? (streamId : UInt32) :
-Error → Bool` is pure and matches `Http.Session.h2Unprocessed?`: true for typed
+idempotence/replayability and the signer `allowRetry`. `Error.unprocessedFor? (streamId : UInt32) : Error → Bool` is pure and matches `Http.Session.h2Unprocessed?`: true for typed
 `.streamProtocol (.reset 0x7)` (REFUSED_STREAM) and for GOAWAY above `streamId` (including
 `.goAwayUnprocessed lastStreamId`), false for other resets, GOAWAY at or below `streamId`, and
 non-protocol errors. The owner-checked
