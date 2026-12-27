@@ -2468,6 +2468,36 @@ Run every command through the flake from the repository root.
   '
   ```
 
+- `transport-std` deferred BodySource HTTPS contract.
+  `transport-std-bodysource-contract` (`packages/transport-std/check/BodySourceContract.lean`, root
+  module `BodySourceContract`, `srcDir := "check"`; loopback capture peer
+  `packages/transport-std/check/BodySourcePeer.c`) is a native executable target linking
+  `-lssl -lcrypto`. It creates a fresh temporary directory outside the repository with
+  `IO.FS.createTempDir`, generates a CA and localhost leaf certificate with `openssl`, compiles
+  `BodySourcePeer.c` with `cc -O2 -std=c11 -Wall -Wextra -pthread ... -lssl -lcrypto`, runs one
+  fresh peer per row, and removes the temporary directory afterwards. It requires `cc` and
+  `openssl` on `PATH`; the peer binds only `127.0.0.1`, no public network is used, and no
+  certificates are committed. Its eight rows are `bs-tls-16384-boundary`,
+  `bs-tls-16385-first-over-threshold`, `bs-tls-32768`, `bs-tls-16m-one-piece`,
+  `bs-tls-16m-split-16k`, `bs-tls-16m-split-64k`, `bs-tls-16m-whole-body` and
+  `bs-plain-32768`. The deferred TLS rows drive the public `TransportStd.openExchange` +
+  `Exchange.nextEventWhileSending` route with a known-length `Http.BodySource`; the whole-body
+  control uses `TransportStd.exchange` + `Exchange.nextEvent`, and the plain control uses plain
+  HTTP. Each row configures a relative 5000 ms `Config.deadline` under an outer
+  `timeout --kill-after=1s 120s` safety bound and asserts the exact captured request head bytes,
+  exact body byte count, the order-sensitive FNV-1a 64 digest of the deterministic pattern body,
+  a response status 200 with body `body-ok` and `.complete`, and peer `complete=1` with exit 0.
+  Each row prints `PASS <id>: <summary>` or `FAIL <id>: <details>`, and the executable exits
+  nonzero on failure.
+
+  ```bash
+  nix develop "path:$PWD" -c timeout --kill-after=1s 120s bash -c '
+    cd packages/transport-std &&
+    lake build transport-std-bodysource-contract &&
+    lake exe transport-std-bodysource-contract
+  '
+  ```
+
 - `transport-std` protocol negotiation contract. The standalone contract
   `packages/transport-std/check/ProtocolNegotiationContract.lean` has no `lake_exe` target and
   imports both `TransportStd.Negotiation` and `TransportLeanin.Negotiation`, so it runs through
