@@ -2022,7 +2022,7 @@ private partial def pumpStep (impl : Connection.Impl) (deadlineAt : Option Nat)
                           else
                             pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
                       | .wantRead =>
-                          pumpStep impl deadlineAt sendingRef allowSend true true pumpFuel
+                          pumpStep impl deadlineAt sendingRef allowSend writeWait true pumpFuel
             else
               match ← awaitPumpWake impl deadlineAt progress.wire
                   (if active then progress.pull else none)

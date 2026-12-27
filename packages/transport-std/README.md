@@ -221,7 +221,10 @@ refuses the request as the missing extension. That pairing is raw TLS status, no
 application exchange.
 
 The TLS pump drains session output after every operation and resumes a short plaintext write at the
-accepted offset. It passes transport EOF once through `Tls.Session.inputEof`. During response
+accepted offset. A deferred request body source of any length, including a known-length source
+larger than one 16 KiB TLS record and split pieces, is written across TLS records to completion,
+resuming accepted offsets beside the response read. It passes transport EOF once through
+`Tls.Session.inputEof`. During response
 reading, peer `close_notify` is a clean TLS end; TCP EOF without that alert is
 `Error.tls .truncated`. If EOF arrives while a request write waits for input, a clean
 `close_notify` returns a typed send failure because the request cannot be completed; bare TCP EOF
@@ -437,7 +440,8 @@ nix develop "path:$PWD" -c bash -c '
 '
 ```
 
-`lake build` elaborates the library and all three check executables; it does not run the checks.
+`lake build` elaborates the library and all four default-target check executables; it does not run
+the checks.
 Run the HTTP and runtime checks separately:
 
 ```bash
@@ -503,6 +507,36 @@ nix develop "path:$PWD" -c timeout --kill-after=1s 180s bash -c '
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-server-name-peer" check/TlsServerNamePeer.c -lssl -lcrypto
   lake build transport-std-tls-server-name-contract
   TRANSPORT_STD_TLS_SERVER_NAME_PEER="$artifacts/tls-server-name-peer" TRANSPORT_STD_TLS_SERVER_NAME_CERTS="$artifacts/certificates" lake exe transport-std-tls-server-name-contract
+'
+```
+
+The deferred BodySource HTTPS contract `transport-std-bodysource-contract`
+(`check/BodySourceContract.lean`, root module `BodySourceContract`, `srcDir := "check"`; loopback
+capture peer `check/BodySourcePeer.c`) is a native executable target linking `-lssl -lcrypto`.
+It is self-contained: it creates a fresh temporary directory outside the repository with
+`IO.FS.createTempDir`, generates a CA and localhost leaf certificate with `openssl`, compiles
+`check/BodySourcePeer.c` with
+`cc -O2 -std=c11 -Wall -Wextra -pthread ... -lssl -lcrypto`, runs one fresh peer per row, and
+removes the temporary directory afterwards. It requires `cc` and `openssl` on `PATH`; the peer
+binds only `127.0.0.1`, uses no public network, and commits no certificates. Its eight rows are
+`bs-tls-16384-boundary`, `bs-tls-16385-first-over-threshold`, `bs-tls-32768`,
+`bs-tls-16m-one-piece`, `bs-tls-16m-split-16k`, `bs-tls-16m-split-64k`,
+`bs-tls-16m-whole-body` and `bs-plain-32768`. The deferred TLS rows drive the public
+`TransportStd.openExchange` + `Exchange.nextEventWhileSending` route with a known-length
+`Http.BodySource`; `bs-tls-16m-whole-body` is the whole-body control through
+`TransportStd.exchange` + `Exchange.nextEvent`, and `bs-plain-32768` is the plain HTTP control.
+Each row configures a relative 5000 ms `Config.deadline` under an outer
+`timeout --kill-after=1s 120s` safety bound and asserts the exact captured request head bytes,
+exact body byte count, the order-sensitive FNV-1a 64 digest of the deterministic pattern body,
+a response status 200 with body `body-ok` and `.complete`, and peer `complete=1` with exit 0.
+Each row prints `PASS <id>: <summary>` or `FAIL <id>: <details>`, and the executable exits
+nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 120s bash -c '
+  cd packages/transport-std &&
+  lake build transport-std-bodysource-contract &&
+  lake exe transport-std-bodysource-contract
 '
 ```
 

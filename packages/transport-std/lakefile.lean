@@ -8,9 +8,11 @@ The `transport-std` package: the `Std.Async` HTTP adapter.
 `Std.Async.TCP.Socket.Client` and pumps `Http.Engine`, delivering the response head, body chunks,
 trailers and completion in arrival order. An `https` exchange drives the pinned shared TLS session
 over the same socket, and a negotiated `h2` on that one-shot route drives the one-stream
-`Http.H2.exchange`. The check executables `transport-std-check`, `transport-std-runtime-check` and
-`transport-std-h2-carrier-check` live beside it under `check/`; all are default targets, so a plain
-build elaborates them without running them.
+`Http.H2.exchange`. The check executables `transport-std-check`, `transport-std-runtime-check`,
+`transport-std-h2-carrier-check` and `transport-std-bodysource-contract` live beside it under
+`check/`; all are default targets, so a plain build elaborates them without running them. The
+`transport-std-tls-server-name-contract` check executable also lives under `check/` and is built on
+demand rather than as a default target.
 
 The shared HTTP package is the root library. The shared TLS session is pinned to its release tag
 so the delivered tree builds without a sibling checkout.
@@ -73,5 +75,14 @@ lean_exe «transport-std-h2-carrier-check» where
 runtime-certified loopback peers. -/
 lean_exe «transport-std-tls-server-name-contract» where
   root := `TlsServerNameContract
+  srcDir := "check"
+  moreLinkArgs := opensslLinkArgs
+
+/-- The deferred BodySource HTTPS contract executable: loopback capture peer rows across the
+16 KiB TLS record boundary and controls. It is a default target, so `lake build` elaborates it;
+compiling does not run it, and `lake exe transport-std-bodysource-contract` does. -/
+@[default_target]
+lean_exe «transport-std-bodysource-contract» where
+  root := `BodySourceContract
   srcDir := "check"
   moreLinkArgs := opensslLinkArgs
