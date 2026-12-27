@@ -42,8 +42,8 @@ The root package has no dependencies, and its import closure contains neither `L
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
 `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested contracts
-package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.34.1`
-(`8fd028ee28d00368e40c2fcfad1c31258f4ef099`).
+package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.34.2`
+(`10af664b9d93b25d63bb23b7f5d16472c01a5964`).
 
 The client-side HTTP/3 work is separate: the pure `Http.H3` core (RFC 9114 frames and SETTINGS,
 RFC 9204 QPACK with dynamic-insert decoding, request/response validation, and the pure connection
@@ -53,8 +53,9 @@ package exposes `TransportQuic` over leanin-quic's `QuicDriver` pinned at
 `v0.34.1` at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls` `v0.9.0` at
 `d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi` `v0.2.0` at
 `8541e02454cc9202f4bc681607d2ef726efc6662`). The package declares a direct top-level `leanin`
-`v0.34.1` requirement because the inherited `leanin-core` path entry in the upstream driver
-manifest resolves inside the materialized `leanin` checkout without editing leanin-quic. Its four
+`v0.34.2` requirement (`10af664b9d93b25d63bb23b7f5d16472c01a5964`) because the inherited
+`leanin-core` path entry in the upstream driver manifest resolves inside the materialized `leanin`
+checkout without editing leanin-quic. Its four
 fixture bundles under `packages/transport-quic/tests/fixtures/` provide offline provisioning.
 
 The end-to-end HTTP/3 client benchmark is loopback-only and runs through

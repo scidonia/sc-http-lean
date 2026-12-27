@@ -39,7 +39,7 @@ require «quic-driver» from git "https://github.com/scidonia/leanin-quic.git" @
 `«leanin-core»` path entry Lake cannot rebase out of a git-subdirectory package: pinning
 `leanin` here lets its own `leanin-core` path requirement resolve inside the materialized
 `leanin.git` checkout. -/
-require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.34.1"
+require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.34.2"
 
 /-- The public adapter library, rooted at `TransportQuic`. -/
 @[default_target]

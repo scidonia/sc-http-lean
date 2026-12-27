@@ -14,12 +14,12 @@ Scenario headings are the package contract register; the shell assertions live i
 - **Outcome:** the package `lakefile.lean` pins `http` from `../..`, `«quic-driver»` from
   `https://github.com/scidonia/leanin-quic.git` at
   `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` with subdirectory `packages/quic-driver`, and a
-  direct top-level `leanin` from `https://github.com/scidonia/leanin.git` at `v0.34.1`; the direct
+  direct top-level `leanin` from `https://github.com/scidonia/leanin.git` at `v0.34.2`; the direct
   `leanin` requirement is the documented workaround for the inherited `«leanin-core»` path entry
   materialized by the upstream driver manifest, so `leanin-core` resolves inside the
   `leanin.git` checkout without editing `leanin-quic`. The generated manifest records the honest
   shape: direct `leanin` (`inherited: false`, rev
-  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, inputRev `v0.34.1`, subDir null), direct
+  `10af664b9d93b25d63bb23b7f5d16472c01a5964`, inputRev `v0.34.2`, subDir null), direct
   `«quic-driver»` (`inherited: false`, leanin-quic URL, subDir `packages/quic-driver`, rev and
   inputRev `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8`), inherited `tls` (rev
   `d6496a88f9a08288b9fb418a40144095175deb86`, inputRev `v0.9.0`, subDir null), inherited
@@ -35,7 +35,7 @@ Scenario headings are the package contract register; the shell assertions live i
   dir `.lake/packages/quic-driver/packages/quic-driver/../..`), all with `copy: false`, with no
   unexpected entries. A fresh temporary copy excluding `.git` and `.lake` builds offline from
   the four tracked nonempty fixture bundles (`leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle`,
-  `leanin-v0.34.1.bundle`, `sc-tls-lean-v0.9.0.bundle`, `sc-crypto-lean-v0.2.0.bundle`) through
+  `leanin-v0.34.2.bundle`, `sc-tls-lean-v0.9.0.bundle`, `sc-crypto-lean-v0.2.0.bundle`) through
   bare repositories and `url.file://` git URL rewrites with `GIT_ALLOW_PROTOCOL=file`,
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, and `GIT_TERMINAL_PROMPT=0`; the offline
   build does not run `lake update` and leaves the manifest unchanged; positive controls resolve

@@ -18,7 +18,8 @@ premature route advertisement only.
   `TransportQuic` (not an `Http.Client` integration and not a server route). They record the
   leanin-quic pin `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (tag `v0.2.0`) and the
   inherited pins `leanin` `v0.34.1` at
-  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls` `v0.9.0` at
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099` (overridden by the package's direct top-level
+  `leanin` `v0.34.2` at `10af664b9d93b25d63bb23b7f5d16472c01a5964`), `sc_tls` `v0.9.0` at
   `d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi` `v0.2.0` at
   `8541e02454cc9202f4bc681607d2ef726efc6662`, plus the four offline fixture bundle names.
   They name the pure-core check files (`tests/h3/FrameContract.lean`,
