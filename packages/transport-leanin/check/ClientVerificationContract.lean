@@ -86,7 +86,9 @@
     left-to-right with end and source read error, wholeBytes streaming refusal before source
     open, wholeOrDigest without digest refusal; hook refusal; allowRetry/profile-only/no-signer
     replay gates over GOAWAY.
-  * CV11 honest gaps and limitations: h2 maxBodyBytes typed outcome (enforced after await);
+  * CV11 honest gaps and limitations: h2 `.awaitOnly` (non-streaming kind) maxBodyBytes typed
+    outcome observed at await while retaining HTTP/2 `.streaming` enforces incrementally at DATA
+    arrival (covered by `transport-leanin-client-h2-retaining-body-bound-contract`);
     repeated lower-lastStreamId GOAWAY observed (recorded in CV5); h1 cancel/deadline terminal
     await synthetic head response (known h1 stream-policy limitation); H2 ConnectionConfig
     `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are
@@ -104,9 +106,10 @@
     target. CV8 verifies pure `Negotiation.plan`/`Http.Protocol.decide` evidence and cleartext
     h1/h2c loopback peers; live TLS ALPN selection/refusal remains covered by existing
     `transport-leanin-check` tls-alpn rows.
-  * h2 `maxBodyBytes` is enforced after await/completion rather than incrementally per DATA
-    piece; CV11 verifies the typed `bodyTooLarge` outcome (`4` observed after await) and records
-    this timing as a known HTTP/2 body-bound limitation.
+  * Retaining HTTP/2 `.streaming` enforces `maxBodyBytes` incrementally at DATA arrival (covered
+    by `transport-leanin-client-h2-retaining-body-bound-contract`); non-streaming kinds such as
+    `.awaitOnly` still observe the typed `bodyTooLarge` outcome at await as CV11 verifies (`4`
+    observed).
   * Repeated GOAWAY with a lower lastStreamId while draining: CV5 observes that after the first
     GOAWAY the draining connection ignores a repeated lower lastStreamId GOAWAY (both streams
     complete on the old connection and no replacement is accepted); drain/no-overlap invariants
@@ -6333,7 +6336,7 @@ def runCV11 : IO Bool := do
             let deadlineRef ← IO.mkRef ("not-run", false)
             let bigRef ← IO.mkRef "not-run"
             let driver : LeanIn.Task.Async Unit := do
-              -- h2 maxBodyBytes typed outcome (enforced after await; limitation recorded).
+              -- h2 `.awaitOnly` maxBodyBytes typed outcome (non-streaming kind; retaining `.streaming` enforces incrementally).
               let sH2Cfg ← LeanIn.Task.Async.ofIO
                 (makeStandaloneConfigFor "http" portH2 (.negotiate) (pendingLimit := 16))
               match ← TransportLeanin.Client.Standalone.new e sH2Cfg controls with
@@ -6425,7 +6428,7 @@ def runCV11 : IO Bool := do
             else if cancelSynthetic && deadlineSynthetic then do
               -- Observed synthetic-head shapes match the documented limitation; report GAP, never PASS.
               let gapDetail :=
-                s!"h1 cancel/deadline terminal await returns synthetic head response (cancel={cancelDesc}, deadline={deadlineDesc}, known h1 stream-policy limitation); h2 maxBodyBytes typed outcome observed at await ({bigDesc}, known HTTP/2 body-bound limitation: enforced after await); H2 ConnectionConfig `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are inspection limitations (known HTTP/2 config limitations; the verified-TLS HTTP/2 route applies `recvChunkSize` as its TLS plaintext read bound and refuses zero before connect); idle retention/no background reconnect verified in CV1"
+                s!"h1 cancel/deadline terminal await returns synthetic head response (cancel={cancelDesc}, deadline={deadlineDesc}, known h1 stream-policy limitation); h2 `.awaitOnly` maxBodyBytes typed outcome observed at await ({bigDesc}, non-streaming kind; retaining HTTP/2 `.streaming` enforces incrementally per `transport-leanin-client-h2-retaining-body-bound-contract`); H2 ConnectionConfig `limits` application (not applied), and `recvChunkSize` on the cleartext HTTP/2 route, are inspection limitations (known HTTP/2 config limitations; the verified-TLS HTTP/2 route applies `recvChunkSize` as its TLS plaintext read bound and refuses zero before connect); idle retention/no background reconnect verified in CV1"
               IO.println s!"GAP CV11: {gapDetail}"
               (← IO.getStdout).flush
               pure true

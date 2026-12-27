@@ -21,7 +21,14 @@
 
   A `.streaming` handle opened with `retainBody := true` (the default) is retaining: the pure core
   accumulates the response body, the handle queues each non-empty DATA payload as it arrives, and
-  `await` returns the terminal response with that assembled body and its trailers. With
+  `await` returns the terminal response with that assembled body and its trailers. The handle
+  counts the cumulative response DATA application payload octets received on the lane (padding
+  excluded) against `maxBodyBytes` before each non-empty frame reaches the pure core: the exact
+  bound is accepted, and the frame that would cross it records a sticky `.refusal
+  (.bodyTooLarge limit)`, drops queued events, completes the handle refused, resets only that
+  stream with one `RST_STREAM` CANCEL, and is fed to the pure core only after retirement so its
+  connection credit is restored without storing payload or counting the frame budget. Both `next?`
+  and `await` return that sticky refusal. With
   `retainBody := false` the stream is submitted through `.submitNonRetaining`: the pure core stores
   no response body, emits `Observation.responseData` for each non-empty DATA application payload,
   restores connection credit in the same step, and withholds stream receive credit until
@@ -40,7 +47,7 @@
   response. Crossing that limit records a sticky `.refusal (.bodyTooLarge limit)` on the handle,
   resets only that stream with `RST_STREAM` CANCEL, and keeps the connection and siblings usable;
   the same sticky refusal is returned by both `next?` and `await`. Retaining streams keep the
-  existing 1,024-frame total cap, per-frame data events and assembled-body `await` unchanged.
+  existing 1,024-frame total cap and per-frame data events for responses within their body bound.
 
   A `.streaming` handle opened with `StreamOptions.coalesceChunkSize := some n` (`n > 0`) also
   coalesces at pop time: `nextEvent` and the non-retaining `await` drain consume the queue head
@@ -104,7 +111,8 @@ inductive H2StreamResult where
   | deadline
   /-- The stream failed with a typed client error. -/
   | failure (error : Error)
-  /-- A non-retaining stream crossed its response-body bound and was reset with a sticky refusal. -/
+  /-- A retaining or non-retaining stream crossed its response-body bound and was reset with a
+  sticky refusal. -/
   | refused (refusal : Http.Session.StreamRefusal)
 
 private def resultToResponse (result : Http.H2.Result) : Response :=
@@ -258,12 +266,17 @@ private structure H2HandleState where
   eventWaiters : Array (Latch Unit) := #[]
   /-- Whether this stream retains its response body (default) or streams it incrementally. -/
   retainBody : Bool := true
-  /-- The handle's response-body octet bound, applied to non-retaining delivery and draining. -/
+  /-- The handle's response-body octet bound, applied incrementally to retaining lane arrivals and
+  to non-retaining delivery and draining. -/
   limit : Nat := 0
+  /-- Cumulative response DATA application payload octets received on the lane for a retaining
+  stream, checked against `limit` as each non-empty frame arrives. -/
+  receivedBytes : Nat := 0
   /-- Cumulative response DATA application payload octets delivered by `next?` or drained by
   `await` on a non-retaining stream. -/
   deliveredBytes : Nat := 0
-  /-- The sticky `maxBodyBytes` refusal once a non-retaining stream crosses its body bound. -/
+  /-- The sticky `maxBodyBytes` refusal once a retaining stream crosses its body bound on arrival
+  or a non-retaining stream crosses its bound while delivering or draining. -/
   refusal? : Option Http.Session.StreamRefusal := none
   /-- The normalized pop-time DATA coalescing target in application payload octets; `0` keeps
   per-piece delivery. -/
@@ -1916,7 +1929,8 @@ private def handleGoAway (pc : Carrier) (shared : H2Shared)
 private inductive DataEntry where
   | foreign
   | auto
-  | streaming (retainBody : Bool)
+  | streaming (retainBody : Bool) (handle : H2HandleToken)
+      (stateCell? : Option (Std.Mutex H2HandleState))
   | pull (index : Nat) (item : ActiveStream) (waiter : Latch (Option ByteArray))
   | buffered
 
@@ -1928,7 +1942,7 @@ private def handleDataFrame (pc : Carrier) (shared : H2Shared)
     | none => pure .foreign
     | some (index, item) =>
         if item.kind == .streaming then
-          pure (.streaming item.retainBody)
+          pure (.streaming item.retainBody item.handle item.stateCell?)
         else if item.autoConsume then
           pure .auto
         else
@@ -1947,14 +1961,47 @@ private def handleDataFrame (pc : Carrier) (shared : H2Shared)
   | .buffered => pure (.ok ())
   | .foreign => applyEvent pc shared laneRef (.frame frame)
   | .auto => applyEvent pc shared laneRef (.frame frame)
-  | .streaming retainBody =>
+  | .streaming retainBody handle cell? =>
       if retainBody then
         let payload :=
           match Http.H2.Codec.applicationPayload? frame with
           | .ok bytes => bytes
           | .error _ => ByteArray.empty
-        applyEvent pc shared laneRef (.frame frame)
-          (if payload.isEmpty then none else some (frame.streamId, payload))
+        if payload.isEmpty then
+          applyEvent pc shared laneRef (.frame frame)
+        else
+          match cell? with
+          | none =>
+              applyEvent pc shared laneRef (.frame frame)
+                (some (frame.streamId, payload))
+          | some cell =>
+              let decision : Except
+                  (Http.Session.StreamRefusal × Array (Latch Unit)) Unit ←
+                pinnedLift do
+                  cell.atomically do
+                    let hs ← get
+                    let total := hs.receivedBytes + payload.size
+                    if total > hs.limit then
+                      let refusal := Http.Session.StreamRefusal.bodyTooLarge hs.limit
+                      let waiters := hs.eventWaiters
+                      set { hs with refusal? := some refusal, events := #[], eventsOffset := 0,
+                                     eventWaiters := #[] }
+                      pure (.error (refusal, waiters))
+                    else
+                      set { hs with receivedBytes := total }
+                      pure (.ok ())
+              match decision with
+              | .ok () =>
+                  applyEvent pc shared laneRef (.frame frame)
+                    (some (frame.streamId, payload))
+              | .error (refusal, waiters) =>
+                  pinnedIO do
+                    for waiter in waiters do
+                      Latch.resolve waiter shared.push (.ok ())
+                    completeHandle shared handle (.refused refusal)
+                  match ← applyEvent pc shared laneRef (.cancel frame.streamId) with
+                  | .error error => pure (.error error)
+                  | .ok () => applyEvent pc shared laneRef (.frame frame)
       else
         -- Non-retaining DATA reaches the pure core only; its `responseData` observation queues the
         -- handle event with the frame's wire credit, without a second `dataEvent?` copy.
@@ -3344,9 +3391,10 @@ private def crossBodyBound (shared : H2Shared) (handle : H2Handle)
   | .ok () => pure ()
 
 /-- One wait/pop iteration over a `.streaming` handle's event queue. Retaining streams pop each
-queued event unchanged. Non-retaining streams count DATA payload octets cumulatively against the
-handle's body limit, send one acknowledgement for each delivered piece, and record a sticky
-body-bound refusal whose crossing resets the stream instead of delivering the piece. -/
+queued event unchanged; their body bound is enforced incrementally as DATA arrives, and a sticky
+refusal precedes queued events. Non-retaining streams count DATA payload octets cumulatively
+against the handle's body limit, send one acknowledgement for each delivered piece, and record a
+sticky body-bound refusal whose crossing resets the stream instead of delivering the piece. -/
 private partial def nextEventLoop (shared : H2Shared) (handle : H2Handle) :
     LeanIn.Task.Async H2EventOutcome := do
   let cell := handleStateCell handle
@@ -3491,7 +3539,8 @@ private inductive AwaitWait where
 /-- Wait for the stream's terminal response. For await-only streams this starts consuming;
 for duplex and subscription streams it drains remaining buffered response data and then waits.
 For a retaining `.streaming` stream the terminal response carries the assembled body and
-trailers. For a non-retaining `.streaming` stream any unread events are drained without
+trailers, or the sticky body-bound refusal when the bound was crossed on arrival. For a
+non-retaining `.streaming` stream any unread events are drained without
 retention, data pieces are acknowledged and counted against the handle's body limit, and the
 cached response carries metadata and trailers with an empty body; a repeated `await` returns
 that same response, and a body-bound crossing returns the sticky refusal after resetting only
@@ -3504,46 +3553,52 @@ def H2Connection.awaitResponse (conn : H2Connection) (handle : H2Handle) :
   if !hs.retainBody then
     awaitNonRetainingLoop shared handle
   else
-    match hs.result? with
-    | some result => pure (.ok result)
+    match hs.refusal? with
+    | some refusal => pure (.ok (.refused refusal))
     | none =>
-        let outcome : Except Error (AwaitWait × WakeActions) ←
-          LeanIn.Task.Async.ofIO do
-            shared.state.atomically do
-              let st ← get
-              match validEntry? st (handleToken handle) with
-              | some entry =>
-                  match entry.result? with
-                  | some result =>
-                      pure (Except.ok (AwaitWait.resolved result, {}))
-                  | none =>
-                      if st.closed then
-                        pure (Except.ok (AwaitWait.resolved (.failure .closed), {}))
-                      else
-                        let latch ← Latch.new (α := H2StreamResult)
-                        let updated :=
-                          { entry with awaitWaiters := entry.awaitWaiters.push latch }
-                        let st' := putEntry st (handleToken handle) updated
-                        let (st'', wake) := notifyWorkState
-                          { st' with
-                              commands :=
-                                st'.commands.push (.wakeAwait (handleToken handle)) }
-                        set st''
-                        pure (Except.ok (AwaitWait.waiting latch, wake))
-              | none => pure (Except.ok (AwaitWait.stale, {}))
-        match outcome with
-        | .error error => pure (.error error)
-        | .ok (wait, wake) => do
-            let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
-            match wait with
-            | .resolved result => pure (.ok result)
-            | .waiting latch => latch.await
-            | .stale =>
-                let now ← LeanIn.Task.Async.ofIO do
-                  (handleStateCell handle).atomically do pure (← get).result?
-                match now with
-                | some result => pure (.ok result)
-                | none => pure (.ok (.failure .closed))
+        match hs.result? with
+        | some result => pure (.ok result)
+        | none =>
+            let outcome : Except Error (AwaitWait × WakeActions) ←
+              LeanIn.Task.Async.ofIO do
+                shared.state.atomically do
+                  let st ← get
+                  match validEntry? st (handleToken handle) with
+                  | some entry =>
+                      match entry.result? with
+                      | some result =>
+                          pure (Except.ok (AwaitWait.resolved result, {}))
+                      | none =>
+                          if st.closed then
+                            pure (Except.ok (AwaitWait.resolved (.failure .closed), {}))
+                          else
+                            let latch ← Latch.new (α := H2StreamResult)
+                            let updated :=
+                              { entry with awaitWaiters := entry.awaitWaiters.push latch }
+                            let st' := putEntry st (handleToken handle) updated
+                            let (st'', wake) := notifyWorkState
+                              { st' with
+                                  commands :=
+                                    st'.commands.push (.wakeAwait (handleToken handle)) }
+                            set st''
+                            pure (Except.ok (AwaitWait.waiting latch, wake))
+                  | none => pure (Except.ok (AwaitWait.stale, {}))
+            match outcome with
+            | .error error => pure (.error error)
+            | .ok (wait, wake) => do
+                let _ ← LeanIn.Task.Async.ofIO (fireWake shared wake)
+                match wait with
+                | .resolved result => pure (.ok result)
+                | .waiting latch => latch.await
+                | .stale =>
+                    let now ← LeanIn.Task.Async.ofIO do
+                      (handleStateCell handle).atomically do
+                        let hs ← get
+                        pure (hs.refusal?, hs.result?)
+                    match now with
+                    | (some refusal, _) => pure (.ok (.refused refusal))
+                    | (none, some result) => pure (.ok result)
+                    | (none, none) => pure (.ok (.failure .closed))
 
 /-- Send a cancel signal for one handle. The lane routes it to the pure core, which emits one
 `RST_STREAM` for an active stream or retires a queued stream before any wire write. -/

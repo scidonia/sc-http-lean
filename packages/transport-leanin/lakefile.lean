@@ -357,6 +357,18 @@ lean_exe «transport-leanin-client-h2-retaining-budget-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The pinned HTTP/2 retaining body-bound behavior contract: the public
+`TransportLeanin.Client` `Standalone`/`Client` `.streaming` routes drive incremental
+`maxBodyBytes` refusal on the default retaining path, exact-bound success, padding/empty DATA,
+coalescing, the 1,024-frame budget control, non-retaining control, reset/GOAWAY/cancel/deadline
+scoping and an HTTP/1.1 preservation control against the check-owned in-process loopback peers
+on `127.0.0.1`. Its root module arrives with the check source, and the executable links the same
+system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-client-h2-retaining-body-bound-contract» where
+  root := `ClientH2RetainingBodyBoundContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The pinned HTTP/2 coalescing behavior contract: public `TransportLeanin.Client`
 `Standalone`/`Client` `.streaming` streams with `coalesceChunkSize` set drive the check-owned
 in-process loopback h2c peer on `127.0.0.1`, with a compact loopback HTTP/1.1 peer preserving

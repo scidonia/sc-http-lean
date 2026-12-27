@@ -311,10 +311,21 @@ failure and over-bound refusal close the HTTP/1.1 carrier and remove it from the
 non-retaining stream receive credit is withheld per stream until consumption, so unconsumed
 data on one stream is bounded by that stream's receive window (65,535 octets by default) while
 connection credit is restored so siblings proceed; non-retaining DATA frames are exempt from the
-1024-frame response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`,
-`.awaitOnly`, `.duplex`, `.subscription` and all H1 behavior are unchanged; non-`.streaming`
-kinds with `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening
-a stream or sending request bytes.
+1024-frame response budget while header blocks keep it. Default retaining HTTP/2 `.streaming`
+enforces cumulative response DATA application payload octets incrementally at arrival against
+`options.maxBodyBytes` or the destination/client limit (padding excluded; exact bound allowed):
+crossing records sticky `.refusal (.bodyTooLarge limit)` on `next?`/`await`, drops queued
+events so refusal precedes them, resets only that stream with one `RST_STREAM` CANCEL, feeds
+the crossing frame through the retired-stream path for connection credit without retaining its
+payload or spending active-stream frame budget, and keeps the connection, siblings and reuse
+usable. Below the bound, assembled body, metadata, trailers and `await` are unchanged; padding
+and empty DATA, coalescing (application payload counted once at arrival and pop-time merge),
+the 1,024-frame response budget for responses within their body bound, non-retaining,
+reset/GOAWAY/cancel/deadline, TLS H2/h2c and H1 behavior are unchanged. Non-`.streaming` HTTP/2
+kinds (`.awaitOnly`, buffered, `.duplex`, `.subscription`) retain their existing
+post-await/policy bound behavior; all H1 behavior is unchanged; non-`.streaming` kinds with
+`retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening a stream or
+sending request bytes.
 
 With `coalesceChunkSize := some n` (`n > 0`) on an HTTP/2 `.streaming` handle, consecutive
 already-queued same-stream non-empty `.data` events merge at pop time into one `.data` event of
@@ -330,8 +341,9 @@ stream receive credit; unconsumed data stays bounded by the stream receive windo
 octets by default), and no persistent coalescing buffer, task or wire frame is added. A
 coalesced event's application-payload octets count once cumulatively against `maxBodyBytes`, and
 a crossing event records the sticky typed `.refusal (.bodyTooLarge limit)` and resets only that
-stream with `RST_STREAM` CANCEL as in the per-piece path. Retaining and non-retaining HTTP/2
-`.streaming` default behavior and HTTP/1.1 behavior are unchanged. Because the client advertises
+stream with `RST_STREAM` CANCEL as in the per-piece path. Default retaining HTTP/2 `.streaming`
+behavior below the bound, non-retaining HTTP/2 `.streaming` behavior, and HTTP/1.1 behavior are
+unchanged. Because the client advertises
 a 16,384-octet receive frame limit and the stream receive window is 65,535 octets, non-retaining
 coalescing with 16 KiB frames is bounded by the queued window at 3 frames/49,152 octets even
 for a larger target, while retaining mode's immediate credit can reach a 4x16 KiB/64 KiB target.
@@ -514,11 +526,15 @@ failure, cancel or deadline closes it, and HTTP/2 publishes the early response h
 `Http.H2.Multiplexer.stepObserved` through `H2Connection.nextEvent`. Pooled `Client`
 (`Config.pool`) uses the same path, and the generic `Http.Session.Pool` `openStreamRaw`
 `.streaming` route serves the same event order over a carrier's `exchangeStream` with reuse and
-close-on-abandon. With the default `retainBody := true`, `await` returns the assembled body;
-with `retainBody := false` on this `TransportLeanin.Client` HTTP/1.1 or HTTP/2 `.streaming`
-handle, `await` drains unread pieces without retaining and returns the terminal metadata and
-trailers with an empty body, with HTTP/2 resetting only an over-bound stream and leaving the
-connection reusable (see Configuration and errors). On HTTP/2 `.streaming`,
+close-on-abandon. With the default `retainBody := true`, a below-bound response assembles and
+`await` returns the body; on HTTP/2 `.streaming`, crossing the bound refuses incrementally at
+DATA arrival with sticky `.refusal (.bodyTooLarge limit)` on `next?`/`await`, dropping queued
+events, resetting only that stream with one `RST_STREAM` CANCEL, and keeping the connection
+reusable (see Configuration and errors). With `retainBody := false` on this
+`TransportLeanin.Client` HTTP/1.1 or HTTP/2 `.streaming` handle, `await` drains unread pieces
+without retaining and returns the terminal metadata and trailers with an empty body, with
+HTTP/2 resetting only an over-bound stream and leaving the connection reusable (see
+Configuration and errors). On HTTP/2 `.streaming`,
 `coalesceChunkSize` selects pop-time coalescing of already-queued consecutive `.data` events as
 described under Configuration and errors.
 
@@ -534,7 +550,9 @@ contract `check/ClientStreamingContract.lean`, the non-retaining HTTP/1.1 stream
 `transport-leanin-client-http2-non-retaining-contract`
 (`check/ClientHttp2NonRetainingContract.lean`), the HTTP/2 retaining response-frame-budget
 contract `transport-leanin-client-h2-retaining-budget-contract`
-(`check/ClientH2RetainingBudgetContract.lean`), the HTTP/2 coalescing contract
+(`check/ClientH2RetainingBudgetContract.lean`), the HTTP/2 retaining-body-bound contract
+`transport-leanin-client-h2-retaining-body-bound-contract`
+(`check/ClientH2RetainingBodyBoundContract.lean`), the HTTP/2 coalescing contract
 `transport-leanin-client-h2-coalesce-contract` (`check/ClientH2CoalesceContract.lean`) and the
 verified TLS HTTP/2 contract `transport-leanin-tls-h2-client-contract`
 (`check/TlsH2ClientContract.lean`, loopback peer `check/TlsH2Peer.c`); the client facade
@@ -1110,8 +1128,9 @@ attempt/hop with destination binding and streaming digest, and preservation bind
 existing `Pool`/`H2` surfaces. CV11 records known limitations: `GAP CV11` is emitted when the h1
 cancel/deadline terminal await returns the synthetic head response `ok status 200 body ""`,
 stating that known h1 stream-policy limitation rather than verified behavior, and the row records
-the h2 `maxBodyBytes` after-await enforcement, the repeated lower `lastStreamId` GOAWAY while
-draining observed in CV5, and the H2 config `limits`/`recvChunkSize` inspection limitation
+the h2 `.awaitOnly` non-streaming `maxBodyBytes` typed `bodyTooLarge` outcome observed at await
+while retaining HTTP/2 `.streaming` enforces incrementally (covered by
+`transport-leanin-client-h2-retaining-body-bound-contract`), the repeated lower `lastStreamId` GOAWAY while draining observed in CV5, and the H2 config `limits`/`recvChunkSize` inspection limitation
 (HTTP/2 `limits` is not applied; `recvChunkSize` is applied only as the TLS plaintext read bound
 on the verified TLS HTTP/2 route and is part of `PoolKey`). Live TLS ALPN handshake is not re-run
 here because `lake env lean --run` loads the LeanIn dynlibs but does not link `sc_tls`'s
@@ -1570,6 +1589,27 @@ nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
   lake build transport-leanin-client-h2-retaining-budget-contract &&
   lake exe transport-leanin-client-h2-retaining-budget-contract'
+```
+
+The HTTP/2 retaining-body-bound contract is
+`transport-leanin-client-h2-retaining-body-bound-contract`
+(`check/ClientH2RetainingBodyBoundContract.lean`, root module
+`ClientH2RetainingBodyBoundContract`, `srcDir := "check"`, `lake_exe` linking
+`-luv -lssl -lcrypto`). It runs from the package directory against check-owned in-process
+loopback h2c and H1 peers on `127.0.0.1` ephemeral ports with deterministic gates and no
+wall-clock sleep, elapsed-time assertion, public network or private state. Its rows are
+`RBB1`–`RBB8`: incremental crossing before completion with sticky refusal, dropped queued events
+and a single stream-scoped `RST_STREAM` CANCEL before release/reuse; exact-bound success;
+padding/empty DATA and application-octet-only crossing; coalescing with the bound plus a
+non-retaining control; the retaining 1,024-frame budget control; non-retaining control;
+reset/GOAWAY/cancel/deadline/loss scoping and sibling continuation; and H1 unaffected. Each row
+prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-client-h2-retaining-body-bound-contract &&
+  lake exe transport-leanin-client-h2-retaining-body-bound-contract'
 ```
 
 The client HTTP/2 duplex receive-cancellation contract is
