@@ -33,6 +33,55 @@
     foreign lane place on the handle's own worker and return its own stream id, events, response,
     completion, cancel and deadline outcomes while the peer observes scoped CANCEL resets; a
     stopped-lane placement returns typed `.stream (.transport .closed)`.
+  * `AE4 async-embed-h1-pool-sizing`: one shared multi-carrier Executor over an HTTP/1.1-only
+    loopback TLS endpoint with `.negotiate` selecting HTTP/1.1; `Client.runOn`/`openStreamOn`
+    complete exact 4 KiB `/small`/`/page` GETs at concurrency 8/16/32 for `maxConnections`
+    1/2/4/8 with accepted connections bounded per worker and reuse observed; a held request with
+    small `pendingLimit` returns typed `busy` before any refused request bytes are written; 16 MiB
+    and 64 MiB non-retaining `.streaming` responses deliver exact streamed byte counts and
+    repeated-tag patterns with empty-body metadata from `awaitOn`.
+  * `AE5 async-embed-h2-multiplex`: one shared multi-carrier Executor over an HTTP/2 loopback TLS
+    endpoint with `.negotiate` selecting `h2`; `Client.openStreamOn`/`runOn` run gated concurrent
+    batches at concurrency 2/4/8 on one reused HTTP/2 connection per worker and origin, with
+    distinct positive odd stream ids bound to the peer's requests and exact HTTP/2 responses,
+    independent sibling completion, observed accepted connection counts, and no HTTP/1.1
+    application bytes.
+  * `AE6 async-embed-stream-signals-reset-goaway`: owner-lane `cancelOn` and `deadlineOn` each
+    send exactly one client `RST_STREAM` CANCEL for only their stream while a sibling completes;
+    the peer's `/reset/<tag>` sends RST_STREAM code 7 scoped to its stream while a sibling
+    completes and a later request reuses the connection; the `h2-goaway` peer mode leaves the
+    stream above last-stream-id 1 typed `goAwayUnprocessed 1` with no replay, drains the below
+    stream and serves a fresh request on a replacement connection; calls use
+    `nextOn?`/`awaitOn`/`cancelOn`/`deadlineOn`.
+  * `AE7 async-embed-mixed-nonblocking`: one shared multi-carrier Executor at worker counts
+    1/2/4/8 runs FUSE-like lane tasks with 16 small page GETs, four small HTTP/2 queries and two
+    large non-retaining streams across the HTTP/1.1 and HTTP/2 endpoints while one `/gate` response
+    is held at the peer until `RELEASE`; lane counters and join entries record progress without
+    elapsed assertions; owner-lane `*On` stream operations succeed while direct foreign/unbound
+    calls refuse typed; `closeAsync` is typed/idempotent, connections are observed closed, and
+    post-close calls report typed `closed`.
+  * `AE8 async-embed-negotiate-per-endpoint`: two loopback TLS endpoints in one shared Executor,
+    an `h2`-selecting endpoint and an `h1-only` endpoint; `.negotiate` selects `h2`/version 2 on
+    one and `http/1.1`/version 1 on the other; explicit `.http2` against `h1-only` is refused
+    typed `Failure.transport (.transport (.tlsFailed .handshake))` with zero application bytes
+    and no fallback; explicit `.http1` and `.negotiate` controls succeed; `.http3` returns typed
+    `protocolRefused` without opening a socket.
+  * `AE9 async-embed-close-async`: `closeAsync` called on a shared-executor lane while another
+    task holds active work marks closing first so new/queued calls return typed `closing` with no
+    new wire bytes; active work drains on release or fails typed `drainDeadline` under the
+    harness clock; pooled refcount release and connection close are observed; the first typed
+    close failure is returned on peer loss and `none` on clean close; concurrent/second
+    `closeAsync` return `none`, post-close calls report `closed`; worker-lane IO `Client.close`
+    returns typed `.busy`, unpinned IO `Client.close` returns `none`, already-stopped executors
+    return `none`; `Standalone.closeOn` is owner-bound and idempotent.
+  * `AE10 async-embed-shared-matrix-diagnostic`: one process runs the shared-executor matrix
+    over workers 1/2/4/8, HTTP/1.1 `maxConnections` 1/2/4/8 with concurrency 8/16/32, HTTP/2
+    multiplex concurrency 2/4/8, representative 16 MiB HTTP/1.1 and 64 MiB HTTP/2 non-retaining
+    streams, and the mixed run; every cell asserts exact bodies/patterns, stream binding and
+    connection bounds and prints `OBSERVE` diagnostics (`worker_count`, `max_connections`,
+    `concurrency`, `endpoint_mode`, `accepted_connections`, `completed_requests`,
+    `streamed_bytes`, `elapsed_ms`, `stream_ids`) with no timing threshold; loopback peers and
+    runtime-generated certificates only.
 
   Run from the package directory after compiling the peer outside the repository:
     cc -O2 -std=c11 -Wall -Wextra -pthread -o <tmp>/async-embed-peer check/AsyncEmbedPeer.c \
@@ -43,6 +92,7 @@
 -/
 import Http.Client.Config
 import Http.Client.Profile
+import Http.H2
 import Http.Client.Signer
 import Http.Protocol
 import Http.Session
@@ -664,7 +714,7 @@ def startPeer (executable : String) (args : Array String) : IO Peer := do
                 if !(← sendLine "COUNT") then pure none
                 else do
                   let mut answer : Option Nat := none
-                  let mut fuel := 128
+                  let mut fuel := 4096
                   while fuel > 0 && answer.isNone do
                     fuel := fuel - 1
                     match ← readLine? with
@@ -775,6 +825,9 @@ def peerAcceptLines (lines : List String) : List String :=
 
 def peerAlpnSelected (lines : List String) : List String :=
   peerValues "ALPN SELECTED " lines
+
+def peerAlpnOffered (lines : List String) : List String :=
+  peerValues "ALPN OFFERED " lines
 
 def peerCloseLines (lines : List String) : List String :=
   lines.filter fun line => line.startsWith "CLOSE "
@@ -1413,6 +1466,1902 @@ def runAE3 (exe : String) (certs : CertPaths) : IO (List String) := do
             ".stream (.transport .closed)" stoppedOut)
     pure (failures ++ stoppedFailures)
 
+/-! ## Shared helpers for rows AE4-AE10 -/
+
+def makeEmbedClientConfig (caFile : String)
+    (protocol : Http.Protocol.Preference := .negotiate)
+    (maxConnections : Nat := 1) (pendingLimit : Nat := 64)
+    (drainDeadlineMs : Nat := 5000) (maxBodyBytes : Nat := 8192)
+    (pool : Option TransportLeanin.Client.OriginPool := none)
+    (recvChunkSize : UInt64 := 65536) :
+    TransportLeanin.Client.Config :=
+  { connection := {
+      protocol := protocol
+      tls := { verification := { caFile := some caFile } }
+      recvChunkSize := recvChunkSize }
+    retry := { maxAttempts := 1 }
+    maxBodyBytes := maxBodyBytes
+    maxConnections := maxConnections
+    pendingLimit := pendingLimit
+    drainDeadlineMs := drainDeadlineMs
+    pool := pool }
+
+/-- Whether `bytes` equals the repeated `tag` pattern continuing from `offset`. -/
+def patternMatches (tag : String) (offset : Nat) (bytes : ByteArray) : Bool :=
+  let pattern := tag.toUTF8
+  if pattern.size == 0 then false
+  else Id.run do
+    let mut i := 0
+    let mut ok := true
+    while ok && i < bytes.size do
+      if bytes.get! i != pattern.get! ((offset + i) % pattern.size) then
+        ok := false
+      i := i + 1
+    return ok
+
+def responsePatternFailures (label : String) (expectedMajor : Nat) (tag : String)
+    (length : Nat) (response : Response) : List String :=
+  (if response.status.code != 200 then
+    [s!"{label}: expected status 200, got {response.status.code}"]
+   else [])
+  ++ (if response.version.major != expectedMajor then
+    [s!"{label}: expected HTTP version major {expectedMajor}, got {response.version.major}"]
+   else [])
+  ++ (match headerOf? response.headers "x-peer-tag" with
+      | some value =>
+          if value == tag then []
+          else [s!"{label}: expected x-peer-tag {reprStr tag}, got {reprStr value}"]
+      | none => [s!"{label}: expected x-peer-tag {reprStr tag}, got no header"])
+  ++ (if response.body.size != length then
+      [s!"{label}: expected {length} body octets, got {response.body.size}"]
+     else if length == 0 || patternMatches tag 0 response.body then []
+     else [s!"{label}: body bytes do not match repeated {reprStr tag}"])
+
+def expectRunOkPattern (label : String) (expectedMajor : Nat) (tag : String)
+    (length : Nat)
+    (outcome : Except (Http.Session.Failure TransportLeanin.Client.Error) Response) :
+    List String :=
+  match outcome with
+  | .ok response => responsePatternFailures label expectedMajor tag length response
+  | .error failure =>
+      [s!"{label}: expected HTTP/{expectedMajor} 200/{tag}, got error {reprStr failure}"]
+
+def expectStreamOkPattern (label : String) (expectedMajor : Nat) (tag : String)
+    (length : Nat)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) Response) :
+    List String :=
+  match outcome with
+  | .ok response => responsePatternFailures label expectedMajor tag length response
+  | .error failure =>
+      [s!"{label}: expected HTTP/{expectedMajor} 200/{tag}, got error {reprStr failure}"]
+
+def isPendingBusyFailure : Http.Session.Failure TransportLeanin.Client.Error → Bool
+  | .transport (.busy _) => true
+  | _ => false
+
+def isBusyError : TransportLeanin.Client.Error → Bool
+  | .busy _ => true
+  | _ => false
+
+def isClosingFailure : Http.Session.Failure TransportLeanin.Client.Error → Bool
+  | .transport .closing => true
+  | _ => false
+
+def isStreamClosing : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream (.transport .closing) => true
+  | _ => false
+
+def isStreamClosedFailure : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream (.transport .closed) => true
+  | _ => false
+
+def isTlsHandshakeFailure : Http.Session.Failure TransportLeanin.Client.Error → Bool
+  | .transport (.transport (.tlsFailed .handshake)) => true
+  | _ => false
+
+def isProtocolRefusedFailure : Http.Session.Failure TransportLeanin.Client.Error → Bool
+  | .transport (.protocolRefused _) => true
+  | _ => false
+
+def isGoAwayUnprocessedStream (lastStreamId : UInt32) :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream (.transport (.goAwayUnprocessed id)) => id == lastStreamId
+  | _ => false
+
+def isResetStream (code : UInt32) :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream (.transport (.transport (.receiveFailed detail))) =>
+      detail == s!"HTTP/2 protocol refusal: {reprStr (Http.H2.ProtocolError.reset code)}"
+  | _ => false
+
+def isDrainDeadlineStream :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream (.transport .drainDeadline) => true
+  | _ => false
+
+def isDrainDeadlineFailure :
+    Http.Session.Failure TransportLeanin.Client.Error → Bool
+  | .transport .drainDeadline => true
+  | _ => false
+
+def pathsMatchSet (expected actual : List String) : Bool :=
+  expected.length == actual.length
+    && expected.all (fun path => actual.contains path)
+    && actual.all (fun path => expected.contains path)
+
+def expectCloseNone (label : String) (outcome : Option TransportLeanin.Client.Error) :
+    List String :=
+  match outcome with
+  | none => []
+  | some err => [s!"{label}: expected close none, got some {reprStr err}"]
+
+def yieldOneRound : LeanIn.Task.Async Unit := do
+  let task ← LeanIn.Task.Async.spawn (pure () : LeanIn.Task.Async Unit)
+  LeanIn.Task.Async.await task
+
+def runUnpinnedIO {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (action : IO α) : LeanIn.Task.Async α := do
+  let cell ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new (α := α))
+  let _task ← LeanIn.Task.Async.ofIO (IO.asTask (do
+    let value ← action
+    LeanIn.Task.Join.resolveFirst cell push value))
+  awaitJoinCell cell
+
+def controlsWithClock {cap : Nat} (e : LeanIn.Runtime.Executor cap) :
+    IO (IO TransportLeanin.Controls × LeanIn.Runtime.HarnessClock) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+    (LeanIn.Runtime.sharedPush e)
+  let controls : IO TransportLeanin.Controls :=
+    TransportLeanin.Controls.withoutStop hooks clock
+  pure (controls, hc)
+
+partial def advanceHarnessPending (hc : LeanIn.Runtime.HarnessClock)
+    (advances quiet : Nat) : LeanIn.Task.Async Unit := do
+  if advances == 0 then
+    pure ()
+  else do
+    yieldOneRound
+    let pending ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.pending hc)
+    if pending > 0 then do
+      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.advance hc)
+      advanceHarnessPending hc (advances - 1) 16
+    else if quiet > 0 then
+      advanceHarnessPending hc advances (quiet - 1)
+    else
+      pure ()
+
+partial def awaitHarnessPending (hc : LeanIn.Runtime.HarnessClock) (fuel : Nat) :
+    LeanIn.Task.Async Unit := do
+  if fuel == 0 then pure ()
+  else
+    let pending ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.HarnessClock.pending hc)
+    if pending > 0 then pure ()
+    else do
+      yieldOneRound
+      awaitHarnessPending hc (fuel - 1)
+
+/-- Consume one `.streaming` handle through `nextOn?`/`awaitOn` and verify exact events,
+streamed count, pattern and await metadata. Returns failures and the streamed octet count. -/
+def consumeStreaming (label : String) (expectedMajor : Nat) (tag : String)
+    (expectedLength : Nat) (retainBody : Bool)
+    (handle : TransportLeanin.Client.StreamHandle) :
+    LeanIn.Task.Async (List String × Nat) := do
+  let mut failures : List String := []
+  let mut offset := 0
+  let mut headSeen := false
+  let mut ended := false
+  let mut guard := 0
+  while !ended && guard < 200000 do
+    guard := guard + 1
+    let ev ← TransportLeanin.Client.StreamHandle.nextOn? handle
+    match ev with
+    | .error failure =>
+        failures := failures ++ [s!"{label}: nextOn? error {reprStr failure}"]
+        ended := true
+    | .ok none =>
+        failures := failures ++ [s!"{label}: nextOn? none before end"]
+        ended := true
+    | .ok (some (.head response)) =>
+        headSeen := true
+        failures := failures
+          ++ (if response.status.code != 200 then
+                [s!"{label}: expected head status 200, got {response.status.code}"]
+              else [])
+          ++ (if response.version.major != expectedMajor then
+                [s!"{label}: expected head version major {expectedMajor}, got {response.version.major}"]
+              else [])
+          ++ (match headerOf? response.headers "x-peer-tag" with
+              | some value =>
+                  if value == tag then []
+                  else [s!"{label}: expected head x-peer-tag {reprStr tag}, got {reprStr value}"]
+              | none => [s!"{label}: expected head x-peer-tag {reprStr tag}, got no header"])
+    | .ok (some (.data bytes)) =>
+        if bytes.size == 0 then
+          failures := failures ++ [s!"{label}: empty data event"]
+        else if !patternMatches tag offset bytes then
+          failures := failures ++
+            [s!"{label}: data at offset {offset} ({bytes.size} octets) did not match repeated {reprStr tag}"]
+        offset := offset + bytes.size
+    | .ok (some (.trailers fields)) =>
+        if !fields.isEmpty then
+          failures := failures ++ [s!"{label}: unexpected non-empty trailers"]
+    | .ok (some .end) => ended := true
+    | .ok (some (.piece _)) =>
+        failures := failures ++ [s!"{label}: unexpected piece event"]
+        ended := true
+    | .ok (some (.message bytes)) =>
+        failures := failures ++ [s!"{label}: unexpected message event ({bytes.size} octets)"]
+        ended := true
+  if !ended then
+    failures := failures ++ [s!"{label}: event stream did not reach end in {guard} events"]
+  if !headSeen then
+    failures := failures ++ [s!"{label}: no head event"]
+  if offset != expectedLength then
+    failures := failures ++
+      [s!"{label}: expected {expectedLength} streamed octets, got {offset}"]
+  let noneOut ← TransportLeanin.Client.StreamHandle.nextOn? handle
+  failures := failures ++
+    (match noneOut with
+     | .ok none => []
+     | .ok (some event) =>
+         [s!"{label}: expected nextOn? none after end, got {describeStreamEvent (some event)}"]
+     | .error failure =>
+         [s!"{label}: expected nextOn? none after end, got error {reprStr failure}"])
+  let awaitOut ← TransportLeanin.Client.StreamHandle.awaitOn handle
+  match awaitOut with
+  | .error failure =>
+      failures := failures ++ [s!"{label}: awaitOn error {reprStr failure}"]
+  | .ok response =>
+      failures := failures
+        ++ (if response.status.code != 200 then
+              [s!"{label}: expected await status 200, got {response.status.code}"]
+            else [])
+        ++ (if response.version.major != expectedMajor then
+              [s!"{label}: expected await version major {expectedMajor}, got {response.version.major}"]
+            else [])
+        ++ (match headerOf? response.headers "x-peer-tag" with
+            | some value =>
+                if value == tag then []
+                else [s!"{label}: expected await x-peer-tag {reprStr tag}, got {reprStr value}"]
+            | none => [s!"{label}: expected await x-peer-tag {reprStr tag}, got no header"])
+        ++ (if retainBody then
+              if response.body.size != expectedLength then
+                [s!"{label}: expected retained await body {expectedLength} octets, got {response.body.size}"]
+              else if expectedLength == 0 || patternMatches tag 0 response.body then []
+              else [s!"{label}: retained await body did not match repeated {reprStr tag}"]
+            else
+              if response.body.size != 0 then
+                [s!"{label}: expected empty non-retaining await body, got {response.body.size} octets"]
+              else [])
+        ++ (if !response.trailers.isEmpty then
+              [s!"{label}: expected empty await trailers"]
+            else [])
+  pure (failures, offset)
+
+/-! ## Row AE4 - H1 pool sizing, pending queue and large non-retaining streams -/
+
+def runAE4SmallCell {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
+    (certs : CertPaths) (m c : Nat) : IO (List String) := do
+  let label := s!"AE4 h1 maxConnections={m} concurrency={c}"
+  withPeer label exe (peerArgsTls certs "h1") fun peer => do
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate m 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let mut tasks : List
+              (String × LeanIn.Task.Task
+                (Except (Http.Session.Failure TransportLeanin.Client.Error) Response)) := []
+          for i in [0:c] do
+            let tag := s!"sm{m}-{c}-{i}"
+            let task ← LeanIn.Task.Async.spawn
+              (TransportLeanin.Client.Client.runOn client 1
+                (requestFor peer.port s!"/small/{tag}"))
+            tasks := tasks ++ [(tag, task)]
+          for (tag, task) in tasks do
+            let out ← LeanIn.Task.Async.await task
+            let _ ← noteFailures failRef
+              (expectRunOkPattern s!"{label} /small/{tag}" 1 tag 4096 out)
+          for j in [0:4] do
+            let tag := s!"sq{m}-{c}-{j}"
+            let out ← TransportLeanin.Client.Client.runOn client 1
+              (requestFor peer.port s!"/page/{tag}")
+            let _ ← noteFailures failRef
+              (expectRunOkPattern s!"{label} reuse /page/{tag}" 1 tag 4096 out)
+          let redoTag := s!"redo-{m}-{c}"
+          let redoOut ← TransportLeanin.Client.Client.runOn client 1
+            (requestFor peer.port s!"/small/{redoTag}")
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} /small/{redoTag}" 1 redoTag 4096 redoOut)
+          let accepted? ← LeanIn.Task.Async.ofIO peer.acceptCountNow
+          let accepted := accepted?.getD 0
+          let _ ← noteFailures failRef
+            (match accepted? with
+             | some count =>
+                 (if count >= 1 then []
+                  else [s!"{label}: expected at least one accepted connection, got {count}"])
+                 ++ (if count <= m then []
+                     else [s!"{label}: expected accepted connections <= {m}, got {count}"])
+                 ++ (if count < c + 5 then []
+                     else [s!"{label}: expected connection reuse over {c + 5} requests, got {count} connections"])
+             | none => [s!"{label}: peer did not answer the accepted-connection count"])
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          for id in [0:m.min accepted] do
+            let ok ← LeanIn.Task.Async.ofIO (peer.waitForExactLine s!"CLOSE {id}")
+            let _ ← noteFailures failRef
+              (if ok then [] else [s!"{label}: missing CLOSE {id} line"])
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let paths := peerPaths lines
+          let expectedPaths :=
+            (List.range c).map (fun i => s!"/small/sm{m}-{c}-{i}")
+            ++ (List.range 4).map (fun j => s!"/page/sq{m}-{c}-{j}")
+            ++ [s!"/small/{redoTag}"]
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet expectedPaths paths then []
+              else [s!"{label}: expected request paths {reprStr expectedPaths}, got {reprStr paths}"])
+             ++ (if (peerAlpnSelected lines).all (fun v => v == "http/1.1")
+                    && (peerAlpnSelected lines).length == (peerAcceptLines lines).length then []
+                 else [s!"{label}: expected ALPN http/1.1 on every connection, got {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasPrefix "PREFACE" lines then
+                   [s!"{label}: unexpected HTTP/2 PREFACE"]
+                 else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    try LeanIn.Runtime.runFresh e driver
+    catch error => pure [s!"{label} driver threw: {error}"]
+
+def runAE4Large {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
+    (certs : CertPaths) : IO (List String) := do
+  let label := "AE4 h1 large non-retaining"
+  withPeer label exe (peerArgsTls certs "h1") fun peer => do
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 4 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          for (mib, tag) in [(16, "big16"), (64, "big64")] do
+            let length := mib * 1048576
+            let path := s!"/large/{mib}/{tag}"
+            match ← TransportLeanin.Client.Client.openStreamOn client 1
+                (requestFor peer.port path) .streaming
+                (options := { retainBody := false,
+                              maxBodyBytes := some (length + 4096) }) with
+            | .error failure =>
+                let _ ← noteFailures failRef
+                  [s!"{label} openStreamOn {path} error {reprStr failure}"]
+            | .ok handle => do
+                let (failures, streamed) ← consumeStreaming
+                  s!"{label} {path}" 1 tag length false handle
+                let _ ← noteFailures failRef
+                  (failures ++ (if streamed == length then []
+                    else [s!"{label} {path}: expected {length} streamed octets, got {streamed}"]))
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          let _ ← LeanIn.Task.Async.ofIO (peer.waitForExactLine "CLOSE 0")
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let paths := peerPaths lines
+          let expectedPaths := ["/large/16/big16", "/large/64/big64"]
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet expectedPaths paths then []
+              else [s!"{label}: expected paths {reprStr expectedPaths}, got {reprStr paths}"])
+             ++ acceptCountFailures label 1 lines
+             ++ (if peerAlpnSelected lines == ["http/1.1"] then []
+                 else [s!"{label}: expected ALPN http/1.1, got {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasPrefix "PREFACE" lines then [s!"{label}: unexpected PREFACE"] else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    try LeanIn.Runtime.runFresh e driver
+    catch error => pure [s!"{label} driver threw: {error}"]
+
+def runAE4Pending {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
+    (certs : CertPaths) : IO (List String) := do
+  let label := "AE4 h1 pendingLimit busy"
+  withPeer label exe (peerArgsTls certs "h1") fun peer => do
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 1 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let gatedTask ← LeanIn.Task.Async.spawn
+            (TransportLeanin.Client.Client.runOn client 1
+              (requestFor peer.port "/gate/q/tagQ"))
+          let driverPush := pinnedPushTo e 0
+          let held ← runUnpinnedIO driverPush (peer.waitForExactLine "HELD q 0")
+          if !held then
+            let _ ← noteFailures failRef [s!"{label}: peer did not report HELD q 0"]
+          let t0 ← LeanIn.Task.Async.spawn
+            (TransportLeanin.Client.Client.runOn client 1 (requestFor peer.port "/page/qz0"))
+          let t1 ← LeanIn.Task.Async.spawn
+            (TransportLeanin.Client.Client.runOn client 1 (requestFor peer.port "/page/qz1"))
+          let (idx, firstOutcome) ← LeanIn.Task.select t0 [t1]
+          let busyPath := if idx == 0 then "/page/qz0" else "/page/qz1"
+          let queuedPath := if idx == 0 then "/page/qz1" else "/page/qz0"
+          let queuedTag := if idx == 0 then "qz1" else "qz0"
+          let queuedTask := if idx == 0 then t1 else t0
+          let _ ← noteFailures failRef
+            (expectRunFailure s!"{label} overflow {busyPath}" isPendingBusyFailure
+              "Failure.transport (.busy detail)" firstOutcome)
+          let buffered ← LeanIn.Task.Async.ofIO peer.lines
+          let pathsHeld := peerPaths buffered
+          let _ ← noteFailures failRef
+            (if pathsHeld.contains busyPath || pathsHeld.contains queuedPath then
+               [s!"{label}: overflow/queued request was written before release: {reprStr pathsHeld}"]
+             else [])
+          let _ ← LeanIn.Task.Async.ofIO (peer.release "q")
+          let gatedOut ← LeanIn.Task.Async.await gatedTask
+          let queuedOut ← LeanIn.Task.Async.await queuedTask
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} gated /gate/q/tagQ" 1 "tagQ" 4096 gatedOut
+             ++ expectRunOkPattern s!"{label} queued {queuedPath}" 1 queuedTag 4096 queuedOut)
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          let _ ← LeanIn.Task.Async.ofIO (peer.waitForExactLine "CLOSE 0")
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let paths := peerPaths lines
+          let _ ← noteFailures failRef
+            ((if paths.length == 2 && paths.contains "/gate/q/tagQ" && paths.contains queuedPath then []
+              else [s!"{label}: expected only gated and queued paths, got {reprStr paths}"])
+             ++ (if paths.contains busyPath then
+                   [s!"{label}: refused busy path {busyPath} appeared on the wire"]
+                 else [])
+             ++ acceptCountFailures label 1 lines)
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    try LeanIn.Runtime.runFresh e driver
+    catch error => pure [s!"{label} driver threw: {error}"]
+
+def runAE4 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 4
+  let carriers ← LeanIn.Runtime.startCarriersFrom e 1 3
+  try
+    let mut failures : List String := []
+    for m in [1, 2, 4, 8] do
+      for c in [8, 16, 32] do
+        failures := failures ++ (← runAE4SmallCell e exe certs m c)
+    failures := failures ++ (← runAE4Large e exe certs)
+    failures := failures ++ (← runAE4Pending e exe certs)
+    pure failures
+  finally
+    finishCarriers carriers
+
+
+structure OpenedStream where
+  tag : String
+  path : String
+  conn : Nat
+  handle : TransportLeanin.Client.StreamHandle
+  id? : Option Nat
+
+def requestConnStreamForPath? (requests : List (Nat × Nat × String)) (path : String) :
+    Option (Nat × Nat) :=
+  requests.findSome? fun entry =>
+    if entry.2.2 == path then some (entry.1, entry.2.1) else none
+
+/-! ## Row AE5 - H2 multiplex reuse and stream ids -/
+
+def runAE5Cell {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
+    (certs : CertPaths) : IO (List String) := do
+  let label := "AE5 h2 multiplex"
+  withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let mut opened : List OpenedStream := []
+          let mut expectedPaths : List String := []
+          -- Worker 0: gated concurrent batches at concurrency 2, 4 and 8 on one connection.
+          for c in [2, 4, 8] do
+            for i in [0:c] do
+              let tag := s!"w0c{c}-{i}"
+              let gate := s!"g{c}-{i}"
+              let path := s!"/gate/{gate}/{tag}"
+              expectedPaths := expectedPaths ++ [path]
+              match ← TransportLeanin.Client.Client.openStreamOn client 0
+                  (requestFor peer.port path) .awaitOnly with
+              | .error failure =>
+                  let _ ← noteFailures failRef
+                    [s!"{label} openStreamOn {path} error {reprStr failure}"]
+              | .ok handle => do
+                  let idOut ← TransportLeanin.Client.StreamHandle.streamIdOn? handle
+                  let _ ← noteFailures failRef
+                    (expectStreamIdSomeOdd s!"{label} streamIdOn? {path}" idOut)
+                  opened := opened ++ [{
+                    tag := tag, path := path, conn := 0, handle := handle
+                    id? := streamIdNat? idOut }]
+            for i in [0:c] do
+              let gate := s!"g{c}-{i}"
+              let held ← runUnpinnedIO driverPush
+                (peer.waitForPrefix s!"HELD {gate} ")
+              if !held then
+                let _ ← noteFailures failRef [s!"{label}: peer did not log HELD {gate}"]
+            let batchIds := (opened.filter fun entry => entry.path.contains s!"/gate/g{c}-").filterMap (·.id?)
+            let _ ← noteFailures failRef
+              (if batchIds.length == c && batchIds.all isPositiveOdd
+                    && batchIds.eraseDups.length == batchIds.length then []
+               else [s!"{label}: batch {c} expected {c} distinct positive odd stream ids, got {reprStr batchIds}"])
+            for i in [0:c] do
+              let _ ← LeanIn.Task.Async.ofIO (peer.release s!"g{c}-{i}")
+          -- Release already happened per batch; await all gated handles and verify exact responses.
+          for entry in opened do
+            let aw ← TransportLeanin.Client.StreamHandle.awaitOn entry.handle
+            let _ ← noteFailures failRef
+              (expectStreamOkPattern s!"{label} await {entry.path}" 2 entry.tag 4096 aw)
+          let run0Tag := "run0"
+          let run0Path := "/page/run0"
+          expectedPaths := expectedPaths ++ [run0Path]
+          let run0Out ← TransportLeanin.Client.Client.runOn client 0
+            (requestFor peer.port run0Path)
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} runOn worker0 {run0Path}" 2 run0Tag 4096 run0Out)
+          -- Worker 1: independent connection, concurrency 2 concurrent streams plus runOn.
+          let mut w1Opened : List OpenedStream := []
+          for i in [0:2] do
+            let tag := s!"w1-{i}"
+            let path := s!"/page/{tag}"
+            expectedPaths := expectedPaths ++ [path]
+            match ← TransportLeanin.Client.Client.openStreamOn client 1
+                (requestFor peer.port path) .awaitOnly with
+            | .error failure =>
+                let _ ← noteFailures failRef
+                  [s!"{label} openStreamOn {path} error {reprStr failure}"]
+            | .ok handle => do
+                let idOut ← TransportLeanin.Client.StreamHandle.streamIdOn? handle
+                let _ ← noteFailures failRef
+                  (expectStreamIdSomeOdd s!"{label} streamIdOn? {path}" idOut)
+                w1Opened := w1Opened ++ [{
+                  tag := tag, path := path, conn := 1, handle := handle
+                  id? := streamIdNat? idOut }]
+          for entry in w1Opened do
+            let aw ← TransportLeanin.Client.StreamHandle.awaitOn entry.handle
+            let _ ← noteFailures failRef
+              (expectStreamOkPattern s!"{label} await {entry.path}" 2 entry.tag 4096 aw)
+          let run1Tag := "run1"
+          let run1Path := "/page/run1"
+          expectedPaths := expectedPaths ++ [run1Path]
+          let run1Out ← TransportLeanin.Client.Client.runOn client 1
+            (requestFor peer.port run1Path)
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} runOn worker1 {run1Path}" 2 run1Tag 4096 run1Out)
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          let close0 ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+          let close1 ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 1")
+          let _ ← noteFailures failRef
+            ((if close0 then [] else [s!"{label}: missing CLOSE 0"])
+             ++ (if close1 then [] else [s!"{label}: missing CLOSE 1"]))
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let requests := peerRequests lines
+          let allOpened := opened ++ w1Opened
+          let mut bindingFailures : List String := []
+          for entry in allOpened do
+            match entry.id?, requestConnStreamForPath? requests entry.path with
+            | some id, some (conn, stream) =>
+                if !(conn == entry.conn && stream == id) then
+                  bindingFailures := bindingFailures
+                    ++ [s!"{label} {entry.path}: expected conn {entry.conn} stream {id}, peer saw conn {conn} stream {stream}"]
+            | none, _ => bindingFailures := bindingFailures
+                ++ [s!"{label} {entry.path}: no stream id recorded"]
+            | _, none => bindingFailures := bindingFailures
+                ++ [s!"{label} {entry.path}: peer did not log the request"]
+          let _ ← noteFailures failRef bindingFailures
+          let expectedAll := expectedPaths
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet expectedAll (peerPaths lines) then []
+              else [s!"{label}: expected paths {reprStr expectedAll}, got {reprStr (peerPaths lines)}"])
+             ++ acceptCountFailures label 2 lines
+             ++ (if peerAlpnSelected lines == ["h2", "h2"] then []
+                 else [s!"{label}: expected ALPN h2 on two connections, got {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasExact "PREFACE" lines then []
+                 else [s!"{label}: expected PREFACE"])
+             ++ (if peerHasPrefix "H1_FIRST_LINE " lines then
+                   [s!"{label}: unexpected HTTP/1.1 application bytes"]
+                 else [])
+             ++ (if requests.any (fun entry => entry.2.2 == "/page/run0" && entry.1 != 0) then
+                   [s!"{label}: runOn worker0 was not on connection 0"]
+                 else [])
+             ++ (if requests.any (fun entry => entry.2.2 == "/page/run1" && entry.1 != 1) then
+                   [s!"{label}: runOn worker1 was not on connection 1"]
+                 else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE5 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  runAE5Cell e exe certs
+
+
+/-! ## Row AE6 - stream signals, peer reset and GOAWAY replacement -/
+
+def runAE6Signals {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
+    (certs : CertPaths) : IO (List String) := do
+  let label := "AE6 h2 signals-reset"
+  withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let mut opened : List OpenedStream := []
+          let mut failures : List String := []
+          -- Cancel phase: gate A, open streaming sibling B, cancel A, sibling B completes.
+          match ← TransportLeanin.Client.Client.openStreamOn client 1
+              (requestFor peer.port "/gate/canA/tagA") .awaitOnly with
+          | .error failure =>
+              failures := failures ++ [s!"{label} open /gate/canA/tagA error {reprStr failure}"]
+          | .ok handleA => do
+              let held ← runUnpinnedIO driverPush (peer.waitForPrefix "HELD canA ")
+              if !held then failures := failures ++ [s!"{label}: peer did not log HELD canA"]
+              let idOutA ← TransportLeanin.Client.StreamHandle.streamIdOn? handleA
+              let _ ← noteFailures failRef
+                (expectStreamIdSomeOdd s!"{label} streamIdOn? A" idOutA)
+              opened := opened ++ [OpenedStream.mk "tagA" "/gate/canA/tagA" 0 handleA (streamIdNat? idOutA)]
+              match ← TransportLeanin.Client.Client.openStreamOn client 1
+                  (requestFor peer.port "/page/sibCan") .streaming with
+              | .error failure =>
+                  failures := failures ++ [s!"{label} open /page/sibCan error {reprStr failure}"]
+              | .ok handleB => do
+                  let idOutB ← TransportLeanin.Client.StreamHandle.streamIdOn? handleB
+                  let _ ← noteFailures failRef
+                    (expectStreamIdSomeOdd s!"{label} streamIdOn? B" idOutB)
+                  opened := opened ++ [OpenedStream.mk "sibCan" "/page/sibCan" 0 handleB (streamIdNat? idOutB)]
+                  let (sibFailures, _) ← consumeStreaming
+                    s!"{label} sibling streaming /page/sibCan" 2 "sibCan" 4096 true handleB
+                  failures := failures ++ sibFailures
+              let cancelOut ← TransportLeanin.Client.StreamHandle.cancelOn handleA
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} cancelOn A" cancelOut)
+              match streamIdNat? idOutA with
+              | some idA =>
+                  let rstSeen ← runUnpinnedIO driverPush (peer.waitForExactLine s!"CLIENT_RST {idA} 8")
+                  if !rstSeen then
+                    failures := failures ++ [s!"{label}: peer did not log CLIENT_RST {idA} 8"]
+              | none => failures := failures ++ [s!"{label}: no id for A"]
+              let awA ← TransportLeanin.Client.StreamHandle.awaitOn handleA
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} awaitOn cancelled A" isStreamCancelled
+                  ".stream (.cancelled)" awA)
+          -- Deadline phase: gate C, open sibling D, deadline C, sibling D completes.
+          match ← TransportLeanin.Client.Client.openStreamOn client 1
+              (requestFor peer.port "/gate/dedC/tagC") .awaitOnly with
+          | .error failure =>
+              failures := failures ++ [s!"{label} open /gate/dedC/tagC error {reprStr failure}"]
+          | .ok handleC => do
+              let held ← runUnpinnedIO driverPush (peer.waitForPrefix "HELD dedC ")
+              if !held then failures := failures ++ [s!"{label}: peer did not log HELD dedC"]
+              let idOutC ← TransportLeanin.Client.StreamHandle.streamIdOn? handleC
+              let _ ← noteFailures failRef
+                (expectStreamIdSomeOdd s!"{label} streamIdOn? C" idOutC)
+              opened := opened ++ [OpenedStream.mk "tagC" "/gate/dedC/tagC" 0 handleC (streamIdNat? idOutC)]
+              let deadlineOut ← TransportLeanin.Client.StreamHandle.deadlineOn handleC
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit s!"{label} deadlineOn C" deadlineOut)
+              match streamIdNat? idOutC with
+              | some idC =>
+                  let rstSeen ← runUnpinnedIO driverPush (peer.waitForExactLine s!"CLIENT_RST {idC} 8")
+                  if !rstSeen then
+                    failures := failures ++ [s!"{label}: peer did not log CLIENT_RST {idC} 8"]
+              | none => failures := failures ++ [s!"{label}: no id for C"]
+              let awC ← TransportLeanin.Client.StreamHandle.awaitOn handleC
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} awaitOn deadline C" isStreamDeadline
+                  ".stream (.deadline)" awC)
+              match ← TransportLeanin.Client.Client.openStreamOn client 1
+                  (requestFor peer.port "/page/sibDed") .awaitOnly with
+              | .error failure =>
+                  failures := failures ++ [s!"{label} open /page/sibDed error {reprStr failure}"]
+              | .ok handleD => do
+                  let idOutD ← TransportLeanin.Client.StreamHandle.streamIdOn? handleD
+                  let _ ← noteFailures failRef
+                    (expectStreamIdSomeOdd s!"{label} streamIdOn? D" idOutD)
+                  opened := opened ++ [OpenedStream.mk "sibDed" "/page/sibDed" 0 handleD (streamIdNat? idOutD)]
+                  let awD ← TransportLeanin.Client.StreamHandle.awaitOn handleD
+                  let _ ← noteFailures failRef
+                    (expectStreamOkPattern s!"{label} sibling awaitOn /page/sibDed" 2 "sibDed" 4096 awD)
+          -- Peer reset phase: reset scopes to its stream, sibling completes, later request reuses.
+          match ← TransportLeanin.Client.Client.openStreamOn client 1
+              (requestFor peer.port "/reset/rstA") .awaitOnly with
+          | .error failure =>
+              failures := failures ++ [s!"{label} open /reset/rstA error {reprStr failure}"]
+          | .ok handleR => do
+              let idOutR ← TransportLeanin.Client.StreamHandle.streamIdOn? handleR
+              let _ ← noteFailures failRef
+                (expectStreamIdSomeOdd s!"{label} streamIdOn? reset" idOutR)
+              opened := opened ++ [OpenedStream.mk "rstA" "/reset/rstA" 0 handleR (streamIdNat? idOutR)]
+              match ← TransportLeanin.Client.Client.openStreamOn client 1
+                  (requestFor peer.port "/page/sibReset") .awaitOnly with
+              | .error failure =>
+                  failures := failures ++ [s!"{label} open /page/sibReset error {reprStr failure}"]
+              | .ok handleS => do
+                  let idOutS ← TransportLeanin.Client.StreamHandle.streamIdOn? handleS
+                  let _ ← noteFailures failRef
+                    (expectStreamIdSomeOdd s!"{label} streamIdOn? reset sibling" idOutS)
+                  opened := opened ++ [OpenedStream.mk "sibReset" "/page/sibReset" 0 handleS (streamIdNat? idOutS)]
+                  let awR ← TransportLeanin.Client.StreamHandle.awaitOn handleR
+                  let _ ← noteFailures failRef
+                    (expectStreamFailure s!"{label} awaitOn peer reset" (isResetStream 7)
+                      "StreamPolicyFailure .stream (.transport (.transport (.receiveFailed reset 7)))" awR)
+                  let awS ← TransportLeanin.Client.StreamHandle.awaitOn handleS
+                  let _ ← noteFailures failRef
+                    (expectStreamOkPattern s!"{label} sibling awaitOn /page/sibReset" 2 "sibReset" 4096 awS)
+          let reuseOut ← TransportLeanin.Client.Client.runOn client 1
+            (requestFor peer.port "/page/reuseReset")
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} later reuse /page/reuseReset" 2 "reuseReset" 4096 reuseOut)
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          let closed ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+          let _ ← noteFailures failRef (if closed then [] else [s!"{label}: missing CLOSE 0"])
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let requests := peerRequests lines
+          let expectedPaths := ["/gate/canA/tagA", "/page/sibCan", "/gate/dedC/tagC",
+            "/page/sibDed", "/reset/rstA", "/page/sibReset", "/page/reuseReset"]
+          let mut bindingFailures : List String := []
+          let mut idsSeen : List Nat := []
+          for entry in opened do
+            match entry.id? with
+            | some id =>
+                idsSeen := idsSeen ++ [id]
+                match requestConnStreamForPath? requests entry.path with
+                | some (conn, stream) =>
+                    if conn != 0 || stream != id then
+                      bindingFailures := bindingFailures
+                        ++ [s!"{label} {entry.path}: expected conn 0 stream {id}, peer saw conn {conn} stream {stream}"]
+                | none => bindingFailures := bindingFailures
+                    ++ [s!"{label} {entry.path}: peer did not log the request"]
+            | none => bindingFailures := bindingFailures
+                ++ [s!"{label} {entry.path}: missing stream id"]
+          let rstLines := lines.filter fun line => line.startsWith "CLIENT_RST "
+          let idA? := (opened.find? fun entry => entry.path == "/gate/canA/tagA").bind (·.id?)
+          let idC? := (opened.find? fun entry => entry.path == "/gate/dedC/tagC").bind (·.id?)
+          let expectedRsts :=
+            (match idA? with | some id => [s!"CLIENT_RST {id} 8"] | none => [])
+            ++ (match idC? with | some id => [s!"CLIENT_RST {id} 8"] | none => [])
+          let resetId? := (opened.find? fun entry => entry.path == "/reset/rstA").bind (·.id?)
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet expectedPaths (peerPaths lines) then []
+              else [s!"{label}: expected paths {reprStr expectedPaths}, got {reprStr (peerPaths lines)}"])
+             ++ acceptCountFailures label 1 lines
+             ++ (if peerAlpnSelected lines == ["h2"] then []
+                 else [s!"{label}: expected ALPN h2, got {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasExact "PREFACE" lines then [] else [s!"{label}: expected PREFACE"])
+             ++ (if peerHasPrefix "H1_FIRST_LINE " lines then
+                   [s!"{label}: unexpected HTTP/1.1 application bytes"]
+                 else [])
+             ++ (if rstLines.length == 2 && expectedRsts.all (fun line => rstLines.contains line) then []
+                 else [s!"{label}: expected exactly two scoped client RST lines {reprStr expectedRsts}, got {reprStr rstLines}"])
+             ++ (if (requests.filter fun entry => entry.2.2 == "/reset/rstA").length == 1 then []
+                 else [s!"{label}: expected one reset request"])
+             ++ (match resetId? with
+                 | some id =>
+                     if peerValues "RST_SENT " lines == [s!"{id} 7"] then []
+                     else [s!"{label}: expected RST_SENT [{id} 7], got {reprStr (peerValues "RST_SENT " lines)}"]
+                 | none => [s!"{label}: no reset stream id"])
+             ++ (if idsSeen.all isPositiveOdd && idsSeen.eraseDups.length == idsSeen.length then []
+                 else [s!"{label}: expected distinct positive odd stream ids, got {reprStr idsSeen}"])
+             ++ (if requests.all (fun entry => entry.1 == 0) then []
+                 else [s!"{label}: expected all requests on connection 0"]))
+          if !failures.isEmpty || !bindingFailures.isEmpty then
+            let _ ← noteFailures failRef (failures ++ bindingFailures)
+            pure ()
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE6GoAway {cap : Nat} (e : LeanIn.Runtime.Executor cap) (exe : String)
+    (certs : CertPaths) : IO (List String) := do
+  let label := "AE6 h2 goaway"
+  withPeer label exe (peerArgsTls certs "h2-goaway") fun peer => do
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let mut belowId? : Option Nat := none
+          let mut aboveId? : Option Nat := none
+          match ← TransportLeanin.Client.Client.openStreamOn client 1
+              (requestFor peer.port "/page/below") .awaitOnly with
+          | .error failure =>
+              let _ ← noteFailures failRef [s!"{label} open /page/below error {reprStr failure}"]
+          | .ok below => do
+              let idOut ← TransportLeanin.Client.StreamHandle.streamIdOn? below
+              let _ ← noteFailures failRef
+                (expectStreamIdSomeOdd s!"{label} streamIdOn? below" idOut)
+              belowId? := streamIdNat? idOut
+              match ← TransportLeanin.Client.Client.openStreamOn client 1
+                  (requestFor peer.port "/page/above") .awaitOnly with
+              | .error failure =>
+                  let _ ← noteFailures failRef [s!"{label} open /page/above error {reprStr failure}"]
+              | .ok above => do
+                  let idOut2 ← TransportLeanin.Client.StreamHandle.streamIdOn? above
+                  let _ ← noteFailures failRef
+                    (expectStreamIdSomeOdd s!"{label} streamIdOn? above" idOut2)
+                  aboveId? := streamIdNat? idOut2
+                  let awBelow ← TransportLeanin.Client.StreamHandle.awaitOn below
+                  let _ ← noteFailures failRef
+                    (expectStreamOkPattern s!"{label} below drains" 2 "below" 4096 awBelow)
+                  let awAbove ← TransportLeanin.Client.StreamHandle.awaitOn above
+                  let _ ← noteFailures failRef
+                    (expectStreamFailure s!"{label} above goAwayUnprocessed"
+                      (isGoAwayUnprocessedStream 1)
+                      "StreamPolicyFailure .stream (.transport (.goAwayUnprocessed 1))" awAbove)
+                  let freshOut ← TransportLeanin.Client.Client.runOn client 1
+                    (requestFor peer.port "/page/fresh")
+                  let _ ← noteFailures failRef
+                    (expectRunOkPattern s!"{label} replacement /page/fresh" 2 "fresh" 4096 freshOut)
+                  let closeOut ← TransportLeanin.Client.Client.closeAsync client
+                  let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+                  let close0 ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+                  let close1 ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 1")
+                  let _ ← noteFailures failRef
+                    ((if close0 then [] else [s!"{label}: missing CLOSE 0"])
+                     ++ (if close1 then [] else [s!"{label}: missing CLOSE 1"]))
+                  let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+                  let requests := peerRequests lines
+                  let paths := requests.map fun entry => entry.2.2
+                  let aboveEntries := requests.filter fun entry => entry.2.2 == "/page/above"
+                  let freshEntries := requests.filter fun entry => entry.2.2 == "/page/fresh"
+                  let orderOk :=
+                    match (lines.findIdx? (· == "CLOSE 0")), (lines.findIdx? (· == "ACCEPT 1")) with
+                    | some close0, some accept1 => decide (close0 < accept1)
+                    | _, _ => false
+                  let _ ← noteFailures failRef
+                    ((if pathsMatchSet ["/page/below", "/page/above", "/page/fresh"] paths then []
+                      else [s!"{label}: expected paths [/page/below, /page/above, /page/fresh], got {reprStr paths}"])
+                     ++ acceptCountFailures label 2 lines
+                     ++ (if peerAlpnSelected lines == ["h2", "h2"] then []
+                         else [s!"{label}: expected ALPN h2 twice, got {reprStr (peerAlpnSelected lines)}"])
+                     ++ (if (lines.filter (· == "PREFACE")).length == 2 then []
+                         else [s!"{label}: expected two PREFACEs, got {(lines.filter (· == "PREFACE")).length}"])
+                     ++ (if peerHasPrefix "H1_FIRST_LINE " lines then
+                           [s!"{label}: unexpected HTTP/1.1 application bytes"]
+                         else [])
+                     ++ (if belowId?.map (· == 1) == some true then []
+                         else [s!"{label}: expected below stream id 1, got {reprStr belowId?}"])
+                     ++ (if aboveId?.map (· == 3) == some true then []
+                         else [s!"{label}: expected above stream id 3, got {reprStr aboveId?}"])
+                     ++ (if peerHasExact "GOAWAY_SENT 1 11" lines then []
+                         else [s!"{label}: peer did not report GOAWAY_SENT 1 11"])
+                     ++ (if peerHasExact "UNPROCESSED 3" lines then []
+                         else [s!"{label}: peer did not report UNPROCESSED 3"])
+                     ++ (if lines.any (fun line => line.startsWith "UNEXPECTED_HEADERS") then
+                           [s!"{label}: client replayed on the draining connection"]
+                         else [])
+                     ++ (if aboveEntries.length == 1 && aboveEntries.head?.map (fun e => e.1) == some 0 then []
+                         else [s!"{label}: expected exactly one /page/above on connection 0, got {reprStr aboveEntries}"])
+                     ++ (if freshEntries.length == 1 && freshEntries.head?.map (fun e => e.1) == some 1 then []
+                         else [s!"{label}: expected /page/fresh only on connection 1, got {reprStr freshEntries}"])
+                     ++ (if orderOk then ([] : List String) else [s!"{label}: expected CLOSE 0 before ACCEPT 1"])
+                     ++ (if peerHasExact "CLOSE 0" lines && peerHasExact "CLOSE 1" lines then []
+                         else [s!"{label}: expected both connection closes"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE6 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let eSignals ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let signals ← runAE6Signals eSignals exe certs
+  let eGoAway ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+  let goaway ← runAE6GoAway eGoAway exe certs
+  pure (signals ++ goaway)
+
+
+/-! ## Row AE7 - mixed non-blocking shared-executor work -/
+
+structure MixedObservation where
+  acceptedH1 : Nat := 0
+  acceptedH2 : Nat := 0
+  completed : Nat := 0
+  streamedBytes : Nat := 0
+  streamIds : List Nat := []
+
+def runAE7Cell (exe : String) (certs : CertPaths) (workerCount : Nat) :
+    IO (List String × MixedObservation) := do
+  let label := s!"AE7 mixed workers={workerCount}"
+  let obsRef ← IO.mkRef ({} : MixedObservation)
+  let failures ← withPeer label exe (peerArgsTls certs "h2") fun peerH2 =>
+  withPeer label exe (peerArgsTls certs "h1") fun peerH1 => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 workerCount
+    let failRef ← Std.Mutex.new ([] : List String)
+    let refs ← (List.range workerCount).mapM fun w => do
+      let ref ← IO.mkRef (0 : Nat)
+      pure (w, ref)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 4 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let gateWorker := if workerCount == 1 then 0 else 1
+          let ownerWorker := gateWorker
+          -- Gated H2 response held while siblings and FUSE-like lane tasks progress.
+          let gateHandle? ← match ← TransportLeanin.Client.Client.openStreamOn client gateWorker
+              (requestFor peerH2.port "/gate/mix/tagMix") .awaitOnly with
+            | .error failure =>
+                let _ ← noteFailures failRef
+                  [s!"{label}: openStreamOn /gate/mix/tagMix error {reprStr failure}"]
+                pure none
+            | .ok handle => pure (some handle)
+          match gateHandle? with
+          | none => pure ()
+          | some gateHandle => do
+              let held ← runUnpinnedIO driverPush (peerH2.waitForPrefix "HELD mix ")
+              if !held then
+                let _ ← noteFailures failRef [s!"{label}: peer did not log HELD mix"]
+              let gateIdOut ← TransportLeanin.Client.StreamHandle.streamIdOn? gateHandle
+              let _ ← noteFailures failRef
+                (expectStreamIdSomeOdd s!"{label} streamIdOn? gate" gateIdOut)
+              -- FUSE-like tasks on every worker lane.
+              let mut fuseEntries : List (Nat × LeanIn.Runtime.PinnedEntry Unit × IO.Ref Nat) := []
+              for (w, ref) in refs do
+                let fuseBody : LeanIn.Runtime.Pinned Unit := pinnedAsync (do
+                  for _ in [0:8] do
+                    LeanIn.Task.Async.ofIO (ref.modify (· + 1)))
+                match ← LeanIn.Runtime.Pinned.startOn e w fuseBody with
+                | .error refusal =>
+                    let _ ← noteFailures failRef
+                      [s!"{label}: FUSE Pinned.startOn {w} refused {reprStr refusal}"]
+                | .ok entry => fuseEntries := fuseEntries ++ [(w, entry, ref)]
+              -- 16 small page GETs on the H1 endpoint distributed across workers.
+              let mut smallTasks : List
+                  (String × LeanIn.Task.Task
+                    (Except (Http.Session.Failure TransportLeanin.Client.Error) Response)) := []
+              for i in [0:16] do
+                let tag := s!"mixsm{i}"
+                let worker := i % workerCount
+                let task ← LeanIn.Task.Async.spawn
+                  (TransportLeanin.Client.Client.runOn client worker
+                    (requestFor peerH1.port s!"/page/{tag}"))
+                smallTasks := smallTasks ++ [(tag, task)]
+              -- Four small H2 queries multiplexed on the gated worker's connection.
+              let mut h2Tasks : List
+                  (String × LeanIn.Task.Task
+                    (Except (Http.Session.Failure TransportLeanin.Client.Error) Response)) := []
+              for i in [0:4] do
+                let tag := s!"mixh2-{i}"
+                let task ← LeanIn.Task.Async.spawn
+                  (TransportLeanin.Client.Client.runOn client gateWorker
+                    (requestFor peerH2.port s!"/page/{tag}"))
+                h2Tasks := h2Tasks ++ [(tag, task)]
+              -- Two large non-retaining streams, one per endpoint.
+              let bigLength := 4 * 1048576
+              let bigH1Task ← LeanIn.Task.Async.spawn (do
+                let path := "/large/4/mixbigH1"
+                match ← TransportLeanin.Client.Client.openStreamOn client 0
+                    (requestFor peerH1.port path) .streaming
+                    (options := { retainBody := false,
+                                  maxBodyBytes := some (bigLength + 4096) }) with
+                | .error failure =>
+                    pure ([s!"{label} openStreamOn {path} error {reprStr failure}"], 0)
+                | .ok handle => do
+                    let out ← consumeStreaming s!"{label} {path}" 1 "mixbigH1" bigLength false handle
+                    pure out)
+              let bigH2Task ← LeanIn.Task.Async.spawn (do
+                let path := "/large/4/mixbigH2"
+                match ← TransportLeanin.Client.Client.openStreamOn client gateWorker
+                    (requestFor peerH2.port path) .streaming
+                    (options := { retainBody := false,
+                                  maxBodyBytes := some (bigLength + 4096) }) with
+                | .error failure =>
+                    pure ([s!"{label} openStreamOn {path} error {reprStr failure}"], 0)
+                | .ok handle => do
+                    let out ← consumeStreaming s!"{label} {path}" 2 "mixbigH2" bigLength false handle
+                    pure out)
+              -- Owner-lane operations and typed foreign/unbound refusals.
+              match ← TransportLeanin.Client.Client.openStreamOn client ownerWorker
+                  (requestFor peerH2.port "/page/ownA") .streaming with
+              | .error failure =>
+                  let _ ← noteFailures failRef
+                    [s!"{label}: openStreamOn /page/ownA error {reprStr failure}"]
+              | .ok ownA => do
+                  let (ownFailures, _) ← consumeStreaming
+                    s!"{label} owner-lane /page/ownA" 2 "ownA" 4096 true ownA
+                  let _ ← noteFailures failRef ownFailures
+              match ← TransportLeanin.Client.Client.openStreamOn client ownerWorker
+                  (requestFor peerH2.port "/page/ownB") .awaitOnly with
+              | .error failure =>
+                  let _ ← noteFailures failRef
+                    [s!"{label}: openStreamOn /page/ownB error {reprStr failure}"]
+              | .ok ownB => do
+                  if workerCount >= 2 then
+                    let foreignWorker := if ownerWorker == 0 then 1 else 0
+                    let foreignOut ← callOnWorker e foreignWorker (pinnedAsync
+                      (TransportLeanin.Client.StreamHandle.await ownB))
+                    let _ ← checkCall failRef
+                      s!"{label} foreign direct await /page/ownB" foreignOut
+                      (fun outcome => expectStreamFailure
+                        s!"{label} foreign direct await /page/ownB"
+                        isStreamWrongWorker ".refusal .wrongWorker" outcome)
+                  else
+                    let unboundCtx ← LeanIn.Task.Async.ofIO (startUnboundCtx e)
+                    let unboundOut ← LeanIn.Task.Async.ofIO
+                      (runStepCapture (TransportLeanin.Client.StreamHandle.await ownB) unboundCtx)
+                    let _ ← checkStep failRef
+                      s!"{label} unbound direct await /page/ownB" unboundOut
+                      (fun outcome => expectStreamFailure
+                        s!"{label} unbound direct await /page/ownB"
+                        isStreamUnbound ".refusal .unboundContext" outcome)
+                  let awOwnB ← TransportLeanin.Client.StreamHandle.awaitOn ownB
+                  let _ ← noteFailures failRef
+                    (expectStreamOkPattern s!"{label} awaitOn /page/ownB" 2 "ownB" 4096 awOwnB)
+              -- Wait for sibling tasks and large streams while the gate stays held.
+              for (tag, task) in smallTasks do
+                let out ← LeanIn.Task.Async.await task
+                let _ ← noteFailures failRef
+                  (expectRunOkPattern s!"{label} h1 {tag}" 1 tag 4096 out)
+              for (tag, task) in h2Tasks do
+                let out ← LeanIn.Task.Async.await task
+                let _ ← noteFailures failRef
+                  (expectRunOkPattern s!"{label} h2 {tag}" 2 tag 4096 out)
+              let (bigH1Failures, bigH1Bytes) ← LeanIn.Task.Async.await bigH1Task
+              let _ ← noteFailures failRef
+                (bigH1Failures ++ (if bigH1Bytes == bigLength then []
+                  else [s!"{label}: H1 large expected {bigLength} bytes, got {bigH1Bytes}"]))
+              let (bigH2Failures, bigH2Bytes) ← LeanIn.Task.Async.await bigH2Task
+              let _ ← noteFailures failRef
+                (bigH2Failures ++ (if bigH2Bytes == bigLength then []
+                  else [s!"{label}: H2 large expected {bigLength} bytes, got {bigH2Bytes}"]))
+              -- FUSE-like join entries settle and recorded deterministic progress.
+              for (w, entry, ref) in fuseEntries do
+                let settle ← LeanIn.Runtime.PinnedEntry.await entry
+                match settle with
+                | .completed () => pure ()
+                | .failed cause =>
+                    let _ ← noteFailures failRef
+                      [s!"{label}: FUSE worker {w} failed: {cause}"]
+                | .cancelled cause =>
+                    let _ ← noteFailures failRef
+                      [s!"{label}: FUSE worker {w} cancelled: {cause}"]
+                | .laneStopped =>
+                    let _ ← noteFailures failRef
+                      [s!"{label}: FUSE worker {w} settled laneStopped"]
+                let progress ← LeanIn.Task.Async.ofIO ref.get
+                if progress != 8 then
+                  let _ ← noteFailures failRef
+                    [s!"{label}: FUSE worker {w} progress expected 8, got {progress}"]
+              let heldLines ← LeanIn.Task.Async.ofIO peerH2.lines
+              let _ ← noteFailures failRef
+                ((if peerHasPrefix "HELD mix " heldLines then []
+                  else [s!"{label}: peer did not record HELD mix while gate held"])
+                 ++ (if peerHasPrefix "GATE_OPEN mix " heldLines then
+                       [s!"{label}: gate opened before RELEASE"]
+                     else []))
+              -- Release the gate and await its exact response.
+              let _ ← LeanIn.Task.Async.ofIO (peerH2.release "mix")
+              let gateAw ← TransportLeanin.Client.StreamHandle.awaitOn gateHandle
+              let _ ← noteFailures failRef
+                (expectStreamOkPattern s!"{label} gate await" 2 "tagMix" 4096 gateAw)
+              -- Close from a shared-executor lane, idempotent and typed after close.
+              let closeOut ← TransportLeanin.Client.Client.closeAsync client
+              let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+              let closeAgain ← TransportLeanin.Client.Client.closeAsync client
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} closeAsync second" closeAgain)
+              let postRun ← TransportLeanin.Client.Client.runOn client 0
+                (requestFor peerH2.port "/page/postClose")
+              let _ ← noteFailures failRef
+                (expectRunFailure s!"{label} post-close runOn" isClosedFailure
+                  "Failure.transport .closed" postRun)
+              let postOpen ← TransportLeanin.Client.Client.openStreamOn client 0
+                (requestFor peerH2.port "/page/postClose")
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} post-close openStreamOn" isStreamClosedFailure
+                  ".stream (.transport .closed)" postOpen)
+              let acceptedH2? ← runUnpinnedIO driverPush peerH2.acceptCountNow
+              let acceptedH1? ← runUnpinnedIO driverPush peerH1.acceptCountNow
+              let acceptedH2 := acceptedH2?.getD 0
+              let acceptedH1 := acceptedH1?.getD 0
+              for id in [0:acceptedH2] do
+                let _ ← runUnpinnedIO driverPush (peerH2.waitForExactLine s!"CLOSE {id}")
+                pure ()
+              for id in [0:acceptedH1] do
+                let _ ← runUnpinnedIO driverPush (peerH1.waitForExactLine s!"CLOSE {id}")
+                pure ()
+              let (_, linesH2) ← LeanIn.Task.Async.ofIO peerH2.finish
+              let (_, linesH1) ← LeanIn.Task.Async.ofIO peerH1.finish
+              let obs : MixedObservation := {
+                acceptedH1 := acceptedH1
+                acceptedH2 := acceptedH2
+                completed := (peerPaths linesH1).length + (peerPaths linesH2).length
+                streamedBytes := bigH1Bytes + bigH2Bytes
+                streamIds := match streamIdNat? gateIdOut with
+                  | some id => [id]
+                  | none => [] }
+              LeanIn.Task.Async.ofIO (obsRef.set obs)
+              let expectedH1 := (List.range 16).map (fun i => s!"/page/mixsm{i}")
+                ++ ["/large/4/mixbigH1"]
+              let expectedH2 := (List.range 4).map (fun i => s!"/page/mixh2-{i}")
+                ++ ["/gate/mix/tagMix", "/large/4/mixbigH2", "/page/ownA", "/page/ownB"]
+              let _ ← noteFailures failRef
+                ((if acceptedH1? == none then [s!"{label}: H1 peer did not answer accepted count"] else [])
+                 ++ (if acceptedH1 >= 1 && acceptedH1 <= 4 * workerCount then []
+                     else [s!"{label}: expected H1 accepted 1..{4 * workerCount}, got {acceptedH1}"])
+                 ++ (if pathsMatchSet expectedH1 (peerPaths linesH1) then []
+                     else [s!"{label}: H1 paths mismatch: expected {reprStr expectedH1}, got {reprStr (peerPaths linesH1)}"])
+                 ++ (if (peerAlpnSelected linesH1).all (fun v => v == "http/1.1")
+                        && (peerAlpnSelected linesH1).length == (peerAcceptLines linesH1).length then []
+                     else [s!"{label}: H1 expected ALPN http/1.1, got {reprStr (peerAlpnSelected linesH1)}"])
+                 ++ (if peerHasPrefix "PREFACE" linesH1 then
+                       [s!"{label}: unexpected PREFACE on H1 endpoint"] else [])
+                 ++ (if acceptedH2 == 1 then []
+                     else [s!"{label}: expected one H2 connection for the gated worker, got {acceptedH2}"])
+                 ++ (if pathsMatchSet expectedH2 (peerPaths linesH2) then []
+                     else [s!"{label}: H2 paths mismatch: expected {reprStr expectedH2}, got {reprStr (peerPaths linesH2)}"])
+                 ++ (if peerAlpnSelected linesH2 == ["h2"] then []
+                     else [s!"{label}: H2 expected ALPN h2, got {reprStr (peerAlpnSelected linesH2)}"])
+                 ++ (if peerHasExact "PREFACE" linesH2 then [] else [s!"{label}: H2 expected PREFACE"])
+                 ++ (if peerHasPrefix "H1_FIRST_LINE " linesH2 then
+                       [s!"{label}: unexpected HTTP/1.1 bytes on H2 endpoint"] else [])
+                 ++ (if (peerPaths linesH2).contains "/page/postClose"
+                        || (peerPaths linesH1).contains "/page/postClose" then
+                       [s!"{label}: post-close request reached a peer"] else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e workerCount driver
+    pure failures
+  pure (failures, ← obsRef.get)
+
+def runAE7 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let mut failures : List String := []
+  for wc in [1, 2, 4, 8] do
+    let (cellFailures, _) ← runAE7Cell exe certs wc
+    failures := failures ++ cellFailures
+  pure failures
+
+
+/-! ## Row AE8 - per-endpoint negotiation and explicit protocol refusal -/
+
+def runAE8 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "AE8 negotiate-per-endpoint"
+  withPeer label exe (peerArgsTls certs "h2") fun peerH2 =>
+  withPeer label exe (peerArgsTls certs "h1-only") fun peerH1 => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let newClient (protocol : Http.Protocol.Preference) : LeanIn.Task.Async
+          (Except TransportLeanin.Client.Error TransportLeanin.Client.Client) := do
+        let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+        LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca protocol 1 64 5000 8192) controls)
+      match ← newClient .negotiate with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: negotiate Client.new error {reprStr err}"]
+      | .ok clientNeg => do
+          let h2Out ← TransportLeanin.Client.Client.runOn clientNeg 0
+            (requestFor peerH2.port "/page/h2neg")
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} negotiate h2 endpoint" 2 "h2neg" 4096 h2Out)
+          let h1Out ← TransportLeanin.Client.Client.runOn clientNeg 0
+            (requestFor peerH1.port "/page/h1neg")
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} negotiate h1-only endpoint" 1 "h1neg" 4096 h1Out)
+          match ← newClient .http2 with
+          | .error err =>
+              let _ ← noteFailures failRef [s!"{label}: http2 Client.new error {reprStr err}"]
+          | .ok clientHttp2 => do
+              let noFallback ← TransportLeanin.Client.Client.runOn clientHttp2 0
+                (requestFor peerH1.port "/page/noFallback")
+              let _ ← noteFailures failRef
+                (expectRunFailure s!"{label} explicit .http2 against h1-only" isTlsHandshakeFailure
+                  "Failure.transport (.transport (.tlsFailed .handshake))" noFallback)
+              match ← newClient .http1 with
+              | .error err =>
+                  let _ ← noteFailures failRef
+                    [s!"{label}: http1 Client.new error {reprStr err}"]
+              | .ok clientHttp1 => do
+                  let h1Ctrl ← TransportLeanin.Client.Client.runOn clientHttp1 0
+                    (requestFor peerH1.port "/page/h1ctrl")
+                  let _ ← noteFailures failRef
+                    (expectRunOkPattern s!"{label} explicit .http1 control" 1 "h1ctrl" 4096 h1Ctrl)
+                  let countBefore ← runUnpinnedIO driverPush peerH1.acceptCountNow
+                  let _ ← noteFailures failRef
+                    (match countBefore with
+                     | some count =>
+                         if count == 3 then []
+                         else [s!"{label}: expected 3 h1-only accepts before .http3, got {count}"]
+                     | none => [s!"{label}: h1-only peer did not answer accept count before .http3"])
+                  match ← newClient .http3 with
+                  | .error err =>
+                      let _ ← noteFailures failRef
+                        [s!"{label}: http3 Client.new error {reprStr err}"]
+                  | .ok clientHttp3 => do
+                      let h3Out ← TransportLeanin.Client.Client.runOn clientHttp3 0
+                        (requestFor peerH1.port "/page/h3")
+                      let _ ← noteFailures failRef
+                        (expectRunFailure s!"{label} explicit .http3" isProtocolRefusedFailure
+                          "Failure.transport (.protocolRefused _)" h3Out)
+                      let countAfter ← runUnpinnedIO driverPush peerH1.acceptCountNow
+                      let _ ← noteFailures failRef
+                        (match countAfter with
+                         | some count =>
+                             if count == 3 then []
+                             else [s!"{label}: .http3 opened a socket: accepts {count} after, 3 before"]
+                         | none => [s!"{label}: h1-only peer did not answer accept count after .http3"])
+                      let closeNeg ← TransportLeanin.Client.Client.closeAsync clientNeg
+                      let closeH2 ← TransportLeanin.Client.Client.closeAsync clientHttp2
+                      let closeH1 ← TransportLeanin.Client.Client.closeAsync clientHttp1
+                      let closeH3 ← TransportLeanin.Client.Client.closeAsync clientHttp3
+                      let _ ← noteFailures failRef
+                        (expectCloseNone s!"{label} close negotiate" closeNeg
+                         ++ expectCloseNone s!"{label} close explicit http2" closeH2
+                         ++ expectCloseNone s!"{label} close explicit http1" closeH1
+                         ++ expectCloseNone s!"{label} close explicit http3" closeH3)
+                      let closeH2Peer ← runUnpinnedIO driverPush
+                        (peerH2.waitForExactLine "CLOSE 0")
+                      let _ ← noteFailures failRef
+                        (if closeH2Peer then [] else [s!"{label}: missing H2 peer CLOSE 0"])
+                      for id in [0:3] do
+                        let ok ← runUnpinnedIO driverPush
+                          (peerH1.waitForExactLine s!"CLOSE {id}")
+                        if !ok then
+                          let _ ← noteFailures failRef
+                            [s!"{label}: missing h1-only peer CLOSE {id}"]
+                      let (_, linesH2) ← LeanIn.Task.Async.ofIO peerH2.finish
+                      let (_, linesH1) ← LeanIn.Task.Async.ofIO peerH1.finish
+                      let h1Paths := peerPaths linesH1
+                      let _ ← noteFailures failRef
+                        ((if pathsMatchSet ["/page/h2neg"] (peerPaths linesH2) then []
+                          else [s!"{label}: H2 endpoint paths mismatch: {reprStr (peerPaths linesH2)}"])
+                         ++ acceptCountFailures s!"{label} H2 endpoint" 1 linesH2
+                         ++ (if peerAlpnOffered linesH2 == ["h2,http/1.1"]
+                                && peerAlpnSelected linesH2 == ["h2"] then []
+                             else [s!"{label}: H2 endpoint ALPN mismatch: offered {reprStr (peerAlpnOffered linesH2)} selected {reprStr (peerAlpnSelected linesH2)}"])
+                         ++ (if peerHasPrefix "H1_FIRST_LINE " linesH2 then
+                               [s!"{label}: H2 endpoint saw HTTP/1.1 application bytes"] else [])
+                         ++ (if pathsMatchSet ["/page/h1neg", "/page/h1ctrl"] h1Paths then []
+                             else [s!"{label}: h1-only endpoint paths mismatch: {reprStr h1Paths}"])
+                         ++ acceptCountFailures s!"{label} h1-only endpoint" 3 linesH1
+                         ++ (if peerAlpnOffered linesH1 == ["h2,http/1.1", "h2", "http/1.1"] then []
+                             else [s!"{label}: h1-only ALPN offered mismatch: {reprStr (peerAlpnOffered linesH1)}"])
+                         ++ (if peerAlpnSelected linesH1 == ["http/1.1", "none", "http/1.1"] then []
+                             else [s!"{label}: h1-only ALPN selected mismatch: {reprStr (peerAlpnSelected linesH1)}"])
+                         ++ (match peerValues "HANDSHAKE " linesH1 with
+                             | ["ok", "failed", "ok"] => []
+                             | other => [s!"{label}: h1-only handshake mismatch: {reprStr other}"])
+                         ++ (if peerHasExact "APPBYTES 0" linesH1
+                                && (linesH1.filter (· == "NO_REQUEST")).length == 1
+                                && (linesH1.filter (· == "NO_PREFACE")).length == 1 then []
+                             else [s!"{label}: failed-handshake zero-application-bytes logs missing"])
+                         ++ (if h1Paths.contains "/page/noFallback" || h1Paths.contains "/page/h3" then
+                               [s!"{label}: refused request reached the h1-only peer"]
+                             else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+
+/-! ## Row AE9 - async close, drain deadline, pooled refcount and controls -/
+
+def runAE9Clean (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "AE9 clean close"
+  withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 16 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          -- Worker-lane IO Client.close returns typed .busy and leaves the client usable.
+          let busyOut ← callOnWorker e 1 (pinnedAsync
+            (LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.close client)))
+          let _ ← checkCall failRef s!"{label} worker-lane IO close" busyOut
+            (fun outcome => match outcome with
+              | some err => if isBusyError err then []
+                  else [s!"{label}: expected .busy error, got {reprStr err}"]
+              | none => [s!"{label}: worker-lane IO close returned none"])
+          match ← TransportLeanin.Client.Client.openStreamOn client 1
+              (requestFor peer.port "/gate/active/tagActive") .awaitOnly with
+          | .error failure =>
+              let _ ← noteFailures failRef
+                [s!"{label}: openStreamOn /gate/active/tagActive error {reprStr failure}"]
+          | .ok handle => do
+              let held ← runUnpinnedIO driverPush (peer.waitForPrefix "HELD active ")
+              if !held then
+                let _ ← noteFailures failRef [s!"{label}: peer did not log HELD active"]
+              let activeTask ← LeanIn.Task.Async.spawn
+                (TransportLeanin.Client.StreamHandle.awaitOn handle)
+              let close1Task ← LeanIn.Task.Async.spawn
+                (TransportLeanin.Client.Client.closeAsync client)
+              let close2Task ← LeanIn.Task.Async.spawn
+                (TransportLeanin.Client.Client.closeAsync client)
+              let _ ← yieldOneRound
+              let _ ← yieldOneRound
+              let duringRun ← TransportLeanin.Client.Client.runOn client 1
+                (requestFor peer.port "/page/duringClosing")
+              let _ ← noteFailures failRef
+                (expectRunFailure s!"{label} new run while closing" isClosingFailure
+                  "Failure.transport .closing" duringRun)
+              let duringOpen ← TransportLeanin.Client.Client.openStreamOn client 1
+                (requestFor peer.port "/page/duringClosing") .awaitOnly
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} new open while closing" isStreamClosing
+                  ".stream (.transport .closing)" duringOpen)
+              let buffered ← LeanIn.Task.Async.ofIO peer.lines
+              let _ ← noteFailures failRef
+                (if (peerPaths buffered).contains "/page/duringClosing" then
+                   [s!"{label}: closing/new calls wrote to the peer"]
+                 else [])
+              let _ ← LeanIn.Task.Async.ofIO (peer.release "active")
+              let awActive ← LeanIn.Task.Async.await activeTask
+              let _ ← noteFailures failRef
+                (expectStreamOkPattern s!"{label} active drains" 2 "tagActive" 4096 awActive)
+              let close1 ← LeanIn.Task.Async.await close1Task
+              let close2 ← LeanIn.Task.Async.await close2Task
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} concurrent closeAsync 1" close1
+                 ++ expectCloseNone s!"{label} concurrent closeAsync 2" close2)
+              let closed ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+              let _ ← noteFailures failRef
+                (if closed then [] else [s!"{label}: missing CLOSE 0"])
+              let again ← TransportLeanin.Client.Client.closeAsync client
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} second closeAsync" again)
+              let postRun ← TransportLeanin.Client.Client.runOn client 1
+                (requestFor peer.port "/page/postClose")
+              let _ ← noteFailures failRef
+                (expectRunFailure s!"{label} post-close runOn" isClosedFailure
+                  "Failure.transport .closed" postRun)
+              let postOpen ← TransportLeanin.Client.Client.openStreamOn client 1
+                (requestFor peer.port "/page/postClose")
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} post-close openStreamOn" isStreamClosedFailure
+                  ".stream (.transport .closed)" postOpen)
+          -- Unpinned IO Client.close returns none; second close none; post-close closed.
+          match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+              (makeEmbedClientConfig certs.ca .negotiate 1 16 5000 8192) controls) with
+          | .error err =>
+              let _ ← noteFailures failRef [s!"{label}: Client2.new error {reprStr err}"]
+          | .ok client2 => do
+              let runOut ← TransportLeanin.Client.Client.runOn client2 0
+                (requestFor peer.port "/page/unpinnedClose")
+              let _ ← noteFailures failRef
+                (expectRunOkPattern s!"{label} client2 run" 2 "unpinnedClose" 4096 runOut)
+              let unpinned ← runUnpinnedIO driverPush
+                (TransportLeanin.Client.Client.close client2)
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} unpinned IO close" unpinned)
+              let unpinnedAgain ← runUnpinnedIO driverPush
+                (TransportLeanin.Client.Client.close client2)
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} unpinned IO close second" unpinnedAgain)
+              let closed2 ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 1")
+              let _ ← noteFailures failRef
+                (if closed2 then [] else [s!"{label}: missing CLOSE 1"])
+              let post2 ← TransportLeanin.Client.Client.runOn client2 1
+                (requestFor peer.port "/page/postClose")
+              let _ ← noteFailures failRef
+                (expectRunFailure s!"{label} post-close client2" isClosedFailure
+                  "Failure.transport .closed" post2)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet ["/gate/active/tagActive", "/page/unpinnedClose"] (peerPaths lines) then []
+              else [s!"{label}: expected paths [gate active, unpinnedClose], got {reprStr (peerPaths lines)}"])
+             ++ acceptCountFailures label 2 lines
+             ++ (if peerAlpnSelected lines == ["h2", "h2"] then []
+                 else [s!"{label}: expected ALPN h2 twice, got {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasPrefix "H1_FIRST_LINE " lines then
+                   [s!"{label}: unexpected HTTP/1.1 application bytes"] else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE9Drain (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "AE9 drain deadline"
+  withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let (controls, hc) ← LeanIn.Task.Async.ofIO (controlsWithClock e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 16 30 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          match ← TransportLeanin.Client.Client.openStreamOn client 1
+              (requestFor peer.port "/gate/drain/tagDrain") .awaitOnly with
+          | .error failure =>
+              let _ ← noteFailures failRef
+                [s!"{label}: openStreamOn /gate/drain/tagDrain error {reprStr failure}"]
+          | .ok handle => do
+              let held ← runUnpinnedIO driverPush (peer.waitForPrefix "HELD drain ")
+              if !held then
+                let _ ← noteFailures failRef [s!"{label}: peer did not log HELD drain"]
+              let activeTask ← LeanIn.Task.Async.spawn
+                (TransportLeanin.Client.StreamHandle.awaitOn handle)
+              let closeTask ← LeanIn.Task.Async.spawn
+                (TransportLeanin.Client.Client.closeAsync client)
+              let _ ← yieldOneRound
+              let _ ← yieldOneRound
+              let _ ← yieldOneRound
+              awaitHarnessPending hc 1000
+              advanceHarnessPending hc 8 32
+              let aw ← LeanIn.Task.Async.await activeTask
+              let _ ← noteFailures failRef
+                (expectStreamFailure s!"{label} active drain deadline" isDrainDeadlineStream
+                  ".stream (.transport .drainDeadline)" aw)
+              let closeOut ← LeanIn.Task.Async.await closeTask
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} closeAsync after deadline" closeOut)
+              let closed ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+              let _ ← noteFailures failRef
+                (if closed then [] else [s!"{label}: missing CLOSE 0"])
+              let again ← TransportLeanin.Client.Client.closeAsync client
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} second closeAsync" again)
+              let post ← TransportLeanin.Client.Client.runOn client 1
+                (requestFor peer.port "/page/postClose")
+              let _ ← noteFailures failRef
+                (expectRunFailure s!"{label} post-close" isClosedFailure
+                  "Failure.transport .closed" post)
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet ["/gate/drain/tagDrain"] (peerPaths lines) then []
+              else [s!"{label}: expected only the gated path, got {reprStr (peerPaths lines)}"])
+             ++ acceptCountFailures label 1 lines
+             ++ (if peerAlpnSelected lines == ["h2"] then []
+                 else [s!"{label}: expected ALPN h2, got {reprStr (peerAlpnSelected lines)}"]))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE9Pooled (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "AE9 pooled refcount"
+  withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      let pool ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.new e controls)
+      let config := makeEmbedClientConfig certs.ca .negotiate 1 16 5000 8192 (pool := some pool)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e config controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client A new error {reprStr err}"]
+      | .ok clientA =>
+          match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e config controls) with
+          | .error err =>
+              let _ ← noteFailures failRef [s!"{label}: Client B new error {reprStr err}"]
+          | .ok clientB => do
+              let aOut ← TransportLeanin.Client.Client.runOn clientA 1
+                (requestFor peer.port "/page/poolA")
+              let _ ← noteFailures failRef
+                (expectRunOkPattern s!"{label} poolA" 2 "poolA" 4096 aOut)
+              let bOut ← TransportLeanin.Client.Client.runOn clientB 1
+                (requestFor peer.port "/page/poolB")
+              let _ ← noteFailures failRef
+                (expectRunOkPattern s!"{label} poolB" 2 "poolB" 4096 bOut)
+              let count1 ← runUnpinnedIO driverPush peer.acceptCountNow
+              let _ ← noteFailures failRef
+                (match count1 with
+                 | some count => if count == 1 then []
+                     else [s!"{label}: expected one shared connection, got {count}"]
+                 | none => [s!"{label}: peer did not answer accept count"])
+              let closeA ← TransportLeanin.Client.Client.closeAsync clientA
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} close client A" closeA)
+              let cOut ← TransportLeanin.Client.Client.runOn clientB 1
+                (requestFor peer.port "/page/poolC")
+              let _ ← noteFailures failRef
+                (expectRunOkPattern s!"{label} poolC after A close" 2 "poolC" 4096 cOut)
+              let count2 ← runUnpinnedIO driverPush peer.acceptCountNow
+              let _ ← noteFailures failRef
+                (match count2 with
+                 | some count => if count == 1 then []
+                     else [s!"{label}: A close closed shared connection or reopened, got {count} accepts"]
+                 | none => [s!"{label}: peer did not answer accept count after A close"])
+              let closeB ← TransportLeanin.Client.Client.closeAsync clientB
+              let _ ← noteFailures failRef
+                (expectCloseNone s!"{label} close client B" closeB)
+              let closed ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+              let _ ← noteFailures failRef
+                (if closed then [] else [s!"{label}: pooled connection did not close after last ref"])
+              let _ ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.OriginPool.close pool)
+              let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+              let _ ← noteFailures failRef
+                ((if pathsMatchSet ["/page/poolA", "/page/poolB", "/page/poolC"] (peerPaths lines) then []
+                  else [s!"{label}: pooled paths mismatch: {reprStr (peerPaths lines)}"])
+                 ++ acceptCountFailures label 1 lines)
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE9StandaloneAndStopped (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "AE9 standalone closeOn"
+  let standaloneFailures ← withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      let config ← LeanIn.Task.Async.ofIO (makeStandaloneConfig certs.ca peer.port)
+      match ← TransportLeanin.Client.Standalone.newOn e 1 config controls with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: newOn error {reprStr err}"]
+      | .ok standalone => do
+          let runOut ← TransportLeanin.Client.Standalone.runOn standalone 1
+            (requestFor peer.port "/page/stOwn")
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} runOn owner" 2 "stOwn" 4096 runOut)
+          let close1 ← TransportLeanin.Client.Standalone.closeOn standalone 1
+          let _ ← noteFailures failRef
+            (expectCloseOnOkNone s!"{label} closeOn owner" close1)
+          let close2 ← TransportLeanin.Client.Standalone.closeOn standalone 1
+          let _ ← noteFailures failRef
+            (expectCloseOnOkNone s!"{label} closeOn owner second" close2)
+          let postRun ← TransportLeanin.Client.Standalone.runOn standalone 1
+            (requestFor peer.port "/page/postClose")
+          let _ ← noteFailures failRef
+            (expectRunFailure s!"{label} post-close runOn" isClosedFailure
+              "Failure.transport .closed" postRun)
+          let closed ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+          let _ ← noteFailures failRef
+            (if closed then [] else [s!"{label}: missing CLOSE 0"])
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet ["/page/stOwn"] (peerPaths lines) then []
+              else [s!"{label}: expected only /page/stOwn, got {reprStr (peerPaths lines)}"])
+             ++ acceptCountFailures label 1 lines)
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+  -- Already-stopped executor: closeAsync and IO close return none.
+  let stopLabel := "AE9 stopped executor close"
+  let stopFailures ← do
+    let eStop ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let eRunner ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controlsStop ← freshControlsIO eStop
+    let configStop := makeEmbedClientConfig certs.ca .negotiate 1 16 5000 8192
+    let clientStopOut ← TransportLeanin.Client.Client.new eStop configStop controlsStop
+    let clientStopIOut ← TransportLeanin.Client.Client.new eStop configStop controlsStop
+    match clientStopOut, clientStopIOut with
+    | .error err, _ => pure [s!"{stopLabel}: Client.new error {reprStr err}"]
+    | _, .error err => pure [s!"{stopLabel}: Client2.new error {reprStr err}"]
+    | .ok clientStop, .ok clientStopI => do
+        LeanIn.Sched.Executor.stop eStop
+        let failRef ← Std.Mutex.new ([] : List String)
+        let driver : LeanIn.Task.Async (List String) := do
+          let out ← TransportLeanin.Client.Client.closeAsync clientStop
+          let _ ← noteFailures failRef (expectCloseNone s!"{stopLabel} closeAsync" out)
+          let ioOut ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.close clientStopI)
+          let _ ← noteFailures failRef (expectCloseNone s!"{stopLabel} IO close" ioOut)
+          LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+        try LeanIn.Runtime.runFresh eRunner driver
+        catch error => pure [s!"{stopLabel}: driver threw: {error}"]
+  pure (standaloneFailures ++ stopFailures)
+
+def runAE9CloseFailure (exe : String) (certs : CertPaths) : IO (List String) := do
+  let label := "AE9 close failure"
+  withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 16 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let runOut ← TransportLeanin.Client.Client.runOn client 1
+            (requestFor peer.port "/page/beforeFailure")
+          let _ ← noteFailures failRef
+            (expectRunOkPattern s!"{label} initial request" 2 "beforeFailure" 4096 runOut)
+          let _ ← LeanIn.Task.Async.ofIO (peer.sendLine "STOP")
+          let _ ← LeanIn.Task.Async.ofIO peer.finish
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef
+            (match closeOut with
+             | some _ => []
+             | none => [s!"{label}: expected a typed close failure after peer loss, got none"])
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, failures) ← LeanIn.Runtime.runCarriers e 2 driver
+    pure failures
+
+def runAE9 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let clean ← runAE9Clean exe certs
+  let drain ← runAE9Drain exe certs
+  let pooled ← runAE9Pooled exe certs
+  let standalone ← runAE9StandaloneAndStopped exe certs
+  let failure ← runAE9CloseFailure exe certs
+  pure (clean ++ drain ++ pooled ++ standalone ++ failure)
+
+
+/-! ## Row AE10 - shared-executor matrix diagnostic -/
+
+def observeLine (workerCount maxConnections concurrency : Nat) (endpointMode : String)
+    (accepted completed streamedBytes elapsedMs : Nat) (streamIds : List Nat) : IO Unit := do
+  let idsText := if streamIds.isEmpty then "none"
+    else String.intercalate "," (streamIds.map toString)
+  IO.println s!"OBSERVE worker_count={workerCount} max_connections={maxConnections} concurrency={concurrency} endpoint_mode={endpointMode} accepted_connections={accepted} completed_requests={completed} streamed_bytes={streamedBytes} elapsed_ms={elapsedMs} stream_ids={idsText}"
+  (← IO.getStdout).flush
+
+def runMatrixH1Cell (exe : String) (certs : CertPaths)
+    (workerCount maxConnections concurrency : Nat) : IO (List String) := do
+  let label := s!"AE10 h1 workers={workerCount} max={maxConnections} conc={concurrency}"
+  let startNs ← IO.monoNanosNow
+  let accRef ← IO.mkRef (0 : Nat)
+  let failures ← withPeer label exe (peerArgsTls certs "h1") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 workerCount
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate maxConnections 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let mut tasks : List
+              (String × LeanIn.Task.Task
+                (Except (Http.Session.Failure TransportLeanin.Client.Error) Response)) := []
+          for i in [0:concurrency] do
+            let tag := s!"mx{workerCount}-{maxConnections}-{concurrency}-{i}"
+            let worker := i % workerCount
+            let task ← LeanIn.Task.Async.spawn
+              (TransportLeanin.Client.Client.runOn client worker
+                (requestFor peer.port s!"/small/{tag}"))
+            tasks := tasks ++ [(tag, task)]
+          for (tag, task) in tasks do
+            let out ← LeanIn.Task.Async.await task
+            let _ ← noteFailures failRef
+              (expectRunOkPattern s!"{label} /small/{tag}" 1 tag 4096 out)
+          for w in [0:workerCount] do
+            let tag := s!"mxr{workerCount}-{maxConnections}-{concurrency}-{w}"
+            let out ← TransportLeanin.Client.Client.runOn client w
+              (requestFor peer.port s!"/page/{tag}")
+            let _ ← noteFailures failRef
+              (expectRunOkPattern s!"{label} reuse /page/{tag}" 1 tag 4096 out)
+          let accepted? ← runUnpinnedIO driverPush peer.acceptCountNow
+          let accepted := accepted?.getD 0
+          LeanIn.Task.Async.ofIO (accRef.set accepted)
+          let _ ← noteFailures failRef
+            (match accepted? with
+             | some count =>
+                 (if count == 0 then [s!"{label}: expected >= 1 accepted connection"]
+                  else [])
+                 ++ (if count <= maxConnections * workerCount then []
+                     else [s!"{label}: accepted {count} exceeds bound {maxConnections * workerCount}"])
+             | none => [s!"{label}: peer did not answer accept count"])
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          for id in [0:accepted] do
+            let _ ← runUnpinnedIO driverPush (peer.waitForExactLine s!"CLOSE {id}")
+            pure ()
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let expected :=
+            (List.range concurrency).map (fun i => s!"/small/mx{workerCount}-{maxConnections}-{concurrency}-{i}")
+            ++ (List.range workerCount).map (fun w => s!"/page/mxr{workerCount}-{maxConnections}-{concurrency}-{w}")
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet expected (peerPaths lines) then []
+              else [s!"{label}: paths mismatch: got {reprStr (peerPaths lines)}"])
+             ++ (if (peerAlpnSelected lines).all (fun v => v == "http/1.1")
+                    && (peerAlpnSelected lines).length == (peerAcceptLines lines).length then []
+                 else [s!"{label}: ALPN mismatch {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasPrefix "PREFACE" lines then [s!"{label}: unexpected PREFACE"] else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, cellFailures) ← LeanIn.Runtime.runCarriers e workerCount driver
+    pure cellFailures
+  let accepted ← accRef.get
+  let stopNs ← IO.monoNanosNow
+  let elapsedMs := ((stopNs - startNs) / 1000000)
+  observeLine workerCount maxConnections concurrency "h1" accepted
+    (concurrency + workerCount) 0 elapsedMs []
+  pure failures
+
+def runMatrixH2Cell (exe : String) (certs : CertPaths)
+    (workerCount concurrency : Nat) : IO (List String) := do
+  let label := s!"AE10 h2 workers={workerCount} conc={concurrency}"
+  let startNs ← IO.monoNanosNow
+  let accRef ← IO.mkRef (0 : Nat)
+  let idsRef ← IO.mkRef ([] : List Nat)
+  let failures ← withPeer label exe (peerArgsTls certs "h2") fun peer => do
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 workerCount
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 1 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let mut opened : List (OpenedStream × Nat) := []
+          let mut expectedPaths : List String := []
+          for i in [0:concurrency] do
+            let tag := s!"mh{workerCount}-{concurrency}-{i}"
+            let path := s!"/page/{tag}"
+            let worker := i % workerCount
+            expectedPaths := expectedPaths ++ [path]
+            match ← TransportLeanin.Client.Client.openStreamOn client worker
+                (requestFor peer.port path) .awaitOnly with
+            | .error failure =>
+                let _ ← noteFailures failRef
+                  [s!"{label} openStreamOn {path} error {reprStr failure}"]
+            | .ok handle => do
+                let idOut ← TransportLeanin.Client.StreamHandle.streamIdOn? handle
+                let _ ← noteFailures failRef
+                  (expectStreamIdSomeOdd s!"{label} streamIdOn? {path}" idOut)
+                opened := opened ++ [(OpenedStream.mk tag path 0 handle
+                  (streamIdNat? idOut), worker)]
+          for (entry, _) in opened do
+            let aw ← TransportLeanin.Client.StreamHandle.awaitOn entry.handle
+            let _ ← noteFailures failRef
+              (expectStreamOkPattern s!"{label} await {entry.path}" 2 entry.tag 4096 aw)
+          let accepted? ← runUnpinnedIO driverPush peer.acceptCountNow
+          let accepted := accepted?.getD 0
+          LeanIn.Task.Async.ofIO (accRef.set accepted)
+          let expectedAccepted := min concurrency workerCount
+          let _ ← noteFailures failRef
+            (match accepted? with
+             | some count =>
+                 if count == expectedAccepted then []
+                 else [s!"{label}: expected {expectedAccepted} accepted connections, got {count}"]
+             | none => [s!"{label}: peer did not answer accept count"])
+          let ids := opened.filterMap fun pair => pair.1.id?
+          LeanIn.Task.Async.ofIO (idsRef.set ids)
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          for id in [0:accepted] do
+            let _ ← runUnpinnedIO driverPush (peer.waitForExactLine s!"CLOSE {id}")
+            pure ()
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let requests := peerRequests lines
+          let mut bindingFailures : List String := []
+          let mut workerConns : List (Nat × Nat) := []
+          for (entry, worker) in opened do
+            match entry.id?, requestConnStreamForPath? requests entry.path with
+            | some id, some (conn, stream) =>
+                if stream != id then
+                  bindingFailures := bindingFailures
+                    ++ [s!"{label} {entry.path}: handle id {id} != peer stream {stream}"]
+                match workerConns.find? (fun pair => pair.1 == worker) with
+                | some (_, knownConn) =>
+                    if knownConn != conn then
+                      bindingFailures := bindingFailures
+                        ++ [s!"{label} worker {worker}: requests on connections {knownConn} and {conn}"]
+                | none => workerConns := workerConns ++ [(worker, conn)]
+            | none, _ => bindingFailures := bindingFailures
+                ++ [s!"{label} {entry.path}: missing stream id"]
+            | _, none => bindingFailures := bindingFailures
+                ++ [s!"{label} {entry.path}: peer did not log request"]
+          let _ ← noteFailures failRef
+            (bindingFailures
+             ++ (if pathsMatchSet expectedPaths (peerPaths lines) then []
+                 else [s!"{label}: paths mismatch: got {reprStr (peerPaths lines)}"])
+             ++ (if workerConns.length == expectedAccepted then []
+                 else [s!"{label}: expected {expectedAccepted} worker connections, saw {workerConns.length}"])
+             ++ (if (peerAlpnSelected lines).all (fun v => v == "h2")
+                    && (peerAlpnSelected lines).length == accepted then []
+                 else [s!"{label}: ALPN mismatch {reprStr (peerAlpnSelected lines)}"])
+             ++ (if peerHasExact "PREFACE" lines then [] else [s!"{label}: missing PREFACE"])
+             ++ (if peerHasPrefix "H1_FIRST_LINE " lines then
+                   [s!"{label}: unexpected HTTP/1.1 bytes"] else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, cellFailures) ← LeanIn.Runtime.runCarriers e workerCount driver
+    pure cellFailures
+  let accepted ← accRef.get
+  let ids ← idsRef.get
+  let stopNs ← IO.monoNanosNow
+  let elapsedMs := ((stopNs - startNs) / 1000000)
+  observeLine workerCount 1 concurrency "h2" accepted concurrency 0 elapsedMs ids
+  pure failures
+
+def runMatrixLarge (exe : String) (certs : CertPaths)
+    (endpointMode : String) (mib : Nat) : IO (List String) := do
+  let label := s!"AE10 large {endpointMode} {mib}MiB"
+  let startNs ← IO.monoNanosNow
+  let bytesRef ← IO.mkRef (0 : Nat)
+  let idRef ← IO.mkRef ([] : List Nat)
+  let failures ← withPeer label exe (peerArgsTls certs endpointMode) fun peer => do
+    let expectedMajor := if endpointMode == "h1" then 1 else 2
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let failRef ← Std.Mutex.new ([] : List String)
+    let driver : LeanIn.Task.Async (List String) := do
+      let driverPush := pinnedPushTo e 0
+      let controls ← LeanIn.Task.Async.ofIO (freshControlsIO e)
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e
+          (makeEmbedClientConfig certs.ca .negotiate 4 64 5000 8192) controls) with
+      | .error err =>
+          let _ ← noteFailures failRef [s!"{label}: Client.new error {reprStr err}"]
+      | .ok client => do
+          let length := mib * 1048576
+          let tag := s!"mxbig{mib}"
+          let path := s!"/large/{mib}/{tag}"
+          match ← TransportLeanin.Client.Client.openStreamOn client 0
+              (requestFor peer.port path) .streaming
+              (options := { retainBody := false, maxBodyBytes := some (length + 4096) }) with
+          | .error failure =>
+              let _ ← noteFailures failRef [s!"{label}: openStreamOn error {reprStr failure}"]
+          | .ok handle => do
+              let idOut ← TransportLeanin.Client.StreamHandle.streamIdOn? handle
+              LeanIn.Task.Async.ofIO (idRef.set (match streamIdNat? idOut with
+                | some id => [id] | none => []))
+              let (streamFailures, streamed) ← consumeStreaming
+                s!"{label} {path}" expectedMajor tag length false handle
+              LeanIn.Task.Async.ofIO (bytesRef.set streamed)
+              let _ ← noteFailures failRef
+                (streamFailures ++ (if streamed == length then []
+                  else [s!"{label}: expected {length} streamed bytes, got {streamed}"]))
+          let closeOut ← TransportLeanin.Client.Client.closeAsync client
+          let _ ← noteFailures failRef (expectCloseNone s!"{label} closeAsync" closeOut)
+          let closed ← runUnpinnedIO driverPush (peer.waitForExactLine "CLOSE 0")
+          let _ ← noteFailures failRef (if closed then [] else [s!"{label}: missing CLOSE 0"])
+          let (_, lines) ← LeanIn.Task.Async.ofIO peer.finish
+          let _ ← noteFailures failRef
+            ((if pathsMatchSet [s!"/large/{mib}/{tag}"] (peerPaths lines) then []
+              else [s!"{label}: paths mismatch {reprStr (peerPaths lines)}"])
+             ++ acceptCountFailures label 1 lines
+             ++ (if peerAlpnSelected lines == [if endpointMode == "h1" then "http/1.1" else "h2"] then []
+                 else [s!"{label}: ALPN mismatch {reprStr (peerAlpnSelected lines)}"])
+             ++ (if endpointMode == "h2" && !peerHasExact "PREFACE" lines then
+                   [s!"{label}: missing PREFACE"] else [])
+             ++ (if endpointMode == "h1" && peerHasPrefix "PREFACE" lines then
+                   [s!"{label}: unexpected PREFACE"] else []))
+      LeanIn.Task.Async.ofIO (failRef.atomically do pure (← get))
+    let (_, cellFailures) ← LeanIn.Runtime.runCarriers e 1 driver
+    pure cellFailures
+  let bytes ← bytesRef.get
+  let ids ← idRef.get
+  let stopNs ← IO.monoNanosNow
+  let elapsedMs := ((stopNs - startNs) / 1000000)
+  observeLine 1 (if endpointMode == "h1" then 4 else 1) 1 endpointMode 1 1 bytes elapsedMs ids
+  pure failures
+
+def runAE10 (exe : String) (certs : CertPaths) : IO (List String) := do
+  let mut failures : List String := []
+  -- Worker-count coverage on H1 and H2 endpoints.
+  for wc in [1, 2, 4, 8] do
+    failures := failures ++ (← runMatrixH1Cell exe certs wc 4 8)
+  for wc in [1, 2, 8] do
+    failures := failures ++ (← runMatrixH2Cell exe certs wc 2)
+  -- Full H1 maxConnections x concurrency cross product on 4 workers.
+  for m in [1, 2, 4, 8] do
+    for c in [8, 16, 32] do
+      failures := failures ++ (← runMatrixH1Cell exe certs 4 m c)
+  -- H2 multiplex concurrency 2/4/8 on 4 workers.
+  for c in [2, 4, 8] do
+    failures := failures ++ (← runMatrixH2Cell exe certs 4 c)
+  -- Representative large non-retaining cells: 16 MiB on H1, 64 MiB on H2.
+  failures := failures ++ (← runMatrixLarge exe certs "h1" 16)
+  failures := failures ++ (← runMatrixLarge exe certs "h2" 64)
+  -- Mixed run diagnostic.
+  let mixedStart ← IO.monoNanosNow
+  let (mixedFailures, obs) ← runAE7Cell exe certs 4
+  failures := failures ++ mixedFailures
+  let mixedStop ← IO.monoNanosNow
+  let mixedMs := ((mixedStop - mixedStart) / 1000000)
+  observeLine 4 4 16 "mixed" (obs.acceptedH1 + obs.acceptedH2) obs.completed
+    obs.streamedBytes mixedMs obs.streamIds
+  pure failures
+
 /-! ## Entrypoint -/
 
 def absolutePath (path : String) : Bool :=
@@ -1455,7 +3404,14 @@ def run (_args : List String) : IO UInt32 := do
                   let rows : List (String × IO (List String)) := [
                     ("AE1 async-embed-placement-api", runAE1 exe certs),
                     ("AE2 async-embed-standalone-on", runAE2 exe certs),
-                    ("AE3 async-embed-stream-owner-lane", runAE3 exe certs)]
+                    ("AE3 async-embed-stream-owner-lane", runAE3 exe certs),
+                    ("AE4 async-embed-h1-pool-sizing", runAE4 exe certs),
+                    ("AE5 async-embed-h2-multiplex", runAE5 exe certs),
+                    ("AE6 async-embed-stream-signals-reset-goaway", runAE6 exe certs),
+                    ("AE7 async-embed-mixed-nonblocking", runAE7 exe certs),
+                    ("AE8 async-embed-negotiate-per-endpoint", runAE8 exe certs),
+                    ("AE9 async-embed-close-async", runAE9 exe certs),
+                    ("AE10 async-embed-shared-matrix-diagnostic", runAE10 exe certs)]
                   let mut allPassed := true
                   for (id, action) in rows do
                     let failures ←
