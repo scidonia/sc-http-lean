@@ -411,7 +411,19 @@ reset/GOAWAY/cancel/deadline, TLS H2/h2c and H1 behavior are unchanged. Non-`.st
 kinds (`.awaitOnly`, buffered, `.duplex`, `.subscription`) retain their existing
 post-await/policy bound behavior; all H1 behavior is unchanged; non-`.streaming` kinds with
 `retainBody := false` refuse typed `.refusal (.unsupportedKind …)` without opening a stream or
-sending request bytes.
+sending request bytes. The adapter does not force-interrupt an `IO` `BodyReader.next` parked
+inside a caller's `Request.bodySource`: `StreamHandle.cancel` and `StreamHandle.deadline` stop
+late request-body offers from the adapter's `BodyGate`, and once the stream terminates any
+piece the caller's source returns later is discarded without a wire DATA frame, while the
+caller's own stop or queue close must unblock a parked `BodyReader.next` and the unblocked
+read's result is then discarded. Do not rely on cancel or deadline to wake a blocked
+`BodyReader.next`; no automatic wake is claimed. On HTTPS HTTP/2 `.streaming`, the non-retaining
+`bodySource` behavior is pinned by `transport-leanin-https-h2-streaming-contract`, covering
+response `.head`/`.data` arriving before request END_STREAM under flow-control credit,
+connection and per-stream `WINDOW_UPDATE` timing, headers-only responses, cancel/deadline
+scoping with a parked caller-owned reader, and an interleaved burst with a TLS 1.3 KeyUpdate
+probe; no `.wantRead`-during-write failure reproduced on either schedule, though the client read
+arm may process the KeyUpdate before the next write, so no production fix is claimed.
 
 With `coalesceChunkSize := some n` (`n > 0`) on an HTTP/2 `.streaming` handle, consecutive
 already-queued same-stream non-empty `.data` events merge at pop time into one `.data` event of
@@ -614,7 +626,11 @@ the next incremental event (`.piece` value pieces for `.duplex`, `.message` payl
 `.end` for `.streaming`); `await` waits for the terminal response, draining the body under
 the handle's body bound (`options.maxBodyBytes` or the destination/client default) and returning
 the terminal `Response` with its `trailers`; `complete`
-completes the client side; `cancel` and `deadline` deliver their per-stream signals;
+completes the client side; `cancel` and `deadline` deliver their per-stream signals, stopping
+late request-body offers through the adapter's `BodyGate` and discarding a later returned piece
+without wire DATA once the stream terminates, without force-interrupting a `BodyReader.next`
+parked inside the caller's `BodySource` (the caller's own stop or queue close must unblock that
+read, and cancel or deadline is not a wake for it);
 `unprocessed?` reports whether a typed `Error` proves the handle's current stream unprocessed,
 returning `false` when no stream identifier is allocated. Because the
 handle's operations check the owner before touching the adapter, a refused call produces no
@@ -756,10 +772,12 @@ coalescing contract `transport-leanin-client-h2-coalesce-contract`
 (`check/ClientH2CoalesceContract.lean`), the HTTP/2 client receive-window contract
 `transport-leanin-client-h2-receive-window-contract`
 (`check/ClientH2ReceiveWindowContract.lean`, loopback peer
-`check/ClientH2ReceiveWindowPeer.c`) and the verified TLS HTTP/2 contract
+`check/ClientH2ReceiveWindowPeer.c`), the verified TLS HTTP/2 contract
 `transport-leanin-tls-h2-client-contract`
-(`check/TlsH2ClientContract.lean`, loopback peer `check/TlsH2Peer.c`), and the async
-shared-Executor embedding contract/benchmark `transport-leanin-async-embed-contract`
+(`check/TlsH2ClientContract.lean`, loopback peer `check/TlsH2Peer.c`), the HTTPS HTTP/2
+streaming `bodySource` contract `transport-leanin-https-h2-streaming-contract`
+(`check/HttpsH2StreamingContract.lean`, loopback peer `check/HttpsH2StreamingPeer.c`), and the
+async shared-Executor embedding contract/benchmark `transport-leanin-async-embed-contract`
 (`check/AsyncEmbedContract.lean`, loopback TLS peer `check/AsyncEmbedPeer.c`, rows AE1-AE10 with
 observed `OBSERVE` diagnostics and no thresholds); the client facade
 benchmark is `bench/contracts/client-facade-bench.sh`,
@@ -1400,6 +1418,42 @@ focused command is in `AGENTS.md`:
 
 ```bash
 nix develop "path:$PWD" -c timeout --kill-after=1s 60s bash -c 'cd packages/transport-leanin && artifacts=$(mktemp -d /tmp/transport-leanin-tls-h2.XXXXXX) && trap "rm -rf \"$artifacts\"" EXIT && mkdir -p "$artifacts/certificates" && cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/tls-h2-peer" check/TlsH2Peer.c -lssl -lcrypto && lake build transport-leanin-tls-h2-client-contract && TRANSPORT_LEANIN_TLS_PEER="$artifacts/tls-h2-peer" TRANSPORT_LEANIN_CERTS="$artifacts/certificates" lake exe transport-leanin-tls-h2-client-contract'
+```
+
+The HTTPS HTTP/2 streaming `bodySource` contract `transport-leanin-https-h2-streaming-contract`
+(`check/HttpsH2StreamingContract.lean`, root module `HttpsH2StreamingContract`,
+`srcDir := "check"`; loopback peer `check/HttpsH2StreamingPeer.c`) runs from the package directory
+as its own `lake_exe` executable linking `-luv -lssl -lcrypto`, driving public
+`TransportLeanin.Client` `Standalone`, `openStream`, `StreamHandle` and typed outcomes against a
+check-owned OpenSSL TLS peer selecting ALPN `h2` on `127.0.0.1` at an ephemeral port, with
+runtime-generated certificates under an absolute temporary directory outside the repository and
+no public network. It requires `TRANSPORT_LEANIN_HTTPS_H2_PEER` (absolute path to the compiled
+peer) and `TRANSPORT_LEANIN_HTTPS_H2_CERTS` (writable certificate directory outside the
+repository), generates the certificate material with `openssl` at startup, prints one
+`PASS <id>` or `FAIL <id>: detail` line per row, and exits nonzero on any failure. Its six rows
+are `https-h2-streaming-bidi-early-response` (two concurrent `.streaming` POSTs with gated
+`Request.bodySource` and `options := { retainBody := false }`; response `.head`/`.data` arrive
+before request END_STREAM while gated body pulls continue under flow-control credit, with exact
+both-direction request bytes/END and response bytes/trailers/end),
+`https-h2-streaming-nonretaining-credit` (connection `WINDOW_UPDATE 0` restored immediately for
+request A's data while zero stream-level `WINDOW_UPDATE` is written for A before `.data`
+consumption, exactly one stream
+update after the pop, sibling completion, and reuse/close/reuse on one connection),
+`https-h2-streaming-headers-only` (one HEADERS block with `END_HEADERS|END_STREAM` yields `.head`
+then `.end` with no `.trailers`, status and headers in `.head` and the terminal `Response`, empty
+trailers and body, and a cached `await`), `https-h2-streaming-cancel-deadline` (cancel and
+deadline each reset only their stream with `RST_STREAM` CANCEL code 8 while the sibling
+completes; late body offers stop via `BodyGate`; a parked `BodyReader.next` is not
+force-interrupted and unblocks only on the caller's own stop or queue close, with the later piece
+discarded and zero late DATA after reset), `https-h2-streaming-interleaved-burst` (an interleaved
+TLS bidirectional burst with exact both-stream reconstruction and no `.wantRead`-during-write
+failure) and `https-h2-streaming-interleaved-burst-keyupdate` (the same script with a TLS 1.3
+KeyUpdate request on the first response write, probing a legitimate post-handshake read-on-write;
+neither schedule reproduced `.wantRead`, with the caveat that the client read arm may process the
+KeyUpdate before the next write, so no production fix is claimed):
+
+```bash
+nix develop "path:$PWD" -c timeout --kill-after=1s 60s bash -c 'cd packages/transport-leanin && artifacts=$(mktemp -d /tmp/transport-leanin-https-h2.XXXXXX) && trap "rm -rf \"$artifacts\"" EXIT && mkdir -p "$artifacts/certificates" && cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/https-h2-streaming-peer" check/HttpsH2StreamingPeer.c -lssl -lcrypto && lake build transport-leanin-https-h2-streaming-contract && TRANSPORT_LEANIN_HTTPS_H2_PEER="$artifacts/https-h2-streaming-peer" TRANSPORT_LEANIN_HTTPS_H2_CERTS="$artifacts/certificates" lake exe transport-leanin-https-h2-streaming-contract'
 ```
 
 The TLS server-name override contract for the direct `https` routes is

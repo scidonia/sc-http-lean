@@ -430,3 +430,16 @@ lean_exe «transport-leanin-client-h2-protocol-error-contract» where
   root := `ClientH2ProtocolErrorContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTPS HTTP/2 streaming behavior contract: public
+`TransportLeanin.Client` `Standalone`/`StreamHandle` `.streaming` requests with a gated
+`Request.bodySource` and `options := { retainBody := false }` against the check-owned loopback
+OpenSSL TLS peer selecting ALPN `h2`, with runtime-generated certificates outside the repository,
+covering early bidirectional response, non-retaining credit timing and reuse, headers-only
+responses, cancel/deadline scoping with a parked caller-owned body reader, and an interleaved
+burst / TLS KeyUpdate probe. Its root module arrives with the check source, and the executable
+links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-https-h2-streaming-contract» where
+  root := `HttpsH2StreamingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
