@@ -222,8 +222,13 @@ To send a request, pick a client package:
   `.streaming` delivers `StreamEvent.head` before body pieces, non-empty `.data` in order,
   optional non-empty `.trailers`, then `.end`; `StreamOptions.retainBody := false` selects
   non-retaining `.streaming` on HTTP/1.1 and HTTP/2 without body accumulation in the client core.
-  HTTP/2 non-retaining stream credit is withheld until consumption and bounded by the stream
-  receive window (65,535 octets by default, or the configured `h2ReceiveWindow` stream window).
+  `TransportLeanin.Client` HTTP/2 default retaining `.streaming` enforces `maxBodyBytes`
+  incrementally per DATA application payload at arrival (padding excluded, exact bound allowed)
+  with sticky `.refusal (.bodyTooLarge limit)` on `next?`/`await` and one stream-scoped
+  `RST_STREAM` CANCEL while the connection and siblings remain usable; non-retaining `.streaming`
+  retains its existing drain behavior. HTTP/2 non-retaining stream credit is withheld until
+  consumption and bounded by the stream receive window (65,535 octets by default, or the
+  configured `h2ReceiveWindow` stream window).
   `TransportLeanin.Client` HTTP/2 `.streaming` additionally accepts
   `StreamOptions.coalesceChunkSize := some n` (`n > 0`) to merge already-queued consecutive
   same-stream `.data` pieces up to `n` payload octets at pop time; `none` and `some 0` keep
@@ -568,9 +573,11 @@ v0.26.1)**.
   keep-alive receive remains residual `#319`.
 - `serveH2SinglePinnedStreaming` and the caller-owned H1 routes own their loops and listeners and
   do not start or stop executors; their blocking pools shut down with `shutdownAndWait` and are
-  unbounded if a job never returns. H2 `maxBodyBytes` is enforced after await/completion rather
-  than incrementally per DATA piece, and no HTTP/2 idle TTL, eviction or background reconnect
-  exists by design.
+  unbounded if a job never returns. HTTP/2 retaining and non-retaining `.streaming` enforce
+  `maxBodyBytes` incrementally per DATA application payload (retaining at arrival with sticky
+  refusal and stream-scoped CANCEL, keeping the connection and siblings usable), while
+  non-`.streaming` HTTP/2 kinds (e.g. `.awaitOnly`) retain post-await/policy bound behavior; no
+  HTTP/2 idle TTL, eviction or background reconnect exists by design.
 
 ## Build and checks
 
