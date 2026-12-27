@@ -903,19 +903,11 @@ if [ "$dry_deferred" -eq 0 ]; then
     dry_out_abs="$(cd "$dry_out" && pwd -P)"
     mapfile -t dry_raw_lines <"$dry_stdout"
     dry_lines=()
-    dry_banner_seen=0
     dry_unexpected=0
     dry_meta_count="${#META_KEYS[@]}"
     dry_row_count=2
     for dry_line in "${dry_raw_lines[@]}"; do
-      if [[ $dry_line == 'sc-http: Lean '* ]]; then
-        if [ "$dry_banner_seen" -eq 0 ] && [ "${#dry_lines[@]}" -eq 0 ]; then
-          dry_banner_seen=1
-        else
-          dry_unexpected=1
-          fail "dry-run stdout: unexpected dev-shell banner line: $dry_line"
-        fi
-      elif [[ $dry_line == 'h2mixmeta '* || $dry_line == 'h2mix '* ]]; then
+      if [[ $dry_line == 'h2mixmeta '* || $dry_line == 'h2mix '* ]]; then
         dry_lines+=("$dry_line")
       else
         dry_unexpected=1
@@ -972,7 +964,7 @@ if [ "$dry_deferred" -eq 0 ]; then
         fi
       fi
       cmp -s "$dry_out/metadata.txt" "$contract_tmp/dry-meta-lines.txt" ||
-        fail "dry-run metadata.txt differs from the 29 meta lines on stdout"
+        fail "dry-run metadata.txt differs from the ${dry_meta_count} meta lines on stdout"
 
       expected_arms=(blob-small-h1-c16-mc4 cosmos-h2-tuned-c2)
       expected_workloads=(blob-small cosmos-h2)
