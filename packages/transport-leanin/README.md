@@ -323,8 +323,7 @@ peer-visible receive window is the connection-level flow-control refusal. Peer S
 send-window changes, zero and small peer windows, the 31-bit overflow refusal, the `.negotiate`
 ALPN policy and the no-`h3` rule are unchanged; no HTTP/3 behavior changes.
 
-Credit batching uses the flush rule `pending > 0 && (threshold == 0 || pending >= threshold ||
-remainingWindow <= threshold)`; a flush writes stream then connection `WINDOW_UPDATE` frames for
+Credit batching uses the flush rule `pending > 0 && (threshold == 0 || pending >= threshold || remainingWindow <= threshold)`; a flush writes stream then connection `WINDOW_UPDATE` frames for
 the exact pending amount. With threshold `n > 0`, withheld credit is bounded by `n - 1` (or by
 the configured window when smaller) and the `remainingWindow <= threshold` arm keeps the peer
 from stalling while credit is pending. Retaining DATA returns both windows' wire credit (padding
@@ -353,9 +352,7 @@ and `coalesceChunkSize := some 65536` only when coalescing H2 pieces; Cosmos que
 over one H2 connection per `(worker, origin)`. The H1 pool and the H2 connection are alternative
 routes selected by the ALPN outcome, not interchangeable capacity. The default remains
 65535/65535/0; recommended opt-in `h2ReceiveWindow` profiles to measure, not claimed defaults,
-are `{ initialStreamWindowSize := 262144, connectionReceiveWindow := 1048576,
-windowUpdateThreshold := 65536 }` and the larger `{ initialStreamWindowSize := 1048576,
-connectionReceiveWindow := 8388608, windowUpdateThreshold := 262144 }`. Raising the stream window
+are `{ initialStreamWindowSize := 262144, connectionReceiveWindow := 1048576, windowUpdateThreshold := 65536 }` and the larger `{ initialStreamWindowSize := 1048576, connectionReceiveWindow := 8388608, windowUpdateThreshold := 262144 }`. Raising the stream window
 raises the per-stream memory bound for unconsumed non-retaining data and raising the connection
 window raises the aggregate in-flight response bytes across streams; retained bodies stay bounded
 by the response frame budget and `maxBodyBytes`. Measure these profiles against tv-fuse's traffic
@@ -1662,8 +1659,7 @@ contract generates a loopback CA and `DNS:localhost` leaf with `openssl`), binds
 `client-rw-refusal-poolkey` (invalid `h2ReceiveWindow` refused typed with detail before any peer
 accept on `Standalone.new` and a `Client` request, configs differing only in `h2ReceiveWindow`
 producing distinct `PoolKey` values, and explicit `.http1` ignoring the invalid H2 setting),
-`client-rw-many-streams` (tuned TLS `.negotiate` advertising `SETTINGS_INITIAL_WINDOW_SIZE
-262144` and stream-0 `WINDOW_UPDATE 1048576-65535`, 8/16/32 concurrent small and large
+`client-rw-many-streams` (tuned TLS `.negotiate` advertising `SETTINGS_INITIAL_WINDOW_SIZE 262144` and stream-0 `WINDOW_UPDATE 1048576-65535`, 8/16/32 concurrent small and large
 `.streaming` retaining responses with exact bytes on one accepted connection, fewer batched
 `WINDOW_UPDATE`s than DATA frames with exact restored sums, and a default control advertising no
 `INITIAL_WINDOW_SIZE`), `client-rw-nonretaining-backpressure` (a paused non-retaining stream

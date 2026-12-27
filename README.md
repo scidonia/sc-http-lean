@@ -145,10 +145,8 @@ To send a request, pick a client package:
   fallback), shared Executor workers 1/2/4/8, Blob H1 `maxConnections` 1/2/4/8 (baseline 4
   workers x 4 = 16 connections, `pendingLimit 64`), non-retaining `.streaming` for large
   transfers and `coalesceChunkSize := some 65536` only for H2 piece coalescing; recommended
-  profiles to measure (not claimed defaults) are `{ initialStreamWindowSize := 262144,
-  connectionReceiveWindow := 1048576, windowUpdateThreshold := 65536 }` and
-  `{ initialStreamWindowSize := 1048576, connectionReceiveWindow := 8388608,
-  windowUpdateThreshold := 262144 }`. Larger windows trade memory for flow-control headroom; see
+  profiles to measure (not claimed defaults) are `{ initialStreamWindowSize := 262144, connectionReceiveWindow := 1048576, windowUpdateThreshold := 65536 }` and
+  `{ initialStreamWindowSize := 1048576, connectionReceiveWindow := 8388608, windowUpdateThreshold := 262144 }`. Larger windows trade memory for flow-control headroom; see
   the [transport-leanin README](packages/transport-leanin/README.md) for details and limits. The
   loopback mixed HTTP/2 and HTTP/1.1 benchmark harness is
   `bench/scripts/run-client-h2-mixed-bench.sh` (advisory shape contract

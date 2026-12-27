@@ -62,7 +62,8 @@ shape_script="$repo_root/bench/contracts/h2-client-flow-shape.sh"
 performance_doc="$repo_root/docs/PERFORMANCE.md"
 
 META_KEY_LIST="timestamp host kernel arch nproc cpu_model lean_version git_head leanin_pin sc_tls_pin pinning load_before load_after arms workers max_connections concurrency requests large_sizes_mib rounds warmup certs public_network execution out_dir script_sha256 driver_sha256 peer_sha256 cadence caveat"
-META_KEYS=($META_KEY_LIST)
+declare -a META_KEYS=()
+read -r -a META_KEYS <<<"$META_KEY_LIST"
 ROW_KEY_LIST="workload route protocol workers concurrency max_connections pending_limit requests completed failed body_bytes total_bytes wall_s mib_per_s requests_per_s ttfb_p50_us ttfb_p99_us p50_us p99_us pieces_per_stream piece_count rss_before_kib rss_after_kib rss_peak_kib client_cpu_s cpu_s_per_mib large_active_small_done large_small_max_gap_us large_pieces_during_small coalesce_chunk_size h2_stream_window h2_connection_window h2_update_threshold execution connections max_active peer_h2_streams peer_h1_requests peer_bytes"
 
 declare -A META=()
@@ -900,12 +901,34 @@ if [ "$dry_deferred" -eq 0 ]; then
     fail "dry-run --out directory missing"
   else
     dry_out_abs="$(cd "$dry_out" && pwd -P)"
-    mapfile -t dry_lines <"$dry_stdout"
-    if [ "${#dry_lines[@]}" -ne 31 ]; then
-      fail "dry-run stdout: expected 31 lines (29 meta + 2 rows), got ${#dry_lines[@]}"
+    mapfile -t dry_raw_lines <"$dry_stdout"
+    dry_lines=()
+    dry_banner_seen=0
+    dry_unexpected=0
+    dry_meta_count="${#META_KEYS[@]}"
+    dry_row_count=2
+    for dry_line in "${dry_raw_lines[@]}"; do
+      if [[ $dry_line == 'sc-http: Lean '* ]]; then
+        if [ "$dry_banner_seen" -eq 0 ] && [ "${#dry_lines[@]}" -eq 0 ]; then
+          dry_banner_seen=1
+        else
+          dry_unexpected=1
+          fail "dry-run stdout: unexpected dev-shell banner line: $dry_line"
+        fi
+      elif [[ $dry_line == 'h2mixmeta '* || $dry_line == 'h2mix '* ]]; then
+        dry_lines+=("$dry_line")
+      else
+        dry_unexpected=1
+        fail "dry-run stdout: unexpected non-h2mix line: $dry_line"
+      fi
+    done
+    if [ "$dry_unexpected" -ne 0 ]; then
+      :
+    elif [ "${#dry_lines[@]}" -ne $((dry_meta_count + dry_row_count)) ]; then
+      fail "dry-run stdout: expected $((dry_meta_count + dry_row_count)) lines (${dry_meta_count} meta + ${dry_row_count} rows), got ${#dry_lines[@]}"
     else
-      printf '%s\n' "${dry_lines[@]:0:29}" >"$contract_tmp/dry-meta-lines.txt"
-      printf '%s\n' "${dry_lines[@]:29:2}" >"$contract_tmp/dry-row-lines.txt"
+      printf '%s\n' "${dry_lines[@]:0:dry_meta_count}" >"$contract_tmp/dry-meta-lines.txt"
+      printf '%s\n' "${dry_lines[@]:dry_meta_count:dry_row_count}" >"$contract_tmp/dry-row-lines.txt"
 
       if ! { parse_meta_block_file "$contract_tmp/dry-meta-lines.txt" && validate_meta_values; }; then
         fail "dry-run meta: $why"
@@ -963,7 +986,7 @@ if [ "$dry_deferred" -eq 0 ]; then
 
       for ((i = 0; i < 2; i++)); do
         arm="${expected_arms[$i]}"
-        line="${dry_lines[$((29 + i))]}"
+        line="${dry_lines[$((dry_meta_count + i))]}"
         if ! parse_row_line "$line"; then
           fail "dry-run row $i: key order or token grammar violated"
           continue
@@ -1013,9 +1036,10 @@ if [ "$dry_deferred" -eq 0 ]; then
             fail "dry-run driver.out for arm $arm lacks an h2mixdriver row"
         fi
         if [ -f "$arm_prefix.peer.out" ]; then
-          grep -qF -- 'PORT ' "$arm_prefix.peer.out" &&
-            grep -qF -- 'LISTENING' "$arm_prefix.peer.out" ||
+          if ! grep -qF -- 'PORT ' "$arm_prefix.peer.out" ||
+            ! grep -qF -- 'LISTENING' "$arm_prefix.peer.out"; then
             fail "dry-run peer.out for arm $arm lacks PORT/LISTENING"
+          fi
         fi
         if [ -f "$arm_prefix.peer.err" ]; then
           grep -q '^peer summary ' "$arm_prefix.peer.err" ||

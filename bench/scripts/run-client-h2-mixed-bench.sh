@@ -320,11 +320,6 @@ IFS=',' read -r -a profile_parts <<<"$h2_profiles_arg"
 for part in "${profile_parts[@]}"; do
   case "$part" in default | tuned | large) ;; *) fail "--h2-profiles entries must be default, tuned or large, got: $part" ;; esac
 done
-h2_profiles_csv="$(
-  IFS=,
-  printf '%s' "${profile_parts[*]}"
-)"
-
 [ -n "$out_dir" ] || fail "--out is required"
 
 if [ -n "$server_cpus" ] || [ -n "$client_cpus" ]; then
@@ -525,9 +520,21 @@ arm_spec() {
     c="${rest##*-c}"
     req="${requests_override:-120}"
     case "$prof" in
-    default) sw=65535; cw=65535; ut=0 ;;
-    tuned) sw=262144; cw=1048576; ut=65536 ;;
-    large) sw=1048576; cw=8388608; ut=262144 ;;
+    default)
+      sw=65535
+      cw=65535
+      ut=0
+      ;;
+    tuned)
+      sw=262144
+      cw=1048576
+      ut=65536
+      ;;
+    large)
+      sw=1048576
+      cw=8388608
+      ut=262144
+      ;;
     *) return 1 ;;
     esac
     printf 'cosmos-h2|h2|%s|%s|%s|%s|%s|%s|%s|%s|0\n' "$baseline_workers" "$c" "$baseline_mc" "$req" "$large_first_bytes" "$sw" "$cw" "$ut"
@@ -639,10 +646,10 @@ run_driver() {
 }
 
 run_pass() {
-  local round="$1" arm="$2" pass_name="$3" prefix="$4"
-  local spec workload kind workers conc maxconn req_arg large_bytes sw cw ut cchunk
+  local round="$1" arm="$2" pass_name="$3" row_prefix="$4"
+  local spec workload _kind workers conc maxconn req_arg large_bytes sw cw ut cchunk
   spec="$(arm_spec "$arm")" || fail "no specification for arm $arm"
-  IFS='|' read -r workload kind workers conc maxconn req_arg large_bytes sw cw ut cchunk <<<"$spec"
+  IFS='|' read -r workload _kind workers conc maxconn req_arg large_bytes sw cw ut cchunk <<<"$spec"
   local h1_out="$work_dir/pass-h1.peer.out"
   local h1_err="$work_dir/pass-h1.peer.err"
   local h2_out="$work_dir/pass-h2.peer.out"
@@ -672,21 +679,21 @@ run_pass() {
   local rc=0
   run_driver "$h1_port" "$h2_port" "$workers" "$workload" "$conc" "$maxconn" \
     "$req_arg" "$large_bytes" "$sw" "$cw" "$ut" "$cchunk" \
-    "${prefix}.driver.out" "${prefix}.driver.err" || rc=$?
+    "${row_prefix}.driver.out" "${row_prefix}.driver.err" || rc=$?
   stop_peers
 
-  cat "$h1_out" "$h2_out" >"${prefix}.peer.out" 2>/dev/null || true
-  cat "$h1_err" "$h2_err" >"${prefix}.peer.err" 2>/dev/null || true
+  cat "$h1_out" "$h2_out" >"${row_prefix}.peer.out" 2>/dev/null || true
+  cat "$h1_err" "$h2_err" >"${row_prefix}.peer.err" 2>/dev/null || true
 
   if [ "$rc" -ne 0 ]; then
     printf 'run-client-h2-mixed-bench: driver failed (rc=%s) for round=%s arm=%s pass=%s\n' \
       "$rc" "$round" "$arm" "$pass_name" >&2
-    grep -v '^[[:space:]]*$' "${prefix}.driver.err" >&2 || true
+    grep -v '^[[:space:]]*$' "${row_prefix}.driver.err" >&2 || true
     fail "driver failed for round=$round arm=$arm pass=$pass_name"
   fi
   if [ "$pass_name" = "measured" ]; then
     local row_line rest
-    row_line="$(grep -v '^[[:space:]]*$' "${prefix}.driver.out" || true)"
+    row_line="$(grep -v '^[[:space:]]*$' "${row_prefix}.driver.out" || true)"
     [ -n "$row_line" ] || fail "driver produced no h2mixdriver row for arm $arm"
     if [ "$(printf '%s\n' "$row_line" | wc -l)" -ne 1 ]; then
       fail "driver produced more than one line for arm $arm"
@@ -716,15 +723,15 @@ run_pass() {
       *) fail "driver row for arm $arm does not bind $expected: $row_line" ;;
       esac
     done
-    if ! grep -q '^peer summary ' "${prefix}.peer.err"; then
+    if ! grep -q '^peer summary ' "${row_prefix}.peer.err"; then
       fail "peer summary missing for arm $arm"
     fi
     local connections max_active peer_h2_streams peer_h1_requests peer_bytes completed
-    connections="$(summary_sum "${prefix}.peer.err" accepts)"
-    max_active="$(summary_sum "${prefix}.peer.err" max_active)"
-    peer_h2_streams="$(summary_sum "${prefix}.peer.err" h2_streams)"
-    peer_h1_requests="$(summary_sum "${prefix}.peer.err" h1_requests)"
-    peer_bytes="$(summary_sum "${prefix}.peer.err" bytes)"
+    connections="$(summary_sum "${row_prefix}.peer.err" accepts)"
+    max_active="$(summary_sum "${row_prefix}.peer.err" max_active)"
+    peer_h2_streams="$(summary_sum "${row_prefix}.peer.err" h2_streams)"
+    peer_h1_requests="$(summary_sum "${row_prefix}.peer.err" h1_requests)"
+    peer_bytes="$(summary_sum "${row_prefix}.peer.err" bytes)"
     completed="$(row_field "$row_line" completed)"
     [[ $completed =~ ^[0-9]+$ ]] || fail "completed field is not an integer for arm $arm: $completed"
     if [ "$completed" -gt 0 ] && [ "$connections" -eq 0 ]; then
@@ -732,7 +739,7 @@ run_pass() {
     fi
     local h2mix_line
     h2mix_line="h2mix ${rest} connections=$connections max_active=$max_active peer_h2_streams=$peer_h2_streams peer_h1_requests=$peer_h1_requests peer_bytes=$peer_bytes"
-    printf '%s\n' "$h2mix_line" >"${prefix}.row" || fail "could not write row file for $arm"
+    printf '%s\n' "$h2mix_line" >"${row_prefix}.row" || fail "could not write row file for $arm"
     printf '%s\n' "$h2mix_line" >>"$rows_file" || fail "could not buffer row for $arm"
   fi
 }
