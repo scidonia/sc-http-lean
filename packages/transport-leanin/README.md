@@ -1699,8 +1699,9 @@ exit. It covers tv-fuse's pinned shape: Blob H1 `.negotiate` small pages (4 KiB,
 workers 1/2/4/8; Blob large non-retaining bodies (16/64 MiB, optional `--large-sizes 16,64,450`)
 at concurrency 1/2/4; Cosmos H2 manifest/slice/title-card/point/body mix at concurrency 2/4/8
 under the `default`, `tuned` and `large` receive-window profiles, plus an H1 comparison over the
-H1 peer; mixed shared-Executor traffic (16/32 small page GETs plus two coalesced large H2 streams
-and four Cosmos queries); and coalescing none vs 65536 on H2 streaming non-retaining.
+H1 peer; mixed shared-Executor traffic (400 small page GETs at concurrency 16 or 32 plus two
+coalesced large H2 streams and four Cosmos queries); and coalescing none vs 65536 on H2
+streaming non-retaining.
 Options include `--arms`, `--workers-list`, `--max-connections-list`, `--concurrency-list`,
 `--requests`, `--large-sizes`, `--h2-profiles`, `--rounds`, `--warmup`, `--out`,
 `--server-cpus`, `--client-cpus` and `--driver-timeout`; it prints fixed-order `h2mixmeta` keys

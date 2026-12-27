@@ -4296,9 +4296,9 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
   1/2/4/8, concurrency 8/16/32 and Executor workers 1/2/4/8; Blob large non-retaining bodies
   (16/64 MiB, optional `--large-sizes 16,64,450`) at concurrency 1/2/4; Cosmos H2
   manifest/slice/title-card/point/body mix at concurrency 2/4/8 under `default`, `tuned` and
-  `large` receive-window profiles plus an H1 comparison; mixed shared-Executor traffic (16/32
-  small page GETs plus two coalesced large H2 streams and four Cosmos queries); and coalescing
-  none vs 65536 on H2 streaming non-retaining. Options are `--arms`/`--matrix`,
+  `large` receive-window profiles plus an H1 comparison; mixed shared-Executor traffic (400
+  small page GETs at concurrency 16 or 32 plus two coalesced large H2 streams and four Cosmos
+  queries); and coalescing none vs 65536 on H2 streaming non-retaining. Options are `--arms`/`--matrix`,
   `--workers-list`, `--max-connections-list`, `--concurrency-list`, `--requests`,
   `--large-sizes`, `--h2-profiles`, `--rounds`, `--warmup`, `--out`, `--server-cpus`,
   `--client-cpus`, `--driver-timeout` and `--help`; it prints fixed-order `h2mixmeta` keys
