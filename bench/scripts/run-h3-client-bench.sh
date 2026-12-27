@@ -264,7 +264,7 @@ done
 
 pkg="packages/transport-quic"
 fixtures="$pkg/tests/fixtures"
-leanin_bundle="$fixtures/leanin-v0.34.2.bundle"
+leanin_bundle="$fixtures/leanin-v0.35.0.bundle"
 tls_bundle="$fixtures/sc-tls-lean-v0.9.0.bundle"
 crypto_bundle="$fixtures/sc-crypto-lean-v0.2.0.bundle"
 quic_bundle="$fixtures/leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle"
@@ -451,7 +451,7 @@ prepare_quic_bare() {
 # mirror URL does not change from run to run. Reuse requires each checkout's HEAD to match the
 # pinned revision so a stale pin materialization is refreshed instead of reused.
 quic_pin_rev="1dedd4dd56bb7dcdd9072ad612bf157817d77ae8"
-leanin_pin_rev="10af664b9d93b25d63bb23b7f5d16472c01a5964"
+leanin_pin_rev="919801f4aae2acb81992d727fce05d5dc84fe33e"
 tls_pin_rev="d6496a88f9a08288b9fb418a40144095175deb86"
 crypto_pin_rev="8541e02454cc9202f4bc681607d2ef726efc6662"
 checkout_at() {
@@ -499,7 +499,7 @@ else
   }
   ensure_tagged_bare "$bare_crypto" "$root/$crypto_bundle" "v0.2.0" "$crypto_pin_rev"
   ensure_tagged_bare "$bare_tls" "$root/$tls_bundle" "v0.9.0" "$tls_pin_rev"
-  ensure_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.34.2" "$leanin_pin_rev"
+  ensure_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.35.0" "$leanin_pin_rev"
   ensure_quic_bare "$bare_quic" "$root/$quic_bundle" "$quic_pin_rev"
 
   rewrite_git_env=(

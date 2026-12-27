@@ -110,7 +110,7 @@ modules are outside the copied set.
 
 The `HttpServerLeanin` compatibility driver adapts the HTTP/1.1 handling of the `LeanIn.Http` tree
 that LeanIn `v0.11.0` removes, so the adapted sources above stay at `v0.10.1` while the dependency
-itself is pinned at `v0.34.2` (`10af664b9d93b25d63bb23b7f5d16472c01a5964`); `bench`,
+itself is pinned at `v0.35.0` (`919801f4aae2acb81992d727fce05d5dc84fe33e`); `bench`,
 `tests/suite` and `tests/proxy` declare LeanIn directly at that pin. The local code is an adaptation, not a byte-for-byte
 copy: its declarations are re-expressed over this package's own runtime and connection types, and
 the upstream connection machine, middleware, contract, and stock-host modules are not carried.
@@ -167,7 +167,7 @@ no leanin-quic source is copied into this repository. The upstream driver's inhe
 
 - `leanin`: `v0.34.1`, commit `8fd028ee28d00368e40c2fcfad1c31258f4ef099`
   (<https://github.com/scidonia/leanin>), Apache License 2.0; `packages/transport-quic` declares
-  a direct top-level `leanin` requirement at `v0.34.2` (`10af664b9d93b25d63bb23b7f5d16472c01a5964`)
+  a direct top-level `leanin` requirement at `v0.35.0` (`919801f4aae2acb81992d727fce05d5dc84fe33e`)
   so the inherited `leanin-core` path entry resolves inside the materialized checkout without
   editing upstream.
 - `sc-tls-lean` (`sc_tls`): `v0.9.0`, commit `d6496a88f9a08288b9fb418a40144095175deb86`
@@ -181,6 +181,6 @@ provisioning inputs for `packages/transport-quic/tests/contract-package.sh`; the
 the upstream bundles and are not built or linked as source:
 
 - `leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle`
-- `leanin-v0.34.2.bundle`
+- `leanin-v0.35.0.bundle`
 - `sc-tls-lean-v0.9.0.bundle`
 - `sc-crypto-lean-v0.2.0.bundle`

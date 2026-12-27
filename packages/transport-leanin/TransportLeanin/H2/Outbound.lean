@@ -531,14 +531,14 @@ private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → Ba
 done and fail channels settle the route body, and a transport abort is left to the route's own
 closed settlement. -/
 private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
-    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
-      LeanIn.Async.AbortDestination → IO Unit) :
+    (start : LeanIn.Runtime.PinnedConn → LeanIn.Task.Local →
+      LeanIn.Async.CompletionOf IO.Error α → LeanIn.Async.AbortDestination → IO Unit) :
     LeanIn.Runtime.Pinned (Except IO.Error α) := do
   let route := LeanIn.Runtime.PinnedConn.route pc
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
     fun pc' =>
       ⟨fun k ctx => do
-        start pc'
+        start pc' ctx.«local»
           ({ done := fun value => k (.ok value) ctx,
              fail := fun error => k (.error error) ctx } :
             LeanIn.Async.CompletionOf IO.Error α)
@@ -566,8 +566,9 @@ private def pinnedRecvWith? (pc : LeanIn.Runtime.PinnedConn)
     (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls) :
     LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) := do
-  match ← runPinnedMachine pc (fun pc' done abort =>
-      recvWithMachine.runWithAbort pc' (ownerPush pc') clock controls done abort) with
+  match ← runPinnedMachine pc (fun pc' taskLocal done abort =>
+      recvWithMachine.runWithAbort pc' taskLocal (ownerPush pc') clock controls
+        done abort) with
   | .ok outcome => pure outcome
   | .error routeError =>
       if toString routeError ==

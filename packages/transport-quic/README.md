@@ -67,12 +67,12 @@ from its repository at commit `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (releas
 `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, sc-tls-lean `v0.9.0` at
 `d6496a88f9a08288b9fb418a40144095175deb86`, and sc-crypto-ffi `v0.2.0` at
 `8541e02454cc9202f4bc681607d2ef726efc6662`. The package also declares a direct top-level leanin
-requirement at `v0.34.2` (`10af664b9d93b25d63bb23b7f5d16472c01a5964`) so the upstream driver
+requirement at `v0.35.0` (`919801f4aae2acb81992d727fce05d5dc84fe33e`) so the upstream driver
 manifest's inherited `leanin-core` path entry resolves inside the materialized leanin checkout
 without editing leanin-quic.
 
 Four fixture bundles under `tests/fixtures/` provide offline provisioning for a fresh copy:
-`leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle`, `leanin-v0.34.2.bundle`,
+`leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle`, `leanin-v0.35.0.bundle`,
 `sc-tls-lean-v0.9.0.bundle`, and `sc-crypto-lean-v0.2.0.bundle`. No upstream source is copied into
 this repository.
 

@@ -798,11 +798,12 @@ recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v
 the P3 client streaming surface is recorded under **Recorded v0.27.0 streaming proxy primitives
 and fixture (LeanIn v0.30.0)**; mailbox route adoption and speedups remain deferred (`#298`
 option 2+1 / scope ruling, `#302`/`#316`), unmatched-thread rows are diagnostic-only and
-matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.34.2` is the
-current pin with upstream #332 (IoSource cross-carrier wake) plus #325 `Pinned.spawn` first-step
-owner-lane placement, the removal of the three local spawn-start workarounds in
+matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.35.0` is the
+current pin with upstream #327/#328 `Task.Local`/`TraceContext`, #329 metered lifecycle counters,
+#319 bounded owner-wait Stage 0, #332 (IoSource cross-carrier wake) plus #325 `Pinned.spawn`
+first-step owner-lane placement, the removal of the three local spawn-start workarounds in
 `packages/http-server-leanin`, and the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302`
-bounded fast paths recorded under **Recorded LeanIn v0.34.2 pin adoption and runtime
+bounded fast paths recorded under **Recorded LeanIn v0.35.0 pin adoption and runtime
 verification**.
 
 The final v0.27.0 matched-thread reference instance client rows, including the partial
@@ -815,12 +816,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.34.2"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.35.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.34.2` release (`10af664b9d93b25d63bb23b7f5d16472c01a5964`), which contains
+check executable needs. LeanIn is the `v0.35.0` release (`919801f4aae2acb81992d727fce05d5dc84fe33e`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -965,9 +966,12 @@ removed in favor of plain `LeanIn.Runtime.Pinned.spawn`, with no route or public
 adoption, workaround removal and observed shape/build results are recorded in `docs/PERFORMANCE.md`
 under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**.
 
-The `v0.34.2` release is the current pin: it carries upstream #332 (IoSource cross-carrier wake)
-with no public API or behavior change and `sc_tls` unchanged at `v0.9.0`. The adoption is recorded
-in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.34.2 pin adoption and runtime verification**.
+The `v0.35.0` release is the current pin: it carries upstream #327/#328 `Task.Local`/`TraceContext`,
+#329 metered lifecycle counters, #319 bounded owner-wait Stage 0 and carried #332 (IoSource
+cross-carrier wake), with no public API or behavior change and `sc_tls` unchanged at `v0.9.0`;
+the hand-written `runWithAbort` call site in `TransportLeanin.H2.Outbound` passes `ctx.«local»`
+through the new hidden `Task.Local` runner parameter. The adoption is recorded in
+`docs/PERFORMANCE.md` under **Recorded LeanIn v0.35.0 pin adoption and runtime verification**.
 
 ## API
 

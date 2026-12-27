@@ -363,6 +363,8 @@ check_literals agents-pins AGENTS.md \
   '8fd028ee28d00368e40c2fcfad1c31258f4ef099' \
   'v0.34.2' \
   '10af664b9d93b25d63bb23b7f5d16472c01a5964' \
+  'v0.35.0' \
+  '919801f4aae2acb81992d727fce05d5dc84fe33e' \
   'v0.9.0' \
   'd6496a88f9a08288b9fb418a40144095175deb86' \
   'v0.2.0' \
@@ -516,8 +518,8 @@ check_literals third-party-pins docs/THIRD_PARTY.md \
   '1dedd4dd56bb7dcdd9072ad612bf157817d77ae8' \
   'v0.34.1' \
   '8fd028ee28d00368e40c2fcfad1c31258f4ef099' \
-  'v0.34.2' \
-  '10af664b9d93b25d63bb23b7f5d16472c01a5964' \
+  'v0.35.0' \
+  '919801f4aae2acb81992d727fce05d5dc84fe33e' \
   'v0.9.0' \
   'd6496a88f9a08288b9fb418a40144095175deb86' \
   'v0.2.0' \
@@ -525,7 +527,7 @@ check_literals third-party-pins docs/THIRD_PARTY.md \
   'sc-tls-lean' \
   'sc-crypto-ffi' \
   'leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle' \
-  'leanin-v0.34.2.bundle' \
+  'leanin-v0.35.0.bundle' \
   'sc-tls-lean-v0.9.0.bundle' \
   'sc-crypto-lean-v0.2.0.bundle'
 

@@ -256,14 +256,15 @@ shipped. The final v0.27.0 matched-thread reference instance WebSocket client sc
 serving rows are recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 matched-thread
 reference instance (LeanIn v0.34.0)**.
 
-LeanIn `v0.34.2` is the current pin: it carries upstream #332 (IoSource cross-carrier wake) plus
-#325, which places `LeanIn.Runtime.Pinned.spawn`'s child first step on the owner pinned lane with
-no public API or awaitability change, and removes the three local spawn-start workaround helpers
-from `packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`, `Server.lean` and `H2.lean`;
-this package's read and write behavior is unchanged, and `sc_tls` stays at `v0.9.0`
-(`d6496a88f9a08288b9fb418a40144095175deb86`). The pin, #325/#332 adoption and observed results
-are recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.34.2 pin adoption and runtime
-verification**.
+LeanIn `v0.35.0` is the current pin: it carries upstream #327/#328 `Task.Local`/`TraceContext`, #329
+metered lifecycle counters, #319 bounded owner-wait Stage 0 and carried #332 (IoSource
+cross-carrier wake), plus #325, which places `LeanIn.Runtime.Pinned.spawn`'s child first step on
+the owner pinned lane with no public API or awaitability change, and removes the three local
+spawn-start workaround helpers from `packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`,
+`Server.lean` and `H2.lean`; this package's read and write behavior is unchanged, and `sc_tls`
+stays at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The pin, adoption and observed
+results are recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.35.0 pin adoption and
+runtime verification**.
 
 Eighteen standalone contracts under `check/` pin the package's behavior:
 `CloseAdmissionContract`, `CloseTimeoutContract`, `CloseWhileReadContract`,

@@ -1443,14 +1443,14 @@ private def inlineRingEventSend (ring : LeanIn.Runtime.LaneHandoff.Mpsc)
 done and fail channels settle the route body, and a transport abort is left to the route's own
 closed settlement, matching the outbound HTTP/2 dispatcher's park step. -/
 private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
-    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
-      LeanIn.Async.AbortDestination → IO Unit) :
+    (start : LeanIn.Runtime.PinnedConn → LeanIn.Task.Local →
+      LeanIn.Async.CompletionOf IO.Error α → LeanIn.Async.AbortDestination → IO Unit) :
     LeanIn.Runtime.Pinned (Except IO.Error α) := do
   let route := LeanIn.Runtime.PinnedConn.route pc
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
     fun pc' =>
       ⟨fun k ctx => do
-        start pc'
+        start pc' ctx.«local»
           ({ done := fun value => k (.ok value) ctx,
              fail := fun error => k (.error error) ctx } :
             LeanIn.Async.CompletionOf IO.Error α)
@@ -5573,8 +5573,9 @@ private def serveConnectionRuntime {cap : Nat} {Context : Type}
   | .mailbox =>
       let events ← LeanIn.Runtime.PinnedConn.liftIO (requireEvents connection)
       let run : LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
-        runPinnedMachine pc (fun pc' done abort =>
-          connectionMachine.runWithAbort pc' connection options.serverSettings events done abort)
+        runPinnedMachine pc (fun pc' taskLocal done abort =>
+          connectionMachine.runWithAbort pc' taskLocal connection options.serverSettings
+            events done abort)
       let outcome ← run
       match outcome with
       | .ok () =>
