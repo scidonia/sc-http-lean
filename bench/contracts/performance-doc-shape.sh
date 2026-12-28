@@ -8480,7 +8480,7 @@ S3_FACTS
 
 s3_old_fact_needles() {
   cat <<'S3_OLD_FACTS'
-intro-old-pin@@@The current LeanIn pin is `v0.35.0` at commit `919801f4aae2acb81992d727fce05d5dc84fe33e`.
+intro-old-pin@@@The current LeanIn pin is `v0.36.0` at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a`.
 intro-old-final@@@Recorded workstation development-loop final verification (LeanIn v0.26.0)
 intro-final-rerun@@@final re-run
 intro-history@@@history
@@ -9040,7 +9040,7 @@ s3_emit_clean_fixture() {
   cat <<'S3_CLEAN_INTRO'
 # H1 verification fixture
 
-The current LeanIn pin is `v0.35.0` at commit `919801f4aae2acb81992d727fce05d5dc84fe33e`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
+The current LeanIn pin is `v0.36.0` at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a`. The historical LeanIn `v0.26.0` final re-run is recorded under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier baselines remain as history.
 S3_CLEAN_INTRO
   printf '%s\n\n' "$s3_intro_pointer"
   cat <<'S3_CLEAN_SECTIONS'
@@ -9272,9 +9272,10 @@ nv_latest2_heading='## Recorded LeanIn v0.29.2 pin adoption and runtime verifica
 nv_latest3_heading='## Recorded LeanIn v0.29.3 pin adoption and runtime verification'
 nv_hist_heading='## Historical benchmark naming'
 nv_repro_heading='## Reproducing'
-nv_open_pin='The current LeanIn pin is `v0.35.0` at commit `919801f4aae2acb81992d727fce05d5dc84fe33e`.'
+nv_open_pin='The current LeanIn pin is `v0.36.0` at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a`.'
 nv_open_sctls='The current `sc_tls` pin is `v0.9.0`'
-nv_open_pointer='**Recorded LeanIn v0.35.0 pin adoption and runtime verification**'
+nv_open_pointer='**Recorded LeanIn v0.36.0 pin adoption and runtime verification**'
+nv_open_preserved_pointer_c35='**Recorded LeanIn v0.35.0 pin adoption and runtime verification**'
 nv_open_preserved_pointer_c342='**Recorded LeanIn v0.34.2 pin adoption and runtime verification**'
 nv_open_preserved_pointer_c341='**Recorded LeanIn v0.34.1 pin adoption and runtime verification**'
 nv_open_preserved_pointer_c34='**Recorded LeanIn v0.34.0 pin adoption and runtime verification**'
@@ -9294,6 +9295,7 @@ nv_stale_open_pin_v030='The current LeanIn pin is `v0.30.0`'
 nv_stale_open_pin_v034='The current LeanIn pin is `v0.34.0`'
 nv_stale_open_pin_v0341='The current LeanIn pin is `v0.34.1`'
 nv_stale_open_pin_v0342='The current LeanIn pin is `v0.34.2`'
+nv_stale_open_pin_v0350='The current LeanIn pin is `v0.35.0`'
 nv_stale_measured_state='Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`'
 nv_stale_at_measured_state='at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`'
 
@@ -9358,7 +9360,7 @@ nv_check_opening() {
   local path="$1" flat bad=0
   flat="$(nv_opening_flat "$path")"
   if [[ $flat != *"$nv_open_pin"* ]]; then
-    printf 'FAIL opening-nv: current LeanIn v0.35.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: current LeanIn v0.36.0 pin statement missing or altered in PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat != *"$nv_open_sctls"* ]]; then
@@ -9366,7 +9368,11 @@ nv_check_opening() {
     bad=1
   fi
   if [[ $flat != *"$nv_open_pointer"* ]]; then
-    printf 'FAIL opening-nv: pointer to the recorded v0.35.0 pin adoption section missing from PERFORMANCE opening\n' >&2
+    printf 'FAIL opening-nv: pointer to the recorded v0.36.0 pin adoption section missing from PERFORMANCE opening\n' >&2
+    bad=1
+  fi
+  if [[ $flat != *"$nv_open_preserved_pointer_c35"* ]]; then
+    printf 'FAIL opening-nv: preserved pointer to the recorded v0.35.0 pin adoption section missing from PERFORMANCE opening\n' >&2
     bad=1
   fi
   if [[ $flat != *"$nv_open_preserved_pointer_c342"* ]]; then
@@ -9405,7 +9411,7 @@ nv_check_opening() {
     printf 'FAIL opening-nv: preserved pointer to the recorded v0.28.1 pin adoption section missing from PERFORMANCE opening\n' >&2
     bad=1
   fi
-  if [[ $flat == *"$nv_stale_open_pin"* ]] || [[ $flat == *"$nv_stale_open_pin_v028"* ]] || [[ $flat == *"$nv_stale_open_pin_v029"* ]] || [[ $flat == *"$nv_stale_open_pin_v0291"* ]] || [[ $flat == *"$nv_stale_open_pin_v0292"* ]] || [[ $flat == *"$nv_stale_open_pin_v0293"* ]] || [[ $flat == *"$nv_stale_open_pin_v030"* ]] || [[ $flat == *"$nv_stale_open_pin_v034"* ]] || [[ $flat == *"$nv_stale_open_pin_v0341"* ]] || [[ $flat == *"$nv_stale_open_pin_v0342"* ]]; then
+  if [[ $flat == *"$nv_stale_open_pin"* ]] || [[ $flat == *"$nv_stale_open_pin_v028"* ]] || [[ $flat == *"$nv_stale_open_pin_v029"* ]] || [[ $flat == *"$nv_stale_open_pin_v0291"* ]] || [[ $flat == *"$nv_stale_open_pin_v0292"* ]] || [[ $flat == *"$nv_stale_open_pin_v0293"* ]] || [[ $flat == *"$nv_stale_open_pin_v030"* ]] || [[ $flat == *"$nv_stale_open_pin_v034"* ]] || [[ $flat == *"$nv_stale_open_pin_v0341"* ]] || [[ $flat == *"$nv_stale_open_pin_v0342"* ]] || [[ $flat == *"$nv_stale_open_pin_v0350"* ]]; then
     printf 'FAIL opening-nv: stale current LeanIn pin statement remains in PERFORMANCE opening\n' >&2
     bad=1
   fi
@@ -11124,7 +11130,7 @@ h1p_check_guards() {
 }
 
 nv_emit_clean_fixture() {
-  printf '# Performance fixture\n\n%s %s at commit `d6496a88f9a08288b9fb418a40144095175deb86`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s, %s, %s, %s, %s, %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c342" "$nv_open_preserved_pointer_c341" "$nv_open_preserved_pointer_c34" "$nv_open_preserved_pointer_c298" "$nv_open_preserved_pointer_c297" "$nv_open_preserved_pointer_c296" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
+  printf '# Performance fixture\n\n%s %s at commit `d6496a88f9a08288b9fb418a40144095175deb86`. A recorded workstation development-loop pin adoption and runtime verification run is recorded under %s; earlier sections are preserved as history. The earlier runs are preserved under %s, %s, %s, %s, %s, %s, %s, %s, %s and %s.\n\n' "$nv_open_pin" "$nv_open_sctls" "$nv_open_pointer" "$nv_open_preserved_pointer_c35" "$nv_open_preserved_pointer_c342" "$nv_open_preserved_pointer_c341" "$nv_open_preserved_pointer_c34" "$nv_open_preserved_pointer_c298" "$nv_open_preserved_pointer_c297" "$nv_open_preserved_pointer_c296" "$nv_open_preserved_pointer_c295" "$nv_open_preserved_pointer_c29" "$nv_open_preserved_pointer"
   printf '## Construction\n\nConstruction text.\n\n'
   printf '## Final v0.26.0 workstation development-loop verification (LeanIn v0.26.1)\n\nPrevious section text.\n\n'
   printf '%s\n\n' "$nv_heading"
@@ -11275,26 +11281,30 @@ nv_remove_literal 'documentation was recorded at `23889a14d1b83684bdf8448ec42853
 nv_control_check missing-measured-docs nv_check_facts "$nv_control_tmp/dirty-measured-docs.md" "$nv_control_clean" dirty-fail
 nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$nv_control_clean" "$nv_control_tmp/dirty-command.md"
 nv_control_check missing-stress-command nv_check_commands "$nv_control_tmp/dirty-command.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
 nv_control_check stale-opening-pin nv_check_opening "$nv_control_tmp/dirty-stale-open-pin.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.28.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v028.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.28.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v028.md"
 nv_control_check stale-opening-pin-v028 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v028.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.29.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v029.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.29.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v029.md"
 nv_control_check stale-opening-pin-v029 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v029.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.29.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0291.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.29.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0291.md"
 nv_control_check stale-opening-pin-v0291 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0291.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.29.2`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0292.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.29.2`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0292.md"
 nv_control_check stale-opening-pin-v0292 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0292.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.29.3`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0293.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.29.3`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0293.md"
 nv_control_check stale-opening-pin-v0293 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0293.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.30.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v030.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.30.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v030.md"
 nv_control_check stale-opening-pin-v030 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v030.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.34.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v034.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.34.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v034.md"
 nv_control_check stale-opening-pin-v034 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v034.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.34.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0341.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.34.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0341.md"
 nv_control_check stale-opening-pin-v0341 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0341.md" "$nv_control_clean" dirty-fail
-sed 's/The current LeanIn pin is `v0.35.0`/The current LeanIn pin is `v0.34.2`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0342.md"
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.34.2`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0342.md"
 nv_control_check stale-opening-pin-v0342 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0342.md" "$nv_control_clean" dirty-fail
+sed 's/The current LeanIn pin is `v0.36.0`/The current LeanIn pin is `v0.35.0`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin-v0350.md"
+nv_control_check stale-opening-pin-v0350 nv_check_opening "$nv_control_tmp/dirty-stale-open-pin-v0350.md" "$nv_control_clean" dirty-fail
+nv_remove_literal '**Recorded LeanIn v0.35.0 pin adoption and runtime verification**' "$nv_control_clean" "$nv_control_tmp/dirty-missing-preserved-v0350-pointer.md"
+nv_control_check missing-preserved-v0350-pointer nv_check_opening "$nv_control_tmp/dirty-missing-preserved-v0350-pointer.md" "$nv_control_clean" dirty-fail
 nv_remove_literal '**Recorded LeanIn v0.34.2 pin adoption and runtime verification**' "$nv_control_clean" "$nv_control_tmp/dirty-missing-preserved-v0342-pointer.md"
 nv_control_check missing-preserved-v0342-pointer nv_check_opening "$nv_control_tmp/dirty-missing-preserved-v0342-pointer.md" "$nv_control_clean" dirty-fail
 nv_remove_literal '**Recorded LeanIn v0.34.1 pin adoption and runtime verification**' "$nv_control_clean" "$nv_control_tmp/dirty-missing-preserved-v0341-pointer.md"
@@ -11662,7 +11672,7 @@ nv_check_opening "$doc" || {
   group_fail=1
 }
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.35.0 current pin, sc_tls v0.9.0 current pin, current and preserved pin-adoption pointers\n'
+  printf 'PASS opening-nv: PERFORMANCE opening carries the LeanIn v0.36.0 current pin, sc_tls v0.9.0 current pin, current and preserved pin-adoption pointers\n'
 fi
 group_fail=0
 nv_check_headings "$doc" || {
@@ -12971,7 +12981,8 @@ v027_require_section_fact "$v027_scope" scope-235 '`#235` stays open/deferred'
 v027_require_section_fact "$v027_scope" scope-233 '`#233` adopts LeanIn `v0.34.0` `#316` `Submitted.start`/`SelectArm.submitted`/`Submitted.cancelAndDrain` for the streaming-response-sink driver'
 v027_require_section_fact "$v027_scope" scope-leanin-follow 'preserving `pinnedClosedMessage`, the synchronous `pinnedCallback` bookkeeping'
 v027_require_section_fact "$v027_scope" scope-234 '`#234` remains a follow-up item for teardown workaround removal'
-v027_require_section_fact "$v027_scope" scope-pin 'LeanIn `v0.35.0` at commit `919801f4aae2acb81992d727fce05d5dc84fe33e` is the current pin'
+v027_require_section_fact "$v027_scope" scope-pin 'LeanIn `v0.36.0` at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a` is the current pin'
+v027_require_section_fact "$v027_scope" scope-334 'LeanIn `v0.36.0` carries upstream #334 `Pinned.local`/`Pinned.withLocal` for ambient `Task.Local` in Pinned computations'
 v027_require_section_fact "$v027_scope" scope-327 'LeanIn `v0.35.0` carries upstream #327/#328 `Task.Local`/`TraceContext`'
 v027_require_section_fact "$v027_scope" scope-329 'LeanIn `v0.35.0` carries upstream #327/#328 `Task.Local`/`TraceContext`, #329 metered lifecycle counters'
 v027_require_section_fact "$v027_scope" scope-319 '#319 bounded owner-wait Stage 0 and carried #332'

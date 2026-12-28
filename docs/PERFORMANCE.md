@@ -46,7 +46,7 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-carrier-group-pinned-streaming-inline` and `h2-carrier-group-pinned-streaming-dispatch-inline` throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.35.0` at commit `919801f4aae2acb81992d727fce05d5dc84fe33e`. A recorded LeanIn v0.35.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.35.0 pin adoption and runtime verification**; the recorded v0.34.2 pin adoption remains under **Recorded LeanIn v0.34.2 pin adoption and runtime verification**, the recorded v0.34.1 pin adoption remains under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**, the recorded v0.34.0 pin adoption remains under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**, and earlier sections are preserved as history. A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history. The earlier `v0.30.0` pin at commit `6d07ef3f43296b257f7798846d05a051069c976c`, `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+The current LeanIn pin is `v0.36.0` at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a`. A recorded LeanIn v0.36.0 pin adoption and runtime verification run is recorded under **Recorded LeanIn v0.36.0 pin adoption and runtime verification**; the recorded v0.35.0 pin adoption remains under **Recorded LeanIn v0.35.0 pin adoption and runtime verification**, the recorded v0.34.2 pin adoption remains under **Recorded LeanIn v0.34.2 pin adoption and runtime verification**, the recorded v0.34.1 pin adoption remains under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**, the recorded v0.34.0 pin adoption remains under **Recorded LeanIn v0.34.0 pin adoption and runtime verification**, and earlier sections are preserved as history. A recorded H1P owner-lane adoption run at LeanIn `v0.30.0` is recorded under **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**; earlier sections are preserved as history. The earlier `v0.30.0` pin at commit `6d07ef3f43296b257f7798846d05a051069c976c`, `v0.29.3` pin at commit `e83aa820b12af55dc103430cdbb37ba3b8d097ae`, `v0.29.2` pin at commit `f9f2456d9c563628c08cf2b2bd275c703e232d55`, `v0.29.1` pin at commit `1141cf43eb44188f6f35176e4cd71dced090b129`, `v0.29.0` pin at commit `494592a7937e45527a676d200f78b5e298e671c5`, `v0.28.1` pin at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`, `v0.26.1` pin at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
 and `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` are preserved as history,
 and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
 response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
@@ -9249,6 +9249,57 @@ concurrent-stream contract flake recorded in the v0.34.2 section remains a test-
 is not attributed to this pin move; upstream #332 touches only `IoSource`, which this repository
 does not consume.
 
+## Recorded LeanIn v0.36.0 pin adoption and runtime verification
+
+This section records the LeanIn `v0.36.0` pin adoption. All figures and results are recorded as
+observed and never asserted in bench drivers.
+
+### Pin and upstream adoption
+
+LeanIn `v0.36.0` is at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (tag `v0.36.0`, merge
+PR #336, merge commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a`, release commit `20c5bc23`);
+`sc_tls` remains `v0.9.0` at commit `d6496a88f9a08288b9fb418a40144095175deb86` unchanged. Upstream
+#334 adds public `Pinned.local : Pinned Task.Local` and `Pinned.withLocal : Task.Local → Pinned α → Pinned α`
+with lexical restore, seeding at every Pinned entry, propagation through Pinned operations and
+derived `Task.Ctx`/`Task.Item` contexts, and compiled/hand-written `Task.EAsync` wrappers seeing
+the installed local in `ctx.«local»`; existing Pinned signatures and awaitability are unchanged.
+All eight LeanIn-bearing Lake workspaces declare LeanIn directly at `v0.36.0` and record the
+matching manifest rev and inputRev: `bench`, `packages/http-server-leanin`,
+`packages/http-server-leanin/check/contracts`, `packages/transport-leanin`,
+`packages/transport-quic`, `packages/websocket-leanin`, `tests/proxy` and `tests/suite`.
+Materialized LeanIn checkouts in all eight workspaces read back
+`02b5feb520ee03e2a33eef7cb38591c84be6e70a`. The `packages/transport-quic` offline fixture bundle
+is `leanin-v0.36.0.bundle`.
+
+### Observed builds and shape contract
+
+The focused shape contract `bench/contracts/leanin-0360-shape.sh` checks the active LeanIn pin
+declarations, the eight manifests, the root/sc_tls preservation state, and the absence of the
+local `spawnStarted` helper; it reported 8 passed, 0 failed and exited 0 on the updated worktree.
+This additive API-only pin bump used a focused gate rather than the full contract matrix:
+`lake build` in the root, `packages/transport-leanin`, `packages/http-server-leanin` and
+`packages/websocket-leanin` passed; `http-server-leanin-c3-check` passed (7 PASS assertions,
+including the pinned serve contract); `packages/transport-quic/tests/contract-package.sh` reported
+`H3PKG1` ok (offline provisioning and build with `leanin-v0.36.0.bundle`). No production source
+adaptation was required. `bench/contracts/performance-doc-shape.sh`, `h3-client-shape.sh`,
+`agents-inventory.sh` and `route-matrix-shape.sh` passed, and scoped `treefmt` was clean. The full
+root standard gate and package contract matrix were not rerun for this additive pin bump; the
+next telemetry wiring will add the focused `Pinned.local`/`withLocal` server-route and
+client-from-handler verification.
+
+### Limits, reference-instance status, and cadence
+
+These are workstation development-loop results on a shared host; values are recorded, never
+asserted. They make no release or canonical claim, and no reference-instance rows are recorded or
+claimed. The recorded `v0.35.0`, `v0.34.2`, `v0.34.1`, `v0.34.0` and earlier sections and rows
+remain preserved as history and are not re-measured by this pin move. Re-measure this section
+whenever the LeanIn pin, loader commands, or bench-serving changes. This is an additive API-only
+pin bump; the pre-existing intermittent concurrent-stream contract flake recorded in the v0.34.2
+section remains a test-harness note. The full contract matrix and root standard gate were not
+rerun because this move changes only the LeanIn pin and adds no production source change; focused
+builds and the pinned-route smoke cover the pin move, and `Pinned.local`/`withLocal` will be
+exercised by the next telemetry wiring.
+
 ## Recorded H2A inline owner-lane adoption (LeanIn v0.30.0)
 
 This section records the H2A adoption of the LeanIn `v0.30.0` eager/ready owner-lane fast path
@@ -9974,8 +10025,11 @@ follow-ups for the `v0.27.0` release; historical sections and rows remain preser
   request-body streaming/duplex remains a public-primitive composition gap for a follow-up.
   Mailbox adoption remains deferred as above.
 
-- **Pins.** LeanIn `v0.35.0` at commit `919801f4aae2acb81992d727fce05d5dc84fe33e` is the current
+- **Pins.** LeanIn `v0.36.0` at commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a` is the current
   pin and `sc_tls` `v0.9.0` at commit `d6496a88f9a08288b9fb418a40144095175deb86` is unchanged.
+  LeanIn `v0.36.0` carries upstream #334 `Pinned.local`/`Pinned.withLocal` for ambient
+  `Task.Local` in Pinned computations, with additive public API and no existing Pinned signature
+  changes, recorded under **Recorded LeanIn v0.36.0 pin adoption and runtime verification**.
   LeanIn `v0.35.0` carries upstream #327/#328 `Task.Local`/`TraceContext`, #329 metered
   lifecycle counters, #319 bounded owner-wait Stage 0 and carried #332 (IoSource cross-carrier
   wake), with additive public API and awaitability table byte-identical to 0.34.x, recorded under
