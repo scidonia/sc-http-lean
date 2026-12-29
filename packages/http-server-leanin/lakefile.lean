@@ -523,3 +523,12 @@ lean_exe «http-server-leanin-telemetry-contract» where
   root := `ServerTelemetryContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The unified H1/h2c/TLS streaming-sink route contract: loopback cleartext and TLS clients drive
+the public unified streaming-sink routes' protocol selection, refusal containment, backpressure
+and telemetry behavior. It is not a default target and links with the same native arguments as the
+route checks. -/
+lean_exe «http-server-leanin-unified-sink-contract» where
+  root := `UnifiedSinkContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

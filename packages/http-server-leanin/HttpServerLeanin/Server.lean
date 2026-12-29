@@ -4001,6 +4001,52 @@ def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
           autoContinue? := some autoContinue }
         runtime?)
 
+namespace H1Internal
+
+/-- Internal: the H1 routes' blocking-pool width, exposed so a route combining H1 with another
+protocol can create the H1-owned pool alongside its own. -/
+def streamingSinkPoolWidth : Nat := streamingPoolWidth
+
+/-- Internal: run one already-accepted H1 streaming-sink connection over a caller-owned byte seam
+with a pending head prefix. The connection runs `handleConnectionPinned` with the streaming-sink
+policy (`answerMalformed := true`, `containFailures := true`, `onContainedFailure := some
+onBodyFailure`, `autoContinue? := some autoContinue`), and `finishPlanPinned` for each response
+plan, under the given `requestLimits`, telemetry runtime and `pending` bytes read before dispatch.
+When `onAccepted?` is some, the accepted loop id is observed once on the owner lane before the
+head is read; a throwing callback or `onBodyFailure` is not contained, matching the single sink
+route. The caller prepares the `ConnectionIo` (raw or TLS) and handles any TLS session shutdown or
+typed failure reporting after this returns. -/
+def serveStreamingSinkConnection {Context : Type}
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (requestLimits : RequestLimits)
+    (context : Context) (handler : PinnedResponsePlanHandler Context)
+    (onBodyFailure : IO.Error → IO Unit)
+    (io : ConnectionIo) (pending : ByteArray)
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetryRuntime := none) :
+    LeanIn.Runtime.Pinned Unit := do
+  let pc := ConnectionIo.owner io
+  match onAccepted? with
+  | none => pure ()
+  | some observe =>
+      let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+      pinnedCallback pc (observe loop?)
+  handleConnectionPinned pool clock controls
+    (fun head cursor => handler context
+      { head := head, body := { next := cursor.nextStreaming } })
+    (fun head requestScan afterHead cursor plan lifecycle? =>
+      finishPlanPinned pc pool clock controls requestLimits head requestScan afterHead cursor plan
+        lifecycle?)
+    requestLimits io pending
+    { answerMalformed := true, containFailures := true
+      onContainedFailure := some onBodyFailure
+      autoContinue? := some autoContinue }
+    telemetry?
+
+end H1Internal
+
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
 written exactly as `serveH1CarrierGroupPinnedStreaming` writes it: an exact attested eager fixed
 response sends its head and body in one owner-lane `PinnedConn.sendAllOnDeliverRoute` batch
