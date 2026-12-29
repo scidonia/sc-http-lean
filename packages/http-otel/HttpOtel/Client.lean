@@ -10,14 +10,19 @@ logs; the adapter reads no clock and has no non-recording fallback. Payload byte
 `ClientLifecycle.bytes` and retry counts from `ClientLifecycle.retries`; the payload, attempt,
 retry and redirect callbacks are no-ops.
 
-The seam carries no request id. Active entries are keyed by the executing thread id
-(`IO.getTID`) together with the request method and destination URL, and header preparation first
-correlates a valid request `traceparent` with an active span's trace and span ids. Sequential
-requests, concurrent requests on distinct threads and requests whose header carries an active
-span's trace context correlate exactly. A deterministic limit remains: two overlapping logical
-requests with the same method and URL on the same executing thread cannot be disambiguated by the
-id-less seam, so completion attributes the stored entry deterministically (thread and method/URL
-first, then oldest matching method/URL).
+Active entries carry the request's lifecycle token (`requestId`). When the token is nonzero,
+header preparation and completion correlate strictly by token, never falling back to thread,
+method or URL; the started client span's W3C context is injected for hop and attempt preparation.
+A token-zero request (the inert default from callers that allocate no token) keeps the legacy
+correlation: entries are keyed by the executing thread id (`IO.getTID`) together with the request
+method and destination URL, and header preparation first correlates a valid request `traceparent`
+with an active span's trace and span ids. Completion for a token-zero request attributes the
+stored entry deterministically (thread and method/URL first, then thread, then method/URL).
+
+A supplied `ClientStart.parent` trace context is mapped into the observer's parent span context
+so the started client span is its child; an absent parent starts a root span. A supplied
+`DestinationRole` maps to the bounded redacted client context instead of the real scheme, host and
+port. Unsampled or disabled starts record no entry and perform no table, metric or injection work.
 -/
 import Http.Telemetry
 import Http.Value
@@ -30,6 +35,7 @@ import HttpOtel.Mapping
 namespace HttpOtel
 
 private structure ClientEntry where
+  requestId : Nat
   tid : UInt64
   methodText : String
   url : Http.Url
@@ -79,10 +85,16 @@ private def activeContext (adapter : ClientAdapter) (request : Http.Request) :
         | some entry => pure (some entry.span.context)
         | none => pure none
 
-private def preparedHeaders (adapter : ClientAdapter) (request : Http.Request) :
-    IO (Array Http.Header) := do
+private def preparedHeaders (adapter : ClientAdapter) (requestId : Nat)
+    (request : Http.Request) : IO (Array Http.Header) := do
   if !adapter.state.observer.enabled then
     pure #[]
+  else if requestId != 0 then
+    let found ← adapter.state.entries.atomically do
+      pure ((← get).find? fun entry => entry.requestId == requestId)
+    match found with
+    | some entry => pure (injectHeaders entry.span.context)
+    | none => pure #[]
   else
     match ← activeContext adapter request with
     | some ctx => pure (injectHeaders ctx)
@@ -102,22 +114,24 @@ private def takeEntry (list : List ClientEntry) (predicate : ClientEntry → Boo
 /-- The seam observer backed by this client adapter. Every callback is inert when the adapter's
 observer is disabled; recording work is performed only for a recording client span. -/
 def observer (adapter : ClientAdapter) : Http.Telemetry.Observer where
-  prepareHop := fun _ request => preparedHeaders adapter request
-  prepareAttempt := fun _ request => preparedHeaders adapter request
+  prepareHop := fun ctx request => preparedHeaders adapter ctx.requestId request
+  prepareAttempt := fun ctx request => preparedHeaders adapter ctx.requestId request
   onClientStart := fun start => do
     if !adapter.state.observer.enabled then
       pure ()
     else do
       let http := clientContext start
       let methodText := start.method.toString
+      let parent? := start.parent.bind spanContextOfTraceContext
       let span ← Otel.Observer.startClientSpan adapter.state.observer
-        { method := methodText, parent? := none, http := http }
+        { method := methodText, parent? := parent?, http := http }
       if !span.isRecording then
         pure ()
       else do
         let tid ← IO.getTID
         let entry : ClientEntry :=
-          { tid := tid, methodText := methodText, url := start.url, span := span, http := http }
+          { requestId := start.requestId, tid := tid, methodText := methodText,
+            url := start.url, span := span, http := http }
         adapter.state.entries.atomically do
           modify fun entries => entries ++ [entry]
         Otel.Observer.recordMetric adapter.state.observer
@@ -146,23 +160,32 @@ def observer (adapter : ClientAdapter) : Http.Telemetry.Observer where
     if !adapter.state.observer.enabled then
       pure ()
     else do
-      let tid ← IO.getTID
       let methodText := lifecycle.method.toString
-      let removed ← adapter.state.entries.atomically do
-        let entries ← get
-        let (found, kept) :=
-          match takeEntry entries fun entry =>
-              entry.tid == tid && entry.methodText == methodText &&
-                entry.url == lifecycle.url with
-          | (some entry, kept) => (some entry, kept)
-          | (none, _) =>
-              match takeEntry entries fun entry => entry.tid == tid with
+      let removed ←
+        if lifecycle.requestId != 0 then
+          adapter.state.entries.atomically do
+            let entries ← get
+            let (found, kept) :=
+              takeEntry entries fun entry => entry.requestId == lifecycle.requestId
+            set kept
+            pure found
+        else do
+          let tid ← IO.getTID
+          adapter.state.entries.atomically do
+            let entries ← get
+            let (found, kept) :=
+              match takeEntry entries fun entry =>
+                  entry.tid == tid && entry.methodText == methodText &&
+                    entry.url == lifecycle.url with
               | (some entry, kept) => (some entry, kept)
               | (none, _) =>
-                  takeEntry entries fun entry =>
-                    entry.methodText == methodText && entry.url == lifecycle.url
-        set kept
-        pure found
+                  match takeEntry entries fun entry => entry.tid == tid with
+                  | (some entry, kept) => (some entry, kept)
+                  | (none, _) =>
+                      takeEntry entries fun entry =>
+                        entry.methodText == methodText && entry.url == lifecycle.url
+            set kept
+            pure found
       match removed with
       | none => pure ()
       | some entry => do

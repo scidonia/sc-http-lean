@@ -49,6 +49,7 @@ import TransportLeanin.Negotiation
 import TransportLeanin.Client.Error
 import TransportLeanin.Client.Connection
 import TransportLeanin.Client.Config
+import TransportLeanin.Client.CallOptions
 import TransportLeanin.Client.Runtime
 import TransportLeanin.Client.Backend
 import TransportLeanin.Client.Policy
@@ -208,11 +209,12 @@ def newOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
   | .error error => pure (.error error)
   | .ok outcome => pure outcome
 
-/-- Carry one request over the standalone's backend. The caller's task must run on the
-owner lane; a foreign or absent lane returns typed refusals before any backend or socket work.
-Profile defaults/overrides, signer, retry and redirect policy and the destination's body bound
-are applied by the shared policy engine. -/
-def run (s : Standalone) (request : Request) :
+/-- Carry one request over the standalone's backend using a resolved call. The caller's task must
+run on the owner lane; a foreign or absent lane returns typed refusals before any backend or
+socket work. Profile defaults/overrides, signer, retry and redirect policy and the destination's
+body bound are applied by the shared policy engine. -/
+private def runWithResolved (s : Standalone) (request : Request)
+    (call : Internal.ResolvedCall) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
   let impl := standaloneImpl s
   match ← Internal.checkOwner impl.binding with
@@ -225,7 +227,9 @@ def run (s : Standalone) (request : Request) :
         match checkRequestDestination impl.config request with
         | .error err => pure (.error (.transport err))
         | .ok actualOrigin =>
-            let settings := standalonePolicy impl.config impl.backend
+            let settings :=
+              Internal.applyResolvedCall
+                (standalonePolicy impl.config impl.backend) call
             let initialUrl := request.url
             let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
               fun req limit =>
@@ -239,27 +243,40 @@ def run (s : Standalone) (request : Request) :
                       req limit
             Internal.runBuffered settings send request
 
+/-- Carry one request over the standalone's backend. The caller's task must run on the
+owner lane; a foreign or absent lane returns typed refusals before any backend or socket work.
+Profile defaults/overrides, signer, retry and redirect policy and the destination's body bound
+are applied by the shared policy engine. -/
+def run (s : Standalone) (request : Request)
+    (options : CallOptions := {}) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
+  let call ← Internal.resolveCall options
+  runWithResolved s request call
+
 /-- Carry one request over the standalone's backend from `worker`'s lane of its executor.
 Placement runs on that lane, where the standalone's owner check still governs whether the request
 is accepted; a placement refusal is returned as `.error (.transport mapped)`. -/
-def runOn (s : Standalone) (worker : Nat) (request : Request) :
+def runOn (s : Standalone) (worker : Nat) (request : Request)
+    (options : CallOptions := {}) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
   let impl := standaloneImpl s
+  let call ← Internal.resolveCall options
   match impl.binding.executor with
   | ⟨_, e⟩ =>
-      match ← Internal.placeOnWorker e worker (run s request) with
+      match ← Internal.placeOnWorker e worker (runWithResolved s request call) with
       | .error error => pure (.error (.transport error))
       | .ok outcome => pure outcome
 
-/-- Open a response stream on the standalone's backend. The returned handle is bound to the
-opening owner lane; HTTP/1.1 serves await-only and streaming streams and refuses `.duplex`/
-`.subscription` typed before any pool work (streaming writes the request head and whole body or
-`bodySource` before reading the response head); HTTP/2 serves await-only, duplex, subscription
-and streaming streams. Profile defaults and signing apply at open and the body bound comes from
-`options` or the destination default. -/
-def openStream (s : Standalone) (request : Request)
-    (kind : Http.Session.StreamKind := .awaitOnly)
-    (options : Http.Session.StreamOptions := {}) :
+/-- Open a response stream on the standalone's backend using a resolved call. The returned handle
+is bound to the opening owner lane; HTTP/1.1 serves await-only and streaming streams and refuses
+`.duplex`/`.subscription` typed before any pool work (streaming writes the request head and whole
+body or `bodySource` before reading the response head); HTTP/2 serves await-only, duplex,
+subscription and streaming streams. Profile defaults and signing apply at open and the body bound
+comes from `options` or the destination default. -/
+private def openStreamWithResolved (s : Standalone) (request : Request)
+    (kind : Http.Session.StreamKind)
+    (options : Http.Session.StreamOptions)
+    (call : Internal.ResolvedCall) :
     LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
   let impl := standaloneImpl s
   match ← Internal.checkStreamOwner impl.binding with
@@ -272,7 +289,9 @@ def openStream (s : Standalone) (request : Request)
         match checkRequestDestination impl.config request with
         | .error err => pure (.error (.stream (.transport err)))
         | .ok actualOrigin =>
-            let settings := standalonePolicy impl.config impl.backend
+            let settings :=
+              Internal.applyResolvedCall
+                (standalonePolicy impl.config impl.backend) call
             let initialUrl := request.url
             let openRaw : Request → Http.Session.StreamKind → Nat →
                 LeanIn.Task.Async
@@ -290,17 +309,34 @@ def openStream (s : Standalone) (request : Request)
             Internal.openPolicyStream impl.binding settings openRaw request kind options
               impl.config.destination.maxBodyBytes
 
+/-- Open a response stream on the standalone's backend. The returned handle is bound to the
+opening owner lane; HTTP/1.1 serves await-only and streaming streams and refuses `.duplex`/
+`.subscription` typed before any pool work (streaming writes the request head and whole body or
+`bodySource` before reading the response head); HTTP/2 serves await-only, duplex, subscription
+and streaming streams. Profile defaults and signing apply at open and the body bound comes from
+`options` or the destination default. -/
+def openStream (s : Standalone) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {})
+    (call : CallOptions := {}) :
+    LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  let resolved ← Internal.resolveCall call
+  openStreamWithResolved s request kind options resolved
+
 /-- Open a response stream on the standalone's backend from `worker`'s lane of its executor.
 Placement runs on that lane, where the standalone's owner check still governs whether the stream
 is accepted; a placement refusal is returned as `.error (.stream (.transport mapped))`. -/
 def openStreamOn (s : Standalone) (worker : Nat) (request : Request)
     (kind : Http.Session.StreamKind := .awaitOnly)
-    (options : Http.Session.StreamOptions := {}) :
+    (options : Http.Session.StreamOptions := {})
+    (call : CallOptions := {}) :
     LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
   let impl := standaloneImpl s
+  let resolved ← Internal.resolveCall call
   match impl.binding.executor with
   | ⟨_, e⟩ =>
-      match ← Internal.placeOnWorker e worker (openStream s request kind options) with
+      match ← Internal.placeOnWorker e worker
+          (openStreamWithResolved s request kind options resolved) with
       | .error error => pure (.error (.stream (.transport error)))
       | .ok outcome => pure outcome
 

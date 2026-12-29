@@ -31,6 +31,7 @@ import TransportLeanin.Error
 import TransportLeanin.Client.Error
 import TransportLeanin.Client.Connection
 import TransportLeanin.Client.Config
+import TransportLeanin.Client.CallOptions
 import TransportLeanin.Client.Runtime
 import TransportLeanin.Client.Backend
 import TransportLeanin.Client.Policy
@@ -341,12 +342,13 @@ def Client.new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
         state := state }
       pure (.ok (Internal.mkClient impl))
 
-/-- Carry one buffered request on the current owner lane. The lane is observed before any
+/-- Carry one buffered request on the resolved call's settings. The lane is observed before any
 client state is read; an absent lane returns typed `unboundContext`, a foreign executor
 `wrongExecutor`, and the request is then routed to this worker's state for its canonical
 origin, applying profile defaults/overrides, signer, retry and redirect policy and the body
 bound. -/
-def Client.run (client : Client) (request : Request) :
+private def runWithResolved (client : Client) (request : Request)
+    (call : Internal.ResolvedCall) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
   let impl := Internal.clientImpl client
   let ownerOut ←
@@ -365,7 +367,9 @@ def Client.run (client : Client) (request : Request) :
               let initialFacts := some (origin,
                 impl.config.connection.poolKey origin,
                 Internal.endpointFor impl.config origin)
-              let settings := Internal.settingsFor impl binding initialFacts
+              let settings :=
+                Internal.applyResolvedCall
+                  (Internal.settingsFor impl binding initialFacts) call
               let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
                 fun req limit => do
                   match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
@@ -389,23 +393,37 @@ def Client.run (client : Client) (request : Request) :
                                 req limit
               Internal.runBuffered settings send request
 
+/-- Carry one buffered request on the current owner lane. The lane is observed before any
+client state is read; an absent lane returns typed `unboundContext`, a foreign executor
+`wrongExecutor`, and the request is then routed to this worker's state for its canonical
+origin, applying profile defaults/overrides, signer, retry and redirect policy and the body
+bound. -/
+def Client.run (client : Client) (request : Request)
+    (options : CallOptions := {}) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
+  let call ← Internal.resolveCall options
+  runWithResolved client request call
+
 /-- Carry one buffered request from `worker`'s lane of the client's executor, placing the
 operation on that worker. A placement refusal is returned as `.error (.transport mapped)`. -/
-def Client.runOn (client : Client) (worker : Nat) (request : Request) :
+def Client.runOn (client : Client) (worker : Nat) (request : Request)
+    (options : CallOptions := {}) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
   let impl := Internal.clientImpl client
+  let call ← Internal.resolveCall options
   match impl.executor with
   | ⟨_, e⟩ =>
-      match ← Internal.placeOnWorker e worker (Client.run client request) with
+      match ← Internal.placeOnWorker e worker (runWithResolved client request call) with
       | .error error => pure (.error (.transport error))
       | .ok outcome => pure outcome
 
-/-- Open a stream on the current owner lane. Owner refusals use the stream policy refusal
-vocabulary; profile defaults and signing apply at open, the body bound comes from `options`
-or the client default, and the returned handle is owner-bound to this worker. -/
-def Client.openStream (client : Client) (request : Request)
-    (kind : Http.Session.StreamKind := .awaitOnly)
-    (options : Http.Session.StreamOptions := {}) :
+/-- Open a stream on the current owner lane using a resolved call. Owner refusals use the stream
+policy refusal vocabulary; profile defaults and signing apply at open, the body bound comes from
+`options` or the client default, and the returned handle is owner-bound to this worker. -/
+private def openStreamWithResolved (client : Client) (request : Request)
+    (kind : Http.Session.StreamKind)
+    (options : Http.Session.StreamOptions)
+    (call : Internal.ResolvedCall) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
   let impl := Internal.clientImpl client
@@ -427,7 +445,8 @@ def Client.openStream (client : Client) (request : Request)
               | .error error => pure (.error (.stream (.transport error)))
               | .ok _ => do
                   let settings :=
-                    Internal.settingsFor impl binding (some (origin, key, endpoint))
+                    Internal.applyResolvedCall
+                      (Internal.settingsFor impl binding (some (origin, key, endpoint))) call
                   let initialUrl := request.url
                   let openRaw : Request → Http.Session.StreamKind → Nat →
                       LeanIn.Task.Async
@@ -460,19 +479,33 @@ def Client.openStream (client : Client) (request : Request)
                   Internal.openPolicyStream binding settings openRaw request kind options
                     impl.config.maxBodyBytes
 
+/-- Open a stream on the current owner lane. Owner refusals use the stream policy refusal
+vocabulary; profile defaults and signing apply at open, the body bound comes from `options`
+or the client default, and the returned handle is owner-bound to this worker. -/
+def Client.openStream (client : Client) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {})
+    (call : CallOptions := {}) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  let resolved ← Internal.resolveCall call
+  openStreamWithResolved client request kind options resolved
+
 /-- Open a stream from `worker`'s lane of the client's executor, placing the operation on that
 worker so the returned handle is owner-bound to it. A placement refusal is returned as
 `.error (.stream (.transport mapped))`. -/
 def Client.openStreamOn (client : Client) (worker : Nat) (request : Request)
     (kind : Http.Session.StreamKind := .awaitOnly)
-    (options : Http.Session.StreamOptions := {}) :
+    (options : Http.Session.StreamOptions := {})
+    (call : CallOptions := {}) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
   let impl := Internal.clientImpl client
+  let resolved ← Internal.resolveCall call
   match impl.executor with
   | ⟨_, e⟩ =>
       match ← Internal.placeOnWorker e worker
-          (Client.openStream client request kind options) with
+          (openStreamWithResolved client request kind options resolved) with
       | .error error => pure (.error (.stream (.transport error)))
       | .ok outcome => pure outcome
 

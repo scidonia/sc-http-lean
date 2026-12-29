@@ -63,3 +63,10 @@ lean_exe «http-otel-server-h2-start-contract» where
   root := `ServerH2StartContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The client parenting contract executable; its root module is a check source outside the
+default target. `-luv` is the libuv LeanIn's carrier shim wraps. -/
+lean_exe «http-otel-client-parenting-contract» where
+  root := `ClientParentingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]

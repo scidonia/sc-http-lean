@@ -1220,7 +1220,9 @@ def openPolicyStream (binding : OwnerBinding) (settings : PolicySettings)
     | .ok base => do
         let protocol ← LeanIn.Task.Async.ofIO settings.protocolHint
         LeanIn.Task.Async.ofIO (settings.telemetry.onClientStart
-          { method := request.method, url := request.url, protocol := protocol })
+          { method := request.method, url := request.url, protocol := protocol,
+            requestId := settings.requestId, parent := settings.parent,
+            destinationRole := settings.destinationRole })
         let hopBase ← LeanIn.Task.Async.ofIO (prepareHopRequest settings 0 base)
         let totals ← LeanIn.Task.Async.ofIO (IO.mkRef ({} : TelemetryTotals))
         let attemptBytes ← LeanIn.Task.Async.ofIO
