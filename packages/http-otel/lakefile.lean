@@ -56,3 +56,10 @@ lean_exe «http-otel-no-telemetry-closure-contract» where
   root := `NoTelemetryClosureContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The HTTP/2 start-based server adapter contract executable; its root module is a check source
+outside the default target. `-luv` is the libuv LeanIn's carrier shim wraps. -/
+lean_exe «http-otel-server-h2-start-contract» where
+  root := `ServerH2StartContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
