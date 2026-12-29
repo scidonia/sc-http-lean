@@ -12,7 +12,9 @@
     F1  W3C propagation extraction, injection and refusal.
     F2  Route-template validation and refusal.
     F3  Typed v0.4.0 observer mapping through recording `Otel.Telemetry`/`withTelemetry`.
-    F5  Client adapter over public `Http.Session` in-memory transport and direct callbacks.
+    F5  Client adapter over public `Http.Session` in-memory transport and direct callbacks,
+        including the S2 Session seam rows (`CP-S2-session-token-existing-entry` and
+        `CP-S2-session-calloptions`).
     F6  H1 generic server adapter and H2 completion adapter.
     F7  Observer composition order, header concatenation, exception propagation,
         disabled-adapter forwarding and full recording-handle composition.
@@ -1513,6 +1515,107 @@ private def mkScriptedTransport (replies : List TransportReply) : IO ScriptedTra
             | .fail message => pure (.error message) }
   pure { requests := requests, transport := transport }
 
+private structure ScriptedStreamTransport where
+  requests : IO.Ref (Array Request)
+  transport : Http.Session.Transport String
+
+private def mkScriptedStreamTransport (replies : List TransportReply) : IO ScriptedStreamTransport := do
+  let requests ← IO.mkRef (#[] : Array Request)
+  let remaining ← IO.mkRef replies
+  let nextResponse : IO (Except String Response) := do
+    match (← remaining.get).head? with
+    | none => pure (.ok ({ status := { code := 200 } } : Response))
+    | some reply => do
+        remaining.modify fun xs => xs.tail
+        match reply with
+        | .respond status body location? => do
+            let mut headers := #[]
+            match location? with
+            | some value =>
+                match Header.of? "Location" value with
+                | .ok header => headers := headers.push header
+                | .error error =>
+                    throw (IO.userError s!"invalid scripted Location: {reprStr error}")
+            | none => pure ()
+            pure (.ok
+              ({ status := { code := status }, headers := headers, body := body } : Response))
+        | .fail message => pure (.error message)
+  let transport : Http.Session.Transport String :=
+    { send := fun request => do
+        requests.modify fun xs => xs.push request
+        nextResponse
+      openStream? := some fun request => do
+        requests.modify fun xs => xs.push request
+        match ← nextResponse with
+        | .error message => pure (.error (.transport message))
+        | .ok response =>
+            pure (.ok
+              ({ streamId? := pure (some 7)
+                 await := pure (.ok response)
+                 cancel := pure ()
+                 deadline := pure () } : Http.Session.StreamHandle String)) }
+  pure { requests := requests, transport := transport }
+
+private structure SessionRecorder where
+  starts : IO.Ref (Array Http.Telemetry.ClientStart)
+  hopArgs : IO.Ref (Array (Http.Telemetry.HopContext × Request))
+  attemptArgs : IO.Ref (Array (Http.Telemetry.AttemptContext × Request))
+  attemptObs : IO.Ref (Array Http.Telemetry.AttemptObservation)
+  completes : IO.Ref (Array Http.Telemetry.ClientLifecycle)
+
+private def SessionRecorder.new : IO SessionRecorder := do
+  pure
+    { starts := ← IO.mkRef (#[] : Array Http.Telemetry.ClientStart)
+      hopArgs := ← IO.mkRef (#[] : Array (Http.Telemetry.HopContext × Request))
+      attemptArgs := ← IO.mkRef (#[] : Array (Http.Telemetry.AttemptContext × Request))
+      attemptObs := ← IO.mkRef (#[] : Array Http.Telemetry.AttemptObservation)
+      completes := ← IO.mkRef (#[] : Array Http.Telemetry.ClientLifecycle) }
+
+private def SessionRecorder.observer (recorder : SessionRecorder) :
+    Http.Telemetry.Observer where
+  onClientStart := fun start => recorder.starts.modify fun xs => xs.push start
+  prepareHop := fun ctx request => do
+    recorder.hopArgs.modify fun xs => xs.push (ctx, request)
+    pure #[]
+  prepareAttempt := fun ctx request => do
+    recorder.attemptArgs.modify fun xs => xs.push (ctx, request)
+    pure #[]
+  onAttempt := fun observation =>
+    recorder.attemptObs.modify fun xs => xs.push observation
+  onClientComplete := fun lifecycle =>
+    recorder.completes.modify fun xs => xs.push lifecycle
+
+private def recCarries (token : Nat)
+    (parent : Option Http.Telemetry.TraceContext)
+    (role : Option Http.Telemetry.DestinationRole)
+    (recorder : SessionRecorder) : IO Bool := do
+  let starts ← recorder.starts.get
+  let hops ← recorder.hopArgs.get
+  let attempts ← recorder.attemptArgs.get
+  let observations ← recorder.attemptObs.get
+  let completes ← recorder.completes.get
+  pure ((starts.all fun start =>
+      start.requestId == token && start.parent == parent &&
+        start.destinationRole == role) &&
+    (hops.all fun (ctx, _) =>
+      ctx.requestId == token && ctx.parent == parent &&
+        ctx.destinationRole == role) &&
+    (attempts.all fun (ctx, _) =>
+      ctx.requestId == token && ctx.parent == parent &&
+        ctx.destinationRole == role) &&
+    (observations.all fun observation =>
+      observation.requestId == token && observation.parent == parent &&
+        observation.destinationRole == role) &&
+    (completes.all fun lifecycle =>
+      lifecycle.requestId == token && lifecycle.parent == parent &&
+        lifecycle.destinationRole == role))
+
+private def noInjectedHeaders (request? : Option Request) : Bool :=
+  match request? with
+  | none => false
+  | some request =>
+      request.header? "traceparent" == none && request.header? "tracestate" == none
+
 private def mkSession (transport : Http.Session.Transport String)
     (observer : Http.Telemetry.Observer)
     (policy : Http.Policy.Retry.Policy Nat := {})
@@ -2144,6 +2247,215 @@ private def checkF5 : IO Bool := do
     (resultNROk && nrHeadersOk && nrHop.isEmpty &&
      nrStarts.size == 2 && nrMetrics.isEmpty && nrEnds.isEmpty &&
      nrAttrs.isEmpty && nrStatuses.isEmpty && nrLogs.isEmpty && nrReads == 0)) && ok
+
+  -- CP-S2-session-token-existing-entry: existing positional Session entries allocate and
+  -- carry a nonzero lifecycle token through start, hop, attempt, observation and completion.
+  let recRun ← SessionRecorder.new
+  let scriptedRun ← mkScriptedStreamTransport [.respond 200 ("ok".toUTF8)]
+  let sessionRun := mkSession scriptedRun.transport recRun.observer
+  let runRequest := mkRequest .get "/session-token"
+  let runResult ← Http.Session.Session.run sessionRun runRequest
+  let runResultOk :=
+    match runResult with
+    | .ok response => response.status.code == 200
+    | .error _ => false
+  let runStarts ← recRun.starts.get
+  let runToken := (runStarts[0]?).map (fun start => start.requestId) |>.getD 0
+  let runHops ← recRun.hopArgs.get
+  let runAttempts ← recRun.attemptArgs.get
+  let runObs ← recRun.attemptObs.get
+  let runCompletes ← recRun.completes.get
+  let runCarryOk ← recCarries runToken none none recRun
+  let runWireOk := noInjectedHeaders (← scriptedRun.requests.get)[0]?
+  let runOk :=
+    runResultOk && runStarts.size == 1 && runToken != 0 &&
+    runHops.size == 1 && runAttempts.size == 1 && runObs.size == 1 &&
+    runCompletes.size == 1 && runCarryOk && runWireOk
+  let recStream ← SessionRecorder.new
+  let scriptedStream ← mkScriptedStreamTransport [.respond 200 ("stream".toUTF8)]
+  let sessionStream := mkSession scriptedStream.transport recStream.observer
+  let streamRequest := mkRequest .get "/session-stream"
+  let streamOpened ← Http.Session.Session.openStream sessionStream streamRequest
+  let streamResultOk ←
+    match streamOpened with
+    | .error _ => pure false
+    | .ok handle => do
+        let awaited ← handle.await
+        pure (match awaited with
+          | .ok response => response.status.code == 200 && response.body == "stream".toUTF8
+          | .error _ => false)
+  let streamStarts ← recStream.starts.get
+  let streamToken := (streamStarts[0]?).map (fun start => start.requestId) |>.getD 0
+  let streamHops ← recStream.hopArgs.get
+  let streamAttempts ← recStream.attemptArgs.get
+  let streamObs ← recStream.attemptObs.get
+  let streamCompletes ← recStream.completes.get
+  let streamCarryOk ← recCarries streamToken none none recStream
+  let streamWireOk := noInjectedHeaders (← scriptedStream.requests.get)[0]?
+  let streamOk :=
+    streamResultOk && streamStarts.size == 1 && streamToken != 0 &&
+    streamHops.size == 1 && streamAttempts.size == 1 && streamObs.size == 1 &&
+    streamCompletes.size == 1 && streamCarryOk && streamWireOk
+  let distinctTokensOk := runToken != 0 && streamToken != 0 && runToken != streamToken
+  ok := (← report "CP-S2-session-token-existing-entry"
+    (runOk && streamOk && distinctTokensOk)
+    s!"runOk={runOk} streamOk={streamOk} distinct={distinctTokensOk} \
+       runToken={runToken} streamToken={streamToken} \
+       runStarts={runStarts.size} runCompletes={runCompletes.size} \
+       streamStarts={streamStarts.size} streamCompletes={streamCompletes.size}") && ok
+
+  -- CP-S2-session-calloptions: additive per-call Session.CallOptions supplies token,
+  -- parent and destination role through every Session entry.
+  let callParent? := Http.Telemetry.TraceContext.ofParts?
+    "55555555555555555555555555555555" "5555555555555555" 1 none
+  let callRole? := Http.Telemetry.DestinationRole.of? "storage.read"
+  match callParent?, callRole? with
+  | some callParent, some callRole => do
+      let optionsParentRole : Http.Session.CallOptions :=
+        { parent := some callParent, destinationRole := some callRole }
+      let recOpt ← SessionRecorder.new
+      let scriptedOpt ← mkScriptedStreamTransport [.respond 200 ("ok".toUTF8)]
+      let sessionOpt := mkSession scriptedOpt.transport recOpt.observer
+      let optResult ← Http.Session.Session.run sessionOpt
+        (mkRequest .get "/call-options") optionsParentRole
+      let optResultOk :=
+        match optResult with
+        | .ok response => response.status.code == 200
+        | .error _ => false
+      let optStarts ← recOpt.starts.get
+      let optToken := (optStarts[0]?).map (fun start => start.requestId) |>.getD 0
+      let optHops ← recOpt.hopArgs.get
+      let optAttempts ← recOpt.attemptArgs.get
+      let optObs ← recOpt.attemptObs.get
+      let optCompletes ← recOpt.completes.get
+      let optCarryOk ← recCarries optToken (some callParent) (some callRole) recOpt
+      let optOk :=
+        optResultOk && optToken != 0 && optStarts.size == 1 &&
+        optHops.size == 1 && optAttempts.size == 1 && optObs.size == 1 &&
+        optCompletes.size == 1 && optCarryOk
+      -- Some 0 allocates a nonzero token distinct from an earlier allocated token.
+      let recZero ← SessionRecorder.new
+      let scriptedZero ← mkScriptedStreamTransport [.respond 200 ("ok".toUTF8)]
+      let sessionZero := mkSession scriptedZero.transport recZero.observer
+      let zeroOptions : Http.Session.CallOptions :=
+        { requestId? := some 0, parent := some callParent,
+          destinationRole := some callRole }
+      let zeroResult ← Http.Session.Session.run sessionZero
+        (mkRequest .get "/call-zero") zeroOptions
+      let zeroResultOk :=
+        match zeroResult with
+        | .ok response => response.status.code == 200
+        | .error _ => false
+      let zeroStarts ← recZero.starts.get
+      let zeroToken := (zeroStarts[0]?).map (fun start => start.requestId) |>.getD 0
+      let zeroHops ← recZero.hopArgs.get
+      let zeroAttempts ← recZero.attemptArgs.get
+      let zeroObs ← recZero.attemptObs.get
+      let zeroCompletes ← recZero.completes.get
+      let zeroCarryOk ← recCarries zeroToken (some callParent) (some callRole) recZero
+      let zeroOk :=
+        zeroResultOk && zeroToken != 0 && zeroToken != optToken &&
+        zeroStarts.size == 1 && zeroHops.size == 1 && zeroAttempts.size == 1 &&
+        zeroObs.size == 1 && zeroCompletes.size == 1 && zeroCarryOk
+      -- Caller-supplied nonzero token is honored on every record.
+      let recSupplied ← SessionRecorder.new
+      let scriptedSupplied ← mkScriptedStreamTransport [.respond 200 ("ok".toUTF8)]
+      let sessionSupplied := mkSession scriptedSupplied.transport recSupplied.observer
+      let suppliedOptions : Http.Session.CallOptions :=
+        { requestId? := some 424242, parent := some callParent,
+          destinationRole := some callRole }
+      let suppliedResult ← Http.Session.Session.run sessionSupplied
+        (mkRequest .get "/call-supplied") suppliedOptions
+      let suppliedResultOk :=
+        match suppliedResult with
+        | .ok response => response.status.code == 200
+        | .error _ => false
+      let suppliedStarts ← recSupplied.starts.get
+      let suppliedHops ← recSupplied.hopArgs.get
+      let suppliedAttempts ← recSupplied.attemptArgs.get
+      let suppliedObs ← recSupplied.attemptObs.get
+      let suppliedCompletes ← recSupplied.completes.get
+      let suppliedCarryOk ← recCarries 424242 (some callParent) (some callRole) recSupplied
+      let suppliedOk :=
+        suppliedResultOk && suppliedStarts.size == 1 && suppliedHops.size == 1 &&
+        suppliedAttempts.size == 1 && suppliedObs.size == 1 &&
+        suppliedCompletes.size == 1 && suppliedCarryOk
+      -- Streaming route with caller-supplied token, parent and role.
+      let recStreamOpt ← SessionRecorder.new
+      let scriptedStreamOpt ← mkScriptedStreamTransport [.respond 200 ("stream".toUTF8)]
+      let sessionStreamOpt := mkSession scriptedStreamOpt.transport recStreamOpt.observer
+      let streamOptions : Http.Session.CallOptions :=
+        { requestId? := some 7777, parent := some callParent,
+          destinationRole := some callRole }
+      let streamOpenedOpt ← Http.Session.Session.openStream sessionStreamOpt
+        (mkRequest .get "/call-stream") streamOptions
+      let streamOptResultOk ←
+        match streamOpenedOpt with
+        | .error _ => pure false
+        | .ok handle => do
+            let awaited ← handle.await
+            pure (match awaited with
+              | .ok response => response.status.code == 200
+              | .error _ => false)
+      let streamOptStarts ← recStreamOpt.starts.get
+      let streamOptHops ← recStreamOpt.hopArgs.get
+      let streamOptAttempts ← recStreamOpt.attemptArgs.get
+      let streamOptObs ← recStreamOpt.attemptObs.get
+      let streamOptCompletes ← recStreamOpt.completes.get
+      let streamOptCarryOk ← recCarries 7777 (some callParent) (some callRole) recStreamOpt
+      let streamOptOk :=
+        streamOptResultOk && streamOptStarts.size == 1 && streamOptHops.size == 1 &&
+        streamOptAttempts.size == 1 && streamOptObs.size == 1 &&
+        streamOptCompletes.size == 1 && streamOptCarryOk
+      -- Defaulted source-compatible positional calls and explicit empty options.
+      let recDefault ← SessionRecorder.new
+      let scriptedDefault ← mkScriptedStreamTransport
+        [.respond 200 ("ok".toUTF8), .respond 200 ("stream".toUTF8)]
+      let sessionDefault := mkSession scriptedDefault.transport recDefault.observer
+      let defaultRun ← Http.Session.Session.run sessionDefault (mkRequest .get "/default-run")
+      let defaultRunOk :=
+        match defaultRun with
+        | .ok response => response.status.code == 200
+        | .error _ => false
+      let defaultStream ← Http.Session.Session.openStream sessionDefault
+        (mkRequest .get "/default-stream")
+      let defaultStreamOk ←
+        match defaultStream with
+        | .error _ => pure false
+        | .ok handle => do
+            let awaited ← handle.await
+            pure (match awaited with
+              | .ok response => response.status.code == 200
+              | .error _ => false)
+      let recEmpty ← SessionRecorder.new
+      let scriptedEmpty ← mkScriptedStreamTransport [.respond 200 ("ok".toUTF8)]
+      let sessionEmpty := mkSession scriptedEmpty.transport recEmpty.observer
+      let emptyResult ← Http.Session.Session.run sessionEmpty
+        (mkRequest .get "/call-empty") ({} : Http.Session.CallOptions)
+      let emptyResultOk :=
+        match emptyResult with
+        | .ok response => response.status.code == 200
+        | .error _ => false
+      let emptyStarts ← recEmpty.starts.get
+      let emptyToken := (emptyStarts[0]?).map (fun start => start.requestId) |>.getD 0
+      let emptyHops ← recEmpty.hopArgs.get
+      let emptyAttempts ← recEmpty.attemptArgs.get
+      let emptyObs ← recEmpty.attemptObs.get
+      let emptyCompletes ← recEmpty.completes.get
+      let emptyCarryOk ← recCarries emptyToken none none recEmpty
+      let emptyOk :=
+        emptyResultOk && emptyToken != 0 && emptyStarts.size == 1 &&
+        emptyHops.size == 1 && emptyAttempts.size == 1 && emptyObs.size == 1 &&
+        emptyCompletes.size == 1 && emptyCarryOk
+      let okRow := optOk && zeroOk && suppliedOk && streamOptOk &&
+        defaultRunOk && defaultStreamOk && emptyOk
+      ok := (← report "CP-S2-session-calloptions" okRow
+        s!"opt={optOk} zero={zeroOk} supplied={suppliedOk} stream={streamOptOk} \
+           defaultRun={defaultRunOk} defaultStream={defaultStreamOk} empty={emptyOk} \
+           optToken={optToken} zeroToken={zeroToken}") && ok
+  | _, _ =>
+      ok := (← report "CP-S2-session-calloptions" false
+        "TraceContext.ofParts? or DestinationRole.of? refused a fixture value") && ok
 
   pure ok
 

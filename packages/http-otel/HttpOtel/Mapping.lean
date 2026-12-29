@@ -5,6 +5,10 @@ The observer accepts only bounded HTTP semantic-convention fields: client and se
 `Observer.HttpContext` values, a decimal status code or bounded failure kind as `errorType?`, and
 a fixed failure message. Raw paths, URLs, headers and adapter detail text never enter these
 values. Durations convert from milliseconds to seconds for completion-only metric recording.
+
+A client request that supplies a bounded `DestinationRole` exports only that role text as the
+server address, with no scheme, port, path, query or signed URL material; a request without a
+role exports its real destination scheme, host and effective port as before.
 -/
 import Http.Telemetry
 import Http.Protocol
@@ -45,16 +49,34 @@ def protocolFields (protocol : Option Http.Protocol.Selected) :
   | some .http2 => (some "http", some "2")
   | some .http3 => (some "http", some "3")
 
-/-- Build the client `HttpContext` from a client request start: URL scheme, host, effective port
-and selected protocol, with no route template. -/
+/-- Build the client `HttpContext` from a client request start. Without a destination role it maps
+the URL scheme, host, effective port and selected protocol, with no route template. With a
+destination role it emits only the bounded role text as `serverAddress`, omitting the scheme,
+port and route template, and reads no host, port, path, query or signed URL value from the URL. -/
 def clientContext (start : Http.Telemetry.ClientStart) : Otel.Observer.HttpContext :=
   let (protocolName, protocolVersion) := protocolFields start.protocol
-  { urlScheme := some start.url.scheme
-    serverAddress := some start.url.host
-    serverPort := some (effectivePort start.url)
-    networkProtocolName := protocolName
-    networkProtocolVersion := protocolVersion
-    urlTemplate := none }
+  match start.destinationRole with
+  | some role =>
+      { urlScheme := none
+        serverAddress := some role.text
+        serverPort := none
+        networkProtocolName := protocolName
+        networkProtocolVersion := protocolVersion
+        urlTemplate := none }
+  | none =>
+      { urlScheme := some start.url.scheme
+        serverAddress := some start.url.host
+        serverPort := some (effectivePort start.url)
+        networkProtocolName := protocolName
+        networkProtocolVersion := protocolVersion
+        urlTemplate := none }
+
+/-- Map a seam `TraceContext` to the observer API's span context, preserving trace id, span id,
+trace flags and optional tracestate. Pure; an invalid context maps to `none`. -/
+def spanContextOfTraceContext (ctx : Http.Telemetry.TraceContext) :
+    Option Otel.SpanContext :=
+  Otel.SpanContext.parse? (Http.Telemetry.TraceContext.format ctx)
+    (ctx.traceState.getD "")
 
 /-- Build the server `HttpContext` from server options and an already validated route template. -/
 def serverContext (options : ServerOptions)

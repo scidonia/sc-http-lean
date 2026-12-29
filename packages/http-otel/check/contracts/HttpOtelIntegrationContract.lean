@@ -21,6 +21,7 @@
   * `I2`: public H1 serving route with `ServerTelemetry` glue around `ServerAdapter`.
   * `I3`: public H2 `H2Options`/`H2InlineOptions` routes with `ServerH2Adapter`.
   * `I4`: application composition over loopback with custom OTel instruments and log.
+  * `I5`: client ambient/explicit parenting and destination-role redaction over loopback.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-otel/check/contracts && lake build http-otel-integration-contract && lake exe http-otel-integration-contract'
@@ -662,6 +663,7 @@ private def containsSubstring (haystack needle : String) : Bool :=
 
 private partial def valueMentions (needle : String) : Otel.Value → Bool
   | .string text => containsSubstring text needle
+  | .int value => containsSubstring (toString value) needle
   | .array elems => elems.any (valueMentions needle)
   | .kvlist entries =>
       entries.any fun entry =>
@@ -2255,12 +2257,495 @@ private def checkI4 : IO Bool := do
         (isOk200 outcome "ok".toUTF8 && adapterAbsent && appPresent && noTrace)) && ok
   pure ok
 
+/-! ## I5 — ambient/explicit client parenting and destination-role redaction -/
+
+private def i5MarkerTraceContext : LeanIn.TraceContext :=
+  { traceIdHi := 0x123456789abcdef0
+    traceIdLo := 0x0fedcba987654321
+    spanId := 0x1122334455667788
+    flags := 1
+    traceState := "cp=otel-marker" }
+
+private def i5MarkerLocal : LeanIn.Task.Local :=
+  { requestId := 5151, trace := "cp-otel-marker",
+    traceContext := i5MarkerTraceContext }
+
+private def i5ExpectedTrace? : Option Http.Telemetry.TraceContext :=
+  match LeanIn.TraceContext.formatTraceparent i5MarkerTraceContext with
+  | none => none
+  | some traceparent =>
+      Http.Telemetry.TraceContext.parse? traceparent
+        (if i5MarkerTraceContext.traceState.isEmpty then none
+         else some i5MarkerTraceContext.traceState)
+
+private def i5ParentSpan? (ctx : Http.Telemetry.TraceContext) : Option Otel.SpanContext :=
+  Otel.SpanContext.parse? (Http.Telemetry.TraceContext.format ctx)
+    (ctx.traceState.getD "")
+
+private def i5ObservedSpan? (obs : H1Observed) : Option Otel.SpanContext :=
+  match findHeader? obs.headers "traceparent" with
+  | none => none
+  | some traceparent =>
+      Otel.SpanContext.parse? traceparent
+        ((findHeader? obs.headers "tracestate").getD "")
+
+private def runStandaloneWithOptions {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (controls : IO TransportLeanin.Controls)
+    (config : TransportLeanin.Client.Standalone.Config) (request : Request)
+    (options : TransportLeanin.Client.CallOptions) :
+    LeanIn.Task.Async RunOutcome := do
+  match ← TransportLeanin.Client.Standalone.new e config controls with
+  | .error error => pure (.error (.transport error))
+  | .ok standalone => do
+      let outcome ← TransportLeanin.Client.Standalone.run standalone request options
+      let _ ← TransportLeanin.Client.Standalone.close standalone
+      pure outcome
+
+private def runClientOnceWithOptions {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (controls : IO TransportLeanin.Controls) (push : Push)
+    (config : TransportLeanin.Client.Config) (request : Request)
+    (options : TransportLeanin.Client.CallOptions) :
+    LeanIn.Task.Async RunOutcome := do
+  match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e config controls) with
+  | .error error => pure (.error (.transport error))
+  | .ok client => do
+      let outcome ← TransportLeanin.Client.Client.run client request options
+      let _ ← runUnpinnedIO push (TransportLeanin.Client.Client.close client)
+      pure outcome
+
+private def i5RequestForRun (method : Method) (port : Nat) (path : String)
+    (query : Http.Query) (body : ByteArray) : IO Request := do
+  let base ← makeRequest method port path [] body
+  pure { base with url := { base.url with query := query } }
+
+private def clientRunWithLocal (port : Nat)
+    (observer : Http.Telemetry.Observer)
+    (localCtx : LeanIn.Task.Local)
+    (options : TransportLeanin.Client.CallOptions)
+    (method : Method) (path : String) (query : Http.Query := .empty)
+    (body : ByteArray := ByteArray.empty) :
+    LeanIn.Task.EAsync IO.Error RunOutcome := do
+  let config ← LeanIn.Task.EAsync.ofIO (makeStandaloneConfig port (telemetry := observer))
+  let request ← LeanIn.Task.EAsync.ofIO (i5RequestForRun method port path query body)
+  let e ← LeanIn.Task.EAsync.ofIO (LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1)
+  let controls ← LeanIn.Task.EAsync.ofIO (freshControlsIO e)
+  let result ← LeanIn.Task.EAsync.ofIO (IO.mkRef (none : Option RunOutcome))
+  let driver : LeanIn.Task.Async Unit :=
+    LeanIn.Task.Async.withLocal localCtx (do
+      let outcome ← runStandaloneWithOptions e controls config request options
+      LeanIn.Task.Async.ofIO (result.set (some outcome)))
+  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.runCarriers e 1 driver)
+  match ← LeanIn.Task.EAsync.ofIO result.get with
+  | some outcome => pure outcome
+  | none => throw (.userError "the standalone driver did not produce a result")
+
+private def clientFacadeRunWithLocal (port : Nat)
+    (observer : Http.Telemetry.Observer)
+    (localCtx : LeanIn.Task.Local)
+    (options : TransportLeanin.Client.CallOptions)
+    (method : Method) (path : String) (query : Http.Query := .empty)
+    (body : ByteArray := ByteArray.empty) :
+    LeanIn.Task.EAsync IO.Error RunOutcome := do
+  let config := makeClientConfig (telemetry := observer)
+  let request ← LeanIn.Task.EAsync.ofIO (i5RequestForRun method port path query body)
+  let e ← LeanIn.Task.EAsync.ofIO (LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1)
+  let controls ← LeanIn.Task.EAsync.ofIO (freshControlsIO e)
+  let push := LeanIn.Runtime.sharedPush e
+  let result ← LeanIn.Task.EAsync.ofIO (IO.mkRef (none : Option RunOutcome))
+  let driver : LeanIn.Task.Async Unit :=
+    LeanIn.Task.Async.withLocal localCtx (do
+      let outcome ← runClientOnceWithOptions e controls push config request options
+      LeanIn.Task.Async.ofIO (result.set (some outcome)))
+  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.runCarriers e 1 driver)
+  match ← LeanIn.Task.EAsync.ofIO result.get with
+  | some outcome => pure outcome
+  | none => throw (.userError "the facade driver did not produce a result")
+
+private def i5AmbientCase (port : Nat) (outcome : RunOutcome)
+    (observed : Array H1Observed) (probe : TelemetryProbe)
+    (expectedParent : Otel.SpanContext) : IO (Bool × String) := do
+  let starts ← probe.spanStarts.get
+  let ends ← probe.spanEnds.get
+  let logs ← probeLogCount probe
+  let metrics ← probe.metricRecords.get
+  let outcomeOk := isOk200 outcome "ok".toUTF8
+  let lifecycleOk := starts.size == 1 && ends == #[0] && logs == 0
+  let start? := starts[0]?
+  let obs? := observed[0]?
+  let parentOk :=
+    match start? with
+    | some start =>
+        start.parent? == some expectedParent &&
+        start.context.traceId == expectedParent.traceId &&
+        start.context.spanId != expectedParent.spanId
+    | none => false
+  let wireChildOk :=
+    match start?, obs? with
+    | some start, some obs =>
+        match i5ObservedSpan? obs with
+        | some wire =>
+            sameSpanContext wire start.context &&
+            wire.traceId == expectedParent.traceId &&
+            wire.spanId != expectedParent.spanId &&
+            wire.spanId == start.context.spanId
+        | none => false
+    | _, _ => false
+  let wireMatchesChildOk :=
+    match start?, obs? with
+    | some start, some obs =>
+        match i5ObservedSpan? obs with
+        | some wire => sameSpanContext wire start.context
+        | none => false
+    | _, _ => false
+  let defaultDestOk :=
+    match start? with
+    | some start =>
+        findAttr? start.attributes "server.address" == some (.string "127.0.0.1") &&
+        findAttr? start.attributes "server.port" == some (.int port) &&
+        metrics.any fun record =>
+          findAttr? record.attributes "server.address" == some (.string "127.0.0.1") &&
+          findAttr? record.attributes "server.port" == some (.int port)
+    | none => false
+  let okRow := outcomeOk && lifecycleOk && parentOk && wireChildOk &&
+    wireMatchesChildOk && defaultDestOk
+  pure (okRow,
+    s!"outcome={outcomeOk} lifecycle={lifecycleOk} parent={parentOk} \
+       wireChild={wireChildOk} wireMatchesChild={wireMatchesChildOk} \
+       defaultDest={defaultDestOk} parentGot={reprStr (start?.map (fun s => s.parent?))}")
+
+private def i5ExplicitCase (port : Nat) (outcome : RunOutcome)
+    (observed : Array H1Observed) (probe : TelemetryProbe)
+    (explicitParent ambientParent : Otel.SpanContext) :
+    IO (Bool × String) := do
+  let starts ← probe.spanStarts.get
+  let ends ← probe.spanEnds.get
+  let logs ← probeLogCount probe
+  let metrics ← probe.metricRecords.get
+  let outcomeOk := isOk200 outcome "ok".toUTF8
+  let lifecycleOk := starts.size == 1 && ends == #[0] && logs == 0
+  let start? := starts[0]?
+  let obs? := observed[0]?
+  let parentOk :=
+    match start? with
+    | some start =>
+        start.parent? == some explicitParent &&
+        start.parent? != some ambientParent &&
+        start.context.traceId == explicitParent.traceId &&
+        start.context.spanId != explicitParent.spanId
+    | none => false
+  let wireChildOk :=
+    match start?, obs? with
+    | some start, some obs =>
+        match i5ObservedSpan? obs with
+        | some wire =>
+            sameSpanContext wire start.context &&
+            wire.traceId == explicitParent.traceId &&
+            wire.spanId != explicitParent.spanId &&
+            !sameSpanContext wire explicitParent &&
+            !sameSpanContext wire ambientParent &&
+            wire.traceId != ambientParent.traceId
+        | none => false
+    | _, _ => false
+  let defaultDestOk :=
+    match start? with
+    | some start =>
+        findAttr? start.attributes "server.address" == some (.string "127.0.0.1") &&
+        findAttr? start.attributes "server.port" == some (.int port) &&
+        metrics.any fun record =>
+          findAttr? record.attributes "server.address" == some (.string "127.0.0.1") &&
+          findAttr? record.attributes "server.port" == some (.int port)
+    | none => false
+  let okRow := outcomeOk && lifecycleOk && parentOk && wireChildOk && defaultDestOk
+  pure (okRow,
+    s!"outcome={outcomeOk} lifecycle={lifecycleOk} parent={parentOk} \
+       wireChild={wireChildOk} defaultDest={defaultDestOk} \
+       parentGot={reprStr (start?.map (fun s => s.parent?))}")
+
+private def checkI5 : IO Bool := do
+  let mut ok := true
+  match i5ExpectedTrace? with
+  | none =>
+      ok := (← report "I5.A-ambient-parent-standalone-and-client" false
+        "the marker trace context did not convert to a seam TraceContext") && ok
+  | some markerTrace =>
+      match i5ParentSpan? markerTrace with
+      | none =>
+          ok := (← report "I5.A-ambient-parent-standalone-and-client" false
+            "the pinned W3C parser refused the marker parent") && ok
+      | some expectedParent => do
+          -- I5.A Standalone ambient parent.
+          let observedSA ← IO.mkRef (#[] : Array H1Observed)
+          let counterSA ← IO.mkRef (0 : Nat)
+          let probeSA ← mkTelemetryProbe
+          let obsSA ← observerOn probeSA
+          let adapterSA ← ClientAdapter.new obsSA
+          let resultSA ← withH1Route 1 (h1PeerHandler observedSA counterSA) none fun port => do
+            let outcome ← clientRunWithLocal port adapterSA.observer i5MarkerLocal {}
+              .get "/i5-ambient-a"
+            pure (port, outcome)
+          let mut sAOk := false
+          let mut sADetail := ""
+          match resultSA with
+          | .error error => sADetail := s!"{error}"
+          | .ok (port, outcome) => do
+              let (caseOk, detail) ← i5AmbientCase port outcome
+                (← observedSA.get) probeSA expectedParent
+              sAOk := caseOk
+              sADetail := detail
+          -- I5.A Client facade ambient parent.
+          let observedCA ← IO.mkRef (#[] : Array H1Observed)
+          let counterCA ← IO.mkRef (0 : Nat)
+          let probeCA ← mkTelemetryProbe
+          let obsCA ← observerOn probeCA
+          let adapterCA ← ClientAdapter.new obsCA
+          let resultCA ← withH1Route 1 (h1PeerHandler observedCA counterCA) none fun port => do
+            let outcome ← clientFacadeRunWithLocal port adapterCA.observer i5MarkerLocal {}
+              .get "/i5-ambient-c"
+            pure (port, outcome)
+          let mut cAOk := false
+          let mut cADetail := ""
+          match resultCA with
+          | .error error => cADetail := s!"{error}"
+          | .ok (port, outcome) => do
+              let (caseOk, detail) ← i5AmbientCase port outcome
+                (← observedCA.get) probeCA expectedParent
+              cAOk := caseOk
+              cADetail := detail
+          ok := (← report "I5.A-ambient-parent-standalone-and-client"
+            (sAOk && cAOk)
+            s!"standalone: {sADetail}; client: {cADetail}") && ok
+
+          -- I5.B explicit parent precedence over ambient on Standalone and Client.
+          let explicitTrace? := Http.Telemetry.TraceContext.ofParts?
+            "66666666666666666666666666666666" "6666666666666666" 1 (some "explicit=state")
+          match explicitTrace? with
+          | none =>
+              ok := (← report "I5.B-explicit-parent-standalone-and-client" false
+                "TraceContext.ofParts? refused the explicit fixture parent") && ok
+          | some explicitTrace =>
+              match i5ParentSpan? explicitTrace with
+              | none =>
+                  ok := (← report "I5.B-explicit-parent-standalone-and-client" false
+                    "the pinned W3C parser refused the explicit parent") && ok
+              | some explicitParent => do
+                  let explicitOptions : TransportLeanin.Client.CallOptions :=
+                    { parent := some explicitTrace }
+                  let observedSB ← IO.mkRef (#[] : Array H1Observed)
+                  let counterSB ← IO.mkRef (0 : Nat)
+                  let probeSB ← mkTelemetryProbe
+                  let obsSB ← observerOn probeSB
+                  let adapterSB ← ClientAdapter.new obsSB
+                  let resultSB ← withH1Route 1 (h1PeerHandler observedSB counterSB) none
+                    fun port => do
+                      let outcome ← clientRunWithLocal port adapterSB.observer
+                        i5MarkerLocal explicitOptions .get "/i5-explicit-s"
+                      pure (port, outcome)
+                  let mut sBOk := false
+                  let mut sBDetail := ""
+                  match resultSB with
+                  | .error error => sBDetail := s!"{error}"
+                  | .ok (port, outcome) => do
+                      let (caseOk, detail) ← i5ExplicitCase port outcome
+                        (← observedSB.get) probeSB explicitParent expectedParent
+                      sBOk := caseOk
+                      sBDetail := detail
+                  let observedCB ← IO.mkRef (#[] : Array H1Observed)
+                  let counterCB ← IO.mkRef (0 : Nat)
+                  let probeCB ← mkTelemetryProbe
+                  let obsCB ← observerOn probeCB
+                  let adapterCB ← ClientAdapter.new obsCB
+                  let resultCB ← withH1Route 1 (h1PeerHandler observedCB counterCB) none
+                    fun port => do
+                      let outcome ← clientFacadeRunWithLocal port adapterCB.observer
+                        i5MarkerLocal explicitOptions .get "/i5-explicit-c"
+                      pure (port, outcome)
+                  let mut cBOk := false
+                  let mut cBDetail := ""
+                  match resultCB with
+                  | .error error => cBDetail := s!"{error}"
+                  | .ok (port, outcome) => do
+                      let (caseOk, detail) ← i5ExplicitCase port outcome
+                        (← observedCB.get) probeCB explicitParent expectedParent
+                      cBOk := caseOk
+                      cBDetail := detail
+                  -- Defaulted CallOptions still captures the ambient marker parent.
+                  let observedSBC ← IO.mkRef (#[] : Array H1Observed)
+                  let counterSBC ← IO.mkRef (0 : Nat)
+                  let probeSBC ← mkTelemetryProbe
+                  let obsSBC ← observerOn probeSBC
+                  let adapterSBC ← ClientAdapter.new obsSBC
+                  let resultSBC ← withH1Route 1 (h1PeerHandler observedSBC counterSBC) none
+                    fun port => do
+                      let outcome ← clientRunWithLocal port adapterSBC.observer
+                        i5MarkerLocal ({} : TransportLeanin.Client.CallOptions)
+                        .get "/i5-default-s"
+                      pure (port, outcome)
+                  let mut sBCOk := false
+                  let mut sBCDetail := ""
+                  match resultSBC with
+                  | .error error => sBCDetail := s!"{error}"
+                  | .ok (port, outcome) => do
+                      let (caseOk, detail) ← i5AmbientCase port outcome
+                        (← observedSBC.get) probeSBC expectedParent
+                      sBCOk := caseOk
+                      sBCDetail := detail
+                  let observedCBC ← IO.mkRef (#[] : Array H1Observed)
+                  let counterCBC ← IO.mkRef (0 : Nat)
+                  let probeCBC ← mkTelemetryProbe
+                  let obsCBC ← observerOn probeCBC
+                  let adapterCBC ← ClientAdapter.new obsCBC
+                  let resultCBC ← withH1Route 1 (h1PeerHandler observedCBC counterCBC) none
+                    fun port => do
+                      let outcome ← clientFacadeRunWithLocal port adapterCBC.observer
+                        i5MarkerLocal ({ } : TransportLeanin.Client.CallOptions)
+                        .get "/i5-default-c"
+                      pure (port, outcome)
+                  let mut cBCOk := false
+                  let mut cBCDetail := ""
+                  match resultCBC with
+                  | .error error => cBCDetail := s!"{error}"
+                  | .ok (port, outcome) => do
+                      let (caseOk, detail) ← i5AmbientCase port outcome
+                        (← observedCBC.get) probeCBC expectedParent
+                      cBCOk := caseOk
+                      cBCDetail := detail
+                  let okRow := sBOk && cBOk && sBCOk && cBCOk
+                  ok := (← report "I5.B-explicit-parent-standalone-and-client" okRow
+                    s!"standalone: {sBDetail}; client: {cBDetail}; \
+                       defaultStandalone: {sBCDetail}; defaultClient: {cBCDetail}") && ok
+
+  -- I5.C destination-role redaction over loopback with real destination control.
+  match Http.Telemetry.DestinationRole.of? "storage.read" with
+  | none =>
+      ok := (← report "I5.C-destination-role-redaction" false
+        "DestinationRole.of? refused the fixture role") && ok
+  | some role => do
+      let roleOptions : TransportLeanin.Client.CallOptions :=
+        { destinationRole := some role }
+      let observedRole ← IO.mkRef (#[] : Array H1Observed)
+      let counterRole ← IO.mkRef (0 : Nat)
+      let probeRole ← mkTelemetryProbe
+      let obsRole ← observerOn probeRole
+      let adapterRole ← ClientAdapter.new obsRole
+      let resultRole ← withH1Route 1 (h1PeerHandler observedRole counterRole) none
+        fun port => do
+          let outcome ← clientRunWithLocal port adapterRole.observer i5MarkerLocal
+            roleOptions .get "/private/signed" (Http.Query.raw "token=SECRET")
+          pure (port, outcome)
+      let mut roleOk := false
+      let mut roleDetail := ""
+      match resultRole with
+      | .error error => roleDetail := s!"{error}"
+      | .ok (port, outcome) => do
+          let starts ← probeRole.spanStarts.get
+          let ends ← probeRole.spanEnds.get
+          let logs ← probeLogCount probeRole
+          let metrics ← probeRole.metricRecords.get
+          let wire ← observedRole.get
+          let outcomeOk := isOk200 outcome "ok".toUTF8
+          let lifecycleOk := starts.size == 1 && ends == #[0] && logs == 0
+          let start? := starts[0]?
+          let obs? := wire[0]?
+          let wireSecretOk :=
+            match obs? with
+            | some observed =>
+                containsSubstring observed.target "/private/signed" &&
+                containsSubstring observed.target "token=SECRET"
+            | none => false
+          let wireChildOk :=
+            match start?, obs? with
+            | some start, some observed =>
+                match i5ObservedSpan? observed with
+                | some parsed => sameSpanContext parsed start.context
+                | none => false
+            | _, _ => false
+          let startRedactedOk :=
+            match start? with
+            | some start =>
+                findAttr? start.attributes "server.address" == some (.string role.text) &&
+                findAttr? start.attributes "url.scheme" == none &&
+                findAttr? start.attributes "server.port" == none &&
+                findAttr? start.attributes "url.template" == none
+            | none => false
+          let metricsRedactedOk :=
+            metrics.all fun record =>
+              findAttr? record.attributes "server.address" == some (.string role.text) &&
+              findAttr? record.attributes "url.scheme" == none &&
+              findAttr? record.attributes "server.port" == none &&
+              findAttr? record.attributes "url.template" == none
+          let endAttrs ← probeSpanAttrs probeRole 0
+          let endRedactedOk :=
+            findAttr? endAttrs "server.address" == none &&
+            findAttr? endAttrs "url.scheme" == none &&
+            findAttr? endAttrs "server.port" == none
+          let needles : List String :=
+            ["127.0.0.1", toString port, "/private/signed", "token=SECRET", "SECRET", "signed"]
+          let mut noMention := true
+          for needle in needles do
+            if ← probeMentions probeRole needle then noMention := false
+          -- Affirmative default-destination control through the same probe detector.
+          let observedDefault ← IO.mkRef (#[] : Array H1Observed)
+          let counterDefault ← IO.mkRef (0 : Nat)
+          let probeDefault ← mkTelemetryProbe
+          let obsDefault ← observerOn probeDefault
+          let adapterDefault ← ClientAdapter.new obsDefault
+          let resultDefault ← withH1Route 1 (h1PeerHandler observedDefault counterDefault)
+            none fun port => do
+              let outcome ← clientRunWithLocal port adapterDefault.observer
+                i5MarkerLocal ({ } : TransportLeanin.Client.CallOptions)
+                .get "/i5-role-default"
+              pure (port, outcome)
+          let mut defaultOk := false
+          let mut defaultDetail := ""
+          match resultDefault with
+          | .error error => defaultDetail := s!"{error}"
+          | .ok (port, outcome) => do
+              let startsD ← probeDefault.spanStarts.get
+              let outcomesD := isOk200 outcome "ok".toUTF8
+              let startAttrsD :=
+                match startsD[0]? with
+                | some start =>
+                    findAttr? start.attributes "server.address" ==
+                      some (.string "127.0.0.1") &&
+                    findAttr? start.attributes "server.port" == some (.int port)
+                | none => false
+              let hostMention ← probeMentions probeDefault "127.0.0.1"
+              let portMention ← probeMentions probeDefault (toString port)
+              defaultOk := outcomesD && startAttrsD && hostMention && portMention
+              defaultDetail :=
+                s!"outcome={outcomesD} startAttrs={startAttrsD} \
+                   hostMention={hostMention} portMention={portMention}"
+          -- Seeded detector control for path/query needles.
+          let seedProbe ← mkTelemetryProbe
+          seedProbe.spanStarts.modify fun xs =>
+            xs.push
+              { index := 0, name := "seed", parent? := none, kind := .client,
+                attributes := [("seed.path", .string "/private/signed"),
+                               ("seed.query", .string "token=SECRET")],
+                links := [], context := Otel.SpanContext.invalid }
+          let seedPathHit ← probeMentions seedProbe "/private/signed"
+          let seedQueryHit ← probeMentions seedProbe "token=SECRET"
+          let seedSecretHit ← probeMentions seedProbe "SECRET"
+          let seedOk := seedPathHit && seedQueryHit && seedSecretHit
+          roleOk := outcomeOk && lifecycleOk && wireSecretOk && wireChildOk &&
+            startRedactedOk && metricsRedactedOk && endRedactedOk && noMention &&
+            defaultOk && seedOk
+          roleDetail :=
+            s!"outcome={outcomeOk} lifecycle={lifecycleOk} wireSecret={wireSecretOk} \
+               wireChild={wireChildOk} startRedacted={startRedactedOk} \
+               metricsRedacted={metricsRedactedOk} endRedacted={endRedactedOk} \
+               noMention={noMention} default={defaultDetail} seed={seedOk} \
+               target={reprStr ((wire[0]?).map (fun r => r.target))}"
+      ok := (← report "I5.C-destination-role-redaction" roleOk roleDetail) && ok
+  pure ok
+
 def runAll : IO Bool := do
   let mut ok := true
   ok := (← checkI1) && ok
   ok := (← checkI2) && ok
   ok := (← checkI3) && ok
   ok := (← checkI4) && ok
+  ok := (← checkI5) && ok
   pure ok
 
 end HttpOtelIntegrationContract
