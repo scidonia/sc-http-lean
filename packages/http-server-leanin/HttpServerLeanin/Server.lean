@@ -1591,6 +1591,9 @@ private structure PinnedBodyState where
   /-- The chunked trailer section parsed with the body's completion, still unexposed to the
   streaming response-plan request reader. -/
   pendingTrailers : Option (Array Http.Header) := none
+  /-- The terminal telemetry outcome for a body read/decoding failure, when the route records
+  telemetry. -/
+  failureOutcome? : Option Http.Telemetry.Outcome := none
 
 private def PinnedBodyState.empty : PinnedBodyState where
   decoder := {}
@@ -1632,7 +1635,7 @@ the refusal on the next pull. -/
 private def PinnedBodyState.overflowRead (state : PinnedBodyState) (piece : ByteArray)
     (maxBytes : Nat) : PinnedBodyState × Http.BodyRead :=
   let detail := bodyCapDetail maxBytes
-  ({ state with failure := some detail },
+  ({ state with failure := some detail, failureOutcome? := some (.failure .bodyTooLarge) },
    if piece.isEmpty then .error detail else .piece piece)
 
 /-- A live request body on the accepted connection's owner lane. Its mutable state lives in one
@@ -1650,6 +1653,8 @@ private structure PinnedBodyCursor where
   maxBodyBytes : Option Nat
   /-- The body's mutable decoder, pending bytes, completion, caps and observations. -/
   cell : LeanIn.Runtime.OwnerLaneCell PinnedBodyState
+  /-- The per-request lifecycle state when telemetry is active; `none` is inert. -/
+  telemetry? : Option ServerLifecycleState := none
 
 /-- The accepted pinned connection behind this cursor's byte seam. -/
 private def PinnedBodyCursor.owner (cursor : PinnedBodyCursor) : LeanIn.Runtime.PinnedConn :=
@@ -1659,14 +1664,15 @@ private def PinnedBodyCursor.owner (cursor : PinnedBodyCursor) : LeanIn.Runtime.
 private def PinnedBodyCursor.new (io : ConnectionIo)
     (clock : LeanIn.Runtime.Clock) (readControls : LeanIn.Runtime.PinnedRecvControls)
     (limits : Http.Wire.Limits)
-    (maxBodyBytes : Option Nat) (state : Http.Wire.RequestBody.State) (pending : ByteArray) :
+    (maxBodyBytes : Option Nat) (state : Http.Wire.RequestBody.State) (pending : ByteArray)
+    (telemetry? : Option ServerLifecycleState := none) :
     IO PinnedBodyCursor := do
   let cell ← LeanIn.Runtime.OwnerLaneCell.new
     ({ decoder := state, pending := pending, finished := false, failure := none,
        rest := ByteArray.empty, received := 0, overflowed := false,
        trailerLimited := false, pendingTrailers := none } : PinnedBodyState)
   pure { io := io, clock := clock, readControls := readControls, limits := limits
-         maxBodyBytes := maxBodyBytes, cell := cell }
+         maxBodyBytes := maxBodyBytes, cell := cell, telemetry? := telemetry? }
 
 /-- Take the chunked trailer section once for a streaming request reader. -/
 private def PinnedBodyCursor.takeTrailers (cursor : PinnedBodyCursor) :
@@ -1681,10 +1687,11 @@ private def PinnedBodyCursor.takeTrailers (cursor : PinnedBodyCursor) :
 /-- Read the route's body-cap overflow and trailer-field observations, and destroy the cursor's
 unpublished owner-lane cell now that the body is drained and no cursor operation follows. The cell
 is destroyed on its owner lane rather than left to a cross-thread finalizer. -/
-private def PinnedBodyCursor.stateFlags (cursor : PinnedBodyCursor) : IO (Bool × Bool) := do
+private def PinnedBodyCursor.stateFlags (cursor : PinnedBodyCursor) :
+    IO (Bool × Bool × Option Http.Telemetry.Outcome) := do
   let state ← cursor.cell.get
   cursor.cell.destroy
-  pure (state.overflowed, state.trailerLimited)
+  pure (state.overflowed, state.trailerLimited, state.failureOutcome?)
 
 /-- Destroy the cursor's unpublished owner-lane cell on its owner lane. Idempotent. -/
 private def PinnedBodyCursor.destroy (cursor : PinnedBodyCursor) : IO Unit :=
@@ -1746,11 +1753,11 @@ private def PinnedBodyCursor.stepAction (cursor : PinnedBodyCursor)
         | .error (.tooManyHeaderFields _) =>
             let detail :=
               "the request trailer section exceeds the configured field limit"
-            cursor.cell.set { cleared with trailerLimited := true, failure := some detail }
+            cursor.cell.set { cleared with trailerLimited := true, failure := some detail, failureOutcome? := some (.failure .refused) }
             pure (.answer (.error detail))
         | .error error =>
             let detail := s!"request body framing refused: {reprStr error}"
-            cursor.cell.set { cleared with failure := some detail }
+            cursor.cell.set { cleared with failure := some detail, failureOutcome? := some (.failure .parse) }
             pure (.answer (.error detail))
         | .needMore nextState =>
             cursor.cell.set { cleared with decoder := nextState }
@@ -1775,18 +1782,19 @@ private def PinnedBodyCursor.endOfInputAction (cursor : PinnedBodyCursor)
           pure read
   | .error error =>
       let detail := s!"request body framing refused: {reprStr error}"
-      cursor.cell.set { state with failure := some detail }
+      cursor.cell.set { state with failure := some detail, failureOutcome? := some (.failure .parse) }
       pure (.error detail)
   | _ =>
       let detail := "the request body decoder did not complete at end of input"
-      cursor.cell.set { state with failure := some detail }
+      cursor.cell.set { state with failure := some detail, failureOutcome? := some (.failure .parse) }
       pure (.error detail)
 
 /-- Report one terminal body-read failure in the cursor and return it to the handler. -/
-private def PinnedBodyCursor.failAction (cursor : PinnedBodyCursor) (detail : String) :
+private def PinnedBodyCursor.failAction (cursor : PinnedBodyCursor) (detail : String)
+    (outcome : Http.Telemetry.Outcome := .failure .transport) :
     IO Http.BodyRead := do
   let state ← cursor.cell.get
-  cursor.cell.set { state with failure := some detail }
+  cursor.cell.set { state with failure := some detail, failureOutcome? := some outcome }
   pure (.error detail)
 
 /-- The next observation from the live request body, on the accepted connection's owner lane. The
@@ -1805,11 +1813,14 @@ private partial def PinnedBodyCursor.receiveNext (cursor : PinnedBodyCursor)
   | .ok (some none) =>
       pinnedLiftIO cursor.owner (cursor.endOfInputAction nextState)
   | .ok none =>
-      pinnedLiftIO cursor.owner (cursor.failAction "the request body read expired")
+      pinnedLiftIO cursor.owner
+        (cursor.failAction "the request body read expired" (.failure .deadline))
   | .error (.transport .deadline) =>
-      pinnedLiftIO cursor.owner (cursor.failAction "the request body read expired")
+      pinnedLiftIO cursor.owner
+        (cursor.failAction "the request body read expired" (.failure .deadline))
   | .error (.transport .cancelled) =>
-      pinnedLiftIO cursor.owner (cursor.failAction "the request body read was stopped")
+      pinnedLiftIO cursor.owner
+        (cursor.failAction "the request body read was stopped" (.failure .cancelled))
   | .error (.transport .closed) =>
       pinnedLiftIO cursor.owner
         (cursor.failAction "the request body read found the connection closed")
@@ -1827,9 +1838,15 @@ private partial def PinnedBodyCursor.receiveNext (cursor : PinnedBodyCursor)
 before reading the connection, and continue the receive loop only when the decoder needs more. -/
 private partial def PinnedBodyCursor.next (cursor : PinnedBodyCursor) :
     LeanIn.Runtime.Pinned Http.BodyRead := do
-  match ← pinnedLiftIO cursor.owner cursor.stepAction with
-  | .answer read => pure read
-  | .needMore nextState => cursor.receiveNext nextState
+  let read ←
+    match ← pinnedLiftIO cursor.owner cursor.stepAction with
+    | .answer read => pure read
+    | .needMore nextState => cursor.receiveNext nextState
+  match read, cursor.telemetry? with
+  | .piece bytes, some state =>
+      pinnedLiftIO cursor.owner (state.addRequestBytes bytes.size)
+      pure read
+  | _, _ => pure read
 
 /-- The request body as a pinned route hands it to a handler: no live cursor for a bodyless
 request, so its next observation is `.end` without touching the connection or any per-cursor
@@ -1924,20 +1941,90 @@ private def RequestCursor.buffer :
   | .empty rest => pure (some (ByteArray.empty, rest))
   | .live cursor => bufferRequestBodyPinned cursor ByteArray.empty
 
+/-- The telemetry failure outcome for a request/finish error raised on the pinned route. Inert
+routes never call this. -/
+private def serverErrorOutcome (error : IO.Error) : Http.Telemetry.Outcome :=
+  match error with
+  | .userError message =>
+      if message.contains "malformed request head" ||
+          message.contains "body framing refused" then
+        .failure .parse
+      else if message.contains "expired" || message.contains "deadline" then
+        .failure .deadline
+      else if message.contains "stopped" || message.contains "cancelled" then
+        .failure .cancelled
+      else if message.contains "response" || message.contains "handover head" then
+        .failure .handler
+      else if message.contains "closed" || message.contains "connection" ||
+          message.contains "TLS" then
+        .failure .transport
+      else
+        .failure .transport
+  | _ => .failure .transport
+
+/-- The telemetry failure outcome for an incomplete or refused head read. -/
+private def serverHeadReadOutcome (error : IO.Error) : Http.Telemetry.Outcome :=
+  match error with
+  | .userError message =>
+      if message.contains "peer closed before a complete request head" then
+        .failure .parse
+      else if message.contains "expired" || message.contains "deadline" then
+        .failure .deadline
+      else if message.contains "stopped" || message.contains "cancelled" then
+        .failure .cancelled
+      else if message.contains "connection is closed" then
+        .failure .transport
+      else
+        .failure .parse
+  | _ => .failure .transport
+
+/-- Count response payload octets actually sent for this request; inert keeps this a no-op. -/
+private def recordResponseBytes (telemetry? : Option ServerLifecycleState) (count : Nat) :
+    LeanIn.Runtime.Pinned Unit :=
+  match telemetry? with
+  | none => pure ()
+  | some state =>
+      if count == 0 then pure ()
+      else LeanIn.Runtime.Pinned.liftIO (state.addResponseBytes count)
+
+/-- Emit this request's terminal telemetry outcome once; inert keeps this a no-op. -/
+private def completeServerLifecycle? (telemetry? : Option ServerLifecycleState)
+    (outcome : Http.Telemetry.Outcome) : LeanIn.Runtime.Pinned Unit :=
+  match telemetry? with
+  | none => pure ()
+  | some state => LeanIn.Runtime.Pinned.liftIO (state.complete outcome)
+
+/-- Run one head-refusal response write and complete its lifecycle, or leave the exact inert
+write path untouched and complete nothing when telemetry is absent. -/
+private def completeAfterRefusalWrite (telemetry? : Option ServerLifecycleState)
+    (outcome : Http.Telemetry.Outcome)
+    (write : LeanIn.Runtime.Pinned Unit) : LeanIn.Runtime.Pinned Unit :=
+  match telemetry? with
+  | none => write
+  | some state => do
+      try
+        write
+        LeanIn.Runtime.Pinned.liftIO (state.complete outcome)
+      catch error =>
+        LeanIn.Runtime.Pinned.liftIO (state.complete (serverErrorOutcome error))
+        throw error
+
 /-- Write a fixed-length response body on the pinned connection, checking every piece against the
 declared count and the final count against it exactly. Every pull is the source's `IO` work, so it
 runs on the route's blocking pool; only the count check and the sends are the owner's. -/
 private partial def streamFixedPinned (io : ConnectionIo)
-    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) (declared written : Nat) :
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) (declared written : Nat)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned Unit := do
   match ← pinnedBlocking (ConnectionIo.owner io) pool reader.next with
   | .piece piece =>
       if written + piece.size > declared then
         throw (.userError
           s!"the response body exceeds its declared Content-Length {declared}: {written + piece.size} bytes were supplied")
-      if !piece.isEmpty then
+      if !piece.isEmpty then do
         connectionSend io piece
-      streamFixedPinned io pool reader declared (written + piece.size)
+        recordResponseBytes telemetry? piece.size
+      streamFixedPinned io pool reader declared (written + piece.size) telemetry?
   | .end =>
       if written != declared then
         throw (.userError
@@ -1950,15 +2037,17 @@ private partial def streamFixedPinned (io : ConnectionIo)
 and the terminal zero chunk is written only after the source reports its end. Every pull runs on
 the route's blocking pool, so a producer that waits between pieces does not occupy the carrier. -/
 private partial def streamChunkedPinned (io : ConnectionIo)
-    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) :
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned Unit := do
   match ← pinnedBlocking (ConnectionIo.owner io) pool reader.next with
   | .piece piece =>
       if !piece.isEmpty then do
         connectionSend io (chunkSizeLine piece.size)
         connectionSend io piece
+        recordResponseBytes telemetry? piece.size
         connectionSend io chunkDataEnd
-      streamChunkedPinned io pool reader
+      streamChunkedPinned io pool reader telemetry?
   | .end => connectionSend io lastChunk
   | .error detail =>
       throw (.userError
@@ -1968,12 +2057,15 @@ private partial def streamChunkedPinned (io : ConnectionIo)
 with the connection's close as the body's end. Every pull is the source's `IO` work, so it runs on
 the route's blocking pool; only the sends are the owner's. -/
 private partial def streamUntilClosePinned (io : ConnectionIo)
-    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) :
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned Unit := do
   match ← pinnedBlocking (ConnectionIo.owner io) pool reader.next with
   | .piece piece =>
-      if !piece.isEmpty then connectionSend io piece
-      streamUntilClosePinned io pool reader
+      if !piece.isEmpty then do
+        connectionSend io piece
+        recordResponseBytes telemetry? piece.size
+      streamUntilClosePinned io pool reader telemetry?
   | .end => pure ()
   | .error detail =>
       throw (.userError s!"the response body source failed: {detail}")
@@ -1988,7 +2080,9 @@ chunked or close-delimited source writes the head first through `PinnedConn.send
 and then streams from the blocking pool. -/
 private def writeResponsePinned (io : ConnectionIo)
     (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method)
-    (reuseRequest? : Option RequestHeadScan) (response : Http.Server.Response) :
+    (reuseRequest? : Option RequestHeadScan) (response : Http.Server.Response)
+    (telemetry? : Option ServerLifecycleState := none)
+    (outcome? : Option Http.Telemetry.Outcome := none) :
     LeanIn.Runtime.Pinned Bool := do
   let pc := ConnectionIo.owner io
   if response.status.isInformational then
@@ -2074,30 +2168,33 @@ private def writeResponsePinned (io : ConnectionIo)
       | some source =>
           match eagerFixedBytes? source with
           | some bytes => do
-              if bytes.size == length then
+              if bytes.size == length then do
                 connectionSendAll io #[head, bytes]
+                recordResponseBytes telemetry? bytes.size
               else do
                 connectionSend io head
                 let reader ← pinnedBlocking pc pool source.openReader
-                streamFixedPinned io pool reader length 0
+                streamFixedPinned io pool reader length 0 telemetry?
           | none => do
               connectionSend io head
               let reader ← pinnedBlocking pc pool source.openReader
-              streamFixedPinned io pool reader length 0
+              streamFixedPinned io pool reader length 0 telemetry?
   | .chunked =>
       connectionSend io head
       match response.body with
       | none => pure ()
       | some source =>
           let reader ← pinnedBlocking pc pool source.openReader
-          streamChunkedPinned io pool reader
+          streamChunkedPinned io pool reader telemetry?
   | .closeDelimited =>
       connectionSend io head
       match response.body with
       | none => pure ()
       | some source =>
           let reader ← pinnedBlocking pc pool source.openReader
-          streamUntilClosePinned io pool reader
+          streamUntilClosePinned io pool reader telemetry?
+  completeServerLifecycle? telemetry?
+    (outcome?.getD (.response response.status))
   pure keepAlive
 
 /-- Finish one ordinary response on the pinned connection: for a bodyless request use the cursor's
@@ -2109,37 +2206,41 @@ private def finishResponsePinned (io : ConnectionIo)
     (pool : LeanIn.Runtime.BlockingPool) (_clock : LeanIn.Runtime.Clock)
     (_controls : LeanIn.Runtime.PinnedRecvControls)
     (head : Http.H1.RequestHead) (requestScan : RequestHeadScan) (_afterHead : ByteArray)
-    (cursor : RequestCursor) (response : Http.Server.Response) :
+    (cursor : RequestCursor) (response : Http.Server.Response)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
   let pc := ConnectionIo.owner io
   match cursor with
   | .empty rest => do
       let reusable ←
-        writeResponsePinned io pool head.method (some requestScan) response
+        writeResponsePinned io pool head.method (some requestScan) response telemetry?
       if reusable then pure (some rest) else pure none
   | .live cursor => do
       -- The body must complete before the response's connection field is decided: a response that
       -- leaves the connection reusable carries no close field, so a body that turns out incomplete
       -- has to be answered with a close instead.
       let rest? ← drainRequestBodyPinned cursor
-      let (overflowed, trailerLimited) ← pinnedLiftIO pc cursor.stateFlags
+      let (overflowed, trailerLimited, bodyFailure?) ← pinnedLiftIO pc cursor.stateFlags
       if overflowed then
         -- The body crossed its configured byte cap. The handler's response must not be written, and
         -- the connection ends here.
+        completeServerLifecycle? telemetry? (.failure .bodyTooLarge)
         pure none
       else if trailerLimited then
         -- The chunked trailer section crossed the configured field cap. No trailer field is exposed,
         -- the handler's response is suppressed, and the connection ends here without a numeric
         -- status.
+        completeServerLifecycle? telemetry? (.failure .refused)
         pure none
       else
         match rest? with
         | some rest => do
             let reusable ←
-              writeResponsePinned io pool head.method (some requestScan) response
+              writeResponsePinned io pool head.method (some requestScan) response telemetry?
             if reusable then pure (some rest) else pure none
         | none => do
-            let _ ← writeResponsePinned io pool head.method none response
+            let _ ← writeResponsePinned io pool head.method none response telemetry?
+              (bodyFailure?.getD (.failure .parse))
             pure none
 
 /-! ## Streaming response plans
@@ -2348,6 +2449,8 @@ private structure StreamingDriverRuntime where
   readSlotRef : IO.Ref (Option StreamingReadSlot)
   /-- The retained submitted stream-job wait, cleared when the job arm wins or teardown drains it. -/
   jobSlotRef : IO.Ref (Option StreamingJobSlot)
+  /-- The per-request lifecycle state when telemetry is active; `none` is inert. -/
+  telemetry? : Option ServerLifecycleState := none
 
 /-- Close the sink in owner-lane state and resolve any pending `waitClosed` completion with
 `.closed`. Idempotent: a later close finds no pending waiter and leaves the closed observation. -/
@@ -2461,6 +2564,7 @@ private def performSinkOp (pc : LeanIn.Runtime.PinnedConn) (rt : StreamingDriver
                 (LeanIn.Runtime.PinnedConn.send pc bytes)
               match result with
               | .sent =>
+                  recordResponseBytes rt.telemetry? bytes.size
                   completeSinkOp completion .ok
                   settleSinkJob rt.job
                   pure (.continue (written + bytes.size))
@@ -2480,6 +2584,7 @@ private def performSinkOp (pc : LeanIn.Runtime.PinnedConn) (rt : StreamingDriver
                 #[chunkSizeLine bytes.size, bytes, chunkDataEnd])
             match result with
             | .sent =>
+                recordResponseBytes rt.telemetry? bytes.size
                 completeSinkOp completion .ok
                 settleSinkJob rt.job
                 pure (.continue (written + bytes.size))
@@ -2498,6 +2603,7 @@ private def performSinkOp (pc : LeanIn.Runtime.PinnedConn) (rt : StreamingDriver
               (LeanIn.Runtime.PinnedConn.send pc bytes)
             match result with
             | .sent =>
+                recordResponseBytes rt.telemetry? bytes.size
                 completeSinkOp completion .ok
                 settleSinkJob rt.job
                 pure (.continue (written + bytes.size))
@@ -2940,16 +3046,22 @@ the producer. -/
 private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
     (requestLimits : RequestLimits) (head : Http.H1.RequestHead)
     (requestScan : RequestHeadScan) (cursor : RequestCursor)
-    (streamHead : Http.Server.StreamingResponseHead) (plan : PinnedResponsePlan) :
+    (streamHead : Http.Server.StreamingResponseHead) (plan : PinnedResponsePlan)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
-  let (rest?, suppress) ←
+  let (rest?, overflowed, trailerLimited) ←
     match cursor with
-    | .empty rest => pure (some rest, false)
+    | .empty rest => pure (some rest, false, false)
     | .live bodyCursor =>
         let rest? ← drainRequestBodyPinned bodyCursor
-        let (overflowed, trailerLimited) ← pinnedLiftIO pc bodyCursor.stateFlags
-        pure (rest?, overflowed || trailerLimited)
-  if suppress then pure none
+        let (overflowed, trailerLimited, _failure?) ← pinnedLiftIO pc bodyCursor.stateFlags
+        pure (rest?, overflowed, trailerLimited)
+  if overflowed then
+    completeServerLifecycle? telemetry? (.failure .bodyTooLarge)
+    pure none
+  else if trailerLimited then
+    completeServerLifecycle? telemetry? (.failure .refused)
+    pure none
   else
     let reuseRequest? := if rest?.isSome then some requestScan else none
     let prepared ←
@@ -2961,6 +3073,7 @@ private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
     let headOnly := head.method == .head || streamHead.status.isNoBody
       || statusForbidsContent streamHead.status
     if headOnly then
+      completeServerLifecycle? telemetry? (.response streamHead.status)
       if prepared.keepAlive then pure rest? else pure none
     else do
       -- Bind the fired owner-lane context once while the route is live, so teardown can cancel
@@ -3006,14 +3119,17 @@ private def finishStreamingPinned (pc : LeanIn.Runtime.PinnedConn)
           let rt : StreamingDriverRuntime :=
             { job := job, closed := closed, pendingWait := pendingWait
               registration := registration, doneJoin := doneJoin, childRef := childRef
-              ownerPc := ownerPc, readSlotRef := readSlotRef, jobSlotRef := jobSlotRef }
+              ownerPc := ownerPc, readSlotRef := readSlotRef, jobSlotRef := jobSlotRef
+              telemetry? := telemetry? }
           let retained := rest?.getD ByteArray.empty
           let driver : LeanIn.Runtime.Pinned (Option ByteArray) := do
             let child ← LeanIn.Runtime.Pinned.spawn
               (streamingProducerChild pc plan sink doneJoin)
             LeanIn.Runtime.Pinned.liftIO (childRef.set (some child))
             streamingDriverLoop pc rt prepared plan.trailers retained requestLimits 0
-          LeanIn.Runtime.Pinned.finally driver (teardownStreamingDriver pc rt)
+          let result? ← LeanIn.Runtime.Pinned.finally driver (teardownStreamingDriver pc rt)
+          completeServerLifecycle? telemetry? (.response streamHead.status)
+          pure result?
 
 /-- Finish one response plan: a finite plan delegates to the existing response writer unchanged,
 while a streaming plan commits the head and drives its producer through the owner-lane sink. -/
@@ -3021,14 +3137,15 @@ private def finishPlanPinned (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls) (requestLimits : RequestLimits)
     (head : Http.H1.RequestHead) (requestScan : RequestHeadScan) (afterHead : ByteArray)
-    (cursor : RequestCursor) (plan : ResponsePlan) :
+    (cursor : RequestCursor) (plan : ResponsePlan)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned (Option ByteArray) :=
   match plan with
   | .finite response =>
       finishResponsePinned (ConnectionIo.raw pc) pool clock controls head requestScan afterHead
-        cursor response
+        cursor response telemetry?
   | .streaming streamHead streamPlan =>
-      finishStreamingPinned pc requestLimits head requestScan cursor streamHead streamPlan
+      finishStreamingPinned pc requestLimits head requestScan cursor streamHead streamPlan telemetry?
 
 /-- Write a handover's response head through the connection's byte seam, and nothing else. A raw
 connection keeps the existing `PinnedConn.send` call; a TLS connection writes the committed head
@@ -3050,12 +3167,16 @@ private def handOverPinned {cap : Nat} (io : ConnectionIo)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (onRefusal : HandoverRefusal → IO Unit)
     (framing : Http.Wire.RequestFraming)
-    (afterHead : ByteArray) (handover : PinnedHandover (UpgradeChannel cap)) :
+    (afterHead : ByteArray) (handover : PinnedHandover (UpgradeChannel cap))
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned Unit := do
   match handoverRefusal? framing handover.response with
-  | some refusal => pinnedBlocking (ConnectionIo.owner io) pool (onRefusal refusal)
+  | some refusal => do
+      completeServerLifecycle? telemetry? (.failure .refused)
+      pinnedBlocking (ConnectionIo.owner io) pool (onRefusal refusal)
   | none => do
       writeHandoverHeadIo io handover.response
+      completeServerLifecycle? telemetry? (.response { code := 101 })
       handover.continuation afterHead (UpgradeChannel.ofIo io clock controls)
 
 /-- Finish one result of a pinned upgrade handler: an ordinary response follows the ordinary
@@ -3067,18 +3188,20 @@ private def finishUpgradePinned {cap : Nat} (io : ConnectionIo)
     (onRefusal : HandoverRefusal → IO Unit)
     (head : Http.H1.RequestHead) (requestScan : RequestHeadScan)
     (afterHead : ByteArray) (cursor : RequestCursor)
-    (result : PinnedHandlerResult (UpgradeChannel cap)) :
+    (result : PinnedHandlerResult (UpgradeChannel cap))
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned (Option ByteArray) :=
   match result with
   | .response response =>
       finishResponsePinned io pool clock controls head requestScan afterHead
-        cursor response
+        cursor response telemetry?
   | .handover handover =>
       match requestScan.framing with
-      | .error error =>
+      | .error error => do
+          completeServerLifecycle? telemetry? (.failure .parse)
           throw (.userError s!"request body framing refused: {reprStr error}")
       | .ok framing => do
-          handOverPinned io pool clock controls onRefusal framing afterHead handover
+          handOverPinned io pool clock controls onRefusal framing afterHead handover telemetry?
           pure none
 
 /-- How a connection body treats the request head and its failures. An ordinary pinned route
@@ -3107,9 +3230,11 @@ private inductive HeadPhaseOutcome where
   /-- The head phase ended the connection: a clean end, a limit or framing refusal, or an
   answered malformed head. -/
   | done
-  /-- A parsed head, its framing scan, the bytes after it, and the live or empty body cursor. -/
+  /-- A parsed head, its framing scan, the bytes after it, the live or empty body cursor, and
+  the per-request telemetry lifecycle state when telemetry is active. -/
   | dispatch (head : Http.H1.RequestHead) (requestScan : RequestHeadScan)
       (afterHead : ByteArray) (cursor : RequestCursor)
+      (lifecycle? : Option ServerLifecycleState := none)
 
 /-- Run one connection's head phase: read one request head, write any head-based refusal, and
 build the body cursor. A malformed head is answered with the fixed 400 under the policy's
@@ -3118,59 +3243,112 @@ private def handleConnectionHeadPinned
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits)
-    (io : ConnectionIo) (pending : ByteArray) (policy : SinkHeadPolicy) :
+    (io : ConnectionIo) (pending : ByteArray) (policy : SinkHeadPolicy)
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Runtime.Pinned HeadPhaseOutcome := do
   let pc := ConnectionIo.owner io
-  match ← readHeadPinned io clock controls requestLimits pending with
-  | .endOfConnection => pure .done
-  | .limit => do
-      let _ ← writeResponsePinned io pool .get none headLimitRefusal
-      pure .done
-  | .malformed error =>
-      if policy.answerMalformed then do
-        let _ ← writeResponsePinned io pool .get none malformedHeadRefusal
+  let headRead : Except IO.Error HeadRead ←
+    match telemetry? with
+    | none => pure (.ok (← readHeadPinned io clock controls requestLimits pending))
+    | some runtime =>
+        try
+          pure (.ok (← readHeadPinned io clock controls requestLimits pending))
+        catch error =>
+          let state ← pinnedLiftIO pc
+            (runtime.startRequest fun id =>
+              { requestId := id, parseRefusal := true })
+          pinnedLiftIO pc (state.complete (serverHeadReadOutcome error))
+          pure (.error error)
+  match headRead with
+  | .error error => throw error
+  | .ok headRead =>
+    match headRead with
+    | .endOfConnection => pure .done
+    | .limit => do
+        let lifecycle? ←
+          match telemetry? with
+          | none => pure none
+          | some runtime =>
+              some <$> pinnedLiftIO pc
+                (runtime.startRequest fun id =>
+                  { requestId := id, parseRefusal := true })
+        completeAfterRefusalWrite lifecycle? (.response { code := 431 }) do
+          let _ ← writeResponsePinned io pool .get none headLimitRefusal
+          pure ()
         pure .done
-      else
-        throw (.userError s!"malformed request head: {reprStr error}")
-  | .ok head afterHead => do
-      let requestScan := requestHeadScan head
-      match requestScan.refusal? with
-      | some status => do
-          let _ ← writeResponsePinned io pool head.method none
-            (refusalResponse head status)
+    | .malformed error =>
+        let lifecycle? ←
+          match telemetry? with
+          | none => pure none
+          | some runtime =>
+              some <$> pinnedLiftIO pc
+                (runtime.startRequest fun id =>
+                  { requestId := id, parseRefusal := true })
+        if policy.answerMalformed then do
+          completeAfterRefusalWrite lifecycle? (.response { code := 400 }) do
+            let _ ← writeResponsePinned io pool .get none malformedHeadRefusal
+            pure ()
           pure .done
-      | none => do
-          if requestScan.fixedBodyOverLimit requestLimits then do
-            -- A declared fixed length beyond the body cap is refused with 413 and a close
-            -- before the body is read and before the handler runs.
-            let _ ← writeResponsePinned io pool head.method none
-              (refusalResponse head { code := 413 })
-            pure .done
-          else do
-            let expecting : Bool := !requestScan.bodyless && expectsContinueHead head
-            if expecting && (policy.autoContinue? == some false) then do
-              -- A refusing policy answers the expecting bodyful request with the final 417
-              -- before any body read, cursor allocation, or handler dispatch.
+        else do
+          completeServerLifecycle? lifecycle? (.failure .parse)
+          throw (.userError s!"malformed request head: {reprStr error}")
+    | .ok head afterHead => do
+        let lifecycle? ←
+          match telemetry? with
+          | none => pure none
+          | some runtime =>
+              some <$> pinnedLiftIO pc
+                (runtime.startRequest fun id =>
+                  { requestId := id
+                    parseRefusal := false
+                    method := some head.method
+                    routeTemplate := runtime.config.routeTemplate head
+                    headers := serverStartHeaders head })
+        let requestScan := requestHeadScan head
+        match requestScan.refusal? with
+        | some status => do
+            completeAfterRefusalWrite lifecycle? (.response status) do
               let _ ← writeResponsePinned io pool head.method none
-                (refusalResponse head { code := 417 })
+                (refusalResponse head status)
+              pure ()
+            pure .done
+        | none => do
+            if requestScan.fixedBodyOverLimit requestLimits then do
+              -- A declared fixed length beyond the body cap is refused with 413 and a close
+              -- before the body is read and before the handler runs.
+              completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
+                let _ ← writeResponsePinned io pool head.method none
+                  (refusalResponse head { code := 413 })
+                pure ()
               pure .done
             else do
-              if expecting && (policy.autoContinue? == some true) then
-                connectionSend io HttpServerLeanin.H1.continueBytes
-              let cursor ←
-                if requestScan.bodyless then
-                  pure (RequestCursor.empty afterHead)
-                else do
-                  let decoder ←
-                    match requestScan.decoder? with
-                    | .ok state => pure state
-                    | .error error =>
-                        throw (.userError s!"request body framing refused: {reprStr error}")
-                  let live ← pinnedLiftIO pc
-                    (PinnedBodyCursor.new io clock controls requestLimits.wire
-                      requestLimits.maxBodyBytes decoder afterHead)
-                  pure (RequestCursor.live live)
-              pure (.dispatch head requestScan afterHead cursor)
+              let expecting : Bool := !requestScan.bodyless && expectsContinueHead head
+              if expecting && (policy.autoContinue? == some false) then do
+                -- A refusing policy answers the expecting bodyful request with the final 417
+                -- before any body read, cursor allocation, or handler dispatch.
+                completeAfterRefusalWrite lifecycle? (.response { code := 417 }) do
+                  let _ ← writeResponsePinned io pool head.method none
+                    (refusalResponse head { code := 417 })
+                  pure ()
+                pure .done
+              else do
+                if expecting && (policy.autoContinue? == some true) then
+                  connectionSend io HttpServerLeanin.H1.continueBytes
+                let cursor ←
+                  if requestScan.bodyless then
+                    pure (RequestCursor.empty afterHead)
+                  else do
+                    let decoder ←
+                      match requestScan.decoder? with
+                      | .ok state => pure state
+                      | .error error =>
+                          completeServerLifecycle? lifecycle? (.failure .parse)
+                          throw (.userError s!"request body framing refused: {reprStr error}")
+                    let live ← pinnedLiftIO pc
+                      (PinnedBodyCursor.new io clock controls requestLimits.wire
+                        requestLimits.maxBodyBytes decoder afterHead lifecycle?)
+                    pure (RequestCursor.live live)
+                pure (.dispatch head requestScan afterHead cursor lifecycle?)
 
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
 `handle` a request cursor on the connection's owner lane, and let `finish` write the result. A
@@ -3187,16 +3365,17 @@ private partial def handleConnectionPinned {Result : Type}
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (handle : Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned Result)
     (finish : Http.H1.RequestHead → RequestHeadScan → ByteArray → RequestCursor → Result →
-      LeanIn.Runtime.Pinned (Option ByteArray))
+      Option ServerLifecycleState → LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
     (io : ConnectionIo) (pending : ByteArray)
-    (policy : SinkHeadPolicy := {}) :
+    (policy : SinkHeadPolicy := {})
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Runtime.Pinned Unit := do
   let pc := ConnectionIo.owner io
   let phase ←
     if policy.containFailures then
       try
-        handleConnectionHeadPinned pool clock controls requestLimits io pending policy
+        handleConnectionHeadPinned pool clock controls requestLimits io pending policy telemetry?
       catch error => do
         match policy.onContainedFailure with
         | some notify => do
@@ -3205,22 +3384,31 @@ private partial def handleConnectionPinned {Result : Type}
         | none => pure ()
         pure .done
     else
-      handleConnectionHeadPinned pool clock controls requestLimits io pending policy
+      handleConnectionHeadPinned pool clock controls requestLimits io pending policy telemetry?
   match phase with
   | .done => pure ()
-  | .dispatch head requestScan afterHead cursor => do
+  | .dispatch head requestScan afterHead cursor lifecycle? => do
       let dispatch : LeanIn.Runtime.Pinned (Option ByteArray) := do
-        let result ←
+        let request : LeanIn.Runtime.Pinned (Option ByteArray) := do
+          let result ←
+            try
+              handle head cursor
+            catch error => do
+              cursor.release pc
+              completeServerLifecycle? lifecycle? (.failure .handler)
+              throw error
           try
-            handle head cursor
+            finish head requestScan afterHead cursor result lifecycle?
           catch error => do
             cursor.release pc
+            completeServerLifecycle? lifecycle? (serverErrorOutcome error)
             throw error
-        try
-          finish head requestScan afterHead cursor result
-        catch error => do
-          cursor.release pc
-          throw error
+        match lifecycle? with
+        | some state =>
+            match state.local? with
+            | some localCtx => LeanIn.Runtime.Pinned.withLocal localCtx request
+            | none => request
+        | none => request
       let finished ←
         if policy.containFailures then
           try
@@ -3237,6 +3425,7 @@ private partial def handleConnectionPinned {Result : Type}
       match finished with
       | some rest =>
           handleConnectionPinned pool clock controls handle finish requestLimits io rest policy
+            telemetry?
       | none => pure ()
 
 /-- Run a pinned route on LeanIn's group-carrier entrypoint with the route's per-call read
@@ -3309,14 +3498,19 @@ def serveH1CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : ReadControls := {}) :
-    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+    (readControls : ReadControls := {})
+    (telemetry? : Option ServerTelemetry := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
       handleConnectionPinned pool clock recvControls
         (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
-        (finishResponsePinned (ConnectionIo.raw pc) pool clock recvControls) requestLimits
-        (ConnectionIo.raw pc) ByteArray.empty)
+        (fun head requestScan afterHead cursor response lifecycle? =>
+          finishResponsePinned (ConnectionIo.raw pc) pool clock recvControls head requestScan
+            afterHead cursor response lifecycle?)
+        requestLimits
+        (ConnectionIo.raw pc) ByteArray.empty {} runtime?)
 
 /-- Map one byte-seam failure to the typed `ServerTlsFailure` reported through a TLS route's
 `onTlsFailure` callback. -/
@@ -3335,12 +3529,12 @@ private def runTlsH1Selected {Result : Type}
     (requestLimits : RequestLimits)
     (handle : Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned Result)
     (finish : Http.H1.RequestHead → RequestHeadScan → ByteArray → RequestCursor → Result →
-      LeanIn.Runtime.Pinned (Option ByteArray))
-    (io : ConnectionIo) :
+      Option ServerLifecycleState → LeanIn.Runtime.Pinned (Option ByteArray))
+    (io : ConnectionIo) (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Runtime.Pinned (Option ServerTlsFailure) := do
   try
     let _ ← handleConnectionPinned pool clock recvControls handle finish
-      requestLimits io ByteArray.empty
+      requestLimits io ByteArray.empty {} telemetry?
     match ← ConnectionIo.shutdown io with
     | .ok () => ConnectionIo.takeFailure? io
     | .error failure =>
@@ -3360,13 +3554,16 @@ private def serveTlsH1Selected {Context : Type}
     (recvControls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits)
     (handlerContext : Context) (handler : PinnedStreamingHandler Context)
-    (io : ConnectionIo) :
+    (io : ConnectionIo) (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Runtime.Pinned (Option ServerTlsFailure) :=
   runTlsH1Selected pool clock recvControls requestLimits
     (fun head cursor =>
       handler handlerContext
         { head := head, body := { next := cursor.next } })
-    (finishResponsePinned io pool clock recvControls) io
+    (fun head requestScan afterHead cursor response lifecycle? =>
+      finishResponsePinned io pool clock recvControls head requestScan afterHead cursor response
+        lifecycle?)
+    io telemetry?
 
 /-- Serve one accepted TLS connection's H1-or-upgrade exchange on the accepted connection's owner
 lane: create the per-connection `Tls.Server.Session` through the byte seam, run the handshake under
@@ -3423,9 +3620,11 @@ private def serveTlsH1Connection {Context : Type}
     (tlsContext : ServerTlsContext)
     (onTlsFailure : ServerTlsFailure → IO Unit)
     (handlerContext : Context) (handler : PinnedStreamingHandler Context)
-    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
+    (pc : LeanIn.Runtime.PinnedConn) (telemetry? : Option ServerTelemetryRuntime := none) :
+    LeanIn.Runtime.Pinned Unit :=
   serveTlsH1ConnectionWith pool clock recvControls tlsContext onTlsFailure pc
-    (fun io => serveTlsH1Selected pool clock recvControls requestLimits handlerContext handler io)
+    (fun io => serveTlsH1Selected pool clock recvControls requestLimits handlerContext handler io
+      telemetry?)
 
 namespace TlsInternal
 
@@ -3440,13 +3639,16 @@ def serveTlsH1UpgradeSelected {cap : Nat} {Context : Type}
     (handlerContext : Context)
     (handler : PinnedStreamingUpgradeHandler Context (UpgradeChannel cap))
     (onRefusal : HandoverRefusal → IO Unit)
-    (io : ConnectionIo) :
+    (io : ConnectionIo) (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Runtime.Pinned (Option ServerTlsFailure) :=
   runTlsH1Selected pool clock recvControls requestLimits
     (fun head cursor =>
       handler handlerContext
         { head := head, body := { next := cursor.next } })
-    (finishUpgradePinned io pool clock recvControls onRefusal) io
+    (fun head requestScan afterHead cursor result lifecycle? =>
+      finishUpgradePinned io pool clock recvControls onRefusal head requestScan afterHead cursor
+        result lifecycle?)
+    io telemetry?
 
 end TlsInternal
 
@@ -3462,10 +3664,11 @@ private def serveTlsH1UpgradeConnection {cap : Nat} {Context : Type}
     (handlerContext : Context)
     (handler : PinnedStreamingUpgradeHandler Context (UpgradeChannel cap))
     (onRefusal : HandoverRefusal → IO Unit)
-    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
+    (pc : LeanIn.Runtime.PinnedConn) (telemetry? : Option ServerTelemetryRuntime := none) :
+    LeanIn.Runtime.Pinned Unit :=
   serveTlsH1ConnectionWith pool clock recvControls tlsContext onTlsFailure pc
     (fun io => TlsInternal.serveTlsH1UpgradeSelected pool clock recvControls requestLimits
-      handlerContext handler onRefusal io)
+      handlerContext handler onRefusal io telemetry?)
 
 /-- Serve HTTP/1 over server-side TLS on LeanIn's pinned group-carrier route. `tlsContext` is the
 validated shared server context; before any bind the route refuses a released context and a
@@ -3490,7 +3693,8 @@ def serveTlsH1CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : ReadControls := {}) :
+    (readControls : ReadControls := {})
+    (telemetry? : Option ServerTelemetry := none) :
     IO (Except Tls.Server.Error (LeanIn.Runtime.Carriers cap × Except IO.Error Unit)) := do
   if ← ServerTlsContext.isReleased tlsContext then
     pure (.error (.refused .setup none))
@@ -3501,11 +3705,12 @@ def serveTlsH1CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
     if !compatible then
       pure (.error (.refused .setup none))
     else do
+      let runtime? ← ServerTelemetryRuntime.new telemetry?
       let result ← servePinnedWithControls executor p address count? forceHandoff announce
         readControls
         (fun pool clock recvControls pc =>
           serveTlsH1Connection pool clock recvControls requestLimits tlsContext onTlsFailure
-            handlerContext handler pc)
+            handlerContext handler pc runtime?)
       pure (.ok result)
 
 /-- Serve HTTP/1 with upgrade handover over server-side TLS on LeanIn's pinned group-carrier route.
@@ -3534,7 +3739,8 @@ def serveTlsH1CarrierGroupPinnedStreamingUpgrade {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : ReadControls := {}) :
+    (readControls : ReadControls := {})
+    (telemetry? : Option ServerTelemetry := none) :
     IO (Except Tls.Server.Error (LeanIn.Runtime.Carriers cap × Except IO.Error Unit)) := do
   if ← ServerTlsContext.isReleased tlsContext then
     pure (.error (.refused .setup none))
@@ -3545,11 +3751,12 @@ def serveTlsH1CarrierGroupPinnedStreamingUpgrade {cap : Nat} {Context : Type}
     if !compatible then
       pure (.error (.refused .setup none))
     else do
+      let runtime? ← ServerTelemetryRuntime.new telemetry?
       let result ← servePinnedWithControls executor p address count? forceHandoff announce
         readControls
         (fun pool clock recvControls pc =>
           serveTlsH1UpgradeConnection pool clock recvControls requestLimits tlsContext
-            onTlsFailure handlerContext handler onRefusal pc)
+            onTlsFailure handlerContext handler onRefusal pc runtime?)
       pure (.ok result)
 
 /-- Deprecated alias of `serveH1CarrierGroupPinnedStreaming`. -/
@@ -3616,18 +3823,24 @@ def serveH1CarrierGroupPinnedStreamingSink {cap : Nat} {Context : Type}
       fun _ _ => pure ())
     (readControls : ReadControls := {})
     (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
-    (autoContinue : Bool := true) :
-    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetry := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
       handleConnectionPinned pool clock recvControls
         (fun head cursor => handler handlerContext
           { head := head, body := { next := cursor.nextStreaming } })
-        (finishPlanPinned pc pool clock recvControls requestLimits) requestLimits
+        (fun head requestScan afterHead cursor plan lifecycle? =>
+          finishPlanPinned pc pool clock recvControls requestLimits head requestScan afterHead
+            cursor plan lifecycle?)
+        requestLimits
         (ConnectionIo.raw pc) ByteArray.empty
         { answerMalformed := true, containFailures := true
           onContainedFailure := some onBodyFailure
-          autoContinue? := some autoContinue })
+          autoContinue? := some autoContinue }
+        runtime?)
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
 written exactly as `serveH1CarrierGroupPinnedStreaming` writes it: an exact attested eager fixed
@@ -3655,14 +3868,19 @@ def serveH1CarrierGroupPinnedStreamingUpgrade {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : ReadControls := {}) :
-    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+    (readControls : ReadControls := {})
+    (telemetry? : Option ServerTelemetry := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
       handleConnectionPinned pool clock recvControls
         (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
-        (finishUpgradePinned (ConnectionIo.raw pc) pool clock recvControls onRefusal) requestLimits
-        (ConnectionIo.raw pc) ByteArray.empty)
+        (fun head requestScan afterHead cursor result lifecycle? =>
+          finishUpgradePinned (ConnectionIo.raw pc) pool clock recvControls onRefusal head
+            requestScan afterHead cursor result lifecycle?)
+        requestLimits
+        (ConnectionIo.raw pc) ByteArray.empty {} runtime?)
 
 /-- Deprecated alias of `serveH1CarrierGroupPinnedStreamingUpgrade`. -/
 @[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade" (since := "2026-12-20")]
@@ -5383,7 +5601,10 @@ private def serveSinglePinnedStreamingConnection {Context : Type}
   try
     handleConnectionPinned pool clock controls
       (fun head cursor => handler context { head := head, body := { next := cursor.next } })
-      (finishResponsePinned (ConnectionIo.raw pc) pool clock controls) requestLimits
+      (fun head requestScan afterHead cursor response _lifecycle? =>
+        finishResponsePinned (ConnectionIo.raw pc) pool clock controls head requestScan afterHead
+          cursor response)
+      requestLimits
       (ConnectionIo.raw pc) ByteArray.empty
   catch error =>
     pinnedCallback pc (onBodyFailure error)
@@ -5542,7 +5763,9 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
     handleConnectionPinned pool clock controls
       (fun head cursor => handler context
         { head := head, body := { next := cursor.nextStreaming } })
-      (finishPlanPinned pc pool clock controls requestLimits) requestLimits
+      (fun head requestScan afterHead cursor plan _lifecycle? =>
+        finishPlanPinned pc pool clock controls requestLimits head requestScan afterHead cursor plan)
+      requestLimits
       (ConnectionIo.raw pc) ByteArray.empty
       { answerMalformed := true, autoContinue? := some autoContinue }
   catch error =>

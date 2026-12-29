@@ -373,6 +373,38 @@ private def placeholderLevels (count : Nat) : List Level :=
 private def instantiateType (info : ConstantInfo) (levels : List Level) : Expr :=
   info.type.instantiateLevelParams info.levelParams levels
 
+/-- Whether the expression is `Option HttpServerLeanin.ServerTelemetry`. -/
+private def isOptionServerTelemetry (e : Expr) : Bool :=
+  match e.consumeMData with
+  | .app fn arg =>
+      (match fn.consumeMData with
+        | .const n _ => n == ``Option
+        | _ => false) &&
+      (match arg.consumeMData with
+        | .const n _ => n == `HttpServerLeanin.ServerTelemetry
+        | _ => false)
+  | _ => false
+
+/-- If a binder is the trailing optional `telemetry? : Option ServerTelemetry := none`
+parameter, return its default value. -/
+private def telemetryBinderDefault? (name : Name) (dom : Expr) : Option Expr :=
+  if name.toString == "telemetry?" &&
+      (dom.getAppFn.constName?.map Name.toString) == some "optParam" then
+    match dom.getAppArgs with
+    | #[inner, dflt] => if isOptionServerTelemetry inner then some dflt else none
+    | _ => none
+  else none
+
+/-- The default argument of a route telescope's trailing optional telemetry parameter, if the
+telescope has one. -/
+private partial def trailingTelemetryDefault? (type : Expr) : Option Expr :=
+  match type.consumeMData with
+  | .forallE name dom body _bi =>
+      match body.consumeMData with
+      | .forallE .. => trailingTelemetryDefault? body
+      | _ => telemetryBinderDefault? name dom
+  | _ => none
+
 /-- Split a binder type that carries a default (`optParam α default`) into its inner type and
 the default value. -/
 private def optParamSplit (type : Expr) : Expr × Option Expr :=
@@ -404,10 +436,26 @@ private partial def compareTelescopes (typeA typeB : Expr) :
         return .error s!"binder type mismatch at {nameA}"
       withLocalDeclD nameA domA' fun fvar => do
         compareTelescopes (bodyA.instantiate1 fvar) (bodyB.instantiate1 fvar)
-  | .forallE .., _ =>
-      return .error "telescope length mismatch: left type has an extra binder"
-  | _, .forallE .. =>
-      return .error "telescope length mismatch: right type has an extra binder"
+  | .forallE nameA domA bodyA infoA, other =>
+      match telemetryBinderDefault? nameA domA with
+      | some _ =>
+          if infoA != .default then
+            return .error s!"binder info mismatch at {nameA}"
+          else
+            let (innerA, _) := optParamSplit domA
+            withLocalDeclD nameA innerA fun fvar =>
+              compareTelescopes (bodyA.instantiate1 fvar) other
+      | none => return .error "telescope length mismatch: left type has an extra binder"
+  | other, .forallE nameB domB bodyB infoB =>
+      match telemetryBinderDefault? nameB domB with
+      | some _ =>
+          if infoB != .default then
+            return .error s!"binder info mismatch at {nameB}"
+          else
+            let (innerB, _) := optParamSplit domB
+            withLocalDeclD nameB innerB fun fvar =>
+              compareTelescopes other (bodyB.instantiate1 fvar)
+      | none => return .error "telescope length mismatch: right type has an extra binder"
   | _, _ =>
       if ← withTransparency .all (isDefEq typeA typeB) then
         return .ok ()
@@ -488,7 +536,8 @@ private def checkReadControlFields (env : Environment) : Except String Unit :=
 /-! ## Full alias definitional equivalence -/
 
 private partial def compareAliasTelescopes (canonical old : Name) (levels : List Level)
-    (typeA typeB : Expr) (fvarsRev : List Expr) (typeAlias : Bool) :
+    (typeA typeB : Expr) (fvarsRev : List Expr) (typeAlias : Bool)
+    (canonicalExtra : List Expr := []) :
     MetaM (Except String Unit) := do
   let typeA := typeA.consumeMData
   let typeB := typeB.consumeMData
@@ -514,15 +563,32 @@ private partial def compareAliasTelescopes (canonical old : Name) (levels : List
       withLocalDecl nameA infoA domA fun fvar =>
         compareAliasTelescopes canonical old levels
           (bodyA.instantiate1 fvar) (bodyB.instantiate1 fvar) (fvar :: fvarsRev) typeAlias
-  | .forallE .., _ =>
-      return .error "alias telescope length mismatch: left type has an extra binder"
-  | _, .forallE .. =>
-      return .error "alias telescope length mismatch: right type has an extra binder"
+          canonicalExtra
+  | .forallE nameA domA bodyA infoA, other =>
+      match telemetryBinderDefault? nameA domA with
+      | some _ =>
+          if infoA != .default then
+            return .error s!"alias binder info mismatch at {nameA}: {repr infoA}"
+          else
+            withLocalDecl nameA infoA domA fun fvar =>
+              compareAliasTelescopes canonical old levels
+                (bodyA.instantiate1 fvar) other fvarsRev typeAlias canonicalExtra
+      | none => return .error "alias telescope length mismatch: left type has an extra binder"
+  | other, .forallE nameB domB bodyB infoB =>
+      match telemetryBinderDefault? nameB domB with
+      | some _ =>
+          if infoB != .default then
+            return .error s!"alias binder info mismatch at {nameB}: {repr infoB}"
+          else
+            withLocalDecl nameB infoB domB fun fvar =>
+              compareAliasTelescopes canonical old levels
+                other (bodyB.instantiate1 fvar) fvarsRev typeAlias canonicalExtra
+      | none => return .error "alias telescope length mismatch: right type has an extra binder"
   | _, _ =>
       if !(← withTransparency .all (isDefEq typeA typeB)) then
         return .error "alias result type mismatch"
       let fvars := fvarsRev.reverse.toArray
-      let appliedCanonical := mkAppN (mkConst canonical levels) fvars
+      let appliedCanonical := mkAppN (mkConst canonical levels) (fvars ++ canonicalExtra.toArray)
       let appliedOld := mkAppN (mkConst old levels) fvars
       if !(← withTransparency .all (isDefEq appliedCanonical appliedOld)) then
         return .error s!"alias applied expression mismatch: {canonical} vs {old}"
@@ -542,8 +608,10 @@ private def compareAliasDefinitional (env : Environment) (canonical old : Name)
         let levels := placeholderLevels infoCanonical.levelParams.length
         let typeCanonical := instantiateType infoCanonical levels
         let typeOld := instantiateType infoOld levels
+        let canonicalExtra :=
+          (trailingTelemetryDefault? typeCanonical).toList
         runMetaM env (compareAliasTelescopes canonical old levels typeCanonical typeOld []
-          typeAlias)
+          typeAlias canonicalExtra)
   | none, _ => pure (.error s!"constant {canonical} missing")
   | _, none => pure (.error s!"constant {old} missing")
 
@@ -937,7 +1005,206 @@ private def publicShapeDescriptors : List ShapeDesc := [
   { name := "HttpServerLeanin.Dispatch.Mailbox.closeChannels", kind := "def", levels := 0, numParams := 0, numIndices := 0, telescope := { binders := [{ name := "Job", info := "implicit", typeExpr := "(sort (succ 0))", default? := none }, { name := "m", info := "default", typeExpr := "(app c:HttpServerLeanin.Dispatch.Mailbox #0)", default? := none }], result := "(app c:IO c:Unit)" }, ctors := [], projections := [], value? := none },
   { name := "HttpServerLeanin.UpgradeChannel.recv", kind := "def", levels := 0, numParams := 0, numIndices := 0, telescope := { binders := [{ name := "cap", info := "implicit", typeExpr := "c:Nat", default? := none }, { name := "channel", info := "default", typeExpr := "(app c:HttpServerLeanin.UpgradeChannel #0)", default? := none }, { name := "size", info := "default", typeExpr := "c:UInt64", default? := some "(app (c:OfNat.ofNat @[0]) c:UInt64 (nat 65536) (app c:UInt64.instOfNat (nat 65536)))" }], result := "(app c:LeanIn.Runtime.Pinned (app (c:Option @[0]) c:ByteArray))" }, ctors := [], projections := [], value? := none },
   { name := "HttpServerLeanin.UpgradeChannel.recvWith?", kind := "def", levels := 0, numParams := 0, numIndices := 0, telescope := { binders := [{ name := "cap", info := "implicit", typeExpr := "c:Nat", default? := none }, { name := "channel", info := "default", typeExpr := "(app c:HttpServerLeanin.UpgradeChannel #0)", default? := none }, { name := "controls", info := "default", typeExpr := "c:LeanIn.Runtime.PinnedRecvControls", default? := some "(app c:LeanIn.Runtime.PinnedRecvControls.mk (app (c:OfNat.ofNat @[0]) c:UInt64 (nat 65536) (app c:UInt64.instOfNat (nat 65536))) (app (c:Option.none @[0]) c:Std.Time.Millisecond.Offset) (app (c:Option.none @[0]) (app c:LeanIn.Task.Task c:Unit)))" }], result := "(app c:LeanIn.Runtime.Pinned (app (c:Except @[0,0]) c:LeanIn.Net.Error (app (c:Option @[0]) (app (c:Option @[0]) c:ByteArray))))" }, ctors := [], projections := [], value? := none },
-  { name := "HttpServerLeanin.UpgradeChannel.send", kind := "def", levels := 0, numParams := 0, numIndices := 0, telescope := { binders := [{ name := "cap", info := "implicit", typeExpr := "c:Nat", default? := none }, { name := "channel", info := "default", typeExpr := "(app c:HttpServerLeanin.UpgradeChannel #0)", default? := none }, { name := "bytes", info := "default", typeExpr := "c:ByteArray", default? := none }], result := "(app c:LeanIn.Runtime.Pinned c:Unit)" }, ctors := [], projections := [], value? := none }
+  { name := "HttpServerLeanin.UpgradeChannel.send", kind := "def", levels := 0, numParams := 0, numIndices := 0, telescope := { binders := [{ name := "cap", info := "implicit", typeExpr := "c:Nat", default? := none }, { name := "channel", info := "default", typeExpr := "(app c:HttpServerLeanin.UpgradeChannel #0)", default? := none }, { name := "bytes", info := "default", typeExpr := "c:ByteArray", default? := none }], result := "(app c:LeanIn.Runtime.Pinned c:Unit)" }, ctors := [], projections := [], value? := none },
+  { name := "HttpServerLeanin.ServerStart",
+    kind := "structure",
+    levels := 0,
+    numParams := 0,
+    numIndices := 0,
+    telescope := { binders := [], result := "(sort (succ 0))" },
+    ctors := [{ name? := some "HttpServerLeanin.ServerStart.mk",
+                telescope := { binders := [{ name := "requestId",
+                                             info := "default",
+                                             typeExpr := "c:Nat",
+                                             default? := none },
+                                           { name := "parseRefusal",
+                                             info := "default",
+                                             typeExpr := "c:Bool",
+                                             default? := none },
+                                           { name := "method",
+                                             info := "default",
+                                             typeExpr := "(app (c:Option @[0]) c:Http.Method)",
+                                             default? := none },
+                                           { name := "routeTemplate",
+                                             info := "default",
+                                             typeExpr := "(app (c:Option @[0]) c:Http.Telemetry.RouteTemplate)",
+                                             default? := none },
+                                           { name := "headers",
+                                             info := "default",
+                                             typeExpr := "(app (c:Array @[0]) (app (c:Prod @[0,0]) c:String c:String))",
+                                             default? := none }],
+                               result := "c:HttpServerLeanin.ServerStart" } }],
+    projections := [{ name := "HttpServerLeanin.ServerStart.requestId",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "c:Nat" },
+                      default? := none },
+                    { name := "HttpServerLeanin.ServerStart.parseRefusal",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "c:Bool" },
+                      default? := none },
+                    { name := "HttpServerLeanin.ServerStart.method",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "(app (c:Option @[0]) c:Http.Method)" },
+                      default? := some "(app (c:id @[(succ 0)]) (app (c:Option @[0]) c:Http.Method) (app (c:Option.none @[0]) c:Http.Method))" },
+                    { name := "HttpServerLeanin.ServerStart.routeTemplate",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "(app (c:Option @[0]) c:Http.Telemetry.RouteTemplate)" },
+                      default? := some "(app (c:id @[(succ 0)]) (app (c:Option @[0]) c:Http.Telemetry.RouteTemplate) (app (c:Option.none @[0]) c:Http.Telemetry.RouteTemplate))" },
+                    { name := "HttpServerLeanin.ServerStart.headers",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "(app (c:Array @[0]) (app (c:Prod @[0,0]) c:String c:String))" },
+                      default? := some "(app (c:id @[(succ 0)]) (app (c:Array @[0]) (app (c:Prod @[0,0]) c:String c:String)) (app (c:List.toArray @[0]) (app (c:Prod @[0,0]) c:String c:String) (app (c:List.nil @[0]) (app (c:Prod @[0,0]) c:String c:String))))" }],
+    value? := none },
+  { name := "HttpServerLeanin.ServerComplete",
+    kind := "structure",
+    levels := 0,
+    numParams := 0,
+    numIndices := 0,
+    telescope := { binders := [], result := "(sort (succ 0))" },
+    ctors := [{ name? := some "HttpServerLeanin.ServerComplete.mk",
+                telescope := { binders := [{ name := "start",
+                                             info := "default",
+                                             typeExpr := "c:HttpServerLeanin.ServerStart",
+                                             default? := none },
+                                           { name := "lifecycle",
+                                             info := "default",
+                                             typeExpr := "c:Http.Telemetry.ServerLifecycle",
+                                             default? := none }],
+                               result := "c:HttpServerLeanin.ServerComplete" } }],
+    projections := [{ name := "HttpServerLeanin.ServerComplete.start",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerComplete",
+                                                   default? := none }],
+                                     result := "c:HttpServerLeanin.ServerStart" },
+                      default? := none },
+                    { name := "HttpServerLeanin.ServerComplete.lifecycle",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerComplete",
+                                                   default? := none }],
+                                     result := "c:Http.Telemetry.ServerLifecycle" },
+                      default? := none }],
+    value? := none },
+  { name := "HttpServerLeanin.ServerTelemetry",
+    kind := "structure",
+    levels := 0,
+    numParams := 0,
+    numIndices := 0,
+    telescope := { binders := [], result := "(sort (succ 0))" },
+    ctors := [{ name? := some "HttpServerLeanin.ServerTelemetry.mk",
+                telescope := { binders := [{ name := "observer",
+                                             info := "default",
+                                             typeExpr := "c:Http.Telemetry.Observer",
+                                             default? := none },
+                                           { name := "routeTemplate",
+                                             info := "default",
+                                             typeExpr := "(forall [a._@._internal._hyg.0 default] c:Http.H1.RequestHead (app (c:Option @[0]) c:Http.Telemetry.RouteTemplate))",
+                                             default? := none },
+                                           { name := "onStart",
+                                             info := "default",
+                                             typeExpr := "(forall [a._@._internal._hyg.0 default] c:HttpServerLeanin.ServerStart (app c:IO c:Unit))",
+                                             default? := none },
+                                           { name := "onComplete",
+                                             info := "default",
+                                             typeExpr := "(forall [a._@._internal._hyg.0 default] c:HttpServerLeanin.ServerComplete (app c:IO c:Unit))",
+                                             default? := none },
+                                           { name := "localContext",
+                                             info := "default",
+                                             typeExpr := "(forall [a._@._internal._hyg.0 default] c:HttpServerLeanin.ServerStart (app c:IO (app (c:Option @[0]) c:LeanIn.Task.Local)))",
+                                             default? := none },
+                                           { name := "nowMs",
+                                             info := "default",
+                                             typeExpr := "(app c:IO c:Nat)",
+                                             default? := none }],
+                               result := "c:HttpServerLeanin.ServerTelemetry" } }],
+    projections := [{ name := "HttpServerLeanin.ServerTelemetry.observer",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerTelemetry",
+                                                   default? := none }],
+                                     result := "c:Http.Telemetry.Observer" },
+                      default? := some "(app (c:id @[(succ 0)]) c:Http.Telemetry.Observer (app c:Http.Telemetry.Observer.mk (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.51 default] c:Http.Telemetry.HopContext (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.53 default] c:Http.Request (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) (app (c:Array @[0]) c:Http.Header) (app (c:List.toArray @[0]) c:Http.Header (app (c:List.nil @[0]) c:Http.Header))))) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.64 default] c:Http.Telemetry.AttemptContext (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.66 default] c:Http.Request (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) (app (c:Array @[0]) c:Http.Header) (app (c:List.toArray @[0]) c:Http.Header (app (c:List.nil @[0]) c:Http.Header))))) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.77 default] c:Http.Telemetry.ClientStart (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.85 default] c:Http.Telemetry.AttemptObservation (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.93 default] c:Http.Telemetry.PayloadObservation (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.101 default] c:Http.Telemetry.RetryObservation (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.109 default] c:Http.Telemetry.RedirectObservation (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.117 default] c:Http.Telemetry.ClientLifecycle (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)) (lam [x._@.Http.Telemetry.2165596117._hygCtx._hyg.125 default] c:Http.Telemetry.ServerLifecycle (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit))))" },
+                    { name := "HttpServerLeanin.ServerTelemetry.routeTemplate",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerTelemetry",
+                                                   default? := none },
+                                                 { name := "a._@._internal._hyg.0",
+                                                   info := "default",
+                                                   typeExpr := "c:Http.H1.RequestHead",
+                                                   default? := none }],
+                                     result := "(app (c:Option @[0]) c:Http.Telemetry.RouteTemplate)" },
+                      default? := some "(app (c:id @[(succ 0)]) (forall [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.34 default] c:Http.H1.RequestHead (app (c:Option @[0]) c:Http.Telemetry.RouteTemplate)) (lam [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.34 default] c:Http.H1.RequestHead (app (c:Option.none @[0]) c:Http.Telemetry.RouteTemplate)))" },
+                    { name := "HttpServerLeanin.ServerTelemetry.onStart",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerTelemetry",
+                                                   default? := none },
+                                                 { name := "a._@._internal._hyg.0",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "(app c:IO c:Unit)" },
+                      default? := some "(app (c:id @[(succ 0)]) (forall [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.39 default] c:HttpServerLeanin.ServerStart (app c:IO c:Unit)) (lam [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.39 default] c:HttpServerLeanin.ServerStart (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)))" },
+                    { name := "HttpServerLeanin.ServerTelemetry.onComplete",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerTelemetry",
+                                                   default? := none },
+                                                 { name := "a._@._internal._hyg.0",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerComplete",
+                                                   default? := none }],
+                                     result := "(app c:IO c:Unit)" },
+                      default? := some "(app (c:id @[(succ 0)]) (forall [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.47 default] c:HttpServerLeanin.ServerComplete (app c:IO c:Unit)) (lam [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.47 default] c:HttpServerLeanin.ServerComplete (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)))" },
+                    { name := "HttpServerLeanin.ServerTelemetry.localContext",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerTelemetry",
+                                                   default? := none },
+                                                 { name := "a._@._internal._hyg.0",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerStart",
+                                                   default? := none }],
+                                     result := "(app c:IO (app (c:Option @[0]) c:LeanIn.Task.Local))" },
+                      default? := some "(app (c:id @[(succ 0)]) (forall [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.55 default] c:HttpServerLeanin.ServerStart (app c:IO (app (c:Option @[0]) c:LeanIn.Task.Local))) (lam [x._@.HttpServerLeanin.Dispatch.1500657849._hygCtx._hyg.55 default] c:HttpServerLeanin.ServerStart (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) (app (c:Option @[0]) c:LeanIn.Task.Local) (app (c:Option.none @[0]) c:LeanIn.Task.Local))))" },
+                    { name := "HttpServerLeanin.ServerTelemetry.nowMs",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.ServerTelemetry",
+                                                   default? := none }],
+                                     result := "(app c:IO c:Nat)" },
+                      default? := some "(app (c:id @[(succ 0)]) (app c:EIO c:IO.Error c:Nat) (app (c:liftM @[0,0,0]) c:BaseIO (app c:EIO c:IO.Error) (app (c:instMonadLiftTOfMonadLift @[0,0,0,0]) c:BaseIO c:BaseIO (app c:EIO c:IO.Error) (app c:instMonadLiftBaseIOEIO c:IO.Error) (app (c:instMonadLiftT @[0,0]) c:BaseIO)) c:Nat c:IO.monoMsNow))" }],
+    value? := none }
 ]
 
 private def descriptorFor (name : String) : Option ShapeDesc :=

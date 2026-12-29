@@ -515,3 +515,11 @@ lean_exe «http-server-leanin-h2-telemetry-contract» where
   root := `H2TelemetryContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The server telemetry contract: drives pinned HTTP/1 routes over loopback with the telemetry seam
+active and inert. It is not a default target and links the same native arguments as the route
+checks. -/
+lean_exe «http-server-leanin-telemetry-contract» where
+  root := `ServerTelemetryContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

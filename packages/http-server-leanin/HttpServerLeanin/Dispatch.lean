@@ -26,10 +26,12 @@
 -/
 import Http.H1
 import Http.Server
+import Http.Telemetry
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.LaneHandoff.Mpsc
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
 import LeanIn.Task.Error
 
 namespace HttpServerLeanin
@@ -643,5 +645,142 @@ def Mailbox.closeChannels {Job : Type} (m : Mailbox Job) : IO Unit := do
     LeanIn.Runtime.WakeRegistration.close registration
 
 end Dispatch
+
+/- The server-side telemetry seam: the inactive default is `none`; when a route accepts
+`some config`, each inbound request runs one start/complete bracket and reports one
+`Http.Telemetry.ServerLifecycle` to `config.observer.onServerComplete`. -/
+
+/-- One parsed request offered to the application route-template lookup. The application owns
+matching; the returned template (never the raw target) is the only path-shaped value reported. -/
+abbrev ServerRouteTemplate := Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate
+
+/-- What starts a server lifecycle. `requestId` is a server-adapter-assigned, per-route monotonic
+token correlating `onStart`/`onComplete`; it is not sent to the telemetry lifecycle. `headers`
+are the decoded request header name/value pairs (for `traceparent`/`tracestate` extraction); the
+raw target/path is not included. -/
+structure ServerStart where
+  requestId : Nat
+  parseRefusal : Bool
+  method : Option Http.Method := none
+  routeTemplate : Option Http.Telemetry.RouteTemplate := none
+  headers : Array (String × String) := #[]
+deriving Repr, BEq
+
+/-- Complete bracket paired with one `ServerStart`. -/
+structure ServerComplete where
+  start : ServerStart
+  lifecycle : Http.Telemetry.ServerLifecycle
+deriving Repr, BEq
+
+/-- The server-side telemetry configuration. The default is inert: no callback, clock read,
+route-template lookup, or `Task.Local` installation occurs. -/
+structure ServerTelemetry where
+  /-- The observer-agnostic seam completion callback. Inert default. -/
+  observer : Http.Telemetry.Observer := {}
+  /-- Application-supplied route-template lookup, called once after a head parses (before
+  framing/limit refusals and before the handler); its result is the only route identifier
+  reported. Default: no template. -/
+  routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun _ => none
+  /-- Start observation; called once per request lifecycle (including parse refusals) before any
+  handler runs. Default inert. -/
+  onStart : ServerStart → IO Unit := fun _ => pure ()
+  /-- Paired completion observation (active gauge/span pairing). Default inert. -/
+  onComplete : ServerComplete → IO Unit := fun _ => pure ()
+  /-- Build the per-request ambient context. `some local` is installed on the handler
+  computation; `none` leaves the ambient context untouched. Default `none`. -/
+  localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun _ => pure none
+  /-- Millisecond timestamp source used only for `ServerLifecycle.durationMs` when telemetry is
+  active; read once at start and once at completion. Tests inject a deterministic value. Default
+  reads the live monotonic clock. -/
+  nowMs : IO Nat := IO.monoMsNow
+
+/-- The decoded request header pairs offered to the application start observation: header name
+and value strings only, with no raw request target or path. -/
+def serverStartHeaders (head : Http.H1.RequestHead) : Array (String × String) :=
+  head.headers.map fun header => (header.name, header.value)
+
+/-- Non-negative difference used for `durationMs`, saturating at zero when the completion clock
+reads before the start clock. -/
+def serverDurationMs (startMs endMs : Nat) : Nat :=
+  if endMs >= startMs then endMs - startMs else 0
+
+/-- Per-request lifecycle state: the configuration, the start record, the optional ambient
+local, both payload-byte counters, and the first-wins completion claim. Callbacks and counters
+belong to the request's owning lane; completion is emitted at most once. -/
+structure ServerLifecycleState where
+  config : ServerTelemetry
+  start : ServerStart
+  local? : Option LeanIn.Task.Local
+  startMs : Nat
+  requestBytes : IO.Ref Nat
+  responseBytes : IO.Ref Nat
+  claimed : IO.Ref Bool
+
+/-- The per-route telemetry runtime: the active configuration and its monotonic request-id
+allocator. `none` is the inert route; no state is allocated. -/
+structure ServerTelemetryRuntime where
+  config : ServerTelemetry
+  nextId : IO.Ref Nat
+
+/-- Build the route runtime for `telemetry?`: `none` stays inert with no allocation; `some config`
+allocates one per-route request-id counter and reads no clock. -/
+def ServerTelemetryRuntime.new (telemetry? : Option ServerTelemetry) :
+    IO (Option ServerTelemetryRuntime) :=
+  match telemetry? with
+  | none => pure none
+  | some config => do
+      let nextId ← IO.mkRef 0
+      pure (some { config := config, nextId := nextId })
+
+/-- Allocate the next per-route monotonic request id. -/
+def ServerTelemetryRuntime.allocId (runtime : ServerTelemetryRuntime) : IO Nat := do
+  let id ← runtime.nextId.get
+  runtime.nextId.set (id + 1)
+  pure id
+
+/-- Run one request lifecycle start: allocate its request id, build its `ServerStart`, read the
+start timestamp once, call `onStart`, then build the optional local context. Inert routes never
+call this. -/
+def ServerTelemetryRuntime.startRequest (runtime : ServerTelemetryRuntime)
+    (makeStart : Nat → ServerStart) : IO ServerLifecycleState := do
+  let id ← runtime.allocId
+  let start := makeStart id
+  let startMs ← runtime.config.nowMs
+  runtime.config.onStart start
+  let local? ← runtime.config.localContext start
+  let requestBytes ← IO.mkRef 0
+  let responseBytes ← IO.mkRef 0
+  let claimed ← IO.mkRef false
+  pure { config := runtime.config, start := start, local? := local?, startMs := startMs
+         requestBytes := requestBytes, responseBytes := responseBytes, claimed := claimed }
+
+/-- Add decoded request payload octets actually read through the request cursor. -/
+def ServerLifecycleState.addRequestBytes (state : ServerLifecycleState) (count : Nat) : IO Unit :=
+  if count == 0 then pure ()
+  else state.requestBytes.modify (fun total => total + count)
+
+/-- Add response payload octets actually sent for this request. -/
+def ServerLifecycleState.addResponseBytes (state : ServerLifecycleState) (count : Nat) : IO Unit :=
+  if count == 0 then pure ()
+  else state.responseBytes.modify (fun total => total + count)
+
+/-- Emit this request's terminal lifecycle once, first-wins: compute the payload-byte totals and
+saturating `durationMs`, call `onComplete`, then `observer.onServerComplete`. A later completion
+attempt is a no-op. -/
+def ServerLifecycleState.complete (state : ServerLifecycleState)
+    (outcome : Http.Telemetry.Outcome) : IO Unit := do
+  let first ← state.claimed.modifyGet fun claimed => (!claimed, true)
+  if first then
+    let endMs ← state.config.nowMs
+    let requestBytes ← state.requestBytes.get
+    let responseBytes ← state.responseBytes.get
+    let lifecycle : Http.Telemetry.ServerLifecycle :=
+      { method := state.start.method
+        routeTemplate := state.start.routeTemplate
+        outcome := outcome
+        bytes := { requestBytes := requestBytes, responseBytes := responseBytes }
+        durationMs := some (serverDurationMs state.startMs endMs) }
+    state.config.onComplete { start := state.start, lifecycle := lifecycle }
+    state.config.observer.onServerComplete lifecycle
 
 end HttpServerLeanin
