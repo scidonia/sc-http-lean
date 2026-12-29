@@ -5750,7 +5750,8 @@ private def serveSinglePinnedStreamingConnection {Context : Type}
     (context : Context) (handler : PinnedStreamingHandler Context)
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
-    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+    (pc : LeanIn.Runtime.PinnedConn)
+    (telemetry? : Option ServerTelemetryRuntime := none) : LeanIn.Runtime.Pinned Unit := do
   match onAccepted? with
   | none => pure ()
   | some observe =>
@@ -5759,11 +5760,11 @@ private def serveSinglePinnedStreamingConnection {Context : Type}
   try
     handleConnectionPinned pool clock controls
       (fun head cursor => handler context { head := head, body := { next := cursor.next } })
-      (fun head requestScan afterHead cursor response _lifecycle? =>
+      (fun head requestScan afterHead cursor response lifecycle? =>
         finishResponsePinned (ConnectionIo.raw pc) pool clock controls head requestScan afterHead
-          cursor response)
+          cursor response lifecycle?)
       requestLimits
-      (ConnectionIo.raw pc) ByteArray.empty
+      (ConnectionIo.raw pc) ByteArray.empty {} telemetry?
   catch error =>
     pinnedCallback pc (onBodyFailure error)
 
@@ -5848,15 +5849,17 @@ def serveH1SinglePinnedStreaming {cap : Nat} {Context : Type}
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none)
-    (readControls : ReadControls := {}) :
+    (readControls : ReadControls := {})
+    (telemetry? : Option ServerTelemetry := none) :
     IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   let hooks ← LeanIn.Runtime.Hooks.new
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
   let (clock, controls) := resolveReadControls hooks readControls
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     fun pc =>
       serveSinglePinnedStreamingConnection pool clock controls requestLimits handlerContext
-        handler onBodyFailure onAccepted? pc
+        handler onBodyFailure onAccepted? pc runtime?
   let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
     try
       pure (.ok (← LeanIn.Runtime.servePinned loop executor hooks address count? announce body))
@@ -5911,7 +5914,8 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
     (autoContinue : Bool)
-    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+    (pc : LeanIn.Runtime.PinnedConn)
+    (telemetry? : Option ServerTelemetryRuntime := none) : LeanIn.Runtime.Pinned Unit := do
   match onAccepted? with
   | none => pure ()
   | some observe =>
@@ -5921,11 +5925,13 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
     handleConnectionPinned pool clock controls
       (fun head cursor => handler context
         { head := head, body := { next := cursor.nextStreaming } })
-      (fun head requestScan afterHead cursor plan _lifecycle? =>
-        finishPlanPinned pc pool clock controls requestLimits head requestScan afterHead cursor plan)
+      (fun head requestScan afterHead cursor plan lifecycle? =>
+        finishPlanPinned pc pool clock controls requestLimits head requestScan afterHead cursor plan
+          lifecycle?)
       requestLimits
       (ConnectionIo.raw pc) ByteArray.empty
       { answerMalformed := true, autoContinue? := some autoContinue }
+      telemetry?
   catch error =>
     pinnedCallback pc (onBodyFailure error)
 
@@ -5968,15 +5974,17 @@ def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none)
     (readControls : ReadControls := {})
-    (autoContinue : Bool := true) :
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetry := none) :
     IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   let hooks ← LeanIn.Runtime.Hooks.new
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
   let (clock, controls) := resolveReadControls hooks readControls
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     fun pc =>
       serveSinglePinnedStreamingSinkConnection pool clock controls requestLimits
-        handlerContext handler onBodyFailure onAccepted? autoContinue pc
+        handlerContext handler onBodyFailure onAccepted? autoContinue pc runtime?
   let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
     try
       pure (.ok (← LeanIn.Runtime.servePinned loop executor hooks address count? announce body))

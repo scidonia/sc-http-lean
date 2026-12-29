@@ -4417,6 +4417,1073 @@ def runSh4Inert : IO Bool := do
   let compat ← runSh4InertCompatKind
   pure (stdLocal && stdPlain && compat)
 
+/-! ## Slice 5 — single pinned streaming and single pinned streaming sink telemetry -/
+
+partial def sh5DrainPinned (body : PinnedBodyReader)
+    (acc : ByteArray := ByteArray.empty) : LeanIn.Runtime.Pinned ByteArray := do
+  match ← body.next with
+  | .piece piece => sh5DrainPinned body (acc ++ piece)
+  | .end => pure acc
+  | .error _ => pure acc
+
+partial def sh5DrainStreaming (request : PinnedStreamingRequest)
+    (acc : ByteArray := ByteArray.empty) : LeanIn.Runtime.Pinned ByteArray := do
+  match ← request.body.next with
+  | .piece piece => sh5DrainStreaming request (acc ++ piece)
+  | .trailers _ => sh5DrainStreaming request acc
+  | .end => pure acc
+  | .error _ => pure acc
+
+def sh5MutexPush {α : Type} (m : Std.Mutex (Array α)) (value : α) : IO Unit :=
+  m.atomically do
+    set ((← get).push value)
+
+def sh5MutexRead {α : Type} (m : Std.Mutex α) : IO α :=
+  m.atomically do
+    pure (← get)
+
+structure SingleRun (α : Type) where
+  clientResult : Except IO.Error α
+  routeOutcome? : Option (Except LeanIn.Runtime.PinnedServeFailure Unit)
+  outerError? : Option IO.Error
+  failures : Array IO.Error
+
+def checkSh5RouteOk (label : String) (run : SingleRun α) : IO Bool :=
+  match run.routeOutcome? with
+  | some (.ok ()) => do
+      reportPass s!"{label}: the route returns .ok ()"
+      pure true
+  | some (.error failure) => do
+      reportFailure s!"{label}: the route returns .ok ()"
+        s!"observed .error ({reprStr failure})"
+      pure false
+  | none => do
+      reportFailure s!"{label}: the route returns .ok ()"
+        (match run.outerError? with
+         | some error => s!"no route outcome; outer error {error}"
+         | none => "no route outcome was recorded")
+      pure false
+
+def withSingleStreamRoute {α : Type} (connections : Nat)
+    (handler : PinnedStreamingHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (mode : TelemetryMode := .omitted) : IO (SingleRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let failuresMutex ← Std.Mutex.new (#[] : Array IO.Error)
+  let routeOutcomeRef ← IO.mkRef
+    (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+  let outerErrorRef ← IO.mkRef (none : Option IO.Error)
+  let onBodyFailure : IO.Error → IO Unit := fun error =>
+    sh5MutexPush failuresMutex error
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        LeanIn.Runtime.withCarrierLoop fun loop => do
+          let result ←
+            match mode with
+            | .omitted =>
+                serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
+                  handler (requestLimits := requestLimits) (count? := some connections)
+                  (announce := fun address _ => Announce.publish announce address)
+                  (onBodyFailure := onBodyFailure)
+            | .explicit telemetry? =>
+                serveH1SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
+                  handler (requestLimits := requestLimits) (count? := some connections)
+                  (announce := fun address _ => Announce.publish announce address)
+                  (onBodyFailure := onBodyFailure) (telemetry? := telemetry?)
+          routeOutcomeRef.set (some result)
+          match result with
+          | .ok () => pure (.ok ())
+          | .error failure => pure (.error (.userError (reprStr failure)))
+      catch error => do
+        outerErrorRef.set (some error)
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      let routeOutcome? ← routeOutcomeRef.get
+      let outerError? ← outerErrorRef.get
+      let failures ← sh5MutexRead failuresMutex
+      pure { clientResult := .error error, routeOutcome? := routeOutcome?,
+             outerError? := outerError?, failures := failures }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error _ => try executor.stop catch _error => pure ()
+      | .ok _ => pure ()
+      let _ ← IO.wait server
+      try executor.stop catch _error => pure ()
+      let routeOutcome? ← routeOutcomeRef.get
+      let outerError? ← outerErrorRef.get
+      let failures ← sh5MutexRead failuresMutex
+      pure { clientResult := outcome, routeOutcome? := routeOutcome?,
+             outerError? := outerError?, failures := failures }
+
+def withSingleSinkRoute {α : Type} (connections : Nat)
+    (handler : PinnedResponsePlanHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (mode : TelemetryMode := .omitted)
+    (autoContinue : Bool := true) : IO (SingleRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let failuresMutex ← Std.Mutex.new (#[] : Array IO.Error)
+  let routeOutcomeRef ← IO.mkRef
+    (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+  let outerErrorRef ← IO.mkRef (none : Option IO.Error)
+  let onBodyFailure : IO.Error → IO Unit := fun error =>
+    sh5MutexPush failuresMutex error
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        LeanIn.Runtime.withCarrierLoop fun loop => do
+          let result ←
+            match mode with
+            | .omitted =>
+                serveH1SinglePinnedStreamingSink loop executor () (LeanIn.Runtime.loopback 0)
+                  handler (requestLimits := requestLimits) (count? := some connections)
+                  (announce := fun address _ => Announce.publish announce address)
+                  (onBodyFailure := onBodyFailure) (autoContinue := autoContinue)
+            | .explicit telemetry? =>
+                serveH1SinglePinnedStreamingSink loop executor () (LeanIn.Runtime.loopback 0)
+                  handler (requestLimits := requestLimits) (count? := some connections)
+                  (announce := fun address _ => Announce.publish announce address)
+                  (onBodyFailure := onBodyFailure) (autoContinue := autoContinue)
+                  (telemetry? := telemetry?)
+          routeOutcomeRef.set (some result)
+          match result with
+          | .ok () => pure (.ok ())
+          | .error failure => pure (.error (.userError (reprStr failure)))
+      catch error => do
+        outerErrorRef.set (some error)
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _error => pure ()
+      let _ ← IO.wait server
+      let routeOutcome? ← routeOutcomeRef.get
+      let outerError? ← outerErrorRef.get
+      let failures ← sh5MutexRead failuresMutex
+      pure { clientResult := .error error, routeOutcome? := routeOutcome?,
+             outerError? := outerError?, failures := failures }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error _ => try executor.stop catch _error => pure ()
+      | .ok _ => pure ()
+      let _ ← IO.wait server
+      try executor.stop catch _error => pure ()
+      let routeOutcome? ← routeOutcomeRef.get
+      let outerError? ← outerErrorRef.get
+      let failures ← sh5MutexRead failuresMutex
+      pure { clientResult := outcome, routeOutcome? := routeOutcome?,
+             outerError? := outerError?, failures := failures }
+
+/-! ### SH5-SINGLE-NORMAL — normal lifecycles on both single pinned routes -/
+
+def sh5SingleTemplate : Http.Telemetry.RouteTemplate := { text := "/single/{id}" }
+def sh5SingleRequestBody : ByteArray := "abcde".toUTF8
+def sh5SingleResponseBody : ByteArray := "reply!".toUTF8
+def sh5SingleFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Content-Length", toString sh5SingleRequestBody.size)]
+def sh5SingleNormalRequest : ByteArray :=
+  requestWithBody "POST" "/single/123" sh5SingleFields sh5SingleRequestBody
+
+def checkSh5Normalish (label : String) (parsed : ParsedResponse)
+    (observations : Array BufferedNormalObservation) (rec : Recorder)
+    (template : Http.Telemetry.RouteTemplate) (fields : List (String × String))
+    (requestBody responseBody : ByteArray) (expectedRequestBytes expectedResponseBytes : Nat)
+    (target : String) : IO Bool := do
+  let mut ok := true
+  ok := (← checkEq s!"{label}: the wire response status is 200" 200 parsed.statusCode) && ok
+  ok := (← checkEqBytes s!"{label}: the wire response body is the handler's exact octets"
+    responseBody parsed.body) && ok
+  match observations[0]? with
+  | some observation => do
+      let targets := observations.map fun o => o.target
+      ok := (← checkEq s!"{label}: the handler runs once for the request"
+        #[target] targets) && ok
+      ok := (← checkEqBytes s!"{label}: the handler reads the exact request body octets"
+        requestBody observation.bodyBytes) && ok
+  | none => do
+      reportFailure s!"{label}: the handler observation is recorded"
+        s!"observed {observations.size} handler observations"
+      ok := false
+  let expectedStart : ServerStart :=
+    { requestId := 0, parseRefusal := false, method := some .post,
+      routeTemplate := some template, headers := fields.toArray }
+  let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+    { method := some .post, routeTemplate := some template,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := expectedRequestBytes, responseBytes := expectedResponseBytes },
+      durationMs := some 42 }
+  let expectedComplete : ServerComplete :=
+    { start := expectedStart, lifecycle := expectedLifecycle }
+  let recOk ← checkTelemetryRecords
+    (s!"{label}: one ServerStart records the parsed request, template, and headers",
+     s!"{label}: one ServerComplete pairs the start with the exact lifecycle",
+     s!"{label}: the observer receives exactly one matching lifecycle",
+     "")
+    #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+  ok := recOk && ok
+  ok := (← checkEventSequence
+    s!"{label}: the callbacks bracket the handler in order and the observer fires once"
+    #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+  ok := (← checkTargetsAbsent
+    s!"{label}: the raw request target is absent from the telemetry records"
+    [target] rec) && ok
+  pure ok
+
+def runSh5SingleNormalStream : IO Bool := do
+  let label := "SH5-SINGLE-NORMAL(streaming)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [14000, 14042]
+  let template := sh5SingleTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let handler : PinnedStreamingHandler Unit := fun () request => do
+    let body ← sh5DrainPinned request.body
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      rec.events.modify fun xs => xs.push "handler")
+    pure { status := { code := 200 }, body := some (finiteSource sh5SingleResponseBody) }
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client sh5SingleNormalRequest
+      readOneOrThrow client
+  let run ← withSingleStreamRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: the route reports no connection failure" 0 run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the 200 response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      ok := (← checkThat s!"{label}: the finite response carries the exact body framing"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some sh5SingleResponseBody)) && ok
+      let obs ← observations.get
+      ok := (← checkSh5Normalish label parsed obs rec template sh5SingleFields
+        sh5SingleRequestBody sh5SingleResponseBody sh5SingleRequestBody.size
+        sh5SingleResponseBody.size "/single/123") && ok
+      pure ok
+
+def runSh5SingleNormalSink : IO Bool := do
+  let label := "SH5-SINGLE-NORMAL(sink)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [14000, 14042]
+  let template := sh5SingleTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let body ← sh5DrainStreaming request
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      rec.events.modify fun xs => xs.push "handler")
+    pure (.finite { status := { code := 200 }, body := some (finiteSource sh5SingleResponseBody) })
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client sh5SingleNormalRequest
+      readOneOrThrow client
+  let run ← withSingleSinkRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: the route reports no connection failure" 0 run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the 200 response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      ok := (← checkThat s!"{label}: the finite plan carries the exact body framing"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some sh5SingleResponseBody)) && ok
+      let obs ← observations.get
+      ok := (← checkSh5Normalish label parsed obs rec template sh5SingleFields
+        sh5SingleRequestBody sh5SingleResponseBody sh5SingleRequestBody.size
+        sh5SingleResponseBody.size "/single/123") && ok
+      pure ok
+
+def runSh5SingleNormal : IO Bool := do
+  let stream ← runSh5SingleNormalStream
+  let sink ← runSh5SingleNormalSink
+  pure (stream && sink)
+
+/-! ### SH5-SINGLE-REFUSE — refusals on both single pinned routes -/
+
+def sh5RefuseTemplate : Http.Telemetry.RouteTemplate := { text := "/single/refuse/{kind}" }
+def sh5RefuseLimits : RequestLimits := { maxHeaderFields := 3, maxBodyBytes := some 4 }
+def sh5RefuseMalformedRequest : ByteArray :=
+  "GET /single/refuse/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+def sh5RefuseHeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/single/refuse/head-limit" sh2HeadLimitFields
+def sh5RefuseDupRequest : ByteArray :=
+  requestWithBody "POST" "/single/refuse/dup" sh2DupFields
+def sh5RefuseTeRequest : ByteArray :=
+  requestWithBody "POST" "/single/refuse/te" sh2TeFields
+def sh5RefuseFixedRequest : ByteArray :=
+  requestWithBody "POST" "/single/refuse/fixed" sh2FixedFields sh2FixedBody
+def sh5RefuseExpectFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Expect", "100-continue"), ("Content-Length", "1")]
+def sh5RefuseExpectRequest : ByteArray :=
+  requestWithBody "POST" "/single/refuse/expect" sh5RefuseExpectFields "x".toUTF8
+def sh5RefuseChunkRequest : ByteArray :=
+  requestWithBody "POST" "/single/refuse/chunk" sh2ChunkFields (chunkedFraming sh2ChunkPieces)
+def sh5RefuseTrailerRequest : ByteArray :=
+  requestWithBody "POST" "/single/refuse/trailer" sh2TrailerFields sh2TrailerBody
+
+def sh5RefuseRequests (isSink : Bool) : List ByteArray :=
+  if isSink then
+    [sh5RefuseMalformedRequest, sh5RefuseHeadLimitRequest, sh5RefuseDupRequest,
+     sh5RefuseTeRequest, sh5RefuseFixedRequest, sh5RefuseExpectRequest,
+     sh5RefuseChunkRequest, sh5RefuseTrailerRequest]
+  else
+    [sh5RefuseMalformedRequest, sh5RefuseHeadLimitRequest, sh5RefuseDupRequest,
+     sh5RefuseTeRequest, sh5RefuseFixedRequest, sh5RefuseChunkRequest,
+     sh5RefuseTrailerRequest]
+
+def sh5RefuseClient (isSink : Bool) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (Array ReadOutcome) := do
+  let requests := sh5RefuseRequests isSink
+  let mut outcomes : Array ReadOutcome := #[]
+  for request in requests do
+    let outcome ← exchangeOutcome port request
+    outcomes := outcomes.push outcome
+  pure outcomes
+
+def sh5ClockList (pairs : Nat) : List Nat :=
+  (List.range pairs).foldl (fun acc _ => acc ++ [14000, 14042]) []
+
+def runSh5SingleRefuseKind (isSink : Bool) (labelPrefix : String) : IO Bool := do
+  let rows := if isSink then 8 else 7
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new (sh5ClockList rows)
+  let template := sh5RefuseTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun _ =>
+    some template
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let handlerCalls ← IO.mkRef (#[] : Array String)
+  let run : SingleRun (Array ReadOutcome) ←
+    if isSink then do
+      let handler : PinnedResponsePlanHandler Unit := fun () request => do
+        let target := request.head.target
+        let _ ← sh5DrainStreaming request
+        pinnedIO (handlerCalls.modify fun xs => xs.push target)
+        pure (.finite { status := { code := 200 }, body := some (finiteSource sh5SingleResponseBody) })
+      let client : Nat → LeanIn.Task.EAsync IO.Error (Array ReadOutcome) :=
+        fun port => sh5RefuseClient true port
+      withSingleSinkRoute 8 handler client (requestLimits := sh5RefuseLimits)
+        (mode := .explicit (some telemetry)) (autoContinue := false)
+    else do
+      let handler : PinnedStreamingHandler Unit := fun () request => do
+        let target := request.head.target
+        let _ ← sh5DrainPinned request.body
+        pinnedIO (handlerCalls.modify fun xs => xs.push target)
+        pure { status := { code := 200 }, body := some (finiteSource sh5SingleResponseBody) }
+      let client : Nat → LeanIn.Task.EAsync IO.Error (Array ReadOutcome) :=
+        fun port => sh5RefuseClient false port
+      withSingleStreamRoute 7 handler client (requestLimits := sh5RefuseLimits)
+        (mode := .explicit (some telemetry))
+  let label := labelPrefix
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: onBodyFailure receives the expected contained failures"
+    (if isSink then 0 else 1) run.failures.size) && ok
+  let startMalformed : ServerStart :=
+    { requestId := 0, parseRefusal := true, method := none,
+      routeTemplate := none, headers := #[] }
+  let startHeadLimit : ServerStart :=
+    { requestId := 1, parseRefusal := true, method := none,
+      routeTemplate := none, headers := #[] }
+  let startParsed (id : Nat) (fields : List (String × String)) : ServerStart :=
+    { requestId := id, parseRefusal := false, method := some .post,
+      routeTemplate := some template, headers := fields.toArray }
+  let lifecycleRefusal (method : Option Http.Method)
+      (routeTemplate : Option Http.Telemetry.RouteTemplate) (outcome : Http.Telemetry.Outcome) :
+      Http.Telemetry.ServerLifecycle :=
+    { method := method, routeTemplate := routeTemplate, outcome := outcome,
+      bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+  let startDup := startParsed 2 sh2DupFields
+  let startTe := startParsed 3 sh2TeFields
+  let startFixed := startParsed 4 sh2FixedFields
+  let startChunk := startParsed 5 sh2ChunkFields
+  let startTrailer := startParsed 6 sh2TrailerFields
+  let lifecycleMalformed : Http.Telemetry.ServerLifecycle :=
+    lifecycleRefusal none none (if isSink then .response { code := 400 } else .failure .parse)
+  let lifecycleHeadLimit : Http.Telemetry.ServerLifecycle :=
+    lifecycleRefusal none none (.response { code := 431 })
+  let lifecycleDup : Http.Telemetry.ServerLifecycle :=
+    lifecycleRefusal (some .post) (some template) (.response { code := 400 })
+  let lifecycleTe : Http.Telemetry.ServerLifecycle :=
+    lifecycleRefusal (some .post) (some template) (.response { code := 501 })
+  let lifecycleFixed : Http.Telemetry.ServerLifecycle :=
+    lifecycleRefusal (some .post) (some template) (.response { code := 413 })
+  let lifecycleChunk : Http.Telemetry.ServerLifecycle :=
+    { method := some .post, routeTemplate := some template,
+      outcome := .failure .bodyTooLarge,
+      bytes := { requestBytes := 4, responseBytes := 0 }, durationMs := some 42 }
+  let lifecycleTrailer : Http.Telemetry.ServerLifecycle :=
+    lifecycleRefusal (some .post) (some template) (.failure .refused)
+  let expectedStarts : Array ServerStart :=
+    if isSink then
+      let startExpect := startParsed 5 sh5RefuseExpectFields
+      let startChunkS := startParsed 6 sh2ChunkFields
+      let startTrailerS := startParsed 7 sh2TrailerFields
+      #[startMalformed, startHeadLimit, startDup, startTe, startFixed, startExpect,
+        startChunkS, startTrailerS]
+    else
+      #[startMalformed, startHeadLimit, startDup, startTe, startFixed, startChunk, startTrailer]
+  let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+    if isSink then
+      #[lifecycleMalformed, lifecycleHeadLimit, lifecycleDup, lifecycleTe, lifecycleFixed,
+        lifecycleRefusal (some .post) (some template) (.response { code := 417 }),
+        lifecycleChunk, lifecycleTrailer]
+    else
+      #[lifecycleMalformed, lifecycleHeadLimit, lifecycleDup, lifecycleTe, lifecycleFixed,
+        lifecycleChunk, lifecycleTrailer]
+  let expectedCompletes : Array ServerComplete :=
+    ((expectedStarts.toList.zip expectedLifecycles.toList).map fun pair =>
+      { start := pair.1, lifecycle := pair.2 }).toArray
+  let recOk ← checkTelemetryRecords
+    (s!"{label}: the ServerStart records capture the parse-refusal and parsed-head rows",
+     s!"{label}: the ServerComplete records pair each start with its lifecycle",
+     s!"{label}: the observer receives the refusal lifecycles in order",
+     "")
+    expectedStarts expectedCompletes expectedLifecycles rec
+  ok := recOk && ok
+  let triple := #["onStart", "onComplete", "observer.onServerComplete"]
+  let expectedEvents := (List.range rows).foldl (fun acc _ => acc ++ triple) (#[] : Array String)
+  ok := (← checkEventSequence
+    s!"{label}: every refusal completes start, complete, and one observer call in order"
+    expectedEvents rec) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the refusal exchanges produce their wire outcomes"
+        s!"the client failed: {error}"
+      ok := false
+  | .ok outcomes => do
+      let expectedCount := if isSink then 8 else 7
+      ok := (← checkEq s!"{label}: all refusal exchanges arrive"
+        expectedCount outcomes.size) && ok
+      if isSink then
+        match outcomes[0]?, outcomes[1]?, outcomes[2]?, outcomes[3]?, outcomes[4]?,
+            outcomes[5]?, outcomes[6]?, outcomes[7]? with
+        | some r0, some r1, some r2, some r3, some r4, some r5, some r6, some r7 => do
+            ok := (← checkRefusalResponse
+              s!"{label}: the malformed head receives the sink fixed 400 close" r0 400) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: the head over maxHeaderFields receives the existing 431 close" r1 431) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: duplicate Content-Length receives the existing 400 close" r2 400) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: unsupported final transfer coding receives the existing 501 close" r3 501) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: fixed body over maxBodyBytes receives the existing 413 close" r4 413) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: refused Expect receives the existing 417 close" r5 417) && ok
+            ok := (← checkClosedEmpty
+              s!"{label}: the chunked body over maxBodyBytes closes with no numeric response" r6) && ok
+            ok := (← checkClosedEmpty
+              s!"{label}: the trailer section over maxHeaderFields closes with no numeric response" r7) && ok
+        | _, _, _, _, _, _, _, _ => do
+            reportFailure s!"{label}: all eight sink refusal outcomes are present"
+              s!"observed {outcomes.size}"
+            ok := false
+      else
+        match outcomes[0]?, outcomes[1]?, outcomes[2]?, outcomes[3]?, outcomes[4]?,
+            outcomes[5]?, outcomes[6]? with
+        | some r0, some r1, some r2, some r3, some r4, some r5, some r6 => do
+            ok := (← checkClosedEmpty
+              s!"{label}: the malformed head closes with no response bytes" r0) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: the head over maxHeaderFields receives the existing 431 close" r1 431) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: duplicate Content-Length receives the existing 400 close" r2 400) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: unsupported final transfer coding receives the existing 501 close" r3 501) && ok
+            ok := (← checkRefusalResponse
+              s!"{label}: fixed body over maxBodyBytes receives the existing 413 close" r4 413) && ok
+            ok := (← checkClosedEmpty
+              s!"{label}: the chunked body over maxBodyBytes closes with no numeric response" r5) && ok
+            ok := (← checkClosedEmpty
+              s!"{label}: the trailer section over maxHeaderFields closes with no numeric response" r6) && ok
+        | _, _, _, _, _, _, _ => do
+            reportFailure s!"{label}: all seven streaming refusal outcomes are present"
+              s!"observed {outcomes.size}"
+            ok := false
+  let calls ← handlerCalls.get
+  let allowedTargets := ["/single/refuse/chunk", "/single/refuse/trailer"]
+  let unexpected := calls.filter fun target => !allowedTargets.contains target
+  ok := (← checkThat
+    s!"{label}: no pre-dispatch refusal invokes the handler"
+    s!"observed handler targets {reprStr calls}"
+    unexpected.isEmpty) && ok
+  pure ok
+
+def runSh5SingleRefuse : IO Bool := do
+  let stream ← runSh5SingleRefuseKind false "SH5-SINGLE-REFUSE(streaming)"
+  let sink ← runSh5SingleRefuseKind true "SH5-SINGLE-REFUSE(sink)"
+  pure (stream && sink)
+
+/-! ### SH5-SINGLE-STREAM — streamed payload byte accounting on both single routes -/
+
+def sh5StreamRequestPieces : List ByteArray := ["abcd".toUTF8, "efghij".toUTF8]
+def sh5StreamRequestBody : ByteArray :=
+  sh5StreamRequestPieces.foldl (fun acc piece => acc ++ piece) ByteArray.empty
+def sh5StreamFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Transfer-Encoding", "chunked")]
+def sh5StreamRequest : ByteArray :=
+  requestWithBody "POST" "/single/stream" sh5StreamFields (chunkedFraming sh5StreamRequestPieces)
+def sh5StreamResponsePieces : List ByteArray := ["ab".toUTF8, "cde".toUTF8]
+def sh5StreamSinkPieces : List ByteArray := ["sha".toUTF8, "ke".toUTF8]
+
+def runSh5SingleStreamStreaming : IO Bool := do
+  let label := "SH5-SINGLE-STREAM(streaming)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [14000, 14042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/s5/stream/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single/stream" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let handler : PinnedStreamingHandler Unit := fun () request => do
+    let body ← sh5DrainPinned request.body
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      rec.events.modify fun xs => xs.push "handler")
+    pure { status := { code := 200 }, body := some (unknownLengthSource sh5StreamResponsePieces) }
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client sh5StreamRequest
+      readOneOrThrow client
+  let run ← withSingleStreamRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: the route reports no connection failure" 0 run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the streamed response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      let expectedBody := sh5StreamResponsePieces.foldl (fun acc p => acc ++ p) ByteArray.empty
+      let expectedFraming := chunkedFraming sh5StreamResponsePieces
+      ok := (← checkEq s!"{label}: the response carries chunked Transfer-Encoding"
+        #["chunked"] (headerValues parsed.headers "Transfer-Encoding")) && ok
+      ok := (← checkThat s!"{label}: the wire framing excludes chunk lines and terminal chunk"
+        "the wire bytes after the head are not the exact chunked payload framing"
+        (bytesAfterHead parsed.wire == some expectedFraming)) && ok
+      let obs ← observations.get
+      ok := (← checkSh5Normalish label parsed obs rec template sh5StreamFields
+        sh5StreamRequestBody expectedBody sh5StreamRequestBody.size expectedBody.size
+        "/single/stream") && ok
+      pure ok
+
+def runSh5SingleStreamSink : IO Bool := do
+  let label := "SH5-SINGLE-STREAM(sink)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [14000, 14042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/s5/stream/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single/stream" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let sinkWrites ← IO.mkRef (#[] : Array Http.Server.ResponseSinkStatus)
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let body ← sh5DrainStreaming request
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      rec.events.modify fun xs => xs.push "handler")
+    let head : Http.Server.StreamingResponseHead :=
+      { version := Version.http11, status := { code := 200 }, headers := #[] }
+    let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+      let status1 ← ResponseSink.write sink sh5StreamSinkPieces[0]!
+      let status2 ← ResponseSink.write sink sh5StreamSinkPieces[1]!
+      let status3 ← ResponseSink.end sink
+      pinnedIO (sinkWrites.modify fun xs => ((xs.push status1).push status2).push status3)
+    pure (.streaming head { trailers := #[], produce := producer })
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client sh5StreamRequest
+      readOneOrThrow client
+  let run ← withSingleSinkRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: the route reports no connection failure" 0 run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the streamed response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      let expectedBody := sh5StreamSinkPieces.foldl (fun acc p => acc ++ p) ByteArray.empty
+      let expectedFraming := chunkedFraming sh5StreamSinkPieces
+      ok := (← checkEq s!"{label}: the response carries chunked Transfer-Encoding"
+        #["chunked"] (headerValues parsed.headers "Transfer-Encoding")) && ok
+      ok := (← checkThat s!"{label}: the wire framing excludes chunk lines and terminal chunk"
+        "the wire bytes after the head are not the exact chunked payload framing"
+        (bytesAfterHead parsed.wire == some expectedFraming)) && ok
+      let writes ← sinkWrites.get
+      ok := (← checkEq s!"{label}: the sink producer's two writes and its end succeed"
+        #[ResponseSinkStatus.ok, ResponseSinkStatus.ok, ResponseSinkStatus.ok] writes) && ok
+      let obs ← observations.get
+      ok := (← checkSh5Normalish label parsed obs rec template sh5StreamFields
+        sh5StreamRequestBody expectedBody sh5StreamRequestBody.size expectedBody.size
+        "/single/stream") && ok
+      pure ok
+
+def runSh5SingleStream : IO Bool := do
+  let stream ← runSh5SingleStreamStreaming
+  let sink ← runSh5SingleStreamSink
+  pure (stream && sink)
+
+/-! ### SH5-SINGLE-LOCAL — handler Pinned.withLocal local on both single routes -/
+
+def sh5LocalTemplateOne : Http.Telemetry.RouteTemplate := { text := "/single/local/{id}/first" }
+def sh5LocalTemplateTwo : Http.Telemetry.RouteTemplate := { text := "/single/local/{id}/second" }
+def sh5LocalFields : List (String × String) := [("Host", "127.0.0.1")]
+def sh5LocalRequestOne : ByteArray := requestWithBody "GET" "/single/local/first" sh5LocalFields
+def sh5LocalRequestTwo : ByteArray := requestWithBody "GET" "/single/local/second" sh5LocalFields
+def sh5LocalBodyOne : ByteArray := "one".toUTF8
+def sh5LocalBodyTwo : ByteArray := "two".toUTF8
+
+def sh5LocalTelemetry (rec : Recorder) (clock : DeterministicClock)
+    (supplied : IO.Ref (Array LeanIn.Task.Local)) : ServerTelemetry :=
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single/local/first" then some sh5LocalTemplateOne
+    else if head.target == "/single/local/second" then some sh5LocalTemplateTwo
+    else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  rec.telemetry routeTemplate clock.nowMs localContext
+
+def sh5LocalClient : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port =>
+  withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh5LocalRequestOne
+    let first ← readOneOrThrow client
+    LeanIn.Net.Tcp.send client sh5LocalRequestTwo
+    let second ← readOneOrThrow client
+    pure #[first, second]
+
+def checkSh5Local (label : String) (rec : Recorder)
+    (responses : Array ParsedResponse) (observations : Array LocalObservation)
+    (supplied : Array LeanIn.Task.Local) : IO Bool := do
+  let mut ok := true
+  match responses[0]?, responses[1]? with
+  | some first, some second => do
+      ok := (← checkThat
+        s!"{label}: the first keep-alive response is 200 with the first handler body"
+        s!"observed status {first.statusCode} and body {describeBytes first.body}"
+        (first.statusCode == 200 && first.body == sh5LocalBodyOne)) && ok
+      ok := (← checkThat
+        s!"{label}: the second keep-alive response is 200 with the second handler body"
+        s!"observed status {second.statusCode} and body {describeBytes second.body}"
+        (second.statusCode == 200 && second.body == sh5LocalBodyTwo)) && ok
+  | _, _ => do
+      reportFailure s!"{label}: both keep-alive responses arrive"
+        "fewer than two responses were read"
+      ok := false
+  let targets := observations.map fun o => o.target
+  ok := (← checkEq s!"{label}: the handler runs once per keep-alive request in order"
+    #["/single/local/first", "/single/local/second"] targets) && ok
+  match observations[0]?, observations[1]?, supplied[0]?, supplied[1]? with
+  | some o0, some o1, some s0, some s1 => do
+      ok := (← checkThat
+        s!"{label}: the two supplied locals are distinct and carry non-absent TraceContexts"
+        "the supplied locals were equal or absent"
+        (!localsEqual s0 s1 && !s0.traceContext.isAbsent && !s1.traceContext.isAbsent)) && ok
+      ok := (← checkThat
+        s!"{label}: the first handler observes the first request's supplied TraceContext and request id"
+        s!"expected {reprStr s0.traceContext} id {s0.requestId}, observed {reprStr o0.beforeNested.traceContext} id {o0.beforeNested.requestId}"
+        (localsEqual o0.beforeNested s0 &&
+          o0.beforeNested.traceContext == s0.traceContext)) && ok
+      ok := (← checkThat
+        s!"{label}: the second handler observes the second request's distinct TraceContext and request id"
+        s!"expected {reprStr s1.traceContext} id {s1.requestId}, observed {reprStr o1.beforeNested.traceContext} id {o1.beforeNested.requestId}"
+        (localsEqual o1.beforeNested s1 &&
+          o1.beforeNested.traceContext == s1.traceContext &&
+          o1.beforeNested.traceContext != o0.beforeNested.traceContext)) && ok
+      ok := (← checkThat
+        s!"{label}: a nested Pinned.withLocal computation observes its own lexical local"
+        "the nested computation did not observe the nested local"
+        (localsEqual o0.nested nestedLocal && localsEqual o1.nested nestedLocal)) && ok
+      ok := (← checkThat
+        s!"{label}: the request local is restored after the nested Pinned.withLocal scope"
+        "the local after the nested scope did not equal the request local"
+        (localsEqual o0.afterNested o0.beforeNested &&
+          localsEqual o1.afterNested o1.beforeNested)) && ok
+  | _, _, _, _ => do
+      reportFailure s!"{label}: the handler and localContext observations are recorded"
+        s!"observed {observations.size} handler observations and {supplied.size} supplied locals"
+      ok := false
+  let startOne : ServerStart :=
+    { requestId := 0, parseRefusal := false, method := some .get,
+      routeTemplate := some sh5LocalTemplateOne, headers := sh5LocalFields.toArray }
+  let startTwo : ServerStart :=
+    { requestId := 1, parseRefusal := false, method := some .get,
+      routeTemplate := some sh5LocalTemplateTwo, headers := sh5LocalFields.toArray }
+  let lifecycleOne : Http.Telemetry.ServerLifecycle :=
+    { method := some .get, routeTemplate := some sh5LocalTemplateOne,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := 0, responseBytes := sh5LocalBodyOne.size },
+      durationMs := some 42 }
+  let lifecycleTwo : Http.Telemetry.ServerLifecycle :=
+    { method := some .get, routeTemplate := some sh5LocalTemplateTwo,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := 0, responseBytes := sh5LocalBodyTwo.size },
+      durationMs := some 42 }
+  let recOk ← checkTelemetryRecords
+    (s!"{label}: the two ServerStart records pair each request with its route template",
+     s!"{label}: the two ServerComplete records pair each request with its own lifecycle",
+     s!"{label}: the observer receives exactly two matching lifecycles in order",
+     "")
+    #[startOne, startTwo]
+    #[{ start := startOne, lifecycle := lifecycleOne },
+      { start := startTwo, lifecycle := lifecycleTwo }]
+    #[lifecycleOne, lifecycleTwo] rec
+  ok := recOk && ok
+  ok := (← checkEventSequence
+    s!"{label}: both keep-alive requests run start, handler, complete, and one observer call in order"
+    #["onStart", "handler", "onComplete", "observer.onServerComplete",
+      "onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+  ok := (← checkTargetsAbsent
+    s!"{label}: the raw request targets are absent from the telemetry records"
+    ["/single/local/first", "/single/local/second"] rec) && ok
+  pure ok
+
+def runSh5SingleLocalStream : IO Bool := do
+  let label := "SH5-SINGLE-LOCAL(streaming)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [14000, 14042, 14000, 14042]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let telemetry := sh5LocalTelemetry rec clock supplied
+  let observations ← IO.mkRef (#[] : Array LocalObservation)
+  let handler : PinnedStreamingHandler Unit := fun () request => do
+    let before ← LeanIn.Runtime.Pinned.«local»
+    let nested ← LeanIn.Runtime.Pinned.withLocal nestedLocal LeanIn.Runtime.Pinned.«local»
+    let after ← LeanIn.Runtime.Pinned.«local»
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push
+        { target := target, beforeNested := before, nested := nested, afterNested := after }
+      rec.events.modify fun xs => xs.push "handler")
+    if target == "/single/local/first" then
+      pure { status := { code := 200 }, body := some (finiteSource sh5LocalBodyOne) }
+    else if target == "/single/local/second" then
+      pure { status := { code := 200 }, body := some (finiteSource sh5LocalBodyTwo) }
+    else
+      pure { status := { code := 404 } }
+  let run ← withSingleStreamRoute 1 handler sh5LocalClient (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: the route reports no connection failure" 0 run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the two keep-alive requests produce their responses"
+        s!"the client failed: {error}"
+      pure false
+  | .ok responses => do
+      let obsArr ← observations.get
+      let supArr ← supplied.get
+      ok := (← checkSh5Local label rec responses obsArr supArr) && ok
+      pure ok
+
+def runSh5SingleLocalSink : IO Bool := do
+  let label := "SH5-SINGLE-LOCAL(sink)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [14000, 14042, 14000, 14042]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let telemetry := sh5LocalTelemetry rec clock supplied
+  let observations ← IO.mkRef (#[] : Array LocalObservation)
+  let handler : PinnedResponsePlanHandler Unit := fun () request => do
+    let before ← LeanIn.Runtime.Pinned.«local»
+    let nested ← LeanIn.Runtime.Pinned.withLocal nestedLocal LeanIn.Runtime.Pinned.«local»
+    let after ← LeanIn.Runtime.Pinned.«local»
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push
+        { target := target, beforeNested := before, nested := nested, afterNested := after }
+      rec.events.modify fun xs => xs.push "handler")
+    if target == "/single/local/first" then
+      pure (.finite { status := { code := 200 }, body := some (finiteSource sh5LocalBodyOne) })
+    else if target == "/single/local/second" then
+      pure (.finite { status := { code := 200 }, body := some (finiteSource sh5LocalBodyTwo) })
+    else
+      pure (.finite { status := { code := 404 } })
+  let run ← withSingleSinkRoute 1 handler sh5LocalClient (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: the route reports no connection failure" 0 run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the two keep-alive requests produce their responses"
+        s!"the client failed: {error}"
+      pure false
+  | .ok responses => do
+      let obsArr ← observations.get
+      let supArr ← supplied.get
+      ok := (← checkSh5Local label rec responses obsArr supArr) && ok
+      pure ok
+
+def runSh5SingleLocal : IO Bool := do
+  let stream ← runSh5SingleLocalStream
+  let sink ← runSh5SingleLocalSink
+  pure (stream && sink)
+
+/-! ### SH5-SINGLE-INERT — omitted and explicit none preserve both single routes -/
+
+def sh5InertResponseBody : ByteArray := "hello".toUTF8
+def sh5InertStreamPieces : List ByteArray := ["ab".toUTF8, "cde".toUTF8]
+def sh5InertStreamBody : ByteArray :=
+  sh5InertStreamPieces.foldl (fun acc p => acc ++ p) ByteArray.empty
+def sh5InertLimits : RequestLimits := { maxHeaderFields := 3, maxBodyBytes := some 4 }
+def sh5InertGetOne : ByteArray :=
+  requestWithBody "GET" "/single/inert/ok" [("Host", "127.0.0.1")]
+def sh5InertGetTwo : ByteArray :=
+  requestWithBody "GET" "/single/inert/ok2" [("Host", "127.0.0.1")]
+def sh5InertMalformedRequest : ByteArray :=
+  "GET /single/inert/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+def sh5InertHeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/single/inert/431" sh2HeadLimitFields
+def sh5InertFixedRequest : ByteArray :=
+  requestWithBody "POST" "/single/inert/413" sh2FixedFields sh2FixedBody
+def sh5InertDupRequest : ByteArray :=
+  requestWithBody "POST" "/single/inert/400" sh2DupFields
+def sh5InertTeRequest : ByteArray :=
+  requestWithBody "POST" "/single/inert/501" sh2TeFields
+def sh5InertStreamRequest : ByteArray :=
+  requestWithBody "GET" "/single/inert/stream" [("Host", "127.0.0.1")]
+
+structure Sh5InertResult where
+  normalOne : ParsedResponse
+  normalTwo : ParsedResponse
+  malformed : ReadOutcome
+  refusal431 : ReadOutcome
+  refusal413 : ReadOutcome
+  refusal400 : ReadOutcome
+  refusal501 : ReadOutcome
+  streamed : ParsedResponse
+
+def sh5OutcomeWire : ReadOutcome → ByteArray
+  | .complete response => response.wire
+  | .closed _ _ => ByteArray.empty
+  | .failed _ => ByteArray.empty
+
+def sh5InertWireEqual (a b : Sh5InertResult) : Bool :=
+  a.normalOne.wire == b.normalOne.wire && a.normalTwo.wire == b.normalTwo.wire &&
+  sh5OutcomeWire a.malformed == sh5OutcomeWire b.malformed &&
+  sh5OutcomeWire a.refusal431 == sh5OutcomeWire b.refusal431 &&
+  sh5OutcomeWire a.refusal413 == sh5OutcomeWire b.refusal413 &&
+  sh5OutcomeWire a.refusal400 == sh5OutcomeWire b.refusal400 &&
+  sh5OutcomeWire a.refusal501 == sh5OutcomeWire b.refusal501 &&
+  a.streamed.wire == b.streamed.wire
+
+def sh5InertClient : Nat → LeanIn.Task.EAsync IO.Error Sh5InertResult := fun port => do
+  let pair ← withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh5InertGetOne
+    let one ← readOneOrThrow client
+    LeanIn.Net.Tcp.send client sh5InertGetTwo
+    let two ← readOneOrThrow client
+    pure (one, two)
+  let malformed ← exchangeOutcome port sh5InertMalformedRequest
+  let refusal431 ← exchangeOutcome port sh5InertHeadLimitRequest
+  let refusal413 ← exchangeOutcome port sh5InertFixedRequest
+  let refusal400 ← exchangeOutcome port sh5InertDupRequest
+  let refusal501 ← exchangeOutcome port sh5InertTeRequest
+  let streamed ← exchangeOne port sh5InertStreamRequest
+  pure
+    { normalOne := pair.1
+      normalTwo := pair.2
+      malformed := malformed
+      refusal431 := refusal431
+      refusal413 := refusal413
+      refusal400 := refusal400
+      refusal501 := refusal501
+      streamed := streamed }
+
+def checkSh5InertMode (isSink : Bool) (label : String)
+    (run : SingleRun Sh5InertResult) (observations : Array InertObservation) :
+    IO (Option Sh5InertResult × Bool) := do
+  let mut ok := true
+  ok := (← checkSh5RouteOk label run) && ok
+  ok := (← checkEq s!"{label}: onBodyFailure receives the expected contained failures"
+    (if isSink then 0 else 1) run.failures.size) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the inert exchanges complete"
+        s!"the client failed: {error}"
+      pure (none, false)
+  | .ok result => do
+      let normalOk (response : ParsedResponse) : Bool :=
+        response.statusCode == 200 && response.body == sh5InertResponseBody &&
+        headerValues response.headers "Content-Length" ==
+          #[toString sh5InertResponseBody.size] &&
+        headerValues response.headers "Connection" == #[]
+      ok := (← checkThat
+        s!"{label}: the keep-alive normal GET keeps its 200 exact-body baseline"
+        s!"status {result.normalOne.statusCode}, body {describeBytes result.normalOne.body}, headers {reprStr result.normalOne.headers}"
+        (normalOk result.normalOne)) && ok
+      ok := (← checkThat
+        s!"{label}: the second keep-alive request keeps its 200 exact-body baseline"
+        s!"status {result.normalTwo.statusCode}, body {describeBytes result.normalTwo.body}, headers {reprStr result.normalTwo.headers}"
+        (normalOk result.normalTwo)) && ok
+      let streamedOk : Bool :=
+        result.streamed.statusCode == 200 && result.streamed.body == sh5InertStreamBody &&
+        headerValues result.streamed.headers "Transfer-Encoding" == #["chunked"] &&
+        bytesAfterHead result.streamed.wire == some (chunkedFraming sh5InertStreamPieces)
+      ok := (← checkThat
+        s!"{label}: the streamed response keeps its exact decoded body and chunked framing"
+        s!"status {result.streamed.statusCode}, body {describeBytes result.streamed.body}, headers {reprStr result.streamed.headers}"
+        streamedOk) && ok
+      if isSink then
+        ok := (← checkRefusalResponse
+          s!"{label}: the malformed head receives the sink fixed 400 close" result.malformed 400) && ok
+      else
+        ok := (← checkClosedEmpty
+          s!"{label}: the malformed head closes with no response bytes" result.malformed) && ok
+      ok := (← checkRefusalResponse
+        s!"{label}: the head over maxHeaderFields receives the existing 431 close"
+        result.refusal431 431) && ok
+      ok := (← checkRefusalResponse
+        s!"{label}: fixed body over maxBodyBytes receives the existing 413 close"
+        result.refusal413 413) && ok
+      ok := (← checkRefusalResponse
+        s!"{label}: duplicate Content-Length receives the existing 400 close"
+        result.refusal400 400) && ok
+      ok := (← checkRefusalResponse
+        s!"{label}: unsupported final transfer coding receives the existing 501 close"
+        result.refusal501 501) && ok
+      let targets := observations.map fun o => o.target
+      ok := (← checkEq s!"{label}: the handler runs for the two normal requests and streamed request in order"
+        #["/single/inert/ok", "/single/inert/ok2", "/single/inert/stream"] targets) && ok
+      let defaultLocalOk (observation : InertObservation) : Bool :=
+        observation.taskLocal.requestId == 0 && observation.taskLocal.traceContext.isAbsent &&
+        observation.taskLocal.deadline == none && observation.taskLocal.trace == ""
+      let describeLocals := String.intercalate ", "
+        (observations.toList.map fun observation =>
+          s!"id={observation.taskLocal.requestId} trace={reprStr observation.taskLocal.traceContext}")
+      ok := (← checkThat
+        s!"{label}: every handler observes the default Task.Local with absent TraceContext and request id 0"
+        s!"observed locals [{describeLocals}]"
+        (observations.all defaultLocalOk)) && ok
+      pure (some result, ok)
+
+structure Sh5InertModeRun where
+  run : SingleRun Sh5InertResult
+  observations : Array InertObservation
+
+def runSh5InertMode (isSink : Bool) (mode : TelemetryMode) :
+    IO (Option Sh5InertModeRun) := do
+  let observations ← IO.mkRef (#[] : Array InertObservation)
+  let run : SingleRun Sh5InertResult ←
+    if isSink then do
+      let handler : PinnedResponsePlanHandler Unit := fun () request => do
+        let ctxLocal ← LeanIn.Runtime.Pinned.«local»
+        let _ ← sh5DrainStreaming request
+        let target := request.head.target
+        pinnedIO (observations.modify fun xs => xs.push { target := target, taskLocal := ctxLocal })
+        if target == "/single/inert/stream" then do
+          let head : Http.Server.StreamingResponseHead :=
+            { version := Version.http11, status := { code := 200 }, headers := #[] }
+          let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+            let _ ← ResponseSink.write sink sh5InertStreamPieces[0]!
+            let _ ← ResponseSink.write sink sh5InertStreamPieces[1]!
+            let _ ← ResponseSink.end sink
+            pure ()
+          pure (.streaming head { trailers := #[], produce := producer })
+        else
+          pure (.finite { status := { code := 200 },
+                          body := some (finiteSource sh5InertResponseBody) })
+      withSingleSinkRoute 7 handler sh5InertClient (requestLimits := sh5InertLimits) (mode := mode)
+    else do
+      let handler : PinnedStreamingHandler Unit := fun () request => do
+        let ctxLocal ← LeanIn.Runtime.Pinned.«local»
+        let _ ← sh5DrainPinned request.body
+        let target := request.head.target
+        pinnedIO (observations.modify fun xs => xs.push { target := target, taskLocal := ctxLocal })
+        if target == "/single/inert/stream" then
+          pure { status := { code := 200 }, body := some (unknownLengthSource sh5InertStreamPieces) }
+        else
+          pure { status := { code := 200 }, body := some (finiteSource sh5InertResponseBody) }
+      withSingleStreamRoute 7 handler sh5InertClient (requestLimits := sh5InertLimits) (mode := mode)
+  let obs ← observations.get
+  pure (some { run := run, observations := obs })
+
+def runSh5InertKind (isSink : Bool) (labelPrefix : String) : IO Bool := do
+  match ← runSh5InertMode isSink .omitted with
+  | none => pure false
+  | some omitted => do
+      let mut ok := true
+      let omittedLabel := s!"{labelPrefix}(omitted)"
+      let omittedCheck ← checkSh5InertMode isSink omittedLabel omitted.run omitted.observations
+      ok := omittedCheck.2 && ok
+      match ← runSh5InertMode isSink (.explicit none) with
+      | none => pure false
+      | some noneRun => do
+          let noneLabel := s!"{labelPrefix}(explicit none)"
+          let noneCheck ← checkSh5InertMode isSink noneLabel noneRun.run noneRun.observations
+          ok := noneCheck.2 && ok
+          match omittedCheck.1, noneCheck.1 with
+          | some left, some right => do
+              ok := (← checkThat
+                s!"{labelPrefix}: omitted and explicit none produce identical wire bytes"
+                "the inert wire bytes differ between omitted and explicit none"
+                (sh5InertWireEqual left right)) && ok
+              let sameObs := omitted.observations.size == noneRun.observations.size &&
+                (List.range omitted.observations.size).all fun index =>
+                  match omitted.observations[index]?, noneRun.observations[index]? with
+                  | some a, some b =>
+                      a.target == b.target && localsEqual a.taskLocal b.taskLocal
+                  | _, _ => false
+              ok := (← checkThat
+                s!"{labelPrefix}: omitted and explicit none produce identical handler observations"
+                "the handler observations differ between omitted and explicit none"
+                sameObs) && ok
+          | _, _ => do
+              reportFailure
+                s!"{labelPrefix}: omitted and explicit none produce identical wire bytes and handler observations"
+                "at least one inert mode did not complete its exchanges"
+              ok := false
+          pure ok
+
+def runSh5SingleInert : IO Bool := do
+  let stream ← runSh5InertKind false "SH5-SINGLE-INERT(streaming)"
+  let sink ← runSh5InertKind true "SH5-SINGLE-INERT(sink)"
+  pure (stream && sink)
+
 /-! ## Entry point -/
 
 def runAll : IO UInt32 := do
@@ -4441,12 +5508,19 @@ def runAll : IO UInt32 := do
   let sh4CompatNormal ← runSh4CompatNormal
   let sh4CompatRefuse ← runSh4CompatRefuse
   let sh4Inert ← runSh4Inert
+  let sh5SingleNormal ← runSh5SingleNormal
+  let sh5SingleRefuse ← runSh5SingleRefuse
+  let sh5SingleStream ← runSh5SingleStream
+  let sh5SingleLocal ← runSh5SingleLocal
+  let sh5SingleInert ← runSh5SingleInert
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   let allOk := normal && parse && limits && framing && stream && localOk && inert
     && sh2Normal && sh2Refuse && sh2Local && sh2Inert
     && sh3Normal && sh3Refuse && sh3Cancel && sh3Local && sh3Inert
     && sh4StdNormal && sh4StdRefuse && sh4CompatNormal && sh4CompatRefuse && sh4Inert
+    && sh5SingleNormal && sh5SingleRefuse && sh5SingleStream && sh5SingleLocal
+    && sh5SingleInert
   if allOk && failures == 0 then do
     IO.println s!"Server telemetry contract: all assertions passed ({passes} PASS, {failures} FAIL)"
     pure 0
