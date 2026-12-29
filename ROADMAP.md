@@ -1,4 +1,4 @@
-# ROADMAP — HTTP telemetry follow-ups (#260 and #261)
+# ROADMAP — HTTP telemetry follow-ups (#260, #261 and #262)
 
 Follow-up to the v0.35.0 telemetry release:
 
@@ -11,7 +11,10 @@ Follow-up to the v0.35.0 telemetry release:
 - **CP (#261)** adds ambient and explicit per-call parent propagation for outbound client spans,
   a stable client lifecycle token across worker threads and streaming handles, and bounded
   destination role/redaction support in `HttpOtel.Client`.
-- **DOC** records both seams and their limits in the reader-facing documentation and check
+- **U (#262)** adds an additive unified H1/h2c streaming-sink route (TLS ALPN selection and
+  cleartext preface buffering/sniffing) taking both sink-plan handlers, per-protocol limits and
+  telemetry configs; existing H1/H2 sink routes remain unchanged.
+- **DOC** records all seams and their limits in the reader-facing documentation and check
   inventory.
 
 ## Decisions
@@ -39,8 +42,12 @@ Follow-up to the v0.35.0 telemetry release:
   fields instead of exposing real hosts/ports/signed URLs; W3C traceparent injection remains based
   on the started client span context. Existing real-destination mapping remains the default when
   no role is supplied.
-- Reader-facing docs for both items are owned by DOC after H2S and CP land; H2S/CP may include doc
-  comments in their own files but do not edit README/AGENTS/docs outside their owned paths.
+- The unified streaming-sink route (#262) reuses the existing H1/H2 sink drivers and carries the
+  new H2 server telemetry config; cleartext selection sniffs the h2c preface vs HTTP/1.1 with a
+  buffered prefix fed into the chosen driver and per-connection refusal of unknown prefaces; TLS
+  selection reuses the `serveTlsCarrierGroupPinned` ALPN semantics. Existing routes are unchanged.
+- Reader-facing docs for all items are owned by DOC after H2S, CP and U land; H2S/CP/U may include
+  doc comments in their own files but do not edit README/AGENTS/docs outside their owned paths.
 
 ## Not in this roadmap
 
@@ -146,12 +153,37 @@ Follow-up to the v0.35.0 telemetry release:
       "commit": "transport-leanin: parent client spans and key telemetry by lifecycle token"
     },
     {
+      "id": "U",
+      "title": "Unified H1/h2c streaming-sink serving route for TLS ALPN and cleartext preface selection",
+      "outcome": "An additive unified group streaming-sink route serves both an H1 PinnedResponsePlanHandler and an H2 H2ResponsePlanHandler on one listener, with per-protocol RequestLimits and H2Options/H2InlineOptions (including the new H2 server telemetry config) and H1 ServerTelemetry. TLS selects h2 or http/1.1 by ALPN with the same selection/refusal semantics as serveTlsCarrierGroupPinned; cleartext selects h2c prior knowledge vs HTTP/1.1 from a buffered connection prefix with per-connection refusal of unknown prefaces without stopping accept. Existing H1/H2 sink routes and semantics remain unchanged.",
+      "dependsOn": ["H2S"],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Unified.lean",
+        "packages/http-server-leanin/HttpServerLeanin.lean",
+        "packages/http-server-leanin/check/UnifiedSinkContract.lean",
+        "packages/http-server-leanin/check/contracts/RouteMatrixApiContract.lean",
+        "packages/http-server-leanin/lakefile.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback unified-sink contract serves H1 streaming-sink and h2c streaming-sink requests concurrently on one cleartext listener with pull-on-write backpressure, buffered preface handling and unknown-preface connection-local refusal, plus TLS ALPN h2/http1.1 selection and refusal controls",
+        "telemetry on both branches reports route template/headers/local/status/bytes/duration (H1 ServerTelemetry and H2ServerTelemetry) with inert defaults preserving behavior",
+        "existing H1/H2 sink, TLS, route-matrix and HTTP/2 contracts remain green",
+        "both review passes"
+      ],
+      "commit": "http-server-leanin: add unified H1/h2c streaming-sink route"
+    },
+    {
       "id": "DOC",
-      "title": "Document H2 server telemetry, client parenting and destination redaction",
-      "outcome": "Reader-facing docs and check inventories accurately describe the H2 start/complete seam and ServerH2 start-based adapter, legacy completion-only precedence, ambient/explicit client parenting and token pairing, destination role redaction, limits and check commands.",
+      "title": "Document H2 server telemetry, client parenting, destination redaction and unified sink route",
+      "outcome": "Reader-facing docs and check inventories accurately describe the H2 start/complete seam and ServerH2 start-based adapter, legacy completion-only precedence, ambient/explicit client parenting and token pairing, destination role redaction, the unified H1/h2c streaming-sink route and its ALPN/preface semantics, limits and check commands.",
       "dependsOn": [
         "H2S",
-        "CP"
+        "CP",
+        "U"
       ],
       "ownedPaths": [
         "docs/TELEMETRY.md",
@@ -165,7 +197,7 @@ Follow-up to the v0.35.0 telemetry release:
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "docs/TELEMETRY.md and package READMEs document the new APIs, precedence, parse-refusal/hook semantics, client parenting/token/redaction and limits with exact check commands",
+        "docs/TELEMETRY.md and package READMEs document the new APIs, precedence, parse-refusal/hook semantics, client parenting/token/redaction, unified sink route semantics and limits with exact check commands",
         "AGENTS.md check inventory and documentation shape checks pass",
         "both review passes"
       ],
