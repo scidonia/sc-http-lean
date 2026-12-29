@@ -255,6 +255,8 @@ def streamTraceLabel : Http.Session.StreamTraceEvent TestError → String
 structure Recorder where
   order : IO.Ref (Array String)
   starts : IO.Ref (Array Http.Telemetry.ClientStart)
+  hopContexts : IO.Ref (Array Http.Telemetry.HopContext)
+  attemptContexts : IO.Ref (Array Http.Telemetry.AttemptContext)
   payloads : IO.Ref (Array Http.Telemetry.PayloadObservation)
   attempts : IO.Ref (Array Http.Telemetry.AttemptObservation)
   retries : IO.Ref (Array Http.Telemetry.RetryObservation)
@@ -267,6 +269,8 @@ def Recorder.new : IO Recorder := do
   pure {
     order := ← IO.mkRef #[]
     starts := ← IO.mkRef #[]
+    hopContexts := ← IO.mkRef #[]
+    attemptContexts := ← IO.mkRef #[]
     payloads := ← IO.mkRef #[]
     attempts := ← IO.mkRef #[]
     retries := ← IO.mkRef #[]
@@ -281,9 +285,11 @@ def Recorder.observer (recorder : Recorder)
     (attemptHeaders : Http.Telemetry.AttemptContext → Request → IO (Array Header) :=
       fun _ _ => pure #[]) : Http.Telemetry.Observer := {
   prepareHop := fun context request => do
+    recorder.hopContexts.modify fun prior => prior.push context
     recorder.order.modify fun prior => prior.push s!"hop:{context.hop}"
     hopHeaders context request
   prepareAttempt := fun context request => do
+    recorder.attemptContexts.modify fun prior => prior.push context
     recorder.order.modify fun prior =>
       prior.push s!"attemptPrep:{context.hop}:{context.attempt}"
     attemptHeaders context request
@@ -2515,6 +2521,523 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
   ok := (← orderRec.invariants "TS8 retry redirect order") && ok
   pure ok
 
+/-! ## TS9/DR1: TraceContext parse/format round-trip and validation -/
+
+def checkTS9TraceContext : IO Bool := do
+  let mut ok := true
+  let traceId := "4bf92f3577b34da6a3ce929d0e0e4736"
+  let spanId := "00f067aa0ba902b7"
+  let traceparent := "00-" ++ traceId ++ "-" ++ spanId ++ "-01"
+  let traceState := "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+  ok := (← checkTrue "TS9/DR1: validTraceState accepts the canonical tracestate control"
+    (Http.Telemetry.TraceContext.validTraceState traceState)) && ok
+  ok := (← checkTrue "TS9/DR1: validTraceState rejects empty text"
+    (!Http.Telemetry.TraceContext.validTraceState "")) && ok
+  match Http.Telemetry.TraceContext.parse? traceparent (some traceState) with
+  | none => do
+      reportFailure "TS9/DR1: valid traceparent parses with valid tracestate"
+        "parse? returned none"
+      ok := false
+  | some ctx => do
+      ok := (← checkEq "TS9/DR1: parse? yields canonical traceId" traceId ctx.traceId) && ok
+      ok := (← checkEq "TS9/DR1: parse? yields canonical spanId" spanId ctx.spanId) && ok
+      ok := (← checkEq "TS9/DR1: parse? yields sampled traceFlags" 1 ctx.traceFlags) && ok
+      ok := (← checkEq "TS9/DR1: parse? carries valid tracestate unchanged"
+        (some traceState) ctx.traceState) && ok
+      let formatted := Http.Telemetry.TraceContext.format ctx
+      ok := (← checkEq "TS9/DR1: format reproduces the exact traceparent"
+        traceparent formatted) && ok
+      ok := (← checkEq "TS9/DR1: parse? (format ctx) ctx.traceState == some ctx"
+        (some ctx) (Http.Telemetry.TraceContext.parse? formatted ctx.traceState)) && ok
+      ok := (← checkEq "TS9/DR1: ofParts? builds the same canonical value"
+        (some ctx)
+        (Http.Telemetry.TraceContext.ofParts? traceId spanId 1 (some traceState))) && ok
+  match Http.Telemetry.TraceContext.parse? traceparent with
+  | none => do
+      reportFailure "TS9/DR1: valid traceparent without tracestate parses"
+        "parse? returned none"
+      ok := false
+  | some ctx => do
+      ok := (← checkEq "TS9/DR1: absent tracestate yields none"
+        (none : Option String) ctx.traceState) && ok
+      ok := (← checkEq "TS9/DR1: absent tracestate format round-trip"
+        (some ctx)
+        (Http.Telemetry.TraceContext.parse? (Http.Telemetry.TraceContext.format ctx)
+          ctx.traceState)) && ok
+  let normalizedEmpty := Http.Telemetry.TraceContext.parse? traceparent (some "")
+  let normalizedWhitespace := Http.Telemetry.TraceContext.parse? traceparent (some " \t\r\n")
+  let normalizedAbsent := Http.Telemetry.TraceContext.parse? traceparent none
+  match normalizedEmpty, normalizedWhitespace, normalizedAbsent with
+  | some emptyCtx, some wsCtx, some absentCtx => do
+      ok := (← checkEq "TS9/DR1: absent tracestate parses as none"
+        (none : Option String) absentCtx.traceState) && ok
+      ok := (← checkEq "TS9/DR1: empty tracestate normalizes to none"
+        (some absentCtx) (some emptyCtx)) && ok
+      ok := (← checkEq "TS9/DR1: whitespace-only tracestate normalizes to none"
+        (some absentCtx) (some wsCtx)) && ok
+  | _, _, _ => do
+      reportFailure "TS9/DR1: empty and whitespace-only tracestate parse to none-bearing values"
+        "one of the normalized parses returned none"
+      ok := false
+  ok := (← checkEq "TS9/DR1: ofParts? defaults traceFlags to sampled 1 and state to none"
+    (Http.Telemetry.TraceContext.parse? traceparent)
+    (Http.Telemetry.TraceContext.ofParts? traceId spanId)) && ok
+  ok := (← checkEq "TS9/DR1: ofParts? normalizes whitespace-only tracestate to none"
+    (Http.Telemetry.TraceContext.ofParts? traceId spanId)
+    (Http.Telemetry.TraceContext.ofParts? traceId spanId 1 (some "   "))) && ok
+  let flagCases : List (String × Nat) :=
+    [("00", 0), ("01", 1), ("09", 9), ("0a", 10), ("ff", 255)]
+  for entry in flagCases do
+    let (flagText, flagNat) := entry
+    let tp := "00-" ++ traceId ++ "-" ++ spanId ++ "-" ++ flagText
+    match Http.Telemetry.TraceContext.parse? tp with
+    | none => do
+        reportFailure s!"TS9/DR1: traceFlags {flagText} parse" "parse? returned none"
+        ok := false
+    | some ctx => do
+        ok := (← checkEq s!"TS9/DR1: traceFlags {flagText} parses to {flagNat}"
+          flagNat ctx.traceFlags) && ok
+        ok := (← checkEq s!"TS9/DR1: format emits two lowercase hex digits for {flagNat}"
+          tp (Http.Telemetry.TraceContext.format ctx)) && ok
+        ok := (← checkEq s!"TS9/DR1: flags {flagText} round-trip"
+          (some ctx)
+          (Http.Telemetry.TraceContext.parse? (Http.Telemetry.TraceContext.format ctx)
+            ctx.traceState)) && ok
+
+  let traceIdUpper := "4BF92F3577B34DA6A3CE929D0E0E4736"
+  let spanIdUpper := "00F067AA0BA902B7"
+  let traceIdShort := "4bf92f3577b34da6a3ce929d0e0e473"
+  let spanIdShort := "00f067aa0ba902b"
+  let zero32 := String.ofList (List.replicate 32 '0')
+  let zero16 := String.ofList (List.replicate 16 '0')
+  let invalidTraceparents : List (String × String) := [
+    ("uppercase traceId", "00-" ++ traceIdUpper ++ "-" ++ spanId ++ "-01"),
+    ("uppercase spanId", "00-" ++ traceId ++ "-" ++ spanIdUpper ++ "-01"),
+    ("uppercase flags", "00-" ++ traceId ++ "-" ++ spanId ++ "-0A"),
+    ("version other than 00", "01-" ++ traceId ++ "-" ++ spanId ++ "-01"),
+    ("short traceId", "00-" ++ traceIdShort ++ "-" ++ spanId ++ "-01"),
+    ("long traceId", "00-" ++ traceId ++ "0-" ++ spanId ++ "-01"),
+    ("short spanId", "00-" ++ traceId ++ "-" ++ spanIdShort ++ "-01"),
+    ("long spanId", "00-" ++ traceId ++ "-" ++ spanId ++ "0-01"),
+    ("all-zero traceId", "00-" ++ zero32 ++ "-" ++ spanId ++ "-01"),
+    ("all-zero spanId", "00-" ++ traceId ++ "-" ++ zero16 ++ "-01"),
+    ("non-hex flags", "00-" ++ traceId ++ "-" ++ spanId ++ "-0g"),
+    ("one-digit flags", "00-" ++ traceId ++ "-" ++ spanId ++ "-1"),
+    ("three-digit flags", "00-" ++ traceId ++ "-" ++ spanId ++ "-001"),
+    ("extra field", traceparent ++ "-extra"),
+    ("wrong separator", "00_" ++ traceId ++ "_" ++ spanId ++ "_01"),
+    ("leading whitespace", " " ++ traceparent),
+    ("trailing whitespace", traceparent ++ " "),
+    ("internal whitespace", "00-" ++ traceId ++ "- " ++ spanId ++ "-01")
+  ]
+  for entry in invalidTraceparents do
+    let (label, tp) := entry
+    match Http.Telemetry.TraceContext.parse? tp with
+    | none => ok := (← checkTrue s!"TS9/DR1: rejects traceparent with {label}" true) && ok
+    | some ctx => do
+        reportFailure s!"TS9/DR1: rejects traceparent with {label}" s!"parsed to {repr ctx}"
+        ok := false
+
+  let longValue := String.ofList (List.replicate 250 'b')
+  let tooLongState :=
+    "a=" ++ longValue ++ ",b=" ++ longValue ++ ",c=" ++ String.ofList (List.replicate 20 'd')
+  let tooManyMembers := String.intercalate "," (List.replicate 33 "a=1")
+  let invalidTracestates : List (String × String) := [
+    ("empty member", "a=1,,b=2"),
+    ("leading empty member", ",a=1"),
+    ("trailing empty member", "a=1,"),
+    ("control character", String.ofList ['a', '=', Char.ofNat 0, 'b']),
+    ("newline", "a=b\nc"),
+    ("non-ASCII value", String.ofList ['a', '=', Char.ofNat 233]),
+    ("over 512 bytes", tooLongState),
+    ("more than 32 members", tooManyMembers),
+    ("leading whitespace", " a=1"),
+    ("trailing whitespace", "a=1 "),
+    ("whitespace after comma", "a=1, b=2"),
+    ("uppercase key", "Bad=1"),
+    ("invalid key character", "a b=1"),
+    ("empty key", "=1"),
+    ("missing equals", "abc"),
+    ("multiple equals", "a=b=c"),
+    ("overlong value", "a=" ++ String.ofList (List.replicate 257 'c'))
+  ]
+  for entry in invalidTracestates do
+    let (label, text) := entry
+    let parses := Http.Telemetry.TraceContext.parse? traceparent (some text)
+    let validFlag := Http.Telemetry.TraceContext.validTraceState text
+    if parses.isNone && !validFlag then
+      ok := (← checkTrue s!"TS9/DR1: rejects invalid tracestate: {label}" true) && ok
+    else do
+      reportFailure s!"TS9/DR1: rejects invalid tracestate: {label}"
+        s!"parse?={repr parses}, validTraceState={validFlag}"
+      ok := false
+
+  let invalidParts : List (String × Option Http.Telemetry.TraceContext) := [
+    ("traceFlags > 255", Http.Telemetry.TraceContext.ofParts? traceId spanId 256),
+    ("all-zero traceId", Http.Telemetry.TraceContext.ofParts? zero32 spanId 1),
+    ("all-zero spanId", Http.Telemetry.TraceContext.ofParts? traceId zero16 1),
+    ("uppercase traceId", Http.Telemetry.TraceContext.ofParts? traceIdUpper spanId 1),
+    ("uppercase spanId", Http.Telemetry.TraceContext.ofParts? traceId spanIdUpper 1),
+    ("short traceId", Http.Telemetry.TraceContext.ofParts? traceIdShort spanId 1),
+    ("long traceId", Http.Telemetry.TraceContext.ofParts? (traceId ++ "0") spanId 1),
+    ("short spanId", Http.Telemetry.TraceContext.ofParts? traceId spanIdShort 1),
+    ("long spanId", Http.Telemetry.TraceContext.ofParts? traceId (spanId ++ "0") 1),
+    ("invalid tracestate",
+      Http.Telemetry.TraceContext.ofParts? traceId spanId 1 (some "Bad=1"))
+  ]
+  for entry in invalidParts do
+    let (label, value) := entry
+    match value with
+    | none => ok := (← checkTrue s!"TS9/DR1: ofParts? rejects {label}" true) && ok
+    | some built => do
+        reportFailure s!"TS9/DR1: ofParts? rejects {label}" s!"built {repr built}"
+        ok := false
+  match Http.Telemetry.TraceContext.ofParts? traceId spanId 255 none with
+  | none => do
+      reportFailure "TS9/DR1: ofParts? accepts traceFlags 255 control"
+        "ofParts? returned none"
+      ok := false
+  | some built => do
+      ok := (← checkEq "TS9/DR1: ofParts? preserves traceFlags 255" 255 built.traceFlags) && ok
+      ok := (← checkEq "TS9/DR1: ofParts? control formats with ff flags"
+        ("00-" ++ traceId ++ "-" ++ spanId ++ "-ff")
+        (Http.Telemetry.TraceContext.format built)) && ok
+  pure ok
+
+/-! ## TS10/DR2: DestinationRole bounds validation -/
+
+def checkTS10DestinationRole : IO Bool := do
+  let mut ok := true
+  ok := (← checkEq "TS10/DR2: maxLength is 64"
+    64 Http.Telemetry.DestinationRole.maxLength) && ok
+  let role64 := String.ofList (List.replicate 64 'a')
+  let validRoles : List String :=
+    ["a", "Z", "0", "storage.read", "A-Z_a-z.0-9", role64]
+  for text in validRoles do
+    let label := reprStr text
+    let role? := Http.Telemetry.DestinationRole.of? text
+    let validFlag := Http.Telemetry.DestinationRole.valid text
+    ok := (← checkTrue s!"TS10/DR2: accepts valid role {label}"
+      (validFlag && role?.isSome)) && ok
+    ok := (← checkEq s!"TS10/DR2: valid agrees with of? for valid role {label}"
+      validFlag role?.isSome) && ok
+    match role? with
+    | some role =>
+        ok := (← checkEq s!"TS10/DR2: accepted role {label} exposes equal text"
+          text role.text) && ok
+    | none => do
+        reportFailure s!"TS10/DR2: accepted role {label} exposes equal text"
+          "of? returned none"
+        ok := false
+  let invalidRoles : List (String × String) := [
+    ("empty", ""),
+    ("overlong 65 bytes", String.ofList (List.replicate 65 'a')),
+    ("space", "role name"),
+    ("tab", "role\tname"),
+    ("newline", "role\nname"),
+    ("control character", String.ofList ['r', 'o', 'l', 'e', Char.ofNat 0]),
+    ("non-ASCII character", String.ofList ['r', 'o', 'l', 'e', Char.ofNat 233]),
+    ("colon", "host:443"),
+    ("slash", "storage/read"),
+    ("question mark", "role?x=1"),
+    ("ampersand", "role&x=1"),
+    ("equals", "role=x"),
+    ("percent", "role%20name"),
+    ("at sign", "user@host"),
+    ("plus", "role+name"),
+    ("hash", "role#frag")
+  ]
+  for entry in invalidRoles do
+    let (label, text) := entry
+    let labelText := reprStr text
+    let role? := Http.Telemetry.DestinationRole.of? text
+    let validFlag := Http.Telemetry.DestinationRole.valid text
+    ok := (← checkTrue s!"TS10/DR2: rejects {label} ({labelText})"
+      (role?.isNone && !validFlag)) && ok
+    ok := (← checkEq s!"TS10/DR2: valid agrees with of? for invalid {label}"
+      validFlag role?.isSome) && ok
+  pure ok
+
+/-! ## TS11/DR3: additive defaulted fields and inert/session compatibility -/
+
+def checkTS11AdditiveDefaults : IO Bool := do
+  let mut ok := true
+  let url ← fixtureUrl "/dr3"
+  let status200 : Status := { code := 200 }
+  let oldStart : Http.Telemetry.ClientStart :=
+    { method := .get, url, protocol := (none : Option Http.Protocol.Selected) }
+  let oldStartMinimal : Http.Telemetry.ClientStart := { method := .get, url }
+  let explicitStart : Http.Telemetry.ClientStart :=
+    { method := .get, url, protocol := none, requestId := 0,
+      parent := none, destinationRole := none }
+  ok := (← checkEq "TS11/DR3: old-shaped ClientStart defaults equal explicit defaults"
+    explicitStart oldStart) && ok
+  ok := (← checkEq "TS11/DR3: minimal old-shaped ClientStart defaults equal explicit defaults"
+    explicitStart oldStartMinimal) && ok
+  ok := (← checkEq "TS11/DR3: ClientStart default requestId" 0 oldStart.requestId) && ok
+  ok := (← checkEq "TS11/DR3: ClientStart default parent"
+    (none : Option Http.Telemetry.TraceContext) oldStart.parent) && ok
+  ok := (← checkEq "TS11/DR3: ClientStart default destinationRole"
+    (none : Option Http.Telemetry.DestinationRole) oldStart.destinationRole) && ok
+
+  let oldHop : Http.Telemetry.HopContext := { hop := 2 }
+  let explicitHop : Http.Telemetry.HopContext :=
+    { hop := 2, requestId := 0, parent := none, destinationRole := none }
+  ok := (← checkEq "TS11/DR3: old-shaped HopContext defaults equal explicit defaults"
+    explicitHop oldHop) && ok
+  ok := (← checkEq "TS11/DR3: HopContext default requestId" 0 oldHop.requestId) && ok
+  ok := (← checkEq "TS11/DR3: HopContext default parent"
+    (none : Option Http.Telemetry.TraceContext) oldHop.parent) && ok
+  ok := (← checkEq "TS11/DR3: HopContext default destinationRole"
+    (none : Option Http.Telemetry.DestinationRole) oldHop.destinationRole) && ok
+
+  let oldAttemptContext : Http.Telemetry.AttemptContext := { hop := 1, attempt := 2 }
+  let explicitAttemptContext : Http.Telemetry.AttemptContext :=
+    { hop := 1, attempt := 2, requestId := 0, parent := none, destinationRole := none }
+  ok := (← checkEq "TS11/DR3: old-shaped AttemptContext defaults equal explicit defaults"
+    explicitAttemptContext oldAttemptContext) && ok
+  ok := (← checkEq "TS11/DR3: AttemptContext default requestId"
+    0 oldAttemptContext.requestId) && ok
+  ok := (← checkEq "TS11/DR3: AttemptContext default parent"
+    (none : Option Http.Telemetry.TraceContext) oldAttemptContext.parent) && ok
+  ok := (← checkEq "TS11/DR3: AttemptContext default destinationRole"
+    (none : Option Http.Telemetry.DestinationRole) oldAttemptContext.destinationRole) && ok
+
+  let oldAttempt : Http.Telemetry.AttemptObservation :=
+    { hop := 1, attempt := 2, outcome := .response status200,
+      bytes := { requestBytes := 3, responseBytes := 4 } }
+  let explicitAttempt : Http.Telemetry.AttemptObservation :=
+    { hop := 1, attempt := 2, outcome := .response status200,
+      bytes := { requestBytes := 3, responseBytes := 4 },
+      requestId := 0, parent := none, destinationRole := none }
+  ok := (← checkEq
+    "TS11/DR3: old-shaped AttemptObservation defaults equal explicit defaults"
+    explicitAttempt oldAttempt) && ok
+  ok := (← checkEq "TS11/DR3: AttemptObservation default requestId"
+    0 oldAttempt.requestId) && ok
+  ok := (← checkEq "TS11/DR3: AttemptObservation default parent"
+    (none : Option Http.Telemetry.TraceContext) oldAttempt.parent) && ok
+  ok := (← checkEq "TS11/DR3: AttemptObservation default destinationRole"
+    (none : Option Http.Telemetry.DestinationRole) oldAttempt.destinationRole) && ok
+
+  let oldLifecycle : Http.Telemetry.ClientLifecycle :=
+    { method := .get, url, outcome := .response status200, retries := 1, redirects := 1,
+      bytes := { requestBytes := 3, responseBytes := 4 }, durationMs := none }
+  let explicitLifecycle : Http.Telemetry.ClientLifecycle :=
+    { method := .get, url, outcome := .response status200, retries := 1, redirects := 1,
+      bytes := { requestBytes := 3, responseBytes := 4 }, durationMs := none,
+      requestId := 0, parent := none, destinationRole := none }
+  ok := (← checkEq
+    "TS11/DR3: old-shaped ClientLifecycle defaults equal explicit defaults"
+    explicitLifecycle oldLifecycle) && ok
+  ok := (← checkEq "TS11/DR3: ClientLifecycle default requestId"
+    0 oldLifecycle.requestId) && ok
+  ok := (← checkEq "TS11/DR3: ClientLifecycle default parent"
+    (none : Option Http.Telemetry.TraceContext) oldLifecycle.parent) && ok
+  ok := (← checkEq "TS11/DR3: ClientLifecycle default destinationRole"
+    (none : Option Http.Telemetry.DestinationRole) oldLifecycle.destinationRole) && ok
+
+  let rendered : List String :=
+    [reprStr oldStart, reprStr oldHop, reprStr oldAttemptContext, reprStr oldAttempt,
+      reprStr oldLifecycle]
+  ok := (← checkTrue "TS11/DR3: derived Repr renders all five old-shaped records"
+    (rendered.all fun text => !text.isEmpty)) && ok
+  let differingStart : Http.Telemetry.ClientStart := { method := .post, url }
+  ok := (← checkTrue "TS11/DR3: ClientStart equality distinguishes existing fields"
+    (oldStart != differingStart)) && ok
+  ok := (← checkTrue "TS11/DR3: HopContext equality distinguishes existing fields"
+    (oldHop != ({ hop := 3 } : Http.Telemetry.HopContext))) && ok
+
+  -- Observer.inert retains defaults: no header injection even with populated contexts.
+  match Http.Telemetry.TraceContext.parse? "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      Http.Telemetry.DestinationRole.of? "storage.read" with
+  | some parent, some role => do
+      let hopWithFields : Http.Telemetry.HopContext :=
+        { hop := 1, requestId := 42, parent := some parent, destinationRole := some role }
+      let attemptWithFields : Http.Telemetry.AttemptContext :=
+        { hop := 1, attempt := 2, requestId := 42, parent := some parent,
+          destinationRole := some role }
+      let probeRequest : Request := { method := .get, url }
+      let hopHeaders ← Http.Telemetry.Observer.inert.prepareHop hopWithFields probeRequest
+      ok := (← checkEq
+        "TS11/DR3: inert prepareHop injects no headers even with populated context"
+        (#[] : Array Header) hopHeaders) && ok
+      let attemptHeaders ←
+        Http.Telemetry.Observer.inert.prepareAttempt attemptWithFields probeRequest
+      ok := (← checkEq
+        "TS11/DR3: inert prepareAttempt injects no headers even with populated context"
+        (#[] : Array Header) attemptHeaders) && ok
+  | _, _ => do
+      reportFailure "TS11/DR3: inert observer probe fixtures parse"
+        "the valid traceparent or destination role fixture was refused"
+      ok := false
+  let inertUrl ← fixtureUrl "/dr3-inert"
+  let inertHeaders ← headerArray [("X-Caller", "keep")]
+  let inertRequest : Request :=
+    { method := .post, url := inertUrl, headers := inertHeaders, body := "body".toUTF8 }
+  let inertResponse ← responseWith 200 "ok".toUTF8
+  let inertRec ← Recorder.new
+  let inertRequests ← IO.mkRef #[]
+  let inertScript ← IO.mkRef [.ok inertResponse]
+  let inertSession : Http.Session.Session TestError := {
+    config := inertRec.config Http.Telemetry.Observer.inert
+    transport := { send := scriptedSend inertRec inertRequests inertScript } }
+  let inertOutcome ← Http.Session.Session.run inertSession inertRequest
+  match inertOutcome with
+  | .ok response =>
+      ok := (← checkResponse "TS11/DR3: inert observer session returns the response"
+        inertResponse response) && ok
+  | .error failure => do
+      reportFailure "TS11/DR3: inert observer session returns the response"
+        (reprStr failure)
+      ok := false
+  let inertSent ← inertRequests.get
+  match inertSent[0]? with
+  | some sent =>
+      ok := (← checkSameRequest
+        "TS11/DR3: inert observer injects no headers into the sent request"
+        inertRequest sent) && ok
+  | none => do
+      reportFailure "TS11/DR3: inert observer sends one request"
+        "no request reached the transport"
+      ok := false
+  let inertCallbacksEmpty :=
+    (← inertRec.starts.get).isEmpty && (← inertRec.hopContexts.get).isEmpty
+      && (← inertRec.attemptContexts.get).isEmpty && (← inertRec.payloads.get).isEmpty
+      && (← inertRec.attempts.get).isEmpty && (← inertRec.retries.get).isEmpty
+      && (← inertRec.redirects.get).isEmpty && (← inertRec.lifecycles.get).isEmpty
+      && (← inertRec.servers.get) == 0
+  ok := (← checkTrue "TS11/DR3: inert observer emits no observation callbacks"
+    inertCallbacksEmpty) && ok
+
+  -- Session run delivers defaulted fields with existing fields and order intact.
+  let sessionUrl ← parseUrl "http://127.0.0.1:8080/dr3?x=1"
+  let sessionRequest : Request :=
+    { method := .post, url := sessionUrl, body := "12345".toUTF8 }
+  let sessionResponse ← responseWith 200 "abcd".toUTF8
+  let recorder ← Recorder.new
+  let requests ← IO.mkRef #[]
+  let script ← IO.mkRef [.ok sessionResponse]
+  let session : Http.Session.Session TestError := {
+    config := recorder.config (recorder.observer)
+    transport := { send := scriptedSend recorder requests script } }
+  let outcome ← Http.Session.Session.run session sessionRequest
+  match outcome with
+  | .ok response =>
+      ok := (← checkResponse "TS11/DR3: session run returns the response"
+        sessionResponse response) && ok
+  | .error failure => do
+      reportFailure "TS11/DR3: session run returns the response" (reprStr failure)
+      ok := false
+  let starts ← recorder.starts.get
+  ok := (← checkEq "TS11/DR3: session records one onClientStart" 1 starts.size) && ok
+  match starts[0]? with
+  | some start => do
+      let expectedStart : Http.Telemetry.ClientStart :=
+        { method := .post, url := sessionUrl, protocol := none,
+          requestId := 0, parent := none, destinationRole := none }
+      ok := (← checkEq
+        "TS11/DR3: onClientStart delivers defaults with existing method/url/protocol"
+        expectedStart start) && ok
+      ok := (← checkEq "TS11/DR3: onClientStart requestId default" 0 start.requestId) && ok
+      ok := (← checkEq "TS11/DR3: onClientStart parent default"
+        (none : Option Http.Telemetry.TraceContext) start.parent) && ok
+      ok := (← checkEq "TS11/DR3: onClientStart destinationRole default"
+        (none : Option Http.Telemetry.DestinationRole) start.destinationRole) && ok
+  | none => do
+      reportFailure "TS11/DR3: session records onClientStart" "no start was recorded"
+      ok := false
+  let hopContexts ← recorder.hopContexts.get
+  ok := (← checkEq "TS11/DR3: session records one prepareHop context"
+    1 hopContexts.size) && ok
+  match hopContexts[0]? with
+  | some context => do
+      let expectedHop : Http.Telemetry.HopContext :=
+        { hop := 0, requestId := 0, parent := none, destinationRole := none }
+      ok := (← checkEq "TS11/DR3: prepareHop receives defaulted fields"
+        expectedHop context) && ok
+      ok := (← checkEq "TS11/DR3: prepareHop requestId default" 0 context.requestId) && ok
+      ok := (← checkEq "TS11/DR3: prepareHop parent default"
+        (none : Option Http.Telemetry.TraceContext) context.parent) && ok
+      ok := (← checkEq "TS11/DR3: prepareHop destinationRole default"
+        (none : Option Http.Telemetry.DestinationRole) context.destinationRole) && ok
+  | none => do
+      reportFailure "TS11/DR3: session records prepareHop" "no hop context was recorded"
+      ok := false
+  let attemptContexts ← recorder.attemptContexts.get
+  ok := (← checkEq "TS11/DR3: session records one prepareAttempt context"
+    1 attemptContexts.size) && ok
+  match attemptContexts[0]? with
+  | some context => do
+      let expectedAttemptContext : Http.Telemetry.AttemptContext :=
+        { hop := 0, attempt := 1, requestId := 0, parent := none, destinationRole := none }
+      ok := (← checkEq "TS11/DR3: prepareAttempt receives defaulted fields"
+        expectedAttemptContext context) && ok
+      ok := (← checkEq "TS11/DR3: prepareAttempt requestId default"
+        0 context.requestId) && ok
+      ok := (← checkEq "TS11/DR3: prepareAttempt parent default"
+        (none : Option Http.Telemetry.TraceContext) context.parent) && ok
+      ok := (← checkEq "TS11/DR3: prepareAttempt destinationRole default"
+        (none : Option Http.Telemetry.DestinationRole) context.destinationRole) && ok
+  | none => do
+      reportFailure "TS11/DR3: session records prepareAttempt"
+        "no attempt context was recorded"
+      ok := false
+  let attempts ← recorder.attempts.get
+  ok := (← checkEq "TS11/DR3: session records one onAttempt" 1 attempts.size) && ok
+  match attempts[0]? with
+  | some attempt => do
+      let expectedAttempt : Http.Telemetry.AttemptObservation :=
+        { hop := 0, attempt := 1, outcome := .response status200,
+          bytes := { requestBytes := 5, responseBytes := 4 },
+          requestId := 0, parent := none, destinationRole := none }
+      ok := (← checkEq "TS11/DR3: onAttempt delivers defaults with existing fields"
+        expectedAttempt attempt) && ok
+      ok := (← checkEq "TS11/DR3: onAttempt requestId default" 0 attempt.requestId) && ok
+      ok := (← checkEq "TS11/DR3: onAttempt parent default"
+        (none : Option Http.Telemetry.TraceContext) attempt.parent) && ok
+      ok := (← checkEq "TS11/DR3: onAttempt destinationRole default"
+        (none : Option Http.Telemetry.DestinationRole) attempt.destinationRole) && ok
+  | none => do
+      reportFailure "TS11/DR3: session records onAttempt" "no attempt was recorded"
+      ok := false
+  let lifecycles ← recorder.lifecycles.get
+  ok := (← checkEq "TS11/DR3: session records one onClientComplete"
+    1 lifecycles.size) && ok
+  match lifecycles[0]? with
+  | some lifecycle => do
+      let expectedLifecycle : Http.Telemetry.ClientLifecycle :=
+        { method := .post, url := sessionUrl, outcome := .response status200,
+          retries := 0, redirects := 0,
+          bytes := { requestBytes := 5, responseBytes := 4 },
+          durationMs := none, requestId := 0, parent := none, destinationRole := none }
+      ok := (← checkEq "TS11/DR3: onClientComplete delivers defaults with existing fields"
+        expectedLifecycle lifecycle) && ok
+      ok := (← checkEq "TS11/DR3: onClientComplete requestId default"
+        0 lifecycle.requestId) && ok
+      ok := (← checkEq "TS11/DR3: onClientComplete parent default"
+        (none : Option Http.Telemetry.TraceContext) lifecycle.parent) && ok
+      ok := (← checkEq "TS11/DR3: onClientComplete destinationRole default"
+        (none : Option Http.Telemetry.DestinationRole) lifecycle.destinationRole) && ok
+  | none => do
+      reportFailure "TS11/DR3: session records onClientComplete"
+        "no lifecycle was recorded"
+      ok := false
+  let order ← recorder.order.get
+  ok := (← checkEq "TS11/DR3: preparation callback order is unchanged"
+    (#["clientStart", "hop:0", "attemptPrep:0:1"] : Array String)
+    (prepSequence order)) && ok
+  ok := (← checkEq "TS11/DR3: attempt trace sequence is unchanged"
+    (#["traceAttempt:POST:/dr3:1:ok:200"] : Array String)
+    (traceSequence order)) && ok
+  ok := (← checkBefore "TS11/DR3: onClientStart precedes prepareHop"
+    (indexOfEvent "clientStart" order) (indexOfEvent "hop:0" order)) && ok
+  ok := (← checkBefore "TS11/DR3: onAttempt precedes onClientComplete"
+    (indexOfEvent "attempt:0:1" order) (indexOfEvent "clientComplete" order)) && ok
+  ok := (← checkByteSums "TS11/DR3" recorder) && ok
+  ok := (← recorder.invariants "TS11/DR3") && ok
+  pure ok
+
 /-! ## TS6: compiler-resolved import closure -/
 
 private def httpModuleNames : IO (Array Lean.Name) := do
@@ -2605,8 +3128,11 @@ unsafe def main : IO Unit := do
   let ts5 ← TelemetryCheck.checkTS5ByteAccounting
   let ts7 ← TelemetryCheck.checkTS7ClientStartAndPayloads
   let ts8 ← TelemetryCheck.checkTS8TerminalOutcomesAndInvariants
+  let ts9 ← TelemetryCheck.checkTS9TraceContext
+  let ts10 ← TelemetryCheck.checkTS10DestinationRole
+  let ts11 ← TelemetryCheck.checkTS11AdditiveDefaults
   let ts6 ← TelemetryCheck.checkTS6ImportClosure
-  let all := ts1 && ts2 && ts3 && ts4 && ts5 && ts6 && ts7 && ts8
+  let all := ts1 && ts2 && ts3 && ts4 && ts5 && ts6 && ts7 && ts8 && ts9 && ts10 && ts11
   if all then
     IO.println "http/telemetry check: all assertions passed"
   else
