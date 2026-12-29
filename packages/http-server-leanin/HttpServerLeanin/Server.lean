@@ -2152,6 +2152,21 @@ private def completeAfterRefusalWrite (telemetry? : Option ServerLifecycleState)
         LeanIn.Runtime.Pinned.liftIO (state.complete (serverErrorOutcome error))
         throw error
 
+/-- Run a post-start head-phase action and, when telemetry is active, complete its lifecycle once
+with `serverErrorOutcome error` before rethrowing any failure. The inert `none` path runs the
+action unchanged with no wrapper. -/
+private def completeLifecycleOnError {α : Type}
+    (telemetry? : Option ServerLifecycleState)
+    (action : LeanIn.Runtime.Pinned α) : LeanIn.Runtime.Pinned α :=
+  match telemetry? with
+  | none => action
+  | some _ => do
+      try
+        action
+      catch error => do
+        completeServerLifecycle? telemetry? (serverErrorOutcome error)
+        throw error
+
 /-- Write a fixed-length response body on the pinned connection, checking every piece against the
 declared count and the final count against it exactly. Every pull is the source's `IO` work, so it
 runs on the route's blocking pool; only the count check and the sends are the owner's. -/
@@ -3447,51 +3462,52 @@ private def handleConnectionHeadPinned
                     method := some head.method
                     routeTemplate := runtime.config.routeTemplate head
                     headers := serverStartHeaders head })
-        let requestScan := requestHeadScan head
-        match requestScan.refusal? with
-        | some status => do
-            completeAfterRefusalWrite lifecycle? (.response status) do
-              let _ ← writeResponsePinned io pool head.method none
-                (refusalResponse head status)
-              pure ()
-            pure .done
-        | none => do
-            if requestScan.fixedBodyOverLimit requestLimits then do
-              -- A declared fixed length beyond the body cap is refused with 413 and a close
-              -- before the body is read and before the handler runs.
-              completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
+        completeLifecycleOnError lifecycle? do
+          let requestScan := requestHeadScan head
+          match requestScan.refusal? with
+          | some status => do
+              completeAfterRefusalWrite lifecycle? (.response status) do
                 let _ ← writeResponsePinned io pool head.method none
-                  (refusalResponse head { code := 413 })
+                  (refusalResponse head status)
                 pure ()
               pure .done
-            else do
-              let expecting : Bool := !requestScan.bodyless && expectsContinueHead head
-              if expecting && (policy.autoContinue? == some false) then do
-                -- A refusing policy answers the expecting bodyful request with the final 417
-                -- before any body read, cursor allocation, or handler dispatch.
-                completeAfterRefusalWrite lifecycle? (.response { code := 417 }) do
+          | none => do
+              if requestScan.fixedBodyOverLimit requestLimits then do
+                -- A declared fixed length beyond the body cap is refused with 413 and a close
+                -- before the body is read and before the handler runs.
+                completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
                   let _ ← writeResponsePinned io pool head.method none
-                    (refusalResponse head { code := 417 })
+                    (refusalResponse head { code := 413 })
                   pure ()
                 pure .done
               else do
-                if expecting && (policy.autoContinue? == some true) then
-                  connectionSend io HttpServerLeanin.H1.continueBytes
-                let cursor ←
-                  if requestScan.bodyless then
-                    pure (RequestCursor.empty afterHead)
-                  else do
-                    let decoder ←
-                      match requestScan.decoder? with
-                      | .ok state => pure state
-                      | .error error =>
-                          completeServerLifecycle? lifecycle? (.failure .parse)
-                          throw (.userError s!"request body framing refused: {reprStr error}")
-                    let live ← pinnedLiftIO pc
-                      (PinnedBodyCursor.new io clock controls requestLimits.wire
-                        requestLimits.maxBodyBytes decoder afterHead lifecycle?)
-                    pure (RequestCursor.live live)
-                pure (.dispatch head requestScan afterHead cursor lifecycle?)
+                let expecting : Bool := !requestScan.bodyless && expectsContinueHead head
+                if expecting && (policy.autoContinue? == some false) then do
+                  -- A refusing policy answers the expecting bodyful request with the final 417
+                  -- before any body read, cursor allocation, or handler dispatch.
+                  completeAfterRefusalWrite lifecycle? (.response { code := 417 }) do
+                    let _ ← writeResponsePinned io pool head.method none
+                      (refusalResponse head { code := 417 })
+                    pure ()
+                  pure .done
+                else do
+                  if expecting && (policy.autoContinue? == some true) then
+                    connectionSend io HttpServerLeanin.H1.continueBytes
+                  let cursor ←
+                    if requestScan.bodyless then
+                      pure (RequestCursor.empty afterHead)
+                    else do
+                      let decoder ←
+                        match requestScan.decoder? with
+                        | .ok state => pure state
+                        | .error error =>
+                            completeServerLifecycle? lifecycle? (.failure .parse)
+                            throw (.userError s!"request body framing refused: {reprStr error}")
+                      let live ← pinnedLiftIO pc
+                        (PinnedBodyCursor.new io clock controls requestLimits.wire
+                          requestLimits.maxBodyBytes decoder afterHead lifecycle?)
+                      pure (RequestCursor.live live)
+                  pure (.dispatch head requestScan afterHead cursor lifecycle?)
 
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
 `handle` a request cursor on the connection's owner lane, and let `finish` write the result. A
@@ -7705,15 +7721,16 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
       let lifecycle? ←
         startServerLifecyclePinned pc runtime? fun id =>
           { requestId := id, parseRefusal := true }
-      if ← pinnedLiftIO pc route.coordinator.isStopped then
-        pinnedLiftIO pc (route.counts.recordOutcome .refused)
-        completeServerLifecycle? lifecycle? (.failure .refused)
-        pure ()
-      else do
-        completeAfterRefusalWrite lifecycle? (.response { code := 431 }) do
-          let _ ← writeResponsePinned io route.pool .get none headLimitRefusal
+      completeLifecycleOnError lifecycle? do
+        if ← pinnedLiftIO pc route.coordinator.isStopped then
+          pinnedLiftIO pc (route.counts.recordOutcome .refused)
+          completeServerLifecycle? lifecycle? (.failure .refused)
           pure ()
-        pure ()
+        else do
+          completeAfterRefusalWrite lifecycle? (.response { code := 431 }) do
+            let _ ← writeResponsePinned io route.pool .get none headLimitRefusal
+            pure ()
+          pure ()
   | .ok (.ok head afterHead) => do
       let lifecycle? ←
         startServerLifecyclePinned pc runtime? fun id =>
@@ -7725,42 +7742,47 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
               | none => none
               | some runtime => runtime.config.routeTemplate head
             headers := serverStartHeaders head }
-      if ← pinnedLiftIO pc route.coordinator.isStopped then
-        pinnedLiftIO pc (route.counts.recordOutcome .refused)
-        completeServerLifecycle? lifecycle? (.failure .refused)
-        pure ()
-      else do
-        let requestScan := requestHeadScan head
-        match requestScan.refusal? with
-        | some status => do
-            completeAfterRefusalWrite lifecycle? (.response status) do
-              let _ ← writeResponsePinned io route.pool head.method none
-                (refusalResponse head status)
-              pure ()
-            pure ()
-        | none => do
-            if requestScan.fixedBodyOverLimit route.requestLimits then do
-              completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
+      let requestScan := requestHeadScan head
+      let cursor? ← completeLifecycleOnError lifecycle? do
+        if ← pinnedLiftIO pc route.coordinator.isStopped then
+          pinnedLiftIO pc (route.counts.recordOutcome .refused)
+          completeServerLifecycle? lifecycle? (.failure .refused)
+          pure (none : Option RequestCursor)
+        else do
+          match requestScan.refusal? with
+          | some status => do
+              completeAfterRefusalWrite lifecycle? (.response status) do
                 let _ ← writeResponsePinned io route.pool head.method none
-                  (refusalResponse head { code := 413 })
+                  (refusalResponse head status)
                 pure ()
-              pure ()
-            else do
-              let cursor ←
-                if requestScan.bodyless then
-                  pure (RequestCursor.empty afterHead)
-                else do
-                  let decoder ←
-                    match requestScan.decoder? with
-                    | .ok state => pure state
-                    | .error error => do
-                        completeServerLifecycle? lifecycle? (.failure .parse)
-                        throw (.userError s!"request body framing refused: {reprStr error}")
-                  let live ← pinnedLiftIO pc
-                    (PinnedBodyCursor.new io route.clock route.recvControls
-                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead
-                      lifecycle?)
-                  pure (RequestCursor.live live)
+              pure none
+          | none => do
+              if requestScan.fixedBodyOverLimit route.requestLimits then do
+                completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
+                  let _ ← writeResponsePinned io route.pool head.method none
+                    (refusalResponse head { code := 413 })
+                  pure ()
+                pure none
+              else do
+                let cursor ←
+                  if requestScan.bodyless then
+                    pure (RequestCursor.empty afterHead)
+                  else do
+                    let decoder ←
+                      match requestScan.decoder? with
+                      | .ok state => pure state
+                      | .error error => do
+                          completeServerLifecycle? lifecycle? (.failure .parse)
+                          throw (.userError s!"request body framing refused: {reprStr error}")
+                    let live ← pinnedLiftIO pc
+                      (PinnedBodyCursor.new io route.clock route.recvControls
+                        route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead
+                        lifecycle?)
+                    pure (RequestCursor.live live)
+                pure (some cursor)
+      match cursor? with
+      | none => pure ()
+      | some cursor => do
               let turn? ←
                 try
                   dispatch pc head cursor lifecycle?

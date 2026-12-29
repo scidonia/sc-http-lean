@@ -60,6 +60,7 @@ import Std.Http.Server
 import Std.Sync.Mutex
 import TransportLeanin.Config
 import TransportLeanin.Pool
+import Tls
 
 open Http
 open Http.Server
@@ -5484,6 +5485,1542 @@ def runSh5SingleInert : IO Bool := do
   let sink ← runSh5InertKind true "SH5-SINGLE-INERT(sink)"
   pure (stream && sink)
 
+/-! ## Slice 6 — pass-2 completeness regression guards -/
+
+def sh6BytesHex (bytes : ByteArray) : String :=
+  String.join (bytes.toList.map fun byte =>
+    let n := byte.toNat
+    String.ofList [hexDigitLower (n / 16), hexDigitLower (n % 16)])
+
+def sh6DescribeLocal (ctx : LeanIn.Task.Local) : String :=
+  s!"id={ctx.requestId} trace={reprStr ctx.traceContext}"
+
+def sh6CheckGroupOk {α : Type} (label : String) (run : GroupRun α) : IO Bool :=
+  match run.routeOutcome with
+  | .ok () => do
+      reportPass s!"{label}: the route returns .ok ()"
+      pure true
+  | .error error => do
+      reportFailure s!"{label}: the route returns .ok ()" s!"observed .error {error}"
+      pure false
+
+def sh6ParseFiniteResponse (wire : ByteArray) : Except String ParsedResponse := do
+  match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) wire with
+  | .error error => throw s!"the response head does not parse: {reprStr error}"
+  | .ok (head, rest) =>
+      pure { version := head.version, statusCode := head.status.code,
+             headers := head.headers, body := rest, wire := wire }
+
+def sh6CheckHeadRest (label : String) (wire : ByteArray)
+    (expectedStatus : Nat) (expectedRest : ByteArray) : IO Bool := do
+  match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) wire with
+  | .error error => do
+      reportFailure label s!"the response head does not parse: {reprStr error}"
+      pure false
+  | .ok (head, rest) => do
+      let statusOk ← checkEq s!"{label}: the response status is {expectedStatus}"
+        expectedStatus head.status.code
+      let restOk ← checkEqBytes
+        s!"{label}: the bytes after the head are the exact expected payload"
+        expectedRest rest
+      pure (statusOk && restOk)
+
+def sh6RetireTcpConnection (port : Nat) : IO Unit := do
+  try
+    let _ ← IO.Process.output
+      { cmd := "timeout", args := #["2s", "bash", "-c", s!"exec 3<>/dev/tcp/127.0.0.1/{port}"] }
+    pure ()
+  catch _ => pure ()
+
+def sh6CheckLocalPair (label : String) (rec : Recorder)
+    (responses : Array ParsedResponse) (observations : Array LocalObservation)
+    (supplied : Array LeanIn.Task.Local)
+    (templateOne templateTwo : Http.Telemetry.RouteTemplate)
+    (fields : List (String × String))
+    (targetOne targetTwo : String) (bodyOne bodyTwo : ByteArray) : IO Bool := do
+  let mut ok := true
+  match responses[0]?, responses[1]? with
+  | some first, some second => do
+      ok := (← checkThat
+        s!"{label}: the first response is 200 with the first handler body"
+        s!"observed status {first.statusCode} and body {describeBytes first.body}"
+        (first.statusCode == 200 && first.body == bodyOne)) && ok
+      ok := (← checkThat
+        s!"{label}: the second response is 200 with the second handler body"
+        s!"observed status {second.statusCode} and body {describeBytes second.body}"
+        (second.statusCode == 200 && second.body == bodyTwo)) && ok
+  | _, _ => do
+      reportFailure s!"{label}: both responses arrive"
+        "fewer than two responses were read"
+      ok := false
+  let targets := observations.map fun o => o.target
+  ok := (← checkEq s!"{label}: the handler runs once per request in order"
+    #[targetOne, targetTwo] targets) && ok
+  match observations[0]?, observations[1]?, supplied[0]?, supplied[1]? with
+  | some o0, some o1, some s0, some s1 => do
+      ok := (← checkThat
+        s!"{label}: the two supplied locals are distinct and carry non-absent TraceContexts"
+        "the supplied locals were equal or absent"
+        (!localsEqual s0 s1 && !s0.traceContext.isAbsent && !s1.traceContext.isAbsent)) && ok
+      ok := (← checkThat
+        s!"{label}: the first handler observes the first request's supplied TraceContext and request id"
+        s!"expected {reprStr s0.traceContext} id {s0.requestId}, observed {reprStr o0.beforeNested.traceContext} id {o0.beforeNested.requestId}"
+        (localsEqual o0.beforeNested s0 &&
+          o0.beforeNested.traceContext == s0.traceContext)) && ok
+      ok := (← checkThat
+        s!"{label}: the second handler observes the second request's distinct TraceContext and request id"
+        s!"expected {reprStr s1.traceContext} id {s1.requestId}, observed {reprStr o1.beforeNested.traceContext} id {o1.beforeNested.requestId}"
+        (localsEqual o1.beforeNested s1 &&
+          o1.beforeNested.traceContext == s1.traceContext &&
+          o1.beforeNested.traceContext != o0.beforeNested.traceContext)) && ok
+  | _, _, _, _ => do
+      reportFailure s!"{label}: the handler and localContext observations are recorded"
+        s!"observed {observations.size} handler observations and {supplied.size} supplied locals"
+      ok := false
+  let startOne : ServerStart :=
+    { requestId := 0, parseRefusal := false, method := some .get,
+      routeTemplate := some templateOne, headers := fields.toArray }
+  let startTwo : ServerStart :=
+    { requestId := 1, parseRefusal := false, method := some .get,
+      routeTemplate := some templateTwo, headers := fields.toArray }
+  let lifecycleOne : Http.Telemetry.ServerLifecycle :=
+    { method := some .get, routeTemplate := some templateOne,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := 0, responseBytes := bodyOne.size },
+      durationMs := some 42 }
+  let lifecycleTwo : Http.Telemetry.ServerLifecycle :=
+    { method := some .get, routeTemplate := some templateTwo,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := 0, responseBytes := bodyTwo.size },
+      durationMs := some 42 }
+  let recOk ← checkTelemetryRecords
+    (s!"{label}: the two ServerStart records pair each request with its route template",
+     s!"{label}: the two ServerComplete records pair each request with its own lifecycle",
+     s!"{label}: the observer receives exactly two matching lifecycles in order",
+     "")
+    #[startOne, startTwo]
+    #[{ start := startOne, lifecycle := lifecycleOne },
+      { start := startTwo, lifecycle := lifecycleTwo }]
+    #[lifecycleOne, lifecycleTwo] rec
+  ok := recOk && ok
+  ok := (← checkEventSequence
+    s!"{label}: both requests run start, handler, complete, and one observer call in order"
+    #["onStart", "handler", "onComplete", "observer.onServerComplete",
+      "onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+  ok := (← checkTargetsAbsent
+    s!"{label}: the raw request targets are absent from the telemetry records"
+    [targetOne, targetTwo] rec) && ok
+  pure ok
+
+/-! ### SH6-CONTROL — same-run affirmative control for target-absence detector -/
+
+def runSh6Control : IO Bool := do
+  let rawTarget := "/sh6-control/raw-target-42"
+  let dirtyTemplate : Http.Telemetry.RouteTemplate := { text := rawTarget }
+  let dirtyStart : ServerStart :=
+    { requestId := 3, parseRefusal := false, method := some .get,
+      routeTemplate := some dirtyTemplate, headers := #[] }
+  let dirtyLifecycle : Http.Telemetry.ServerLifecycle :=
+    { method := some .get, routeTemplate := some dirtyTemplate,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+  let dirtyComplete : ServerComplete := { start := dirtyStart, lifecycle := dirtyLifecycle }
+  let cleanTemplate : Http.Telemetry.RouteTemplate := { text := "/sh6-control/{id}" }
+  let cleanStart : ServerStart :=
+    { requestId := 0, parseRefusal := false, method := some .get,
+      routeTemplate := some cleanTemplate, headers := #[] }
+  let cleanLifecycle : Http.Telemetry.ServerLifecycle :=
+    { method := some .get, routeTemplate := some cleanTemplate,
+      outcome := .response { code := 200 },
+      bytes := { requestBytes := 0, responseBytes := 5 }, durationMs := some 42 }
+  let cleanComplete : ServerComplete := { start := cleanStart, lifecycle := cleanLifecycle }
+  let mut ok := true
+  ok := (← checkThat
+    "SH6-CONTROL: recordContainsTarget flags a synthetic ServerStart whose template carries the raw target"
+    "the detector did not flag the synthetic target-carrying ServerStart"
+    (recordContainsTarget rawTarget #[dirtyStart] #[] #[])) && ok
+  ok := (← checkThat
+    "SH6-CONTROL: recordContainsTarget flags a synthetic complete and lifecycle carrying the raw target"
+    "the detector did not flag the synthetic target-carrying complete/lifecycle"
+    (recordContainsTarget rawTarget #[cleanStart] #[dirtyComplete] #[dirtyLifecycle])) && ok
+  ok := (← checkThat
+    "SH6-CONTROL: targetsAbsent rejects a synthetic record containing the raw target"
+    "targetsAbsent accepted the target-carrying record"
+    (!targetsAbsent [rawTarget] #[dirtyStart] #[dirtyComplete] #[dirtyLifecycle])) && ok
+  ok := (← checkThat
+    "SH6-CONTROL: recordContainsTarget does not flag a clean synthetic record"
+    "the detector flagged a clean synthetic record"
+    (!recordContainsTarget rawTarget #[cleanStart] #[cleanComplete] #[cleanLifecycle])) && ok
+  ok := (← checkThat
+    "SH6-CONTROL: targetsAbsent accepts a clean synthetic record"
+    "targetsAbsent rejected a clean synthetic record"
+    (targetsAbsent [rawTarget] #[cleanStart] #[cleanComplete] #[cleanLifecycle])) && ok
+  pure ok
+
+/-! ### SH6-UPGRADE — upgrade route active telemetry -/
+
+def withSh6UpgradeRoute {α : Type} (connections : Nat)
+    (handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256))
+    (onRefusal : HandoverRefusal → IO Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (mode : TelemetryMode := .omitted) : IO (GroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        let (_carriers, outcome) ←
+          match mode with
+          | .omitted =>
+              serveH1CarrierGroupPinnedStreamingUpgrade executor () 1
+                (LeanIn.Runtime.loopback 0) handler onRefusal
+                (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+          | .explicit telemetry? =>
+              serveH1CarrierGroupPinnedStreamingUpgrade executor () 1
+                (LeanIn.Runtime.loopback 0) handler onRefusal
+                (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (telemetry? := telemetry?)
+        pure outcome
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _ => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeOutcome := .error error }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      finishGroupRun outcome server executor
+
+def runSh6UpgradeNormal : IO Bool := do
+  let label := "SH6-UPGRADE(normal)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [15000, 15042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/upgrade/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/upgrade/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let requestBody := "abcde".toUTF8
+  let responseBody := "reply!".toUTF8
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size),
+     ("Connection", "close")]
+  let request := requestWithBody "POST" "/upgrade/123" fields requestBody
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () request => do
+    let body ← sh5DrainPinned request.body
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      rec.events.modify fun xs => xs.push "handler")
+    pure (.response { status := { code := 200 }, body := some (finiteSource responseBody) })
+  let onRefusal : HandoverRefusal → IO Unit := fun _ => pure ()
+  let client : Nat → LeanIn.Task.EAsync IO.Error ByteArray := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readToClose client
+  let run ← withSh6UpgradeRoute 1 handler onRefusal client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the ordinary 200 response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok wire => do
+      match sh6ParseFiniteResponse wire with
+      | .error detail => do
+          reportFailure s!"{label}: the ordinary response parses" detail
+          pure false
+      | .ok parsed => do
+          let obs ← observations.get
+          ok := (← checkSh5Normalish label parsed obs rec template fields
+            requestBody responseBody requestBody.size responseBody.size "/upgrade/123") && ok
+          pure ok
+
+def sh6HandoverBytes : ByteArray := "handover-ok".toUTF8
+
+def runSh6UpgradeHandover : IO Bool := do
+  let label := "SH6-UPGRADE(handover)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [15100, 15142]
+  let template : Http.Telemetry.RouteTemplate := { text := "/upgrade/{op}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/upgrade/handover" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Connection", "Upgrade"), ("Upgrade", "sh6-upgrade")]
+  let request := requestWithBody "GET" "/upgrade/handover" fields
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () _ => do
+    pinnedIO (rec.events.modify fun xs => xs.push "handler")
+    pure (.handover
+      { response := { status := { code := 101 } }
+        continuation := fun _ channel => UpgradeChannel.send channel sh6HandoverBytes })
+  let onRefusal : HandoverRefusal → IO Unit := fun _ => pure ()
+  let client : Nat → LeanIn.Task.EAsync IO.Error ByteArray := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readToClose client
+  let run ← withSh6UpgradeRoute 1 handler onRefusal client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the 101 head and continuation bytes"
+        s!"the client failed: {error}"
+      pure false
+  | .ok wire => do
+      ok := (← sh6CheckHeadRest label wire 101 sh6HandoverBytes) && ok
+      let expectedStart : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .get,
+          routeTemplate := some template, headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some template,
+          outcome := .response { code := 101 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        (s!"{label}: one ServerStart records the parsed handover request",
+         s!"{label}: one ServerComplete pairs the handover with its 101 lifecycle",
+         s!"{label}: the observer receives exactly one 101 lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{label}: the handover callbacks bracket the handler and fire once"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        s!"{label}: the raw handover target is absent from the telemetry records"
+        ["/upgrade/handover"] rec) && ok
+      pure ok
+
+def runSh6UpgradeRefused : IO Bool := do
+  let label := "SH6-UPGRADE(refused)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [15200, 15242]
+  let template : Http.Telemetry.RouteTemplate := { text := "/upgrade/{op}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/upgrade/refuse" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let fields : List (String × String) := [("Host", "127.0.0.1")]
+  let request := requestWithBody "GET" "/upgrade/refuse" fields
+  let refusalStatus : Http.Status := { code := 409 }
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () _ => do
+    pinnedIO (rec.events.modify fun xs => xs.push "handler")
+    pure (.handover
+      { response := { status := refusalStatus }
+        continuation := fun _ _ => pure () })
+  let refusals ← Std.Mutex.new (#[] : Array HandoverRefusal)
+  let onRefusal : HandoverRefusal → IO Unit := fun refusal => sh5MutexPush refusals refusal
+  let client : Nat → LeanIn.Task.EAsync IO.Error ByteArray := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readToClose client
+  let run ← withSh6UpgradeRoute 1 handler onRefusal client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  let seen ← sh5MutexRead refusals
+  ok := (← checkEq
+    s!"{label}: onRefusal receives exactly the status-not-switching refusal"
+    #[HandoverRefusal.statusNotSwitching refusalStatus] seen) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the refused connection closes with zero response bytes"
+        s!"the client failed: {error}"
+      pure false
+  | .ok wire => do
+      ok := (← checkEqBytes
+        s!"{label}: the refused connection closes with zero response bytes"
+        ByteArray.empty wire) && ok
+      let expectedStart : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .get,
+          routeTemplate := some template, headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some template,
+          outcome := .failure .refused,
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        (s!"{label}: one ServerStart records the parsed refused request",
+         s!"{label}: one ServerComplete pairs the start with the refused lifecycle",
+         s!"{label}: the observer receives exactly one refused lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{label}: the refused handover runs start, handler, complete, and one observer call"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        s!"{label}: the raw refused target is absent from the telemetry records"
+        ["/upgrade/refuse"] rec) && ok
+      pure ok
+
+def runSh6UpgradeLocal : IO Bool := do
+  let label := "SH6-UPGRADE(local)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [15300, 15342, 15400, 15442]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let templateOne : Http.Telemetry.RouteTemplate := { text := "/upgrade/local/{op}/one" }
+  let templateTwo : Http.Telemetry.RouteTemplate := { text := "/upgrade/local/{op}/two" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/upgrade/local/one" then some templateOne
+    else if head.target == "/upgrade/local/two" then some templateTwo
+    else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let observations ← IO.mkRef (#[] : Array LocalObservation)
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () request => do
+    let before ← LeanIn.Runtime.Pinned.local
+    let nested ← LeanIn.Runtime.Pinned.withLocal nestedLocal LeanIn.Runtime.Pinned.local
+    let after ← LeanIn.Runtime.Pinned.local
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push
+        { target := target, beforeNested := before, nested := nested, afterNested := after }
+      rec.events.modify fun xs => xs.push "handler")
+    if target == "/upgrade/local/one" then
+      pure (.response { status := { code := 200 }, body := some (finiteSource "one".toUTF8) })
+    else if target == "/upgrade/local/two" then
+      pure (.response { status := { code := 200 }, body := some (finiteSource "two".toUTF8) })
+    else
+      pure (.response { status := { code := 404 } })
+  let onRefusal : HandoverRefusal → IO Unit := fun _ => pure ()
+  let fields : List (String × String) := [("Host", "127.0.0.1"), ("Connection", "close")]
+  let requestOne := requestWithBody "GET" "/upgrade/local/one" fields
+  let requestTwo := requestWithBody "GET" "/upgrade/local/two" fields
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port => do
+    let firstWire ← withClient port fun client => do
+      LeanIn.Net.Tcp.send client requestOne
+      readToClose client
+    let secondWire ← withClient port fun client => do
+      LeanIn.Net.Tcp.send client requestTwo
+      readToClose client
+    let first ← match sh6ParseFiniteResponse firstWire with
+      | .ok parsed => pure parsed
+      | .error detail => throw (.userError detail)
+    let second ← match sh6ParseFiniteResponse secondWire with
+      | .ok parsed => pure parsed
+      | .error detail => throw (.userError detail)
+    pure #[first, second]
+  let run ← withSh6UpgradeRoute 2 handler onRefusal client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the two requests produce their responses"
+        s!"the client failed: {error}"
+      pure false
+  | .ok responses => do
+      ok := (← sh6CheckLocalPair label rec responses (← observations.get) (← supplied.get)
+        templateOne templateTwo fields
+        "/upgrade/local/one" "/upgrade/local/two" "one".toUTF8 "two".toUTF8) && ok
+      pure ok
+
+def runSh6Upgrade : IO Bool := do
+  let normal ← runSh6UpgradeNormal
+  let handover ← runSh6UpgradeHandover
+  let refused ← runSh6UpgradeRefused
+  let localOk ← runSh6UpgradeLocal
+  pure (normal && handover && refused && localOk)
+
+/-! ### SH6-TRANSPORT — deterministic transport failure terminal row -/
+
+def sh6GatedSource (first second : ByteArray) (parked release : Sh3Gate) : BodySource :=
+  { length := none
+    openReader := do
+      let pulls ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let index ← pulls.modifyGet fun n => (n, n + 1)
+        if index == 0 then pure (.piece first)
+        else if index == 1 then do
+          parked.signal
+          release.wait
+          pure (.piece second)
+        else pure .end } }
+
+def runSh6Transport : IO Bool := do
+  let label := "SH6-TRANSPORT"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [18000, 18042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/transport/{op}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/transport/fail" then some template else none
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let firstPiece := "AB".toUTF8
+  let secondPiece : ByteArray := ByteArray.mk (Array.replicate 1048576 (120 : UInt8))
+  let parked ← Sh3Gate.new
+  let release ← Sh3Gate.new
+  let handlerObservations ← IO.mkRef (#[] : Array InertObservation)
+  let handler : PinnedStreamingHandler Unit := fun () request => do
+    let taskLocal ← LeanIn.Runtime.Pinned.local
+    let target := request.head.target
+    pinnedIO (do
+      handlerObservations.modify fun xs => xs.push { target := target, taskLocal := taskLocal }
+      rec.events.modify fun xs => xs.push "handler")
+    pure { status := { code := 200 },
+           body := some (sh6GatedSource firstPiece secondPiece parked release) }
+  let fields : List (String × String) := [("Host", "127.0.0.1"), ("Connection", "close")]
+  let request := requestWithBody "GET" "/transport/fail" fields
+  let client : Nat → LeanIn.Task.EAsync IO.Error ByteArray := fun port => do
+    let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    let outcome : Except IO.Error ByteArray ← try
+        LeanIn.Net.Tcp.send client request
+        let mut wire := ByteArray.empty
+        let mut reading := true
+        while reading do
+          match ← LeanIn.Net.Tcp.recv client 65536 (some 5000) with
+          | none => reading := false
+          | some bytes =>
+              wire := wire ++ bytes
+              if (findSubBytes firstPiece wire).isSome then reading := false
+        monadLift parked.wait
+        let _ : Except IO.Error Unit ← try
+            LeanIn.Net.Tcp.close client
+            pure (.ok ())
+          catch error => pure (.error error)
+        monadLift release.signal
+        pure (.ok wire)
+      catch error => pure (.error error)
+    match outcome with
+    | .ok value => pure value
+    | .error error => do
+        let _ : Except IO.Error Unit ← try
+            LeanIn.Net.Tcp.close client
+            pure (.ok ())
+          catch closeError => pure (.error closeError)
+        throw error
+  let run ← withStreamingRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client reads the first response piece before failure"
+        s!"the client failed: {error}"
+      pure false
+  | .ok wire => do
+      let firstChunkFraming :=
+        (toHexLower firstPiece.size).toUTF8 ++ "\r\n".toUTF8 ++ firstPiece ++ "\r\n".toUTF8
+      ok := (← sh6CheckHeadRest label wire 200 firstChunkFraming) && ok
+      ok := (← checkThat
+        s!"{label}: the client receives no bytes of the second response piece"
+        "the second response piece appeared in the client wire bytes"
+        (findSubBytes secondPiece wire).isNone) && ok
+      let expectedStart : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .get,
+          routeTemplate := some template, headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some template,
+          outcome := .failure .transport,
+          bytes := { requestBytes := 0, responseBytes := firstPiece.size },
+          durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        (s!"{label}: one ServerStart records the parsed request",
+         s!"{label}: one ServerComplete reports the transport failure with only the sent payload bytes",
+         s!"{label}: the observer receives exactly one transport-failure lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{label}: the callbacks bracket the handler and fire the observer once"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        s!"{label}: the raw request target is absent from the telemetry records"
+        ["/transport/fail"] rec) && ok
+      let obs ← handlerObservations.get
+      match obs[0]?, (← supplied.get)[0]? with
+      | some observation, some expectedLocal =>
+          ok := (← checkThat
+            s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+            s!"expected {sh6DescribeLocal expectedLocal}, observed {sh6DescribeLocal observation.taskLocal}"
+            (localsEqual observation.taskLocal expectedLocal &&
+              !observation.taskLocal.traceContext.isAbsent)) && ok
+      | _, _ => do
+          reportFailure s!"{label}: the handler observation and supplied local are recorded"
+            "no handler observation or supplied local was recorded"
+          ok := false
+      pure ok
+
+/-! ### SH6-DEADLINE — deterministic read-deadline terminal row -/
+
+def withSh6StreamingRouteControls {α : Type} (connections : Nat)
+    (handler : PinnedStreamingHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (readControls : ReadControls := {})
+    (mode : TelemetryMode := .omitted) : IO (GroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        let (_carriers, outcome) ←
+          match mode with
+          | .omitted =>
+              serveH1CarrierGroupPinnedStreaming executor () 1
+                (LeanIn.Runtime.loopback 0) handler
+                (requestLimits := requestLimits) (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (readControls := readControls)
+          | .explicit telemetry? =>
+              serveH1CarrierGroupPinnedStreaming executor () 1
+                (LeanIn.Runtime.loopback 0) handler
+                (requestLimits := requestLimits) (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (readControls := readControls) (telemetry? := telemetry?)
+        pure outcome
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _ => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeOutcome := .error error }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      finishGroupRun outcome server executor
+
+def runSh6Deadline : IO Bool := do
+  let label := "SH6-DEADLINE"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [19000, 19042]
+  let telemetry := rec.telemetry (fun _ => none) clock.nowMs
+  let handlerCalls ← IO.mkRef (0 : Nat)
+  let handler : PinnedStreamingHandler Unit := fun () _ => do
+    pinnedIO (handlerCalls.modify fun n => n + 1)
+    pure { status := { code := 200 } }
+  let partialHead : ByteArray :=
+    "GET /deadline/partial HTTP/1.1\r\nHost: 127.0.0.1\r\n".toUTF8
+  let client : Nat → LeanIn.Task.EAsync IO.Error ByteArray := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client partialHead
+      readToClose client
+  let readControls : ReadControls :=
+    { readDeadline? := some (Std.Time.Millisecond.Offset.ofNat 80) }
+  let run ← withSh6StreamingRouteControls 1 handler client
+    (readControls := readControls) (mode := .explicit (some telemetry))
+  let mut ok := true
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the expired head read closes with zero response bytes"
+        s!"the client failed: {error}"
+      ok := false
+  | .ok wire => do
+      ok := (← checkEqBytes
+        s!"{label}: the expired head read closes with zero response bytes"
+        ByteArray.empty wire) && ok
+  let expectedStart : ServerStart :=
+    { requestId := 0, parseRefusal := true, method := none, routeTemplate := none, headers := #[] }
+  let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+    { method := none, routeTemplate := none, outcome := .failure .deadline,
+      bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+  let expectedComplete : ServerComplete :=
+    { start := expectedStart, lifecycle := expectedLifecycle }
+  let recOk ← checkTelemetryRecords
+    (s!"{label}: one parse-refusal ServerStart records the stalled head",
+     s!"{label}: one ServerComplete pairs the stalled head with the deadline lifecycle",
+     s!"{label}: the observer receives exactly one deadline lifecycle",
+     "")
+    #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+  ok := recOk && ok
+  ok := (← checkEventSequence
+    s!"{label}: the deadline lifecycle runs start, complete, and one observer call"
+    #["onStart", "onComplete", "observer.onServerComplete"] rec) && ok
+  ok := (← checkTargetsAbsent
+    s!"{label}: the raw partial-head target and bytes are absent from the telemetry records"
+    ["/deadline/partial", "GET /deadline"] rec) && ok
+  ok := (← checkEq
+    s!"{label}: the expired head read invokes no handler" 0 (← handlerCalls.get)) && ok
+  pure ok
+
+/-! ### SH6-TLS — TLS pinned group routes active telemetry -/
+
+def sh6RunOpenSsl (label : String) (args : Array String) : IO Unit := do
+  let output ← IO.Process.output { cmd := "openssl", args := args }
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"{label}: openssl exited {output.exitCode}: {output.stderr.trimAscii}")
+
+def sh6GenerateTlsFixtures (dir : String) : IO Unit := do
+  let serverCaCert := dir ++ "/server-ca.crt"
+  let serverCaKey := dir ++ "/server-ca.key"
+  let serverCert := dir ++ "/server.crt"
+  let serverKey := dir ++ "/server.key"
+  let serverExt := dir ++ "/server.ext"
+  sh6RunOpenSsl "server CA" #[
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", serverCaKey, "-out", serverCaCert, "-days", "2",
+    "-subj", "/CN=server-telemetry contract server CA",
+    "-addext", "basicConstraints=critical,CA:TRUE",
+    "-addext", "keyUsage=critical,keyCertSign,cRLSign"]
+  IO.FS.writeFile serverExt
+    ("basicConstraints=critical,CA:FALSE\n"
+      ++ "keyUsage=critical,digitalSignature,keyEncipherment\n"
+      ++ "extendedKeyUsage=serverAuth\n"
+      ++ "subjectAltName=DNS:localhost\n")
+  sh6RunOpenSsl "server key and request" #[
+    "req", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", serverKey, "-out", dir ++ "/server.csr", "-subj", "/CN=localhost"]
+  sh6RunOpenSsl "server certificate signing" #[
+    "x509", "-req", "-in", dir ++ "/server.csr", "-CA", serverCaCert, "-CAkey", serverCaKey,
+    "-CAcreateserial", "-out", serverCert, "-days", "2", "-sha256", "-extfile", serverExt]
+
+def sh6TlsConfig (dir : String) : ServerTlsConfig :=
+  { serverCertFile := dir ++ "/server.crt"
+    serverKeyFile := dir ++ "/server.key"
+    alpn := #["http/1.1"]
+    alpnPolicy := .require
+    handshakeDeadline? := some (Std.Time.Millisecond.Offset.ofNat 3000) }
+
+def sh6WithTlsContext {α : Type} (label : String) (dir : String)
+    (k : ServerTlsContext → IO α) : IO α := do
+  match ← ServerTlsContext.new (sh6TlsConfig dir) with
+  | .error error =>
+      throw (IO.userError s!"{label}: ServerTlsContext.new refused with {repr error}")
+  | .ok ctx =>
+      try
+        let result ← k ctx
+        try ServerTlsContext.free ctx catch _ => pure ()
+        pure result
+      catch error =>
+        try ServerTlsContext.free ctx catch _ => pure ()
+        throw error
+
+def sh6TlsRequest (dir : String) (port : Nat) (request : ByteArray) : IO ByteArray := do
+  let script :=
+    "printf %s " ++ sh6BytesHex request
+      ++ " | perl -e 'print pack(q{H*}, do { local $/; <STDIN> })'"
+      ++ " | timeout 15s openssl s_client -quiet -ign_eof -tls1_3 -alpn http/1.1"
+      ++ " -servername localhost -connect 127.0.0.1:" ++ toString port
+      ++ " -CAfile '" ++ dir ++ "/server-ca.crt'"
+      ++ " -verify_hostname localhost -verify_return_error 2>/dev/null"
+  let output ← IO.Process.output { cmd := "bash", args := #["-c", script] }
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"openssl s_client exited {output.exitCode}: {output.stderr.trimAscii}")
+  pure output.stdout.toUTF8
+
+structure Sh6TlsRouteSetup where
+  executor : LeanIn.Runtime.Executor 256
+  task : _root_.Task (Except IO.Error (Except IO.Error Unit))
+
+structure Sh6TlsRun (α : Type) where
+  clientResult : Except String α
+  routeOutcome : Except String Unit
+
+def sh6RunTlsRoute {α : Type} (label : String)
+    (start : Announce → IO Sh6TlsRouteSetup)
+    (client : Nat → IO α) : IO (Sh6TlsRun α) := do
+  let announce ← Announce.new
+  let setup ← start announce
+  Announce.watch announce setup.task
+  match ← Announce.wait announce with
+  | .error error => do
+      let _ ← IO.wait setup.task
+      try setup.executor.stop catch _ => pure ()
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error s!"{label}: route startup failed: {error}",
+             routeOutcome := .error s!"{label}: route startup failed: {error}" }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientResult ← try
+          pure (.ok (← client port))
+        catch error =>
+          sh6RetireTcpConnection port
+          pure (.error s!"{label}: TLS client failed: {error}")
+      let outcome ← IO.wait setup.task
+      try setup.executor.stop catch _ => pure ()
+      LeanIn.Runtime.Io.stop
+      let routeOutcome : Except String Unit :=
+        match outcome with
+        | .ok (.ok ()) => .ok ()
+        | .ok (.error error) => .error s!"{label}: route inner failed: {error}"
+        | .error error => .error s!"{label}: route task failed: {error}"
+      pure { clientResult := clientResult, routeOutcome := routeOutcome }
+
+def sh6StartTlsStreamingRoute (ctx : ServerTlsContext)
+    (onFailure : ServerTlsFailure → IO Unit)
+    (handler : PinnedStreamingHandler Unit)
+    (telemetry : ServerTelemetry)
+    (announce : Announce) : IO Sh6TlsRouteSetup := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let task : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        match ← serveTlsH1CarrierGroupPinnedStreaming executor () 1
+            (LeanIn.Runtime.loopback 0) ctx onFailure handler
+            (count? := some 1)
+            (announce := fun address _ => Announce.publish announce address)
+            (telemetry? := some telemetry) with
+        | .error tlsError =>
+            pure (.error (.userError s!"the TLS route refused: {repr tlsError}"))
+        | .ok (_carriers, inner) => pure inner
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  pure { executor := executor, task := task }
+
+def sh6StartTlsUpgradeRoute (ctx : ServerTlsContext)
+    (onFailure : ServerTlsFailure → IO Unit)
+    (handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256))
+    (onRefusal : HandoverRefusal → IO Unit)
+    (telemetry : ServerTelemetry)
+    (announce : Announce) : IO Sh6TlsRouteSetup := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let task : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        match ← serveTlsH1CarrierGroupPinnedStreamingUpgrade executor () 1
+            (LeanIn.Runtime.loopback 0) ctx onFailure handler onRefusal
+            (count? := some 1)
+            (announce := fun address _ => Announce.publish announce address)
+            (telemetry? := some telemetry) with
+        | .error tlsError =>
+            pure (.error (.userError s!"the TLS route refused: {repr tlsError}"))
+        | .ok (_carriers, inner) => pure inner
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  pure { executor := executor, task := task }
+
+def runSh6TlsNormal (dir : String) : IO Bool := do
+  let label := "SH6-TLS(H1 normal)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [16000, 16042]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let template : Http.Telemetry.RouteTemplate := { text := "/tls/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/tls/123" then some template else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let requestBody := "abcde".toUTF8
+  let responseBody := "reply!".toUTF8
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size),
+     ("Connection", "close")]
+  let request := requestWithBody "POST" "/tls/123" fields requestBody
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let localObs ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let handler : PinnedStreamingHandler Unit := fun () request => do
+    let ctxLocal ← LeanIn.Runtime.Pinned.local
+    let body ← sh5DrainPinned request.body
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      localObs.modify fun xs => xs.push ctxLocal
+      rec.events.modify fun xs => xs.push "handler")
+    pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+  let failures ← Std.Mutex.new (#[] : Array ServerTlsFailure)
+  let onFailure : ServerTlsFailure → IO Unit := fun failure => sh5MutexPush failures failure
+  sh6WithTlsContext label dir fun ctx => do
+    let mut ok := true
+    let run ← sh6RunTlsRoute label
+      (fun announce => sh6StartTlsStreamingRoute ctx onFailure handler telemetry announce)
+      (fun port => sh6TlsRequest dir port request)
+    match run.routeOutcome with
+    | .ok () => do
+        reportPass s!"{label}: the route returns .ok ()"
+        pure ()
+    | .error detail => do
+        reportFailure s!"{label}: the route returns .ok ()" detail
+        ok := false
+    ok := (← checkEq s!"{label}: no onTlsFailure is reported"
+      (#[] : Array ServerTlsFailure) (← sh5MutexRead failures)) && ok
+    match run.clientResult with
+    | .error detail => do
+        reportFailure s!"{label}: the TLS client receives the 200 response" detail
+        ok := false
+    | .ok wire => do
+        match sh6ParseFiniteResponse wire with
+        | .error detail => do
+            reportFailure s!"{label}: the TLS response parses" detail
+            ok := false
+        | .ok parsed => do
+            ok := (← checkSh5Normalish label parsed (← observations.get) rec template fields
+              requestBody responseBody requestBody.size responseBody.size "/tls/123") && ok
+            match (← localObs.get)[0]?, (← supplied.get)[0]? with
+            | some observed, some expected =>
+                ok := (← checkThat
+                  s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+                  s!"expected {sh6DescribeLocal expected}, observed {sh6DescribeLocal observed}"
+                  (localsEqual observed expected &&
+                    !observed.traceContext.isAbsent)) && ok
+            | _, _ => do
+                reportFailure
+                  s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+                  "no handler local observation or supplied local was recorded"
+                ok := false
+    pure ok
+
+def runSh6TlsUpgradeNormal (dir : String) : IO Bool := do
+  let label := "SH6-TLS(upgrade normal)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [16050, 16092]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let template : Http.Telemetry.RouteTemplate := { text := "/tls/upgrade/{op}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/tls/upgrade/plain" then some template else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let requestBody := "abcd".toUTF8
+  let responseBody := "tlsup".toUTF8
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size),
+     ("Connection", "close")]
+  let request := requestWithBody "POST" "/tls/upgrade/plain" fields requestBody
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let localObs ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () request => do
+    let ctxLocal ← LeanIn.Runtime.Pinned.local
+    let body ← sh5DrainPinned request.body
+    let target := request.head.target
+    pinnedIO (do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := body }
+      localObs.modify fun xs => xs.push ctxLocal
+      rec.events.modify fun xs => xs.push "handler")
+    pure (.response { status := { code := 200 }, body := some (finiteSource responseBody) })
+  let onRefusal : HandoverRefusal → IO Unit := fun _ => pure ()
+  let failures ← Std.Mutex.new (#[] : Array ServerTlsFailure)
+  let onFailure : ServerTlsFailure → IO Unit := fun failure => sh5MutexPush failures failure
+  sh6WithTlsContext label dir fun ctx => do
+    let mut ok := true
+    let run ← sh6RunTlsRoute label
+      (fun announce => sh6StartTlsUpgradeRoute ctx onFailure handler onRefusal telemetry announce)
+      (fun port => sh6TlsRequest dir port request)
+    match run.routeOutcome with
+    | .ok () => do
+        reportPass s!"{label}: the route returns .ok ()"
+        pure ()
+    | .error detail => do
+        reportFailure s!"{label}: the route returns .ok ()" detail
+        ok := false
+    ok := (← checkEq s!"{label}: no onTlsFailure is reported"
+      (#[] : Array ServerTlsFailure) (← sh5MutexRead failures)) && ok
+    match run.clientResult with
+    | .error detail => do
+        reportFailure s!"{label}: the TLS client receives the 200 response" detail
+        ok := false
+    | .ok wire => do
+        match sh6ParseFiniteResponse wire with
+        | .error detail => do
+            reportFailure s!"{label}: the TLS response parses" detail
+            ok := false
+        | .ok parsed => do
+            ok := (← checkSh5Normalish label parsed (← observations.get) rec template fields
+              requestBody responseBody requestBody.size responseBody.size
+              "/tls/upgrade/plain") && ok
+            match (← localObs.get)[0]?, (← supplied.get)[0]? with
+            | some observed, some expected =>
+                ok := (← checkThat
+                  s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+                  s!"expected {sh6DescribeLocal expected}, observed {sh6DescribeLocal observed}"
+                  (localsEqual observed expected &&
+                    !observed.traceContext.isAbsent)) && ok
+            | _, _ => do
+                reportFailure
+                  s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+                  "no handler local observation or supplied local was recorded"
+                ok := false
+    pure ok
+
+def runSh6TlsUpgradeHandover (dir : String) : IO Bool := do
+  let label := "SH6-TLS(upgrade handover)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [16100, 16142]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let template : Http.Telemetry.RouteTemplate := { text := "/tls/upgrade/{op}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/tls/upgrade/handover" then some template else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Connection", "Upgrade"), ("Upgrade", "sh6-tls")]
+  let request := requestWithBody "GET" "/tls/upgrade/handover" fields
+  let continuationBytes := "tls-handover-ok".toUTF8
+  let localObs ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () _ => do
+    let ctxLocal ← LeanIn.Runtime.Pinned.local
+    pinnedIO (do
+      localObs.modify fun xs => xs.push ctxLocal
+      rec.events.modify fun xs => xs.push "handler")
+    pure (.handover
+      { response := { status := { code := 101 } }
+        continuation := fun _ channel => UpgradeChannel.send channel continuationBytes })
+  let onRefusal : HandoverRefusal → IO Unit := fun _ => pure ()
+  let failures ← Std.Mutex.new (#[] : Array ServerTlsFailure)
+  let onFailure : ServerTlsFailure → IO Unit := fun failure => sh5MutexPush failures failure
+  sh6WithTlsContext label dir fun ctx => do
+    let mut ok := true
+    let run ← sh6RunTlsRoute label
+      (fun announce => sh6StartTlsUpgradeRoute ctx onFailure handler onRefusal telemetry announce)
+      (fun port => sh6TlsRequest dir port request)
+    match run.routeOutcome with
+    | .ok () => do
+        reportPass s!"{label}: the route returns .ok ()"
+        pure ()
+    | .error detail => do
+        reportFailure s!"{label}: the route returns .ok ()" detail
+        ok := false
+    ok := (← checkEq s!"{label}: no onTlsFailure is reported"
+      (#[] : Array ServerTlsFailure) (← sh5MutexRead failures)) && ok
+    match run.clientResult with
+    | .error detail => do
+        reportFailure s!"{label}: the TLS client receives the 101 head and continuation bytes" detail
+        ok := false
+    | .ok wire => do
+        ok := (← sh6CheckHeadRest label wire 101 continuationBytes) && ok
+        let expectedStart : ServerStart :=
+          { requestId := 0, parseRefusal := false, method := some .get,
+            routeTemplate := some template, headers := fields.toArray }
+        let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+          { method := some .get, routeTemplate := some template,
+            outcome := .response { code := 101 },
+            bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+        let expectedComplete : ServerComplete :=
+          { start := expectedStart, lifecycle := expectedLifecycle }
+        let recOk ← checkTelemetryRecords
+          (s!"{label}: one ServerStart records the parsed TLS handover request",
+           s!"{label}: one ServerComplete pairs the TLS handover with its 101 lifecycle",
+           s!"{label}: the observer receives exactly one TLS 101 lifecycle",
+           "")
+          #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+        ok := recOk && ok
+        ok := (← checkEventSequence
+          s!"{label}: the TLS handover callbacks bracket the handler and fire once"
+          #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+        ok := (← checkTargetsAbsent
+          s!"{label}: the raw TLS handover target is absent from the telemetry records"
+          ["/tls/upgrade/handover"] rec) && ok
+        match (← localObs.get)[0]?, (← supplied.get)[0]? with
+        | some observed, some expected =>
+            ok := (← checkThat
+              s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+              s!"expected {sh6DescribeLocal expected}, observed {sh6DescribeLocal observed}"
+              (localsEqual observed expected &&
+                !observed.traceContext.isAbsent)) && ok
+        | _, _ => do
+            reportFailure
+              s!"{label}: the handler observes the supplied Task.Local through Pinned.local"
+              "no handler local observation or supplied local was recorded"
+            ok := false
+    pure ok
+
+def runSh6TlsUpgradeRefused (dir : String) : IO Bool := do
+  let label := "SH6-TLS(upgrade refused)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [16200, 16242]
+  let template : Http.Telemetry.RouteTemplate := { text := "/tls/upgrade/{op}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/tls/upgrade/refuse" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Connection", "Upgrade"), ("Upgrade", "sh6-tls")]
+  let request := requestWithBody "GET" "/tls/upgrade/refuse" fields
+  let refusalStatus : Http.Status := { code := 409 }
+  let handler : PinnedStreamingUpgradeHandler Unit (UpgradeChannel 256) := fun () _ => do
+    pinnedIO (rec.events.modify fun xs => xs.push "handler")
+    pure (.handover
+      { response := { status := refusalStatus }
+        continuation := fun _ _ => pure () })
+  let refusals ← Std.Mutex.new (#[] : Array HandoverRefusal)
+  let onRefusal : HandoverRefusal → IO Unit := fun refusal => sh5MutexPush refusals refusal
+  let failures ← Std.Mutex.new (#[] : Array ServerTlsFailure)
+  let onFailure : ServerTlsFailure → IO Unit := fun failure => sh5MutexPush failures failure
+  sh6WithTlsContext label dir fun ctx => do
+    let mut ok := true
+    let run ← sh6RunTlsRoute label
+      (fun announce => sh6StartTlsUpgradeRoute ctx onFailure handler onRefusal telemetry announce)
+      (fun port => sh6TlsRequest dir port request)
+    match run.routeOutcome with
+    | .ok () => do
+        reportPass s!"{label}: the route returns .ok ()"
+        pure ()
+    | .error detail => do
+        reportFailure s!"{label}: the route returns .ok ()" detail
+        ok := false
+    ok := (← checkEq
+      s!"{label}: onRefusal receives exactly the status-not-switching refusal"
+      #[HandoverRefusal.statusNotSwitching refusalStatus] (← sh5MutexRead refusals)) && ok
+    ok := (← checkEq s!"{label}: no onTlsFailure is reported"
+      (#[] : Array ServerTlsFailure) (← sh5MutexRead failures)) && ok
+    match run.clientResult with
+    | .error detail => do
+        reportFailure s!"{label}: the refused TLS connection closes with zero response bytes" detail
+        ok := false
+    | .ok wire => do
+        ok := (← checkEqBytes
+          s!"{label}: the refused TLS connection closes with zero response bytes"
+          ByteArray.empty wire) && ok
+        let expectedStart : ServerStart :=
+          { requestId := 0, parseRefusal := false, method := some .get,
+            routeTemplate := some template, headers := fields.toArray }
+        let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+          { method := some .get, routeTemplate := some template,
+            outcome := .failure .refused,
+            bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+        let expectedComplete : ServerComplete :=
+          { start := expectedStart, lifecycle := expectedLifecycle }
+        let recOk ← checkTelemetryRecords
+          (s!"{label}: one ServerStart records the parsed refused TLS request",
+           s!"{label}: one ServerComplete pairs the start with the refused lifecycle",
+           s!"{label}: the observer receives exactly one refused TLS lifecycle",
+           "")
+          #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+        ok := recOk && ok
+        ok := (← checkEventSequence
+          s!"{label}: the refused TLS handover runs start, handler, complete, and one observer call"
+          #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+        ok := (← checkTargetsAbsent
+          s!"{label}: the raw refused TLS target is absent from the telemetry records"
+          ["/tls/upgrade/refuse"] rec) && ok
+    pure ok
+
+def runSh6Tls : IO Bool := do
+  let tmpBase ← match ← IO.getEnv "TMPDIR" with
+    | some value => if value.isEmpty then pure "/tmp" else pure value
+    | none => pure "/tmp"
+  let pid ← IO.Process.getPID
+  let dir := tmpBase ++ "/n238-server-telemetry-sh6-tls-" ++ toString pid
+  let cleanup : IO Unit := do
+    try
+      IO.FS.removeDirAll dir
+    catch _ =>
+      pure ()
+  try
+    cleanup
+    IO.FS.createDirAll dir
+    sh6GenerateTlsFixtures dir
+    let normal ← runSh6TlsNormal dir
+    let upgradeNormal ← runSh6TlsUpgradeNormal dir
+    let upgradeHandover ← runSh6TlsUpgradeHandover dir
+    let upgradeRefused ← runSh6TlsUpgradeRefused dir
+    cleanup
+    pure (normal && upgradeNormal && upgradeHandover && upgradeRefused)
+  catch error =>
+    cleanup
+    reportFailure "SH6-TLS: the TLS fixtures and rows complete without a setup failure" s!"{error}"
+    pure false
+
+/-! ### SH6-SINGLE-QUEUED — single-acceptor queued buffered route active telemetry/inert -/
+
+def withSh6SingleQueuedRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (mode : TelemetryMode := .omitted) : IO (GroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        LeanIn.Runtime.withCarrierLoop fun loop => do
+          let (_carriers, outcome) ←
+            match mode with
+            | .omitted =>
+                serveH1SingleQueuedBuffered loop executor () 1
+                  (LeanIn.Runtime.loopback 0) handler
+                  (requestLimits := requestLimits) (count? := some connections)
+                  (announce := fun address _ => Announce.publish announce address)
+                  (onBodyFailure := fun _ => pure ())
+            | .explicit telemetry? =>
+                serveH1SingleQueuedBuffered loop executor () 1
+                  (LeanIn.Runtime.loopback 0) handler
+                  (requestLimits := requestLimits) (count? := some connections)
+                  (announce := fun address _ => Announce.publish announce address)
+                  (onBodyFailure := fun _ => pure ())
+                  (telemetry? := telemetry?)
+          pure outcome
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      let _ ← IO.wait server
+      try executor.stop catch _ => pure ()
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeOutcome := .error error }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        match result with
+        | .ok value => do
+            clientExecutor.stop
+            pure (.ok value)
+        | .error error => do
+            let retire : LeanIn.Task.EAsync IO.Error Unit := do
+              for _ in List.range connections do
+                let attempt : LeanIn.Task.EAsync IO.Error Unit := do
+                  let probe ← liftNet
+                    (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+                  LeanIn.Net.Tcp.close probe
+                let _ : Except IO.Error Unit ← try
+                    attempt
+                    pure (.ok ())
+                  catch _ => pure (.error (.userError "retire probe failed"))
+                pure ()
+            try
+              let _ ← LeanIn.Runtime.runOn loop clientExecutor retire
+              pure ()
+            catch _ => pure ()
+            clientExecutor.stop
+            pure (.error error)
+      let served : Except IO.Error (Except IO.Error Unit) ←
+        match ← IO.wait server with
+        | .ok inner => pure (.ok inner)
+        | .error error => pure (.error error)
+      try executor.stop catch _ => pure ()
+      LeanIn.Runtime.Io.stop
+      let routeOutcome : Except IO.Error Unit :=
+        match served with
+        | .ok inner => inner
+        | .error error => .error error
+      pure { clientResult := outcome, routeOutcome := routeOutcome }
+
+def runSh6SingleQueuedNormal : IO Bool := do
+  let label := "SH6-SINGLE-QUEUED(normal)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [17000, 17042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/single-queued/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single-queued/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let requestBody := "abcdef".toUTF8
+  let responseBody := "replied".toUTF8
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size)]
+  let request := requestWithBody "POST" "/single-queued/123" fields requestBody
+  let observations ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () request => do
+    let bodyBytes ← drainBufferedBodyAsync request.body
+    let target := request.head.target
+    let recordHandler : IO Unit := do
+      observations.modify fun xs => xs.push { target := target, bodyBytes := bodyBytes }
+      rec.events.modify fun xs => xs.push "handler"
+    monadLift recordHandler
+    pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readOneOrThrow client
+  let run ← withSh6SingleQueuedRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the client receives the 200 response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      ok := (← checkThat
+        s!"{label}: the buffered wire body carries the exact finite body"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some responseBody)) && ok
+      ok := (← checkSh5Normalish label parsed (← observations.get) rec template fields
+        requestBody responseBody requestBody.size responseBody.size "/single-queued/123") && ok
+      pure ok
+
+def runSh6SingleQueuedLocal : IO Bool := do
+  let label := "SH6-SINGLE-QUEUED(local)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [17100, 17142, 17200, 17242]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let templateOne : Http.Telemetry.RouteTemplate := { text := "/single-queued/local/{op}/first" }
+  let templateTwo : Http.Telemetry.RouteTemplate := { text := "/single-queued/local/{op}/second" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single-queued/local/first" then some templateOne
+    else if head.target == "/single-queued/local/second" then some templateTwo
+    else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let bodyOne := "one".toUTF8
+  let bodyTwo := "two".toUTF8
+  let observations ← IO.mkRef (#[] : Array LocalObservation)
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () request => do
+    let ctxLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    let target := request.head.target
+    let recordHandler : IO Unit := do
+      observations.modify fun xs => xs.push
+        { target := target, beforeNested := ctxLocal, nested := ctxLocal, afterNested := ctxLocal }
+      rec.events.modify fun xs => xs.push "handler"
+    monadLift recordHandler
+    if target == "/single-queued/local/first" then
+      pure { status := { code := 200 }, body := some (finiteSource bodyOne) }
+    else if target == "/single-queued/local/second" then
+      pure { status := { code := 200 }, body := some (finiteSource bodyTwo) }
+    else
+      pure { status := { code := 404 } }
+  let fields : List (String × String) := [("Host", "127.0.0.1")]
+  let requestOne := requestWithBody "GET" "/single-queued/local/first" fields
+  let requestTwo := requestWithBody "GET" "/single-queued/local/second" fields
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client requestOne
+      let first ← readOneOrThrow client
+      LeanIn.Net.Tcp.send client requestTwo
+      let second ← readOneOrThrow client
+      pure #[first, second]
+  let run ← withSh6SingleQueuedRoute 1 handler client (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the two keep-alive requests produce their responses"
+        s!"the client failed: {error}"
+      pure false
+  | .ok responses => do
+      ok := (← sh6CheckLocalPair label rec responses (← observations.get) (← supplied.get)
+        templateOne templateTwo fields
+        "/single-queued/local/first" "/single-queued/local/second" bodyOne bodyTwo) && ok
+      pure ok
+
+def sh6SqLimits : RequestLimits := { maxHeaderFields := 3, maxBodyBytes := some 4 }
+def sh6SqHeadLimitFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("X-A", "1"), ("X-B", "2"), ("X-C", "3")]
+def sh6SqHeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/single-queued/refuse/431" sh6SqHeadLimitFields
+def sh6SqDupFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Content-Length", "0"), ("Content-Length", "1")]
+def sh6SqDupRequest : ByteArray :=
+  requestWithBody "POST" "/single-queued/refuse/dup" sh6SqDupFields
+def sh6SqFixedBody : ByteArray := "12345".toUTF8
+def sh6SqFixedFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Content-Length", toString sh6SqFixedBody.size)]
+def sh6SqFixedRequest : ByteArray :=
+  requestWithBody "POST" "/single-queued/refuse/fixed" sh6SqFixedFields sh6SqFixedBody
+
+def runSh6SingleQueuedRefuse : IO Bool := do
+  let label := "SH6-SINGLE-QUEUED(refuse)"
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [17300, 17342, 17400, 17442, 17500, 17542]
+  let template : Http.Telemetry.RouteTemplate := { text := "/single-queued/refuse/{kind}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/single-queued/refuse/dup" ||
+        head.target == "/single-queued/refuse/fixed" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let handlerCalls ← IO.mkRef (0 : Nat)
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () _ => do
+    let recordHandler : IO Unit := handlerCalls.modify fun n => n + 1
+    monadLift recordHandler
+    pure { status := { code := 200 } }
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ReadOutcome) := fun port => do
+    let r0 ← exchangeOutcome port sh6SqHeadLimitRequest
+    let r1 ← exchangeOutcome port sh6SqDupRequest
+    let r2 ← exchangeOutcome port sh6SqFixedRequest
+    pure #[r0, r1, r2]
+  let run ← withSh6SingleQueuedRoute 3 handler client
+    (requestLimits := sh6SqLimits) (mode := .explicit (some telemetry))
+  let mut ok := true
+  ok := (← sh6CheckGroupOk label run) && ok
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{label}: the refusal exchanges produce their wire outcomes"
+        s!"the client failed: {error}"
+      pure false
+  | .ok outcomes => do
+      match outcomes[0]?, outcomes[1]?, outcomes[2]? with
+      | some r0, some r1, some r2 => do
+          ok := (← checkRefusalResponse
+            s!"{label}: the head over maxHeaderFields receives the existing 431 close" r0 431) && ok
+          ok := (← checkRefusalResponse
+            s!"{label}: duplicate Content-Length receives the existing 400 close" r1 400) && ok
+          ok := (← checkRefusalResponse
+            s!"{label}: fixed body over maxBodyBytes receives the existing 413 close" r2 413) && ok
+      | _, _, _ => do
+          reportFailure s!"{label}: all three refusal outcomes are present"
+            s!"observed {outcomes.size}"
+          ok := false
+      let start0 : ServerStart :=
+        { requestId := 0, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let start1 : ServerStart :=
+        { requestId := 1, parseRefusal := false, method := some .post,
+          routeTemplate := some template, headers := sh6SqDupFields.toArray }
+      let start2 : ServerStart :=
+        { requestId := 2, parseRefusal := false, method := some .post,
+          routeTemplate := some template, headers := sh6SqFixedFields.toArray }
+      let lifecycle0 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 431 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle1 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some template,
+          outcome := .response { code := 400 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle2 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some template,
+          outcome := .response { code := 413 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let recOk ← checkTelemetryRecords
+        (s!"{label}: the three ServerStart records capture the refused requests",
+         s!"{label}: the three ServerComplete records pair each start with its lifecycle",
+         s!"{label}: the observer receives exactly the three refusal lifecycles in order",
+         "")
+        #[start0, start1, start2]
+        #[{ start := start0, lifecycle := lifecycle0 },
+          { start := start1, lifecycle := lifecycle1 },
+          { start := start2, lifecycle := lifecycle2 }]
+        #[lifecycle0, lifecycle1, lifecycle2] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{label}: the refusal callbacks run start, complete, and one observer call per request"
+        #["onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkEq s!"{label}: the handler is never invoked for any refusal"
+        0 (← handlerCalls.get)) && ok
+      ok := (← checkTargetsAbsent
+        s!"{label}: the raw refusal targets and bytes are absent from the telemetry records"
+        ["/single-queued/refuse/431", "/single-queued/refuse/dup",
+         "/single-queued/refuse/fixed", "12345"] rec) && ok
+      pure ok
+
+structure Sh6QueuedInertRun where
+  responses : Array ParsedResponse
+  observations : Array InertObservation
+  routeOutcome : Except IO.Error Unit
+
+def sh6RunQueuedInertMode (mode : TelemetryMode) :
+    IO (Except String Sh6QueuedInertRun) := do
+  let observations ← IO.mkRef (#[] : Array InertObservation)
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () request => do
+    let ctxLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    let target := request.head.target
+    let recordHandler : IO Unit :=
+      observations.modify fun xs => xs.push { target := target, taskLocal := ctxLocal }
+    monadLift recordHandler
+    pure { status := { code := 200 }, body := some (finiteSource "ok".toUTF8) }
+  let fields : List (String × String) := [("Host", "127.0.0.1")]
+  let requestOne := requestWithBody "GET" "/single-queued/inert/one" fields
+  let requestTwo := requestWithBody "GET" "/single-queued/inert/two" fields
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client requestOne
+      let first ← readOneOrThrow client
+      LeanIn.Net.Tcp.send client requestTwo
+      let second ← readOneOrThrow client
+      pure #[first, second]
+  let run ← withSh6SingleQueuedRoute 1 handler client (mode := mode)
+  let obs ← observations.get
+  match run.clientResult with
+  | .error error => pure (.error s!"the client failed: {error}")
+  | .ok responses => pure (.ok { responses := responses, observations := obs,
+                                   routeOutcome := run.routeOutcome })
+
+def sh6CheckQueuedInertMode (label : String) (run : Sh6QueuedInertRun) : IO Bool := do
+  let mut ok := true
+  ok := (← checkThat
+    s!"{label}: the route returns .ok ()" "the route did not return .ok ()"
+    (match run.routeOutcome with | .ok () => true | .error _ => false)) && ok
+  match run.responses[0]?, run.responses[1]? with
+  | some first, some second => do
+      let bodyOk (response : ParsedResponse) : Bool :=
+        response.statusCode == 200 && response.body == "ok".toUTF8
+      ok := (← checkThat
+        s!"{label}: both keep-alive responses are 200 with the exact body"
+        s!"observed first {first.statusCode} {describeBytes first.body}, second {second.statusCode} {describeBytes second.body}"
+        (bodyOk first && bodyOk second)) && ok
+  | _, _ => do
+      reportFailure s!"{label}: both keep-alive responses arrive"
+        s!"observed {run.responses.size} responses"
+      ok := false
+  let targets := run.observations.map fun observation => observation.target
+  ok := (← checkEq s!"{label}: the handler runs for both inert requests in order"
+    #["/single-queued/inert/one", "/single-queued/inert/two"] targets) && ok
+  let defaultLocalOk (observation : InertObservation) : Bool :=
+    observation.taskLocal.requestId == 0 && observation.taskLocal.traceContext.isAbsent &&
+    observation.taskLocal.deadline == none && observation.taskLocal.trace == ""
+  let describeLocals := String.intercalate ", "
+    (run.observations.toList.map fun o =>
+      s!"id={o.taskLocal.requestId} trace={reprStr o.taskLocal.traceContext}")
+  ok := (← checkThat
+    s!"{label}: every handler observes the default Task.Local with absent TraceContext and request id 0"
+    s!"observed locals [{describeLocals}]"
+    (run.observations.all defaultLocalOk)) && ok
+  pure ok
+
+def runSh6SingleQueuedInert : IO Bool := do
+  let mut ok := true
+  match ← sh6RunQueuedInertMode .omitted with
+  | .error detail => do
+      reportFailure "SH6-SINGLE-QUEUED(inert omitted): the exchanges complete" detail
+      pure false
+  | .ok omitted => do
+      ok := (← sh6CheckQueuedInertMode "SH6-SINGLE-QUEUED(inert omitted)" omitted) && ok
+      match ← sh6RunQueuedInertMode (.explicit none) with
+      | .error detail => do
+          reportFailure "SH6-SINGLE-QUEUED(inert explicit none): the exchanges complete" detail
+          pure false
+      | .ok noneRun => do
+          ok := (← sh6CheckQueuedInertMode "SH6-SINGLE-QUEUED(inert explicit none)" noneRun) && ok
+          let wireOk := omitted.responses.size == noneRun.responses.size &&
+            (List.range omitted.responses.size).all fun index =>
+              match omitted.responses[index]?, noneRun.responses[index]? with
+              | some left, some right => left.wire == right.wire
+              | _, _ => false
+          ok := (← checkThat
+            "SH6-SINGLE-QUEUED(inert): omitted and explicit none produce identical wire bytes"
+            "the inert wire bytes differ between omitted and explicit none"
+            wireOk) && ok
+          let sameObs := omitted.observations.size == noneRun.observations.size &&
+            (List.range omitted.observations.size).all fun index =>
+              match omitted.observations[index]?, noneRun.observations[index]? with
+              | some left, some right =>
+                  left.target == right.target && localsEqual left.taskLocal right.taskLocal
+              | _, _ => false
+          ok := (← checkThat
+            "SH6-SINGLE-QUEUED(inert): omitted and explicit none produce identical handler observations"
+            "the handler observations differ between omitted and explicit none"
+            sameObs) && ok
+          pure ok
+
 /-! ## Entry point -/
 
 def runAll : IO UInt32 := do
@@ -5513,6 +7050,15 @@ def runAll : IO UInt32 := do
   let sh5SingleStream ← runSh5SingleStream
   let sh5SingleLocal ← runSh5SingleLocal
   let sh5SingleInert ← runSh5SingleInert
+  let sh6Upgrade ← runSh6Upgrade
+  let sh6Tls ← runSh6Tls
+  let sh6SingleQueuedNormal ← runSh6SingleQueuedNormal
+  let sh6SingleQueuedLocal ← runSh6SingleQueuedLocal
+  let sh6SingleQueuedRefuse ← runSh6SingleQueuedRefuse
+  let sh6SingleQueuedInert ← runSh6SingleQueuedInert
+  let sh6Transport ← runSh6Transport
+  let sh6Deadline ← runSh6Deadline
+  let sh6Control ← runSh6Control
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   let allOk := normal && parse && limits && framing && stream && localOk && inert
@@ -5521,6 +7067,9 @@ def runAll : IO UInt32 := do
     && sh4StdNormal && sh4StdRefuse && sh4CompatNormal && sh4CompatRefuse && sh4Inert
     && sh5SingleNormal && sh5SingleRefuse && sh5SingleStream && sh5SingleLocal
     && sh5SingleInert
+    && sh6Upgrade && sh6Tls && sh6SingleQueuedNormal && sh6SingleQueuedLocal
+    && sh6SingleQueuedRefuse && sh6SingleQueuedInert && sh6Transport && sh6Deadline
+    && sh6Control
   if allOk && failures == 0 then do
     IO.println s!"Server telemetry contract: all assertions passed ({passes} PASS, {failures} FAIL)"
     pure 0
