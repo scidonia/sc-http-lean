@@ -72,7 +72,9 @@ Follow-up to the v0.35.0 telemetry release:
       "id": "TELEMETRY-SEAM",
       "name": "observer-agnostic HTTP telemetry seam",
       "owner": "CORE",
-      "surface": ["Http/Telemetry.lean"]
+      "surface": [
+        "Http/Telemetry.lean"
+      ]
     }
   ],
   "items": [
@@ -98,8 +100,12 @@ Follow-up to the v0.35.0 telemetry release:
       "id": "H2S",
       "title": "HTTP/2 server start/complete telemetry seam and ServerH2 start-based adapter",
       "outcome": "H2Options/H2InlineOptions accept an additive inert-by-default H2 server telemetry configuration (H2ServerStart/H2ServerComplete with streamId, parseRefusal, method?, routeTemplate?, decoded regular headers, onStart/onComplete/localContext). All H2 serving routes (group, inline, single and sink/trailer variants) pair one start/complete per stream including parse refusals with known streamId, with explicit precedence over legacy telemetry/streamLocal and no double callbacks. HttpOtel.ServerH2 maps recording starts to server spans with W3C parents, activeRequests +1/-1, bodySize histograms, duration/status/error/logs, and parse-refusal start/end, while keeping completion-only legacy behavior and unsampled no-work guarantees.",
-      "dependsOn": ["CORE"],
-      "consumes": ["TELEMETRY-SEAM"],
+      "dependsOn": [
+        "CORE"
+      ],
+      "consumes": [
+        "TELEMETRY-SEAM"
+      ],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/H2.lean",
         "packages/http-server-leanin/HttpServerLeanin.lean",
@@ -126,8 +132,12 @@ Follow-up to the v0.35.0 telemetry release:
       "id": "CP",
       "title": "Ambient and explicit client span parenting, stable lifecycle token and destination redaction",
       "outcome": "TransportLeanin.Client and Standalone capture the ambient LeanIn Task.Local parent inside the request's Task.Async entry, accept an additive explicit per-call parent (explicit > ambient > none) that survives runOn/openStreamOn placement, and carry a unique client lifecycle token from start through hop/attempt/lifecycle and stream handles. HttpOtel.Client keys active entries by token, starts client spans as children of the resolved parent, injects W3C from the started client span, and supports a bounded per-call logical destination role/redaction so real hosts/ports/signed URLs are not exposed. Existing retry/redirect/bytes/status/error/streaming/adaptive/H2/pooling behavior remains unchanged and inert defaults preserve existing behavior.",
-      "dependsOn": ["CORE"],
-      "consumes": ["TELEMETRY-SEAM"],
+      "dependsOn": [
+        "CORE"
+      ],
+      "consumes": [
+        "TELEMETRY-SEAM"
+      ],
       "ownedPaths": [
         "Http/Session.lean",
         "packages/transport-leanin/",
@@ -156,7 +166,9 @@ Follow-up to the v0.35.0 telemetry release:
       "id": "U",
       "title": "Unified H1/h2c streaming-sink serving route for TLS ALPN and cleartext preface selection",
       "outcome": "An additive unified group streaming-sink route serves both an H1 PinnedResponsePlanHandler and an H2 H2ResponsePlanHandler on one listener, with per-protocol RequestLimits and H2Options/H2InlineOptions (including the new H2 server telemetry config) and H1 ServerTelemetry. TLS selects h2 or http/1.1 by ALPN with the same selection/refusal semantics as serveTlsCarrierGroupPinned; cleartext selects h2c prior knowledge vs HTTP/1.1 from a buffered connection prefix with per-connection refusal of unknown prefaces without stopping accept. Existing H1/H2 sink routes and semantics remain unchanged.",
-      "dependsOn": ["H2S"],
+      "dependsOn": [
+        "H2S"
+      ],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/H2.lean",
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
@@ -202,6 +214,13 @@ Follow-up to the v0.35.0 telemetry release:
         "both review passes"
       ],
       "commit": "docs: document H2 server telemetry and client span parenting"
+    }
+  ],
+  "settlements": [
+    {
+      "interface": "TELEMETRY-SEAM",
+      "commit": "affd633e7d51bf5b8ce26cbf3b0d25f215123d15",
+      "reason": "CORE landed and merged on collector (merge commit 59125692)."
     }
   ]
 }
