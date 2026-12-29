@@ -949,7 +949,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   stop arm. The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its
   behavior in 346 PASS assertions across rows R1–R8 with no measured values asserted; R8 covers the streaming-response-sink route owner-lane affinity, typed refusals, containment and stop-drain.
 
-- H1/H2 streaming-response-sink sibling routes. The package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points); the five streaming-response-sink sibling entry points are
+- H1/H2 streaming-response-sink sibling routes. The package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points), plus two additive unified H1/h2c streaming-sink routes (24 named serving entry points in total): `serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`; the unified routes are non-canonical and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, select h2c by preface sniff or TLS ALPN per connection, pass telemetry through both branches, and offer no HTTP/3 or legacy `Upgrade: h2c`; the five streaming-response-sink sibling entry points are
   `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH1SinglePinnedStreamingSink`,
   `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`, `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` and
   `HttpServerLeanin.serveH2SinglePinnedStreamingSink`; they reuse the corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They carry the runtime-neutral `Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`) over `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) over `H2ResponsePlan`, `H2ResponsePlanResult` and `H2ResponsePlanHandler`. Streaming plans commit/flush a response head before their producer, provide backpressured ready/write pieces, end/trailers and waitClosed/cancel observation, run H1 on the owner lane with chunked request trailers exposed through `PinnedStreamingRequest.body.next`, and run H2 off-owner through capacity-1 `StreamJob` paths on both dispatch selections with no blocking-pool worker pinned per idle or gated stream; `.finite` plans keep eager/attested/finite fast paths and existing route contracts unchanged. The contract `http-server-leanin-proxy-streaming-sink-contract` pins 1316 PASS assertions across rows PS1–PS10 with no measured values asserted, covering head-flush/no-lookahead/pieces/trailers/cancel/finite parity, N=20 concurrency/no-pool, and bounded backpressure/credit/reset. The test-only consumer fixture `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under `bench/proxy` with `bench/contracts/proxy-streaming-shape.sh` compose the public streaming-sink and streaming-client primitives directly in application-shaped fixture code; they cover H1 request streaming/limits and the H2 bodyful deterministic finite 502 refusal with a bodyless control, report H2 request-body streaming/duplex as unsupported over the public primitives, ship no library proxy route, policy, or configuration, and the shape contract covers fixture/bench output only with measured values never asserted. The current opt-in H2 bodyful composition adds `serveH2CarrierGroupPinnedStreamingSink`'s trailing `(ownerLaneHandler : Bool := false)` parameter and `H2BodyReader.toBodySource : H2BodyReader → IO Http.BodySource`: `ownerLaneHandler := true` runs a bodyful `.mailbox` handler as a plain `Task.Async` receiver through `connection.spawnWorker` with the firing worker's owner-lane identity while keeping the mailbox channel, cursor, bounded capacity, pending queue, credit reporting and reset/GOAWAY drain unchanged (default `false` keeps the existing compiled receiver behavior); `toBodySource` allocates a fresh single-use source claim in `IO`, exposes a `length := none` off-owner pullable `Http.BodySource` with trailers mapped to `.end` and reset/GOAWAY/error preserved as `.error`, and composes with upstream `Standalone.openStream` kind `.streaming` for incremental request-body forwarding with response head/status/headers pass-through (`.duplex` remains raw piece-level only). The fixture's PX9 rows cover H2-to-H1 and H2-to-H2 live bodyful forwarding, `.streaming` head pass-through with a concurrent open request body, bodyless and default-gap controls, and downstream reset-mid-body scoping, using a dedicated test-only upstream-client executor worker-0 owner lane separate from the single-worker server route executor; PX7 remains the default-dispatch gap/bodyless control.
@@ -1011,15 +1011,21 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `.unsupportedAlpn`, `.read`, `.write`, `.transport`, deriving `BEq`/`Repr`) and the four routes
   `serveTlsH1CarrierGroupPinnedStreaming`, `serveTlsH2CarrierGroupPinnedStreaming`,
   `serveTlsH1CarrierGroupPinnedStreamingUpgrade` and `serveTlsCarrierGroupPinned`, each requiring
-  `onTlsFailure : ServerTlsFailure → IO Unit`. One validated shared `Tls.Server.Context` is created
+  `onTlsFailure : ServerTlsFailure → IO Unit`; `HttpServerLeanin.Unified` (also re-exported by
+  `HttpServerLeanin`) adds the unified TLS streaming-sink route
+  `serveTlsUnifiedCarrierGroupPinnedStreamingSink`, which requires the same `onTlsFailure`. One
+  validated shared `Tls.Server.Context` is created
   before bind and each accepted connection constructs its own `Tls.Server.Session` on its owner
   lane; TLS 1.3 only with a TLS 1.2-only peer refused as `.refused .protocolVersion (some 70)`.
   Pre-bind released-context and incompatible-ALPN refusals return `.refused .setup none` with zero
   bind. ALPN is server-preference: the H1 TLS route accepts `["http/1.1"]` or empty under
-  `.allowNone`, the H2 TLS route requires exactly `["h2"]` under `.require`, and the unified
+  `.allowNone`, the H2 TLS route requires exactly `["h2"]` under `.require`, the unified
   listener accepts a non-empty subset of `["h2","http/1.1"]`, dispatching selected `h2` to the
   inline H2 core and selected `http/1.1` (or none under `.allowNone`) to upgrade-capable H1 while
-  other selections report `.unsupportedAlpn`. H2 over TLS uses fixed `.inline` owner-lane
+  other selections report `.unsupportedAlpn`, and the unified streaming-sink listener accepts the
+  same non-empty subset, dispatching `h2` to the fixed inline H2 streaming-sink core, `http/1.1`
+  (or none under `.allowNone`) to the H1 streaming-sink core, and any other selection to
+  `.unsupportedAlpn`. H2 over TLS uses fixed `.inline` owner-lane
   dispatch; `.mailbox` is not offered over TLS. Handshake deadlines and caller cancellation report
   `.handshakeDeadline`/`.handshakeCancelled`; optional fail-closed client-certificate verification
   through `caFile`/`requireClientCert` maps missing/untrusted/expired/invalid certificates to typed
@@ -1029,10 +1035,90 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   completion sends the TLS write-half shutdown and drains `close_notify`; a peer `close_notify` is
   clean end, transport end without it reports `ServerTlsFailure.read (.refused .truncated _)`, and
   writes after shutdown stay typed. A WSS handover carries the TLS session through
-  `UpgradeChannel` with no raw TCP access after handover. These four routes are additive,
-  non-canonical wrappers over the existing H1/H2/upgrade route cells: they add no canonical
+  `UpgradeChannel` with no raw TCP access after handover. These five routes are additive,
+  non-canonical wrappers over the existing H1/H2/upgrade and streaming-sink route cells: they add no canonical
   route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, and all existing
   cleartext h1c/h2c/WebSocket routes and external TLS termination remain supported and unchanged.
+
+- Unified H1/h2c streaming-sink routes. `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink`
+  and `HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` are additive non-canonical
+  routes that let one listener serve H1 `PinnedResponsePlanHandler` and H2
+  `H2ResponsePlanHandler` streaming-sink plans on separate connections. They add no canonical
+  route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, no HTTP/3, and no
+  legacy HTTP/1.1 `Upgrade: h2c`; the existing separate H1 and H2 sink routes are unchanged.
+
+  ```lean
+  def serveUnifiedCarrierGroupPinnedStreamingSink {cap : Nat} {H1Context H2Context : Type}
+      (executor : LeanIn.Runtime.Executor cap)
+      (h1Context : H1Context) (h2Context : H2Context)
+      (p : Nat) (address : Std.Net.SocketAddress)
+      (h1Handler : PinnedResponsePlanHandler H1Context)
+      (h2Handler : H2ResponsePlanHandler H2Context)
+      (onFailure : H2Failure → IO Unit)
+      (options : H2Options := {})
+      (requestLimits : RequestLimits := {})
+      (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
+      (count? : Option Nat := none) (forceHandoff : Bool := false)
+      (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+        fun _ _ => pure ())
+      (onAccepted? : Option (Option Nat → IO Unit) := none)
+      (readControls : ReadControls := {})
+      (autoContinue : Bool := true)
+      (telemetry? : Option ServerTelemetry := none) :
+      IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit)
+
+  def serveTlsUnifiedCarrierGroupPinnedStreamingSink {cap : Nat}
+      {H1Context H2Context : Type}
+      (executor : LeanIn.Runtime.Executor cap)
+      (h1Context : H1Context) (h2Context : H2Context)
+      (p : Nat) (address : Std.Net.SocketAddress)
+      (tlsContext : ServerTlsContext)
+      (onTlsFailure : ServerTlsFailure → IO Unit)
+      (h1Handler : PinnedResponsePlanHandler H1Context)
+      (h2Handler : H2ResponsePlanHandler H2Context)
+      (onFailure : H2Failure → IO Unit)
+      (options : H2InlineOptions := {})
+      (requestLimits : RequestLimits := {})
+      (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
+      (count? : Option Nat := none) (forceHandoff : Bool := false)
+      (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+        fun _ _ => pure ())
+      (readControls : ReadControls := {})
+      (autoContinue : Bool := true)
+      (telemetry? : Option ServerTelemetry := none) :
+      IO (Except Tls.Server.Error (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
+  ```
+
+  The cleartext route runs one group listener (`executor`, `p`, `address`, `count?`,
+  `forceHandoff`, `announce`), observes `onAccepted?` once per accepted connection before
+  protocol selection, and sniffs a buffered prefix byte-by-byte against the exact 24-octet HTTP/2
+  client preface `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`: proper prefixes wait for more bytes, a match
+  dispatches the H2 `H2ResponsePlanHandler` with the complete buffered prefix preserved, and a
+  mismatch dispatches the H1 `PinnedResponsePlanHandler` with all buffered bytes as its pending
+  request head. An empty EOF closes cleanly; unknown or garbage prefixes take the H1 malformed-head
+  policy (`400`, connection closed); partial/truncated prefixes, read timeouts/stops and read
+  errors are contained connection-locally, reported once through `onBodyFailure`, and accept
+  continues. H1 failures route to `onBodyFailure` and H2 failures route to `onFailure`. H1 carries
+  `H1Context`/`PinnedResponsePlanHandler`, `RequestLimits`, `autoContinue` (default `true`),
+  `onBodyFailure` and trailing `ServerTelemetry`; H2 carries `H2Context`/`H2ResponsePlanHandler`,
+  `options : H2Options` (including `dispatch`, `readControls`, `serverTelemetry` and legacy
+  `telemetry`/`routeTemplate`/`streamLocal`) and `onFailure`. Route `readControls` applies to sniff
+  and H1 reads; `options.readControls` applies to the H2 connection reader.
+
+  The TLS route takes one `ServerTlsContext` and `onTlsFailure : ServerTlsFailure → IO Unit` and
+  performs `serveTlsCarrierGroupPinned`'s pre-bind checks (a released context or empty/incompatible
+  ALPN returns `.error (.refused .setup none)` with zero bind; compatible ALPN is a non-empty subset
+  of `["h2", "http/1.1"]`). By handshake ALPN, `h2` runs the fixed inline H2 streaming-sink core
+  with `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch`,
+  `telemetry`/`routeTemplate`/`streamLocal`, `serverTelemetry`; dispatch is fixed `.inline`),
+  `http/1.1` or absent ALPN under `.allowNone` runs the H1 streaming-sink core, and any other
+  selection reports `ServerTlsFailure.unsupportedAlpn` through `onTlsFailure`. Handshake, ALPN,
+  read, write and transport failures are connection-local, reported once through `onTlsFailure`,
+  free the session and leave accept serving siblings; normal completion sends TLS write-half
+  shutdown/`close_notify` and drains the peer `close_notify`. Both routes carry H1 `ServerTelemetry`
+  and H2 `serverTelemetry`/legacy options unchanged, with `RequestLimits`, `autoContinue` (default
+  `true`) and `onBodyFailure` for H1 and `options.readControls` for H2 reads; per-connection
+  failures are contained while group startup/listener failures remain the route's error.
 
 - WebSocket server component. `HttpServerLeanin.WebSocket` (re-exported by `HttpServerLeanin`) is a
   public reusable WebSocket server component over the H1.1
@@ -1669,24 +1755,73 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   exposes `Config.telemetry`/`Standalone.Config.telemetry` (not part of `PoolKey` or
   `EndpointConfig`; pre-start refusals emit no callbacks; the protocol hint is the fixed selected
   protocol or the cached adaptive selection, and `none` before an adaptive HTTPS handshake selects
-  one). The H1 server exposes `ServerTelemetry` as a trailing `telemetry?` on the H1 routes,
-  `DispatchOptions.telemetry?`, and `StdHandler.Config.telemetry?`/`Compat.Config.telemetry?`:
-  `none` is inert with no clock read, hook, byte bookkeeping or `withLocal`; active lifecycles key
-  start/completion by per-route monotonic `requestId`, complete first-wins, report decoded payload
-  bytes only and `durationMs` from the injected `nowMs`, use `routeTemplate` once per parsed head,
-  report parse refusals with no method/template, and install `localContext` through
+  one). `Http.Session.CallOptions` carries additive per-call `requestId? : Option Nat := none`,
+  `parent : Option Http.Telemetry.TraceContext := none` and
+  `destinationRole : Option Http.Telemetry.DestinationRole := none`;
+  `Http.Session.nextRequestId` allocates a process-wide monotone nonzero token (`none` and
+  `some 0` allocate a fresh token, a supplied nonzero token is honored), and the existing
+  `runIO`/`runIOWithBodyLimit` bridges stay unchanged beside
+  `runIOWithCallOptions`/`runIOWithBodyLimitAndCallOptions`. `TransportLeanin.Client.CallOptions`
+  carries per-call `parent` and `destinationRole` as a trailing defaulted argument on
+  `Client`/`Standalone` `run`/`runOn`/`openStream`/`openStreamOn`; each call resolves its parent
+  inside the request's `Task.Async` entry through `captureParent`/`parentOfLocal` (typed
+  `Task.Local.traceContext` preferred over legacy `trace`), with precedence explicit
+  `CallOptions.parent`, then ambient local, then `none`; the stable nonzero token, resolved parent
+  and `destinationRole` are carried on every client start, hop, attempt, attempt observation and
+  terminal lifecycle record, including retry/redirect hops, non-retaining streams and cross-worker
+  `*On` handle operations. The H1 server exposes `ServerTelemetry` as a trailing `telemetry?` on
+  the H1 routes, `DispatchOptions.telemetry?`, and
+  `StdHandler.Config.telemetry?`/`Compat.Config.telemetry?`: `none` is inert with no clock read,
+  hook, byte bookkeeping or `withLocal`; active lifecycles key start/completion by per-route
+  monotonic `requestId`, complete first-wins, report decoded payload bytes only and `durationMs`
+  from the injected `nowMs`, use `routeTemplate` once per parsed head, report parse refusals with
+  no method/template, and install `localContext` through
   `Pinned.withLocal`/`Task.Async.withLocal` (the `StdHandler`/`Compat` VM handlers have no
   `Task.Local` channel). The HTTP/2 routes expose `H2Options`/`H2InlineOptions`
-  `telemetry`/`routeTemplate`/`streamLocal`, call `onServerComplete` once per request stream with
-  application payload bytes and measured duration, and have no start hook, headers or stream id in
-  the completion seam. `packages/http-otel` is an optional package pinned to `leanin-otel-api`
-  `v0.4.0` (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.36.0`; its client and H1
-  adapters do recording-only span/metric/log work (no adapter clock or non-recording fallback),
-  status codes >= 400 map to decimal `errorType?` text, raw paths/URLs/headers/adapter details
-  never enter attributes, the H2 adapter is completion-only (no spans, active gauge or generic
-  logs), and client correlation has the documented same-method+URL same-TID overlap limit. The
-  `no-telemetry` executable imports only non-`Otel` HTTP modules and its compiler closure contains
-  zero `Otel` modules and constants. See `docs/TELEMETRY.md`.
+  `telemetry`/`routeTemplate`/`streamLocal` plus the additive
+  `serverTelemetry : Option H2ServerTelemetry := none` start/complete seam.
+  `H2ServerTelemetry` carries inert-by-default `onStart : H2ServerStart → IO Unit`,
+  `onComplete : H2ServerComplete → IO Unit` and
+  `localContext : H2ServerStart → IO (Option LeanIn.Task.Local)`; `H2ServerStart` carries
+  `streamId`, `parseRefusal`, `method?`, `routeTemplate?` and decoded regular `headers` (received
+  name/value pairs, no pseudo-headers, raw path or query); `H2ServerComplete` carries `start` and
+  `lifecycle`. `routeTemplate` resolves once per parsed head before `onStart`, and neither start
+  nor lifecycle carries a raw path. When `serverTelemetry = some config`, it is authoritative over
+  legacy `telemetry.onServerComplete` and `streamLocal`, which are never called and produce no
+  double callbacks or locals; when `none`, the legacy completion-only seam is unchanged (one
+  `onServerComplete` per stream with parsed method, application template, outcome, application
+  payload bytes and measured duration, never a raw path). With `some config`, `onStart` runs once
+  per new stream before dispatch; `localContext` runs once per non-refusal stream after `onStart`
+  and installs its local through `Pinned.withLocal` on inline handler execution and
+  `Task.Async.withLocal` on mailbox worker dispatch and off-owner streaming/sink response
+  producers; exactly one `onComplete` runs per started stream, first-wins across normal completion,
+  reset, GOAWAY, connection failure and teardown. A parse refusal naming a known nonzero stream
+  with no registered telemetry entry emits a start with `parseRefusal := true` and empty
+  `method?`/`routeTemplate?`/`headers`, skips
+  `localContext`, and completes immediately with `.failure .parse`, zero bytes and a present
+  duration; connection-level failures with no identifiable stream emit no lifecycle. Hook failures
+  propagate: a throwing `onStart` fails the connection path with no entry or completion, a
+  post-start `localContext` or handler failure completes once with a failure outcome, and a
+  throwing `onComplete` propagates after the completion claim was removed with no second completion.
+  `packages/http-otel` is an optional package pinned to `leanin-otel-api` `v0.4.0`
+  (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.36.0`; its H1 adapter does
+  recording-only span/metric/log work (no adapter clock or non-recording fallback), status codes
+  of 400 and above map to decimal `errorType?` text, raw paths/URLs/headers/adapter details and
+  real host/port/path/query suppressed by a role never enter attributes; the client adapter keys
+  active entries strictly by nonzero `requestId` (token-0 callers keep the legacy fallback with the
+  documented same-method+same-URL same-TID overlap limit), maps `ClientStart.parent` with absent
+  root, and maps `destinationRole` to only bounded `serverAddress := some role.text` with no
+  scheme, host, port or path/query (default real-destination mapping unchanged when role is
+  `none`); the H2 `ServerH2StartAdapter` wires `onStart`/`localContext`/`onComplete` into
+  `H2ServerTelemetry` and records spans, active-request gauge, body histograms, span-derived
+  duration/logs and parse-refusal start/end pairing with zero work for
+  disabled/unsampled/non-recording starts and no adapter clock, while the legacy completion-only
+  `ServerH2Adapter` remains metrics/parse-refusal only (no spans, active gauge or generic logs;
+  `requestDuration` direct from `lifecycle.durationMs`). The unified cleartext/TLS streaming-sink
+  routes pass H1 `ServerTelemetry` and H2 `H2Options`/`H2InlineOptions.serverTelemetry` (with
+  legacy options) through unchanged on both branches. The `no-telemetry` executable imports only
+  non-`Otel` HTTP modules and its compiler closure contains zero `Otel` modules and constants. See
+  `docs/TELEMETRY.md`.
 
 ## Checks
 
@@ -1702,24 +1837,44 @@ Run every command through the flake from the repository root.
   (`tests/telemetry/Check.lean`) drives the public session entries and `Http.Telemetry` values over
   in-memory transports, stream handles and observers (no socket, clock, randomness or external
   service), after building the library, and prints one `PASS`/`FAIL` line per assertion. The
-  client telemetry contract (`transport-leanin-client-telemetry-contract`, rows `CT1`-`CT8`) drives
-  the public `TransportLeanin.Client` `Standalone`/`Client` configurations against check-owned
-  in-process loopback HTTP/1.1 and h2c peers. The server telemetry contract
+  client telemetry contract (`transport-leanin-client-telemetry-contract`, 18 rows: `CT1`-`CT8`
+  plus ten `CP-S1` rows `CP-S1-ambient-typed`, `CP-S1-ambient-legacy-trace`,
+  `CP-S1-root-fallback`, `CP-S1-ambient-placement`, `CP-S1-explicit-parent`,
+  `CP-S1-token-carry`, `CP-S1-concurrent-streams`, `CP-S1-role-carry`,
+  `CP-S1-nonretain-token`, `CP-S1-nonretain-role`) drives the public `TransportLeanin.Client`
+  `Standalone`/`Client` configurations against check-owned in-process loopback HTTP/1.1 and h2c
+  peers, covering ambient/explicit parenting, stable lifecycle tokens, destination roles and
+  non-retaining streams. The server telemetry contract
   (`http-server-leanin-telemetry-contract`, rows `SH1-NORMAL` through `SH1-INERT`) drives public
   pinned HTTP/1 routes with `ServerTelemetry` active and inert over loopback. The HTTP/2 server
-  telemetry contract (`http-server-leanin-h2-telemetry-contract`, rows `H2T1`-`H2T9`) drives public
-  group/inline/single HTTP/2 routes with check-owned observers, route-template resolvers,
-  stream-local factories and a raw loopback h2c peer under an outer timeout. The focused adapter
-  contract (`http-otel-focused-contract`, 155 assertions across `F1`-`F3`, `F5`-`F7`) exercises
-  propagation, route validation, typed v0.4.0 observer mapping, client/Session, H1/H2 adapters and
-  composition over in-memory values and recording `Otel` handles. The no-telemetry closure contract
-  (`http-otel-no-telemetry-closure-contract`, 20 assertions across `N1`) audits the compiler
-  closure, package-local source and exact manifest dependency set of the `no-telemetry` target
-  with positive/negative detector controls and equivalent-exposure searches. The nested loopback
-  integration contract (`http-otel-integration-contract`, 49 assertions across `I1`-`I4`) drives
-  public client/server telemetry configurations, H1 `ServerTelemetry` glue,
-  `H2Options`/`H2InlineOptions` completion metrics and application composition over loopback
-  HTTP/1.1 and h2c peers. All commands run from the repository root:
+  telemetry contract (`http-server-leanin-h2-telemetry-contract`, legacy `H2T1`-`H2T9` plus
+  start-seam `H2S1`-`H2S10`) drives public group/inline/single HTTP/2 routes plus the trailer and
+  sink route families with check-owned observers, route-template resolvers, stream-local
+  factories and a raw loopback h2c peer under an outer timeout, covering authoritative
+  `serverTelemetry` precedence, parse refusals and stream-free connection failures, exactly-once
+  completion across reset/GOAWAY/teardown, decoded headers without raw paths, local context on
+  inline/mailbox/off-owner producers and hook-failure propagation. The unified streaming-sink
+  route contract (`http-server-leanin-unified-sink-contract`, rows `U1`-`U12` including `U11-E`)
+  drives the public cleartext and TLS unified H1/h2c streaming-sink routes through their options,
+  callbacks and wire bytes; it compiles the tracked `check/contracts/server-tls-h2-peer.c` peer
+  into a temporary directory, passes `--peer <path>`, prints one `PASS`/`FAIL` line per assertion
+  and exits nonzero on failure under an outer timeout. The focused adapter contract
+  (`http-otel-focused-contract`, row families `F1`-`F3`, `F5`-`F7` including the `CP-S2` Session
+  rows) exercises propagation, route validation, typed v0.4.0 observer mapping, client/Session,
+  H1/H2 adapters and composition over in-memory values and recording `Otel` handles. The client
+  parenting contract (`http-otel-client-parenting-contract`, 4 rows `CP-S2-*`) covers parent
+  mapping, token-keyed injection/completion with token-0 fallback, destination-role redaction and
+  unsampled no-work. The HTTP/2 start adapter contract (`http-otel-server-h2-start-contract`,
+  `SH2S1`-`SH2S8`, timeout 60s) covers start/complete/local semantics, parse refusals, concurrent
+  out-of-order stream pairing and the unchanged completion-only legacy path. The no-telemetry
+  closure contract (`http-otel-no-telemetry-closure-contract`, 20 assertions across `N1`) audits
+  the compiler closure, package-local source and exact manifest dependency set of the
+  `no-telemetry` target with positive/negative detector controls and equivalent-exposure searches.
+  The nested loopback integration contract (`http-otel-integration-contract`, `I1`-`I5` including
+  `I5.A`-`I5.C`) drives public client/server telemetry configurations, H1 `ServerTelemetry` glue,
+  H2 telemetry options, client ambient/explicit parenting and destination-role redaction, and
+  application composition over loopback HTTP/1.1 and h2c peers. All commands run from the
+  repository root:
 
   ```bash
   nix develop "path:$PWD" -c lake build
@@ -1736,10 +1891,19 @@ Run every command through the flake from the repository root.
     cd packages/http-server-leanin &&
     lake build http-server-leanin-h2-telemetry-contract &&
     timeout --kill-after=1s 60s lake exe http-server-leanin-h2-telemetry-contract'
+  nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:-/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-otel &&
     lake build http-otel-focused-contract &&
     lake exe http-otel-focused-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-otel &&
+    lake build http-otel-client-parenting-contract &&
+    lake exe http-otel-client-parenting-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-otel &&
+    lake build http-otel-server-h2-start-contract &&
+    timeout --kill-after=1s 60s lake exe http-otel-server-h2-start-contract'
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-otel &&
     lake build no-telemetry &&
@@ -2294,7 +2458,10 @@ Run every command through the flake from the repository root.
   The `route-matrix-api-contract` (`http-server-leanin-route-matrix-api-contract`) asserts the
   canonical route and handler/contract names with deprecated legacy aliases exist in the public
   environment with their expected telescopes, with the legacy aliases elaborating to the same
-  types and behavior; it runs after the pinned-receive contracts and is the last dispatch command.
+  types and behavior; its descriptors include the updated `H2Options`/`H2InlineOptions` fields and
+  the `H2ServerStart`/`H2ServerComplete`/`H2ServerTelemetry` structures, and the two unified
+  cleartext/TLS streaming-sink routes are additive with no route-matrix descriptor or row. It runs
+  after the pinned-receive contracts and is the last dispatch command.
 
 - `http-server-leanin` pinned-receive contracts. The `server-pinned-recv-contract` and
   `h2-pinned-recv-contract` executables in `check/contracts/` cover the additive pinned-route read
@@ -5001,7 +5168,7 @@ package appears in the ordinary build graph.
   surface changes; `Io.stop` now aborts registered carrier loops as well as the default context.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
-  response encoding, and import no `LeanIn.Http` module; the package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points): its eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings
+  response encoding, and import no `LeanIn.Http` module; the package has fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points), plus two additive unified H1/h2c streaming-sink routes (24 named serving entry points in total): `serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`; its eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings
   `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`: `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`,
   `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch`, `serveH1CarrierGroupPinnedDispatchWithReport`, `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) keep using the
   shared `Http` parser, framing, and encoder, and
@@ -5010,7 +5177,7 @@ package appears in the ordinary build graph.
   `serveH2CarrierGroupPinnedStreamingInlineTrailers`, and
   `serveH2SinglePinnedStreamingTrailers` over `H2Response`/`H2TrailerStreamingHandler`. The five streaming-response-sink sibling entry points
   `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`,
-  `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts; they expose runtime-neutral `Http.Server.StreamingResponseHead`/`Http.Server.ResponseSinkStatus`, opaque `ResponseSink`/`H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`), `PinnedResponsePlan`/`ResponsePlan`/`PinnedResponsePlanHandler`, `PinnedStreamingRequest`/`PinnedBodyRead`/`PinnedStreamingBodyReader`, and `H2ResponsePlan`/`H2ResponsePlanResult`/`H2ResponsePlanHandler`, commit/flush heads before producers, use capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and keep `.finite` delivery unchanged.
+  `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells and add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts; they expose runtime-neutral `Http.Server.StreamingResponseHead`/`Http.Server.ResponseSinkStatus`, opaque `ResponseSink`/`H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`), `PinnedResponsePlan`/`ResponsePlan`/`PinnedResponsePlanHandler`, `PinnedStreamingRequest`/`PinnedBodyRead`/`PinnedStreamingBodyReader`, and `H2ResponsePlan`/`H2ResponsePlanResult`/`H2ResponsePlanHandler`, commit/flush heads before producers, use capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and keep `.finite` delivery unchanged. The four server-side TLS listener routes `serveTlsH1CarrierGroupPinnedStreaming`, `serveTlsH2CarrierGroupPinnedStreaming`, `serveTlsH1CarrierGroupPinnedStreamingUpgrade` and `serveTlsCarrierGroupPinned` and the two additive unified H1/h2c streaming-sink routes `serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink` are also additive non-canonical wrappers over the existing H1/H2/upgrade and streaming-sink route cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, and offer no HTTP/3 or legacy `Upgrade: h2c`.
 
   The `TransportLeanin.Pool` dispatched-call context swapped its owner-wake push to
   `tryPushPinnedRaw` because a 0.14-era foreign pinned push did not wake a native-poll-parked

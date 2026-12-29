@@ -59,7 +59,9 @@ guard_process_vocab() {
 }
 guard_plan_vocab() {
   local path="$1"
-  sed 's/(#232 S2)/(#232)/g' "$path" |
+  # The upstream LeanIn issue label "(#232 S2)" and the telemetry contract row prefixes
+  # "CP-S1"/"CP-S2" are repository facts, not plan ids.
+  sed -E 's/\(#232 S2\)/(#232)/g; s/CP-S[12](-[A-Za-z0-9-]+)?/CP/g' "$path" |
     grep -qE '\b(W13|S1|S2|S3b|S3|S4)\b'
 }
 guard_local_home_path() {

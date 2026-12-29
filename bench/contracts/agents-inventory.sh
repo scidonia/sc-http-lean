@@ -247,9 +247,10 @@ report_active_doc_loader_bad() {
   return 0
 }
 guard_forbidden_vocab() {
-  # The upstream LeanIn issue label "(#232 S2)" is a repository fact, not a plan id.
-  # Strip only that exact label before scanning so other tokens on the same line stay checked.
-  sed 's/(#232 S2)/(#232)/g' "$1" |
+  # The upstream LeanIn issue label "(#232 S2)" and the telemetry contract row prefixes
+  # "CP-S1"/"CP-S2" are repository facts, not plan ids. Strip only those exact tokens before
+  # scanning so other tokens on the same line stay checked.
+  sed -E 's/\(#232 S2\)/(#232)/g; s/CP-S[12](-[A-Za-z0-9-]+)?/CP/g' "$1" |
     grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
 }
 guard_local_home_path() {

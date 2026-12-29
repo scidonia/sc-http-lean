@@ -33,8 +33,8 @@ directories; `AGENTS.md` lists every package and check command.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, H1/H2 server cores, policy, pure client core, `Http.Session` driver and pool, UTC formatting, WebSocket codecs and session core, send queue, signing hooks, protocol negotiation |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter with verified TLS; standalone `TransportStd.Client` and shared pool |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 and verified TLS HTTP/2 client; pooled/multiplexed `TransportLeanin.Client`, `Standalone`, `OriginPool`, outbound HTTP/2 dispatcher with duplex and subscription streams, redirect-following route |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes, h2c HTTP/2 routes, streaming-response sinks, WebSocket server component, non-canonical server-side TLS H1/H2/WSS routes, `Std.Http` compatibility routes |
-| `packages/http-otel` | `leanin-otel-api` / LeanIn (optional adapter) | Optional `Http.Telemetry` adapter to the LeanIn OpenTelemetry observer API: W3C propagation, validated route templates, typed mapping, client and H1/H2 adapters, observer composition and a `no-telemetry` target |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes, h2c HTTP/2 routes, streaming-response sinks, additive unified cleartext/TLS H1/h2c streaming-sink routes, WebSocket server component, non-canonical server-side TLS H1/H2/WSS routes, `Std.Http` compatibility routes |
+| `packages/http-otel` | `leanin-otel-api` / LeanIn (optional adapter) | Optional `Http.Telemetry` adapter to the LeanIn OpenTelemetry observer API: W3C propagation, validated route templates, typed mapping, client parenting/token/redaction and H1/start-based H2 adapters, observer composition and a `no-telemetry` target |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 WebSocket client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 WebSocket client with mailboxes, batching, views and a background pump |
 | `packages/transport-quic` | LeanIn via leanin-quic `QuicDriver` | Explicit opt-in client-side HTTP/3 over the pure `Http.H3` core: standalone `TransportQuic` `Client`/`RequestHandle` adapter; not integrated with `Http.Client` or `Http.Protocol`, no server HTTP/3 |
@@ -288,6 +288,21 @@ LeanIn client adds mailboxes, batch sends, retained-offset views, a background p
   `serveH2CarrierGroupPinnedStreamingInlineTrailers` and
   `serveH2SinglePinnedStreamingTrailers` take an `H2TrailerStreamingHandler` over `H2Response`
   (`head` plus `trailers`). Trailing fields are framed by `encodeResponseTrailers`.
+- Unified H1/h2c streaming-sink routes `serveUnifiedCarrierGroupPinnedStreamingSink` (cleartext)
+  and `serveTlsUnifiedCarrierGroupPinnedStreamingSink` (TLS) are additive non-canonical entry points
+  (no canonical route-table rows, benchmark arms or `20/26/17` changes, no HTTP/3, and no legacy
+  `Upgrade: h2c`). Each serves H1 `PinnedResponsePlanHandler` and H2 `H2ResponsePlanHandler`
+  streaming-sink plans on one listener: the cleartext route sniffs a buffered prefix byte-by-byte
+  against the exact 24-octet HTTP/2 client preface to choose h2c prior knowledge or H1 with the
+  buffered bytes as pending head, closes cleanly on empty EOF, answers unknown/garbage prefixes
+  with the H1 `400` refusal, and contains partial/truncated/read timeout/error prefixes
+  connection-locally through `onBodyFailure`; the TLS route performs `serveTlsCarrierGroupPinned`'s
+  pre-bind checks (released or incompatible/empty ALPN returns `.refused .setup none` with zero
+  bind), selects `h2` or `http/1.1` (or absent ALPN under `.allowNone`) by handshake ALPN, reports
+  any other selection as `.unsupportedAlpn` through `onTlsFailure`, contains handshake/ALPN/read/
+  write/transport failures connection-locally, and sends TLS shutdown/drains `close_notify` on
+  normal close; telemetry flows through both branches (H1 `ServerTelemetry`, H2
+  `H2Options`/`H2InlineOptions.serverTelemetry` and legacy options).
 
 Trailers and flow control are shared by both dispatch selections. Every non-head-only
 trailer-free response uses uniform framing: each non-empty source piece is emitted immediately as
@@ -379,13 +394,26 @@ defaults to the inert observer, and the LeanIn client and server packages expose
 through `TransportLeanin.Client.Config.telemetry`, `TransportLeanin.Client.Standalone.Config.telemetry`,
 `HttpServerLeanin.ServerTelemetry` (trailing `telemetry?` on H1 routes, `DispatchOptions.telemetry?`
 and `StdHandler`/`Compat` `Config.telemetry?`), and `H2Options`/`H2InlineOptions`
-`telemetry`/`routeTemplate`/`streamLocal`. With inert defaults no callback runs, no clock is read
-and existing wire behavior is unchanged.
+`telemetry`/`routeTemplate`/`streamLocal` plus the additive `serverTelemetry : Option H2ServerTelemetry := none`
+seam (`H2ServerStart`, `H2ServerComplete`, `H2ServerTelemetry`). `serverTelemetry = some config`
+is authoritative over legacy `telemetry`/`streamLocal` (no double callbacks or locals), while
+`none` preserves the legacy completion-only behavior. `Http.Session.CallOptions` and
+`TransportLeanin.Client.CallOptions` carry per-call `parent` and `destinationRole`; each client
+entry resolves the parent with precedence explicit `CallOptions.parent`, then the ambient
+`LeanIn.Task.Local` captured inside the request's `Task.Async` entry, then `none`, allocates one
+stable nonzero lifecycle `requestId` through `Http.Session.nextRequestId`, and carries the role on
+every record for bounded redaction by the optional adapter. The unified cleartext/TLS streaming-sink
+routes pass H1 `ServerTelemetry` and H2 `H2Options`/`H2InlineOptions.serverTelemetry` (with legacy
+options) through unchanged on both protocol branches. With inert defaults no callback runs, no
+clock is read and existing wire behavior is unchanged.
 
 The optional `packages/http-otel` adapter maps this seam to `leanin-otel-api` v0.4.0 with W3C
 `traceparent`/`tracestate` propagation, validated route templates, bounded observer attributes, a
-client adapter, an H1 server adapter, a completion-only HTTP/2 adapter, observer composition and a
-`no-telemetry` target whose compiler closure contains no `Otel` module or constant. See
+token-keyed client adapter with ambient/explicit parent mapping and destination-role redaction
+(token-0 legacy fallback), an H1 server adapter, the start-based HTTP/2 `ServerH2StartAdapter`
+through `H2ServerTelemetry` plus the preserved legacy completion-only `ServerH2Adapter`, observer
+composition and a `no-telemetry` target whose compiler closure contains no `Otel` module or
+constant. See
 [docs/TELEMETRY.md](docs/TELEMETRY.md) for the core seam, client/server options, lifecycle,
 byte/duration/parse-refusal/local-installation semantics, adapter usage and limits, and
 [packages/http-otel/README.md](packages/http-otel/README.md) for the package surface.
@@ -701,17 +729,33 @@ for SV1-SV5:
 nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
 ```
 
-The telemetry seam, adapter and contract checks run from the repository root. The core check drives
-the public session seam over in-memory transports and observers; the client and server contracts
-drive the public telemetry configurations over loopback; the focused and integration contracts
-exercise the optional adapter, and the closure contract audits the `no-telemetry` build:
+The telemetry seam, adapter and route-sink contract checks run from the repository root. The core
+check drives the public session seam over in-memory transports and observers; the client contract
+(`transport-leanin-client-telemetry-contract`, 18 rows `CT1`-`CT8` plus ten `CP-S1` rows) drives
+the public telemetry configuration, ambient/explicit parenting, lifecycle token and
+destination-role records over loopback; the H2 server telemetry contract
+(`http-server-leanin-h2-telemetry-contract`, legacy `H2T1`-`H2T9` plus start-seam `H2S1`-`H2S10`)
+drives the public start/complete seam, precedence, parse refusal, hook failures, decoded headers
+and locals under an outer timeout; the unified streaming-sink contract
+(`http-server-leanin-unified-sink-contract`, rows `U1`-`U12` including `U11-E`) drives the
+cleartext and TLS unified H1/h2c routes, compiles the tracked `check/contracts/server-tls-h2-peer.c`
+peer to a temporary directory, passes `--peer <path>`, removes the temporary directory and exits
+nonzero on failure; the focused adapter contract (`http-otel-focused-contract`, row families
+`F1`-`F3` and `F5`-`F7` including the `CP-S2` Session rows), the client parenting contract
+(`http-otel-client-parenting-contract`, 4 `CP-S2-*` rows), the HTTP/2 start adapter contract
+(`http-otel-server-h2-start-contract`, `SH2S1`-`SH2S8`, timeout 60s) and the nested integration
+contract (`http-otel-integration-contract`, `I1`-`I5` including `I5.A`-`I5.C`) exercise the
+optional adapter; and the closure contract audits the `no-telemetry` build:
 
 ```bash
 nix develop "path:$PWD" -c lake env lean --run tests/telemetry/Check.lean
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-telemetry-contract && lake exe transport-leanin-client-telemetry-contract'
 nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-telemetry-contract && lake exe http-server-leanin-telemetry-contract'
 nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-telemetry-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h2-telemetry-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:-/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
 nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build HttpOtel && lake build http-otel-focused-contract && lake exe http-otel-focused-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build http-otel-client-parenting-contract && lake exe http-otel-client-parenting-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build http-otel-server-h2-start-contract && timeout --kill-after=1s 60s lake exe http-otel-server-h2-start-contract'
 nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build no-telemetry && lake build http-otel-no-telemetry-closure-contract && lake exe http-otel-no-telemetry-closure-contract'
 nix develop "path:$PWD" -c bash -c 'cd packages/http-otel/check/contracts && lake build http-otel-integration-contract && lake exe http-otel-integration-contract'
 ```
@@ -743,10 +787,12 @@ The library is Apache-2.0; see `LICENSE` and `NOTICE`.
 - [docs/TELEMETRY.md](docs/TELEMETRY.md) — core `Http.Telemetry` seam, client and server telemetry
   options, lifecycle and local-installation semantics, optional OpenTelemetry adapter, limits and
   checks
-- [http-server-leanin](packages/http-server-leanin/README.md) — canonical route matrix, count
-  conventions, handler and contract types, configuration and checks
+- [http-server-leanin](packages/http-server-leanin/README.md) — canonical route matrix, unified
+  H1/h2c streaming-sink routes, count conventions, handler and contract types, configuration and
+  checks
 - [http-otel](packages/http-otel/README.md) — optional `leanin-otel-api` adapter, module/API
-  reference, client/H1/H2/composition usage, `no-telemetry` target and checks
+  reference, client parenting/role and start-based H2 adapter usage, `no-telemetry` target and
+  checks
 - [transport-leanin](packages/transport-leanin/README.md) — client facade, HTTP/2 dispatcher,
   streaming, TLS HTTP/2 and route contracts
 - [transport-std](packages/transport-std/README.md) — `Std.Async` client adapter and standalone

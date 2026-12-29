@@ -40,7 +40,7 @@ single-topology pinned-placement route with one acceptor on the caller-owned loo
 on that loop over `Runtime.servePinned`, a lazy `PinnedBodyReader` cursor (bodyless reports
 `.end` without allocation and bodyful is live), and an optional response body source that takes
 the exact attested eager fixed fast path or streams on the route-owned width-4 blocking pool. The
-package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) parse request heads and frame request bodies through the shared `Http.H1` and
+package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The package also provides two additive non-canonical unified H1/h2c streaming-sink routes, `serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`, which serve H1 and H2 streaming-sink plans on one cleartext or TLS listener with per-connection protocol selection and no legacy `Upgrade: h2c`. The eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) parse request heads and frame request bodies through the shared `Http.H1` and
 `Http.Wire` code; `serveH2CarrierGroupPinnedStreaming` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core,
 `serveH2CarrierGroupPinnedStreamingInline` exposes the same h2c route as the `h2-carrier-group-pinned-streaming-inline` serving shape with fixed inline
 dispatch, and `serveH2SinglePinnedStreaming` exposes the caller-owned h2c route on LeanIn's public
@@ -317,7 +317,7 @@ matched-thread reference instance (LeanIn v0.34.0)**; the H1 reference verificat
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context, all fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points, the
+`import HttpServerLeanin` brings in the context, all fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points, two additive non-canonical unified H1/h2c streaming-sink routes (`serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`), the
 streaming-response-sink API types, the server-sent-events response module, and the WebSocket server
 component module.
 
@@ -349,9 +349,9 @@ complete request body before dispatch.
 | `HttpServerLeanin.serveH1CarrierGroupPinnedDispatch` | Pinned group-carrier dispatch route. It serves through a `DispatchSelection`: `.inline` gives a `DispatchHandler Context` the connection's owner lane with fused owner-lane bookkeeping and `serveH1CarrierGroupPinnedStreaming`'s pipeline, refusal, limits, framing, reuse and handler-error behavior; `.mailbox` remains the merged base implementation (request state and route counters under their base locks, `PinnedConn.awaitLeaf` result delivery, base mailbox job code and drain loops) and buffers each request body on the owner lane, offering the handler computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection in `PinnedConn.awaitLeaf` until the outcome returns so a full mailbox withholds that connection without parking its lane. A failed mailbox handler computation closes only its connection without a response byte, calls the required `onHandlerFailure` callback, and leaves the route serving. `DispatchOptions.admission?` bounds the connections currently being served at the accept boundary (occupancy released when an admitted connection ends; `none` admits every connection), and `DispatchRequest.lane?`/`BufferedRequest.lane?` carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive session. Each dispatched request holds one teardown ticket through its response write or no-response close decision; `DispatchOptions.teardown` selects the route handler drain policy (`.settle` lossless default, `.abort`, or `.cancelAfter` on the caller's clock), `DispatchOptions.stop?` and the per-request `cancel?` tokens drive route and handler cancellation, and `serveH1CarrierGroupPinnedDispatchWithReport` returns the route's typed `DispatchReport`. The `.inline` selection uses fused owner-lane bookkeeping and `OwnerLaneCell` state; the `.mailbox` selection remains the merged base implementation deferred on `#298`/`#302`/`#316` and is not claimed lock-free or faster. Both `serveH1CarrierGroupPinnedDispatch` and `serveH1CarrierGroupPinnedDispatchWithReport` take an optional trailing `(readControls : ReadControls := {})` for their connection reads, and `DispatchOptions.stop?` remains route teardown only. |
 | `HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serveH1SinglePinnedBuffered` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
-| `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` | Pinned group-carrier h2c HTTP/2 route. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, frames request streams on distinct identifiers through the pure `Http.H2.Server` core, and writes every frame the core emits. `H2Options.dispatch` selects how each stream's handler work runs: the default `.mailbox` offers a bodyful stream's work to its own bounded mailbox with one receiving computation and `trySend`-only offers, so a stalled worker withholds that stream's receive credit while sibling streams complete, while a bodyless request (head with `END_STREAM`) takes one direct worker task with a constant `.end` body reader and no per-stream mailbox channel, work item, pending queue or close drain, started at the complete-frame-batch flush so a same-batch reset retires it before the handler starts while concurrency across bodyless streams is preserved; `.inline` buffers the request body on the owner lane and runs the handler on the connection's owner lane with no per-stream mailbox channel or worker. Body pieces carry cumulative stream offsets; a `.mailbox` route spawns one compiled connection reader child on the owner lane feeding the connection event channel while an `.inline` route uses a Pinned-native owner-lane connection loop reading through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writing through `PinnedConn.send`/`sendAll` with no fixed/eager reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child), and non-attested response body sources' IO runs on the route's H2 blocking pool (width `serveH2SharedPoolWidth = 16`); response body pumps are credit-bounded by `Http.H2.Server.maxResponsePendingBytes` (65536) through `State.responseCredit` (a per-stream capacity-1 credit channel on `.mailbox`, direct owner-lane slicing on `.inline`), and every non-head-only trailer-free response uses uniform framing (each non-empty source piece as non-final DATA, then one empty final DATA with `END_STREAM`); an eligible strict attested eager response (`BodySource.eagerBytes?` matching its declared length, at most `h2InlineResponseBufferLimit` octets, no `Trailer` header field, non-head-only) is delivered from its attested bytes regardless of `inlineResponsePrefetch`, as one response batch event from the stream worker to the owner lane with no reader open or blocking-pool hop. A stream-local failure before any response byte resets only that stream (`RST_STREAM` INTERNAL_ERROR); connection-level failures write a GOAWAY with the mapped RFC 9113 error code before closing. The required `onFailure : H2Failure → IO Unit` receives every failure, including on every connection end. The handler is an `H2StreamingHandler Context` over an `H2Request` and `H2BodyReader`, and its trailer-aware sibling `serveH2CarrierGroupPinnedStreamingTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response` (`head : Http.Server.Response`, `trailers : Array Http.Header := #[]`) whose nonempty trailers are emitted as a trailing HEADERS block with `END_STREAM` after the body drains; `H2Options.serverSettings` configures the advertised SETTINGS; `H2Options.readControls` (default `{}`) governs the connection reader's `PinnedConn.recvWith?` reads; `H2Options.inlineResponsePrefetch : Bool := false` gates non-attested inline response delivery: the default `false` streams every non-attested inline response body source (`HEADERS` before opening or pulling, terminal `.end`), `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field (`true` is the caller's pre-read attestation), and the option is ignored under `.mailbox` for non-attested sources; `H2Options.telemetry` (inert `Http.Telemetry.Observer.inert` default), `H2Options.routeTemplate` (default `none`) and `H2Options.streamLocal` (default `none`) expose the HTTP/2 telemetry seam; the route is h2c only with no admission bound. |
-| `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` | Pinned group-carrier h2c HTTP/2 route with fixed `.inline` dispatch: the `h2-carrier-group-pinned-streaming-inline` serving shape. The group accepts on `p` carriers of the executor, every accepted connection is a `PinnedConn` body owned by the loop that accepted it, and each stream's handler runs on that connection's owner lane with no per-stream mailbox channel, worker computation or channel work item and with handler execution serialized per connection. `H2InlineOptions` carries `serverSettings`, `readControls` (both with the `H2Options` defaults), `inlineResponsePrefetch : Bool := false`, and the inert-by-default `telemetry`, `routeTemplate` and `streamLocal` fields, so mailbox dispatch is unrepresentable. The Pinned-native owner-lane connection loop, writer, body cursors, failure policy, non-attested blocking-pool response sources (width `serveH2SharedPoolWidth = 16`), uniform non-final DATA plus empty final DATA `END_STREAM` framing, credit-bounded response pumps and stage instrument are those of `serveH2CarrierGroupPinnedStreaming`; the owner-lane loop reads through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writes through `PinnedConn.send`/`sendAll`, no fixed/eager inline path creates a reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child), and non-fast streaming response pumps run as owner-lane `BlockingPool.spawnBlockingDirect` continuations returning to the owner so the owner observes a peer reset during a live response; the trailer-aware sibling `serveH2CarrierGroupPinnedStreamingInlineTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response`; an eligible strict attested eager response is delivered from its attested bytes on the owner lane regardless of `inlineResponsePrefetch`, and `serveH2CarrierGroupPinnedStreamingInline` maps `H2InlineOptions.inlineResponsePrefetch` into inline delivery for non-attested sources (default `false` streams every non-attested inline source with `HEADERS` before opening or pulling and terminal `.end`; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field as the caller's pre-read attestation); public route signatures are unchanged except for the two additive option fields; `serveH2CarrierGroupPinnedStreaming` and `serveH2CarrierGroupPinnedStreamingInline` keep their existing behavior when the optional trailing `onAccepted? : Option (Option Nat → IO Unit) := none` observer is omitted, while gaining that optional accepted-connection observer (`none` performs no observation call). It takes the same `count?`/`forceHandoff`/`announce` startup controls, `H2StreamingHandler Context` and required `onFailure : H2Failure → IO Unit` as `serveH2CarrierGroupPinnedStreaming`. |
-| `HttpServerLeanin.serveH2SinglePinnedStreaming` | Caller-owned h2c HTTP/2 route on LeanIn's public `Runtime.servePinned`. The caller supplies its own `CarrierLoop`, executor, handler context, address, `H2StreamingHandler Context` and required `onFailure : H2Failure → IO Unit`, with `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch : Bool := false`, inert `telemetry`, `routeTemplate` and `streamLocal`, fixed `.inline` dispatch), `count?` and `announce`. `Runtime.servePinned` accepts on the caller's loop with `count?`/announce/close-once rollback and stop-safe drain, launches each accepted `PinnedConn` body non-blockingly on the accepting worker's owner lane with pinned delivery installed, and returns typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`) unchanged in `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`. The Pinned-native owner-lane connection loop, writer, body cursors, failure policy and non-attested blocking-pool response path (width `serveH2SharedPoolWidth = 16`) are `serveH2CarrierGroupPinnedStreaming`'s with fixed `.inline`; the owner-lane loop reads through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writes through `PinnedConn.send`/`sendAll`, with no fixed/eager reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child); its trailer-aware sibling `serveH2SinglePinnedStreamingTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response`; non-fast inline streaming response pumps run as owner-lane `BlockingPool.spawnBlockingDirect` continuations returning to the owner so the owner observes a peer reset during a live response; an eligible strict attested eager response is delivered from its attested bytes on the owner lane regardless of the option; every non-head-only trailer-free response uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing and every streaming pump is credit-bounded by `Http.H2.Server.maxResponsePendingBytes`; the route maps `inlineResponsePrefetch` for non-attested sources (default `false` streams every non-attested inline source; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field as the caller's pre-read attestation); public route signatures are unchanged except for the additive option fields; the route owns and shuts down its response-source blocking pool (width `serveH2SharedPoolWidth = 16`, `shutdownAndWait` waits for every worker and is unbounded if a job never returns) and reads the diagnostic `H2_STAGE_INSTRUMENT` as `serveH2CarrierGroupPinnedStreaming` does. |
+| `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` | Pinned group-carrier h2c HTTP/2 route. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, frames request streams on distinct identifiers through the pure `Http.H2.Server` core, and writes every frame the core emits. `H2Options.dispatch` selects how each stream's handler work runs: the default `.mailbox` offers a bodyful stream's work to its own bounded mailbox with one receiving computation and `trySend`-only offers, so a stalled worker withholds that stream's receive credit while sibling streams complete, while a bodyless request (head with `END_STREAM`) takes one direct worker task with a constant `.end` body reader and no per-stream mailbox channel, work item, pending queue or close drain, started at the complete-frame-batch flush so a same-batch reset retires it before the handler starts while concurrency across bodyless streams is preserved; `.inline` buffers the request body on the owner lane and runs the handler on the connection's owner lane with no per-stream mailbox channel or worker. Body pieces carry cumulative stream offsets; a `.mailbox` route spawns one compiled connection reader child on the owner lane feeding the connection event channel while an `.inline` route uses a Pinned-native owner-lane connection loop reading through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writing through `PinnedConn.send`/`sendAll` with no fixed/eager reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child), and non-attested response body sources' IO runs on the route's H2 blocking pool (width `serveH2SharedPoolWidth = 16`); response body pumps are credit-bounded by `Http.H2.Server.maxResponsePendingBytes` (65536) through `State.responseCredit` (a per-stream capacity-1 credit channel on `.mailbox`, direct owner-lane slicing on `.inline`), and every non-head-only trailer-free response uses uniform framing (each non-empty source piece as non-final DATA, then one empty final DATA with `END_STREAM`); an eligible strict attested eager response (`BodySource.eagerBytes?` matching its declared length, at most `h2InlineResponseBufferLimit` octets, no `Trailer` header field, non-head-only) is delivered from its attested bytes regardless of `inlineResponsePrefetch`, as one response batch event from the stream worker to the owner lane with no reader open or blocking-pool hop. A stream-local failure before any response byte resets only that stream (`RST_STREAM` INTERNAL_ERROR); connection-level failures write a GOAWAY with the mapped RFC 9113 error code before closing. The required `onFailure : H2Failure → IO Unit` receives every failure, including on every connection end. The handler is an `H2StreamingHandler Context` over an `H2Request` and `H2BodyReader`, and its trailer-aware sibling `serveH2CarrierGroupPinnedStreamingTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response` (`head : Http.Server.Response`, `trailers : Array Http.Header := #[]`) whose nonempty trailers are emitted as a trailing HEADERS block with `END_STREAM` after the body drains; `H2Options.serverSettings` configures the advertised SETTINGS; `H2Options.readControls` (default `{}`) governs the connection reader's `PinnedConn.recvWith?` reads; `H2Options.inlineResponsePrefetch : Bool := false` gates non-attested inline response delivery: the default `false` streams every non-attested inline response body source (`HEADERS` before opening or pulling, terminal `.end`), `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field (`true` is the caller's pre-read attestation), and the option is ignored under `.mailbox` for non-attested sources; `H2Options.telemetry` (inert `Http.Telemetry.Observer.inert` default), `H2Options.routeTemplate` (default `none`), `H2Options.streamLocal` (default `none`) and `H2Options.serverTelemetry : Option H2ServerTelemetry := none` expose the HTTP/2 telemetry seam, with `serverTelemetry` authoritative over legacy `telemetry`/`streamLocal` when present (see the HTTP/2 telemetry section); the route is h2c only with no admission bound. |
+| `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline` | Pinned group-carrier h2c HTTP/2 route with fixed `.inline` dispatch: the `h2-carrier-group-pinned-streaming-inline` serving shape. The group accepts on `p` carriers of the executor, every accepted connection is a `PinnedConn` body owned by the loop that accepted it, and each stream's handler runs on that connection's owner lane with no per-stream mailbox channel, worker computation or channel work item and with handler execution serialized per connection. `H2InlineOptions` carries `serverSettings`, `readControls` (both with the `H2Options` defaults), `inlineResponsePrefetch : Bool := false`, and the inert-by-default `telemetry`, `routeTemplate`, `streamLocal` and `serverTelemetry : Option H2ServerTelemetry := none` fields, so mailbox dispatch is unrepresentable; `serverTelemetry` is authoritative over legacy `telemetry`/`streamLocal` when present (see the HTTP/2 telemetry section). The Pinned-native owner-lane connection loop, writer, body cursors, failure policy, non-attested blocking-pool response sources (width `serveH2SharedPoolWidth = 16`), uniform non-final DATA plus empty final DATA `END_STREAM` framing, credit-bounded response pumps and stage instrument are those of `serveH2CarrierGroupPinnedStreaming`; the owner-lane loop reads through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writes through `PinnedConn.send`/`sendAll`, no fixed/eager inline path creates a reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child), and non-fast streaming response pumps run as owner-lane `BlockingPool.spawnBlockingDirect` continuations returning to the owner so the owner observes a peer reset during a live response; the trailer-aware sibling `serveH2CarrierGroupPinnedStreamingInlineTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response`; an eligible strict attested eager response is delivered from its attested bytes on the owner lane regardless of `inlineResponsePrefetch`, and `serveH2CarrierGroupPinnedStreamingInline` maps `H2InlineOptions.inlineResponsePrefetch` into inline delivery for non-attested sources (default `false` streams every non-attested inline source with `HEADERS` before opening or pulling and terminal `.end`; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field as the caller's pre-read attestation); public route signatures are unchanged except for the two additive option fields; `serveH2CarrierGroupPinnedStreaming` and `serveH2CarrierGroupPinnedStreamingInline` keep their existing behavior when the optional trailing `onAccepted? : Option (Option Nat → IO Unit) := none` observer is omitted, while gaining that optional accepted-connection observer (`none` performs no observation call). It takes the same `count?`/`forceHandoff`/`announce` startup controls, `H2StreamingHandler Context` and required `onFailure : H2Failure → IO Unit` as `serveH2CarrierGroupPinnedStreaming`. |
+| `HttpServerLeanin.serveH2SinglePinnedStreaming` | Caller-owned h2c HTTP/2 route on LeanIn's public `Runtime.servePinned`. The caller supplies its own `CarrierLoop`, executor, handler context, address, `H2StreamingHandler Context` and required `onFailure : H2Failure → IO Unit`, with `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch : Bool := false`, inert `telemetry`, `routeTemplate`, `streamLocal` and `serverTelemetry : Option H2ServerTelemetry := none`, fixed `.inline` dispatch), `count?` and `announce`. `Runtime.servePinned` accepts on the caller's loop with `count?`/announce/close-once rollback and stop-safe drain, launches each accepted `PinnedConn` body non-blockingly on the accepting worker's owner lane with pinned delivery installed, and returns typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`) unchanged in `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`. The Pinned-native owner-lane connection loop, writer, body cursors, failure policy and non-attested blocking-pool response path (width `serveH2SharedPoolWidth = 16`) are `serveH2CarrierGroupPinnedStreaming`'s with fixed `.inline`; the owner-lane loop reads through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writes through `PinnedConn.send`/`sendAll`, with no fixed/eager reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child); its trailer-aware sibling `serveH2SinglePinnedStreamingTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response`; non-fast inline streaming response pumps run as owner-lane `BlockingPool.spawnBlockingDirect` continuations returning to the owner so the owner observes a peer reset during a live response; an eligible strict attested eager response is delivered from its attested bytes on the owner lane regardless of the option; every non-head-only trailer-free response uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing and every streaming pump is credit-bounded by `Http.H2.Server.maxResponsePendingBytes`; the route maps `inlineResponsePrefetch` for non-attested sources (default `false` streams every non-attested inline source; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field as the caller's pre-read attestation); public route signatures are unchanged except for the additive option fields; the route owns and shuts down its response-source blocking pool (width `serveH2SharedPoolWidth = 16`, `shutdownAndWait` waits for every worker and is unbounded if a job never returns) and reads the diagnostic `H2_STAGE_INSTRUMENT` as `serveH2CarrierGroupPinnedStreaming` does. |
 | `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h1/carrier-group/pinned/streaming route cell. It takes a `PinnedResponsePlanHandler Context` over `PinnedStreamingRequest`, whose `body` is a `PinnedStreamingBodyReader` exposing chunked request trailers before `.end`; a `.finite` `ResponsePlan` is written by the existing response writer, while a `.streaming` plan commits and flushes its `StreamingResponseHead` before running its producer against an opaque `ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`). The owner-lane driver services a capacity-1 `StreamJob` with retained `Submitted` read/job waits (`SelectArm.submitted`/`Submitted.cancelAndDrain`, `#233`), never uses the blocking pool for streaming plans, validates response trailers before any response byte, and closes the sink/cancels the producer on peer close/reset/route stop. A malformed request head is answered with a fixed bounded HTTP/1.1 `400` response (no reflected bytes, `Content-Length: 0`, `Connection: close`) and closes only that connection; truncated/timed-out/closed head reads and pre-head handler/plan failures write zero response bytes, and post-head producer failures leave the committed head and any already-written pieces without a terminal chunk while siblings and the accept group keep serving and the route result stays `.ok ()`. The route takes an additive trailing optional `onBodyFailure : IO.Error → IO Unit := fun _ => pure ()`, invoked once on the connection's owner lane with the exact `IO.Error` for each contained per-connection failure (an answered malformed-head `400` is a request refusal and does not invoke it; the default no-op is documented silent containment; a callback throw remains group-fatal), followed by the additive trailing optional `autoContinue : Bool := true` (`Expect: 100-continue` interim policy: default sends exactly `HttpServerLeanin.H1.continueBytes` before dispatch for a valid bodyful `Expect: 100-continue`; `false` answers `417` with `Content-Length: 0`, one `Connection: close`, empty reason phrase and no body read, handler dispatch or `onBodyFailure` report; bodyless, unknown `Expect` and no `Expect` are unchanged; admission `400`/`501`/`431`/`413` refusals run first with no interim). Listener, bind, startup, accept and executor-stop failures remain group-fatal and surface as the route's error. |
 | `HttpServerLeanin.serveH1SinglePinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h1/single/pinned/streaming route cell on a caller-owned `CarrierLoop` (`n = 1`). It takes the same `PinnedResponsePlanHandler Context`, `PinnedStreamingRequest`/`PinnedStreamingBodyReader` and opaque `ResponseSink`; `.finite` plans use the existing response writer and `.streaming` plans commit/flush the head before the owner-lane producer, expose chunked request trailers before `.end`, use no blocking-pool worker for streaming plans, and preserve the single-pinned route's typed refusals, stop-safe drain, containment and width-4 finite compatibility pool. A malformed request head is answered with the same fixed bounded HTTP/1.1 `400` response (no reflected bytes, `Content-Length: 0`, `Connection: close`) and closes only that connection; truncated/timed-out/closed head reads and pre-head handler/plan failures write zero response bytes, and post-head producer failures leave the committed head and any already-written pieces without a terminal chunk while siblings keep serving and the route result stays `.ok ()`. Each contained error is reported once to the required `onBodyFailure` (an answered malformed-head `400` is a request refusal and invokes no callback); a callback throw stops accepting and returns the route's error, while startup, listener, accept and executor-stop failures remain group-fatal. The route also takes an additive trailing optional `autoContinue : Bool := true` after `readControls` (the required `onBodyFailure` position is unchanged): default-enabled valid bodyful `Expect: 100-continue` requests receive exactly `HttpServerLeanin.H1.continueBytes` before dispatch, `autoContinue := false` answers `417` with `Content-Length: 0`, one `Connection: close`, empty reason phrase and no body read, handler dispatch or `onBodyFailure` report, and bodyless, unknown `Expect` and no `Expect` requests are unchanged; admission `400`/`501`/`431`/`413` refusals run before the continue decision with no interim. |
 | `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h2/carrier-group/pinned/streaming route cell and `H2Options.dispatch` (`.mailbox` default or `.inline`). It takes an `H2ResponsePlanHandler Context`; a `ResponsePlanResult.finite` response delegates to the existing H2 fast paths, while `.streaming` validates status/head-only/trailers before any byte, commits the head on the owner lane, and runs the producer off-owner against an opaque `H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) through a capacity-1 `StreamJob` with response-credit backpressure, trailers/end framing, reset/GOAWAY/stop cancellation and no blocking-pool pinning. An optional trailing `(ownerLaneHandler : Bool := false)` selects the opt-in bodyful `.mailbox` receiver execution: `true` runs a bodyful `.mailbox` handler as a plain `Task.Async` receiver through `connection.spawnWorker` with the firing worker's owner-lane identity, while the mailbox channel, per-stream cursor, bounded capacity, pending queue, credit reporting and reset/GOAWAY drain are unchanged; `false` keeps the existing compiled receiver and handler behavior byte-for-byte. |
@@ -375,7 +375,11 @@ no source change: pre-head handler/plan failures are stream-local `RST_STREAM(IN
 `onFailure (.stream …)` with sibling streams continuing; post-head response-source failures are
 connection-level `GOAWAY` plus `failAll` reported through `onFailure`; malformed preface/frame/head
 and read EOF/timeout/closed/stop failures are handled as typed connection failures inside the
-connection runtime; and listener/accept/executor-stop failures remain group-fatal.
+connection runtime; and listener/accept/executor-stop failures remain group-fatal. The two additive
+non-canonical unified H1/h2c streaming-sink routes (`serveUnifiedCarrierGroupPinnedStreamingSink`
+and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`) serve the same H1/H2 sink plans over one
+cleartext or TLS listener with per-connection protocol selection and connection-local failure
+containment; see `### Unified cleartext and TLS streaming-sink routes`.
 
 On both H1 streaming-response-sink routes the additive trailing optional
 `autoContinue : Bool := true` governs `Expect: 100-continue`. A bodyful request whose `Expect`
@@ -891,8 +895,11 @@ controls as `serveH1CarrierGroupPinnedStreaming`, plus `H2Options.serverSettings
 `H2Options.inlineResponsePrefetch : Bool := false` (the opt-in bounded inline response fast-path
 gate for non-attested sources described above; an eligible strict attested eager response takes
 its own fast path regardless of this option), `H2Options.telemetry` (inert `Http.Telemetry.Observer`
-default), `H2Options.routeTemplate` (optional matrix/factory resolver; default `none`) and
-`H2Options.streamLocal` (optional per-stream `Task.Local` factory; default `none`), and the required
+default), `H2Options.routeTemplate` (optional matrix/factory resolver; default `none`),
+`H2Options.streamLocal` (optional per-stream `Task.Local` factory; default `none`) and
+`H2Options.serverTelemetry : Option H2ServerTelemetry := none` (the additive start/complete seam,
+authoritative over legacy `telemetry` and `streamLocal` when `some`; see the HTTP/2 telemetry
+section), and the required
 `onFailure : H2Failure → IO Unit` callback. The route is
 h2c only and takes no admission
 bound. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the 24-octet
@@ -1077,8 +1084,10 @@ required `onFailure` callback as `serveH2CarrierGroupPinnedStreaming`, with `cou
 controls unchanged, plus `H2InlineOptions` carrying the advertised `serverSettings`, `readControls`
 (default `{}`, the `ReadControls` governing the connection reader's `PinnedConn.recvWith?`
 reads), `inlineResponsePrefetch : Bool := false`, and the inert-by-default `telemetry`
-(`Http.Telemetry.Observer.inert`), `routeTemplate` (default `none`) and `streamLocal` (default
-`none`) fields. The group accepts on `p` carriers, every
+(`Http.Telemetry.Observer.inert`), `routeTemplate` (default `none`), `streamLocal` (default
+`none`) and `serverTelemetry : Option H2ServerTelemetry := none` fields; `serverTelemetry` is
+authoritative over legacy `telemetry`/`streamLocal` when present (see the HTTP/2 telemetry
+section). The group accepts on `p` carriers, every
 accepted connection is a `PinnedConn` whose connection body is owned by the accepting carrier's
 loop, and
 `H2InlineOptions` has no `dispatch` field: the route fixes `.inline`, so no per-stream mailbox
@@ -1342,7 +1351,7 @@ derives `BEq` and `Repr` and has the constructors `.handshake (error : Tls.Serve
 `.read (error : Tls.Server.Error)`, `.write (error : Tls.Server.Error)` and
 `.transport (error : LeanIn.Net.Error)`.
 
-Four public TLS routes each require `onTlsFailure : ServerTlsFailure → IO Unit` and take one
+Five public TLS routes each require `onTlsFailure : ServerTlsFailure → IO Unit` and take one
 `tlsContext : ServerTlsContext`:
 
 - `serveTlsH1CarrierGroupPinnedStreaming` — H1-only listener; ALPN must be `["http/1.1"]` or empty
@@ -1356,6 +1365,15 @@ Four public TLS routes each require `onTlsFailure : ServerTlsFailure → IO Unit
   `["h2","http/1.1"]`; a selected `h2` runs the inline H2 core, a selected `http/1.1` or no
   protocol under `.allowNone` runs upgrade-capable H1, and any other selection reports
   `.unsupportedAlpn`.
+- `serveTlsUnifiedCarrierGroupPinnedStreamingSink` — unified ALPN streaming-sink listener;
+  configured ALPN is a non-empty subset of `["h2","http/1.1"]`; a selected `h2` runs the fixed
+  inline H2 streaming-sink core with `H2InlineOptions`, a selected `http/1.1` or no protocol under
+  `.allowNone` runs the H1 streaming-sink core, and any other selection reports
+  `.unsupportedAlpn`. It takes `PinnedResponsePlanHandler`/`H2ResponsePlanHandler`, `onFailure`,
+  `RequestLimits`, `onBodyFailure`, `autoContinue`, `readControls`, H1 `ServerTelemetry` and H2
+  `H2InlineOptions` including `serverTelemetry`, performs the same pre-bind checks and
+  connection-local failure containment as `serveTlsCarrierGroupPinned`, and sends TLS
+  shutdown/drains `close_notify` on normal close.
 
 Limits and preservation:
 
@@ -1376,10 +1394,103 @@ Limits and preservation:
   dispatch is not offered over TLS.
 - A WebSocket upgrade/WSS handover carries the TLS session through `UpgradeChannel` with no raw
   TCP access after handover.
-- These four routes are additive, non-canonical wrappers over existing H1/H2/upgrade route cells:
+- These five routes are additive, non-canonical wrappers over the existing H1/H2/upgrade and
+  streaming-sink route cells:
   they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts.
   All existing cleartext h1c/h2c/WebSocket routes and external TLS termination remain supported
   and unchanged.
+
+### Unified cleartext and TLS streaming-sink routes
+
+Two additive non-canonical routes let one listener serve H1 streaming-sink plans and H2
+streaming-sink plans on separate connections; they add no canonical route-table rows, benchmark
+arms or changes to the 20/26/17 arm counts, offer no HTTP/3, and implement no legacy HTTP/1.1
+`Upgrade: h2c`. The existing separate H1 and H2 sink routes and their semantics are unchanged.
+
+`HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` is the cleartext entry:
+
+```lean
+def serveUnifiedCarrierGroupPinnedStreamingSink {cap : Nat} {H1Context H2Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (h1Context : H1Context) (h2Context : H2Context)
+    (p : Nat) (address : Std.Net.SocketAddress)
+    (h1Handler : PinnedResponsePlanHandler H1Context)
+    (h2Handler : H2ResponsePlanHandler H2Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options := {})
+    (requestLimits : RequestLimits := {})
+    (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (readControls : ReadControls := {})
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetry := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit)
+```
+
+It starts one group listener (`executor`, `p`, `address`, `count?`, `forceHandoff`, `announce`),
+observes `onAccepted?` once per accepted connection before protocol selection, and selects the
+protocol per connection by sniffing a buffered prefix byte-by-byte against the exact 24-octet
+HTTP/2 client preface `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`: proper prefixes wait for more bytes, a
+match dispatches the H2 `H2ResponsePlanHandler` with the complete buffered prefix preserved, and a
+mismatch dispatches the H1 `PinnedResponsePlanHandler` with all buffered bytes as its pending
+request head. An empty EOF closes the connection cleanly. Unknown or garbage prefixes take the H1
+malformed-head policy (`400`, connection closed); partial or truncated prefixes, read
+timeouts/stops and read errors are contained connection-locally, reported once through
+`onBodyFailure`, and do not stop accept. H1 and H2 callbacks route as on their separate routes:
+H1 handler/body/head failures go to `onBodyFailure`, H2 failures go to `onFailure`. H1 uses
+`H1Context`/`PinnedResponsePlanHandler`, `RequestLimits`, `autoContinue` (default `true`),
+`onBodyFailure` and trailing `telemetry? : Option ServerTelemetry`; H2 uses
+`H2Context`/`H2ResponsePlanHandler`, `options : H2Options` (including `dispatch`, `readControls`,
+`serverTelemetry` and legacy `telemetry`/`routeTemplate`/`streamLocal`) and `onFailure`. The route
+`readControls` applies to sniff and H1 reads; `options.readControls` applies to the H2 connection
+reader. Both telemetry branches flow through unchanged, and per-connection failures are contained
+while group startup/listener failures remain the route's error.
+
+`HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` is the TLS entry:
+
+```lean
+def serveTlsUnifiedCarrierGroupPinnedStreamingSink {cap : Nat}
+    {H1Context H2Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (h1Context : H1Context) (h2Context : H2Context)
+    (p : Nat) (address : Std.Net.SocketAddress)
+    (tlsContext : ServerTlsContext)
+    (onTlsFailure : ServerTlsFailure → IO Unit)
+    (h1Handler : PinnedResponsePlanHandler H1Context)
+    (h2Handler : H2ResponsePlanHandler H2Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (requestLimits : RequestLimits := {})
+    (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {})
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetry := none) :
+    IO (Except Tls.Server.Error (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
+```
+
+It takes one `tlsContext : ServerTlsContext` and `onTlsFailure : ServerTlsFailure → IO Unit`,
+performs the same pre-bind checks as `serveTlsCarrierGroupPinned` (a released context or an
+empty/incompatible ALPN configuration returns `.error (.refused .setup none)` with zero bind;
+compatible ALPN is a non-empty subset of `["h2", "http/1.1"]`), and selects the branch from the
+handshake's ALPN protocol: `h2` runs the fixed inline H2 streaming-sink core over the TLS byte
+seam with `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch`,
+`telemetry`/`routeTemplate`/`streamLocal` and `serverTelemetry`; dispatch is fixed `.inline`),
+`http/1.1` or absent ALPN under `.allowNone` runs the H1 streaming-sink core over the TLS seam, and
+any other selection is reported as `ServerTlsFailure.unsupportedAlpn` through `onTlsFailure`.
+Handshake, ALPN, read, write and transport failures are connection-local, reported once through
+`onTlsFailure`, free the session and leave accept serving siblings; normal completion sends the
+TLS write-half shutdown/`close_notify` and drains the peer `close_notify`. H1 carries
+`RequestLimits`, `autoContinue` (default `true`), `onBodyFailure` and trailing `ServerTelemetry`;
+H2 carries `H2InlineOptions` including `serverTelemetry`; route `readControls` applies to
+handshake and H1 reads and `options.readControls` to the H2 reader. The route is additive and
+non-canonical with no canonical rows, benchmark arms or 20/26/17 count changes, no HTTP/3 and no
+legacy `Upgrade: h2c`.
 
 ## Context and loop
 
@@ -1470,8 +1581,7 @@ Its fields are:
   `ServerLifecycle.durationMs` when telemetry is active; read once at start and once at completion.
 
 `ServerStart` carries `requestId : Nat` (per-route monotonic token correlating start and
-completion), `parseRefusal : Bool`, `method : Option Http.Method := none`, `routeTemplate : Option
-Http.Telemetry.RouteTemplate := none` and `headers : Array (String × String) := #[]` (decoded
+completion), `parseRefusal : Bool`, `method : Option Http.Method := none`, `routeTemplate : Option Http.Telemetry.RouteTemplate := none` and `headers : Array (String × String) := #[]` (decoded
 request header pairs for W3C parent extraction; no raw target). `ServerComplete` pairs a
 `ServerStart` with `Http.Telemetry.ServerLifecycle`. `ServerRouteTemplate` aliases the lookup type.
 
@@ -1501,9 +1611,7 @@ Lifecycle outcome and byte semantics:
   `400` and head-limit `431` parse refusals are `.response` with no method/template; a parse
   refusal without a response is `.failure .parse`; framing refusals (`400`/`501`), fixed-body
   `413`, `Expect` `417` and trailer-limit `431` are `.response status`; body parse/framing failure
-  is `.failure .parse`; body/trailer cap suppression is `.failure .bodyTooLarge`/`.failure
-  .refused`; handler failure is `.failure .handler`; transport/send/peer close is `.failure
-  .transport`; read timeout is `.failure .deadline`; route stop/cancel is `.failure .cancelled`;
+  is `.failure .parse`; body/trailer cap suppression is `.failure .bodyTooLarge`/`.failure .refused`; handler failure is `.failure .handler`; transport/send/peer close is `.failure .transport`; read timeout is `.failure .deadline`; route stop/cancel is `.failure .cancelled`;
   route/dispatch refusal or refused handover is `.failure .refused`; an admitted handover is
   `.response {code := 101}`. A clean connection end with no request bytes reports no lifecycle.
 
@@ -1511,43 +1619,112 @@ Lifecycle outcome and byte semantics:
 
 `H2Options` (group routes) and `H2InlineOptions` (inline and single-pinned routes) carry:
 
-- `telemetry : Http.Telemetry.Observer := Http.Telemetry.Observer.inert` - observer called once per
-  request stream through `onServerComplete`.
+- `telemetry : Http.Telemetry.Observer := Http.Telemetry.Observer.inert` - legacy observer called
+  once per request stream through `onServerComplete` when `serverTelemetry` is `none`.
 - `routeTemplate : Option (Http.H2.Server.RequestHead → Option Http.Telemetry.RouteTemplate) := none` -
-  resolves the application template once per delivered request head; only its `RouteTemplate`
-  result is retained.
-- `streamLocal : Option (H2StreamTelemetry → IO (Option LeanIn.Task.Local)) := none` - per-stream
-  local factory called once when a stream starts, after template resolution and before the handler.
+  resolves the application template once per delivered request head before start; only its
+  `RouteTemplate` result is retained.
+- `streamLocal : Option (H2StreamTelemetry → IO (Option LeanIn.Task.Local)) := none` - legacy
+  per-stream local factory called once when a stream starts, after template resolution and before
+  the handler, only when `serverTelemetry` is `none`.
+- `serverTelemetry : Option H2ServerTelemetry := none` - additive start/complete seam. When
+  `some config`, it is authoritative over legacy `telemetry.onServerComplete` and `streamLocal`:
+  the legacy callbacks and factories are never called and there are no double callbacks or locals.
+  When `none`, the legacy path is unchanged.
 
-`H2StreamTelemetry` carries `streamId : UInt32`, `method : Http.Method` and `routeTemplate : Option
-Http.Telemetry.RouteTemplate`; it has no raw request path. A returned `some local` is installed
-through `Pinned.withLocal` on inline owner-lane handler execution and `Task.Async.withLocal` on
-mailbox worker dispatch and the route-spawned off-owner streaming-response producer, so handlers
-read `Task.Local.traceContext`. For every request stream the route calls `onServerComplete` exactly
-once with the parsed method (or `none` for a parse refusal before a method is known), the
-application route template (never a raw path), the terminal outcome, application request/response
-DATA payload bytes (excluding padding/framing) and a route-measured monotonic `durationMs`. A
-parse refusal reports method `none`, route `none`, `.failure .parse`, zero bytes and a present
-duration. With inert defaults no resolver or factory runs, no `withLocal` call is made and existing
-route behavior is preserved.
+`H2StreamTelemetry` carries `streamId : UInt32`, `method : Http.Method` and `routeTemplate : Option Http.Telemetry.RouteTemplate`; it has no raw request path. A legacy returned `some local` is
+installed through `Pinned.withLocal` on inline owner-lane handler execution and
+`Task.Async.withLocal` on mailbox worker dispatch and the route-spawned off-owner
+streaming-response producer, so handlers read `Task.Local.traceContext`. With legacy
+`serverTelemetry := none`, for every request stream the route calls `onServerComplete` exactly once
+with the parsed method (or `none` for a parse refusal before a method is known), the application
+route template (never a raw path), the terminal outcome, application request/response DATA payload
+bytes (excluding padding/framing) and a route-measured monotonic `durationMs`. A parse refusal
+reports method `none`, route `none`, `.failure .parse`, zero bytes and a present duration. With
+inert defaults no resolver, factory or `withLocal` runs and existing route behavior is preserved.
+
+`H2ServerTelemetry` has defaulted inert hooks `onStart : H2ServerStart → IO Unit`,
+`onComplete : H2ServerComplete → IO Unit` and
+`localContext : H2ServerStart → IO (Option LeanIn.Task.Local)`. `H2ServerStart` carries
+`streamId : UInt32`, `parseRefusal : Bool`, `method? : Option Http.Method := none`,
+`routeTemplate? : Option Http.Telemetry.RouteTemplate := none` and
+`headers : Array (String × String) := #[]` (decoded regular request header fields in received
+name/value order, with no pseudo-headers, raw request path or query). `H2ServerComplete` carries
+`start : H2ServerStart` and `lifecycle : Http.Telemetry.ServerLifecycle`. `routeTemplate` resolves
+the application template once per parsed head before `onStart`; the same result feeds the start
+record and completion lifecycle, never a raw path. `serverTelemetry = some config` semantics:
+
+- `onStart` runs once per new stream before handler dispatch and local installation.
+  `localContext` runs once per non-refusal stream after `onStart`; a returned `some local` is
+  installed through `Pinned.withLocal` on inline owner-lane handler execution and
+  `Task.Async.withLocal` on mailbox worker dispatch and the route-spawned off-owner
+  streaming/sink response producer.
+- A parse refusal naming a known nonzero stream with no registered telemetry entry emits a start
+  with `parseRefusal := true`, `method? := none`, `routeTemplate? := none` and empty `headers`,
+  skips `localContext`, and
+  completes immediately with `.failure .parse`, zero payload bytes and a present duration.
+  Connection-level failures with no identifiable stream emit no start or completion.
+- Exactly one `onComplete` runs per started stream, first-wins across normal completion, reset,
+  GOAWAY, connection failure and teardown; a completion and a late teardown path cannot
+  double-report.
+- Hook failures are not swallowed: a throwing `onStart` propagates through the connection failure
+  path and the stream has no telemetry entry or completion; a failure after a successful start
+  (from `localContext` or the handler) completes that stream once with a failure outcome; a
+  throwing `onComplete` propagates after the completion claim was removed and cannot produce a
+  second completion.
+- Start and lifecycle records carry no raw request path. With `serverTelemetry := none` the legacy
+  `telemetry`/`streamLocal` behavior above is unchanged.
 
 ### Optional `http-otel` adapter
 
 Applications can map the seam to `leanin-otel-api` v0.4.0 with the optional `packages/http-otel`
 package. For HTTP/1.1, wrap `HttpOtel.ServerAdapter` callbacks in `ServerTelemetry` (see
-`packages/http-otel/README.md` for the four-line `toOtelStart` glue and `onStart`/`onComplete`/
+`packages/http-otel/README.md` for the `toOtelStart` glue and `onStart`/`onComplete`/
 `localContext` wiring; the `ServerTelemetry.observer` field remains the application
-`onServerComplete` seam, for example `{}` when no application observer is needed). For HTTP/2,
-use `HttpOtel.ServerH2Adapter.new` and pass
-`adapter.observer` as `H2Options.telemetry`/`H2InlineOptions.telemetry`, with the route template
-resolver and `streamLocal` supplied as usual. The adapter's H1 path extracts W3C parents from
-request headers, validates route templates, writes active/body/duration metrics and span status,
-and installs `Task.Local.traceContext` through `localContext`. Its H2 path is completion-only: it
-records duration seconds from `lifecycle.durationMs`, both `bodySize` histograms and parse-refusal
-metrics, but starts no HTTP/2 span, records no active-request gauge and emits no generic logs
-because the HTTP/2 seam has no start hook, incoming headers or stream id; it never pairs concurrent
-completions by order or route. Raw paths, URLs and headers never enter adapter attributes.
-`docs/TELEMETRY.md` and `packages/http-otel/README.md` carry the full usage and limits.
+`onServerComplete` seam, for example `{}` when no application observer is needed). For HTTP/2, use
+`HttpOtel.ServerH2StartAdapter.new` and wire `onStart`/`localContext`/`onComplete` into
+`H2ServerTelemetry` passed as `H2Options.serverTelemetry`/`H2InlineOptions.serverTelemetry`:
+
+```lean
+import HttpOtel
+import HttpServerLeanin
+
+private def toOtelH2Start (s : HttpServerLeanin.H2ServerStart) : HttpOtel.ServerH2Start :=
+  { streamId := s.streamId
+    parseRefusal := s.parseRefusal
+    method? := s.method?
+    routeTemplate? := s.routeTemplate?
+    headers := s.headers }
+
+def h2ServerTelemetry (adapter : HttpOtel.ServerH2StartAdapter) :
+    HttpServerLeanin.H2ServerTelemetry :=
+  { onStart := fun s => adapter.onStart (toOtelH2Start s)
+    localContext := fun s => adapter.localContext (toOtelH2Start s)
+    onComplete := fun c =>
+      adapter.onComplete
+        { start := toOtelH2Start c.start, lifecycle := c.lifecycle } }
+
+let adapter ← HttpOtel.ServerH2StartAdapter.new otel
+    { scheme := "http", serverAddress? := some "127.0.0.1", serverPort? := some port }
+let options : HttpServerLeanin.H2Options :=
+  { serverTelemetry := some (h2ServerTelemetry adapter)
+    routeTemplate := fun head => ... }
+-- or H2InlineOptions with the same `serverTelemetry` field
+```
+
+The start-based adapter extracts W3C parents from decoded headers case-insensitively (first
+occurrence wins), validates route templates, starts a per-stream server span, records the
+active-request gauge and body histograms, installs `Task.Local.traceContext` through
+`localContext`, handles parse-refusal start/end pairing, and ends the span with status/error and
+span-derived duration and logs; disabled, unsampled and non-recording starts perform no table,
+metric, clock or formatting work, and the adapter reads no clock. The legacy completion-only
+`HttpOtel.ServerH2Adapter` over `H2Options.telemetry`/`H2InlineOptions.telemetry` remains
+available: it records duration seconds from `lifecycle.durationMs`, both `bodySize` histograms and
+parse-refusal metrics, and starts no HTTP/2 span, active-request gauge or generic logs. Raw paths,
+URLs and headers never enter adapter attributes. `docs/TELEMETRY.md` and
+`packages/http-otel/README.md` carry the full usage and limits; limits include no HTTP/2 spans,
+active-request gauge or generic logs on the legacy completion-only adapter, and no raw path in any
+HTTP/2 start or lifecycle record.
 
 ## Build and check
 
@@ -1816,6 +1993,17 @@ nix develop "path:$PWD" -c bash -c '
   timeout --kill-after=1s 60s lake exe http-server-leanin-h2-telemetry-contract'
 ```
 
+The unified H1/h2c streaming-sink route contract (`http-server-leanin-unified-sink-contract`,
+rows `U1`-`U12` including `U11-E`) drives the cleartext and TLS unified streaming-sink routes
+through their public options, callbacks and wire bytes. It prints one `PASS`/`FAIL` line per
+assertion and exits nonzero on failure. It compiles the tracked `check/contracts/server-tls-h2-peer.c`
+peer into a temporary directory with `cc -O2 -Wall -Wextra`, passes the peer with `--peer <path>`,
+removes the temporary directory and runs under an outer timeout:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:-/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
+```
+
 The HTTP/2 contract targets run from the package directory as outer-package executables; the
 gated credit and reset-drain contracts, the HTTP/2 dispatch and inline fast-path contracts, and
 the failure, seam, shared-serve, caller-owned serve and pinned raw-op contracts run under an
@@ -1881,7 +2069,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-server-pinned-recv-contract` | Check-owned loopback contract for the server and upgrade-channel pinned receive controls: `serveH1CarrierGroupPinnedStreaming`'s request-head read stop and deadline with default-control serving; `request.body.next` stop and deadline with each handler response still parsing on the wire; the inline selection on `serveH1CarrierGroupPinnedDispatchWithReport` observing the head and body stop and deadline bounds, `serveH1CarrierGroupPinnedDispatch` forwarding the trailing controls, and a default-control keep-alive pair; `UpgradeChannel.recvWith?` typed data, clean end of stream, per-call stop and per-call deadline outcomes beside `UpgradeChannel.recv`'s named user errors for a stopped or expired receive. |
 | `http-server-leanin-h2-pinned-recv-contract` | Check-owned loopback contract for `serveH2CarrierGroupPinnedStreaming`'s `H2Options.readControls`: a pre-fired route stop and a harness-clock deadline expiry each settle the connection reader with the typed `H2Failure.connection` detail (`"the HTTP/2 connection read was stopped"` or `"the HTTP/2 connection read expired"`) and no stream failure, handler invocation or frame, with a `.ok ()` route outcome; default controls serve the handshake and one bodyless request with parsed 200 status and scripted body bytes. |
 | `http-server-leanin-telemetry-contract` | Check-owned loopback contract for the H1 `ServerTelemetry` seam (`SH1-NORMAL`, `SH1-PARSE`, `SH1-LIMITS`, `SH1-FRAMING`, `SH1-STREAM`, `SH1-LOCAL`, `SH1-INERT`) on `serveH1CarrierGroupPinnedStreaming` and `serveH1CarrierGroupPinnedStreamingSink`: ordered `ServerStart`/`ServerComplete` brackets and observer lifecycles with the application template, decoded headers, exact payload octets (excluding heads/framing/chunk lines/trailers), injected duration, parse/framing/limit refusals, streamed request and response bodies, per-request `Task.Local`/`TraceContext`, and identical wire and handler observations for omitted and explicit `telemetry? := none`. |
-| `http-server-leanin-h2-telemetry-contract` | Check-owned loopback raw-h2c contract for `H2Options`/`H2InlineOptions` telemetry (`H2T1`-`H2T9`) on the group mailbox, inline and single-pinned routes: one lifecycle per stream with parsed method, application template, outcome, application payload bytes and present duration, no raw path, parse refusal (`method := none`, `.failure .parse`), peer reset with a sibling completion, handler failure without logs, `streamLocal` observed through `Task.Local.traceContext` on mailbox and inline routes with a `none` control, and peer GOAWAY handling. |
+| `http-server-leanin-h2-telemetry-contract` | Check-owned loopback raw-h2c contract for `H2Options`/`H2InlineOptions` telemetry (legacy `H2T1`-`H2T9` plus start-seam `H2S1`-`H2S10`) on the group mailbox, inline, single-pinned, trailer and sink routes: legacy one-lifecycle behavior with parsed method, application template, outcome, application payload bytes and present duration, no raw path, parse refusal, peer reset with a sibling completion, handler failure without logs, `streamLocal`, and peer GOAWAY; start-seam decoded regular headers with no pseudo-headers/raw path/query, `streamId`/`method?`/`routeTemplate?` start records, route-template resolution once per parsed head before `onStart`, `localContext` on inline handlers, mailbox workers and off-owner sink producers, authoritative `serverTelemetry` precedence leaving legacy `onServerComplete`/`streamLocal` uncalled, parse-refusal start/completion with skipped `localContext` and no lifecycle for stream-free connection failures, exactly one first-wins completion across reset/GOAWAY/teardown, and `onStart`/`localContext`/`onComplete` throw semantics. |
 | `http-server-leanin-h2-server-core-contract` | Check-owned pure contract for `Http.H2.Server`: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and trailers handling, DATA offset contiguity with credit withheld until `bodyConsumed` releases it, connection-level flow-control refusal with once-only `failAll` outcomes, response DATA under the send windows with `END_STREAM` on the final frame, response pending bound/credit accessors with typed `.invalidEvent` refusal above `maxResponsePendingBytes` (65536), and `responseTrailersCase` covering trailing HEADERS/CONTINUATION framing, validation refusals beside valid controls, zero-window deferral, bodyless head-plus-trailers and reset disposal. |
 | `http-server-leanin-h2-preface-contract` | Check-owned loopback contract for `serveH2CarrierGroupPinnedStreaming`: the server's SETTINGS and SETTINGS ACK answer the preface, two requests frame on distinct streams with exact parsed heads, both responses arrive, and a third request completes on the still-serving connection. |
 | `http-server-leanin-h2-credit-contract` | Check-owned loopback contract for `serveH2CarrierGroupPinnedStreaming` receive and response credit: a gated bodyful stream worker receives no `WINDOW_UPDATE` while its gate holds, a bodyless sibling completes through the direct worker (H2K1) while that credit stays withheld with stage counts `spawns=4`/`channel=5`, and after release the stream increments total the constructed wire payload; H2K2–H2K5 cover response pending backpressure under a zero peer window (8 pulls/65536 octets, no ninth pull until `WINDOW_UPDATE`, full body on release), reset and read-control stop during a credit wait, and the normal-window uniform HEADERS/non-final DATA/empty final DATA control; 198 assertions across H2K1–H2K7 with no measured values asserted; H2K6 adds streaming-sink zero-window credit-bound write-slice/resume rows and H2K7 streaming-sink reset-during-credit-wait rows on both `.inline` and `.mailbox` dispatch. |
@@ -1906,6 +2094,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-server-tls-h1-contract` | Check-owned loopback contract for H1 over TLS: handshake and keep-alive/streaming exchange, ALPN `http/1.1` selection and absent/no-overlap refusal, TLS 1.2 refusal, handshake deadline/cancel, optional fail-closed client-certificate verified/missing/untrusted/expired/invalid rows, connection-local failure reporting and sibling serving, and clean `close_notify` versus typed truncation. |
 | `http-server-leanin-server-tls-h2-contract` | Check-owned loopback contract for H2 over TLS through the fixed inline owner-lane route: preface/SETTINGS, multiplexed streams, flow control, reset, GOAWAY, ALPN `h2` mapping/refusal, TLS 1.2 refusal and h2c control rows. |
 | `http-server-leanin-server-tls-upgrade-contract` | Check-owned loopback contract for WSS and the unified ALPN listener: handshake/frame echo/close over TLS, no raw TCP access after 101, clean close versus truncation, unified `h2`/`http/1.1`/`allowNone` mapping and refusal, sibling failure isolation and cleanup. |
+| `http-server-leanin-unified-sink-contract` | Check-owned loopback cleartext and TLS contract for the public `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` and `HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` routes across rows `U1`-`U12` including `U11-E`: segmented and buffered h2c preface prefix preservation under `.mailbox` and `.inline`, concurrent H1/h2c streaming plans with backpressure and empty-write behavior, unknown/garbage preface H1 `400` refusal, partial/truncated/stop/deadline/EOF connection-local containment, H1 `RequestLimits`/`autoContinue`/`onAccepted?`/`announce`, callback routing (`onBodyFailure` vs `onFailure`), both-branch `ServerTelemetry`/`H2ServerTelemetry` with inert defaults and option forwarding, TLS ALPN H1/h2 selection, pre-bind `.refused .setup none` for released and empty-ALPN contexts, `.unsupportedAlpn` refusal, handshake/truncation containment, TLS H1 streaming semantics including `Connection: close` (`U11-E`), and TLS both-branch telemetry; it compiles the tracked `check/contracts/server-tls-h2-peer.c` peer for `--peer <path>`, prints one `PASS`/`FAIL` line per assertion and exits nonzero on failure. |
 
 The contracts under `check/contracts/` are a nested Lake package; each contract is its own
 executable built and run from that directory, linking the same native libraries as the route
@@ -2031,7 +2220,7 @@ rows, benchmark arms, or changes to the 20/26/17 arm counts. The five streaming-
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink`, and
 `HttpServerLeanin.serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They take `PinnedResponsePlanHandler`/`H2ResponsePlanHandler` over opaque `ResponseSink`/`H2ResponseSink` tokens, commit/flush the streaming head before the producer, keep `.finite` delivery unchanged, run H1 on the owner lane and H2 off-owner through capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and preserve the canonical table and arm counts.
 
-The four server-side TLS listener routes `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH2CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreamingUpgrade` and `HttpServerLeanin.serveTlsCarrierGroupPinned` are additive non-canonical wrappers over the existing H1/H2/upgrade route cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, and are described under `## Server-side TLS`.
+The four existing server-side TLS listener routes `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH2CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreamingUpgrade` and `HttpServerLeanin.serveTlsCarrierGroupPinned` and the two additive unified H1/h2c streaming-sink routes `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` and `HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` are additive non-canonical wrappers over the existing H1/H2/upgrade and streaming-sink route cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, and are described under `## Server-side TLS` and `### Unified cleartext and TLS streaming-sink routes`.
 
 ### Dispatch-adjacent table
 
