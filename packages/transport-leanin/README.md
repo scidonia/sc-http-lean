@@ -287,7 +287,10 @@ no socket, negotiation or IO is added, so requests, failures, connection sharing
 are unchanged. The observer is not part of `PoolKey` or `EndpointConfig`, so configurations
 differing only in `telemetry` share pool entries and connections. With a supplied observer, each
 accepted request through `Client.run`/`runOn`/`openStream`/`openStreamOn` and
-`Standalone.run`/`runOn`/`openStream`/`openStreamOn` reports one logical client lifecycle: pre-start
+`Standalone.run`/`runOn`/`openStream`/`openStreamOn` reports one logical client lifecycle. Each of
+those entries accepts a trailing defaulted `TransportLeanin.Client.CallOptions := {}` with
+`parent : Option Http.Telemetry.TraceContext := none` and
+`destinationRole : Option Http.Telemetry.DestinationRole := none`. Pre-start
 refusals (owner, closed, destination, placement, unsupported stream kind/options,
 `maxAttempts := 0`, base preparation failure) emit no callbacks; `onClientStart` reports the
 caller's method and URL and a protocol hint that is the fixed selected protocol (explicit
@@ -310,10 +313,27 @@ exceptions are not caught or typed: a throwing hook can stall the carrier run ra
 typed error, so hooks are expected not to throw (no typed-error return guarantee); the core
 `Http.Session` propagates its own hook exceptions unchanged.
 
+Each entry resolves its parent inside the request's `Task.Async` entry:
+`TransportLeanin.Client.captureParent` reads the ambient `LeanIn.Task.Local` through
+`TransportLeanin.Client.parentOfLocal`, preferring the typed `Task.Local.traceContext` and falling
+back to a legacy `trace` string only when the typed context is absent; precedence is explicit
+`CallOptions.parent`, then the ambient local, then `none`. The call allocates one nonzero
+lifecycle token through `Http.Session.nextRequestId` before placement, so `requestId`, resolved
+parent and `destinationRole` stay stable on every record (client start, hop and attempt
+preparation contexts, attempt observations and terminal lifecycle), including `retainBody := false`
+streams and cross-worker handle `*On` operations. `destinationRole` is carried on the records
+only: `prepareHop`/`prepareAttempt` still prepare headers from the request span, and only the
+optional `packages/http-otel` adapter maps the role into its context.
+
 The seam type and callback vocabulary live in the core package: `Http.Telemetry` in
 `Http/Telemetry.lean` defines the inert-by-default `Observer` record, the bounded `Outcome` and
-`FailureKind` values, `RouteTemplate`, `PayloadBytes` and the client/server lifecycle records, and
-`Http.Session.Config.telemetry` accepts the same observer for direct session use. `Config.telemetry`
+`FailureKind` values, `RouteTemplate`, `PayloadBytes`, `TraceContext`, `DestinationRole` and the
+client/server lifecycle records. `Http.Session.Config.telemetry` accepts the same observer for
+direct session use; `Http.Session.CallOptions` (`requestId? : Option Nat := none`, `parent`,
+`destinationRole`) and `Http.Session.nextRequestId` carry the per-call lifecycle token and seam
+fields, with `some 0` and `none` allocating a fresh nonzero token and a supplied nonzero token
+honored. The pure core session does not capture ambient locals and reports only
+`CallOptions.parent`. `Config.telemetry`
 and `Standalone.Config.telemetry` forward that observer unchanged through the policy loop; parse
 failures and body/style limits surface as their bounded `.failure` kinds, retries and redirects
 stay within the configured policy bounds, and the terminal lifecycle totals equal the reported
@@ -504,7 +524,7 @@ default-threshold credit can reach a 4x16 KiB/64 KiB target.
 (`wrongExecutor`) and is not closed (`closed`), and allocates empty state without opening any
 socket.
 
-`Client.run (client : Client) (request : Request) : LeanIn.Task.Async (Except (Http.Session.Failure Error) Response)` and `Client.openStream (client : Client) (request : Request) (kind : Http.Session.StreamKind := .awaitOnly) (options : Http.Session.StreamOptions := {}) : LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)` are
+`Client.run (client : Client) (request : Request) (options : CallOptions := {}) : LeanIn.Task.Async (Except (Http.Session.Failure Error) Response)` and `Client.openStream (client : Client) (request : Request) (kind : Http.Session.StreamKind := .awaitOnly) (options : Http.Session.StreamOptions := {}) (call : CallOptions := {}) : LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)` are
 `LeanIn.Task.Async` operations. Each call observes `Async.currentOwnerLane?` before any state
 access: an absent lane returns typed `unboundContext`, a foreign executor `wrongExecutor`, and a
 request is routed to that worker's private connection state keyed by `(worker, PoolKey)` and
@@ -599,7 +619,8 @@ one-shot `TransportLeanin.openStream`/`openExchange` route stays HTTP/1.1 TLS-on
 
 The additive placement and async-close helpers `Client.runOn`, `Client.openStreamOn` and
 `Client.closeAsync` place a request, stream open or close on a chosen worker from any task or
-lane without blocking a lane; see Async shared-Executor embedding below.
+lane without blocking a lane; `Client.runOn` and `Client.openStreamOn` accept the same trailing
+defaulted `CallOptions`; see Async shared-Executor embedding below.
 
 `Client.close (client : Client) : IO (Option Error)` is an `IO` entry point callable from an
 unpinned task. It must not be called from one of the client executor's worker lanes: such a call
@@ -644,7 +665,8 @@ to the instance only and never to a global cache; two standalones of one origin 
 connections, and no registry or per-worker map is used.
 
 `Standalone.run` and `Standalone.openStream` have the same request and stream result types as
-`Client.run` and `Client.openStream` and apply the same shared policy. HTTP/1.1 serves
+`Client.run` and `Client.openStream`, accept the same trailing defaulted `CallOptions`, and apply
+the same shared policy. HTTP/1.1 serves
 await-only and streaming streams and refuses `.duplex`/`.subscription` typed as
 `.refusal (.unsupportedKind kind)` before any pool work; HTTP/2 serves await-only, duplex,
 subscription and streaming streams. `Standalone.close : Standalone → LeanIn.Task.Async (Except Error (Option Error))` is owner-only, refuses queued work
@@ -716,11 +738,13 @@ existing operation to the target worker through public `LeanIn.Runtime.Spawn.spa
 it cooperatively with `LeanIn.Task.Async.await`, so the waiting task occupies no lane:
 
 ```lean
-def Client.runOn (client : Client) (worker : Nat) (request : Request) :
+def Client.runOn (client : Client) (worker : Nat) (request : Request)
+    (options : CallOptions := {}) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response)
 def Client.openStreamOn (client : Client) (worker : Nat) (request : Request)
     (kind : Http.Session.StreamKind := .awaitOnly)
-    (options : Http.Session.StreamOptions := {}) :
+    (options : Http.Session.StreamOptions := {})
+    (call : CallOptions := {}) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)
 def Client.closeAsync (client : Client) : LeanIn.Task.Async (Option Error)
@@ -728,11 +752,13 @@ def Client.closeAsync (client : Client) : LeanIn.Task.Async (Option Error)
 def Standalone.newOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
     (config : Config) (controls : IO TransportLeanin.Controls) :
     LeanIn.Task.Async (Except Error Standalone)
-def Standalone.runOn (s : Standalone) (worker : Nat) (request : Request) :
+def Standalone.runOn (s : Standalone) (worker : Nat) (request : Request)
+    (options : CallOptions := {}) :
     LeanIn.Task.Async (Except (Http.Session.Failure Error) Response)
 def Standalone.openStreamOn (s : Standalone) (worker : Nat) (request : Request)
     (kind : Http.Session.StreamKind := .awaitOnly)
-    (options : Http.Session.StreamOptions := {}) :
+    (options : Http.Session.StreamOptions := {})
+    (call : CallOptions := {}) :
     LeanIn.Task.Async
       (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)
 def Standalone.closeOn (s : Standalone) (worker : Nat) :
@@ -2149,7 +2175,7 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-client-telemetry-contract'
 ```
 
-Its eight rows cover the seam end to end: `CT1` inert default, explicit `{}` and
+Its eighteen rows cover the seam end to end: `CT1` inert default, explicit `{}` and
 `Observer.inert` configurations yield field-equal responses and byte-equal peer requests with no
 injected headers, and pre-start refusals (`maxAttempts := 0`, wrong destination, unresolved
 destination on `Client.run`) emit no callbacks while a valid control is non-empty; `CT2` one
@@ -2172,7 +2198,30 @@ source/delivery redirects and an unrepresentable `Location` with per-hop/per-att
 `onRetry`, `onRedirect`, counts and byte totals; and `CT8` pooled `Client.openStream`/
 `OriginPool` sharing and `openStreamOn`/handle `*On` delegation each producing one span per
 request, zero callbacks for pre-start refusals with a non-empty control, and the observer excluded
-from pool identity.
+from pool identity. `CT2`-`CT8` also assert one consistent nonzero `requestId` token on every
+record of each logical request with default `parent := none` and `destinationRole := none`. The
+ten `CP-S1` rows are `CP-S1-ambient-typed` (typed `Task.Local` marker installed directly and
+through `Async.withLocal` converts to the expected `TraceContext` parent and reaches every record,
+with typed `traceContext` preferred over a conflicting legacy `trace`), `CP-S1-ambient-legacy-trace`
+(legacy `trace` traceparent parsed when typed is absent; empty legacy trace yields `parent := none`), `CP-S1-root-fallback` (no typed or legacy marker yields `parent := none`,
+`destinationRole := none` and one consistent nonzero token across buffered and streaming
+entries), `CP-S1-ambient-placement` (ambient parent captured on worker 0 reaches direct and
+worker-1 placed `runOn`/`openStreamOn` calls, while placement refusal emits zero callbacks),
+`CP-S1-explicit-parent` (additive `CallOptions.parent` overrides a different ambient local on all
+four `Standalone`/`Client` entries including worker-1 placement, and applies without an ambient
+local), `CP-S1-token-carry` (retries, redirects, buffered/streaming entries and separate logical
+requests keep one consistent nonzero token with distinct tokens across requests),
+`CP-S1-concurrent-streams` (two concurrent same-method/same-URL streams on one client carry
+distinct tokens and parents, and cross-worker `awaitOn`/`cancelOn`/`deadlineOn` emit exactly one
+lifecycle per handle attributed to its own token and parent), `CP-S1-role-carry`
+(`CallOptions.destinationRole` is carried on every record for buffered and streaming
+`Standalone`/`Client` entries across retry/redirect with control semantics unchanged; omitted
+reports `none`), `CP-S1-nonretain-token` (`retainBody := false` normal end, cancel and deadline
+streams, including cross-worker handle operations, keep one nonzero token and non-retaining
+byte/end/cancel semantics with a single lifecycle), and `CP-S1-nonretain-role` (`retainBody := false`
+with explicit/ambient parent and `CallOptions.destinationRole` carries token, parent and role
+across end, cancel and deadline paths, including cross-worker handle operations, with control
+bytes and semantics unchanged).
 
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through

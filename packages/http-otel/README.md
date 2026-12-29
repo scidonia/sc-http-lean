@@ -32,10 +32,10 @@ composition live in the nested package `packages/http-otel/check/contracts`, whi
 | --- | --- |
 | `HttpOtel.Route` | `parseRouteTemplate? : String → Option Otel.Observer.RouteTemplate`, `validateRoute? : Option Http.Telemetry.RouteTemplate → Option Otel.Observer.RouteTemplate`. Delegates to `Otel.Observer.RouteTemplate.parse?`. Valid placeholders, wildcards and literals pass; raw paths, queries, fragments, identifiers, UUIDs, percent signs, `@`, `:`, `=`, double slashes, missing leading slashes, empty and overlong text yield `none` and are never forwarded. |
 | `HttpOtel.Propagation` | `lookupHeader?`, `extractSpanContext`, `extractFromRequest`, `injectHeaders`. Header names match ASCII case-insensitively; the first occurrence wins on duplicate names. Values delegate to the v0.4.0 W3C helpers (strict lowercase version-`00` `traceparent`, valid `tracestate`; invalid or zero identifiers refused). Injection returns `Array Http.Header` with `traceparent` and optional nonempty `tracestate`; an invalid context returns `#[]`. |
-| `HttpOtel.Mapping` | `ServerOptions` (`scheme := "http"`, `serverAddress? : Option String := none`, `serverPort? : Option Nat := none`, `protocolName := "http"`, `protocolVersion := "1.1"`), `effectivePort`, `protocolFields`, `clientContext`, `serverContext`, `failureErrorType`, `outcomeStatus?`, `errorType?`, `failureMessage`, `outcomeMessage?`, `secondsFromMs`. Builds bounded `Otel.Observer.HttpContext` values and bounded status/`error.type`/message attributes; no raw path, URL, header or adapter detail text is forwarded. |
-| `HttpOtel.Client` | `ClientAdapter.new (observer := Otel.Observer.inert) : IO ClientAdapter`, `ClientAdapter.observer : ClientAdapter → Http.Telemetry.Observer`, `clientObserver`. Stateful client adapter with a mutex-protected active table. |
+| `HttpOtel.Mapping` | `ServerOptions` (`scheme := "http"`, `serverAddress? : Option String := none`, `serverPort? : Option Nat := none`, `protocolName := "http"`, `protocolVersion := "1.1"`), `effectivePort`, `protocolFields`, `clientContext`, `serverContext`, `failureErrorType`, `outcomeStatus?`, `errorType?`, `failureMessage`, `outcomeMessage?`, `secondsFromMs`. Builds bounded `Otel.Observer.HttpContext` values and bounded status/`error.type`/message attributes; no raw path, URL, header or adapter detail text is forwarded. With `destinationRole = some role`, `clientContext` emits only bounded `serverAddress := some role.text` with no `urlScheme`, `serverPort` or `urlTemplate`, and reads no URL host/port/path/query; without a role it maps the real scheme, host and effective port. |
+| `HttpOtel.Client` | `ClientAdapter.new (observer := Otel.Observer.inert) : IO ClientAdapter`, `ClientAdapter.observer : ClientAdapter → Http.Telemetry.Observer`, `clientObserver`. Stateful client adapter with a mutex-protected active table keyed strictly by nonzero `requestId` (token-0 legacy fallback), `ClientStart.parent` mapping and `destinationRole` redaction. |
 | `HttpOtel.Server` | `ServerStart` (`requestId`, `parseRefusal := false`, `method?`, `routeTemplate?`, `headers`), `ServerComplete` (`start`, `lifecycle`), `ServerAdapter.new (observer := inert) (options := {})`, `ServerAdapter.onStart`, `ServerAdapter.localContext`, `ServerAdapter.onComplete`. Framework-independent H1 glue. |
-| `HttpOtel.ServerH2` | `ServerH2Adapter.new (observer := inert) (options := {})` (returns a structure, not `IO`), `ServerH2Adapter.onComplete`, `ServerH2Adapter.observer`, `serverH2Observer (observer := inert) (options := {})`. Completion-only H2 adapter. |
+| `HttpOtel.ServerH2` | `ServerH2Start` (`streamId`, `parseRefusal := false`, `method?`, `routeTemplate?`, `headers`), `ServerH2Complete` (`start`, `lifecycle`), `ServerH2StartAdapter.new (observer := inert) (options := {}) : IO ServerH2StartAdapter`, `ServerH2StartAdapter.onStart`, `ServerH2StartAdapter.localContext`, `ServerH2StartAdapter.onComplete`; plus the preserved legacy completion-only `ServerH2Adapter.new (observer := inert) (options := {})` (returns a structure, not `IO`), `ServerH2Adapter.onComplete`, `ServerH2Adapter.observer`, `serverH2Observer (observer := inert) (options := {})`. |
 | `HttpOtel.Compose` | `compose (first second : Http.Telemetry.Observer) : Http.Telemetry.Observer`. Runs both observers in order; header preparation concatenates the two arrays; an exception from the first propagates unchanged and the second is not called for that callback. |
 | `HttpOtel` | Root library module that imports all modules above. |
 
@@ -64,28 +64,35 @@ let config : TransportLeanin.Client.Standalone.Config :=
 Semantics:
 
 - **One span per logical request.** `onClientStart` starts one client span with the method and a
-  client `HttpContext` (`url.scheme`, `server.address`, `server.port` or the scheme default
-  80/443, `network.protocol.name`/`version` when `ClientStart.protocol` is `some .http1/.http2/.http3`,
-  and `url.template := none`).
+  parent taken from `ClientStart.parent` (an absent parent starts a root span) and a client
+  `HttpContext`. Without a destination role the context carries `url.scheme`, `server.address`,
+  `server.port` or the scheme default 80/443, `network.protocol.name`/`version` when
+  `ClientStart.protocol` is `some .http1/.http2/.http3`, and `url.template := none`. With
+  `destinationRole = some role` the context is bounded to `serverAddress := some role.text` with no
+  `urlScheme`, `serverPort` or `urlTemplate`, and the mapping reads no URL host, port, path or
+  query; the protocol fields remain.
 - **Recording-only work.** Every adapter operation beyond enabled/recording checks (table entry,
   active-request and body-size metrics, header injection, span completion) happens only when the
   observer is enabled and the started span is recording. An unsampled parent gates to a
   non-recording span whose end, metric and log work is a no-op. There is no adapter-owned clock and
   no non-recording duration fallback.
-- **W3C propagation.** `prepareHop` and `prepareAttempt` inject `traceparent`/`tracestate` for the
-  active request span. They first correlate a valid request `traceparent` with an active entry's
-  trace/span ids (case-insensitive header lookup), then fall back to the current thread id plus
-  method and destination URL, so redirect hops and retries after an `await` remain bound when the
-  carrier thread changes.
+- **W3C propagation.** When `requestId != 0`, `prepareHop` and `prepareAttempt` correlate strictly
+  by `requestId` with no thread/method/URL fallback and inject `traceparent`/`tracestate` from the
+  started child span; a repeated or unknown token injects nothing. Token-0 callers use the legacy
+  fallback: first correlate a valid request `traceparent` with an active entry's trace/span ids
+  (case-insensitive header lookup), then fall back to the current thread id plus method and
+  destination URL, so redirect hops and retries after an `await` remain bound when the carrier
+  thread changes.
 - **Metrics and completion.** `onPayload`, `onAttempt`, `onRetry` and `onRedirect` are no-ops for
   the adapter: byte totals come from `ClientLifecycle.bytes` and the resend count from
-  `ClientLifecycle.retries`. `onClientComplete` removes the stored entry, records
-  `activeRequests` -1, the request and response `bodySize` histograms in bytes (both always when
-  recording, including zero) and then ends the span; `ObserverSpan.endSpan` emits
+  `ClientLifecycle.retries`. A nonzero token removes strictly the entry keyed by that `requestId`;
+  a repeated or unknown token is a no-op. A token-0 lifecycle attributes the stored entry
+  deterministically (thread id plus method/URL first, then thread id, then method/URL). Completion
+  records `activeRequests` -1, the request and response `bodySize` histograms in bytes (both always
+  when recording, including zero) and then ends the span; `ObserverSpan.endSpan` emits
   `requestDuration` in seconds plus failure/slow logs. The span end receives status (none for a
   failure), bounded `errorType?`/`error?`, and `resendCount? := some lifecycle.retries`.
-- **Outcome mapping.** `.response status` records the status code, `errorType? = some (toString
-  status.code)` only for status >= 400 (decimal text such as `"404"` or `"503"`), and no error
+- **Outcome mapping.** `.response status` records the status code, `errorType? = some (toString status.code)` only for status >= 400 (decimal text such as `"404"` or `"503"`), and no error
   message. `.failure kind` records no status, a bounded `errorType?` and a fixed bounded message
   (for example `.parse` -> `"http.parse_error"`, `.adapterFailure detail` -> `"adapter_failure"`
   without the detail).
@@ -94,13 +101,13 @@ Semantics:
 
 ### Client correlation limit
 
-The core seam carries no request id. The adapter keys active entries by executing thread id plus
-method and destination URL and prefers a valid request `traceparent` match. Sequential requests,
-concurrent requests on distinct threads, and requests whose headers carry an active span's trace
-context correlate exactly. Two logical requests that overlap concurrently with the same method and
-URL on the same executing thread cannot be disambiguated by the id-less seam; completion
-attributes the stored entry deterministically (thread and method/URL first, then oldest matching
-method/URL).
+With a nonzero lifecycle token (`requestId != 0`), active entries are keyed strictly by token and
+correlate exactly, including concurrent same-method/same-URL requests on one executing thread;
+repeated or unknown tokens are no-ops. Token-0 callers use the legacy fallback keyed by executing
+thread id plus method and destination URL with valid request `traceparent` correlation; two
+logical requests that overlap concurrently with the same method and URL on the same executing
+thread and token 0 cannot be disambiguated, and completion attributes the stored entry
+deterministically (thread and method/URL first, then oldest matching method/URL).
 
 ## H1 server usage
 
@@ -163,11 +170,69 @@ Lifecycle and semantics:
   `network.protocol.name`/`version` (empty protocol strings omit the field). A disabled or
   non-recording start performs no table, metric, clock, header formatting or local work.
 
-## H2 server usage (completion-only)
+## H2 server usage
 
-The landed HTTP/2 route seam exposes only a completion lifecycle (`onServerComplete`) with no start
-hook, no incoming headers and no stream id. `HttpOtel.ServerH2` is the honest completion-only
-adapter:
+`HttpOtel.ServerH2` provides the start-based adapter over the HTTP/2 start/complete seam and keeps
+the legacy completion-only adapter. Map `HttpServerLeanin.H2ServerStart` to
+`HttpOtel.ServerH2Start` and wire the adapter's three callbacks into
+`HttpServerLeanin.H2ServerTelemetry`, then install it through `serverTelemetry` on `H2Options` or
+`H2InlineOptions`:
+
+```lean
+import HttpOtel
+import HttpServerLeanin
+
+private def toOtelH2Start (s : HttpServerLeanin.H2ServerStart) : HttpOtel.ServerH2Start :=
+  { streamId := s.streamId
+    parseRefusal := s.parseRefusal
+    method? := s.method?
+    routeTemplate? := s.routeTemplate?
+    headers := s.headers }
+
+def h2ServerTelemetry (adapter : HttpOtel.ServerH2StartAdapter) :
+    HttpServerLeanin.H2ServerTelemetry :=
+  { onStart := fun s => adapter.onStart (toOtelH2Start s)
+    localContext := fun s => adapter.localContext (toOtelH2Start s)
+    onComplete := fun c =>
+      adapter.onComplete
+        { start := toOtelH2Start c.start, lifecycle := c.lifecycle } }
+
+let adapter ← HttpOtel.ServerH2StartAdapter.new otel
+    { scheme := "http", serverAddress? := some "127.0.0.1", serverPort? := some port }
+let options : HttpServerLeanin.H2Options :=
+  { serverTelemetry := some (h2ServerTelemetry adapter)
+    routeTemplate := fun head => ... }
+-- or H2InlineOptions with the same `serverTelemetry` field
+```
+
+`ServerH2StartAdapter.new` returns `IO ServerH2StartAdapter`. When `serverTelemetry = some config`
+is supplied, it is authoritative over the route's legacy `telemetry.onServerComplete` and
+`streamLocal`, which are never called; `serverTelemetry := none` preserves the legacy path.
+Semantics:
+
+- `onStart` extracts the W3C parent from the supplied decoded regular headers case-insensitively
+  with the first occurrence winning, unless `parseRefusal` is true. It validates `routeTemplate?`
+  (invalid/raw templates are omitted), builds the server `HttpContext` from `ServerOptions`, and
+  starts the server span (`Otel.Observer.parseRefusalStart` for a parse refusal, otherwise
+  `Otel.Observer.startServerSpan`). Only an enabled observer whose started span is recording
+  stores an entry keyed by `streamId` and records `activeRequests` +1; disabled, unsampled and
+  non-recording starts store nothing and perform no table, metric, clock or formatting work.
+- `localContext` returns `some (Otel.LeanIn.localWithSpanContext span.context {})` only for a
+  recording span of a non-refusal stream whose context is valid; disabled, unknown, parse-refusal
+  and non-recording cases return `none`.
+- `onComplete` early-returns for a disabled observer or no recording entry. It removes the entry
+  first-wins so a repeated completion is a no-op. A parse-refusal completion records
+  `activeRequests` -1 and both `bodySize` histograms (method `_OTHER`, status `400`,
+  `http.parse_error`) and ends the span through `Otel.Observer.parseRefusalEnd`. A normal
+  completion records `activeRequests` -1, both `bodySize` histograms in bytes (always when
+  recording, including zero), and ends the span with status, bounded `errorType?`/`error?` and
+  `resendCount? := none`. Duration in seconds and failure/slow logs come only from
+  `ObserverSpan.endSpan`; the adapter reads no clock and has no non-recording duration fallback.
+
+### Legacy completion-only adapter
+
+`ServerH2Adapter` is the preserved legacy adapter over the route's `telemetry.onServerComplete`
+seam:
 
 ```lean
 let h2Adapter := HttpOtel.ServerH2Adapter.new otel
@@ -178,8 +243,9 @@ let options : HttpServerLeanin.H2Options :=
 -- or H2InlineOptions / serverH2Observer
 ```
 
-`ServerH2Adapter.onComplete` (also the `onServerComplete` of `ServerH2Adapter.observer` and
-`serverH2Observer`) records:
+`ServerH2Adapter.new` returns a structure (not `IO`), and `ServerH2Adapter.onComplete` (also the
+`onServerComplete` of `ServerH2Adapter.observer` and `serverH2Observer`) records only completion
+metrics:
 
 - a normal lifecycle: `requestDuration` in seconds from `lifecycle.durationMs` (zero when absent)
   as a direct `MetricUpdate.requestDuration`, both `bodySize` histograms in bytes, and bounded
@@ -188,10 +254,11 @@ let options : HttpServerLeanin.H2Options :=
   `_OTHER`, status `400`, `http.parse_error`, no route template and zero request/response bytes;
 - with a disabled observer: no route validation, mapping or metric work.
 
-Limits: this adapter starts no HTTP/2 span, records no active-request gauge and emits no
-failure/slow logs (those come from `ObserverSpan.endSpan`, which requires a span), and it never
-pairs concurrent completions by order or route to fabricate spans. Applications that need
-per-stream HTTP/2 locals use `H2Options.streamLocal` / `H2InlineOptions.streamLocal` directly.
+Limits: the legacy completion-only adapter starts no HTTP/2 span, records no active-request gauge
+and emits no failure/slow logs (those come from `ObserverSpan.endSpan`, which requires a span), and
+it never pairs concurrent completions by order or route to fabricate spans. Use
+`ServerH2StartAdapter` through `serverTelemetry` for HTTP/2 spans, active gauge and logs, or
+`H2Options.streamLocal`/`H2InlineOptions.streamLocal` for legacy per-stream locals.
 
 ## Composition and application instruments
 
@@ -270,14 +337,42 @@ nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build HttpOtel
 ```
 
 The focused contract drives propagation, route validation, typed v0.4.0 observer mapping,
-client/Session, H1/H2 adapters and composition over in-memory values and recording OTel handles. It
-prints 155 assertions across `F1`, `F2`, `F3`, `F5`, `F6` and `F7` and exits nonzero on failure:
+client/Session (including the `CP-S2` Session rows), H1 generic server adapter, H2 completion
+adapter and composition over in-memory values and recording OTel handles. It prints one
+`PASS`/`FAIL` line per assertion and exits nonzero on failure across the `F1`-`F3` and `F5`-`F7`
+row families:
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
   cd packages/http-otel &&
   lake build http-otel-focused-contract &&
   lake exe http-otel-focused-contract'
+```
+
+The client parenting contract (`http-otel-client-parenting-contract`, `CP-S2-*`, 4 rows) covers
+`ClientStart.parent` parent mapping with absent root, token-keyed W3C injection and completion with
+repeated/unknown-token no-ops and token-0 legacy fallback, destination-role redaction with default
+mapping controls, and disabled/unsampled/non-recording no-work:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/http-otel &&
+  lake build http-otel-client-parenting-contract &&
+  lake exe http-otel-client-parenting-contract'
+```
+
+The HTTP/2 start adapter contract (`http-otel-server-h2-start-contract`, `SH2S1`-`SH2S8`) covers
+recording start span and first-wins case-insensitive W3C parent extraction, active gauge and local
+context, completion histograms/duration/status/logs, parse-refusal start/end pairing,
+disabled/unsampled/non-recording no-work, concurrent out-of-order `streamId` pairing and first-wins
+completion, route-template validation without raw-path fallback, `localContext` semantics and the
+unchanged completion-only legacy H2 path; it runs under an outer timeout:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/http-otel &&
+  lake build http-otel-server-h2-start-contract &&
+  timeout --kill-after=1s 60s lake exe http-otel-server-h2-start-contract'
 ```
 
 The no-telemetry target and closure contract print 20 assertions across `N1`:
@@ -291,9 +386,10 @@ nix develop "path:$PWD" -c bash -c '
 ```
 
 The nested loopback integration contract exercises public client/server telemetry configurations,
-H1 `ServerTelemetry` glue, `H2Options`/`H2InlineOptions` completion metrics and application
-composition over loopback HTTP/1.1 and h2c peers. It prints 49 assertions across `I1`-`I4` and
-exits nonzero on failure:
+H1 `ServerTelemetry` glue, `H2Options`/`H2InlineOptions` telemetry, client ambient/explicit
+parenting and destination-role redaction, and application composition over loopback HTTP/1.1 and
+h2c peers. It prints one `PASS`/`FAIL` line per assertion across `I1`-`I5` (including
+`I5.A`-`I5.C`) and exits nonzero on failure:
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -307,14 +403,21 @@ The repository `AGENTS.md` and `docs/TELEMETRY.md` list the core seam check
 
 ## Limits
 
-- Client correlation cannot disambiguate two overlapping logical requests with the same method
-  and URL on the same executing thread; all other sequential, distinct-thread and header-bound
-  cases correlate exactly.
-- HTTP/2 support is completion-only: no spans, no active-request gauge, no generic logs.
+- With a nonzero lifecycle token (`requestId != 0`), client correlation is exact by token,
+  including concurrent same-method/same-URL requests on one thread; repeated or unknown tokens are
+  no-ops. Token-0 callers keep the legacy fallback and cannot disambiguate two overlapping logical
+  requests with the same method and URL on the same executing thread.
+- The start-based HTTP/2 adapter through `serverTelemetry` produces spans, the active-request
+  gauge, body histograms and span-derived duration/logs, with parse-refusal start/end pairing. The
+  legacy completion-only `ServerH2Adapter` over `telemetry.onServerComplete` remains metrics and
+  parse-refusal only (its `requestDuration` comes directly from `lifecycle.durationMs`): no spans,
+  no active-request gauge, no generic logs.
 - Disabled, inert, non-recording and unsampled spans perform zero adapter work; there is no
-  non-recording duration fallback and the adapter reads no clock.
+  non-recording duration fallback and the adapters read no clock.
 - No OpenTelemetry SDK, exporter, OTLP transport, per-frame/per-read span, or WebSocket/SSE
   session span is included. Building or checking requires the pinned `leanin-otel-api` and LeanIn
   git dependencies (network or a populated Lake cache).
-- Raw paths, URLs, headers and adapter detail text never enter attributes or logs; status codes >=
-  400 use decimal status text as `errorType?`; invalid or raw route templates are omitted.
+- Raw paths, URLs, headers, adapter detail text and real destination host/port/path/query
+  suppressed by a `destinationRole` never enter attributes or logs; a role maps only bounded
+  `serverAddress := some role.text` with no scheme, port or template; status codes >= 400 use
+  decimal status text as `errorType?`; invalid or raw route templates are omitted.
