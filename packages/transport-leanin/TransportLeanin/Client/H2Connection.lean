@@ -3622,6 +3622,13 @@ def H2Connection.awaitResponse (conn : H2Connection) (handle : H2Handle) :
                     | (none, some result) => pure (.ok result)
                     | (none, none) => pure (.ok (.failure .closed))
 
+/-- Cumulative response DATA application payload octets delivered by `next?` or drained by
+`await` for a non-retaining handle; zero for a retaining handle. Read-only observation. -/
+def H2Connection.deliveredResponseBytes (conn : H2Connection) (handle : H2Handle) :
+    IO Nat := do
+  let _ := conn
+  (handleStateCell handle).atomically do pure (← get).deliveredBytes
+
 /-- Send a cancel signal for one handle. The lane routes it to the pure core, which emits one
 `RST_STREAM` for an active stream or retires a queued stream before any wire write. -/
 private def enqueueSignal (shared : H2Shared) (handle : H2Handle)

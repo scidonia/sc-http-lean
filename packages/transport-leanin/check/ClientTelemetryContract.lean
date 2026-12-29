@@ -274,10 +274,19 @@ def Ready.wait (ready : Ready) : IO (Except String Nat) :=
 structure ReplySpec where
   head : ByteArray
   body : ByteArray
+  pieces : Array (ByteArray × Option Gate) := #[]
   gateBeforeHead : Option Gate := none
   gateBeforeBody : Option Gate := none
   closeAfter : Bool := false
   closeBeforeReply : Bool := false
+
+def mkPiecesReply (statusLine : String) (headers : List (String × String))
+    (pieces : Array (ByteArray × Option Gate)) : ReplySpec :=
+  let total := pieces.foldl (fun acc (bytes, _) => acc + bytes.size) 0
+  let headerText := headers.foldl (fun acc (name, value) => acc ++ s!"{name}: {value}\r\n") ""
+  let head :=
+    s!"HTTP/1.1 {statusLine}\r\n{headerText}Content-Length: {total}\r\nConnection: keep-alive\r\n\r\n"
+  { head := head.toUTF8, body := ByteArray.empty, pieces := pieces }
 
 def mkReply (statusLine : String) (headers : List (String × String)) (body : ByteArray)
     (gateBeforeHead : Option Gate := none) (gateBeforeBody : Option Gate := none)
@@ -425,6 +434,19 @@ def sendBytesSafe (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
       pure true
     catch _ => pure false
 
+partial def sendPiecesSafe (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (pieces : List (ByteArray × Option Gate)) : LeanIn.Task.EAsync IO.Error Bool := do
+  match pieces with
+  | [] => pure true
+  | (bytes, gate?) :: rest => do
+      match gate? with
+      | some gate =>
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
+          pure ()
+      | none => pure ()
+      let sent ← sendBytesSafe conn hooks bytes
+      if !sent then pure false else sendPiecesSafe conn hooks rest
+
 partial def serveConnection (shared : PeerShared) (connId : Nat)
     (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks) (buf : ByteArray) :
     LeanIn.Task.EAsync IO.Error Unit := do
@@ -456,20 +478,29 @@ partial def serveConnection (shared : PeerShared) (connId : Nat)
             let headSent ← sendBytesSafe conn hooks reply.head
             if !headSent then
               ioAsync (shared.recordClose connId)
-            else
-              match reply.gateBeforeBody with
-              | some gate =>
-                  let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
-                  pure ()
-              | none => pure ()
-              let bodySent ← sendBytesSafe conn hooks reply.body
-              if !bodySent then
-                ioAsync (shared.recordClose connId)
-              else if reply.closeAfter then
-                let _ ← try LeanIn.Runtime.Conn.shutdown conn hooks catch _ => pure ()
-                ioAsync (shared.recordClose connId)
-              else
-                serveConnection shared connId conn hooks extra
+            else if !reply.pieces.isEmpty then do
+                let piecesSent ← sendPiecesSafe conn hooks reply.pieces.toList
+                if !piecesSent then
+                  ioAsync (shared.recordClose connId)
+                else if reply.closeAfter then
+                  let _ ← try LeanIn.Runtime.Conn.shutdown conn hooks catch _ => pure ()
+                  ioAsync (shared.recordClose connId)
+                else
+                  serveConnection shared connId conn hooks extra
+            else do
+                match reply.gateBeforeBody with
+                | some gate =>
+                    let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
+                    pure ()
+                | none => pure ()
+                let bodySent ← sendBytesSafe conn hooks reply.body
+                if !bodySent then
+                  ioAsync (shared.recordClose connId)
+                else if reply.closeAfter then
+                  let _ ← try LeanIn.Runtime.Conn.shutdown conn hooks catch _ => pure ()
+                  ioAsync (shared.recordClose connId)
+                else
+                  serveConnection shared connId conn hooks extra
 
 partial def acceptLoop (shared : PeerShared) (listener : LeanIn.Runtime.Listener)
     (hooks : LeanIn.Runtime.Hooks) : LeanIn.Task.EAsync IO.Error Unit := do
@@ -661,6 +692,9 @@ structure H2Reply where
   status : String := "200"
   headers : Array (String × String) := #[]
   body : ByteArray := ByteArray.empty
+  bodyPieces : Array (ByteArray × Option Gate) := #[]
+  trailers : Array (String × String) := #[]
+  gateBeforeHead : Option Gate := none
   closeBeforeReply : Bool := false
 
 abbrev H2Handler := H2Request → IO H2Reply
@@ -768,8 +802,35 @@ def H2ConnState.sendFrame (ctx : H2ConnState) (frame : Http.H2.Codec.Frame) :
   | .error error => throw (IO.userError s!"h2 peer encode failed: {reprStr error}")
   | .ok bytes => ctx.sendBytes bytes
 
+partial def H2ConnState.sendDataPieces (ctx : H2ConnState) (streamId : UInt32)
+    (pieces : List (ByteArray × Option Gate)) (endAfter : Bool) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match pieces with
+  | [] => pure ()
+  | (bytes, gate?) :: rest =>
+      match gate? with
+      | some gate =>
+          let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
+          pure ()
+      | none => pure ()
+      let isLast := rest.isEmpty
+      let flags :=
+        if endAfter && isLast then Http.H2.Codec.Flags.endStream
+        else Http.H2.Codec.Flags.none
+      let _ ← ctx.sendFrame {
+        frameType := .data
+        flags := flags
+        streamId := streamId
+        payload := bytes }
+      H2ConnState.sendDataPieces ctx streamId rest endAfter
+
 def H2ConnState.sendReply (ctx : H2ConnState) (streamId : UInt32)
     (reply : H2Reply) : LeanIn.Task.EAsync IO.Error Unit := do
+  match reply.gateBeforeHead with
+  | some gate =>
+      let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
+      pure ()
+  | none => pure ()
   let fields :=
     #[({ name := ":status".toUTF8, value := reply.status.toUTF8 } :
         Http.H2.Codec.Hpack.HeaderField)]
@@ -778,25 +839,42 @@ def H2ConnState.sendReply (ctx : H2ConnState) (streamId : UInt32)
           Http.H2.Codec.Hpack.HeaderField)
   let block := (Http.H2.Codec.Hpack.encodeHeaderList fields
       Http.H2.Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
+  let hasTrailers := !reply.trailers.isEmpty
+  let hasBody := !reply.body.isEmpty || !reply.bodyPieces.isEmpty || hasTrailers
   let headFlags :=
-    if reply.body.isEmpty then
+    if hasBody then Http.H2.Codec.Flags.endHeaders
+    else
       Http.H2.Codec.Flags.union Http.H2.Codec.Flags.endHeaders
         Http.H2.Codec.Flags.endStream
-    else Http.H2.Codec.Flags.endHeaders
   let _ ← ctx.sendFrame {
     frameType := .headers
     flags := headFlags
     streamId := streamId
     payload := block }
-  if reply.body.isEmpty then
-    pure ()
-  else
+  if !reply.bodyPieces.isEmpty then
+    H2ConnState.sendDataPieces ctx streamId reply.bodyPieces.toList !hasTrailers
+  else if !reply.body.isEmpty then
+    let flags :=
+      if hasTrailers then Http.H2.Codec.Flags.none
+      else Http.H2.Codec.Flags.endStream
     let _ ← ctx.sendFrame {
       frameType := .data
-      flags := Http.H2.Codec.Flags.endStream
+      flags := flags
       streamId := streamId
       payload := reply.body }
-    pure ()
+  if hasTrailers then do
+    let trailerFields := reply.trailers.map fun (name, value) =>
+      ({ name := name.toUTF8, value := value.toUTF8 } :
+        Http.H2.Codec.Hpack.HeaderField)
+    let trailerBlock := (Http.H2.Codec.Hpack.encodeHeaderList trailerFields
+        Http.H2.Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
+    let _ ← ctx.sendFrame {
+      frameType := .headers
+      flags := Http.H2.Codec.Flags.union Http.H2.Codec.Flags.endHeaders
+        Http.H2.Codec.Flags.endStream
+      streamId := streamId
+      payload := trailerBlock }
+  pure ()
 
 def H2ConnState.handleRequest (ctx : H2ConnState) (req : H2Request) :
     LeanIn.Task.EAsync IO.Error Bool := do
@@ -2960,6 +3038,1938 @@ def runCT4 : IO Bool := do
     pure failures
   finishRow "CT4" (f1 ++ f2)
 
+/-! ## Stream helpers -/
+
+def describeStreamEvent? : Option Http.Session.StreamEvent → String
+  | none => "none"
+  | some (.head response) =>
+      s!"head(status={response.status.code}, version={response.version.major}, headers={reprStr (headerPairs response.headers)})"
+  | some (.data bytes) => s!"data({describeBytes bytes})"
+  | some (.trailers fields) => s!"trailers({reprStr (headerPairs fields)})"
+  | some .end => "end"
+  | some (.piece (.data bytes)) => s!"piece.data({describeBytes bytes})"
+  | some (.piece (.trailers fields)) => s!"piece.trailers({reprStr (headerPairs fields)})"
+  | some (.message bytes) => s!"message({describeBytes bytes})"
+
+def describeStreamFailure
+    (failure : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) : String :=
+  reprStr failure
+
+def expectStreamResponse (label : String) (status : Nat) (body : ByteArray)
+    (trailers : List (String × String) := [])
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      Response) : List String :=
+  match outcome with
+  | .ok response =>
+      (if response.status.code != status then
+        [s!"{label}: expected status {status}, got {response.status.code}"]
+       else [])
+      ++ (if !bytesEqual body response.body then
+          [s!"{label}: expected body {describeBytes body}, got {describeBytes response.body}"]
+         else [])
+      ++ (if headerPairs response.trailers != trailers then
+          [s!"{label}: expected trailers {reprStr trailers}, got {reprStr (headerPairs response.trailers)}"]
+         else [])
+  | .error failure =>
+      [s!"{label}: expected response status {status}, got error {describeStreamFailure failure}"]
+
+def expectStreamFailure (label : String)
+    (pred : Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool)
+    (detail : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) α) :
+    List String :=
+  match outcome with
+  | .error failure =>
+      if pred failure then []
+      else [s!"{label}: expected {detail}, got error {describeStreamFailure failure}"]
+  | .ok _ => [s!"{label}: expected {detail}, got ok"]
+
+def expectStreamOkUnit (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error) Unit) :
+    List String :=
+  match outcome with
+  | .ok () => []
+  | .error failure => [s!"{label}: expected .ok (), got error {describeStreamFailure failure}"]
+
+def expectStreamIdNone (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option UInt32)) : List String :=
+  match outcome with
+  | .ok none => []
+  | .ok (some id) => [s!"{label}: expected .ok none, got .ok (some {id})"]
+  | .error failure => [s!"{label}: expected .ok none, got error {describeStreamFailure failure}"]
+
+def isStreamCancelled :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream .cancelled => true
+  | _ => false
+
+def isStreamDeadline :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream .deadline => true
+  | _ => false
+
+def isStreamUnsupportedLocation (reference : String) :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .refusal (.unsupportedLocation actual) => actual == reference
+  | _ => false
+
+def isStreamUnsupportedKind (kind : Http.Session.StreamKind) :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .refusal (.unsupportedKind actual) => actual == kind
+  | _ => false
+
+def isStreamWrongDestination :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .stream (.transport (.wrongDestination _ _)) => true
+  | _ => false
+
+def isStreamWrongWorker :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .refusal .wrongWorker => true
+  | _ => false
+
+def isStreamUnbound :
+    Http.Session.StreamPolicyFailure TransportLeanin.Client.Error → Bool
+  | .refusal .unboundContext => true
+  | _ => false
+
+def expectHeadEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent))
+    (expectedStatus : Nat) : List String :=
+  match outcome with
+  | .ok (some (.head response)) =>
+      if response.status.code != expectedStatus then
+        [s!"{label}: expected head status {expectedStatus}, got {response.status.code}"]
+      else []
+  | .ok event => [s!"{label}: expected head event, got {describeStreamEvent? event}"]
+  | .error failure => [s!"{label}: expected head event, got error {describeStreamFailure failure}"]
+
+def expectDataEvent (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent))
+    (expected : ByteArray) : List String :=
+  match outcome with
+  | .ok (some (.data bytes)) =>
+      if bytesEqual expected bytes then []
+      else [s!"{label}: expected data {describeBytes expected}, got {describeBytes bytes}"]
+  | .ok event => [s!"{label}: expected data event, got {describeStreamEvent? event}"]
+  | .error failure => [s!"{label}: expected data event, got error {describeStreamFailure failure}"]
+
+def expectNextNone (label : String)
+    (outcome : Except (Http.Session.StreamPolicyFailure TransportLeanin.Client.Error)
+      (Option Http.Session.StreamEvent)) : List String :=
+  match outcome with
+  | .ok none => []
+  | .ok event => [s!"{label}: expected .ok none, got {describeStreamEvent? event}"]
+  | .error failure => [s!"{label}: expected .ok none, got error {describeStreamFailure failure}"]
+
+def exceptOk? {ε α : Type} : Except ε α → Option α
+  | .ok value => some value
+  | .error _ => none
+
+
+def expectStreamAddress (label : String) (start : Http.Telemetry.ClientStart)
+    (method : Method) (url : Url) (protocol : Http.Protocol.Selected) : List String :=
+  (if start.method != method then
+    [s!"{label}: expected start method {method.toString}, got {start.method.toString}"]
+   else [])
+  ++ (if start.url != url then
+      [s!"{label}: expected start url {url.render}, got {start.url.render}"]
+     else [])
+  ++ (if start.protocol != some protocol then
+      [s!"{label}: expected start protocol {reprStr protocol}, got {reprStr start.protocol}"]
+     else [])
+
+def Peer.wantCloses (peer : Peer) (n : Nat) : IO (Option (LeanIn.Task.Join Unit)) := do
+  let cell ← LeanIn.Task.Join.new (α := Unit)
+  let needed ← peer.shared.closeState.atomically do
+    let state ← get
+    if state.closed.size >= n then pure false
+    else do
+      set { state with waiters := state.waiters.push (n, cell) }
+      pure true
+  if needed then pure (some cell) else pure none
+
+def Peer.awaitCloses (peer : Peer) (n : Nat) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Async.ofIO (peer.wantCloses n) with
+  | none => pure ()
+  | some cell => awaitJoinCell cell
+
+def finishCarriers {cap : Nat} (carriers : LeanIn.Runtime.Carriers cap) : IO Unit := do
+  try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
+  try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
+
+def runOnForeignExecutor {cap : Nat} {α : Type}
+    (target : LeanIn.Runtime.Executor cap) (driverPush : Push)
+    (action : LeanIn.Task.Async α) : LeanIn.Task.Async α := do
+  let cell ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new (α := α))
+  let worker : LeanIn.Task.Async Unit := do
+    let value ← action
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst cell driverPush value)
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.Spawn.spawn target .normal worker)
+  awaitJoinCell cell
+
+def startUnboundCtx {cap : Nat} (e : LeanIn.Runtime.Executor cap) :
+    IO LeanIn.Task.Ctx := do
+  let cancel ← LeanIn.Task.Cancel.new
+  pure (LeanIn.Task.Ctx.unbound cancel (LeanIn.Runtime.sharedPush e))
+
+def runStepCapture {α : Type} (action : LeanIn.Task.Async α) (ctx : LeanIn.Task.Ctx) :
+    IO (Option α) := do
+  let cell ← Std.Mutex.new (none : Option α)
+  action.step (fun value _ => cell.atomically do set (some value)) ctx
+  cell.atomically do pure (← get)
+
+/-! ## Row CT5 — stream open span, header preparation, payload increments and await remainder -/
+
+def runCT5 : IO Bool := do
+  let pushExec ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientPush := LeanIn.Runtime.sharedPush pushExec
+  let gateH1 ← Gate.new
+  let handlerH1 : PeerRequest → IO ReplySpec := fun req => do
+    match req.path with
+    | "/h1-await" =>
+        pure (mkReply "200 OK" [("x-peer", "h1-await")] "resp".toUTF8)
+    | "/h1-source" =>
+        pure (mkReply "200 OK" [("x-peer", "h1-source")] "src-resp".toUTF8)
+    | "/h1-stream" =>
+        pure (mkPiecesReply "200 OK" [("x-peer", "h1-stream")]
+          #[("aa".toUTF8, none), ("bb".toUTF8, some gateH1)])
+    | _ => pure (mkReply "200 OK" [] "ok".toUTF8)
+  let f1 ← withPeerFailures clientPush handlerH1 "CT5-H1" fun peer => do
+    let port := peer.port
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let logA ← Std.Mutex.new ({} : TelemetryLog)
+    let obsA := recordingObserver logA true
+    let cfgA ← makeStandaloneConfig port .http1 (telemetry := obsA)
+    let reqA ← makeRequestIO .post port "/h1-await"
+      [("x-trace", "caller"), ("x-caller", "yes")] "post".toUTF8
+    let logB ← Std.Mutex.new ({} : TelemetryLog)
+    let obsB := recordingObserver logB true
+    let cfgB ← makeStandaloneConfig port .http1 (telemetry := obsB)
+    let (sourceB, _, _) ← countingBodySource
+      #["abc".toUTF8, ByteArray.empty, "de".toUTF8]
+    let reqB ← makeRequestIO .post port "/h1-source" [] ByteArray.empty (some sourceB)
+    let logC ← Std.Mutex.new ({} : TelemetryLog)
+    let obsC := recordingObserver logC true
+    let cfgC ← makeStandaloneConfig port .http1 (telemetry := obsC)
+    let reqC ← makeRequestIO .get port "/h1-stream" [("x-caller", "yes")]
+    let reqA2 := reqA
+    let driver : LeanIn.Task.Async Unit := do
+      match ← TransportLeanin.Client.Standalone.new e cfgA controls with
+      | .error error => noteFailures failRef [s!"CT5 H1 await standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqA .awaitOnly with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H1 await open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let nextOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectNextNone "CT5 H1 await next?" nextOut)
+              let wait1 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT5 H1 await" 200 "resp".toUTF8 [] wait1)
+              let snapBefore ← LeanIn.Task.Async.ofIO (snapshotLog logA)
+              let orderBefore := snapBefore.order
+              let wait2 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (match wait1, wait2 with
+                 | .ok a, .ok b =>
+                     if responseEqual a b then [] else ["CT5 H1 await repeated response differed"]
+                 | _, _ => ["CT5 H1 await repeated await failed"])
+              let idOut ← TransportLeanin.Client.StreamHandle.streamId? handle
+              let _ ← noteFailures failRef
+                (expectStreamIdNone "CT5 H1 await streamId?" idOut)
+              let compOut ← TransportLeanin.Client.StreamHandle.complete handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT5 H1 await complete" compOut)
+              let snapAfter ← LeanIn.Task.Async.ofIO (snapshotLog logA)
+              let orderAfter := snapAfter.order
+              let _ ← noteFailures failRef
+                (if orderAfter == orderBefore then [] else
+                 [s!"CT5 H1 await: next?/streamId?/complete appended callbacks {reprStr orderAfter.toList} vs {reprStr orderBefore.toList}"])
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgB controls with
+      | .error error => noteFailures failRef [s!"CT5 H1 source standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqB .awaitOnly with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H1 source open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT5 H1 source" 200 "src-resp".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgC controls with
+      | .error error => noteFailures failRef [s!"CT5 H1 stream standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqC .streaming with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H1 stream open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let idOut ← TransportLeanin.Client.StreamHandle.streamId? handle
+              let _ ← noteFailures failRef
+                (expectStreamIdNone "CT5 H1 stream streamId?" idOut)
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT5 H1 stream head" headOut 200)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT5 H1 stream data" dataOut "aa".toUTF8)
+              let _ ← LeanIn.Task.Async.ofIO (peer.release gateH1)
+              let wait1 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT5 H1 stream await" 200 "aabb".toUTF8 [] wait1)
+              match wait1 with
+              | .ok response =>
+                  if response.header? "x-peer" != some "h1-stream" then
+                    noteFailures failRef
+                      [s!"CT5 H1 stream: response x-peer {reprStr (response.header? "x-peer")}"]
+                  else pure ()
+              | _ => pure ()
+              let snapBefore ← LeanIn.Task.Async.ofIO (snapshotLog logC)
+              let orderBefore := snapBefore.order
+              let wait2 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (match wait1, wait2 with
+                 | .ok a, .ok b =>
+                     if responseEqual a b then [] else ["CT5 H1 stream repeated await response differed"]
+                 | _, _ => ["CT5 H1 stream repeated await failed"])
+              let compOut ← TransportLeanin.Client.StreamHandle.complete handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT5 H1 stream complete" compOut)
+              let snapAfter ← LeanIn.Task.Async.ofIO (snapshotLog logC)
+              let orderAfter := snapAfter.order
+              let _ ← noteFailures failRef
+                (if orderAfter == orderBefore then [] else
+                 [s!"CT5 H1 stream: repeated await/complete appended callbacks {reprStr orderAfter.toList} vs {reprStr orderBefore.toList}"])
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapA ← snapshotLog logA
+    let snapB ← snapshotLog logB
+    let snapC ← snapshotLog logC
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    -- Await-only whole-body assertions.
+    if snapA.starts.size != 1 then
+      all := all ++ [s!"CT5 H1 await: expected 1 start, got {snapA.starts.size}"]
+    else
+      all := all ++ expectStreamAddress "CT5 H1 await" snapA.starts[0]! .post reqA2.url .http1
+    if snapA.hops.size != 1 ||
+        !hopRecordMatches snapA.hops[0]! 0 .post reqA2.url
+          [("x-trace", "caller"), ("x-caller", "yes")] then
+      all := all ++ ["CT5 H1 await: expected one hop 0 post on caller request"]
+    if snapA.attemptPreps.size != 1 ||
+        !attemptPrepMatches snapA.attemptPreps[0]! 0 1 .post reqA2.url
+          [("x-hop", "0"), ("x-trace", "caller"), ("x-caller", "yes")] then
+      all := all ++ ["CT5 H1 await: expected prepareAttempt (0,1) on hop-prepared request"]
+    let expectedPayloadsA : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 4 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 4 }]
+    if snapA.payloads != expectedPayloadsA then
+      all := all ++
+        [s!"CT5 H1 await: payloads mismatch {reprStr (snapA.payloads.toList.map describePayload)}"]
+    let expectedAttemptsA : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 4, responseBytes := 4 } }]
+    if snapA.attempts != expectedAttemptsA then
+      all := all ++
+        [s!"CT5 H1 await: attempts mismatch {reprStr (snapA.attempts.toList.map describeAttemptObservation)}"]
+    if snapA.completes.size != 1 ||
+        !(expectLifecycleResponse "CT5 H1 await" snapA.completes[0]! .post reqA2.url 200 0 0 4 4).isEmpty then
+      all := all ++
+        [s!"CT5 H1 await: lifecycle mismatch {reprStr (snapA.completes.toList.map describeLifecycle)}"]
+    match reqs.toList.find? (fun req => req.path == "/h1-await") with
+    | none => all := all ++ ["CT5 H1 await: peer recorded no /h1-await request"]
+    | some req => do
+        let mut checks : List String := []
+        if req.method != "POST" then checks := checks ++ [s!"method {req.method}"]
+        if peerHeader? req "x-hop" != some "0" then
+          checks := checks ++ [s!"x-hop {reprStr (peerHeader? req "x-hop")}"]
+        if peerHeader? req "x-attempt" != some "1" then
+          checks := checks ++ [s!"x-attempt {reprStr (peerHeader? req "x-attempt")}"]
+        if peerHeader? req "x-trace" != some "1" then
+          checks := checks ++ [s!"x-trace {reprStr (peerHeader? req "x-trace")}"]
+        if peerHeader? req "x-caller" != some "yes" then
+          checks := checks ++ [s!"x-caller {reprStr (peerHeader? req "x-caller")}"]
+        if !bytesEqual "post".toUTF8 req.body then
+          checks := checks ++ [s!"body {describeBytes req.body}"]
+        if !checks.isEmpty then
+          all := all ++ [s!"CT5 H1 await: peer request {String.intercalate ", " checks}"]
+    -- Source-backed request assertions.
+    if snapB.starts.size != 1 then
+      all := all ++ [s!"CT5 H1 source: expected 1 start, got {snapB.starts.size}"]
+    else
+      all := all ++ expectStreamAddress "CT5 H1 source" snapB.starts[0]! .post reqB.url .http1
+    let expectedPayloadsB : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 3 },
+      { hop := 0, attempt := 1, direction := .request, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 8 }]
+    if snapB.payloads != expectedPayloadsB then
+      all := all ++
+        [s!"CT5 H1 source: payloads mismatch {reprStr (snapB.payloads.toList.map describePayload)}"]
+    let expectedAttemptsB : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 5, responseBytes := 8 } }]
+    if snapB.attempts != expectedAttemptsB then
+      all := all ++
+        [s!"CT5 H1 source: attempts mismatch {reprStr (snapB.attempts.toList.map describeAttemptObservation)}"]
+    if snapB.completes.size != 1 ||
+        !(expectLifecycleResponse "CT5 H1 source" snapB.completes[0]! .post reqB.url 200 0 0 5 8).isEmpty then
+      all := all ++
+        [s!"CT5 H1 source: lifecycle mismatch {reprStr (snapB.completes.toList.map describeLifecycle)}"]
+    match reqs.toList.find? (fun req => req.path == "/h1-source") with
+    | none => all := all ++ ["CT5 H1 source: peer recorded no /h1-source request"]
+    | some req =>
+        if !bytesEqual "abcde".toUTF8 req.body then
+          all := all ++ [s!"CT5 H1 source: peer body {describeBytes req.body}"]
+    -- Streaming retaining assertions.
+    if snapC.starts.size != 1 then
+      all := all ++ [s!"CT5 H1 stream: expected 1 start, got {snapC.starts.size}"]
+    else
+      all := all ++ expectStreamAddress "CT5 H1 stream" snapC.starts[0]! .get reqC.url .http1
+    if snapC.hops.size != 1 ||
+        !hopRecordMatches snapC.hops[0]! 0 .get reqC.url [("x-caller", "yes")] then
+      all := all ++ ["CT5 H1 stream: expected one hop 0 get"]
+    if snapC.attemptPreps.size != 1 ||
+        !attemptPrepMatches snapC.attemptPreps[0]! 0 1 .get reqC.url
+          [("x-hop", "0"), ("x-caller", "yes")] then
+      all := all ++ ["CT5 H1 stream: expected prepareAttempt (0,1)"]
+    let expectedPayloadsC : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapC.payloads != expectedPayloadsC then
+      all := all ++
+        [s!"CT5 H1 stream: payloads mismatch {reprStr (snapC.payloads.toList.map describePayload)}"]
+    let expectedAttemptsC : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 4 } }]
+    if snapC.attempts != expectedAttemptsC then
+      all := all ++
+        [s!"CT5 H1 stream: attempts mismatch {reprStr (snapC.attempts.toList.map describeAttemptObservation)}"]
+    if snapC.completes.size != 1 ||
+        !(expectLifecycleResponse "CT5 H1 stream" snapC.completes[0]! .get reqC.url 200 0 0 0 4).isEmpty then
+      all := all ++
+        [s!"CT5 H1 stream: lifecycle mismatch {reprStr (snapC.completes.toList.map describeLifecycle)}"]
+    match reqs.toList.find? (fun req => req.path == "/h1-stream") with
+    | none => all := all ++ ["CT5 H1 stream: peer recorded no /h1-stream request"]
+    | some req =>
+        if peerHeader? req "x-hop" != some "0"
+            || peerHeader? req "x-attempt" != some "1"
+            || peerHeader? req "x-trace" != some "1"
+            || peerHeader? req "x-caller" != some "yes" then
+          all := all ++
+            [s!"CT5 H1 stream: peer headers x-hop {reprStr (peerHeader? req "x-hop")} x-attempt {reprStr (peerHeader? req "x-attempt")} x-trace {reprStr (peerHeader? req "x-trace")} x-caller {reprStr (peerHeader? req "x-caller")}"]
+    pure all
+  let handlerH2 : H2Handler := fun req => do
+    match req.path with
+    | "/h2-await" =>
+        pure { status := "200", headers := #[("x-peer", "h2-await")], body := "h2resp".toUTF8 }
+    | "/h2-stream" =>
+        pure { status := "200", headers := #[("x-peer", "h2-stream")],
+               bodyPieces := #[("aa".toUTF8, none), ("bb".toUTF8, none)],
+               trailers := #[("x-tail", "done")] }
+    | "/h2-nonretain" =>
+        pure { status := "200", headers := #[("x-peer", "h2-nonretain")],
+               bodyPieces := #[("aa".toUTF8, none), ("bb".toUTF8, none)],
+               trailers := #[("x-tail", "done")] }
+    | _ => pure { status := "200", body := "ok".toUTF8 }
+  let f2 ← withH2PeerFailures clientPush handlerH2 "CT5-H2" fun peer => do
+    let port := peer.port
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let logA ← Std.Mutex.new ({} : TelemetryLog)
+    let obsA := recordingObserver logA true
+    let cfgA ← makeStandaloneConfig port .http2 (telemetry := obsA)
+    let reqA ← makeRequestIO .post port "/h2-await"
+      [("x-trace", "caller"), ("x-caller", "yes")] "h2body".toUTF8
+    let logB ← Std.Mutex.new ({} : TelemetryLog)
+    let obsB := recordingObserver logB true
+    let cfgB ← makeStandaloneConfig port .http2 (telemetry := obsB)
+    let reqB ← makeRequestIO .get port "/h2-stream" [("x-caller", "yes")]
+    let logC ← Std.Mutex.new ({} : TelemetryLog)
+    let obsC := recordingObserver logC true
+    let cfgC ← makeStandaloneConfig port .http2 (telemetry := obsC)
+    let reqC ← makeRequestIO .get port "/h2-nonretain" []
+    let cfgCI ← makeStandaloneConfigDefaultTelemetry port .http2
+    let reqCI ← makeRequestIO .get port "/h2-nonretain" []
+    let recResponseRef ← IO.mkRef (none : Option Response)
+    let inertResponseRef ← IO.mkRef (none : Option Response)
+    let driver : LeanIn.Task.Async Unit := do
+      match ← TransportLeanin.Client.Standalone.new e cfgA controls with
+      | .error error => noteFailures failRef [s!"CT5 H2 await standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqA .awaitOnly with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H2 await open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT5 H2 await" 200 "h2resp".toUTF8 [] waitOut)
+              match waitOut with
+              | .ok response =>
+                  if response.header? "x-peer" != some "h2-await" then
+                    noteFailures failRef
+                      [s!"CT5 H2 await: response x-peer {reprStr (response.header? "x-peer")}"]
+                  else pure ()
+              | _ => pure ()
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgB controls with
+      | .error error => noteFailures failRef [s!"CT5 H2 stream standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqB .streaming with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H2 stream open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT5 H2 stream head" headOut 200)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT5 H2 stream data" dataOut "aa".toUTF8)
+              let wait1 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT5 H2 stream await" 200 "aabb".toUTF8
+                  [("x-tail", "done")] wait1)
+              match wait1 with
+              | .ok response =>
+                  if response.header? "x-peer" != some "h2-stream" then
+                    noteFailures failRef
+                      [s!"CT5 H2 stream: response x-peer {reprStr (response.header? "x-peer")}"]
+                  else pure ()
+              | _ => pure ()
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgC controls with
+      | .error error => noteFailures failRef [s!"CT5 H2 nonretain standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqC .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H2 nonretain open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT5 H2 nonretain head" headOut 200)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT5 H2 nonretain data" dataOut "aa".toUTF8)
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT5 H2 nonretain await" 200 ByteArray.empty
+                  [("x-tail", "done")] waitOut)
+              match waitOut with
+              | .ok response => do
+                  LeanIn.Task.Async.ofIO (recResponseRef.set (some response))
+                  if response.header? "x-peer" != some "h2-nonretain" then
+                    noteFailures failRef
+                      [s!"CT5 H2 nonretain: response x-peer {reprStr (response.header? "x-peer")}"]
+                  else pure ()
+              | _ => pure ()
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgCI controls with
+      | .error error => noteFailures failRef [s!"CT5 H2 nonretain inert standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqCI .streaming
+              (options := { retainBody := false }) with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT5 H2 nonretain inert open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              match waitOut with
+              | .ok response => LeanIn.Task.Async.ofIO (inertResponseRef.set (some response))
+              | .error _ => pure ()
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapA ← snapshotLog logA
+    let snapB ← snapshotLog logB
+    let snapC ← snapshotLog logC
+    let recResponse? ← recResponseRef.get
+    let inertResponse? ← inertResponseRef.get
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    -- H2 await-only assertions.
+    if snapA.starts.size != 1 then
+      all := all ++ [s!"CT5 H2 await: expected 1 start, got {snapA.starts.size}"]
+    else
+      all := all ++ expectStreamAddress "CT5 H2 await" snapA.starts[0]! .post reqA.url .http2
+    if snapA.hops.size != 1 ||
+        !hopRecordMatches snapA.hops[0]! 0 .post reqA.url
+          [("x-trace", "caller"), ("x-caller", "yes")] then
+      all := all ++ ["CT5 H2 await: expected one hop 0 post"]
+    if snapA.attemptPreps.size != 1 ||
+        !attemptPrepMatches snapA.attemptPreps[0]! 0 1 .post reqA.url
+          [("x-hop", "0"), ("x-trace", "caller"), ("x-caller", "yes")] then
+      all := all ++ ["CT5 H2 await: expected prepareAttempt (0,1)"]
+    let expectedPayloadsA : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 6 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 6 }]
+    if snapA.payloads != expectedPayloadsA then
+      all := all ++
+        [s!"CT5 H2 await: payloads mismatch {reprStr (snapA.payloads.toList.map describePayload)}"]
+    let expectedAttemptsA : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 6, responseBytes := 6 } }]
+    if snapA.attempts != expectedAttemptsA then
+      all := all ++
+        [s!"CT5 H2 await: attempts mismatch {reprStr (snapA.attempts.toList.map describeAttemptObservation)}"]
+    if snapA.completes.size != 1 ||
+        !(expectLifecycleResponse "CT5 H2 await" snapA.completes[0]! .post reqA.url 200 0 0 6 6).isEmpty then
+      all := all ++
+        [s!"CT5 H2 await: lifecycle mismatch {reprStr (snapA.completes.toList.map describeLifecycle)}"]
+    match reqs.toList.find? (fun req => req.path == "/h2-await") with
+    | none => all := all ++ ["CT5 H2 await: peer recorded no /h2-await request"]
+    | some req => do
+        let mut checks : List String := []
+        if req.method != "POST" then checks := checks ++ [s!"method {req.method}"]
+        if h2HeaderValue? req "x-hop" != some "0" then
+          checks := checks ++ [s!"x-hop {reprStr (h2HeaderValue? req "x-hop")}"]
+        if h2HeaderValue? req "x-attempt" != some "1" then
+          checks := checks ++ [s!"x-attempt {reprStr (h2HeaderValue? req "x-attempt")}"]
+        if h2HeaderValue? req "x-trace" != some "1" then
+          checks := checks ++ [s!"x-trace {reprStr (h2HeaderValue? req "x-trace")}"]
+        if !bytesEqual "h2body".toUTF8 req.body then
+          checks := checks ++ [s!"body {describeBytes req.body}"]
+        if !checks.isEmpty then
+          all := all ++ [s!"CT5 H2 await: peer request {String.intercalate ", " checks}"]
+    -- H2 retaining streaming assertions.
+    if snapB.starts.size != 1 then
+      all := all ++ [s!"CT5 H2 stream: expected 1 start, got {snapB.starts.size}"]
+    else
+      all := all ++ expectStreamAddress "CT5 H2 stream" snapB.starts[0]! .get reqB.url .http2
+    let expectedPayloadsB : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapB.payloads != expectedPayloadsB then
+      all := all ++
+        [s!"CT5 H2 stream: payloads mismatch {reprStr (snapB.payloads.toList.map describePayload)}"]
+    let expectedAttemptsB : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 4 } }]
+    if snapB.attempts != expectedAttemptsB then
+      all := all ++
+        [s!"CT5 H2 stream: attempts mismatch {reprStr (snapB.attempts.toList.map describeAttemptObservation)}"]
+    if snapB.completes.size != 1 ||
+        !(expectLifecycleResponse "CT5 H2 stream" snapB.completes[0]! .get reqB.url 200 0 0 0 4).isEmpty then
+      all := all ++
+        [s!"CT5 H2 stream: lifecycle mismatch {reprStr (snapB.completes.toList.map describeLifecycle)}"]
+    -- H2 non-retaining assertions.
+    if snapC.starts.size != 1 then
+      all := all ++ [s!"CT5 H2 nonretain: expected 1 start, got {snapC.starts.size}"]
+    let expectedPayloadsC : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapC.payloads != expectedPayloadsC then
+      all := all ++
+        [s!"CT5 H2 nonretain: payloads mismatch {reprStr (snapC.payloads.toList.map describePayload)}"]
+    let expectedAttemptsC : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 4 } }]
+    if snapC.attempts != expectedAttemptsC then
+      all := all ++
+        [s!"CT5 H2 nonretain: attempts mismatch {reprStr (snapC.attempts.toList.map describeAttemptObservation)}"]
+    if snapC.completes.size != 1 ||
+        !(expectLifecycleResponse "CT5 H2 nonretain" snapC.completes[0]! .get reqC.url 200 0 0 0 4).isEmpty then
+      all := all ++
+        [s!"CT5 H2 nonretain: lifecycle mismatch {reprStr (snapC.completes.toList.map describeLifecycle)}"]
+    match recResponse?, inertResponse? with
+    | some recResponse, some inertResponse =>
+        if !responseEqual recResponse inertResponse then
+          all := all ++
+            [s!"CT5 H2 nonretain: recording response {describeResponse recResponse} differs from inert {describeResponse inertResponse}"]
+    | _, _ => all := all ++ ["CT5 H2 nonretain: missing recording or inert control response"]
+    match reqs.toList.filter (fun req => req.path == "/h2-nonretain") with
+    | [_rec, _inert] => pure ()
+    | other => all := all ++
+        [s!"CT5 H2 nonretain: expected two /h2-nonretain peer requests, got {other.length}"]
+    match reqs.toList.find? (fun req => req.path == "/h2-nonretain") with
+    | none => all := all ++ ["CT5 H2 nonretain: peer recorded no /h2-nonretain request"]
+    | some req =>
+        if h2HeaderValue? req "x-hop" != some "0"
+            || h2HeaderValue? req "x-attempt" != some "1" then
+          all := all ++ ["CT5 H2 nonretain: peer request missing injected headers"]
+    pure all
+  finishRow "CT5" (f1 ++ f2)
+
+/-! ## Row CT6 — stream cancel/deadline lifecycles, post-completion signals and delivery-started retry block -/
+
+def runCT6 : IO Bool := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientPush := LeanIn.Runtime.sharedPush e
+  let gateH1 ← Gate.new
+  let handlerH1 : PeerRequest → IO ReplySpec := fun req => do
+    match req.path with
+    | "/cancel-stream" =>
+        pure (mkPiecesReply "200 OK" [("x-peer", "cancel")]
+          #[("part1".toUTF8, none), ("part2".toUTF8, some gateH1)])
+    | "/deadline-stream" =>
+        pure (mkReply "200 OK" [("x-peer", "deadline")] "body".toUTF8)
+    | _ => pure (mkReply "200 OK" [] "ok".toUTF8)
+  let f1 ← withPeerFailures clientPush handlerH1 "CT6-H1" fun peer => do
+    let port := peer.port
+    let controls ← freshControlsIO e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let logCancel ← Std.Mutex.new ({} : TelemetryLog)
+    let obsCancel := recordingObserver logCancel true
+    let cfgCancel ← makeStandaloneConfig port .http1 (telemetry := obsCancel)
+    let reqCancel ← makeRequestIO .post port "/cancel-stream" [] "req".toUTF8
+    let logDeadline ← Std.Mutex.new ({} : TelemetryLog)
+    let obsDeadline := recordingObserver logDeadline true
+    let cfgDeadline ← makeStandaloneConfig port .http1 (telemetry := obsDeadline)
+    let reqDeadline ← makeRequestIO .post port "/deadline-stream" [] "dead".toUTF8
+    let driver : LeanIn.Task.Async Unit := do
+      match ← TransportLeanin.Client.Standalone.new e cfgCancel controls with
+      | .error error => noteFailures failRef [s!"CT6 H1 cancel new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqCancel .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT6 H1 cancel open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT6 H1 cancel head" headOut 200)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT6 H1 cancel data" dataOut "part1".toUTF8)
+              let cancelOut ← TransportLeanin.Client.StreamHandle.cancel handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H1 cancel" cancelOut)
+              let snapCancel ← LeanIn.Task.Async.ofIO (snapshotLog logCancel)
+              let _ ← LeanIn.Task.Async.ofIO (peer.release gateH1)
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT6 H1 cancel await" isStreamCancelled
+                  ".stream .cancelled" awaitOut)
+              let cancel2 ← TransportLeanin.Client.StreamHandle.cancel handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H1 cancel second" cancel2)
+              let snapAfter ← LeanIn.Task.Async.ofIO (snapshotLog logCancel)
+              let _ ← noteFailures failRef
+                (if snapAfter.order == snapCancel.order then [] else
+                 [s!"CT6 H1 cancel: post-cancel await/cancel appended callbacks {reprStr snapAfter.order.toList}"])
+              let _ ← peer.awaitCloses 1
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgDeadline controls with
+      | .error error => noteFailures failRef [s!"CT6 H1 deadline new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqDeadline .streaming with
+          | .error failure =>
+              noteFailures failRef
+                [s!"CT6 H1 deadline open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let deadlineOut ← TransportLeanin.Client.StreamHandle.deadline handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H1 deadline" deadlineOut)
+              let snapDeadline ← LeanIn.Task.Async.ofIO (snapshotLog logDeadline)
+              let awaitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT6 H1 deadline await" isStreamDeadline
+                  ".stream .deadline" awaitOut)
+              let deadline2 ← TransportLeanin.Client.StreamHandle.deadline handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H1 deadline second" deadline2)
+              let snapAfter ← LeanIn.Task.Async.ofIO (snapshotLog logDeadline)
+              let _ ← noteFailures failRef
+                (if snapAfter.order == snapDeadline.order then [] else
+                 [s!"CT6 H1 deadline: post-deadline await/deadline appended callbacks {reprStr snapAfter.order.toList}"])
+              let _ ← peer.awaitCloses 2
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapCancel ← snapshotLog logCancel
+    let snapDeadline ← snapshotLog logDeadline
+    let mut all := failures
+    -- Cancel assertions.
+    if snapCancel.starts.size != 1 ||
+        !(expectStreamAddress "CT6 H1 cancel" snapCancel.starts[0]! .post reqCancel.url .http1).isEmpty then
+      all := all ++ [s!"CT6 H1 cancel: start mismatch {reprStr (snapCancel.starts.toList.map (fun s => (s.method.toString, s.url.render)))}"]
+    let expectedCancelPayloads : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 3 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 5 }]
+    if snapCancel.payloads != expectedCancelPayloads then
+      all := all ++
+        [s!"CT6 H1 cancel: payloads mismatch {reprStr (snapCancel.payloads.toList.map describePayload)}"]
+    if !snapCancel.attempts.isEmpty then
+      all := all ++ ["CT6 H1 cancel: expected no attempt observation from cancel"]
+    if snapCancel.completes.size != 1 ||
+        !(expectLifecycleFailure "CT6 H1 cancel" snapCancel.completes[0]! .post reqCancel.url
+          .cancelled 0 0 3 5).isEmpty then
+      all := all ++
+        [s!"CT6 H1 cancel: lifecycle mismatch {reprStr (snapCancel.completes.toList.map describeLifecycle)}"]
+    let cancels ← peer.closesSnapshot
+    if cancels.isEmpty then
+      all := all ++ ["CT6 H1 cancel: peer saw no close"]
+    -- Deadline assertions.
+    if snapDeadline.starts.size != 1 ||
+        !(expectStreamAddress "CT6 H1 deadline" snapDeadline.starts[0]! .post reqDeadline.url .http1).isEmpty then
+      all := all ++ ["CT6 H1 deadline: start mismatch"]
+    let expectedDeadlinePayloads : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 4 }]
+    if snapDeadline.payloads != expectedDeadlinePayloads then
+      all := all ++
+        [s!"CT6 H1 deadline: payloads mismatch {reprStr (snapDeadline.payloads.toList.map describePayload)}"]
+    if !snapDeadline.attempts.isEmpty then
+      all := all ++ ["CT6 H1 deadline: expected no attempt observation from deadline"]
+    if snapDeadline.completes.size != 1 ||
+        !(expectLifecycleFailure "CT6 H1 deadline" snapDeadline.completes[0]! .post reqDeadline.url
+          .deadline 0 0 4 0).isEmpty then
+      all := all ++
+        [s!"CT6 H1 deadline: lifecycle mismatch {reprStr (snapDeadline.completes.toList.map describeLifecycle)}"]
+    pure all
+  let blockCount ← IO.mkRef (0 : Nat)
+  let handlerH2 : H2Handler := fun req => do
+    match req.path with
+    | "/h2-normal" =>
+        pure { status := "200", headers := #[("x-peer", "h2-normal")],
+               bodyPieces := #[("nn".toUTF8, none), ("mm".toUTF8, none)] }
+    | "/h2-retry-block" => do
+        let count ← blockCount.get
+        blockCount.set (count + 1)
+        pure { status := "503", headers := #[("x-peer", "blocked")],
+               bodyPieces := #[("rr".toUTF8, none)] }
+    | _ => pure { status := "200", body := "ok".toUTF8 }
+  let e2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let pushExec2 ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let f2 ← withH2PeerFailures (LeanIn.Runtime.sharedPush pushExec2) handlerH2 "CT6-H2" fun peer => do
+    let port := peer.port
+    let controls ← freshControlsIO e2
+    let failRef ← Std.Mutex.new ([] : List String)
+    let logNormal ← Std.Mutex.new ({} : TelemetryLog)
+    let obsNormal := recordingObserver logNormal true
+    let cfgNormal ← makeStandaloneConfig port .http2 (telemetry := obsNormal)
+    let reqNormal ← makeRequestIO .get port "/h2-normal" []
+    let logBlock ← Std.Mutex.new ({} : TelemetryLog)
+    let obsBlock := recordingObserver logBlock true
+    let cfgBlock ← makeStandaloneConfig port .http2
+      (retry := { maxAttempts := 2, initialDelayMs := 17, retryableCodes := [503] })
+      (telemetry := obsBlock)
+    let reqBlock ← makeRequestIO .get port "/h2-retry-block" []
+    let driver : LeanIn.Task.Async Unit := do
+      match ← TransportLeanin.Client.Standalone.new e2 cfgNormal controls with
+      | .error error => noteFailures failRef [s!"CT6 H2 normal new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqNormal .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT6 H2 normal open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT6 H2 normal head" headOut 200)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT6 H2 normal data" dataOut "nn".toUTF8)
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT6 H2 normal await" 200 "nnmm".toUTF8 [] waitOut)
+              match waitOut with
+              | .ok response =>
+                  if response.header? "x-peer" != some "h2-normal" then
+                    noteFailures failRef
+                      [s!"CT6 H2 normal: response x-peer {reprStr (response.header? "x-peer")}"]
+                  else pure ()
+              | _ => pure ()
+              let snapBefore ← LeanIn.Task.Async.ofIO (snapshotLog logNormal)
+              let compOut ← TransportLeanin.Client.StreamHandle.complete handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H2 normal complete" compOut)
+              let cancelOut ← TransportLeanin.Client.StreamHandle.cancel handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H2 normal post-completion cancel" cancelOut)
+              let deadlineOut ← TransportLeanin.Client.StreamHandle.deadline handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT6 H2 normal post-completion deadline" deadlineOut)
+              let wait2 ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (match waitOut, wait2 with
+                 | .ok a, .ok b =>
+                     if responseEqual a b then [] else ["CT6 H2 normal repeated await differed"]
+                 | _, _ => ["CT6 H2 normal repeated await failed"])
+              let snapAfter ← LeanIn.Task.Async.ofIO (snapshotLog logNormal)
+              let _ ← noteFailures failRef
+                (if snapAfter.order == snapBefore.order then [] else
+                 [s!"CT6 H2 normal: post-completion signals appended callbacks {reprStr snapAfter.order.toList}"])
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e2 cfgBlock controls with
+      | .error error => noteFailures failRef [s!"CT6 H2 block new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqBlock .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT6 H2 block open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT6 H2 block head" headOut 503)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT6 H2 block data" dataOut "rr".toUTF8)
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT6 H2 block await" 503 "rr".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e2 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapNormal ← snapshotLog logNormal
+    let snapBlock ← snapshotLog logBlock
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    let expectedPayloadsNormal : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapNormal.payloads != expectedPayloadsNormal then
+      all := all ++
+        [s!"CT6 H2 normal: payloads mismatch {reprStr (snapNormal.payloads.toList.map describePayload)}"]
+    let expectedAttemptsNormal : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 4 } }]
+    if snapNormal.attempts != expectedAttemptsNormal then
+      all := all ++
+        [s!"CT6 H2 normal: attempts mismatch {reprStr (snapNormal.attempts.toList.map describeAttemptObservation)}"]
+    if snapNormal.completes.size != 1 ||
+        !(expectLifecycleResponse "CT6 H2 normal" snapNormal.completes[0]! .get reqNormal.url
+          200 0 0 0 4).isEmpty then
+      all := all ++
+        [s!"CT6 H2 normal: lifecycle mismatch {reprStr (snapNormal.completes.toList.map describeLifecycle)}"]
+    let expectedPayloadsBlock : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapBlock.payloads != expectedPayloadsBlock then
+      all := all ++
+        [s!"CT6 H2 block: payloads mismatch {reprStr (snapBlock.payloads.toList.map describePayload)}"]
+    let expectedAttemptsBlock : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 503 },
+        bytes := { requestBytes := 0, responseBytes := 2 } }]
+    if snapBlock.attempts != expectedAttemptsBlock then
+      all := all ++
+        [s!"CT6 H2 block: attempts mismatch {reprStr (snapBlock.attempts.toList.map describeAttemptObservation)}"]
+    if !snapBlock.retries.isEmpty then
+      all := all ++ ["CT6 H2 block: delivery-started retry emitted onRetry"]
+    if snapBlock.completes.size != 1 ||
+        !(expectLifecycleResponse "CT6 H2 block" snapBlock.completes[0]! .get reqBlock.url
+          503 0 0 0 2).isEmpty then
+      all := all ++
+        [s!"CT6 H2 block: lifecycle mismatch {reprStr (snapBlock.completes.toList.map describeLifecycle)}"]
+    let blockReqs := reqs.toList.filter (fun req => req.path == "/h2-retry-block")
+    if blockReqs.length != 1 then
+      all := all ++
+        [s!"CT6 H2 block: expected one /h2-retry-block peer request, got {blockReqs.length}"]
+    pure all
+  finishRow "CT6" (f1 ++ f2)
+
+/-! ## Row CT7 — stream retries, redirects, blocked redirects and per-hop/attempt preparation -/
+
+def runCT7 : IO Bool := do
+  let pushExec ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientPush := LeanIn.Runtime.sharedPush pushExec
+  let retryCount ← IO.mkRef (0 : Nat)
+  let handlerH1 : PeerRequest → IO ReplySpec := fun req => do
+    match req.path with
+    | "/sretry" => do
+        let count ← retryCount.get
+        retryCount.set (count + 1)
+        if count == 0 then
+          pure (mkReply "503 Service Unavailable" [("x-peer", "busy")] "busy".toUTF8)
+        else
+          pure (mkReply "200 OK" [("x-peer", "fine")] "fine".toUTF8)
+    | "/bsource" =>
+        pure (mkReply "307 Temporary Redirect" [("Location", "/btarget")] "stop".toUTF8)
+    | "/btarget" => pure (mkReply "200 OK" [] "target-never".toUTF8)
+    | "/bdelivery" =>
+        pure (mkReply "302 Found" [("Location", "/dtarget")] "dddd".toUTF8)
+    | "/dtarget" => pure (mkReply "200 OK" [] "delivery-never".toUTF8)
+    | "/sloc" =>
+        pure (mkReply "302 Found" [("Location", "http://")] "bad".toUTF8)
+    | _ => pure (mkReply "200 OK" [] "ok".toUTF8)
+  let f1 ← withPeerFailures clientPush handlerH1 "CT7-H1" fun peer => do
+    let port := peer.port
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let logR ← Std.Mutex.new ({} : TelemetryLog)
+    let obsR := recordingObserver logR true
+    let cfgR ← makeStandaloneConfig port .http1
+      (retry := { maxAttempts := 2, initialDelayMs := 17, retryableCodes := [503] })
+      (telemetry := obsR)
+    let reqR ← makeRequestIO .get port "/sretry" []
+    let logBS ← Std.Mutex.new ({} : TelemetryLog)
+    let obsBS := recordingObserver logBS true
+    let cfgBS ← makeStandaloneConfig port .http1 (telemetry := obsBS)
+    let (sourceBS, _, _) ← countingBodySource #["abc".toUTF8, "de".toUTF8]
+    let reqBS ← makeRequestIO .post port "/bsource" [] ByteArray.empty (some sourceBS)
+    let logBD ← Std.Mutex.new ({} : TelemetryLog)
+    let obsBD := recordingObserver logBD true
+    let cfgBD ← makeStandaloneConfig port .http1 (telemetry := obsBD)
+    let reqBD ← makeRequestIO .get port "/bdelivery" []
+    let logU ← Std.Mutex.new ({} : TelemetryLog)
+    let obsU := recordingObserver logU true
+    let cfgU ← makeStandaloneConfig port .http1 (telemetry := obsU)
+    let reqU ← makeRequestIO .get port "/sloc" []
+    let driver : LeanIn.Task.Async Unit := do
+      match ← TransportLeanin.Client.Standalone.new e cfgR controls with
+      | .error error => noteFailures failRef [s!"CT7 H1 retry new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqR .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT7 H1 retry open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT7 H1 retry" 200 "fine".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgBS controls with
+      | .error error => noteFailures failRef [s!"CT7 H1 blocked source new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqBS .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT7 H1 blocked source open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT7 H1 blocked source" 307 "stop".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgBD controls with
+      | .error error => noteFailures failRef [s!"CT7 H1 blocked delivery new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqBD .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT7 H1 blocked delivery open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let headOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT7 H1 blocked delivery head" headOut 302)
+              let dataOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT7 H1 blocked delivery data" dataOut "dddd".toUTF8)
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT7 H1 blocked delivery" 302 "dddd".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgU controls with
+      | .error error => noteFailures failRef [s!"CT7 H1 unsupported new: {reprStr error}"]
+      | .ok s => do
+          let openOut ← TransportLeanin.Client.Standalone.openStream s reqU .streaming
+          match openOut with
+          | .error _ =>
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT7 H1 unsupported open" (isStreamUnsupportedLocation "http://")
+                  ".refusal (.unsupportedLocation \"http://\")" openOut)
+              pure ()
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT7 H1 unsupported await" (isStreamUnsupportedLocation "http://")
+                  ".refusal (.unsupportedLocation \"http://\")" waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapR ← snapshotLog logR
+    let snapBS ← snapshotLog logBS
+    let snapBD ← snapshotLog logBD
+    let snapU ← snapshotLog logU
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    -- Retry assertions.
+    if snapR.starts.size != 1 ||
+        !(expectStreamAddress "CT7 H1 retry" snapR.starts[0]! .get reqR.url .http1).isEmpty then
+      all := all ++ ["CT7 H1 retry: start mismatch"]
+    if snapR.hops.size != 1 ||
+        !hopRecordMatches snapR.hops[0]! 0 .get reqR.url [] then
+      all := all ++ ["CT7 H1 retry: expected one hop 0 on original request"]
+    if snapR.attemptPreps.size != 2 ||
+        !attemptPrepMatches snapR.attemptPreps[0]! 0 1 .get reqR.url [("x-hop", "0")] ||
+        !attemptPrepMatches snapR.attemptPreps[1]! 0 2 .get reqR.url [("x-hop", "0")] then
+      all := all ++ ["CT7 H1 retry: expected prepareAttempt (0,1) then (0,2)"]
+    let expectedPayloadsR : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 4 },
+      { hop := 0, attempt := 2, direction := .response, bytes := 4 }]
+    if snapR.payloads != expectedPayloadsR then
+      all := all ++
+        [s!"CT7 H1 retry: payloads mismatch {reprStr (snapR.payloads.toList.map describePayload)}"]
+    let expectedAttemptsR : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 503 },
+        bytes := { requestBytes := 0, responseBytes := 4 } },
+      { hop := 0, attempt := 2, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 4 } }]
+    if snapR.attempts != expectedAttemptsR then
+      all := all ++
+        [s!"CT7 H1 retry: attempts mismatch {reprStr (snapR.attempts.toList.map describeAttemptObservation)}"]
+    let expectedRetriesR : Array Http.Telemetry.RetryObservation := #[
+      { hop := 0, attempt := 1, delayMs := 17, outcome := .response { code := 503 } }]
+    if snapR.retries != expectedRetriesR then
+      all := all ++
+        [s!"CT7 H1 retry: retry observations mismatch {reprStr snapR.retries.toList}"]
+    if !snapR.redirects.isEmpty then
+      all := all ++ ["CT7 H1 retry: unexpected redirect observation"]
+    if snapR.completes.size != 1 ||
+        !(expectLifecycleResponse "CT7 H1 retry" snapR.completes[0]! .get reqR.url
+          200 1 0 0 8).isEmpty then
+      all := all ++
+        [s!"CT7 H1 retry: lifecycle mismatch {reprStr (snapR.completes.toList.map describeLifecycle)}"]
+    let retryReqs := reqs.toList.filter (fun req => req.path == "/sretry")
+    match retryReqs with
+    | [first, second] =>
+        if peerHeader? first "x-hop" != some "0" || peerHeader? first "x-attempt" != some "1"
+            || peerHeader? first "x-trace" != some "1" then
+          all := all ++ ["CT7 H1 retry: first attempt headers mismatch"]
+        if peerHeader? second "x-hop" != some "0" || peerHeader? second "x-attempt" != some "2"
+            || peerHeader? second "x-trace" != some "2" then
+          all := all ++ ["CT7 H1 retry: second attempt headers mismatch"]
+    | other =>
+        all := all ++ [s!"CT7 H1 retry: expected two /sretry peer requests, got {other.length}"]
+    -- Blocked source assertions.
+    let expectedPayloadsBS : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 3 },
+      { hop := 0, attempt := 1, direction := .request, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 4 }]
+    if snapBS.payloads != expectedPayloadsBS then
+      all := all ++
+        [s!"CT7 H1 blocked source: payloads mismatch {reprStr (snapBS.payloads.toList.map describePayload)}"]
+    let expectedAttemptsBS : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 307 },
+        bytes := { requestBytes := 5, responseBytes := 4 } }]
+    if snapBS.attempts != expectedAttemptsBS then
+      all := all ++
+        [s!"CT7 H1 blocked source: attempts mismatch {reprStr (snapBS.attempts.toList.map describeAttemptObservation)}"]
+    let expectedRedirectsBS : Array Http.Telemetry.RedirectObservation := #[
+      { hop := 0, status := { code := 307 }, kind := .blocked }]
+    if snapBS.redirects != expectedRedirectsBS then
+      all := all ++
+        [s!"CT7 H1 blocked source: redirects mismatch {reprStr snapBS.redirects.toList}"]
+    if snapBS.completes.size != 1 ||
+        !(expectLifecycleResponse "CT7 H1 blocked source" snapBS.completes[0]! .post
+          reqBS.url 307 0 0 5 4).isEmpty then
+      all := all ++
+        [s!"CT7 H1 blocked source: lifecycle mismatch {reprStr (snapBS.completes.toList.map describeLifecycle)}"]
+    let bsourceReqs := reqs.toList.filter (fun req => req.path == "/bsource")
+    match bsourceReqs with
+    | [req] =>
+        if !bytesEqual "abcde".toUTF8 req.body then
+          all := all ++
+            [s!"CT7 H1 blocked source: /bsource peer body {describeBytes req.body}"]
+    | other =>
+        all := all ++
+          [s!"CT7 H1 blocked source: expected one /bsource request with body abcde, got {other.length}"]
+    if (reqs.toList.filter (fun req => req.path == "/btarget")).length != 0 then
+      all := all ++ ["CT7 H1 blocked source: peer observed the blocked target request"]
+    -- Blocked delivery assertions.
+    let expectedPayloadsBD : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 4 }]
+    if snapBD.payloads != expectedPayloadsBD then
+      all := all ++
+        [s!"CT7 H1 blocked delivery: payloads mismatch {reprStr (snapBD.payloads.toList.map describePayload)}"]
+    let expectedRedirectsBD : Array Http.Telemetry.RedirectObservation := #[
+      { hop := 0, status := { code := 302 }, kind := .blocked }]
+    if snapBD.redirects != expectedRedirectsBD then
+      all := all ++
+        [s!"CT7 H1 blocked delivery: redirects mismatch {reprStr snapBD.redirects.toList}"]
+    if snapBD.completes.size != 1 ||
+        !(expectLifecycleResponse "CT7 H1 blocked delivery" snapBD.completes[0]! .get
+          reqBD.url 302 0 0 0 4).isEmpty then
+      all := all ++
+        [s!"CT7 H1 blocked delivery: lifecycle mismatch {reprStr (snapBD.completes.toList.map describeLifecycle)}"]
+    if (reqs.toList.filter (fun req => req.path == "/dtarget")).length != 0 then
+      all := all ++ ["CT7 H1 blocked delivery: peer observed the blocked target request"]
+    -- Unsupported location assertions.
+    let expectedPayloadsU : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 3 }]
+    if snapU.payloads != expectedPayloadsU then
+      all := all ++
+        [s!"CT7 H1 unsupported: payloads mismatch {reprStr (snapU.payloads.toList.map describePayload)}"]
+    let expectedAttemptsU : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 302 },
+        bytes := { requestBytes := 0, responseBytes := 3 } }]
+    if snapU.attempts != expectedAttemptsU then
+      all := all ++
+        [s!"CT7 H1 unsupported: attempts mismatch {reprStr (snapU.attempts.toList.map describeAttemptObservation)}"]
+    let expectedRedirectsU : Array Http.Telemetry.RedirectObservation := #[
+      { hop := 0, status := { code := 302 }, kind := .unsupportedLocation }]
+    if snapU.redirects != expectedRedirectsU then
+      all := all ++
+        [s!"CT7 H1 unsupported: redirects mismatch {reprStr snapU.redirects.toList}"]
+    if snapU.completes.size != 1 ||
+        !(expectLifecycleFailure "CT7 H1 unsupported" snapU.completes[0]! .get reqU.url
+          .unsupportedLocation 0 0 0 3).isEmpty then
+      all := all ++
+        [s!"CT7 H1 unsupported: lifecycle mismatch {reprStr (snapU.completes.toList.map describeLifecycle)}"]
+    let slocReqs := reqs.toList.filter (fun req => req.path == "/sloc")
+    if slocReqs.length != 1 then
+      all := all ++
+        [s!"CT7 H1 unsupported: expected one /sloc request, got {slocReqs.length}"]
+    pure all
+  let handlerH2 : H2Handler := fun req => do
+    match req.path with
+    | "/sstart" =>
+        pure { status := "302", headers := #[("Location", "/sfinal")], body := "move".toUTF8 }
+    | "/sfinal" =>
+        pure { status := "200", headers := #[("x-peer", "final")], body := "final".toUTF8 }
+    | _ => pure { status := "200", body := "ok".toUTF8 }
+  let f2 ← withH2PeerFailures clientPush handlerH2 "CT7-H2" fun peer => do
+    let port := peer.port
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let logD ← Std.Mutex.new ({} : TelemetryLog)
+    let obsD := recordingObserver logD true
+    let cfgD ← makeStandaloneConfig port .http2 (telemetry := obsD)
+    let reqD ← makeRequestIO .get port "/sstart" []
+    let driver : LeanIn.Task.Async Unit := do
+      match ← TransportLeanin.Client.Standalone.new e cfgD controls with
+      | .error error => noteFailures failRef [s!"CT7 H2 redirect new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqD .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT7 H2 redirect open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT7 H2 redirect" 200 "final".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapD ← snapshotLog logD
+    let finalUrl : Url :=
+      { scheme := "http", host := "127.0.0.1", port := some port, path := "/sfinal" }
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    if snapD.starts.size != 1 ||
+        !(expectStreamAddress "CT7 H2 redirect" snapD.starts[0]! .get reqD.url .http2).isEmpty then
+      all := all ++ ["CT7 H2 redirect: start mismatch"]
+    if snapD.hops.size != 2 ||
+        !hopRecordMatches snapD.hops[0]! 0 .get reqD.url [] ||
+        !hopRecordMatches snapD.hops[1]! 1 .get finalUrl [] then
+      all := all ++
+        [s!"CT7 H2 redirect: hop records mismatch {reprStr (snapD.hops.toList.map (fun h => (h.ctx.hop, h.url.render)))}"]
+    if snapD.attemptPreps.size != 2 ||
+        !attemptPrepMatches snapD.attemptPreps[0]! 0 1 .get reqD.url [("x-hop", "0")] ||
+        !attemptPrepMatches snapD.attemptPreps[1]! 1 1 .get finalUrl [("x-hop", "1")] then
+      all := all ++
+        [s!"CT7 H2 redirect: attemptPrep records mismatch {reprStr (snapD.attemptPreps.toList.map (fun p => (p.ctx.hop, p.ctx.attempt, p.url.render)))}"]
+    let expectedPayloadsD : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 4 },
+      { hop := 1, attempt := 1, direction := .response, bytes := 5 }]
+    if snapD.payloads != expectedPayloadsD then
+      all := all ++
+        [s!"CT7 H2 redirect: payloads mismatch {reprStr (snapD.payloads.toList.map describePayload)}"]
+    let expectedAttemptsD : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 302 },
+        bytes := { requestBytes := 0, responseBytes := 4 } },
+      { hop := 1, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 5 } }]
+    if snapD.attempts != expectedAttemptsD then
+      all := all ++
+        [s!"CT7 H2 redirect: attempts mismatch {reprStr (snapD.attempts.toList.map describeAttemptObservation)}"]
+    let expectedRedirectsD : Array Http.Telemetry.RedirectObservation := #[
+      { hop := 0, status := { code := 302 }, kind := .followed }]
+    if snapD.redirects != expectedRedirectsD then
+      all := all ++
+        [s!"CT7 H2 redirect: redirect observations mismatch {reprStr snapD.redirects.toList}"]
+    if !snapD.retries.isEmpty then
+      all := all ++ ["CT7 H2 redirect: unexpected retry observation"]
+    if snapD.completes.size != 1 ||
+        !(expectLifecycleResponse "CT7 H2 redirect" snapD.completes[0]! .get reqD.url
+          200 0 1 0 9).isEmpty then
+      all := all ++
+        [s!"CT7 H2 redirect: lifecycle mismatch {reprStr (snapD.completes.toList.map describeLifecycle)}"]
+    let startReqs := reqs.toList.filter (fun req => req.path == "/sstart")
+    let finalReqs := reqs.toList.filter (fun req => req.path == "/sfinal")
+    match startReqs, finalReqs with
+    | [startReq], [finalReq] =>
+        if h2HeaderValue? startReq "x-hop" != some "0"
+            || h2HeaderValue? startReq "x-attempt" != some "1"
+            || h2HeaderValue? startReq "x-trace" != some "1" then
+          all := all ++ ["CT7 H2 redirect: /sstart headers mismatch"]
+        if h2HeaderValue? finalReq "x-hop" != some "1"
+            || h2HeaderValue? finalReq "x-attempt" != some "1"
+            || h2HeaderValue? finalReq "x-trace" != some "1" then
+          all := all ++ ["CT7 H2 redirect: /sfinal headers mismatch"]
+        if startReq.connId != finalReq.connId then
+          all := all ++ ["CT7 H2 redirect: followed hop used a different connection"]
+    | _, _ =>
+        all := all ++
+          [s!"CT7 H2 redirect: expected one /sstart and one /sfinal peer request, got {startReqs.length}/{finalReqs.length}"]
+    pure all
+  finishRow "CT7" (f1 ++ f2)
+
+/-! ## Row CT8 — pooled client sharing, openStreamOn/handle *On delegation and pre-start refusals -/
+
+def runCT8 : IO Bool := do
+  let pushExec ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientPush := LeanIn.Runtime.sharedPush pushExec
+  let gateHandle ← Gate.new
+  let handlerH1 : PeerRequest → IO ReplySpec := fun req => do
+    match req.path with
+    | "/pool-stream/a" => pure (mkReply "200 OK" [("x-peer", "a")] "AA".toUTF8)
+    | "/pool-stream/b" => pure (mkReply "201 Created" [("x-peer", "b")] "BB".toUTF8)
+    | "/on-standalone" => pure (mkReply "200 OK" [("x-peer", "on-s")] "standalone-on".toUTF8)
+    | "/on-client" => pure (mkReply "200 OK" [("x-peer", "on-c")] "client-on".toUTF8)
+    | "/on-handle" =>
+        pure (mkPiecesReply "200 OK" [("x-peer", "handle")]
+          #[("aa".toUTF8, none), ("bb".toUTF8, some gateHandle)])
+    | "/on-cancel" => pure (mkReply "200 OK" [("x-peer", "cancel")] "cancel-body".toUTF8)
+    | "/on-deadline" => pure (mkReply "200 OK" [("x-peer", "deadline")] "deadline-body".toUTF8)
+    | "/control" => pure (mkReply "200 OK" [("x-peer", "control")] "control-body".toUTF8)
+    | "/control-client" =>
+        pure (mkReply "200 OK" [("x-peer", "control-client")] "client-control-body".toUTF8)
+    | "/pool-identity/a" => pure (mkReply "200 OK" [("x-peer", "id")] "ID".toUTF8)
+    | "/pool-identity/b" => pure (mkReply "200 OK" [("x-peer", "id")] "ID".toUTF8)
+    | _ => pure (mkReply "200 OK" [] "ok".toUTF8)
+  let f1 ← withPeerFailures clientPush handlerH1 "CT8-H1" fun peer => do
+    let port := peer.port
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let eForeign ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let execPush := LeanIn.Runtime.sharedPush e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let poolA ← TransportLeanin.Client.OriginPool.new e controls
+    let logPool ← Std.Mutex.new ({} : TelemetryLog)
+    let obsPool := recordingObserver logPool true
+    let cfgPool := makeClientConfig .http1 (telemetry := obsPool) (pool := some poolA)
+      (maxConnections := 1) (pendingLimit := 64)
+    let reqPA ← makeRequestIO .get port "/pool-stream/a" []
+    let reqPB ← makeRequestIO .get port "/pool-stream/b" []
+    let logS ← Std.Mutex.new ({} : TelemetryLog)
+    let obsS := recordingObserver logS true
+    let cfgS ← makeStandaloneConfig port .http1 (telemetry := obsS)
+    let reqOS ← makeRequestIO .get port "/on-standalone" []
+    let logOC ← Std.Mutex.new ({} : TelemetryLog)
+    let obsOC := recordingObserver logOC true
+    let cfgOC := makeClientConfig .http1 (telemetry := obsOC)
+    let reqOC ← makeRequestIO .get port "/on-client" []
+    let logOH ← Std.Mutex.new ({} : TelemetryLog)
+    let obsOH := recordingObserver logOH true
+    let cfgOH ← makeStandaloneConfig port .http1 (telemetry := obsOH)
+    let reqOH ← makeRequestIO .post port "/on-handle" [] "abc".toUTF8
+    let logOCan ← Std.Mutex.new ({} : TelemetryLog)
+    let obsOCan := recordingObserver logOCan true
+    let cfgOCan ← makeStandaloneConfig port .http1 (telemetry := obsOCan)
+    let reqOCan ← makeRequestIO .get port "/on-cancel" []
+    let logODead ← Std.Mutex.new ({} : TelemetryLog)
+    let obsODead := recordingObserver logODead true
+    let cfgODead ← makeStandaloneConfig port .http1 (telemetry := obsODead)
+    let reqODead ← makeRequestIO .get port "/on-deadline" []
+    let logRef ← Std.Mutex.new ({} : TelemetryLog)
+    let obsRef := recordingObserver logRef true
+    let cfgRef ← makeStandaloneConfig port .http1 (telemetry := obsRef)
+    let wrongReq : Request :=
+      { method := .get
+        url := { scheme := "https", host := "127.0.0.1", port := some port, path := "/wrong" } }
+    let reqRefKind ← makeRequestIO .get port "/refuse-kind" []
+    let logF ← Std.Mutex.new ({} : TelemetryLog)
+    let obsF := recordingObserver logF true
+    let cfgF := makeClientConfig .http1 (telemetry := obsF)
+    let logId ← Std.Mutex.new ({} : TelemetryLog)
+    let obsId := recordingObserver logId true
+    let poolId ← TransportLeanin.Client.OriginPool.new e controls
+    let cfgIdRec := makeClientConfig .http1 (telemetry := obsId) (pool := some poolId)
+      (maxConnections := 1) (pendingLimit := 64)
+    let cfgIdInert := makeClientConfig .http1 (pool := some poolId)
+      (maxConnections := 1) (pendingLimit := 64)
+    let reqIdA ← makeRequestIO .get port "/pool-identity/a" []
+    let reqIdB ← makeRequestIO .get port "/pool-identity/b" []
+    let idResponsesRef ← IO.mkRef (#[] : Array (String × Option Response))
+    let eForeignCarriers ← LeanIn.Runtime.startCarriers eForeign 1
+    let driver : LeanIn.Task.Async Unit := do
+      -- Pooled concurrent HTTP/1.1 streams.
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfgPool controls) with
+      | .error error => noteFailures failRef [s!"CT8 H1 pool client new: {reprStr error}"]
+      | .ok client => do
+          match ← TransportLeanin.Client.Client.openStream client reqPA .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 H1 pool a open failed: {describeStreamFailure failure}"]
+          | .ok handleA => do
+              let tB ← LeanIn.Task.Async.spawn
+                (TransportLeanin.Client.Client.openStream client reqPB .awaitOnly)
+              let waitA ← TransportLeanin.Client.StreamHandle.await handleA
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT8 H1 pool a" 200 "AA".toUTF8 [] waitA)
+              let hB ← LeanIn.Task.Async.await tB
+              match hB with
+              | .error failure =>
+                  noteFailures failRef [s!"CT8 H1 pool b open failed: {describeStreamFailure failure}"]
+              | .ok handleB => do
+                  let waitB ← TransportLeanin.Client.StreamHandle.await handleB
+                  let _ ← noteFailures failRef
+                    (expectStreamResponse "CT8 H1 pool b" 201 "BB".toUTF8 [] waitB)
+          match ← runUnpinnedIO execPush (TransportLeanin.Client.Client.close client) with
+          | none => pure ()
+          | some error => noteFailures failRef [s!"CT8 H1 pool close: {reprStr error}"]
+      let _ ← runUnpinnedIO execPush (TransportLeanin.Client.OriginPool.close poolA)
+      -- Standalone.openStreamOn delegation.
+      match ← TransportLeanin.Client.Standalone.new e cfgS controls with
+      | .error error => noteFailures failRef [s!"CT8 openStreamOn standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStreamOn s 0 reqOS .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 standalone openStreamOn failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let nextOut ← TransportLeanin.Client.StreamHandle.next? handle
+              let _ ← noteFailures failRef
+                (expectNextNone "CT8 standalone openStreamOn next?" nextOut)
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT8 standalone openStreamOn" 200 "standalone-on".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      -- Client.openStreamOn delegation.
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfgOC controls) with
+      | .error error => noteFailures failRef [s!"CT8 openStreamOn client new: {reprStr error}"]
+      | .ok client => do
+          match ← TransportLeanin.Client.Client.openStreamOn client 0 reqOC .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 client openStreamOn failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT8 client openStreamOn" 200 "client-on".toUTF8 [] waitOut)
+              match ← runUnpinnedIO execPush (TransportLeanin.Client.Client.close client) with
+              | none => pure ()
+              | some error => noteFailures failRef [s!"CT8 client openStreamOn close: {reprStr error}"]
+      -- Handle *On delegation.
+      match ← TransportLeanin.Client.Standalone.new e cfgOH controls with
+      | .error error => noteFailures failRef [s!"CT8 handle *On standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqOH .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 handle *On open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let idOut ← TransportLeanin.Client.StreamHandle.streamIdOn? handle
+              let _ ← noteFailures failRef
+                (expectStreamIdNone "CT8 handle streamIdOn?" idOut)
+              let headOut ← TransportLeanin.Client.StreamHandle.nextOn? handle
+              let _ ← noteFailures failRef
+                (expectHeadEvent "CT8 handle head" headOut 200)
+              let dataOut ← TransportLeanin.Client.StreamHandle.nextOn? handle
+              let _ ← noteFailures failRef
+                (expectDataEvent "CT8 handle data" dataOut "aa".toUTF8)
+              let _ ← LeanIn.Task.Async.ofIO (peer.release gateHandle)
+              let wait1 ← TransportLeanin.Client.StreamHandle.awaitOn handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT8 handle awaitOn" 200 "aabb".toUTF8 [] wait1)
+              let snapBefore ← LeanIn.Task.Async.ofIO (snapshotLog logOH)
+              let compOut ← TransportLeanin.Client.StreamHandle.completeOn handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT8 handle completeOn" compOut)
+              let wait2 ← TransportLeanin.Client.StreamHandle.awaitOn handle
+              let _ ← noteFailures failRef
+                (match wait1, wait2 with
+                 | .ok a, .ok b =>
+                     if responseEqual a b then [] else ["CT8 handle repeated awaitOn differed"]
+                 | _, _ => ["CT8 handle repeated awaitOn failed"])
+              let snapAfter ← LeanIn.Task.Async.ofIO (snapshotLog logOH)
+              let _ ← noteFailures failRef
+                (if snapAfter.order == snapBefore.order then [] else
+                 [s!"CT8 handle: completeOn/repeated awaitOn appended callbacks {reprStr snapAfter.order.toList}"])
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgOCan controls with
+      | .error error => noteFailures failRef [s!"CT8 cancelOn standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqOCan .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 cancelOn open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let cancelOut ← TransportLeanin.Client.StreamHandle.cancelOn handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT8 cancelOn" cancelOut)
+              let snapCancelBefore ← LeanIn.Task.Async.ofIO (snapshotLog logOCan)
+              let waitOut ← TransportLeanin.Client.StreamHandle.awaitOn handle
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT8 cancelOn awaitOn" isStreamCancelled
+                  ".stream .cancelled" waitOut)
+              let snapCancelAfter ← LeanIn.Task.Async.ofIO (snapshotLog logOCan)
+              let _ ← noteFailures failRef
+                (if snapCancelAfter.order == snapCancelBefore.order then [] else
+                 [s!"CT8 cancelOn: later awaitOn appended callbacks {reprStr snapCancelAfter.order.toList}"])
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      match ← TransportLeanin.Client.Standalone.new e cfgODead controls with
+      | .error error => noteFailures failRef [s!"CT8 deadlineOn standalone new: {reprStr error}"]
+      | .ok s => do
+          match ← TransportLeanin.Client.Standalone.openStream s reqODead .streaming with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 deadlineOn open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let deadlineOut ← TransportLeanin.Client.StreamHandle.deadlineOn handle
+              let _ ← noteFailures failRef
+                (expectStreamOkUnit "CT8 deadlineOn" deadlineOut)
+              let snapDeadlineBefore ← LeanIn.Task.Async.ofIO (snapshotLog logODead)
+              let waitOut ← TransportLeanin.Client.StreamHandle.awaitOn handle
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT8 deadlineOn awaitOn" isStreamDeadline
+                  ".stream .deadline" waitOut)
+              let snapDeadlineAfter ← LeanIn.Task.Async.ofIO (snapshotLog logODead)
+              let _ ← noteFailures failRef
+                (if snapDeadlineAfter.order == snapDeadlineBefore.order then [] else
+                 [s!"CT8 deadlineOn: later awaitOn appended callbacks {reprStr snapDeadlineAfter.order.toList}"])
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      -- Standalone pre-start refusals and valid control.
+      match ← TransportLeanin.Client.Standalone.new e cfgRef controls with
+      | .error error => noteFailures failRef [s!"CT8 refusals standalone new: {reprStr error}"]
+      | .ok s => do
+          let wrongOut ← TransportLeanin.Client.Standalone.openStream s wrongReq .awaitOnly
+          match wrongOut with
+          | .error _ =>
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT8 wrong destination" isStreamWrongDestination
+                  ".stream (.transport (.wrongDestination _ _))" wrongOut)
+          | .ok _ => noteFailures failRef ["CT8 wrong destination unexpectedly succeeded"]
+          let snapWrong ← LeanIn.Task.Async.ofIO (snapshotLog logRef)
+          let _ ← noteFailures failRef
+            (if snapWrong.isEmpty then [] else
+             [s!"CT8 wrong destination emitted callbacks {reprStr snapWrong.order.toList}"])
+          let kindOut ← TransportLeanin.Client.Standalone.openStream s reqRefKind .duplex
+              (options := { retainBody := false })
+          match kindOut with
+          | .error _ =>
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT8 unsupported kind" (isStreamUnsupportedKind .duplex)
+                  ".refusal (.unsupportedKind .duplex)" kindOut)
+          | .ok _ => noteFailures failRef ["CT8 unsupported kind unexpectedly succeeded"]
+          let snapKind ← LeanIn.Task.Async.ofIO (snapshotLog logRef)
+          let _ ← noteFailures failRef
+            (if snapKind.isEmpty then [] else
+             [s!"CT8 unsupported kind emitted callbacks {reprStr snapKind.order.toList}"])
+          match ← TransportLeanin.Client.Standalone.openStream s (getRequest port "/control") .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 control open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT8 control" 200 "control-body".toUTF8 [] waitOut)
+              let _ ← TransportLeanin.Client.Standalone.close s
+              pure ()
+      -- Client pre-start refusals and valid control.
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfgF controls) with
+      | .error error => noteFailures failRef [s!"CT8 client refusals new: {reprStr error}"]
+      | .ok client => do
+          let foreignOut ← runOnForeignExecutor eForeign execPush
+            (TransportLeanin.Client.Client.openStream client (getRequest port "/foreign") .awaitOnly)
+          let _ ← noteFailures failRef
+            (expectStreamFailure "CT8 client foreign executor" isStreamWrongWorker
+              ".refusal .wrongWorker" foreignOut)
+          let unboundCtx ← LeanIn.Task.Async.ofIO (startUnboundCtx e)
+          let unboundOut? ← LeanIn.Task.Async.ofIO
+            (runStepCapture (TransportLeanin.Client.Client.openStream client
+              (getRequest port "/unbound") .awaitOnly) unboundCtx)
+          match unboundOut? with
+          | some out =>
+              let _ ← noteFailures failRef
+                (expectStreamFailure "CT8 client unbound context" isStreamUnbound
+                  ".refusal .unboundContext" out)
+          | none => noteFailures failRef ["CT8 client unbound context captured no outcome"]
+          let snapClientRef ← LeanIn.Task.Async.ofIO (snapshotLog logF)
+          let _ ← noteFailures failRef
+            (if snapClientRef.isEmpty then [] else
+             [s!"CT8 client refusals emitted callbacks {reprStr snapClientRef.order.toList}"])
+          match ← TransportLeanin.Client.Client.openStream client
+              (getRequest port "/control-client") .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 client control open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitOut ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← noteFailures failRef
+                (expectStreamResponse "CT8 client control" 200 "client-control-body".toUTF8 [] waitOut)
+              pure ()
+          match ← runUnpinnedIO execPush (TransportLeanin.Client.Client.close client) with
+          | none => pure ()
+          | some error => noteFailures failRef [s!"CT8 client refusals close: {reprStr error}"]
+      -- Pool identity with recording and inert clients.
+      let recOut ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfgIdRec controls)
+      let inertOut ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfgIdInert controls)
+      match recOut, inertOut with
+      | .ok clientRec, .ok clientInert => do
+          match ← TransportLeanin.Client.Client.openStream clientRec reqIdA .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 pool identity rec open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitRec ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← LeanIn.Task.Async.ofIO (idResponsesRef.modify fun arr => arr.push
+                ("rec", exceptOk? waitRec))
+          match ← TransportLeanin.Client.Client.openStream clientInert reqIdB .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 pool identity inert open failed: {describeStreamFailure failure}"]
+          | .ok handle => do
+              let waitInert ← TransportLeanin.Client.StreamHandle.await handle
+              let _ ← LeanIn.Task.Async.ofIO (idResponsesRef.modify fun arr => arr.push
+                ("inert", exceptOk? waitInert))
+          match ← runUnpinnedIO execPush (TransportLeanin.Client.Client.close clientRec) with
+          | none => pure ()
+          | some error => noteFailures failRef [s!"CT8 pool identity rec close: {reprStr error}"]
+          match ← runUnpinnedIO execPush (TransportLeanin.Client.Client.close clientInert) with
+          | none => pure ()
+          | some error => noteFailures failRef [s!"CT8 pool identity inert close: {reprStr error}"]
+      | _, _ => noteFailures failRef ["CT8 pool identity clients could not be created"]
+      let _ ← runUnpinnedIO execPush (TransportLeanin.Client.OriginPool.close poolId)
+      pure ()
+    try
+      let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    catch error => do
+      finishCarriers eForeignCarriers
+      throw error
+    finishCarriers eForeignCarriers
+    let failures ← failRef.atomically do pure (← get)
+    let snapPool ← snapshotLog logPool
+    let snapS ← snapshotLog logS
+    let snapOC ← snapshotLog logOC
+    let snapOH ← snapshotLog logOH
+    let snapOCan ← snapshotLog logOCan
+    let snapODead ← snapshotLog logODead
+    let snapRef ← snapshotLog logRef
+    let snapF ← snapshotLog logF
+    let snapId ← snapshotLog logId
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    -- Pooled H1 stream span assertions.
+    if snapPool.starts.size != 2 then
+      all := all ++ [s!"CT8 H1 pool: expected 2 starts, got {snapPool.starts.size}"]
+    else
+      for start in snapPool.starts.toList do
+        if start.method != .get || start.protocol != some Http.Protocol.Selected.http1
+            || (start.url != reqPA.url && start.url != reqPB.url) then
+          all := all ++ [s!"CT8 H1 pool: start not bound to pooled URL {reprStr (start.method.toString, start.url.render)}"]
+      if !(snapPool.starts.toList.any (fun s => s.url == reqPA.url))
+          || !(snapPool.starts.toList.any (fun s => s.url == reqPB.url)) then
+        all := all ++ ["CT8 H1 pool: starts did not include both pooled URLs"]
+    let hopsBoundPool := snapPool.hops.toList.length == 2
+      && snapPool.hops.toList.all (fun hop =>
+          hop.ctx.hop == 0 && hop.method == .get
+            && (hop.url == reqPA.url || hop.url == reqPB.url))
+      && snapPool.hops.toList.any (fun h => h.url == reqPA.url)
+      && snapPool.hops.toList.any (fun h => h.url == reqPB.url)
+    if !hopsBoundPool then
+      all := all ++ ["CT8 H1 pool: hop records not bound to both pooled URLs"]
+    let prepsBoundPool := snapPool.attemptPreps.toList.length == 2
+      && snapPool.attemptPreps.toList.all (fun prep =>
+          prep.ctx.hop == 0 && prep.ctx.attempt == 1 && prep.method == .get
+            && (prep.url == reqPA.url || prep.url == reqPB.url))
+      && snapPool.attemptPreps.toList.any (fun p => p.url == reqPA.url)
+      && snapPool.attemptPreps.toList.any (fun p => p.url == reqPB.url)
+    if !prepsBoundPool then
+      all := all ++ ["CT8 H1 pool: attempt-prep records not bound to both pooled URLs"]
+    if snapPool.payloads.toList.length != 2
+        || !snapPool.payloads.toList.all (fun p =>
+            p.hop == 0 && p.attempt == 1 && p.direction == .response && p.bytes == 2) then
+      all := all ++
+        [s!"CT8 H1 pool: payloads mismatch {reprStr (snapPool.payloads.toList.map describePayload)}"]
+    let attemptsPoolBound :=
+      snapPool.attempts.toList.length == 2
+        && snapPool.attempts.toList.all (fun a =>
+            a.hop == 0 && a.attempt == 1 && a.bytes.requestBytes == 0
+              && a.bytes.responseBytes == 2
+              && (a.outcome == .response { code := 200 }
+                  || a.outcome == .response { code := 201 }))
+        && snapPool.attempts.toList.any (fun a => a.outcome == .response { code := 200 })
+        && snapPool.attempts.toList.any (fun a => a.outcome == .response { code := 201 })
+    if !attemptsPoolBound then
+      all := all ++
+        [s!"CT8 H1 pool: attempt records mismatch {reprStr (snapPool.attempts.toList.map describeAttemptObservation)}"]
+    for (label, url, status) in
+        [("CT8 H1 pool a", reqPA.url, 200), ("CT8 H1 pool b", reqPB.url, 201)] do
+      let matched := snapPool.completes.toList.filter (fun c => c.url == url)
+      match matched with
+      | [complete] =>
+          all := all ++ expectLifecycleResponse label complete .get url status 0 0 0 2
+      | _ => all := all ++ [s!"{label}: expected one lifecycle, got {matched.length}"]
+    if !snapPool.retries.isEmpty || !snapPool.redirects.isEmpty then
+      all := all ++ ["CT8 H1 pool: unexpected retry or redirect observations"]
+    let poolReqs := reqs.toList.filter fun req =>
+      req.path == "/pool-stream/a" || req.path == "/pool-stream/b"
+    match poolReqs with
+    | [ra, rb] =>
+        if ra.connId != rb.connId then
+          all := all ++ ["CT8 H1 pool: pooled streams used different connections"]
+        if peerHeader? ra "x-hop" != some "0" || peerHeader? ra "x-attempt" != some "1"
+            || peerHeader? rb "x-hop" != some "0" || peerHeader? rb "x-attempt" != some "1" then
+          all := all ++ ["CT8 H1 pool: injected headers missing on pooled request"]
+    | other => all := all ++ [s!"CT8 H1 pool: expected two pooled peer requests, got {other.length}"]
+    -- openStreamOn assertions.
+    if snapS.starts.size != 1 || snapS.completes.size != 1
+        || snapS.hops.size != 1 || snapS.attemptPreps.size != 1
+        || snapS.attempts.size != 1 then
+      all := all ++
+        [s!"CT8 standalone openStreamOn: expected one span, got starts {snapS.starts.size} hops {snapS.hops.size} preps {snapS.attemptPreps.size} attempts {snapS.attempts.size} completes {snapS.completes.size}"]
+    else do
+      all := all ++ expectStreamAddress "CT8 standalone openStreamOn" snapS.starts[0]! .get reqOS.url .http1
+      if !hopRecordMatches snapS.hops[0]! 0 .get reqOS.url [] then
+        all := all ++ ["CT8 standalone openStreamOn: hop 0 record mismatch"]
+      if !attemptPrepMatches snapS.attemptPreps[0]! 0 1 .get reqOS.url [("x-hop", "0")] then
+        all := all ++ ["CT8 standalone openStreamOn: attemptPrep (0,1) record mismatch"]
+      let expectedAttemptS : Array Http.Telemetry.AttemptObservation := #[
+        { hop := 0, attempt := 1, outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := "standalone-on".toUTF8.size } }]
+      if snapS.attempts != expectedAttemptS then
+        all := all ++
+          [s!"CT8 standalone openStreamOn: attempts mismatch {reprStr (snapS.attempts.toList.map describeAttemptObservation)}"]
+      all := all ++
+        expectLifecycleResponse "CT8 standalone openStreamOn" snapS.completes[0]! .get
+          reqOS.url 200 0 0 0 "standalone-on".toUTF8.size
+    if snapOC.starts.size != 1 || snapOC.completes.size != 1
+        || snapOC.hops.size != 1 || snapOC.attemptPreps.size != 1
+        || snapOC.attempts.size != 1 then
+      all := all ++
+        [s!"CT8 client openStreamOn: expected one span, got starts {snapOC.starts.size} hops {snapOC.hops.size} preps {snapOC.attemptPreps.size} attempts {snapOC.attempts.size} completes {snapOC.completes.size}"]
+    else do
+      all := all ++ expectStreamAddress "CT8 client openStreamOn" snapOC.starts[0]! .get reqOC.url .http1
+      if !hopRecordMatches snapOC.hops[0]! 0 .get reqOC.url [] then
+        all := all ++ ["CT8 client openStreamOn: hop 0 record mismatch"]
+      if !attemptPrepMatches snapOC.attemptPreps[0]! 0 1 .get reqOC.url [("x-hop", "0")] then
+        all := all ++ ["CT8 client openStreamOn: attemptPrep (0,1) record mismatch"]
+      let expectedAttemptOC : Array Http.Telemetry.AttemptObservation := #[
+        { hop := 0, attempt := 1, outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := "client-on".toUTF8.size } }]
+      if snapOC.attempts != expectedAttemptOC then
+        all := all ++
+          [s!"CT8 client openStreamOn: attempts mismatch {reprStr (snapOC.attempts.toList.map describeAttemptObservation)}"]
+      all := all ++
+        expectLifecycleResponse "CT8 client openStreamOn" snapOC.completes[0]! .get
+          reqOC.url 200 0 0 0 "client-on".toUTF8.size
+    match reqs.toList.find? (fun req => req.path == "/on-standalone") with
+    | none => all := all ++ ["CT8 standalone openStreamOn: peer recorded no /on-standalone request"]
+    | some req =>
+        if req.method != "GET" || peerHeader? req "x-hop" != some "0"
+            || peerHeader? req "x-attempt" != some "1"
+            || peerHeader? req "x-trace" != some "1" then
+          all := all ++
+            [s!"CT8 standalone openStreamOn: peer request method {req.method} headers x-hop {reprStr (peerHeader? req "x-hop")} x-attempt {reprStr (peerHeader? req "x-attempt")} x-trace {reprStr (peerHeader? req "x-trace")}"]
+    match reqs.toList.find? (fun req => req.path == "/on-client") with
+    | none => all := all ++ ["CT8 client openStreamOn: peer recorded no /on-client request"]
+    | some req =>
+        if req.method != "GET" || peerHeader? req "x-hop" != some "0"
+            || peerHeader? req "x-attempt" != some "1"
+            || peerHeader? req "x-trace" != some "1" then
+          all := all ++
+            [s!"CT8 client openStreamOn: peer request method {req.method} headers x-hop {reprStr (peerHeader? req "x-hop")} x-attempt {reprStr (peerHeader? req "x-attempt")} x-trace {reprStr (peerHeader? req "x-trace")}"]
+    -- Handle *On assertions.
+    if snapOH.starts.size != 1 ||
+        !(expectStreamAddress "CT8 handle" snapOH.starts[0]! .post reqOH.url .http1).isEmpty then
+      all := all ++ ["CT8 handle: start mismatch"]
+    let expectedPayloadsOH : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .request, bytes := 3 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 },
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapOH.payloads != expectedPayloadsOH then
+      all := all ++
+        [s!"CT8 handle: payloads mismatch {reprStr (snapOH.payloads.toList.map describePayload)}"]
+    let expectedAttemptsOH : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 3, responseBytes := 4 } }]
+    if snapOH.attempts != expectedAttemptsOH then
+      all := all ++ ["CT8 handle: attempts mismatch"]
+    if snapOH.completes.size != 1 ||
+        !(expectLifecycleResponse "CT8 handle" snapOH.completes[0]! .post reqOH.url
+          200 0 0 3 4).isEmpty then
+      all := all ++
+        [s!"CT8 handle: lifecycle mismatch {reprStr (snapOH.completes.toList.map describeLifecycle)}"]
+    if snapOCan.completes.size != 1 ||
+        !(expectLifecycleFailure "CT8 cancelOn" snapOCan.completes[0]! .get reqOCan.url
+          .cancelled 0 0 0 0).isEmpty then
+      all := all ++
+        [s!"CT8 cancelOn: lifecycle mismatch {reprStr (snapOCan.completes.toList.map describeLifecycle)}"]
+    if !snapOCan.attempts.isEmpty then
+      all := all ++ ["CT8 cancelOn: expected no attempt observation"]
+    if snapODead.completes.size != 1 ||
+        !(expectLifecycleFailure "CT8 deadlineOn" snapODead.completes[0]! .get reqODead.url
+          .deadline 0 0 0 0).isEmpty then
+      all := all ++
+        [s!"CT8 deadlineOn: lifecycle mismatch {reprStr (snapODead.completes.toList.map describeLifecycle)}"]
+    if !snapODead.attempts.isEmpty then
+      all := all ++ ["CT8 deadlineOn: expected no attempt observation"]
+    -- Pre-start refusal/control assertions.
+    if snapRef.starts.size != 1 || snapRef.completes.size != 1 then
+      all := all ++ ["CT8 refusals: valid control did not record one span"]
+    if snapF.starts.size != 1 || snapF.completes.size != 1 then
+      all := all ++ ["CT8 client refusals: valid control did not record one span"]
+    -- Pool identity assertions.
+    if snapId.starts.size != 1 || snapId.completes.size != 1 ||
+        !(expectStreamAddress "CT8 pool identity" snapId.starts[0]! .get reqIdA.url .http1).isEmpty then
+      all := all ++ ["CT8 pool identity: recording client span mismatch"]
+    else do
+      all := all ++
+        expectLifecycleResponse "CT8 pool identity" snapId.completes[0]! .get
+          reqIdA.url 200 0 0 0 2
+    let expectedAttemptsId : Array Http.Telemetry.AttemptObservation := #[
+      { hop := 0, attempt := 1, outcome := .response { code := 200 },
+        bytes := { requestBytes := 0, responseBytes := 2 } }]
+    if snapId.attempts != expectedAttemptsId then
+      all := all ++
+        [s!"CT8 pool identity: attempts mismatch {reprStr (snapId.attempts.toList.map describeAttemptObservation)}"]
+    let expectedPayloadsId : Array Http.Telemetry.PayloadObservation := #[
+      { hop := 0, attempt := 1, direction := .response, bytes := 2 }]
+    if snapId.payloads != expectedPayloadsId then
+      all := all ++
+        [s!"CT8 pool identity: payloads mismatch {reprStr (snapId.payloads.toList.map describePayload)}"]
+    let idResponses ← idResponsesRef.get
+    let recResp? := match idResponses.toList.find? (fun p => p.1 == "rec") with
+      | some (_, response?) => response?
+      | none => none
+    let inertResp? := match idResponses.toList.find? (fun p => p.1 == "inert") with
+      | some (_, response?) => response?
+      | none => none
+    match recResp?, inertResp? with
+    | some r, some i =>
+        if !responseEqual r i then
+          all := all ++
+            [s!"CT8 pool identity: recording response {describeResponse r} differs from inert {describeResponse i}"]
+    | _, _ => all := all ++ ["CT8 pool identity: missing recording or inert response"]
+    let idReqs := reqs.toList.filter fun req =>
+      req.path == "/pool-identity/a" || req.path == "/pool-identity/b"
+    match idReqs with
+    | [ra, rb] =>
+        if ra.connId != rb.connId then
+          all := all ++ ["CT8 pool identity: recording and inert clients did not share a connection"]
+        if peerHeader? ra "x-hop" != some "0" || peerHeader? ra "x-attempt" != some "1" then
+          all := all ++ ["CT8 pool identity: recording request missing injected headers"]
+        if peerHeader? rb "x-hop" != none || peerHeader? rb "x-attempt" != none
+            || peerHeader? rb "x-trace" != none then
+          all := all ++ ["CT8 pool identity: inert request carried telemetry headers"]
+    | other => all := all ++ [s!"CT8 pool identity: expected two peer requests, got {other.length}"]
+    pure all
+  let handlerH2 : H2Handler := fun req => do
+    match req.path with
+    | "/h2-pool-stream/a" =>
+        pure { status := "200", headers := #[("x-peer", "ha")], body := "HA".toUTF8 }
+    | "/h2-pool-stream/b" =>
+        pure { status := "201", headers := #[("x-peer", "hb")], body := "HB".toUTF8 }
+    | _ => pure { status := "200", body := "ok".toUTF8 }
+  let f2 ← withH2PeerFailures clientPush handlerH2 "CT8-H2" fun peer => do
+    let port := peer.port
+    let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let controls ← freshControlsIO e
+    let execPush := LeanIn.Runtime.sharedPush e
+    let failRef ← Std.Mutex.new ([] : List String)
+    let poolH2 ← TransportLeanin.Client.OriginPool.new e controls
+    let logH2 ← Std.Mutex.new ({} : TelemetryLog)
+    let obsH2 := recordingObserver logH2 true
+    let cfgH2 := makeClientConfig .http2 (telemetry := obsH2) (pool := some poolH2)
+      (maxConnections := 1) (pendingLimit := 64)
+    let reqHA ← makeRequestIO .get port "/h2-pool-stream/a" []
+    let reqHB ← makeRequestIO .get port "/h2-pool-stream/b" []
+    let driver : LeanIn.Task.Async Unit := do
+      match ← LeanIn.Task.Async.ofIO (TransportLeanin.Client.Client.new e cfgH2 controls) with
+      | .error error => noteFailures failRef [s!"CT8 H2 pool client new: {reprStr error}"]
+      | .ok client => do
+          match ← TransportLeanin.Client.Client.openStream client reqHA .awaitOnly with
+          | .error failure =>
+              noteFailures failRef [s!"CT8 H2 pool a open failed: {describeStreamFailure failure}"]
+          | .ok handleA => do
+              match ← TransportLeanin.Client.Client.openStream client reqHB .awaitOnly with
+              | .error failure =>
+                  noteFailures failRef [s!"CT8 H2 pool b open failed: {describeStreamFailure failure}"]
+              | .ok handleB => do
+                  let waitA ← TransportLeanin.Client.StreamHandle.await handleA
+                  let _ ← noteFailures failRef
+                    (expectStreamResponse "CT8 H2 pool a" 200 "HA".toUTF8 [] waitA)
+                  let waitB ← TransportLeanin.Client.StreamHandle.await handleB
+                  let _ ← noteFailures failRef
+                    (expectStreamResponse "CT8 H2 pool b" 201 "HB".toUTF8 [] waitB)
+          match ← runUnpinnedIO execPush (TransportLeanin.Client.Client.close client) with
+          | none => pure ()
+          | some error => noteFailures failRef [s!"CT8 H2 pool close: {reprStr error}"]
+      let _ ← runUnpinnedIO execPush (TransportLeanin.Client.OriginPool.close poolH2)
+      pure ()
+    let _ ← LeanIn.Runtime.runCarriers e 1 driver
+    let failures ← failRef.atomically do pure (← get)
+    let snapH2 ← snapshotLog logH2
+    let reqs ← peer.requestsSnapshot
+    let mut all := failures
+    if snapH2.starts.size != 2 then
+      all := all ++ [s!"CT8 H2 pool: expected 2 starts, got {snapH2.starts.size}"]
+    else
+      for start in snapH2.starts.toList do
+        if start.method != .get || start.protocol != some Http.Protocol.Selected.http2
+            || (start.url != reqHA.url && start.url != reqHB.url) then
+          all := all ++ ["CT8 H2 pool: start not bound to pooled URL"]
+      if !(snapH2.starts.toList.any (fun s => s.url == reqHA.url))
+          || !(snapH2.starts.toList.any (fun s => s.url == reqHB.url)) then
+        all := all ++ ["CT8 H2 pool: starts did not include both pooled URLs"]
+    let hopsBoundH2 := snapH2.hops.toList.length == 2
+      && snapH2.hops.toList.all (fun hop =>
+          hop.ctx.hop == 0 && hop.method == .get
+            && (hop.url == reqHA.url || hop.url == reqHB.url))
+      && snapH2.hops.toList.any (fun h => h.url == reqHA.url)
+      && snapH2.hops.toList.any (fun h => h.url == reqHB.url)
+    if !hopsBoundH2 then
+      all := all ++ ["CT8 H2 pool: hop records not bound to both pooled URLs"]
+    let prepsBoundH2 := snapH2.attemptPreps.toList.length == 2
+      && snapH2.attemptPreps.toList.all (fun prep =>
+          prep.ctx.hop == 0 && prep.ctx.attempt == 1 && prep.method == .get
+            && (prep.url == reqHA.url || prep.url == reqHB.url))
+      && snapH2.attemptPreps.toList.any (fun p => p.url == reqHA.url)
+      && snapH2.attemptPreps.toList.any (fun p => p.url == reqHB.url)
+    if !prepsBoundH2 then
+      all := all ++ ["CT8 H2 pool: attempt-prep records not bound to both pooled URLs"]
+    if snapH2.payloads.toList.length != 2
+        || !snapH2.payloads.toList.all (fun p =>
+            p.hop == 0 && p.attempt == 1 && p.direction == .response && p.bytes == 2) then
+      all := all ++ ["CT8 H2 pool: payloads mismatch"]
+    let attemptsH2Bound :=
+      snapH2.attempts.toList.length == 2
+        && snapH2.attempts.toList.all (fun a =>
+            a.hop == 0 && a.attempt == 1 && a.bytes.requestBytes == 0
+              && a.bytes.responseBytes == 2
+              && (a.outcome == .response { code := 200 }
+                  || a.outcome == .response { code := 201 }))
+        && snapH2.attempts.toList.any (fun a => a.outcome == .response { code := 200 })
+        && snapH2.attempts.toList.any (fun a => a.outcome == .response { code := 201 })
+    if !attemptsH2Bound then
+      all := all ++
+        [s!"CT8 H2 pool: attempt records mismatch {reprStr (snapH2.attempts.toList.map describeAttemptObservation)}"]
+    for (label, url, status) in
+        [("CT8 H2 pool a", reqHA.url, 200), ("CT8 H2 pool b", reqHB.url, 201)] do
+      let matched := snapH2.completes.toList.filter (fun c => c.url == url)
+      match matched with
+      | [complete] =>
+          all := all ++ expectLifecycleResponse label complete .get url status 0 0 0 2
+      | _ => all := all ++ [s!"{label}: expected one lifecycle, got {matched.length}"]
+    if !snapH2.retries.isEmpty || !snapH2.redirects.isEmpty then
+      all := all ++ ["CT8 H2 pool: unexpected retry or redirect observations"]
+    let h2Reqs := reqs.toList.filter fun req =>
+      req.path == "/h2-pool-stream/a" || req.path == "/h2-pool-stream/b"
+    match h2Reqs with
+    | [ra, rb] =>
+        if ra.connId != rb.connId then
+          all := all ++ ["CT8 H2 pool: pooled streams used different connections"]
+        if h2HeaderValue? ra "x-hop" != some "0" || h2HeaderValue? ra "x-attempt" != some "1"
+            || h2HeaderValue? rb "x-hop" != some "0" || h2HeaderValue? rb "x-attempt" != some "1" then
+          all := all ++ ["CT8 H2 pool: injected headers missing on pooled request"]
+    | other => all := all ++ [s!"CT8 H2 pool: expected two pooled peer requests, got {other.length}"]
+    pure all
+  finishRow "CT8" (f1 ++ f2)
+
 /-! ## Entry point -/
 
 def run : IO UInt32 := do
@@ -2968,6 +4978,10 @@ def run : IO UInt32 := do
   ok := (← runCT2) && ok
   ok := (← runCT3) && ok
   ok := (← runCT4) && ok
+  ok := (← runCT5) && ok
+  ok := (← runCT6) && ok
+  ok := (← runCT7) && ok
+  ok := (← runCT8) && ok
   pure (if ok then 0 else 1)
 
 end ClientTelemetryContract
