@@ -67,6 +67,29 @@ constructed directly, so
   An exception a hook raises propagates from `Session.run` unchanged, so a hook is expected not
   to fail.
 
+  A caller that needs structured observations supplies `Config.telemetry`, an
+  `Http.Telemetry.Observer`. Its `onClientStart` runs once per logical client request after the
+  route's validation, budget, capability and base-preparation checks and before the first
+  `prepareHop`, carrying the caller's method, destination URL and `protocol := none`; no other
+  callback runs before it. Its `prepareHop` hook runs once per hop on the hop's base request
+  before per-attempt signing, and `prepareAttempt` runs once per transport attempt after signing;
+  each returns fields merged over the request with same-name injection overriding existing
+  fields, and an empty array leaves the request unchanged. Payload-byte increments are reported
+  by `onPayload` with their hop, attempt and direction: a whole-body request increment when an
+  attempt is about to send, one request increment per nonempty piece pulled from a source-backed
+  body, a whole-response increment after the transport returns a response, and response
+  increments for incremental stream payload delivered by `next?` (with any unread retained-body
+  remainder reported at `await`). Zero-byte increments are not reported. An attempt observation
+  reports the attempt's outcome and its accumulated request and response bytes, the retry,
+  redirect and terminal client-lifecycle observations follow the corresponding `Config.trace`
+  events, `onRetry` precedes a replay's sleep, and `onRedirect` follows the redirect trace event.
+  The terminal lifecycle sums the reported increments across attempts with the retry and
+  followed-redirect counts, and its outcome distinguishes a completed response from cancel,
+  deadline and typed failures (including a stream handle's cancel or deadline signal set at its
+  terminal `await`). A hook exception propagates from the route entry point unchanged, exactly as
+  a `Config.trace` exception does. The default observer is inert: it injects no field, performs
+  no work and reports nothing, so every existing session behavior is unchanged.
+
   ## Whole-response body bound
 
   `Session.run` and `runIO` are the legacy whole-response entry points and remain unbounded: a
@@ -89,6 +112,7 @@ constructed directly, so
   carrier; the bridge does not remove that, as `Session.runIO` documents.
 -/
 import Http.Session.Transport
+import Http.Telemetry
 import Http.Client.Profile
 import Http.Client.Signer
 import Http.Policy.Redirect
@@ -247,6 +271,9 @@ structure Config (Error : Type) where
   /-- Injected timestamp source for `SignerContext.timestampMs`; read once per signing call and
   never called when no signer is configured. The session reads no clock itself. -/
   now : IO Nat := pure 0
+  /-- Observer-agnostic telemetry seam. The default is inert: no headers are injected, no
+  callback is invoked with an effect, and every existing session behavior is unchanged. -/
+  telemetry : Http.Telemetry.Observer := {}
 
 /-- A session over one transport seam. -/
 structure Session (Error : Type) where
@@ -591,6 +618,235 @@ private def checkBodyBound? (limit : Option Nat) (size : Nat) : Option StreamRef
   | none => none
   | some limit => if size > limit then some (.bodyTooLarge limit) else none
 
+/-- Merge headers returned by a preparation hook into `request`. An empty array leaves the request
+unchanged; otherwise the shared header policy merges the injected fields over the request's
+fields, with same-name injection taking precedence. -/
+private def mergePreparedHeaders (request : Request)
+    (injected : Array Header) : Request :=
+  if injected.isEmpty then request
+  else
+    { request with
+      headers := Http.Client.HeaderPolicy.merge request.headers injected }
+
+/-- Cumulative counters a route carries from its first attempt to its terminal lifecycle
+observation. -/
+private structure TelemetryTotals where
+  retries : Nat := 0
+  redirects : Nat := 0
+  requestBytes : Nat := 0
+  responseBytes : Nat := 0
+
+/-- Map one raw transport attempt outcome onto the seam's outcome vocabulary. -/
+private def outcomeOfAttempt {Error : Type} :
+    Except Error Response → Http.Telemetry.Outcome
+  | .ok response => .response response.status
+  | .error _ => .failure .transport
+
+/-- Map a session failure onto the seam's outcome vocabulary. -/
+private def outcomeOfFailure {Error : Type} :
+    Failure Error → Http.Telemetry.Outcome
+  | .transport _ => .failure .transport
+  | .unsupportedLocation _ => .failure .unsupportedLocation
+  | .invalidRetryBudget => .failure .invalidRetryBudget
+  | .signer _ => .failure .signer
+
+/-- Map a whole-response result onto the seam's outcome vocabulary. -/
+private def outcomeOfResult {Error : Type} :
+    Except (Failure Error) Response → Http.Telemetry.Outcome
+  | .ok response => .response response.status
+  | .error failure => outcomeOfFailure failure
+
+/-- Map a source-route failure onto the seam's outcome vocabulary. -/
+private def outcomeOfSourceSendFailure {Error : Type} :
+    SourceSendFailure Error → Http.Telemetry.Outcome
+  | .transport _ => .failure .transport
+  | .bodyStarted _ => .failure .transport
+  | .unsupportedLocation _ => .failure .unsupportedLocation
+  | .invalidRetryBudget => .failure .invalidRetryBudget
+  | .bufferedBody => .failure .unsupported
+  | .bodyConflict => .failure .unsupported
+  | .cannotSendSource => .failure .unsupported
+  | .signer _ => .failure .signer
+
+/-- Map a source-route result onto the seam's outcome vocabulary. -/
+private def outcomeOfSourceResult {Error : Type} :
+    Except (SourceSendFailure Error) Response → Http.Telemetry.Outcome
+  | .ok response => .response response.status
+  | .error failure => outcomeOfSourceSendFailure failure
+
+/-- Map a bounded failure onto the seam's outcome vocabulary. `cannotEnforceBodyBound` is a
+refusal rather than an adapter failure. -/
+private def outcomeOfBoundedFailure {Error : Type} :
+    BoundedFailure (Failure Error) → Http.Telemetry.Outcome
+  | .error failure => outcomeOfFailure failure
+  | .cannotEnforceBodyBound => .failure .refused
+
+/-- Map a bounded result onto the seam's outcome vocabulary. -/
+private def outcomeOfBoundedResult {Error : Type} :
+    Except (BoundedFailure (Failure Error)) Response → Http.Telemetry.Outcome
+  | .ok response => .response response.status
+  | .error failure => outcomeOfBoundedFailure failure
+
+/-- Map a stream failure onto the seam's outcome vocabulary. -/
+private def outcomeOfStreamFailure {Error : Type} :
+    StreamFailure Error → Http.Telemetry.Outcome
+  | .transport _ => .failure .transport
+  | .unsupported => .failure .unsupported
+  | .invalidRetryBudget => .failure .invalidRetryBudget
+  | .cancelled => .failure .cancelled
+  | .deadline => .failure .deadline
+  | .adapterFailure detail => .failure (.adapterFailure detail)
+
+/-- Map a unified stream policy failure onto the seam's outcome vocabulary. -/
+private def outcomeOfPolicyFailure {Error : Type} :
+    StreamPolicyFailure Error → Http.Telemetry.Outcome
+  | .stream failure => outcomeOfStreamFailure failure
+  | .deliveryFailed detail => .failure (.adapterFailure detail)
+  | .refusal refusal =>
+      match refusal with
+      | .wrongWorker => .failure .refused
+      | .unboundContext => .failure .refused
+      | .bodyTooLarge _ => .failure .bodyTooLarge
+      | .unsupportedLocation _ => .failure .unsupportedLocation
+      | .unsupportedKind _ => .failure .unsupported
+
+/-- Map a unified stream result onto the seam's outcome vocabulary. -/
+private def outcomeOfPolicyResult {Error : Type} :
+    Except (StreamPolicyFailure Error) Response → Http.Telemetry.Outcome
+  | .ok response => .response response.status
+  | .error failure => outcomeOfPolicyFailure failure
+
+/-- Whether a redirect decision followed a hop or declined it, and why. -/
+private def redirectKindOfDecision :
+    Http.Policy.Redirect.Decision → Http.Telemetry.RedirectKind
+  | .follow _ => .followed
+  | .notFollowed reason =>
+      match reason with
+      | .hopLimit _ => .hopLimit
+      | .notRedirect _ => .notFollowed
+      | .unsupportedRedirectStatus _ => .notFollowed
+
+/-- Run `prepareHop` for `hop` on the hop's base request and merge any returned fields. -/
+private def prepareHopRequest (session : Session Error) (hop : Nat)
+    (request : Request) : IO Request := do
+  let injected ← session.config.telemetry.prepareHop { hop := hop } request
+  pure (mergePreparedHeaders request injected)
+
+/-- Run `prepareAttempt` for one attempt on the signed request and merge any returned fields. -/
+private def prepareAttemptRequest (session : Session Error) (hop attempt : Nat)
+    (request : Request) : IO Request := do
+  let injected ←
+    session.config.telemetry.prepareAttempt { hop := hop, attempt := attempt } request
+  pure (mergePreparedHeaders request injected)
+
+/-- Record one positive payload-byte increment in the route totals and per-attempt bytes and
+report it to the observer. Zero-byte increments are ignored. -/
+private def emitPayload (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
+    (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes)
+    (hop attempt : Nat) (direction : Http.Telemetry.PayloadDirection)
+    (bytes : Nat) : IO Unit := do
+  if bytes == 0 then
+    pure ()
+  else do
+    totals.modify fun current =>
+      match direction with
+      | .request => { current with requestBytes := current.requestBytes + bytes }
+      | .response => { current with responseBytes := current.responseBytes + bytes }
+    attemptBytes.modify fun current =>
+      match direction with
+      | .request => { current with requestBytes := current.requestBytes + bytes }
+      | .response => { current with responseBytes := current.responseBytes + bytes }
+    session.config.telemetry.onPayload
+      { hop := hop, attempt := attempt, direction := direction, bytes := bytes }
+
+/-- Report a whole-body request's payload byte count for one attempt when the request carries no
+body source and the body is nonempty. A source-backed request reports its pulled pieces instead. -/
+private def emitWholeBodyRequestBytes (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
+    (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes)
+    (hop attempt : Nat) (request : Request) : IO Unit :=
+  match request.bodySource with
+  | none => emitPayload session totals attemptBytes hop attempt .request request.body.size
+  | some _ => pure ()
+
+/-- Report a whole response's payload byte count for one attempt when the attempt returned a
+response with a nonempty body. A failure emits no response increment. -/
+private def emitWholeResponseBytes (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
+    (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes)
+    (hop attempt : Nat) (response? : Option Response) : IO Unit :=
+  match response? with
+  | some response =>
+      emitPayload session totals attemptBytes hop attempt .response response.body.size
+  | none => pure ()
+
+/-- Wrap a request body source so each nonempty piece pulled records a request-byte increment for
+the current attempt. The wrapper preserves the source's declared length, piece order, errors and
+eager-byte attestation and opens a fresh observed cursor on every `openReader`. -/
+private def countingBodySource (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
+    (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes)
+    (hop attempt : Nat) (source : BodySource) : BodySource :=
+  { source with
+    openReader := do
+      let reader ← source.openReader
+      pure { next := do
+        let observation ← reader.next
+        match observation with
+        | .piece bytes =>
+            if !bytes.isEmpty then
+              emitPayload session totals attemptBytes hop attempt .request bytes.size
+            pure (.piece bytes)
+        | .end => pure .end
+        | .error detail => pure (.error detail) } }
+
+/-- The request with its body source wrapped for per-piece request-byte observation, when it has
+one. -/
+private def countRequestBody (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
+    (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes)
+    (hop attempt : Nat) (request : Request) : Request :=
+  match request.bodySource with
+  | some source =>
+      { request with
+        bodySource := some
+          (countingBodySource session totals attemptBytes hop attempt source) }
+  | none => request
+
+/-- Record one attempt observation using the attempt's accumulated payload bytes. -/
+private def emitAttempt (session : Session Error)
+    (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes)
+    (hop attempt : Nat) (outcome : Http.Telemetry.Outcome) : IO Unit := do
+  let bytes ← attemptBytes.get
+  session.config.telemetry.onAttempt
+    { hop := hop, attempt := attempt, outcome := outcome, bytes := bytes }
+
+/-- Record one retry decision and accumulate it in the lifecycle total. -/
+private def emitRetry (session : Session Error)
+    (totals : IO.Ref TelemetryTotals) (hop attempt delayMs : Nat)
+    (outcome : Http.Telemetry.Outcome) : IO Unit := do
+  totals.modify fun current => { current with retries := current.retries + 1 }
+  session.config.telemetry.onRetry
+    { hop := hop, attempt := attempt, delayMs := delayMs, outcome := outcome }
+
+/-- Record one redirect decision for the response at `hop`. -/
+private def emitRedirect (session : Session Error) (hop : Nat) (status : Status)
+    (kind : Http.Telemetry.RedirectKind) : IO Unit :=
+  session.config.telemetry.onRedirect { hop := hop, status := status, kind := kind }
+
+/-- Report one terminal client lifecycle for the caller's request over the accumulated totals. -/
+private def emitClientComplete (session : Session Error) (request : Request)
+    (outcome : Http.Telemetry.Outcome) (totals : TelemetryTotals) : IO Unit :=
+  session.config.telemetry.onClientComplete
+    { method := request.method
+      url := request.url
+      outcome := outcome
+      retries := totals.retries
+      redirects := totals.redirects
+      bytes := { requestBytes := totals.requestBytes
+                 responseBytes := totals.responseBytes } }
+
 /-- Send `request` and replay it while the retry policy allows. `attempt` is the one-based number
 of the attempt whose `outcome` this step judges; `fuel` bounds the replays structurally, starting
 at the policy's attempt budget. Each transport request begins at attempt 1, so a redirect hop
@@ -606,7 +862,8 @@ Only the last outcome is returned, so a typed transport error reaches the caller
 
 A policy whose `maxAttempts` is zero forbids even the first attempt, so this boundary reports
 `Failure.invalidRetryBudget` before sending, tracing, classifying, or replaying anything. -/
-private def sendWithRetry (session : Session Error) (hop : Nat) (base : Request) :
+private def sendWithRetry (session : Session Error)
+    (totals : IO.Ref TelemetryTotals) (hop : Nat) (base : Request) :
     IO (Except (Failure Error) (Response × Request)) := do
   if session.config.policy.maxAttempts == 0 then
     pure (.error (.invalidRetryBudget))
@@ -615,7 +872,8 @@ private def sendWithRetry (session : Session Error) (hop : Nat) (base : Request)
     let idempotent := Http.Policy.Retry.isIdempotent base.method
     match ← signAttempt session hop 1 base with
     | .error signerFailure => pure (.error (.signer signerFailure))
-    | .ok signedFirst => do
+    | .ok signedBase => do
+        let signedFirst ← prepareAttemptRequest session hop 1 signedBase
         let rec go (attempt fuel : Nat) (signed : Request)
             (outcome : Except Error Response) :
             IO (Except (Failure Error) (Response × Request)) :=
@@ -639,15 +897,34 @@ private def sendWithRetry (session : Session Error) (hop : Nat) (base : Request)
                   | .error error => pure (.error (.transport error))
                   | .ok response => pure (.ok (response, signed))
               | some delayMs => do
+                  emitRetry session totals hop attempt delayMs (outcomeOfAttempt outcome)
                   session.config.sleep delayMs
                   match ← signAttempt session hop (attempt + 1) base with
                   | .error signerFailure => pure (.error (.signer signerFailure))
-                  | .ok nextSigned => do
+                  | .ok nextSignedBase => do
+                      let nextSigned ← prepareAttemptRequest session hop (attempt + 1)
+                        nextSignedBase
+                      let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
+                      emitWholeBodyRequestBytes session totals attemptBytes hop (attempt + 1)
+                        nextSigned
                       let next ← session.transport.send nextSigned
                       session.config.trace (.attempt nextSigned (attempt + 1) next)
+                      emitWholeResponseBytes session totals attemptBytes hop (attempt + 1)
+                        (match next with
+                         | .ok response => some response
+                         | .error _ => none)
+                      emitAttempt session attemptBytes hop (attempt + 1)
+                        (outcomeOfAttempt next)
                       go (attempt + 1) fuel nextSigned next
+        let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
+        emitWholeBodyRequestBytes session totals attemptBytes hop 1 signedFirst
         let first ← session.transport.send signedFirst
         session.config.trace (.attempt signedFirst 1 first)
+        emitWholeResponseBytes session totals attemptBytes hop 1
+          (match first with
+           | .ok response => some response
+           | .error _ => none)
+        emitAttempt session attemptBytes hop 1 (outcomeOfAttempt first)
         go 1 policy.maxAttempts signedFirst first
 
 /-- Drive the exchange after the first response. `remaining` starts at the configured redirect
@@ -661,7 +938,8 @@ decision is reported before the next hop is sent or the terminal response is ret
 cap ends the exchange without a further request; an unrepresentable value is reported as
 `unsupported` before the typed failure. Retrying belongs to `sendWithRetry`, so every hop, the
 first included, is sent with a fresh attempt budget. -/
-private def follow (session : Session Error) (signed base : Request)
+private def follow (session : Session Error)
+    (totals : IO.Ref TelemetryTotals) (signed base : Request)
     (hops remaining : Nat) (response : Response) :
     IO (Except (Failure Error) Response) := do
   match resolveRedirectStep session base response hops with
@@ -669,20 +947,25 @@ private def follow (session : Session Error) (signed base : Request)
   | .noLocation => pure (.ok response)
   | .unsupported reference => do
       session.config.trace (.redirect signed response reference .unsupported)
+      emitRedirect session hops response.status .unsupportedLocation
       pure (.error (.unsupportedLocation reference))
   | .decided reference destination decision => do
       session.config.trace
         (.redirect signed response reference (.resolved destination decision))
+      emitRedirect session hops response.status (redirectKindOfDecision decision)
       match decision with
       | .notFollowed _ => pure (.ok response)
       | .follow next =>
         match remaining with
         | 0 => pure (.ok response)
         | remaining + 1 => do
-            match ← sendWithRetry session next.followed next.request with
+            let hopBase ← prepareHopRequest session next.followed next.request
+            totals.modify fun current =>
+              { current with redirects := current.redirects + 1 }
+            match ← sendWithRetry session totals next.followed hopBase with
             | .error failure => pure (.error failure)
             | .ok (nextResponse, nextSigned) =>
-                follow session nextSigned next.request next.followed remaining nextResponse
+                follow session totals nextSigned hopBase next.followed remaining nextResponse
 
 /-- Send the source route's requests and replay them while the retry policy allows. `send`
 reports, per attempt, whether the transport wrote any body byte. Before a byte is written the
@@ -692,6 +975,7 @@ returned without consulting the retry policy, and a transport failure is wrapped
 `.bodyStarted` so it cannot be replayed. A zero attempt budget reports `.invalidRetryBudget`
 before any send. -/
 private def sendSourceWithRetry (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
     (send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)))
     (hop : Nat) (base : Request) :
     IO (Except (SourceSendFailure Error) (Response × BodyProgress × Request)) := do
@@ -707,7 +991,8 @@ private def sendSourceWithRetry (session : Session Error)
       | .ok response => .ok (response, .notStarted, signed)
     match ← signAttempt session hop 1 base with
     | .error signerFailure => pure (.error (.signer signerFailure))
-    | .ok signedFirst => do
+    | .ok signedBase => do
+        let signedFirst ← prepareAttemptRequest session hop 1 signedBase
         let rec go (attempt fuel : Nat) (signed : Request) (result : SourceSendResult Error) :
             IO (Except (SourceSendFailure Error) (Response × BodyProgress × Request)) :=
           match result.progress with
@@ -730,20 +1015,44 @@ private def sendSourceWithRetry (session : Session Error)
                   match ← replayDelay? session idempotent failed with
                   | none => pure (notStarted result.outcome signed)
                   | some delayMs => do
+                      emitRetry session totals hop attempt delayMs
+                        (outcomeOfAttempt result.outcome)
                       session.config.sleep delayMs
                       match ← signAttempt session hop (attempt + 1) base with
                       | .error signerFailure => pure (.error (.signer signerFailure))
-                      | .ok nextSigned => do
-                          match ← send nextSigned with
+                      | .ok nextSignedBase => do
+                          let nextSigned ← prepareAttemptRequest session hop (attempt + 1)
+                            nextSignedBase
+                          let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
+                          let sendRequest := countRequestBody session totals attemptBytes hop
+                            (attempt + 1) nextSigned
+                          emitWholeBodyRequestBytes session totals attemptBytes hop (attempt + 1)
+                            nextSigned
+                          match ← send sendRequest with
                           | .error failure => pure (.error failure)
                           | .ok next => do
                               session.config.trace
                                 (.attempt nextSigned (attempt + 1) next.outcome)
+                              emitWholeResponseBytes session totals attemptBytes hop
+                                (attempt + 1)
+                                (match next.outcome with
+                                 | .ok response => some response
+                                 | .error _ => none)
+                              emitAttempt session attemptBytes hop (attempt + 1)
+                                (outcomeOfAttempt next.outcome)
                               go (attempt + 1) fuel nextSigned next
-        match ← send signedFirst with
+        let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
+        let sendRequest := countRequestBody session totals attemptBytes hop 1 signedFirst
+        emitWholeBodyRequestBytes session totals attemptBytes hop 1 signedFirst
+        match ← send sendRequest with
         | .error failure => pure (.error failure)
         | .ok first => do
             session.config.trace (.attempt signedFirst 1 first.outcome)
+            emitWholeResponseBytes session totals attemptBytes hop 1
+              (match first.outcome with
+               | .ok response => some response
+               | .error _ => none)
+            emitAttempt session attemptBytes hop 1 (outcomeOfAttempt first.outcome)
             go 1 policy.maxAttempts signedFirst first
 
 /-- Drive the exchange after the first source-backed response. Redirect resolution, tracing,
@@ -753,6 +1062,7 @@ would carry the body source again, the redirect is not followed. Its event repor
 `.blocked` result and the redirect response is returned. A policy redirect that drops the body
 carries no source, so it is followed normally; the dropped source is never reopened. -/
 private def followSource (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
     (send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)))
     (signed base : Request) (hops remaining : Nat) (progress : BodyProgress)
     (response : Response) : IO (Except (SourceSendFailure Error) Response) := do
@@ -761,6 +1071,7 @@ private def followSource (session : Session Error)
   | .noLocation => pure (.ok response)
   | .unsupported reference => do
       session.config.trace (.redirect signed response reference .unsupported)
+      emitRedirect session hops response.status .unsupportedLocation
       pure (.error (.unsupportedLocation reference))
   | .decided reference destination decision => do
       let retainsSource :=
@@ -773,20 +1084,25 @@ private def followSource (session : Session Error)
       if retainsSource then do
         session.config.trace
           (.redirect signed response reference (.blocked destination))
+        emitRedirect session hops response.status .blocked
         pure (.ok response)
       else do
         session.config.trace
           (.redirect signed response reference (.resolved destination decision))
+        emitRedirect session hops response.status (redirectKindOfDecision decision)
         match decision with
         | .notFollowed _ => pure (.ok response)
         | .follow next =>
           match remaining with
           | 0 => pure (.ok response)
           | remaining + 1 => do
-              match ← sendSourceWithRetry session send next.followed next.request with
+              let hopBase ← prepareHopRequest session next.followed next.request
+              totals.modify fun current =>
+                { current with redirects := current.redirects + 1 }
+              match ← sendSourceWithRetry session totals send next.followed hopBase with
               | .error failure => pure (.error failure)
               | .ok (nextResponse, nextProgress, nextSigned) =>
-                  followSource session send nextSigned next.request next.followed remaining
+                  followSource session totals send nextSigned hopBase next.followed remaining
                     nextProgress nextResponse
 
 /-- Attach the typed session failure a bounded transport failure reports to a bounded outcome,
@@ -806,6 +1122,7 @@ immediately and is never replayed or converted to an adapter failure, because no
 can succeed when the carrier cannot enforce the bound. Only the last outcome is returned, so an
 adapter's typed body-too-large failure reaches the caller as itself. -/
 private def sendBoundedWithRetry (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
     (send : Nat → Request → IO (Except (BoundedFailure Error) Response))
     (limit hop : Nat) (base : Request) :
     IO (Except (BoundedFailure (Failure Error)) (Response × Request)) := do
@@ -816,14 +1133,22 @@ private def sendBoundedWithRetry (session : Session Error)
     let idempotent := Http.Policy.Retry.isIdempotent base.method
     match ← signAttempt session hop 1 base with
     | .error signerFailure => pure (.error (.error (.signer signerFailure)))
-    | .ok signedFirst => do
+    | .ok signedBase => do
+        let signedFirst ← prepareAttemptRequest session hop 1 signedBase
         let traceAttempt (attempt : Nat) (signed : Request)
-            (outcome : Except (BoundedFailure Error) Response) : IO Unit :=
+            (outcome : Except (BoundedFailure Error) Response)
+            (attemptBytes : IO.Ref Http.Telemetry.PayloadBytes) : IO Unit := do
           match outcome with
-          | .error (.error error) =>
+          | .error (.error error) => do
+              emitWholeBodyRequestBytes session totals attemptBytes hop attempt signed
               session.config.trace (.attempt signed attempt (.error error))
+              emitAttempt session attemptBytes hop attempt (.failure .transport)
           | .error .cannotEnforceBodyBound => pure ()
-          | .ok response => session.config.trace (.attempt signed attempt (.ok response))
+          | .ok response => do
+              emitWholeBodyRequestBytes session totals attemptBytes hop attempt signed
+              session.config.trace (.attempt signed attempt (.ok response))
+              emitWholeResponseBytes session totals attemptBytes hop attempt (some response)
+              emitAttempt session attemptBytes hop attempt (.response response.status)
         let rec go (attempt fuel : Nat) (signed : Request)
             (outcome : Except (BoundedFailure Error) Response) :
             IO (Except (BoundedFailure (Failure Error)) (Response × Request)) := do
@@ -839,12 +1164,16 @@ private def sendBoundedWithRetry (session : Session Error)
                   match ← replayDelay? session idempotent failed with
                   | none => pure (boundedAsFailure outcome signed)
                   | some delayMs => do
+                      emitRetry session totals hop attempt delayMs (.failure .transport)
                       session.config.sleep delayMs
                       match ← signAttempt session hop (attempt + 1) base with
                       | .error signerFailure => pure (.error (.error (.signer signerFailure)))
-                      | .ok nextSigned => do
+                      | .ok nextSignedBase => do
+                          let nextSigned ← prepareAttemptRequest session hop (attempt + 1)
+                            nextSignedBase
+                          let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
                           let next ← send limit nextSigned
-                          traceAttempt (attempt + 1) nextSigned next
+                          traceAttempt (attempt + 1) nextSigned next attemptBytes
                           go (attempt + 1) fuel nextSigned next
           | .ok response =>
               match fuel with
@@ -856,15 +1185,21 @@ private def sendBoundedWithRetry (session : Session Error)
                   match ← replayDelay? session idempotent failed with
                   | none => pure (boundedAsFailure outcome signed)
                   | some delayMs => do
+                      emitRetry session totals hop attempt delayMs
+                        (.response response.status)
                       session.config.sleep delayMs
                       match ← signAttempt session hop (attempt + 1) base with
                       | .error signerFailure => pure (.error (.error (.signer signerFailure)))
-                      | .ok nextSigned => do
+                      | .ok nextSignedBase => do
+                          let nextSigned ← prepareAttemptRequest session hop (attempt + 1)
+                            nextSignedBase
+                          let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
                           let next ← send limit nextSigned
-                          traceAttempt (attempt + 1) nextSigned next
+                          traceAttempt (attempt + 1) nextSigned next attemptBytes
                           go (attempt + 1) fuel nextSigned next
+        let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
         let first ← send limit signedFirst
-        traceAttempt 1 signedFirst first
+        traceAttempt 1 signedFirst first attemptBytes
         go 1 policy.maxAttempts signedFirst first
 
 /-- Drive a bounded exchange after the first response, forwarding the same `limit` to every
@@ -872,6 +1207,7 @@ followed hop's bounded retry. Redirect resolution, tracing, the hop cap, and the
 `unsupportedLocation` failure are exactly `follow`'s; only the bounded failure shape and the
 carried limit differ. -/
 private def followBounded (session : Session Error)
+    (totals : IO.Ref TelemetryTotals)
     (send : Nat → Request → IO (Except (BoundedFailure Error) Response))
     (limit : Nat) (signed base : Request) (hops remaining : Nat) (response : Response) :
     IO (Except (BoundedFailure (Failure Error)) Response) := do
@@ -880,20 +1216,25 @@ private def followBounded (session : Session Error)
   | .noLocation => pure (.ok response)
   | .unsupported reference => do
       session.config.trace (.redirect signed response reference .unsupported)
+      emitRedirect session hops response.status .unsupportedLocation
       pure (.error (.error (.unsupportedLocation reference)))
   | .decided reference destination decision => do
       session.config.trace
         (.redirect signed response reference (.resolved destination decision))
+      emitRedirect session hops response.status (redirectKindOfDecision decision)
       match decision with
       | .notFollowed _ => pure (.ok response)
       | .follow next =>
         match remaining with
         | 0 => pure (.ok response)
         | remaining + 1 => do
-            match ← sendBoundedWithRetry session send limit next.followed next.request with
+            let hopBase ← prepareHopRequest session next.followed next.request
+            totals.modify fun current =>
+              { current with redirects := current.redirects + 1 }
+            match ← sendBoundedWithRetry session totals send limit next.followed hopBase with
             | .error failure => pure (.error failure)
             | .ok (nextResponse, nextSigned) =>
-                followBounded session send limit nextSigned next.request next.followed remaining
+                followBounded session totals send limit nextSigned hopBase next.followed remaining
                   nextResponse
 
 /-- A printable detail for a typed stream refusal, used only when an existing `StreamFailure`
@@ -978,9 +1319,10 @@ private def observeRequestBody (request : Request) (started : IO.Ref Bool) : Req
 
 /-- The mutable run state one unified stream handle shares with its retry driver: the current
 attempt's raw handle, the logical request of its redirect hop, the hop and remaining-redirect
-counters, the current hop's body-source observation, the caller's terminal signal, incremental
-delivery state, and a sticky terminal policy refusal such as a body-bound violation. Keeping
-these behind one mutex means a signal and a handle replacement cannot cross. -/
+counters, the current hop's body-source observation, the current attempt's number and payload-byte
+accumulator, the caller's terminal signal, incremental delivery state, and a sticky terminal
+policy refusal such as a body-bound violation. Keeping these behind one mutex means a signal and
+a handle replacement cannot cross. -/
 private structure StreamPolicyState (Error : Type) where
   raw : RawStream Error
   request : Request
@@ -988,7 +1330,10 @@ private structure StreamPolicyState (Error : Type) where
   hops : Nat
   remaining : Nat
   bodyStarted : IO.Ref Bool
+  attemptBytes : IO.Ref Http.Telemetry.PayloadBytes
   signal : Option (StreamFailure Error) := none
+  attempt : Nat := 1
+  signerFailure : Bool := false
   deliveryStarted : Bool := false
   deliveredBytes : Nat := 0
   terminalRefusal : Option StreamRefusal := none
@@ -1001,6 +1346,8 @@ private structure PolicyContext (Error : Type) where
   kind : StreamKind
   options : StreamOptions
   legacy : Bool
+  origin : Request
+  totals : IO.Ref TelemetryTotals
   openRaw : Request → IO (Except (StreamPolicyFailure Error) (RawStream Error))
   state : Std.Mutex (StreamPolicyState Error)
 
@@ -1135,15 +1482,27 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
   let pre ← ctx.state.atomically do
     let st ← get
     pure (st.terminalRefusal, st.raw, st.request, st.base, st.hops, st.remaining,
-      st.bodyStarted)
+      st.bodyStarted, st.attemptBytes)
   match pre.1 with
   | some refusal => pure (.error (.refusal refusal))
   | none => do
-      let (_, raw, request, base, hops, remaining, bodyStarted) := pre
+      let (_, raw, request, base, hops, remaining, bodyStarted, attemptBytes) := pre
       let outcome ← runRawOn ctx raw (fun raw => raw.await)
       match ← emitStreamTrace ctx request raw outcome with
-      | some failure => pure (.error failure)
+      | some failure =>
+          emitAttempt ctx.session attemptBytes hops attempt (outcomeOfPolicyFailure failure)
+          pure (.error failure)
       | none => do
+          match outcome with
+          | .ok response =>
+              let reported ← attemptBytes.get
+              let remainingBytes := response.body.size - reported.responseBytes
+              if remainingBytes > 0 then
+                emitPayload ctx.session ctx.totals attemptBytes hops attempt .response
+                  remainingBytes
+          | .error _ => pure ()
+          let attemptOutcome := outcomeOfPolicyResult outcome
+          emitAttempt ctx.session attemptBytes hops attempt attemptOutcome
           let stNow ← ctx.state.atomically do pure (← get)
           let sourceStarted ← bodyStarted.get
           let started := stNow.deliveryStarted || sourceStarted
@@ -1194,6 +1553,7 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
               match ← ctx.state.atomically do pure (← get).signal with
               | some failure => pure (.error (.stream failure))
               | none => do
+                  emitRetry ctx.session ctx.totals hops attempt delayMs attemptOutcome
                   ctx.session.config.sleep delayMs
                   match ← ctx.state.atomically do pure (← get).signal with
                   | some failure => pure (.error (.stream failure))
@@ -1201,11 +1561,22 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                       let current ← ctx.state.atomically do pure (← get)
                       match ← signAttempt ctx.session current.hops (attempt + 1)
                           current.base with
-                      | .error signerFailure =>
+                      | .error signerFailure => do
+                          ctx.state.atomically do
+                            let st ← get
+                            set { st with signerFailure := true }
                           pure (.error (streamSignerFailure signerFailure))
-                      | .ok nextSigned => do
+                      | .ok nextSignedBase => do
+                          let nextSigned ← prepareAttemptRequest ctx.session current.hops
+                            (attempt + 1) nextSignedBase
+                          let nextAttemptBytes ← IO.mkRef
+                            ({} : Http.Telemetry.PayloadBytes)
+                          let nextRequest := countRequestBody ctx.session ctx.totals
+                            nextAttemptBytes current.hops (attempt + 1) nextSigned
+                          emitWholeBodyRequestBytes ctx.session ctx.totals nextAttemptBytes
+                            current.hops (attempt + 1) nextSigned
                           let submitRequest :=
-                            observeRequestBody nextSigned current.bodyStarted
+                            observeRequestBody nextRequest current.bodyStarted
                           match ← invokeOpenRaw ctx.legacy ctx.openRaw submitRequest with
                           | .error failure => do
                               match ← ctx.state.atomically do pure (← get).signal with
@@ -1217,7 +1588,12 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                                 match st.signal with
                                 | some failure => pure (some failure)
                                 | none =>
-                                    set { st with raw := nextRaw, request := nextSigned }
+                                    set { st with
+                                      raw := nextRaw
+                                      request := nextSigned
+                                      attempt := attempt + 1
+                                      attemptBytes := nextAttemptBytes
+                                      signerFailure := false }
                                     pure none
                               match installed with
                               | some failure => do
@@ -1254,6 +1630,7 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                     | .unsupported reference => do
                         ctx.session.config.trace
                           (.redirect request response reference .unsupported)
+                        emitRedirect ctx.session hops response.status .unsupportedLocation
                         pure (.error (.refusal (.unsupportedLocation reference)))
                     | .decided reference destination decision => do
                         let retainsStartedSource :=
@@ -1267,26 +1644,43 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                         if retainsStartedSource || continuesDelivered then do
                           ctx.session.config.trace
                             (.redirect request response reference (.blocked destination))
+                          emitRedirect ctx.session hops response.status .blocked
                           finishBounded ctx response
                         else do
                           ctx.session.config.trace
                             (.redirect request response reference
                               (.resolved destination decision))
+                          emitRedirect ctx.session hops response.status
+                            (redirectKindOfDecision decision)
                           match decision with
                           | .notFollowed _ => finishBounded ctx response
                           | .follow next =>
                             match remaining with
                             | 0 => finishBounded ctx response
                             | remaining + 1 => do
-                                match ← signAttempt ctx.session next.followed 1
-                                    next.request with
-                                | .error signerFailure =>
+                                let hopBase ← prepareHopRequest ctx.session next.followed
+                                  next.request
+                                match ← signAttempt ctx.session next.followed 1 hopBase with
+                                | .error signerFailure => do
+                                    ctx.state.atomically do
+                                      let st ← get
+                                      set { st with signerFailure := true }
                                     pure (.error (streamSignerFailure signerFailure))
-                                | .ok nextSigned => do
+                                | .ok nextSignedBase => do
+                                    let nextSigned ← prepareAttemptRequest ctx.session
+                                      next.followed 1 nextSignedBase
                                     bestEffortCancel raw
+                                    ctx.totals.modify fun current =>
+                                      { current with redirects := current.redirects + 1 }
+                                    let newAttemptBytes ← IO.mkRef
+                                      ({} : Http.Telemetry.PayloadBytes)
+                                    let nextRequest := countRequestBody ctx.session
+                                      ctx.totals newAttemptBytes next.followed 1 nextSigned
+                                    emitWholeBodyRequestBytes ctx.session ctx.totals
+                                      newAttemptBytes next.followed 1 nextSigned
                                     let newBodyStarted ← IO.mkRef false
                                     match ← invokeOpenRaw ctx.legacy ctx.openRaw
-                                        (observeRequestBody nextSigned newBodyStarted) with
+                                        (observeRequestBody nextRequest newBodyStarted) with
                                     | .error failure => pure (.error failure)
                                     | .ok nextRaw => do
                                         ctx.state.atomically do
@@ -1294,10 +1688,13 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                                           set { st with
                                             raw := nextRaw
                                             request := nextSigned
-                                            base := next.request
+                                            base := hopBase
                                             hops := next.followed
                                             remaining := remaining
                                             bodyStarted := newBodyStarted
+                                            attemptBytes := newAttemptBytes
+                                            attempt := 1
+                                            signerFailure := false
                                             deliveryStarted := false
                                             deliveredBytes := 0
                                             terminalRefusal := none }
@@ -1348,7 +1745,8 @@ private def policyNext? (ctx : PolicyContext Error) :
                       | .data data => data.size
                       | .trailers _ => 0
                       | .end => 0
-                    let updated : Except StreamRefusal StreamEvent ←
+                    let updated : Except StreamRefusal
+                        (StreamEvent × Nat × Nat × IO.Ref Http.Telemetry.PayloadBytes) ←
                       ctx.state.atomically do
                         let st ← get
                         let total := st.deliveredBytes + bytes
@@ -1360,12 +1758,15 @@ private def policyNext? (ctx : PolicyContext Error) :
                             set { st with
                               deliveredBytes := total
                               deliveryStarted := true }
-                            pure (.ok event)
+                            pure (.ok (event, st.hops, st.attempt, st.attemptBytes))
                     match updated with
                     | .error refusal => do
                         bestEffortCancel raw
                         pure (.error (.refusal refusal))
-                    | .ok event => pure (.ok (some event))
+                    | .ok (event, hops, attempt, attemptBytes) => do
+                        emitPayload ctx.session ctx.totals attemptBytes hops attempt
+                          .response bytes
+                        pure (.ok (some event))
 
 /-- The public `complete` operation: owner check first. Await-only and duplex complete with
 `.ok ()` without consulting the adapter; subscription delegates the adapter's `complete?` when
@@ -1415,12 +1816,30 @@ private def policyDeadline (ctx : PolicyContext Error) :
   policySignal ctx (.deadline : StreamFailure Error) (fun raw => raw.deadline)
 
 /-- The public `await` operation: owner check first, then the shared retry/redirect/body-bound
-driver. -/
+driver. A caller cancel or deadline signal set on the handle at the terminal await return is
+reported as that terminal outcome even when the raw operation reported a generic failure. -/
 private def policyAwait (ctx : PolicyContext Error) :
     IO (Except (StreamPolicyFailure Error) Response) := do
   match ← guardRefusal? ctx with
   | some refusal => pure (.error (.refusal refusal))
-  | none => streamAwaitAttempt ctx 1
+  | none => do
+      ctx.state.atomically do
+        let st ← get
+        set { st with signerFailure := false }
+      let result ← streamAwaitAttempt ctx 1
+      let (signal, signerFailure) ← ctx.state.atomically do
+        let st ← get
+        pure (st.signal, st.signerFailure)
+      let outcome : Http.Telemetry.Outcome :=
+        match signal with
+        | some (.cancelled) => .failure .cancelled
+        | some (.deadline) => .failure .deadline
+        | _ =>
+            if signerFailure then .failure .signer
+            else outcomeOfPolicyResult result
+      let totals ← ctx.totals.get
+      emitClientComplete ctx.session ctx.origin outcome totals
+      pure result
 
 /-- Build the public unified handle from a driver context. -/
 private def policyStreamOf (ctx : PolicyContext Error) : PolicyStream Error :=
@@ -1454,23 +1873,40 @@ private def openPolicyCore (session : Session Error) (request : Request)
             | .error signerFailure =>
                 pure (.error (streamSignerFailure signerFailure))
             | .ok base => do
-                match ← signAttempt session 0 1 base with
-                | .error signerFailure =>
+                session.config.telemetry.onClientStart
+                  { method := request.method, url := request.url, protocol := none }
+                let hopBase ← prepareHopRequest session 0 base
+                let totals ← IO.mkRef ({} : TelemetryTotals)
+                match ← signAttempt session 0 1 hopBase with
+                | .error signerFailure => do
+                    emitClientComplete session request (.failure .signer)
+                      (← totals.get)
                     pure (.error (streamSignerFailure signerFailure))
-                | .ok signed => do
+                | .ok signedBase => do
+                    let signed ← prepareAttemptRequest session 0 1 signedBase
+                    let attemptBytes ← IO.mkRef ({} : Http.Telemetry.PayloadBytes)
+                    let countedRequest := countRequestBody session totals attemptBytes 0 1
+                      signed
+                    emitWholeBodyRequestBytes session totals attemptBytes 0 1 signed
                     let bodyStarted ← IO.mkRef false
                     match ← invokeOpenRaw legacy openRaw
-                        (observeRequestBody signed bodyStarted) with
-                    | .error failure => pure (.error failure)
+                        (observeRequestBody countedRequest bodyStarted) with
+                    | .error failure => do
+                        emitClientComplete session request (outcomeOfPolicyFailure failure)
+                          (← totals.get)
+                        pure (.error failure)
                     | .ok firstRaw => do
                         let state ← Std.Mutex.new ({
                           raw := firstRaw
                           request := signed
-                          base := base
+                          base := hopBase
                           hops := 0
                           remaining := session.redirectLimits.maxRedirects
                           bodyStarted := bodyStarted
+                          attemptBytes := attemptBytes
                           signal := (none : Option (StreamFailure Error))
+                          attempt := 1
+                          signerFailure := false
                           deliveryStarted := false
                           deliveredBytes := 0
                           terminalRefusal := (none : Option StreamRefusal)
@@ -1480,6 +1916,8 @@ private def openPolicyCore (session : Session Error) (request : Request)
                           kind := kind
                           options := options
                           legacy := legacy
+                          origin := request
+                          totals := totals
                           openRaw := openRaw
                           state := state }
                         pure (.ok (policyStreamOf ctx))
@@ -1601,11 +2039,20 @@ def run (session : Session Error) (request : Request) :
   else
     match Http.Client.prepareBaseRequest session.config.profile request with
     | .error signerFailure => pure (.error (.signer signerFailure))
-    | .ok base =>
-        match ← sendWithRetry session 0 base with
-        | .error failure => pure (.error failure)
-        | .ok (response, signed) =>
-            follow session signed base 0 session.redirectLimits.maxRedirects response
+    | .ok base => do
+        session.config.telemetry.onClientStart
+          { method := request.method, url := request.url, protocol := none }
+        let hopBase ← prepareHopRequest session 0 base
+        let totals ← IO.mkRef ({} : TelemetryTotals)
+        let result ←
+          match ← sendWithRetry session totals 0 hopBase with
+          | .error failure => pure (.error failure)
+          | .ok (response, signed) =>
+              follow session totals signed hopBase 0 session.redirectLimits.maxRedirects
+                response
+        let finalTotals ← totals.get
+        emitClientComplete session request (outcomeOfResult result) finalTotals
+        pure result
 
 /-- Send `request` through the session's bounded whole-response route under `limit`, replaying and
 following redirects exactly as `run` does, and return the final response or a bounded failure.
@@ -1635,11 +2082,19 @@ def runWithBodyLimit (session : Session Error) (request : Request)
         match Http.Client.prepareBaseRequest session.config.profile request with
         | .error signerFailure => pure (.error (.error (.signer signerFailure)))
         | .ok base => do
-            match ← sendBoundedWithRetry session send limit 0 base with
-            | .error failure => pure (.error failure)
-            | .ok (response, signed) =>
-                followBounded session send limit signed base 0
-                  session.redirectLimits.maxRedirects response
+            session.config.telemetry.onClientStart
+              { method := request.method, url := request.url, protocol := none }
+            let hopBase ← prepareHopRequest session 0 base
+            let totals ← IO.mkRef ({} : TelemetryTotals)
+            let result ←
+              match ← sendBoundedWithRetry session totals send limit 0 hopBase with
+              | .error failure => pure (.error failure)
+              | .ok (response, signed) =>
+                  followBounded session totals send limit signed hopBase 0
+                    session.redirectLimits.maxRedirects response
+            let finalTotals ← totals.get
+            emitClientComplete session request (outcomeOfBoundedResult result) finalTotals
+            pure result
 
 /-- Send `request` through the session's source-bodied route, returning the final response or a
 typed `SourceSendFailure`.
@@ -1683,11 +2138,19 @@ def runWithBodySource (session : Session Error) (request : Request) :
           let outcome ← session.transport.send hop
           pure (.ok { progress := .notStarted, outcome })
   let drive (base : Request) : IO (Except (SourceSendFailure Error) Response) := do
-    match ← sendSourceWithRetry session send 0 base with
-    | .error failure => pure (.error failure)
-    | .ok (response, progress, signed) =>
-        followSource session send signed base 0 session.redirectLimits.maxRedirects progress
-          response
+    session.config.telemetry.onClientStart
+      { method := request.method, url := request.url, protocol := none }
+    let hopBase ← prepareHopRequest session 0 base
+    let totals ← IO.mkRef ({} : TelemetryTotals)
+    let result ←
+      match ← sendSourceWithRetry session totals send 0 hopBase with
+      | .error failure => pure (.error failure)
+      | .ok (response, progress, signed) =>
+          followSource session totals send signed hopBase 0 session.redirectLimits.maxRedirects
+            progress response
+    let finalTotals ← totals.get
+    emitClientComplete session request (outcomeOfSourceResult result) finalTotals
+    pure result
   match request.bodySource with
   | some _ =>
       if !request.body.isEmpty then
