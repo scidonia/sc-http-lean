@@ -1093,21 +1093,10 @@ private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBacke
                                       pure (.error failure)
                                   | .ok nextRaw => do
                                       let _ ← configureRawRetainBody nextRaw pb.retainBody
-                                      let installed ← LeanIn.Task.Async.ofIO
+                                      LeanIn.Task.Async.ofIO
                                         (pb.state.atomically do
-                                          let st ← get
-                                          match st.signal with
-                                          | some failure => pure (some failure)
-                                          | none =>
-                                              set { st with raw := nextRaw, request := nextSigned, base := hopBase, hops := next.followed, remaining := remaining, attempt := 1, bodyStarted? := newBodyStarted?, deliveryStarted := false, deliveredBytes := 0, terminalRefusal := none, attemptBytes := nextAttemptBytes, attemptReported := false }
-                                              pure none)
-                                      match installed with
-                                      | some failure => do
-                                          let _ ← rawCancel binding nextRaw
-                                          completePolicyTelemetry pb
-                                            (outcomeOfStreamFailure failure)
-                                          pure (.error (.stream failure))
-                                      | none => policyAwait binding pb
+                                          set { (← get) with raw := nextRaw, request := nextSigned, base := hopBase, hops := next.followed, remaining := remaining, attempt := 1, bodyStarted? := newBodyStarted?, deliveryStarted := false, deliveredBytes := 0, terminalRefusal := none, attemptBytes := nextAttemptBytes, attemptReported := false })
+                                      policyAwait binding pb
 
 private def policyNext? (binding : OwnerBinding) (pb : PolicyHandleBackend) :
     LeanIn.Task.Async

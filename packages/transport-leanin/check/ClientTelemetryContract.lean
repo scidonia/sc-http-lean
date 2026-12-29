@@ -18,8 +18,8 @@
   * `CT1`: inert default, explicit empty and `Observer.inert` configurations
     produce field-equal responses and byte-equal peer requests with no injected
     telemetry headers; a recording observer records no callback for pre-start
-    refusals (`maxAttempts := 0`, wrong destination) while a valid control
-    records a non-empty log.
+    refusals (`maxAttempts := 0`, wrong destination, unresolved destination on
+    `Client.run`) while a valid control records a non-empty log.
   * `CT2`: a recording observer observes one client span per buffered request
     over HTTP/1.1 and HTTP/2, exact `onClientStart` method/URL/protocol,
     `prepareHop` on hop 0 and `prepareAttempt` per attempt with injected
@@ -37,6 +37,26 @@
     byte accounting, a blocked redirect with a started source, and a transport
     failure before any response preserve peer-observed bodies, exact payload
     increments, attempt/lifecycle byte sums, typed errors and terminal outcomes.
+  * `CT5`: stream `openStream`/`next?`/`await` over loopback HTTP/1.1 and h2c
+    observe one `onClientStart` with exact method/URL/protocol, hop and attempt
+    header preparation at the peer, whole-body and source request increments,
+    incremental response payload increments plus the await remainder counting
+    every payload byte once, one `onAttempt` and one terminal
+    `onClientComplete` with exact bytes, and no duplicate callbacks from
+    repeated `await`/`streamId?`/`complete`.
+  * `CT6`: stream `cancel`/`deadline` end a live handle once with
+    `.failure .cancelled`/`.failure .deadline` and bytes up to that point, a
+    later `await` or repeated signal appends no callbacks, normal completion
+    emits one attempt and one lifecycle, and a delivery-started 503 blocks
+    retries.
+  * `CT7`: stream retries, redirect chains, blocked source/delivery redirects
+    and an unrepresentable `Location` observe per-hop/per-attempt preparation,
+    `onRetry` with policy delay, `onRedirect` kinds, attempt numbering
+    restarting per hop, and exact retry/redirect counts and byte totals.
+  * `CT8`: pooled `Client.openStream`/`OriginPool` sharing and
+    `openStreamOn`/handle `*On` delegation each produce one span per request,
+    pre-start refusals emit zero callbacks while a valid control is non-empty,
+    and the observer is excluded from pool identity.
 
   Run from `packages/transport-leanin`:
     lake build transport-leanin-client-telemetry-contract &&
@@ -178,6 +198,11 @@ def isInvalidRetryBudget : Http.Session.Failure TransportLeanin.Client.Error →
 
 def isWrongDestination : Http.Session.Failure TransportLeanin.Client.Error → Bool
   | .transport (.wrongDestination _ _) => true
+  | _ => false
+
+def isUnresolvedDestination (expected : Url) :
+    Http.Session.Failure TransportLeanin.Client.Error → Bool
+  | .transport (.unresolvedDestination actual) => actual == expected
   | _ => false
 
 def isUnsupportedLocation (reference : String) :
@@ -1592,6 +1617,9 @@ def runCT1 : IO Bool := do
     let wrongReq : Request :=
       { method := .get
         url := { scheme := "https", host := "127.0.0.1", port := some port, path := "/wrong" } }
+    let unresolvedReq : Request :=
+      { method := .get
+        url := { scheme := "ftp", host := "127.0.0.1", port := some port, path := "/unresolved" } }
     let observedRef ← IO.mkRef (#[] : Array (String × RunOutcome × TelemetryLog))
     let record (label : String) (out : RunOutcome) : LeanIn.Task.Async Unit := do
       let snap ← LeanIn.Task.Async.ofIO (snapshotLog log)
@@ -1611,6 +1639,8 @@ def runCT1 : IO Bool := do
       record "standalone-control" o4
       let o5 ← runClientOnce e2 controls2 push2 cControl (getRequest port "/control")
       record "client-control" o5
+      let o6 ← runClientOnce e2 controls2 push2 cControl unresolvedReq
+      record "client-unresolved-destination" o6
     let _ ← LeanIn.Runtime.runCarriers e2 1 driver2
     let observed ← observedRef.get
     for (label, out, snap) in observed.toList do
@@ -1654,6 +1684,14 @@ def runCT1 : IO Bool := do
           else if snap.starts.size != 1 || snap.completes.size != 1 then
             failures := failures ++
               [s!"CT1 H1 client control: expected 1 start and 1 complete, got {snap.starts.size}/{snap.completes.size}"]
+      | "client-unresolved-destination" =>
+          failures := failures ++
+            expectRunError "CT1 H1 client unresolved-destination"
+              (isUnresolvedDestination unresolvedReq.url)
+              s!".transport (.unresolvedDestination {unresolvedReq.url.render})" out
+          if !snap.isEmpty then
+            failures := failures ++
+              [s!"CT1 H1 {label}: expected no callbacks, got order {reprStr snap.order.toList}"]
       | _ => failures := failures ++ [s!"CT1 H1 unexpected observation label {label}"]
     pure failures
   let handlerH2 : H2Handler := fun req => do
@@ -1725,6 +1763,9 @@ def runCT1 : IO Bool := do
     let wrongReq : Request :=
       { method := .get
         url := { scheme := "https", host := "127.0.0.1", port := some port, path := "/wrong" } }
+    let unresolvedReq : Request :=
+      { method := .get
+        url := { scheme := "ftp", host := "127.0.0.1", port := some port, path := "/unresolved" } }
     let observedRef ← IO.mkRef (#[] : Array (String × RunOutcome × TelemetryLog))
     let record (label : String) (out : RunOutcome) : LeanIn.Task.Async Unit := do
       let snap ← LeanIn.Task.Async.ofIO (snapshotLog log)
@@ -1744,6 +1785,8 @@ def runCT1 : IO Bool := do
       record "standalone-control" o4
       let o5 ← runClientOnce e2 controls2 push2 cControl (getRequest port "/control")
       record "client-control" o5
+      let o6 ← runClientOnce e2 controls2 push2 cControl unresolvedReq
+      record "client-unresolved-destination" o6
     let _ ← LeanIn.Runtime.runCarriers e2 1 driver2
     let observed ← observedRef.get
     for (label, out, snap) in observed.toList do
@@ -1791,6 +1834,14 @@ def runCT1 : IO Bool := do
           else if snap.starts.size != 1 || snap.completes.size != 1 then
             failures := failures ++
               [s!"CT1 H2 client control: expected 1 start and 1 complete, got {snap.starts.size}/{snap.completes.size}"]
+      | "client-unresolved-destination" =>
+          failures := failures ++
+            expectRunError "CT1 H2 client unresolved-destination"
+              (isUnresolvedDestination unresolvedReq.url)
+              s!".transport (.unresolvedDestination {unresolvedReq.url.render})" out
+          if !snap.isEmpty then
+            failures := failures ++
+              [s!"CT1 H2 {label}: expected no callbacks, got order {reprStr snap.order.toList}"]
       | _ => failures := failures ++ [s!"CT1 H2 unexpected observation label {label}"]
     pure failures
   finishRow "CT1" (f1 ++ f2)

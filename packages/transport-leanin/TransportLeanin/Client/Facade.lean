@@ -359,35 +359,35 @@ def Client.run (client : Client) (request : Request) :
       | some error => pure (.error (.transport error))
       | none =>
           let initialUrl := request.url
-          let initialFacts :=
-            match Http.Client.Origin.ofUrl? initialUrl with
-            | none => none
-            | some origin =>
-                some (origin, impl.config.connection.poolKey origin,
-                  Internal.endpointFor impl.config origin)
-          let settings := Internal.settingsFor impl binding initialFacts
-          let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
-            fun req limit => do
-              match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
-              | some error => pure (.error error)
-              | none =>
-                  let facts :=
-                    if req.url == initialUrl then initialFacts
-                    else
-                      match Http.Client.Origin.ofUrl? req.url with
-                      | none => none
-                      | some origin =>
-                          some (origin, impl.config.connection.poolKey origin,
-                            Internal.endpointFor impl.config origin)
-                  match facts with
-                  | none => pure (.error (.unresolvedDestination req.url))
-                  | some (_, key, endpoint) => do
-                      match ← Internal.acquireBackend impl binding key endpoint with
-                      | .error error => pure (.error error)
-                      | .ok cb =>
-                          Internal.Backend.runBuffered cb.binding cb.backend cb.controls
-                            req limit
-          Internal.runBuffered settings send request
+          match Http.Client.Origin.ofUrl? initialUrl with
+          | none => pure (.error (.transport (.unresolvedDestination initialUrl)))
+          | some origin =>
+              let initialFacts := some (origin,
+                impl.config.connection.poolKey origin,
+                Internal.endpointFor impl.config origin)
+              let settings := Internal.settingsFor impl binding initialFacts
+              let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
+                fun req limit => do
+                  match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
+                  | some error => pure (.error error)
+                  | none =>
+                      let facts :=
+                        if req.url == initialUrl then initialFacts
+                        else
+                          match Http.Client.Origin.ofUrl? req.url with
+                          | none => none
+                          | some reqOrigin =>
+                              some (reqOrigin, impl.config.connection.poolKey reqOrigin,
+                                Internal.endpointFor impl.config reqOrigin)
+                      match facts with
+                      | none => pure (.error (.unresolvedDestination req.url))
+                      | some (_, key, endpoint) => do
+                          match ← Internal.acquireBackend impl binding key endpoint with
+                          | .error error => pure (.error error)
+                          | .ok cb =>
+                              Internal.Backend.runBuffered cb.binding cb.backend cb.controls
+                                req limit
+              Internal.runBuffered settings send request
 
 /-- Carry one buffered request from `worker`'s lane of the client's executor, placing the
 operation on that worker. A placement refusal is returned as `.error (.transport mapped)`. -/
