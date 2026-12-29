@@ -193,6 +193,21 @@
   route-spawned off-owner streaming-response producer, so handler code observes it through
   `Task.Local.traceContext`. With inert defaults no resolver or factory
   runs, no `withLocal` call is made, and all existing route behavior is preserved.
+
+  `H2Options.serverTelemetry` and `H2InlineOptions.serverTelemetry` add an inert-by-default
+  start/complete seam (`H2ServerStart`, `H2ServerComplete`, `H2ServerTelemetry`). When
+  `serverTelemetry = some config` it is authoritative: the route resolves the route template once
+  per parsed head before `config.onStart` (carrying the stream id, parsed method, validated
+  template and decoded regular headers in received name/value form, never pseudo-headers or a raw
+  path), inserts the stream's completion claim after a successful start and before calling
+  `config.localContext` for non-refusal streams (installing its local through the same per-stream
+  transport), and emits exactly one `config.onComplete` per started stream across normal
+  completion, reset, GOAWAY/fail-all, connection failure and teardown. A parse refusal naming a
+  known nonzero stream emits a start with `parseRefusal := true` and empty method/template/headers
+  and completes immediately without calling `localContext`; connection-level failures with no
+  identifiable stream emit no lifecycle. With `serverTelemetry := none` the legacy
+  `telemetry.onServerComplete`/`streamLocal` path above is unchanged. When `some config`, legacy
+  `telemetry.onServerComplete` and `streamLocal` are never called.
 -/
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Server
@@ -429,6 +444,52 @@ structure H2StreamTelemetry where
   routeTemplate : Option Http.Telemetry.RouteTemplate
 deriving Repr, BEq
 
+/-- The start record for one HTTP/2 request stream delivered to the start/complete telemetry seam.
+`headers` holds the decoded regular request header fields in received name/value form; it carries
+no pseudo-headers, raw request path or query. `parseRefusal` is `true` for a lifecycle synthesized
+from a parse refusal naming a known stream, where `method?` and `routeTemplate?` are `none` and
+`headers` is empty. -/
+structure H2ServerStart where
+  /-- The client stream identifier. -/
+  streamId : UInt32
+  /-- Whether this start is a parse refusal out of the request head. -/
+  parseRefusal : Bool
+  /-- The parsed request method; `none` for a parse refusal. -/
+  method? : Option Http.Method := none
+  /-- The application-supplied route template, never the raw request path; `none` when unresolved
+  or refused. -/
+  routeTemplate? : Option Http.Telemetry.RouteTemplate := none
+  /-- The decoded regular request header fields in received name/value form. -/
+  headers : Array (String × String) := #[]
+deriving Repr, BEq
+
+/-- The completion record for one stream started through the start/complete telemetry seam: the
+original start record and the terminal server lifecycle. -/
+structure H2ServerComplete where
+  /-- The start record of the stream that completed. -/
+  start : H2ServerStart
+  /-- The terminal lifecycle with method, route template, outcome, payload bytes and duration. -/
+  lifecycle : Http.Telemetry.ServerLifecycle
+deriving Repr, BEq
+
+/-- The additive start/complete server telemetry seam for an HTTP/2 route. All callbacks are inert
+by default. When supplied as `H2Options.serverTelemetry` or `H2InlineOptions.serverTelemetry` it
+is authoritative: `onStart` runs once per stream before handler dispatch and local installation,
+`localContext` runs once per non-refusal stream after `onStart`, and `onComplete` runs once per
+started stream; the legacy `telemetry.onServerComplete` and `streamLocal` are not called. When
+absent (`none`), the legacy completion-only seam and `streamLocal` behave unchanged. -/
+structure H2ServerTelemetry where
+  /-- Called once per new request stream before handler dispatch and local installation. An
+  exception propagates through the connection failure path and the stream has no completion. -/
+  onStart : H2ServerStart → IO Unit := fun _ => pure ()
+  /-- Called once per started stream when its lifecycle completes, first-wins. An exception
+  propagates after the completion claim was removed, so it cannot produce a second completion. -/
+  onComplete : H2ServerComplete → IO Unit := fun _ => pure ()
+  /-- Called once per non-refusal stream after `onStart`; `some local` is installed per stream
+  through `Pinned.withLocal` on inline handler execution and `Task.Async.withLocal` on mailbox
+  worker dispatch and off-owner streaming/sink response producers. -/
+  localContext : H2ServerStart → IO (Option LeanIn.Task.Local) := fun _ => pure none
+
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
 computation is dispatched; `readControls` supplies the per-call controls for the connection
@@ -444,7 +505,10 @@ template once per delivered request head; `streamLocal` supplies the per-stream 
 installed for the handler computation and the route-spawned off-owner streaming-response producer.
 `telemetry := Http.Telemetry.Observer.inert`, `routeTemplate := none` and
 `streamLocal := none` are inert defaults that call no resolver or factory and make no `withLocal`
-call, preserving the existing route behavior. -/
+call, preserving the existing route behavior. `serverTelemetry` is the additive start/complete
+telemetry seam; its default `none` keeps the legacy behavior, while `some config` is
+authoritative and replaces `telemetry` and `streamLocal` for lifecycle callbacks and the
+per-stream local. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
@@ -500,11 +564,17 @@ structure H2Options where
   preserves existing handler context. Default `none`. -/
   streamLocal :
       Option (H2StreamTelemetry → IO (Option LeanIn.Task.Local)) := none
+  /-- Additive start/complete server telemetry configuration. Default `none` preserves the legacy
+  `telemetry`/`streamLocal` behavior. When `some config`, it is authoritative: the route calls
+  `config.onStart` before handler dispatch, `config.localContext` once per non-refusal stream and
+  `config.onComplete` once per started stream, and never calls legacy `telemetry.onServerComplete`
+  or `streamLocal`. -/
+  serverTelemetry : Option H2ServerTelemetry := none
 
 /-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS, the connection
 reader's per-call read controls, the inline response attested/prefetch fast-path controls, and
-the telemetry seam with its route-template resolver and per-stream local factory. Handler dispatch
-is fixed `.inline`. -/
+the telemetry seam with its route-template resolver, per-stream local factory and additive
+start/complete `serverTelemetry`. Handler dispatch is fixed `.inline`. -/
 structure H2InlineOptions where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
@@ -546,6 +616,12 @@ structure H2InlineOptions where
   preserves existing handler context. Default `none`. -/
   streamLocal :
       Option (H2StreamTelemetry → IO (Option LeanIn.Task.Local)) := none
+  /-- Additive start/complete server telemetry configuration. Default `none` preserves the legacy
+  `telemetry`/`streamLocal` behavior. When `some config`, it is authoritative: the route calls
+  `config.onStart` before handler dispatch, `config.localContext` once per non-refusal stream and
+  `config.onComplete` once per started stream, and never calls legacy `telemetry.onServerComplete`
+  or `streamLocal`. -/
+  serverTelemetry : Option H2ServerTelemetry := none
 
 /-- The most response-body octets the HTTP/2 routes deliver through an attested or prefetch
 response fast path. A response body source that strictly attests its exact eager bytes within
@@ -1023,6 +1099,7 @@ private structure H2StreamTelemetryState where
   responseBytes : Nat := 0
   status : Option Http.Status := none
   handlerFailure : Bool := false
+  serverStart : Option H2ServerStart := none
 
 /-- The connection's serving state threaded through its machines and owner-lane steps: the handler
 closures over the caller's context, the dispatch selection, the mailbox event channel when
@@ -1054,6 +1131,7 @@ private structure ConnectionRuntime where
     Option (Http.H2.Server.RequestHead → Option Http.Telemetry.RouteTemplate)
   streamLocalFactory :
     Option (H2StreamTelemetry → IO (Option LeanIn.Task.Local))
+  serverTelemetry : Option H2ServerTelemetry
   telemetryTable : Std.Mutex (Std.HashMap UInt32 H2StreamTelemetryState)
   clock : LeanIn.Runtime.Clock
   readControls : LeanIn.Runtime.PinnedRecvControls
@@ -1072,25 +1150,50 @@ private def telemetryRegisterIO (connection : ConnectionRuntime) (streamId : UIn
     match connection.routeTemplateResolver with
     | some resolve => resolve head
     | none => none
-  let startNs ← IO.monoNanosNow
-  connection.telemetryTable.atomically do
-    let map ← get
-    set (map.insert streamId
-      { startNs := startNs, method := some head.method, routeTemplate := routeTemplate? })
-  match connection.streamLocalFactory with
-  | some build =>
-      build { streamId := streamId, method := head.method, routeTemplate := routeTemplate? }
-  | none => pure none
+  match connection.serverTelemetry with
+  | some config =>
+      let start : H2ServerStart :=
+        { streamId := streamId, parseRefusal := false, method? := some head.method,
+          routeTemplate? := routeTemplate?,
+          headers := head.headers.map fun header => (header.name, header.value) }
+      let startNs ← IO.monoNanosNow
+      config.onStart start
+      connection.telemetryTable.atomically do
+        let map ← get
+        set (map.insert streamId
+          { startNs := startNs, method := some head.method, routeTemplate := routeTemplate?,
+            serverStart := some start })
+      config.localContext start
+  | none =>
+      let startNs ← IO.monoNanosNow
+      connection.telemetryTable.atomically do
+        let map ← get
+        set (map.insert streamId
+          { startNs := startNs, method := some head.method, routeTemplate := routeTemplate? })
+      match connection.streamLocalFactory with
+      | some build =>
+          build { streamId := streamId, method := head.method, routeTemplate := routeTemplate? }
+      | none => pure none
 
 /-- Create one synthetic parse-refusal lifecycle entry when the refused frame names a nonzero
 stream that has no registered telemetry entry. -/
 private def telemetryRegisterParseRefusalIO (connection : ConnectionRuntime) (streamId : UInt32) :
     IO Unit := do
-  let startNs ← IO.monoNanosNow
-  connection.telemetryTable.atomically do
-    let map ← get
-    if (map[streamId]?).isNone then
-      set (map.insert streamId { startNs := startNs })
+  match connection.serverTelemetry with
+  | some config =>
+      let start : H2ServerStart := { streamId := streamId, parseRefusal := true }
+      let startNs ← IO.monoNanosNow
+      config.onStart start
+      connection.telemetryTable.atomically do
+        let map ← get
+        if (map[streamId]?).isNone then
+          set (map.insert streamId { startNs := startNs, serverStart := some start })
+  | none =>
+      let startNs ← IO.monoNanosNow
+      connection.telemetryTable.atomically do
+        let map ← get
+        if (map[streamId]?).isNone then
+          set (map.insert streamId { startNs := startNs })
 
 /-- Whether a stream currently has a telemetry entry. -/
 private def telemetryRegisteredIO (connection : ConnectionRuntime) (streamId : UInt32) :
@@ -1175,9 +1278,30 @@ private def telemetryIsParseRefusal (error : Http.H2.Server.ServerError) : Bool 
   | .protocol (.malformedFrame _) => true
   | _ => false
 
-/-- Finalize one stream's telemetry entry exactly once: atomically remove the entry, then call
-`onServerComplete` with the mapped outcome, payload bytes and measured monotonic duration. A
-missing entry is a no-op, and an observer exception propagates after the entry was removed. -/
+/-- Emit one stream's terminal lifecycle through the selected seam: `serverTelemetry.onComplete`
+with the recorded start record when the start/complete seam is active, otherwise the legacy
+`telemetry.onServerComplete`. An exception propagates after the completion claim was removed. -/
+private def emitTelemetryLifecycleIO (connection : ConnectionRuntime)
+    (state : H2StreamTelemetryState) (outcome : Http.Telemetry.Outcome) : IO Unit := do
+  let now ← IO.monoNanosNow
+  let durationMs : Nat :=
+    if now >= state.startNs then (now - state.startNs) / 1_000_000 else 0
+  let lifecycle : Http.Telemetry.ServerLifecycle :=
+    { method := state.method
+      routeTemplate := state.routeTemplate
+      outcome := outcome
+      bytes := { requestBytes := state.requestBytes, responseBytes := state.responseBytes }
+      durationMs := some durationMs }
+  match connection.serverTelemetry with
+  | some config =>
+      match state.serverStart with
+      | some start => config.onComplete { start := start, lifecycle := lifecycle }
+      | none => pure ()
+  | none => connection.telemetry.onServerComplete lifecycle
+
+/-- Finalize one stream's telemetry entry exactly once: atomically remove the entry, then emit its
+lifecycle with the mapped outcome, payload bytes and measured monotonic duration. A missing entry
+is a no-op, and a hook exception propagates after the entry was removed. -/
 private def finalizeTelemetryIO (connection : ConnectionRuntime) (streamId : UInt32)
     (makeOutcome : Option H2StreamTelemetryState → Http.Telemetry.Outcome) : IO Unit := do
   let entry? ← connection.telemetryTable.atomically do
@@ -1190,16 +1314,7 @@ private def finalizeTelemetryIO (connection : ConnectionRuntime) (streamId : UIn
   match entry? with
   | none => pure ()
   | some state =>
-      let now ← IO.monoNanosNow
-      let durationMs : Nat :=
-        if now >= state.startNs then (now - state.startNs) / 1_000_000 else 0
-      let lifecycle : Http.Telemetry.ServerLifecycle :=
-        { method := state.method
-          routeTemplate := state.routeTemplate
-          outcome := makeOutcome (some state)
-          bytes := { requestBytes := state.requestBytes, responseBytes := state.responseBytes }
-          durationMs := some durationMs }
-      connection.telemetry.onServerComplete lifecycle
+      emitTelemetryLifecycleIO connection state (makeOutcome (some state))
 
 /-- Finalize a stream on its core publish outcome: a normal both-sides-closed publish reports
 `.response status` with the first recorded status; a reset, protocol, parse, handler or transport
@@ -1253,17 +1368,7 @@ private def finalizeResidualTelemetryIO (connection : ConnectionRuntime) : IO Un
     set ({} : Std.HashMap UInt32 H2StreamTelemetryState)
     pure map.toList
   for entry in entries do
-    let state := entry.2
-    let now ← IO.monoNanosNow
-    let durationMs : Nat :=
-      if now >= state.startNs then (now - state.startNs) / 1_000_000 else 0
-    let lifecycle : Http.Telemetry.ServerLifecycle :=
-      { method := state.method
-        routeTemplate := state.routeTemplate
-        outcome := .failure .transport
-        bytes := { requestBytes := state.requestBytes, responseBytes := state.responseBytes }
-        durationMs := some durationMs }
-    connection.telemetry.onServerComplete lifecycle
+    emitTelemetryLifecycleIO connection entry.2 (.failure .transport)
 
 /-- Finalize every active stream on a connection-level failure with the mapped error, then finalize
 any residual entry still present at teardown with `.failure .transport`. -/
@@ -5989,6 +6094,7 @@ private def serveConnectionRuntime {cap : Nat} {Context : Type}
       telemetry := options.telemetry,
       routeTemplateResolver := options.routeTemplate,
       streamLocalFactory := options.streamLocal,
+      serverTelemetry := options.serverTelemetry,
       telemetryTable := telemetryTable,
       clock := clock, readControls := readControls
       push := push, sharedPush := sharedPush, spawnWorker := spawnWorker,
@@ -6454,7 +6560,8 @@ private def serveH2CarrierGroupPinnedStreamingInlineWith {cap : Nat} {Context : 
       inlineResponsePrefetch := options.inlineResponsePrefetch,
       telemetry := options.telemetry,
       routeTemplate := options.routeTemplate,
-      streamLocal := options.streamLocal }
+      streamLocal := options.streamLocal,
+      serverTelemetry := options.serverTelemetry }
     count? forceHandoff announce onAccepted?
 
 /-- Serve HTTP/2 on LeanIn's pinned group-carrier route with a fixed inline handler dispatch: the
@@ -6481,7 +6588,8 @@ default read. The route is
 sources (an eligible attested eager response is delivered directly on the owner lane regardless of
 the option; `false` streams other non-head-only body sources, `true` prefetches eligible body
 sources not taking the attested path), and the inert-by-default telemetry seam: `telemetry`,
-`routeTemplate` and `streamLocal`, forwarded unchanged from `H2InlineOptions` into the connection
+`routeTemplate`, `streamLocal` and the additive start/complete `serverTelemetry`, forwarded
+unchanged from `H2InlineOptions` into the connection
 route, so a mailbox dispatch is unrepresentable. Connection
 machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
@@ -6565,7 +6673,8 @@ def serveTlsH2CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
           inlineResponsePrefetch := options.inlineResponsePrefetch,
           telemetry := options.telemetry,
           routeTemplate := options.routeTemplate,
-          streamLocal := options.streamLocal }
+          streamLocal := options.streamLocal,
+          serverTelemetry := options.serverTelemetry }
       let instrument ← H2Internal.StageInstrument.start
       let result ←
         try
@@ -6613,7 +6722,8 @@ private def serveTlsUnifiedConnection {cap : Nat} {H1Context H2Context : Type}
       inlineResponsePrefetch := options.inlineResponsePrefetch,
       telemetry := options.telemetry,
       routeTemplate := options.routeTemplate,
-      streamLocal := options.streamLocal }
+      streamLocal := options.streamLocal,
+      serverTelemetry := options.serverTelemetry }
   let serveH1 : ConnectionIo → LeanIn.Runtime.Pinned (Option ServerTlsFailure) :=
     fun io => TlsInternal.serveTlsH1UpgradeSelected pool clock readControls requestLimits
       h1Context h1Handler onRefusal io
@@ -6772,7 +6882,8 @@ private def serveH2SinglePinnedStreamingWith {cap : Nat} {Context : Type}
       inlineResponsePrefetch := options.inlineResponsePrefetch,
       telemetry := options.telemetry,
       routeTemplate := options.routeTemplate,
-      streamLocal := options.streamLocal }
+      streamLocal := options.streamLocal,
+      serverTelemetry := options.serverTelemetry }
   let result ←
     try
       let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce
@@ -6927,7 +7038,8 @@ def serveH2CarrierGroupPinnedStreamingInlineSink {cap : Nat} {Context : Type}
       inlineResponsePrefetch := options.inlineResponsePrefetch,
       telemetry := options.telemetry,
       routeTemplate := options.routeTemplate,
-      streamLocal := options.streamLocal }
+      streamLocal := options.streamLocal,
+      serverTelemetry := options.serverTelemetry }
     count? forceHandoff announce onAccepted?
 
 /-- Shared single-pinned-route internals for the H2 streaming-sink handler shape: fixed `.inline`
@@ -6953,7 +7065,8 @@ private def serveH2SinglePinnedStreamingSinkWith {cap : Nat} {Context : Type}
       inlineResponsePrefetch := options.inlineResponsePrefetch,
       telemetry := options.telemetry,
       routeTemplate := options.routeTemplate,
-      streamLocal := options.streamLocal }
+      streamLocal := options.streamLocal,
+      serverTelemetry := options.serverTelemetry }
   let result ←
     try
       let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce
