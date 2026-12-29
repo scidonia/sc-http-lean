@@ -123,6 +123,7 @@ namespace W2UpgradeContract
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
     optParam HttpServerLeanin.ReadControls {} →
+    optParam (Option HttpServerLeanin.ServerTelemetry) none →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serveH1CarrierGroupPinnedStreaming :
@@ -135,6 +136,7 @@ namespace W2UpgradeContract
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
     optParam HttpServerLeanin.ReadControls {} →
+    optParam (Option HttpServerLeanin.ServerTelemetry) none →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serveH1SinglePinnedBuffered :
@@ -146,6 +148,7 @@ namespace W2UpgradeContract
       LeanIn.Task.EAsync IO.Error Http.Server.Response) →
     optParam HttpServerLeanin.RequestLimits {} →
     (IO.Error → IO Unit) →
+    optParam (Option HttpServerLeanin.ServerTelemetry) none →
     IO (Except IO.Error Unit))
 
 #check (@HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming :
