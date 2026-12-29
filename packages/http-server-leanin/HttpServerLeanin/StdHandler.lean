@@ -26,6 +26,7 @@
   and the changes.
 -/
 import HttpServerLeanin.Context
+import HttpServerLeanin.Dispatch
 import HttpServerLeanin.H1
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.VM
@@ -62,6 +63,10 @@ structure Handler where
   /-- A notification of a handler, head, or transport failure. The failure still takes its usual
   course. -/
   onFailure : IO.Error → VM Unit := fun _ => pure ()
+  /-- Answer one request with the per-request ambient `Task.Local` supplied by the route. When
+  `some`, the route calls this instead of `onRequest`; when `none`, `onRequest` runs unchanged. -/
+  onRequestWithLocal : Option (LeanIn.Task.Local → Std.Http.Request H1.BodyReader →
+    VM (Std.Http.Response ResponseBody)) := none
 
 /-! ## The route's options -/
 
@@ -81,6 +86,9 @@ structure Config where
   reads the host clock; `none` disables generation. -/
   date? : Option (IO Int) :=
     some (do return (← Std.Time.Timestamp.now).toSecondsSinceUnixEpoch.val)
+  /-- The server telemetry seam. `none` is inert: no hook, clock read, route-template lookup or
+  lifecycle is used. -/
+  telemetry? : Option ServerTelemetry := none
 
 /-! ## Stock conversions
 
@@ -322,14 +330,107 @@ private def notify (handler : Handler) (error : IO.Error) : VM Unit := do
 
 /-! ## The streaming conversion -/
 
+/-- The compatibility head's method in the shared core method vocabulary. A method token that is
+not valid UTF-8 falls back to `GET`, since the core type has no representation for it. -/
+private def coreMethod (h : H1.RequestHead) : Http.Method :=
+  match h.method with
+  | .get => .get
+  | .head => .head
+  | .post => .post
+  | .put => .put
+  | .delete => .delete
+  | .patch => .patch
+  | .options | .trace | .connect | .other =>
+      (Http.Method.ofString? h.methodTokenString).getD .get
+
+/-- The compatibility version in the shared core vocabulary. -/
+private def coreVersion (v : H1.Version) : Http.Version :=
+  match v with
+  | .v10 => { major := 1, minor := some 0 }
+  | .v11 => .http11
+
+/-- The decoded request header pairs handed to `ServerStart.headers`, in received order. -/
+private def compatStartHeaders (h : H1.RequestHead) : Array (String × String) :=
+  h.headers.map fun (name, value) =>
+    ((H1.Slice.toString? h.buf name).getD "", (H1.Slice.toString? h.buf value).getD "")
+
+/-- Present a compatibility route's parsed head to the shared application route-template hook,
+with decoded headers that validate in the shared `Http.Header` model. -/
+private def coreRequestHead (h : H1.RequestHead) : Http.H1.RequestHead :=
+  { method := coreMethod h
+    target := h.targetString
+    version := coreVersion h.version
+    headers := h.headers.filterMap fun (name, value) =>
+      match H1.Slice.toString? h.buf name, H1.Slice.toString? h.buf value with
+      | some name, some value =>
+          match Http.Header.ofText? name value with
+          | .ok header => some header
+          | .error _ => none
+      | _, _ => none }
+
+/-- Whether the H1 machine refuses this parsed head with `413` before it invokes its handler. -/
+private def fixedBodyOverLimit (limits : H1.Limits) (head : H1.RequestHead) : Bool :=
+  let chunked := H1.chunked? head
+  let cl := if chunked then 0 else (H1.contentLength? head.buf head.headers).getD 0
+  !chunked && cl > limits.maxBody
+
+/-- Classify a raise-channel failure from the compatibility driver; transport failures arrive on
+the abort channel instead. -/
+private def compatibilityFailureOutcome (error : IO.Error) : Http.Telemetry.Outcome :=
+  if H1.isBodyTooLarge error then .failure .bodyTooLarge
+  else match error with
+  | .userError message =>
+      if message.contains "malformed chunk size" || message.contains "body framing" then
+        .failure .parse
+      else .failure .handler
+  | _ => .failure .handler
+
+/-- Wrap the request body reader so decoded body octets read through it are counted for the
+request's lifecycle. -/
+private def countedReader (state : ServerLifecycleState) (reader : H1.BodyReader) :
+    H1.BodyReader :=
+  { reader with
+    recv := fun n => do
+      let chunk? ← reader.recv n
+      match chunk? with
+      | some chunk =>
+          if chunk.isEmpty then pure (some chunk)
+          else do
+            (monadLift (state.addRequestBytes chunk.size) : VM Unit)
+            pure (some chunk)
+      | none => pure none }
+
+/-- Wrap the response writer so a successful head records its status and a successful write adds
+its payload octets, excluding heads, chunk framing and terminal chunks. A body-forbidden status
+or `HEAD` request writes no payload and counts zero. -/
+private def countedWriter (state : ServerLifecycleState) (method : H1.Method)
+    (statusRef : IO.Ref (Option Nat)) (writer : H1.ResponseWriter) : H1.ResponseWriter :=
+  { sendContinue := writer.sendContinue
+    start := fun head => do
+      writer.start head
+      (monadLift (statusRef.set (some head.status) : IO Unit) : VM Unit)
+    write := fun bytes => do
+      writer.write bytes
+      let status? ← (monadLift (statusRef.get : IO (Option Nat)) : VM (Option Nat))
+      let allowed := method != .head &&
+        match status? with
+        | some status => !H1.bodyForbidden status
+        | none => false
+      if allowed && !bytes.isEmpty then
+        (monadLift (state.addResponseBytes bytes.size) : VM Unit)
+    finish := writer.finish
+    status := writer.status }
+
 /-- The streaming handler the driver runs: build the stock request, answer `Expect: 100-continue`
 before the body is dispatched, run the handler, and write its response through this route's
 writer. `onContinue` decides the interim answer: accepted sends `100 Continue` and runs the
 handler; refused, or raising, answers `417 Expectation Failed` without running it. `onFailure` is
 told of the failure and the failure then takes its usual course; a transport abort is told once
-and kept as the connection's outcome. -/
-private def toStream (handler : Handler) (date? : Option (IO Int)) : H1.StreamHandler :=
-  fun head reader writer =>
+and kept as the connection's outcome. When `onRequestWithLocal` is supplied, it receives the
+per-request local instead of `onRequest`. -/
+private def toStreamWithLocal (handler : Handler) (date? : Option (IO Int)) :
+    H1.LocalStreamHandler :=
+  fun head localCtx reader writer =>
     VM.tryAbort
       (try
         match headToStock head with
@@ -344,8 +445,12 @@ private def toStream (handler : Handler) (date? : Option (IO Int)) : H1.StreamHa
                 | _ => pure false
               else pure true
             if proceed then
+              let request : Std.Http.Request H1.BodyReader :=
+                { line, body := reader, extensions := extensionsOf reader }
               let response ←
-                handler.onRequest { line, body := reader, extensions := extensionsOf reader }
+                match handler.onRequestWithLocal with
+                | some onRequestWithLocal => onRequestWithLocal localCtx request
+                | none => handler.onRequest request
               writeResponse writer response date? (line.method == .head)
             else
               refuse reader writer 417 "Expectation Failed" date?
@@ -355,6 +460,78 @@ private def toStream (handler : Handler) (date? : Option (IO Int)) : H1.StreamHa
       fun reason => do
         notify handler reason
         VM.abort reason
+
+/-- The streaming handler for the inert route, with the default local value and no telemetry
+bookkeeping. -/
+private def toStream (handler : Handler) (date? : Option (IO Int)) : H1.StreamHandler :=
+  fun head reader writer => toStreamWithLocal handler date? head {} reader writer
+
+/-- The streaming handler for an active telemetry route: wrap the request reader and response
+writer for payload-byte and status accounting, then complete the request's lifecycle once with
+the response status or the handler/transport failure. -/
+private def toStreamTelemetry (handler : Handler) (date? : Option (IO Int))
+    (lifecycles : IO.Ref (Option ServerLifecycleState)) : H1.LocalStreamHandler :=
+  fun head localCtx reader writer => do
+    let state? ← (monadLift (lifecycles.get : IO (Option ServerLifecycleState)) :
+      VM (Option ServerLifecycleState))
+    (monadLift (lifecycles.set none : IO Unit) : VM Unit)
+    let statusRef ← (monadLift (IO.mkRef (none : Option Nat)) : VM (IO.Ref (Option Nat)))
+    let reader := match state? with
+      | some state => countedReader state reader
+      | none => reader
+    let writer := match state? with
+      | some state => countedWriter state head.method statusRef writer
+      | none => writer
+    let complete (outcome : Http.Telemetry.Outcome) : VM Unit :=
+      match state? with
+      | some state => (monadLift (state.complete outcome) : VM Unit)
+      | none => pure ()
+    VM.tryAbort
+      (try
+        toStreamWithLocal handler date? head localCtx reader writer
+        let status? ← (monadLift (statusRef.get : IO (Option Nat)) : VM (Option Nat))
+        match status? with
+        | some status => complete (.response { code := status })
+        | none => complete (.failure .handler)
+      catch error => do
+        complete (compatibilityFailureOutcome error)
+        throw error)
+      fun reason => do
+        complete (.failure .transport)
+        VM.abort reason
+
+/-- Emit the parse-refusal lifecycle for a compatibility H1 head refused before a parsed head,
+matching the driver's `400`/`431`/`413` refusal response. -/
+private def refuseHeadLifecycle (runtime : ServerTelemetryRuntime)
+    (refusal : H1.HeadRefusal) : IO Unit := do
+  let state ← runtime.startRequest fun id =>
+    { requestId := id, parseRefusal := true }
+  let status : Nat :=
+    match refusal with
+    | .malformed => 400
+    | .headersTooLarge => 431
+    | .bodyTooLarge => 413
+  state.complete (.response { code := status })
+
+/-- Start the per-request lifecycle for a parsed compatibility head, reporting the route template
+once, storing the state for the handler wrapper, and completing a `413` that the driver refuses
+before dispatch. -/
+private def startParsedLifecycle (runtime : ServerTelemetryRuntime) (limits : H1.Limits)
+    (head : H1.RequestHead) (lifecycles : IO.Ref (Option ServerLifecycleState)) :
+    IO (Option LeanIn.Task.Local) := do
+  let coreHead := coreRequestHead head
+  let state ← runtime.startRequest fun id =>
+    { requestId := id
+      parseRefusal := false
+      method := some coreHead.method
+      routeTemplate := runtime.config.routeTemplate coreHead
+      headers := compatStartHeaders head }
+  if fixedBodyOverLimit limits head then
+    state.complete (.response { code := 413 })
+    lifecycles.set none
+  else
+    lifecycles.set (some state)
+  pure state.local?
 
 /-! ## The route -/
 
@@ -371,12 +548,28 @@ def serveH1SinglePinnedStreaming {cap : Nat} (context : ServerContext cap)
     (handler : Handler) (config : Config := {}) : LeanIn.Task.EAsync IO.Error Unit := do
   let hooks ← (monadLift (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks) :
     LeanIn.Task.EAsync IO.Error LeanIn.Runtime.Hooks)
+  let runtime? ← (monadLift (ServerTelemetryRuntime.new config.telemetry?) :
+    LeanIn.Task.EAsync IO.Error (Option ServerTelemetryRuntime))
   let driver : H1.Config :=
     { limits := config.limits
       stallTimeout := config.stallTimeout
-      continuePolicy := .application }
+      continuePolicy := .application
+      headRefusal? := match runtime? with
+        | none => none
+        | some runtime => some (refuseHeadLifecycle runtime) }
   let body : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun conn =>
-    H1.serveConn driver (LeanIn.Runtime.Clock.live hooks) conn (toStream handler config.date?)
+    match runtime? with
+    | none =>
+        H1.serveConn driver (LeanIn.Runtime.Clock.live hooks) conn
+          (toStream handler config.date?)
+    | some runtime => do
+        let lifecycles ← (monadLift
+          (IO.mkRef (none : Option ServerLifecycleState)) :
+          LeanIn.Task.EAsync IO.Error (IO.Ref (Option ServerLifecycleState)))
+        let localFor : H1.RequestHead → IO (Option LeanIn.Task.Local) :=
+          fun head => startParsedLifecycle runtime config.limits head lifecycles
+        H1.serveConnWithLocal driver (LeanIn.Runtime.Clock.live hooks) conn localFor
+          (toStreamTelemetry handler config.date? lifecycles)
   LeanIn.Runtime.serveUntilStopped hooks context.executor listener
     (Std.Time.Millisecond.Offset.ofNat 10) body []
 

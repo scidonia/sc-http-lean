@@ -66,6 +66,17 @@ inductive ContinuePolicy where
   | application
 deriving Inhabited, Repr, BEq, DecidableEq
 
+/-- Why a head parse was refused, passed to `Config.headRefusal?` before the driver writes its
+refusal response. -/
+inductive HeadRefusal where
+  /-- The request line or a field line is not a valid HTTP/1 head. -/
+  | malformed
+  /-- The head carries more field lines than `Limits.maxHeaders`. -/
+  | headersTooLarge
+  /-- The head declares more body than `Limits.maxBody`. -/
+  | bodyTooLarge
+deriving Inhabited, Repr, BEq, DecidableEq
+
 /-- One connection's drive configuration. -/
 structure Config where
   /-- The protocol bounds. -/
@@ -74,6 +85,10 @@ structure Config where
   stallTimeout : Std.Time.Millisecond.Offset := 12000
   /-- Who answers `Expect: 100-continue`. -/
   continuePolicy : ContinuePolicy := .automatic
+  /-- Optional parse-refusal hook: invoked once on the connection lane when a head parse fails
+  and before the driver writes its `400`/`431`/`413` refusal response. `none` preserves the
+  existing refusal path exactly. -/
+  headRefusal? : Option (HeadRefusal → IO Unit) := none
 
 /-- A response head as this driver writes it: the status code, the reason phrase exactly as the
 route supplies it, and the fields in order. -/
@@ -423,6 +438,10 @@ structure ResponseWriter where
 
 /-- A streaming request handler: the parsed head, the body reader, and the response writer. -/
 abbrev StreamHandler := RequestHead → BodyReader → ResponseWriter → VM Unit
+
+/-- A streaming request handler that also receives the per-request ambient `Task.Local`. -/
+abbrev LocalStreamHandler :=
+  RequestHead → LeanIn.Task.Local → BodyReader → ResponseWriter → VM Unit
 
 /-- Write one buffered response through the writer: declare the body's length unless the head
 already carries one, then write the body and finish. -/
@@ -787,8 +806,8 @@ before the handler runs; a handler failure is answered with `413` or `500` when 
 started and then re-raised; a handler that answered nothing is given the driver's `500`. A
 transport abort is carried as the abort value, so nothing here can turn it into a response. -/
 private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
-    (conn : LeanIn.Runtime.Conn) (handler : StreamHandler)
-    (head : RequestHead) (initial : ByteArray) :
+    (conn : LeanIn.Runtime.Conn) (handler : LocalStreamHandler)
+    (head : RequestHead) (localCtx : LeanIn.Task.Local) (initial : ByteArray) :
     VM (Bool × ByteArray × Bool × Bool) := do
   let chunked := chunked? head
   let cl := if chunked then 0 else (contentLength? head.buf head.headers).getD 0
@@ -816,7 +835,7 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
     return (false, ByteArray.empty, st.writer.started, st.writer.finished)
   else
     try
-      handler head reader writer
+      handler head localCtx reader writer
       let st ← getRequestState cell
       let drained := st.body.done
       let left := st.body.leftover
@@ -838,6 +857,30 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
       throw error
 
 /-! ## Connection handling -/
+
+/-- Run one `IO` action into a raw completion cell, resolving it with the value or the caught
+`IO.Error`. -/
+private def startIOCell {α : Type} (cell : LeanIn.Runtime.RawCell (Except IO.Error α))
+    (action : IO α) : IO Unit := do
+  try
+    let value ← action
+    LeanIn.Runtime.RawCell.resolve cell (.ok value)
+  catch error =>
+    LeanIn.Runtime.RawCell.resolve cell (.error error)
+
+/-- Lift one `IO` action into the compiled machine through one raw completion cell: the action
+runs on the current step and the machine awaits the cell, so a raw `IO.Error` becomes the machine's
+typed failure without a guarded await. -/
+private async def liftIOCell (u : Unit) (α : Type) (action : IO α) : α := do
+  let _unused := u
+  let cell : LeanIn.Runtime.RawCell (Except IO.Error α) :=
+    await (LeanIn.Runtime.RawCell.new)
+  startIOCell cell action
+  let outcome : Except IO.Error α :=
+    await (LeanIn.Runtime.RawCell.await cell)
+  match outcome with
+  | .error error => throw error
+  | .ok value => return value
 
 /-- Map the raw-send refusal texts back to the `Io.Conn.send` texts these former `Io.send` sites
 carried, leaving every other error unchanged. -/
@@ -906,6 +949,19 @@ private async def refuseMachine (conn : LeanIn.Runtime.Conn)
       await (closeThenMachine.run conn (some (compatSendError error)))
       return ()
 
+/-- Resolve one parsed head's per-request local through the optional application hook. -/
+private async def resolveLocal
+    (localFor? : Option (RequestHead → IO (Option LeanIn.Task.Local)))
+    (head : RequestHead) : LeanIn.Task.Local := do
+  match localFor? with
+  | none => return {}
+  | some localFor =>
+      let value? : Option LeanIn.Task.Local :=
+        await (liftIOCell.run () (Option LeanIn.Task.Local) (localFor head))
+      match value? with
+      | some value => return value
+      | none => return {}
+
 /-- Serve one accepted connection: parse one request head, dispatch its handler as soon as the
 head is complete, and reuse the connection for the next request when the body was drained, the
 response was finished, the peer did not ask to close, and the message count has not reached
@@ -916,7 +972,8 @@ declared length over `maxBody` is refused before dispatch. The loop is a compile
 connection is the constant step parameter, the remaining arguments are threaded across `recurse`. -/
 private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
     (config : Config) (clock : LeanIn.Runtime.Clock)
-    (handler : StreamHandler) (buf : ByteArray)
+    (localFor? : Option (RequestHead → IO (Option LeanIn.Task.Local)))
+    (handler : LocalStreamHandler) (buf : ByteArray)
     (messageCount : Nat) : Unit := do
   match parseHead buf 0 config.limits with
   | .incomplete =>
@@ -936,6 +993,11 @@ private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
           let buf := buf ++ bytes
           recurse
   | .failed error =>
+      let refusal : HeadRefusal :=
+        match error with
+        | .headersTooLarge => .headersTooLarge
+        | .bodyTooLarge => .bodyTooLarge
+        | .badRequest => .malformed
       let status : Nat :=
         match error with
         | .headersTooLarge => 431
@@ -946,6 +1008,9 @@ private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
         | .headersTooLarge => "Request Header Fields Too Large"
         | .bodyTooLarge => "Payload Too Large"
         | .badRequest => "Bad Request"
+      match config.headRefusal? with
+      | some hook => await (liftIOCell.run () Unit (hook refusal))
+      | none => pure ()
       await (refuseMachine.run conn status reason)
       return ()
   | .ok head bodyStart =>
@@ -966,9 +1031,11 @@ private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
         | .ok () => pure ()
         | .error error =>
             await (closeThenMachine.run conn (some (compatSendError error)))
+      let localCtx : LeanIn.Task.Local :=
+        await (resolveLocal.run localFor? reqHead)
       let outcome : Outcome (Bool × ByteArray × Bool × Bool) :=
         await (LeanIn.Runtime.VM.runAsync (LeanIn.Runtime.VM.requestScope
-          (exchange config clock conn handler reqHead initial)))
+          (exchange config clock conn handler reqHead localCtx initial)))
       match outcome with
       | .ok (drained, left, _started, finished) =>
           if drained && finished && keepAlive then
@@ -991,6 +1058,16 @@ cap. The route supplies the connection and owns its lifetime; this function owns
 def serveConn (config : Config) (clock : LeanIn.Runtime.Clock)
     (conn : LeanIn.Runtime.Conn) (handler : StreamHandler) :
     LeanIn.Task.EAsync IO.Error Unit :=
-  serveConnFrom conn config clock handler ByteArray.empty 0
+  serveConnFrom conn config clock none
+    (fun head _local reader writer => handler head reader writer) ByteArray.empty 0
+
+/-- Serve a local-carrying streaming handler on one connection: for each parsed head, read
+`localFor` once on the connection lane and pass the resulting `Task.Local` (or `{}` when it
+returns `none`) to the handler. The connection machine and parsing policy are the same as
+`serveConn`. -/
+def serveConnWithLocal (config : Config) (clock : LeanIn.Runtime.Clock)
+    (conn : LeanIn.Runtime.Conn) (localFor : RequestHead → IO (Option LeanIn.Task.Local))
+    (handler : LocalStreamHandler) : LeanIn.Task.EAsync IO.Error Unit :=
+  serveConnFrom conn config clock (some localFor) handler ByteArray.empty 0
 
 end HttpServerLeanin.H1

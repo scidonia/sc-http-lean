@@ -56,6 +56,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Sync
+import Std.Http.Server
 import Std.Sync.Mutex
 import TransportLeanin.Config
 import TransportLeanin.Pool
@@ -3568,6 +3569,854 @@ def runSh3Inert : IO Bool := do
   let mailbox ← runSh3InertKind true "SH3-INERT(mailbox)"
   pure (inline && mailbox)
 
+/-! ## Slice 4 — StdHandler and Compat route telemetry scenarios -/
+
+def sh4StdTemplate : Http.Telemetry.RouteTemplate := { text := "/std/{id}" }
+def sh4CompatTemplate : Http.Telemetry.RouteTemplate := { text := "/compat/{id}" }
+
+def sh4StdRequestBody : ByteArray := "abcde".toUTF8
+def sh4StdResponseBody : ByteArray := "reply!".toUTF8
+def sh4CompatRequestBody : ByteArray := "abcde".toUTF8
+def sh4CompatResponseBody : ByteArray := "reply!".toUTF8
+
+partial def sh4DrainStdBody (body : HttpServerLeanin.H1.BodyReader)
+    (acc : ByteArray := ByteArray.empty) : LeanIn.Runtime.VM ByteArray := do
+  match ← body.recv 65536 with
+  | some piece => sh4DrainStdBody body (acc ++ piece)
+  | none => pure acc
+
+partial def sh4DrainStockBody (body : Std.Http.Body.Stream) :
+    Std.Async.Async ByteArray := do
+  let mut received := ByteArray.empty
+  let mut reading := true
+  while reading do
+    match ← Std.Http.Body.recv body with
+    | some chunk => received := received ++ chunk.data
+    | none => reading := false
+  pure received
+
+def sh4StdResponse (status : Std.Http.Status) (body : ByteArray) :
+    Std.Http.Response HttpServerLeanin.StdHandler.ResponseBody :=
+  { line := { status := status, headers := Std.Http.Headers.empty }, body := .bytes body }
+
+/-! ### One served StdHandler or Compat route on a caller-owned loop -/
+
+def withStdRoute {α : Type} (handler : HttpServerLeanin.StdHandler.Handler)
+    (config : HttpServerLeanin.StdHandler.Config)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+    let address ← LeanIn.Runtime.Listener.sockName listener
+    let port := portOfAddress address
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let program : LeanIn.Task.EAsync IO.Error α := do
+      let serveHandle ← LeanIn.Task.MonadAsync.spawn
+        (HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming context listener handler config)
+      let outcome : Except IO.Error α ← try
+          let value ← client port
+          pure (.ok value)
+        catch error =>
+          pure (.error error)
+      monadLift executor.stop
+      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
+      match outcome with
+      | .ok value => pure value
+      | .error error => throw error
+    LeanIn.Runtime.runOn loop executor program
+
+def withCompatRoute {α : Type} {σ : Type} [Std.Http.Server.Handler σ]
+    (state : σ) (config : HttpServerLeanin.Compat.Config)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+    let address ← LeanIn.Runtime.Listener.sockName listener
+    let port := portOfAddress address
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let program : LeanIn.Task.EAsync IO.Error α := do
+      let serveHandle ← LeanIn.Task.MonadAsync.spawn
+        (HttpServerLeanin.Compat.serveH1SinglePinnedBuffered context listener state config)
+      let outcome : Except IO.Error α ← try
+          let value ← client port
+          pure (.ok value)
+        catch error =>
+          pure (.error error)
+      monadLift executor.stop
+      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
+      match outcome with
+      | .ok value => pure value
+      | .error error => throw error
+    LeanIn.Runtime.runOn loop executor program
+
+def checkSh4FixedRefusal (label : String) (response : ParsedResponse) (code : Nat)
+    (expectClose : Bool) : IO Bool := do
+  let mut ok := true
+  ok := (← checkEq s!"{label}: the wire response status is {code}"
+    code response.statusCode) && ok
+  ok := (← checkEqBytes s!"{label}: the wire response body is empty"
+    ByteArray.empty response.body) && ok
+  if expectClose then do
+    let connections := headerValues response.headers "Connection"
+    ok := (← checkThat s!"{label}: the refusal carries Connection: close"
+      s!"Connection fields: {reprStr connections}"
+      (!connections.isEmpty &&
+        connections.all fun value => value.toLower == "close")) && ok
+  else
+    pure ()
+  pure ok
+
+/-! ### SH4-STD-NORMAL — StdHandler active telemetry and explicit local handler -/
+
+structure Sh4StdObservation where
+  target : String
+  bodyBytes : ByteArray
+  taskLocal : LeanIn.Task.Local
+
+def runSh4StdNormal : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [13000, 13042]
+  let template := sh4StdTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/std/123" then some template else none
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let requestBody := sh4StdRequestBody
+  let responseBody := sh4StdResponseBody
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size)]
+  let request := requestWithBody "POST" "/std/123" fields requestBody
+  let observations ← IO.mkRef (#[] : Array Sh4StdObservation)
+  let onRequestCalls ← IO.mkRef (0 : Nat)
+  let handler : HttpServerLeanin.StdHandler.Handler :=
+    { onRequest := fun _ => do
+        let record : IO Unit := onRequestCalls.modify fun n => n + 1
+        monadLift record
+        pure (sh4StdResponse .notFound ByteArray.empty)
+      onRequestWithLocal := some fun ctxLocal request => do
+        let body ← sh4DrainStdBody request.body
+        let target := toString request.line.uri
+        let record : IO Unit := do
+          observations.modify fun xs => xs.push
+            { target := target, bodyBytes := body, taskLocal := ctxLocal }
+          rec.events.modify fun xs => xs.push "handler"
+        monadLift record
+        pure (sh4StdResponse .ok responseBody) }
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readOneOrThrow client
+  let config : HttpServerLeanin.StdHandler.Config :=
+    { date? := none, telemetry? := some telemetry }
+  match ← withStdRoute handler config client with
+  | .error error => do
+      reportFailure "SH4-STD-NORMAL: the client receives the 200 response"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok parsed => do
+      let mut ok := true
+      ok := (← checkEq "SH4-STD-NORMAL: the wire response status is 200"
+        200 parsed.statusCode) && ok
+      ok := (← checkEqBytes "SH4-STD-NORMAL: the wire response body is the handler's exact octets"
+        responseBody parsed.body) && ok
+      ok := (← checkThat "SH4-STD-NORMAL: the finite response body is framed with the exact octets"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some responseBody)) && ok
+      let contentLengths := headerValues parsed.headers "Content-Length"
+      ok := (← checkThat "SH4-STD-NORMAL: the response declares the exact body length"
+        s!"Content-Length fields: {reprStr contentLengths}"
+        (contentLengths == #[toString responseBody.size])) && ok
+      let obsArr ← observations.get
+      let supArr ← supplied.get
+      match obsArr[0]?, supArr[0]? with
+      | some observation, some suppliedLocal => do
+          ok := (← checkThat
+            "SH4-STD-NORMAL: the handler receives the exact supplied Task.Local and TraceContext"
+            s!"supplied {reprStr suppliedLocal.traceContext}, observed {reprStr observation.taskLocal.traceContext}"
+            (localsEqual observation.taskLocal suppliedLocal &&
+              observation.taskLocal.traceContext == suppliedLocal.traceContext &&
+              !observation.taskLocal.traceContext.isAbsent)) && ok
+          let targets := obsArr.map fun o => o.target
+          ok := (← checkEq "SH4-STD-NORMAL: the handler runs once for the request"
+            #["/std/123"] targets) && ok
+          ok := (← checkEqBytes
+            "SH4-STD-NORMAL: the handler reads the exact five request body octets"
+            requestBody observation.bodyBytes) && ok
+      | _, _ => do
+          reportFailure "SH4-STD-NORMAL: the handler observation and supplied local are recorded"
+            s!"observed {obsArr.size} handler observations and {supArr.size} supplied locals"
+          ok := false
+      let calls ← onRequestCalls.get
+      ok := (← checkEq
+        "SH4-STD-NORMAL: onRequestWithLocal runs instead of onRequest" 0 calls) && ok
+      let expectedStart : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .post,
+          routeTemplate := some template, headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some template,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := requestBody.size, responseBytes := responseBody.size },
+          durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        ("SH4-STD-NORMAL: one ServerStart records the parsed request, template, and headers",
+         "SH4-STD-NORMAL: one ServerComplete pairs the start with the exact lifecycle",
+         "SH4-STD-NORMAL: the observer receives exactly one matching lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        "SH4-STD-NORMAL: the callbacks bracket the handler in order and the observer fires once"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        "SH4-STD-NORMAL: the raw request target is absent from the telemetry records"
+        ["/std/123"] rec) && ok
+      pure ok
+
+/-! ### SH4-STD-REFUSE — StdHandler parse/limit/handler refusal lifecycles -/
+
+def sh4StdContinueFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Expect", "100-continue"), ("Content-Length", "5")]
+def sh4StdConvertFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Connection", "close")]
+
+def sh4StdMalformedRequest : ByteArray :=
+  "GET /std/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+
+def sh4StdHeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/std/431"
+    [("Host", "127.0.0.1"), ("X-A", "1"), ("X-B", "2"), ("X-C", "3")]
+
+def sh4StdContinueRequest : ByteArray :=
+  ("POST /std/continue HTTP/1.1\r\n" ++ headerLines sh4StdContinueFields ++ "\r\n").toUTF8
+
+def sh4StdConvertRequest : ByteArray :=
+  requestWithBody "GET" "/std#bad" sh4StdConvertFields
+
+def runSh4StdRefuse : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new
+    [13000, 13042, 13200, 13242, 13400, 13442, 13600, 13642]
+  let template := sh4StdTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun _ =>
+    some template
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let handlerCalls ← IO.mkRef (0 : Nat)
+  let handler : HttpServerLeanin.StdHandler.Handler :=
+    { onRequest := fun _ => do
+        let record : IO Unit := do
+          handlerCalls.modify fun n => n + 1
+          rec.events.modify fun xs => xs.push "handler"
+        monadLift record
+        pure (sh4StdResponse .ok ByteArray.empty)
+      onRequestWithLocal := some fun _ _ => do
+        let record : IO Unit := do
+          handlerCalls.modify fun n => n + 1
+          rec.events.modify fun xs => xs.push "handler"
+        monadLift record
+        pure (sh4StdResponse .ok ByteArray.empty)
+      onContinue := fun _ => pure false }
+  let config : HttpServerLeanin.StdHandler.Config :=
+    { date? := none
+      limits := ({ maxHeaders := 3 } : HttpServerLeanin.H1.Limits)
+      telemetry? := some telemetry }
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port => do
+    let r0 ← exchangeOne port sh4StdMalformedRequest
+    let r1 ← exchangeOne port sh4StdHeadLimitRequest
+    let r2 ← exchangeOne port sh4StdContinueRequest
+    let r3 ← exchangeOne port sh4StdConvertRequest
+    pure #[r0, r1, r2, r3]
+  match ← withStdRoute handler config client with
+  | .error error => do
+      reportFailure "SH4-STD-REFUSE: the refusal exchanges complete on the served route"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok responses => do
+      let mut ok := true
+      match responses[0]?, responses[1]?, responses[2]?, responses[3]? with
+      | some r0, some r1, some r2, some r3 => do
+          ok := (← checkSh4FixedRefusal "SH4-STD-REFUSE [malformed]" r0 400 true) && ok
+          ok := (← checkSh4FixedRefusal "SH4-STD-REFUSE [head limit]" r1 431 true) && ok
+          ok := (← checkSh4FixedRefusal "SH4-STD-REFUSE [continue refusal]" r2 417 true) && ok
+          ok := (← checkSh4FixedRefusal "SH4-STD-REFUSE [conversion refusal]" r3 400 false) && ok
+      | _, _, _, _ => do
+          reportFailure "SH4-STD-REFUSE: all four refusal exchanges arrive"
+            s!"observed {responses.size} responses"
+          ok := false
+      let calls ← handlerCalls.get
+      ok := (← checkEq "SH4-STD-REFUSE: no refusal exchange invokes the handler" 0 calls) && ok
+      let start0 : ServerStart :=
+        { requestId := 0, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let start1 : ServerStart :=
+        { requestId := 1, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let start2 : ServerStart :=
+        { requestId := 2, parseRefusal := false, method := some .post,
+          routeTemplate := some template, headers := sh4StdContinueFields.toArray }
+      let start3 : ServerStart :=
+        { requestId := 3, parseRefusal := false, method := some .get,
+          routeTemplate := some template, headers := sh4StdConvertFields.toArray }
+      let lifecycle0 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 400 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle1 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 431 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle2 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some template,
+          outcome := .response { code := 417 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle3 : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some template,
+          outcome := .response { code := 400 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let expectedStarts : Array ServerStart := #[start0, start1, start2, start3]
+      let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+        #[lifecycle0, lifecycle1, lifecycle2, lifecycle3]
+      let expectedCompletes : Array ServerComplete := #[
+        { start := start0, lifecycle := lifecycle0 },
+        { start := start1, lifecycle := lifecycle1 },
+        { start := start2, lifecycle := lifecycle2 },
+        { start := start3, lifecycle := lifecycle3 } ]
+      let recOk ← checkTelemetryRecords
+        ("SH4-STD-REFUSE: the four ServerStart records match the refusal/parse boundaries",
+         "SH4-STD-REFUSE: the four ServerComplete records pair each start with its lifecycle",
+         "SH4-STD-REFUSE: the observer receives the four matching lifecycles in order",
+         "")
+        expectedStarts expectedCompletes expectedLifecycles rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        "SH4-STD-REFUSE: every refusal completes start, complete, and one observer call in order"
+        #["onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        "SH4-STD-REFUSE: the raw request targets are absent from the telemetry records"
+        ["/std/malformed", "/std/431", "/std/continue", "/std#bad"] rec) && ok
+      pure ok
+
+/-! ### SH4-COMPAT-NORMAL — Compat buffered active telemetry lifecycle -/
+
+structure Sh4CompatObservation where
+  target : String
+  bodyBytes : ByteArray
+
+structure Sh4CompatState where
+  observations : IO.Ref (Array Sh4CompatObservation)
+  events : IO.Ref (Array String)
+  calls : IO.Ref Nat
+
+instance : Std.Http.Server.Handler Sh4CompatState where
+  ResponseBody := Std.Http.Body.Stream
+  responseBodyInstance := Std.Http.Body.instStream
+  onRequest := fun state request => do
+    let recordCall : IO Unit := do
+      state.calls.modify fun n => n + 1
+      state.events.modify fun xs => xs.push "handler"
+    (monadLift recordCall : Std.Async.ContextAsync Unit)
+    let received ← sh4DrainStockBody request.body
+    let target := toString request.line.uri
+    (monadLift (state.observations.modify fun xs => xs.push
+        { target := target, bodyBytes := received } : IO Unit) :
+      Std.Async.ContextAsync Unit)
+    let body ← (monadLift (show Std.Async.Async Std.Http.Body.Stream from
+      Std.Http.Body.stream fun stream => do
+        unless sh4CompatResponseBody.isEmpty do
+          stream.send ⟨sh4CompatResponseBody, #[]⟩
+        stream.close) : Std.Async.ContextAsync Std.Http.Body.Stream)
+    pure { line := { status := .ok, headers := Std.Http.Headers.empty }, body := body }
+
+def runSh4CompatNormal : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [13000, 13042]
+  let template := sh4CompatTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/compat/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let observations ← IO.mkRef (#[] : Array Sh4CompatObservation)
+  let calls ← IO.mkRef (0 : Nat)
+  let state : Sh4CompatState :=
+    { observations := observations, events := rec.events, calls := calls }
+  let requestBody := sh4CompatRequestBody
+  let responseBody := sh4CompatResponseBody
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size)]
+  let request := requestWithBody "POST" "/compat/123" fields requestBody
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readOneOrThrow client
+  let config : HttpServerLeanin.Compat.Config := { telemetry? := some telemetry }
+  match ← withCompatRoute state config client with
+  | .error error => do
+      reportFailure "SH4-COMPAT-NORMAL: the client receives the 200 response"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok parsed => do
+      let mut ok := true
+      ok := (← checkEq "SH4-COMPAT-NORMAL: the wire response status is 200"
+        200 parsed.statusCode) && ok
+      ok := (← checkEqBytes
+        "SH4-COMPAT-NORMAL: the wire response body is the handler's exact octets"
+        responseBody parsed.body) && ok
+      ok := (← checkThat
+        "SH4-COMPAT-NORMAL: the finite buffered response body is framed with the exact octets"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some responseBody)) && ok
+      let contentLengths := headerValues parsed.headers "Content-Length"
+      ok := (← checkThat "SH4-COMPAT-NORMAL: the response declares the exact body length"
+        s!"Content-Length fields: {reprStr contentLengths}"
+        (contentLengths == #[toString responseBody.size])) && ok
+      let obsArr ← observations.get
+      let callCount ← calls.get
+      ok := (← checkEq "SH4-COMPAT-NORMAL: the stock handler runs once" 1 callCount) && ok
+      match obsArr[0]? with
+      | some observation => do
+          let targets := obsArr.map fun o => o.target
+          ok := (← checkEq "SH4-COMPAT-NORMAL: the stock handler records the response target"
+            #["/compat/123"] targets) && ok
+          ok := (← checkEqBytes
+            "SH4-COMPAT-NORMAL: the stock handler reads the exact five buffered body octets"
+            requestBody observation.bodyBytes) && ok
+      | none => do
+          reportFailure "SH4-COMPAT-NORMAL: the stock handler observation is recorded"
+            s!"observed {obsArr.size} observations"
+          ok := false
+      let expectedStart : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .post,
+          routeTemplate := some template, headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some template,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := requestBody.size, responseBytes := responseBody.size },
+          durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        ("SH4-COMPAT-NORMAL: one ServerStart records the parsed request, template, and headers",
+         "SH4-COMPAT-NORMAL: one ServerComplete pairs the start with the exact lifecycle",
+         "SH4-COMPAT-NORMAL: the observer receives exactly one matching lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        "SH4-COMPAT-NORMAL: the callbacks bracket the handler in order and the observer fires once"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        "SH4-COMPAT-NORMAL: the raw request target is absent from the telemetry records"
+        ["/compat/123"] rec) && ok
+      pure ok
+
+/-! ### SH4-COMPAT-REFUSE — Compat parse-refusal and conversion-failure lifecycles -/
+
+def sh4CompatMalformedRequest : ByteArray :=
+  "GET /compat/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+
+def sh4CompatHeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/compat/431"
+    [("Host", "127.0.0.1"), ("X-A", "1"), ("X-B", "2"), ("X-C", "3")]
+
+def sh4CompatConvertFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Connection", "close")]
+
+def sh4CompatConvertRequest : ByteArray :=
+  requestWithBody "GET" "/compat#bad" sh4CompatConvertFields
+
+def runSh4CompatRefuse : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new
+    [13000, 13042, 13200, 13242, 13400, 13442]
+  let template := sh4CompatTemplate
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun _ =>
+    some template
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let observations ← IO.mkRef (#[] : Array Sh4CompatObservation)
+  let calls ← IO.mkRef (0 : Nat)
+  let state : Sh4CompatState :=
+    { observations := observations, events := rec.events, calls := calls }
+  let config : HttpServerLeanin.Compat.Config :=
+    { limits := ({ maxHeaders := 3 } : HttpServerLeanin.H1.Limits)
+      telemetry? := some telemetry }
+  let client : Nat → LeanIn.Task.EAsync IO.Error
+      (ParsedResponse × ParsedResponse × ByteArray) := fun port => do
+    let r0 ← exchangeOne port sh4CompatMalformedRequest
+    let r1 ← exchangeOne port sh4CompatHeadLimitRequest
+    let conversionWire ← withClient port fun client => do
+      LeanIn.Net.Tcp.send client sh4CompatConvertRequest
+      readToClose client
+    pure (r0, r1, conversionWire)
+  match ← withCompatRoute state config client with
+  | .error error => do
+      reportFailure "SH4-COMPAT-REFUSE: the refusal exchanges complete on the served route"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok (r0, r1, conversionWire) => do
+      let mut ok := true
+      ok := (← checkSh4FixedRefusal "SH4-COMPAT-REFUSE [malformed]" r0 400 true) && ok
+      ok := (← checkSh4FixedRefusal "SH4-COMPAT-REFUSE [head limit]" r1 431 true) && ok
+      ok := (← checkEqBytes
+        "SH4-COMPAT-REFUSE [conversion refusal]: the H1 exchange answers with the fixed 500 empty-body response"
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".toUTF8
+        conversionWire) && ok
+      let callCount ← calls.get
+      ok := (← checkEq "SH4-COMPAT-REFUSE: no refusal exchange invokes the stock handler"
+        0 callCount) && ok
+      let start0 : ServerStart :=
+        { requestId := 0, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let start1 : ServerStart :=
+        { requestId := 1, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let start2 : ServerStart :=
+        { requestId := 2, parseRefusal := false, method := some .get,
+          routeTemplate := some template, headers := sh4CompatConvertFields.toArray }
+      let lifecycle0 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 400 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle1 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 431 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle2 : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some template,
+          outcome := .failure .handler,
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let expectedStarts : Array ServerStart := #[start0, start1, start2]
+      let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+        #[lifecycle0, lifecycle1, lifecycle2]
+      let expectedCompletes : Array ServerComplete := #[
+        { start := start0, lifecycle := lifecycle0 },
+        { start := start1, lifecycle := lifecycle1 },
+        { start := start2, lifecycle := lifecycle2 } ]
+      let recOk ← checkTelemetryRecords
+        ("SH4-COMPAT-REFUSE: the three ServerStart records match the refusal/parse boundaries",
+         "SH4-COMPAT-REFUSE: the three ServerComplete records pair each start with its lifecycle",
+         "SH4-COMPAT-REFUSE: the observer receives the three matching lifecycles in order",
+         "")
+        expectedStarts expectedCompletes expectedLifecycles rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        "SH4-COMPAT-REFUSE: every refusal completes start, complete, and one observer call in order"
+        #["onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete",
+          "onStart", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        "SH4-COMPAT-REFUSE: the raw request targets are absent from the telemetry records"
+        ["/compat/malformed", "/compat/431", "/compat#bad"] rec) && ok
+      pure ok
+
+/-! ### SH4-INERT — omitted and explicit none preserve StdHandler/Compat wire behavior -/
+
+def sh4InertResponseBody : ByteArray := "hello".toUTF8
+def sh4InertPostBody : ByteArray := "data".toUTF8
+
+structure Sh4InertObservation where
+  hook : String
+  target : String
+  bodyBytes : ByteArray
+  taskLocal? : Option LeanIn.Task.Local := none
+
+structure Sh4InertResult where
+  normalGet : ParsedResponse
+  bodyPost : ParsedResponse
+  malformed : ParsedResponse
+  headLimit : ParsedResponse
+
+def sh4InertGetRequest : ByteArray :=
+  requestWithBody "GET" "/inert/ok" [("Host", "127.0.0.1")]
+
+def sh4InertPostRequest : ByteArray :=
+  requestWithBody "POST" "/inert/body"
+    [("Host", "127.0.0.1"), ("Content-Length", toString sh4InertPostBody.size)]
+    sh4InertPostBody
+
+def sh4InertMalformedRequest : ByteArray :=
+  "GET /inert/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+
+def sh4InertHeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/inert/431"
+    [("Host", "127.0.0.1"), ("X-A", "1"), ("X-B", "2"), ("X-C", "3")]
+
+def sh4InertClient (port : Nat) : LeanIn.Task.EAsync IO.Error Sh4InertResult := do
+  let pair ← withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh4InertGetRequest
+    let normal ← readOneOrThrow client
+    LeanIn.Net.Tcp.send client sh4InertPostRequest
+    let bodyPost ← readOneOrThrow client
+    pure (normal, bodyPost)
+  let malformed ← exchangeOne port sh4InertMalformedRequest
+  let headLimit ← exchangeOne port sh4InertHeadLimitRequest
+  pure
+    { normalGet := pair.1
+      bodyPost := pair.2
+      malformed := malformed
+      headLimit := headLimit }
+
+def sh4InertWireEqual (a b : Sh4InertResult) : Bool :=
+  a.normalGet.wire == b.normalGet.wire && a.bodyPost.wire == b.bodyPost.wire &&
+  a.malformed.wire == b.malformed.wire && a.headLimit.wire == b.headLimit.wire
+
+def checkSh4InertBaseline (label : String) (result : Sh4InertResult)
+    (expectedBody : ByteArray) : IO Bool := do
+  let mut ok := true
+  let normalOk (response : ParsedResponse) : Bool :=
+    response.statusCode == 200 && response.body == expectedBody &&
+    headerValues response.headers "Content-Length" ==
+      #[toString expectedBody.size] &&
+    headerValues response.headers "Connection" == #[]
+  ok := (← checkThat
+    s!"{label}: the keep-alive normal GET keeps its 200 exact-body baseline"
+    s!"status {result.normalGet.statusCode}, body {describeBytes result.normalGet.body}, headers {reprStr result.normalGet.headers}"
+    (normalOk result.normalGet)) && ok
+  ok := (← checkThat
+    s!"{label}: the body-bearing POST keeps its 200 exact-body baseline"
+    s!"status {result.bodyPost.statusCode}, body {describeBytes result.bodyPost.body}, headers {reprStr result.bodyPost.headers}"
+    (normalOk result.bodyPost)) && ok
+  ok := (← checkSh4FixedRefusal s!"{label} malformed" result.malformed 400 true) && ok
+  ok := (← checkSh4FixedRefusal s!"{label} head limit" result.headLimit 431 true) && ok
+  pure ok
+
+/-! #### SH4-INERT StdHandler -/
+
+def sh4InertStdHandler (withLocal : Bool) (rec : Recorder)
+    (observations : IO.Ref (Array Sh4InertObservation)) :
+    HttpServerLeanin.StdHandler.Handler :=
+  let record (hook : String) (target : String) (body : ByteArray)
+      (taskLocal? : Option LeanIn.Task.Local) : IO Unit := do
+    observations.modify fun xs => xs.push
+      { hook := hook, target := target, bodyBytes := body, taskLocal? := taskLocal? }
+    rec.events.modify fun xs => xs.push "handler"
+  { onRequest := fun request => do
+      let body ← sh4DrainStdBody request.body
+      let target := toString request.line.uri
+      monadLift (record "onRequest" target body none)
+      pure (sh4StdResponse .ok sh4InertResponseBody)
+    onRequestWithLocal :=
+      if withLocal then
+        some fun ctxLocal request => do
+          let body ← sh4DrainStdBody request.body
+          let target := toString request.line.uri
+          monadLift (record "onRequestWithLocal" target body (some ctxLocal))
+          pure (sh4StdResponse .ok sh4InertResponseBody)
+      else none }
+
+def sh4InertStdConfig (mode : TelemetryMode) : HttpServerLeanin.StdHandler.Config :=
+  match mode with
+  | .omitted =>
+      { date? := none
+        limits := ({ maxHeaders := 3 } : HttpServerLeanin.H1.Limits) }
+  | .explicit telemetry? =>
+      { date? := none
+        limits := ({ maxHeaders := 3 } : HttpServerLeanin.H1.Limits)
+        telemetry? := telemetry? }
+
+structure Sh4InertStdRun where
+  result : Sh4InertResult
+  observations : Array Sh4InertObservation
+
+def runSh4InertStdOnce (withLocal : Bool) (mode : TelemetryMode) :
+    IO (Option Sh4InertStdRun) := do
+  let rec ← Recorder.new
+  let observations ← IO.mkRef (#[] : Array Sh4InertObservation)
+  let handler := sh4InertStdHandler withLocal rec observations
+  let config := sh4InertStdConfig mode
+  match ← withStdRoute handler config sh4InertClient with
+  | .error error => do
+      reportFailure "SH4-INERT(StdHandler): the inert exchanges complete"
+        s!"the route or client failed: {error}"
+      pure none
+  | .ok result => do
+      let obs ← observations.get
+      pure (some { result := result, observations := obs })
+
+def checkSh4InertStdObservations (label : String) (withLocal : Bool)
+    (observations : Array Sh4InertObservation) : IO Bool := do
+  let mut ok := true
+  let expectedHook := if withLocal then "onRequestWithLocal" else "onRequest"
+  let targets := observations.map fun o => o.target
+  ok := (← checkEq s!"{label}: the handler runs for the two normal requests in order"
+    #["/inert/ok", "/inert/body"] targets) && ok
+  let hooks := observations.map fun o => o.hook
+  ok := (← checkThat s!"{label}: the configured handler path serves both normal requests"
+    s!"observed hooks {reprStr hooks}"
+    (observations.all fun o => o.hook == expectedHook)) && ok
+  match observations[0]?, observations[1]? with
+  | some o0, some o1 => do
+      ok := (← checkThat s!"{label}: the handlers read the expected request bodies"
+        s!"observed bodies {o0.bodyBytes.size}, {o1.bodyBytes.size}"
+        (o0.bodyBytes.isEmpty && o1.bodyBytes == sh4InertPostBody)) && ok
+      if withLocal then do
+        let defaultLocalOk (taskLocal : LeanIn.Task.Local) : Bool :=
+          taskLocal.requestId == 0 && taskLocal.traceContext.isAbsent &&
+          taskLocal.deadline == none && taskLocal.trace == ""
+        let localOk (o : Sh4InertObservation) : Bool :=
+          match o.taskLocal? with
+          | some taskLocal => defaultLocalOk taskLocal
+          | none => false
+        let describeLocals := String.intercalate ", "
+          (observations.toList.map fun o =>
+            match o.taskLocal? with
+            | some taskLocal =>
+                s!"id={taskLocal.requestId} trace={reprStr taskLocal.traceContext}"
+            | none => "none")
+        ok := (← checkThat
+          s!"{label}: onRequestWithLocal receives the default Task.Local with absent TraceContext and request id 0"
+          s!"observed locals [{describeLocals}]"
+          (observations.all localOk)) && ok
+      else do
+        ok := (← checkThat
+          s!"{label}: a handler without onRequestWithLocal leaves its onRequest local unset"
+          "an observation carried a local without onRequestWithLocal"
+          (observations.all fun o => o.taskLocal?.isNone)) && ok
+  | _, _ => do
+      reportFailure s!"{label}: the two normal handler observations are recorded"
+        s!"observed {observations.size} observations"
+      ok := false
+  pure ok
+
+def runSh4InertStdKind (withLocal : Bool) (labelPrefix : String) : IO Bool := do
+  match ← runSh4InertStdOnce withLocal .omitted with
+  | none => pure false
+  | some omitted => do
+      let mut ok := true
+      let omittedLabel := s!"{labelPrefix}(omitted)"
+      ok := (← checkSh4InertBaseline omittedLabel omitted.result sh4InertResponseBody) && ok
+      ok := (← checkSh4InertStdObservations omittedLabel withLocal omitted.observations) && ok
+      match ← runSh4InertStdOnce withLocal (.explicit none) with
+      | none => pure false
+      | some noneRun => do
+          let noneLabel := s!"{labelPrefix}(explicit none)"
+          ok := (← checkSh4InertBaseline noneLabel noneRun.result sh4InertResponseBody) && ok
+          ok := (← checkSh4InertStdObservations noneLabel withLocal noneRun.observations) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: omitted and explicit none produce identical wire bytes"
+            "the inert wire bytes differ between omitted and explicit none"
+            (sh4InertWireEqual omitted.result noneRun.result)) && ok
+          let sameObs := omitted.observations.size == noneRun.observations.size &&
+            (List.range omitted.observations.size).all fun index =>
+              match omitted.observations[index]?, noneRun.observations[index]? with
+              | some a, some b =>
+                  a.hook == b.hook && a.target == b.target && a.bodyBytes == b.bodyBytes &&
+                  (match a.taskLocal?, b.taskLocal? with
+                    | none, none => true
+                    | some x, some y => localsEqual x y
+                    | _, _ => false)
+              | _, _ => false
+          ok := (← checkThat
+            s!"{labelPrefix}: omitted and explicit none produce identical handler observations"
+            "the handler observations differ between omitted and explicit none"
+            sameObs) && ok
+          pure ok
+
+/-! #### SH4-INERT Compat -/
+
+def sh4InertCompatConfig (mode : TelemetryMode) : HttpServerLeanin.Compat.Config :=
+  match mode with
+  | .omitted => { limits := ({ maxHeaders := 3 } : HttpServerLeanin.H1.Limits) }
+  | .explicit telemetry? =>
+      { limits := ({ maxHeaders := 3 } : HttpServerLeanin.H1.Limits)
+        telemetry? := telemetry? }
+
+structure Sh4InertCompatRun where
+  result : Sh4InertResult
+  observations : Array Sh4CompatObservation
+  calls : Nat
+
+def runSh4InertCompatOnce (mode : TelemetryMode) :
+    IO (Option Sh4InertCompatRun) := do
+  let rec ← Recorder.new
+  let observations ← IO.mkRef (#[] : Array Sh4CompatObservation)
+  let calls ← IO.mkRef (0 : Nat)
+  let state : Sh4CompatState :=
+    { observations := observations, events := rec.events, calls := calls }
+  let config := sh4InertCompatConfig mode
+  match ← withCompatRoute state config sh4InertClient with
+  | .error error => do
+      reportFailure "SH4-INERT(Compat): the inert exchanges complete"
+        s!"the route or client failed: {error}"
+      pure none
+  | .ok result => do
+      let obs ← observations.get
+      let callCount ← calls.get
+      pure (some { result := result, observations := obs, calls := callCount })
+
+def checkSh4InertCompatObservations (label : String)
+    (observations : Array Sh4CompatObservation) (calls : Nat) : IO Bool := do
+  let mut ok := true
+  ok := (← checkEq s!"{label}: the stock handler runs for the two normal requests"
+    2 calls) && ok
+  let targets := observations.map fun o => o.target
+  ok := (← checkEq s!"{label}: the stock handler observes the two normal targets in order"
+    #["/inert/ok", "/inert/body"] targets) && ok
+  match observations[0]?, observations[1]? with
+  | some o0, some o1 => do
+      ok := (← checkThat s!"{label}: the stock handlers read the expected request bodies"
+        s!"observed bodies {o0.bodyBytes.size}, {o1.bodyBytes.size}"
+        (o0.bodyBytes.isEmpty && o1.bodyBytes == sh4InertPostBody)) && ok
+  | _, _ => do
+      reportFailure s!"{label}: the two stock handler observations are recorded"
+        s!"observed {observations.size} observations"
+      ok := false
+  pure ok
+
+def runSh4InertCompatKind : IO Bool := do
+  match ← runSh4InertCompatOnce .omitted with
+  | none => pure false
+  | some omitted => do
+      let mut ok := true
+      let omittedLabel := "SH4-INERT(Compat)(omitted)"
+      ok := (← checkSh4InertBaseline omittedLabel omitted.result sh4CompatResponseBody) && ok
+      ok := (← checkSh4InertCompatObservations omittedLabel
+        omitted.observations omitted.calls) && ok
+      match ← runSh4InertCompatOnce (.explicit none) with
+      | none => pure false
+      | some noneRun => do
+          let noneLabel := "SH4-INERT(Compat)(explicit none)"
+          ok := (← checkSh4InertBaseline noneLabel noneRun.result sh4CompatResponseBody) && ok
+          ok := (← checkSh4InertCompatObservations noneLabel
+            noneRun.observations noneRun.calls) && ok
+          ok := (← checkThat
+            "SH4-INERT(Compat): omitted and explicit none produce identical wire bytes"
+            "the inert wire bytes differ between omitted and explicit none"
+            (sh4InertWireEqual omitted.result noneRun.result)) && ok
+          let sameObs := omitted.observations.size == noneRun.observations.size &&
+            (List.range omitted.observations.size).all fun index =>
+              match omitted.observations[index]?, noneRun.observations[index]? with
+              | some a, some b =>
+                  a.target == b.target && a.bodyBytes == b.bodyBytes
+              | _, _ => false
+          ok := (← checkThat
+            "SH4-INERT(Compat): omitted and explicit none produce identical handler observations"
+            "the handler observations differ between omitted and explicit none"
+            sameObs) && ok
+          pure ok
+
+def runSh4Inert : IO Bool := do
+  let stdLocal ← runSh4InertStdKind true "SH4-INERT(StdHandler onRequestWithLocal)"
+  let stdPlain ← runSh4InertStdKind false "SH4-INERT(StdHandler onRequest)"
+  let compat ← runSh4InertCompatKind
+  pure (stdLocal && stdPlain && compat)
+
 /-! ## Entry point -/
 
 def runAll : IO UInt32 := do
@@ -3587,11 +4436,17 @@ def runAll : IO UInt32 := do
   let sh3Cancel ← runSh3Cancel
   let sh3Local ← runSh3Local
   let sh3Inert ← runSh3Inert
+  let sh4StdNormal ← runSh4StdNormal
+  let sh4StdRefuse ← runSh4StdRefuse
+  let sh4CompatNormal ← runSh4CompatNormal
+  let sh4CompatRefuse ← runSh4CompatRefuse
+  let sh4Inert ← runSh4Inert
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   let allOk := normal && parse && limits && framing && stream && localOk && inert
     && sh2Normal && sh2Refuse && sh2Local && sh2Inert
     && sh3Normal && sh3Refuse && sh3Cancel && sh3Local && sh3Inert
+    && sh4StdNormal && sh4StdRefuse && sh4CompatNormal && sh4CompatRefuse && sh4Inert
   if allOk && failures == 0 then do
     IO.println s!"Server telemetry contract: all assertions passed ({passes} PASS, {failures} FAIL)"
     pure 0
