@@ -1,17 +1,23 @@
 /-
-  Unified cleartext streaming-sink route contract.
+  Unified cleartext and TLS streaming-sink route contract.
 
   Actor: a check-owned loopback cleartext client (raw TCP H1/client or raw h2c frames built from
-  the public `Http.H2.Codec` and the existing `H2Peer` helpers) and a check-owned owner of an H1
-  `PinnedResponsePlanHandler` and an H2 `H2ResponsePlanHandler`, driving the public
-  `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` entry on one loopback listener.
+  the public `Http.H2.Codec` and the existing `H2Peer` helpers), independent OpenSSL client peers
+  (the tracked `check/contracts/server-tls-h2-peer.c` executable supplied with `--peer <path>`),
+  and a check-owned owner of an H1 `PinnedResponsePlanHandler` and an H2
+  `H2ResponsePlanHandler`, driving the public
+  `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` cleartext entry and the public
+  `HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` TLS entry on loopback
+  listeners.
 
-  Boundary: the public route entry, the announced loopback `127.0.0.1` listener/port, the raw TCP
-  wire bytes of the selected protocol, the handler-visible `PinnedStreamingRequest`/`H2Request`
-  and producer-visible `ResponseSink`/`H2ResponseSink` operations, the public
-  `onFailure`/`onBodyFailure`/`onAccepted?`/`announce` callbacks and the public
-  `ServerTelemetry`/`H2ServerTelemetry` callbacks. No route, connection runtime, job, pool, cell,
-  or session internals are reached.
+  Boundary: the public route entries, the announced loopback `127.0.0.1` listener/port, the raw
+  TCP wire bytes or TLS plaintext bytes of the selected protocol, the peer-reported TLS handshake
+  facts (verified certificate, selected ALPN, alert and close), the handler-visible
+  `PinnedStreamingRequest`/`H2Request` and producer-visible `ResponseSink`/`H2ResponseSink`
+  operations, the public `onFailure`/`onBodyFailure`/`onAccepted?`/`announce`/`onTlsFailure`
+  callbacks and the public `ServerTelemetry`/`H2ServerTelemetry` callbacks. No route, connection
+  runtime, job, pool, cell, or session internals are reached. Certificates, keys and the peer
+  executable are generated under a private temporary directory and removed on exit.
 
   Given: each row starts its own unified listener on an ephemeral `127.0.0.1` port with
   check-owned handlers, gates, signals and registers; H1 requests and h2c frames are constructed
@@ -70,13 +76,50 @@
        `H2ServerTelemetry` alongside counting legacy `telemetry`/`streamLocal` factories fires
        only `onStart`/`localContext`/`onComplete` once per stream on both `.mailbox` and
        `.inline`, with the handler observing only the new marker local.
+    U9 `tls-alpn-selection-h1-h2-sink` — one TLS context with ALPN `["h2", "http/1.1"]` and
+       policy `.require` serves concurrent TLS peers selecting `http/1.1` and `h2`; the H1
+       streaming plan commits its head before gated pieces, preserves piece order/no-lookahead,
+       empty-write behavior and terminal chunk/trailers, then serves a keep-alive finite request
+       on the same TLS connection; the H2 plan completes the preface/SETTINGS exchange, commits
+       HEADERS before gated DATA pieces, ends with an empty END_STREAM DATA and serves a finite
+       stream; handler/producer events stay protocol-disjoint, `onBodyFailure` and
+       `onTlsFailure` stay empty, and H2 `onFailure` records only the normal clean peer-close
+       `.connection transport closed` observation.
+    U10 `tls-prebind-and-alpn-refusal-containment` — released and empty-ALPN `allowNone` contexts
+       are refused before bind with `.error (.refused .setup none)` without announcement, handler
+       runs, callbacks or context mutation; context creation refuses unsupported ALPN entries
+       with the same setup-refusal shape; a compatible listener refuses no-ALPN and unsupported
+       ALPN offers with `.handshake (.noCommonAlpn ...)` and handshake alert 120, contains an
+       aborted/truncated connection with one truncated read failure, serves sibling H1 and H2
+       connections on the same listener, and a nonempty `allowNone` context selects H1 for a
+       no-ALPN peer.
+    U11 `tls-h1-streaming-sink-semantics` — over TLS H1 streaming-sink plans commit and flush
+       heads before gated pieces, deliver exact ordered chunked pieces/trailers with empty-write
+       behavior and keep-alive finite/head-only/bodyless parity against a raw H1 sink route
+       control; peer `close_notify` closes the sink without a terminal chunk and with no TLS
+       failure; abrupt truncation reports one truncated read failure through `onTlsFailure` and
+       leaves siblings serving; a handler failure reports its exact error once to
+       `onBodyFailure`; a gated producer with an aborted peer does not block route return or
+       teardown, with no blocking-pool pinning; and a streaming plan requested with
+       `Connection: close` (U11-E `tls-h1-streaming-connection-close`) completes with the exact
+       head, chunks and trailers and a clean peer-observed close_notify/EOF with empty
+       `onTlsFailure`/`onBodyFailure`, all sink operations `.ok`, and no spurious
+       transport-closed or cancelled failure, beside a same-run keep-alive control.
+    U12 `tls-telemetry-both-branches` — enabled H1 `ServerTelemetry` and H2
+       `H2ServerTelemetry` over TLS report per-request start/complete brackets with decoded
+       headers, method, resolved template without the raw path, handler/producer-visible marker
+       `Task.Local`, terminal status, exact payload bytes and present nonnegative duration for
+       concurrent and unmatched-path H1/h2 requests, with authoritative H2 server telemetry
+       keeping legacy telemetry/streamLocal counters at zero and H1 legacy observer firing once
+       per request; inert runs (`telemetry? := none`, H2 `serverTelemetry := some {}` with
+       counting legacy telemetry/streamLocal) keep counters at zero, observe the default
+       uninstalled `Task.Local`, and match cleartext unified route controls.
 
-  Why: the new cleartext unified route is the additive public surface that selects h2c prior
-  knowledge or HTTP/1.1 from a buffered connection prefix on one listener; its protocol
-  selection, wiring, containment, controls and telemetry must hold through the public boundary.
+  Why: the unified routes serve H1 and H2 streaming-sink plans on one listener with protocol
+  selection, connection-local containment, controls and telemetry over the public boundary.
 
-  Run from the repository root:
-    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && timeout --kill-after=1s 120s lake exe http-server-leanin-unified-sink-contract'
+  Run from the repository root (the tracked C peer is compiled into a temporary directory):
+    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:=/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
 -/
 import Http.H1
 import Http.H2
@@ -85,6 +128,7 @@ import Http.Telemetry
 import Http.Wire
 import HttpServerLeanin
 import HttpServerLeanin.H1
+import HttpServerLeanin.Tls
 import H2Peer
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
@@ -96,6 +140,7 @@ import LeanIn.Task.Basic
 import LeanIn.Task.Error
 import LeanIn.Task.Sync
 import Std.Sync.Mutex
+import Tls
 
 open Http
 open Http.Server
@@ -243,6 +288,9 @@ def mutexPush {α : Type} (m : Std.Mutex (Array α)) (value : α) : IO Unit :=
 
 def mutexRead {α : Type} (m : Std.Mutex α) : IO α :=
   m.atomically do pure (← get)
+
+def mutexBumpNat (m : Std.Mutex Nat) : IO Unit :=
+  m.atomically do set ((← get) + 1)
 
 def pinnedIO {α : Type} (action : IO α) : LeanIn.Runtime.Pinned α :=
   LeanIn.Runtime.Pinned.awaitShared
@@ -2717,24 +2765,2417 @@ def runU8 : IO Bool := do
   let inlineOk ← u8RunForward .inline "inline"
   pure (defaultOk && inertOk && inertCountersOk && mailboxOk && inlineOk)
 
+
+/-! ## TLS helpers, peer process and route harness -/
+
+def gateWaitIO (gate : Gate) : IO Unit :=
+  gate.state.atomicallyOnce gate.cv
+    (pred := do return (← get))
+    (k := pure ())
+
+def tlsHexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+
+def tlsBytesToHex (bytes : ByteArray) : String :=
+  String.mk (bytes.toList.flatMap fun byte =>
+    let n := byte.toNat
+    [tlsHexDigit (n / 16), tlsHexDigit (n % 16)])
+
+def tlsHexNibble (c : Char) : Option Nat :=
+  let n := c.toNat
+  if n >= 48 && n <= 57 then some (n - 48)
+  else if n >= 97 && n <= 102 then some (n - 87)
+  else if n >= 65 && n <= 70 then some (n - 55)
+  else none
+
+def tlsDecodeHexAux : List Char → ByteArray → Except String ByteArray
+  | [], acc => .ok acc
+  | first :: second :: rest, acc =>
+      match tlsHexNibble first, tlsHexNibble second with
+      | some hi, some lo => tlsDecodeHexAux rest (acc.push (UInt8.ofNat (hi * 16 + lo)))
+      | _, _ => .error "invalid hex digit"
+  | [_], _ => .error "odd-length hex string"
+
+def tlsDecodeHex (text : String) : Except String ByteArray :=
+  tlsDecodeHexAux text.toList ByteArray.empty
+
+partial def tlsFindSubBytes (needle haystack : ByteArray) (start : Nat := 0) : Option Nat :=
+  let rec go (i : Nat) : Option Nat :=
+    if needle.size == 0 then some i
+    else if i + needle.size > haystack.size then none
+    else if haystack.extract i (i + needle.size) == needle then some i
+    else go (i + 1)
+  go start
+
+def tlsRunOpenSsl (label : String) (args : Array String) : IO Unit := do
+  let output ← IO.Process.output { cmd := "openssl", args := args }
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"{label}: openssl exited {output.exitCode}: {output.stderr.trimAscii.toString}")
+
+def tlsGenerateFixtures (dir : String) : IO Unit := do
+  let serverCaCert := dir ++ "/server-ca.crt"
+  let serverCaKey := dir ++ "/server-ca.key"
+  let serverCert := dir ++ "/server.crt"
+  let serverKey := dir ++ "/server.key"
+  let serverExt := dir ++ "/server.ext"
+  tlsRunOpenSsl "server CA" #[
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", serverCaKey, "-out", serverCaCert, "-days", "2",
+    "-subj", "/CN=unified sink contract server CA",
+    "-addext", "basicConstraints=critical,CA:TRUE",
+    "-addext", "keyUsage=critical,keyCertSign,cRLSign"]
+  IO.FS.writeFile serverExt
+    ("basicConstraints=critical,CA:FALSE\n"
+      ++ "keyUsage=critical,digitalSignature,keyEncipherment\n"
+      ++ "extendedKeyUsage=serverAuth\n"
+      ++ "subjectAltName=DNS:localhost\n")
+  tlsRunOpenSsl "server key and request" #[
+    "req", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", serverKey, "-out", dir ++ "/server.csr", "-subj", "/CN=localhost"]
+  tlsRunOpenSsl "server certificate signing" #[
+    "x509", "-req", "-in", dir ++ "/server.csr", "-CA", serverCaCert, "-CAkey", serverCaKey,
+    "-CAcreateserial", "-out", serverCert, "-days", "2", "-sha256", "-extfile", serverExt]
+
+def tlsConfigFor (dir : String) (alpn : Array String := #["h2", "http/1.1"])
+    (policy : Tls.Server.AlpnPolicy := .require) : ServerTlsConfig :=
+  { serverCertFile := dir ++ "/server.crt"
+    serverKeyFile := dir ++ "/server.key"
+    caFile := none
+    requireClientCert := false
+    alpn := alpn
+    alpnPolicy := policy
+    handshakeDeadline? := none }
+
+def tlsFreeQuietly (ctx : ServerTlsContext) : IO Unit := do
+  try ServerTlsContext.free ctx catch _ => pure ()
+
+def tlsNewContext (label : String) (cfg : ServerTlsConfig) :
+    IO (Except String ServerTlsContext) := do
+  match ← ServerTlsContext.new cfg with
+  | .error error => pure (.error s!"{label}: ServerTlsContext.new refused with {repr error}")
+  | .ok ctx => pure (.ok ctx)
+
+abbrev TlsPeerChild := IO.Process.Child
+  { stdin := .piped, stdout := .piped, stderr := .inherit }
+
+structure TlsPeer where
+  child : TlsPeerChild
+  report : IO.Ref (List (String × String))
+  ready : IO.Ref Bool
+  buffer : IO.Ref ByteArray
+  frames : IO.Ref (Array H2Frame)
+  eof : IO.Ref Bool
+  shutdown : IO.Ref Bool
+  alert : IO.Ref Nat
+
+def tlsReadLineOpt (handle : IO.FS.Handle) (limit : Nat) : IO (Option String) := do
+  let mut bytes : Array UInt8 := #[]
+  let mut sawAny := false
+  let mut done := false
+  while !done && bytes.size < limit do
+    let chunk ← handle.read 1
+    if chunk.size == 0 then
+      done := true
+    else do
+      sawAny := true
+      let byte := chunk.get! 0
+      if byte == 10 then done := true
+      else if byte == 13 then pure ()
+      else bytes := bytes.push byte
+  if !sawAny && bytes.isEmpty then pure none
+  else pure (some (String.fromUTF8? (ByteArray.mk bytes) |>.getD ""))
+
+def tlsParseKvLine (line : String) : Option (String × String) :=
+  match line.splitOn "=" with
+  | [] => none
+  | key :: rest => some (key, String.intercalate "=" rest)
+
+def tlsKvPairs (tokens : List String) : List (String × String) :=
+  tokens.filterMap fun token =>
+    match token.splitOn "=" with
+    | [] => none
+    | key :: rest =>
+        if key.isEmpty then none
+        else some (key, String.intercalate "=" rest)
+
+def tlsKvGet (pairs : List (String × String)) (key : String) : Option String :=
+  (pairs.find? fun pair => pair.1 == key).map fun pair => pair.2
+
+def tlsKvBool (pairs : List (String × String)) (key : String) (default : Bool) : Bool :=
+  match tlsKvGet pairs key with
+  | some "1" => true
+  | some "0" => false
+  | some _ => default
+  | none => default
+
+def tlsKvNat (pairs : List (String × String)) (key : String) (default : Nat) : Nat :=
+  match tlsKvGet pairs key with
+  | some value => value.toNat? |>.getD default
+  | none => default
+
+def tlsSpawnPeer (peerPath : String) (port : Nat) (dir : String)
+    (alpnArgs : Array String) : IO TlsPeer := do
+  let args := #["--connect", s!"127.0.0.1:{port}", "--ca", dir ++ "/server-ca.crt",
+                "--host", "localhost", "--min-version", "tls1.3", "--max-version", "tls1.3"]
+                ++ alpnArgs
+  let child : TlsPeerChild ← IO.Process.spawn {
+    cmd := peerPath
+    args := args
+    stdin := .piped
+    stdout := .piped
+    stderr := .inherit }
+  pure { child := child
+         report := ← IO.mkRef ([] : List (String × String))
+         ready := ← IO.mkRef false
+         buffer := ← IO.mkRef ByteArray.empty
+         frames := ← IO.mkRef (#[] : Array H2Frame)
+         eof := ← IO.mkRef false
+         shutdown := ← IO.mkRef false
+         alert := ← IO.mkRef (0 : Nat) }
+
+def tlsPeerSendLine (peer : TlsPeer) (line : String) : IO Unit := do
+  peer.child.stdin.putStr (line ++ "\n")
+  peer.child.stdin.flush
+
+def tlsPeerReadLine (peer : TlsPeer) (limit : Nat := 1024) : IO String := do
+  match ← tlsReadLineOpt peer.child.stdout limit with
+  | none => throw (IO.userError "the TLS peer closed its output before a reply line")
+  | some line => pure line.trimAscii.toString
+
+def tlsPeerCompleteHandshake (peer : TlsPeer) : IO Unit := do
+  let mut ready := false
+  let mut closed := false
+  let mut guard := 0
+  while !ready && !closed && guard < 64 do
+    guard := guard + 1
+    match ← tlsReadLineOpt peer.child.stdout 4096 with
+    | none =>
+        let report ← peer.report.get
+        throw (IO.userError
+          s!"the TLS peer ended before reporting ready or closed; report={reprStr report}")
+    | some raw =>
+        let line := raw.trimAscii.toString
+        if line.isEmpty then pure ()
+        else
+          match tlsParseKvLine line with
+          | none => pure ()
+          | some (key, value) =>
+              if key == "ready" && value == "1" then
+                ready := true
+              else if key == "closed" && value == "1" then
+                closed := true
+              else
+                peer.report.modify fun entries => entries ++ [(key, value)]
+  unless ready || closed do
+    throw (IO.userError "the TLS peer printed neither ready nor closed")
+  peer.ready.set ready
+
+def tlsPeerReportGet (peer : TlsPeer) (key : String) : IO (Option String) := do
+  let report ← peer.report.get
+  pure ((report.find? fun entry => entry.1 == key).map fun entry => entry.2)
+
+def tlsCheckPeerReport (label : String) (peer : TlsPeer)
+    (expectations : Array (String × String)) : IO Bool := do
+  let mut ok := true
+  for expectation in expectations do
+    match ← tlsPeerReportGet peer expectation.1 with
+    | none =>
+        let report ← peer.report.get
+        ok := (← checkThat s!"{label}: peer report {expectation.1}"
+          s!"missing; report={reprStr report}" false) && ok
+    | some actual =>
+        ok := (← checkEq s!"{label}: peer report {expectation.1}"
+          expectation.2 actual) && ok
+  pure ok
+
+structure TlsPeerRead where
+  data : ByteArray := ByteArray.empty
+  eof : Bool := false
+  shutdown : Bool := false
+  alert : Nat := 0
+  idle : Bool := false
+
+def tlsParseCommandReply (label : String) (line : String) :
+    IO (String × List (String × String)) := do
+  let heading := label ++ " "
+  if !line.startsWith heading then
+    throw (IO.userError s!"peer reply {reprStr line} does not start with {reprStr heading}")
+  let rest := (line.drop heading.length).toString
+  if rest.startsWith "eof=" || rest.startsWith "idle=" then
+    pure ("", tlsKvPairs (rest.splitOn " "))
+  else
+    match rest.splitOn " " with
+    | hex :: tail => pure (hex, tlsKvPairs tail)
+    | [] => pure ("", [])
+
+def tlsDecodeHexOrThrow (label : String) (text : String) : IO ByteArray := do
+  match tlsDecodeHex text with
+  | .ok bytes => pure bytes
+  | .error detail => throw (IO.userError s!"{label} reply carried invalid hex: {detail}")
+
+def tlsPeerRawRead (peer : TlsPeer) (max : Nat) : IO TlsPeerRead := do
+  tlsPeerSendLine peer s!"READ {max}"
+  let line ← tlsPeerReadLine peer 200000
+  if line.startsWith "ERROR " then
+    throw (IO.userError s!"peer READ failed: {line}")
+  let (hex, pairs) ← tlsParseCommandReply "RECV" line
+  let data ← tlsDecodeHexOrThrow "RECV" hex
+  pure { data := data, eof := tlsKvBool pairs "eof" false,
+         shutdown := tlsKvBool pairs "shutdown" false,
+         alert := tlsKvNat pairs "alert" 0 }
+
+def tlsPeerAbsorb (peer : TlsPeer) (read : TlsPeerRead) : IO Unit := do
+  if read.data.size > 0 then
+    peer.buffer.modify fun buffer => buffer ++ read.data
+  if read.eof then peer.eof.set true
+  if read.shutdown then peer.shutdown.set true
+  if read.alert != 0 then peer.alert.set read.alert
+
+def tlsPeerSendBytes (peer : TlsPeer) (bytes : ByteArray) : IO Unit := do
+  tlsPeerSendLine peer ("SEND " ++ tlsBytesToHex bytes)
+  let reply ← tlsPeerReadLine peer 1024
+  if reply.startsWith "SENT " then
+    let count := ((reply.drop 5).toString.trimAscii.toString).toNat?
+    if count == some bytes.size then pure ()
+    else throw (IO.userError
+      s!"peer SEND acknowledged {reprStr reply} for {bytes.size} octets")
+  else throw (IO.userError s!"peer SEND failed: {reprStr reply}")
+
+def tlsPeerSendFrames (peer : TlsPeer) (frames : Array H2Frame) : IO Unit := do
+  match H2Peer.encodeFrames frames with
+  | .error message => throw (IO.userError message)
+  | .ok bytes => tlsPeerSendBytes peer bytes
+
+def tlsPeerSendHandshake (peer : TlsPeer) : IO Unit := do
+  match H2Peer.clientHandshakeBytes Http.H2.clientSettings with
+  | .error message => throw (IO.userError message)
+  | .ok bytes => tlsPeerSendBytes peer bytes
+
+def tlsPeerClose (peer : TlsPeer) : IO UInt32 := do
+  tlsPeerSendLine peer "CLOSE"
+  let reply ← tlsPeerReadLine peer 1024
+  if reply != "CLOSED" then
+    throw (IO.userError s!"peer CLOSE reply {reprStr reply}")
+  peer.child.wait
+
+def tlsPeerAbort (peer : TlsPeer) : IO UInt32 := do
+  tlsPeerSendLine peer "ABORT"
+  let reply ← tlsPeerReadLine peer 1024
+  if reply != "ABORTED" then
+    throw (IO.userError s!"peer ABORT reply {reprStr reply}")
+  peer.child.wait
+
+def tlsPeerShutdown (peer : TlsPeer) : IO Unit := do
+  tlsPeerSendLine peer "SHUTDOWN"
+  let reply ← tlsPeerReadLine peer 1024
+  if reply != "SHUTDOWN sent=1" then
+    throw (IO.userError s!"peer SHUTDOWN reply {reprStr reply}")
+
+partial def tlsPeerEnsureContains (peer : TlsPeer) (needle : ByteArray) : IO Unit := do
+  let buf ← peer.buffer.get
+  if (tlsFindSubBytes needle buf).isSome then pure ()
+  else if ← peer.eof.get then
+    throw (IO.userError s!"the TLS peer stream ended before {reprStr needle}")
+  else do
+    let read ← tlsPeerRawRead peer 65536
+    tlsPeerAbsorb peer read
+    tlsPeerEnsureContains peer needle
+
+def tlsPeerTakeBytes (peer : TlsPeer) (count : Nat) : IO ByteArray := do
+  let mut guard := 0
+  while guard < 256 do
+    guard := guard + 1
+    let buf ← peer.buffer.get
+    if buf.size >= count then do
+      let taken := buf.extract 0 count
+      peer.buffer.set (buf.extract count buf.size)
+      return taken
+    else if ← peer.eof.get then
+      throw (IO.userError
+        s!"the TLS peer stream ended after {buf.size} of {count} required octets")
+    else do
+      let read ← tlsPeerRawRead peer 65536
+      tlsPeerAbsorb peer read
+  throw (IO.userError "the TLS peer buffer guard expired")
+
+def tlsPeerTakeHead (peer : TlsPeer) : IO ByteArray := do
+  tlsPeerEnsureContains peer "\r\n\r\n".toUTF8
+  let buf ← peer.buffer.get
+  match tlsFindSubBytes "\r\n\r\n".toUTF8 buf with
+  | none => throw (IO.userError "the TLS response head did not complete")
+  | some index =>
+      let length := index + 4
+      let head := buf.extract 0 length
+      peer.buffer.set (buf.extract length buf.size)
+      pure head
+
+def tlsPeerReadToEof (peer : TlsPeer) : IO ByteArray := do
+  let mut acc ← peer.buffer.get
+  peer.buffer.set ByteArray.empty
+  let mut reading := true
+  let mut guard := 0
+  while reading && guard < 1024 do
+    guard := guard + 1
+    let read ← tlsPeerRawRead peer 65536
+    acc := acc ++ read.data
+    if read.eof then peer.eof.set true
+    if read.shutdown then peer.shutdown.set true
+    if read.alert != 0 then peer.alert.set read.alert
+    if read.eof || read.shutdown then reading := false
+  pure acc
+
+def tlsDecodeOneFrame (buffer : ByteArray) :
+    Except String (Option (H2Frame × ByteArray)) :=
+  match Http.H2.Codec.decode buffer 0 with
+  | .ok (frame, consumed) => .ok (some (frame, buffer.extract consumed buffer.size))
+  | .error .incompleteHeader => .ok none
+  | .error (.incompletePayload _ _) => .ok none
+  | .error error => .error s!"the server sent a frame the codec refused: {reprStr error}"
+
+partial def tlsPeerNextFrame? (peer : TlsPeer) : IO (Option H2Frame) := do
+  let buffer ← peer.buffer.get
+  match tlsDecodeOneFrame buffer with
+  | .error message => throw (IO.userError message)
+  | .ok (some (frame, rest)) =>
+      peer.buffer.set rest
+      peer.frames.modify fun frames => frames.push frame
+      pure (some frame)
+  | .ok none =>
+      if ← peer.eof.get then
+        if buffer.isEmpty then pure none
+        else throw (IO.userError
+          s!"the server stream ended with an incomplete HTTP/2 frame ({buffer.size} octets)")
+      else do
+        let read ← tlsPeerRawRead peer 65536
+        tlsPeerAbsorb peer read
+        tlsPeerNextFrame? peer
+
+def tlsPeerNextFrame (peer : TlsPeer) : IO H2Frame := do
+  match ← tlsPeerNextFrame? peer with
+  | some frame => pure frame
+  | none => throw (IO.userError "the server closed before the expected frame")
+
+partial def tlsPeerCleanClose (peer : TlsPeer) : IO TlsPeerRead := do
+  tlsPeerShutdown peer
+  let mut last : TlsPeerRead := {}
+  let mut done := false
+  let mut guard := 0
+  while !done && guard < 64 do
+    guard := guard + 1
+    let read ← tlsPeerRawRead peer 65536
+    tlsPeerAbsorb peer read
+    last := read
+    if read.eof then done := true
+  unless done do
+    throw (IO.userError "the TLS peer did not observe the server close_notify")
+  pure last
+
+def tlsPeerBufferedEmpty (peer : TlsPeer) : IO Bool := do
+  let buf ← peer.buffer.get
+  pure buf.isEmpty
+
+partial def tlsH2ReadResponseHead (peer : TlsPeer) (streamId : UInt32)
+    (build : H2Peer.ResponseBuild) (frames : Array H2Frame) :
+    IO (H2Peer.ResponseBuild × Array H2Frame) := do
+  if build.status.isSome && build.pending.isNone then
+    pure (build, frames)
+  else
+    match ← tlsPeerNextFrame? peer with
+    | none => throw (IO.userError "the server closed before the response head arrived")
+    | some frame =>
+        if frame.streamId == streamId then
+          match H2Peer.feedFrameToResponse build frame with
+          | .error message => throw (IO.userError message)
+          | .ok next => tlsH2ReadResponseHead peer streamId next (frames.push frame)
+        else
+          tlsH2ReadResponseHead peer streamId build frames
+
+partial def tlsH2FinishResponse (peer : TlsPeer) (streamId : UInt32)
+    (build : H2Peer.ResponseBuild) (frames : Array H2Frame) :
+    IO (H2Peer.WireResponse × Array H2Frame) := do
+  if build.complete then
+    pure ({ status := build.status, fields := build.fields, body := build.body,
+            trailers := build.trailers }, frames)
+  else
+    match ← tlsPeerNextFrame? peer with
+    | none => throw (IO.userError "the server closed before the response completed")
+    | some frame =>
+        if frame.streamId == streamId then
+          match H2Peer.feedFrameToResponse build frame with
+          | .error message => throw (IO.userError message)
+          | .ok next => tlsH2FinishResponse peer streamId next (frames.push frame)
+        else
+          tlsH2FinishResponse peer streamId build frames
+
+partial def tlsH2NextStreamFrame (peer : TlsPeer) (streamId : UInt32) : IO H2Frame := do
+  match ← tlsPeerNextFrame? peer with
+  | none => throw (IO.userError s!"the server closed before a frame for stream {streamId}")
+  | some frame =>
+      if frame.streamId == streamId then pure frame
+      else tlsH2NextStreamFrame peer streamId
+
+def tlsH2ReadRequestlessResponse (peer : TlsPeer) (streamId : UInt32) :
+    IO (H2Peer.WireResponse × Array H2Frame) := do
+  let (build0, headFrames) ← tlsH2ReadResponseHead peer streamId ({} : H2Peer.ResponseBuild) #[]
+  tlsH2FinishResponse peer streamId build0 headFrames
+
+partial def tlsH2BarrierFrames (peer : TlsPeer) (acc : Array H2Frame := #[]) :
+    IO (Array H2Frame) := do
+  let frame ← tlsPeerNextFrame peer
+  let acc := acc.push frame
+  if frame.frameType == .ping && Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.ack then
+    pure acc
+  else tlsH2BarrierFrames peer acc
+
+def tlsH2Barrier (peer : TlsPeer) : IO (Array H2Frame) := do
+  tlsPeerSendFrames peer #[h2PingFrame]
+  tlsH2BarrierFrames peer
+
+structure TlsRouteRun (α : Type) where
+  routeResult : Except String Unit
+  clientResult : Except String α
+  tlsFailures : Array ServerTlsFailure
+  h2Failures : Array H2Peer.FailureObservation
+  bodyFailures : Array IO.Error
+  announceCount : Nat
+  announced? : Option Std.Net.SocketAddress
+  carriers? : Option (LeanIn.Runtime.Carriers 256)
+
+def tlsResultText : Except Tls.Server.Error (LeanIn.Runtime.Carriers 256 × Except IO.Error Unit) → Except String Unit
+  | .error tlsError => .error s!"route TLS error {repr tlsError}"
+  | .ok (_carriers, .ok ()) => .ok ()
+  | .ok (_carriers, .error error) => .error s!"route inner error {error}"
+
+def withTlsUnifiedRoute {α : Type} (p : Nat) (tlsContext : ServerTlsContext)
+    (h1Handler : PinnedResponsePlanHandler Unit)
+    (h2Handler : H2ResponsePlanHandler Unit)
+    (options : H2InlineOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (readControls : ReadControls := {})
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetry := none)
+    (client : Nat → IO α) : IO (TlsRouteRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let announcedRef ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announceCount ← Std.Mutex.new (0 : Nat)
+  let carriersRef ← IO.mkRef (none : Option (LeanIn.Runtime.Carriers 256))
+  let routeOutcomeRef ← IO.mkRef (none : Option (Except String Unit))
+  let tlsFailuresMutex ← Std.Mutex.new (#[] : Array ServerTlsFailure)
+  let bodyFailuresMutex ← Std.Mutex.new (#[] : Array IO.Error)
+  let h2FailuresMutex ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let onTlsFailure : ServerTlsFailure → IO Unit := fun failure =>
+    mutexPush tlsFailuresMutex failure
+  let onBodyFailure : IO.Error → IO Unit := fun error => mutexPush bodyFailuresMutex error
+  let onFailure : H2Failure → IO Unit := fun failure =>
+    H2Peer.recordFailure h2FailuresMutex failure
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      try
+        let result ←
+          HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink executor () ()
+            p (LeanIn.Runtime.loopback 0) tlsContext onTlsFailure h1Handler h2Handler onFailure
+            (options := options) (requestLimits := requestLimits)
+            (onBodyFailure := onBodyFailure)
+            (count? := count?) (forceHandoff := false)
+            (announce := fun address _ => do
+              announceCount.atomically do set ((← get) + 1)
+              announcedRef.set (some address)
+              Announce.publish announce address)
+            (readControls := readControls) (autoContinue := autoContinue)
+            (telemetry? := telemetry?)
+        match result with
+        | .error tlsError =>
+            let detail := s!"route TLS error {repr tlsError}"
+            routeOutcomeRef.set (some (.error detail))
+            Announce.fail announce (.userError detail)
+            throw (.userError detail)
+        | .ok (carriers, inner) =>
+            carriersRef.set (some carriers)
+            match inner with
+            | .ok () =>
+                routeOutcomeRef.set (some (.ok ()))
+                pure ()
+            | .error error =>
+                let detail := s!"route inner error {error}"
+                routeOutcomeRef.set (some (.error detail))
+                Announce.fail announce (.userError detail)
+                throw (.userError detail)
+      catch error =>
+        Announce.fail announce error
+        match ← routeOutcomeRef.get with
+        | some _ => pure ()
+        | none => routeOutcomeRef.set (some (.error s!"route threw: {error}"))
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _ => pure ()
+      let _ ← IO.wait server
+      let routeResult ← match ← routeOutcomeRef.get with
+        | some recorded => pure recorded
+        | none => pure (.error s!"the route failed to announce: {error}")
+      let carriers? ← carriersRef.get
+      let _ ← finishCarrierTeardown carriersRef
+      let tlsFailures ← mutexRead tlsFailuresMutex
+      let bodyFailures ← mutexRead bodyFailuresMutex
+      let h2Failures ← mutexRead h2FailuresMutex
+      let announceCountValue ← mutexRead announceCount
+      let announced? ← announcedRef.get
+      LeanIn.Runtime.Io.stop
+      pure { routeResult := routeResult,
+             clientResult := .error s!"the route never published its bound address: {error}",
+             tlsFailures := tlsFailures, h2Failures := h2Failures,
+             bodyFailures := bodyFailures, announceCount := announceCountValue,
+             announced? := announced?, carriers? := carriers? }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientResult : Except String α ← try
+          pure (.ok (← client port))
+        catch error =>
+          pure (.error s!"client threw: {error}")
+      let served : Except IO.Error Unit ← match ← IO.wait server with
+        | .ok () => pure (.ok ())
+        | .error error => pure (.error error)
+      try executor.stop catch _ => pure ()
+      let routeResult ← match ← routeOutcomeRef.get with
+        | some recorded => pure recorded
+        | none =>
+            let fallback : Except String Unit :=
+              match served with
+              | .ok () => .error "the route task ended without publishing an outcome"
+              | .error error => .error s!"the route task failed: {error}"
+            pure fallback
+      let carriers? ← carriersRef.get
+      let _ ← finishCarrierTeardown carriersRef
+      let tlsFailures ← mutexRead tlsFailuresMutex
+      let bodyFailures ← mutexRead bodyFailuresMutex
+      let h2Failures ← mutexRead h2FailuresMutex
+      let announceCountValue ← mutexRead announceCount
+      let announced? ← announcedRef.get
+      LeanIn.Runtime.Io.stop
+      pure { routeResult := routeResult, clientResult := clientResult,
+             tlsFailures := tlsFailures, h2Failures := h2Failures,
+             bodyFailures := bodyFailures, announceCount := announceCountValue,
+             announced? := announced?, carriers? := carriers? }
+
+def tlsCheckNoTlsFailures (label : String)
+    (failures : Array ServerTlsFailure) : IO Bool :=
+  checkEq label (#[] : Array ServerTlsFailure) failures
+def tlsCheckRouteOk (label : String) (result : Except String Unit) : IO Bool :=
+  match result with
+  | .ok () => do
+      reportPass label
+      pure true
+  | .error detail => do
+      reportFailure label s!"observed {detail}"
+      pure false
+
+def tlsCheckClientOk {α : Type} (label : String) (result : Except String α) :
+    IO (Option α) :=
+  match result with
+  | .ok value => pure (some value)
+  | .error detail => do
+      reportFailure label s!"the client failed: {detail}"
+      pure none
+
+
+def tlsIsTruncatedRead : ServerTlsFailure → Bool
+  | .read (.refused .truncated _) => true
+  | _ => false
+
+
+/-! ## U9 — TLS ALPN selection and H1/H2 streaming-sink requests -/
+
+def u9Label : String := "U9 tls-alpn-selection-h1-h2-sink"
+def u9H1Stream : String := "/u9/h1-stream"
+def u9H1Keep : String := "/u9/h1-keep"
+def u9H2Stream : String := "/u9/h2-stream"
+def u9H2Finite : String := "/u9/h2-finite"
+def u9Piece1 : ByteArray := "u9-piece-one".toUTF8
+def u9Piece2 : ByteArray := "u9-piece-two".toUTF8
+def u9H1KeepBody : ByteArray := "u9-h1-keep".toUTF8
+def u9H2FiniteBody : ByteArray := "u9-h2-finite".toUTF8
+
+def tlsCheckHeadStatus (label : String) (headBytes : ByteArray) (expectedStatus : Nat) :
+    IO Bool := do
+  match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) headBytes with
+  | .ok (head, _) =>
+      checkEq s!"{label}: committed head status" expectedStatus head.status.code
+  | .error error =>
+      checkThat s!"{label}: committed head parses" s!"wire error {repr error}" false
+
+def runU9 (peerPath dir : String) : IO Bool := do
+  let label := u9Label
+  match ← tlsNewContext label (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let h1Events ← Std.Mutex.new (#[] : Array String)
+      let h2Events ← Std.Mutex.new (#[] : Array String)
+      let h1Gate1 ← Gate.new
+      let h1Gate2 ← Gate.new
+      let h1Gate3 ← Gate.new
+      let h2Gate1 ← Gate.new
+      let h2Gate2 ← Gate.new
+      let h2Gate3 ← Gate.new
+      let trailerHeader ← mkHeader "x-u9-trailer" "done"
+      let h1Producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let ready ← ResponseSink.ready sink
+        pinnedIO (mutexPush h1Events s!"h1:ready:{sinkStatusText ready}")
+        Gate.waitPinned h1Gate1
+        let w1 ← ResponseSink.write sink u9Piece1
+        pinnedIO (mutexPush h1Events s!"h1:write1:{sinkStatusText w1}")
+        Gate.waitPinned h1Gate2
+        let w2 ← ResponseSink.write sink u9Piece2
+        pinnedIO (mutexPush h1Events s!"h1:write2:{sinkStatusText w2}")
+        let empty ← ResponseSink.write sink ByteArray.empty
+        pinnedIO (mutexPush h1Events s!"h1:empty:{sinkStatusText empty}")
+        Gate.waitPinned h1Gate3
+        let ended ← ResponseSink.end sink
+        pinnedIO (mutexPush h1Events s!"h1:end:{sinkStatusText ended}")
+      let h1Handler : PinnedResponsePlanHandler Unit := fun () request => do
+        let target := request.head.target
+        pinnedIO (mutexPush h1Events s!"h1:handler:{target}")
+        if target == u9H1Stream then
+          pure (.streaming (streamingHead 200)
+            { trailers := #[trailerHeader], produce := h1Producer })
+        else if target == u9H1Keep then
+          pure (.finite (finiteResponse 200 u9H1KeepBody))
+        else
+          throw (.userError s!"the U9 H1 handler received unexpected target {target}")
+      let h2Producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        let ready ← H2ResponseSink.ready sink
+        eio (mutexPush h2Events s!"h2:ready:{sinkStatusText ready}")
+        Gate.waitE h2Gate1
+        let w1 ← H2ResponseSink.write sink u9Piece1
+        eio (mutexPush h2Events s!"h2:write1:{sinkStatusText w1}")
+        Gate.waitE h2Gate2
+        let w2 ← H2ResponseSink.write sink u9Piece2
+        eio (mutexPush h2Events s!"h2:write2:{sinkStatusText w2}")
+        let empty ← H2ResponseSink.write sink ByteArray.empty
+        eio (mutexPush h2Events s!"h2:empty:{sinkStatusText empty}")
+        Gate.waitE h2Gate3
+        let ended ← H2ResponseSink.end sink
+        eio (mutexPush h2Events s!"h2:end:{sinkStatusText ended}")
+      let h2Handler : H2ResponsePlanHandler Unit := fun () request => do
+        let path := request.head.path
+        eio (mutexPush h2Events s!"h2:handler:{path}")
+        if path == u9H2Stream then
+          pure (.streaming (streamingHead 200) { trailers := #[], produce := h2Producer })
+        else if path == u9H2Finite then
+          pure (.finite (h2FiniteResponse 200 u9H2FiniteBody))
+        else
+          throw (.userError s!"the U9 H2 handler received unexpected path {path}")
+      let options : H2InlineOptions := {}
+      let client (port : Nat) : IO Bool := do
+        let peerA ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        let peerB ← tlsSpawnPeer peerPath port dir #["--alpn", "h2,http/1.1"]
+        tlsPeerCompleteHandshake peerA
+        tlsPeerCompleteHandshake peerB
+        let mut ok := true
+        ok := (← tlsCheckPeerReport s!"{label} H1 peer" peerA
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "http/1.1")]) && ok
+        ok := (← tlsCheckPeerReport s!"{label} H2 peer" peerB
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "h2")]) && ok
+        -- H2 preface/SETTINGS exchange.
+        tlsPeerSendHandshake peerB
+        let first ← tlsPeerNextFrame peerB
+        let second ← tlsPeerNextFrame peerB
+        ok := (← h2CheckHandshake s!"{label} H2 handshake"
+          { serverSettings := options.serverSettings } first second) && ok
+        tlsPeerSendFrames peerB #[h2SettingsAck]
+        -- Send both streaming requests before releasing either producer.
+        tlsPeerSendBytes peerA
+          (h1Request "GET" u9H1Stream [("Host", "localhost")])
+        tlsPeerSendFrames peerB
+          #[h2RequestSpec 1 "GET" u9H2Stream "u9.h2" |>.frame true]
+        let h1HeadBytes ← tlsPeerTakeHead peerA
+        ok := (← tlsCheckHeadStatus s!"{label} H1" h1HeadBytes 200) && ok
+        ok := (← checkTrue s!"{label}: H1 carries no body bytes while producer is gated"
+          (← tlsPeerBufferedEmpty peerA)) && ok
+        let (h2Build0, h2HeadFrames) ←
+          tlsH2ReadResponseHead peerB 1 ({} : H2Peer.ResponseBuild) #[]
+        ok := (← checkEq s!"{label}: H2 HEADERS commits status 200 while producer is gated"
+          (some 200) h2Build0.status) && ok
+        ok := (← checkTrue s!"{label}: H2 writes no DATA while producer is gated"
+          ((h2HeadFrames.all fun frame => frame.frameType != .data)
+            && (← tlsPeerBufferedEmpty peerB))) && ok
+        -- Release H1 piece 1, then H2 piece 1, then H1 piece 2, then H2 piece 2.
+        monadLift (h1Gate1.release : IO Unit)
+        let h1Chunk1 ← tlsPeerTakeBytes peerA (chunkFrame u9Piece1).size
+        ok := (← checkEqBytes s!"{label}: H1 first released piece is its exact chunk"
+          (chunkFrame u9Piece1) h1Chunk1) && ok
+        ok := (← checkTrue s!"{label}: H1 emits no lookahead before piece 2 gate"
+          (← tlsPeerBufferedEmpty peerA)) && ok
+        monadLift (h2Gate1.release : IO Unit)
+        let h2Frame1 ← tlsH2NextStreamFrame peerB 1
+        let h2Build1 ← match H2Peer.feedFrameToResponse h2Build0 h2Frame1 with
+          | .ok next => pure next
+          | .error message => throw (IO.userError message)
+        ok := (← checkThat s!"{label}: H2 first released piece is one non-final DATA frame"
+          s!"observed {H2Peer.describeFrame h2Frame1}"
+          (h2Frame1.frameType == .data && h2Frame1.payload == u9Piece1
+            && !Http.H2.Codec.Flags.has h2Frame1.flags Http.H2.Codec.Flags.endStream)) && ok
+        ok := (← checkTrue s!"{label}: H2 emits no lookahead before piece 2 gate"
+          (← tlsPeerBufferedEmpty peerB)) && ok
+        monadLift (h1Gate2.release : IO Unit)
+        let h1Chunk2 ← tlsPeerTakeBytes peerA (chunkFrame u9Piece2).size
+        ok := (← checkEqBytes s!"{label}: H1 second released piece is its exact chunk"
+          (chunkFrame u9Piece2) h1Chunk2) && ok
+        ok := (← checkTrue s!"{label}: H1 emits no lookahead before end gate"
+          (← tlsPeerBufferedEmpty peerA)) && ok
+        monadLift (h2Gate2.release : IO Unit)
+        let h2Frame2 ← tlsH2NextStreamFrame peerB 1
+        let h2Build2 ← match H2Peer.feedFrameToResponse h2Build1 h2Frame2 with
+          | .ok next => pure next
+          | .error message => throw (IO.userError message)
+        ok := (← checkThat s!"{label}: H2 second released piece is one non-final DATA frame"
+          s!"observed {H2Peer.describeFrame h2Frame2}"
+          (h2Frame2.frameType == .data && h2Frame2.payload == u9Piece2
+            && !Http.H2.Codec.Flags.has h2Frame2.flags Http.H2.Codec.Flags.endStream)) && ok
+        ok := (← checkTrue s!"{label}: H2 emits no lookahead before end gate"
+          (← tlsPeerBufferedEmpty peerB)) && ok
+        -- Empty writes emitted no chunk/DATA; release end gates.
+        monadLift (h1Gate3.release : IO Unit)
+        monadLift (h2Gate3.release : IO Unit)
+        let h1TailExpected := "0\r\nx-u9-trailer: done\r\n\r\n".toUTF8
+        let h1Tail ← tlsPeerTakeBytes peerA h1TailExpected.size
+        ok := (← checkEqBytes s!"{label}: H1 empty write emitted no chunk and end wrote terminal chunk and trailer"
+          h1TailExpected h1Tail) && ok
+        let h2Final ← tlsH2NextStreamFrame peerB 1
+        let h2Build3 ← match H2Peer.feedFrameToResponse h2Build2 h2Final with
+          | .ok next => pure next
+          | .error message => throw (IO.userError message)
+        ok := (← checkThat s!"{label}: H2 end wrote the final empty END_STREAM DATA"
+          s!"observed {H2Peer.describeFrame h2Final}"
+          (h2Final.frameType == .data && h2Final.payload.isEmpty
+            && Http.H2.Codec.Flags.has h2Final.flags Http.H2.Codec.Flags.endStream
+            && h2Build3.complete)) && ok
+        ok := (← checkH2Response s!"{label}: H2 streaming response"
+          { status := h2Build3.status, fields := h2Build3.fields, body := h2Build3.body,
+            trailers := h2Build3.trailers } 200 (u9Piece1 ++ u9Piece2)) && ok
+        -- H1 keep-alive second finite request on the same TLS connection.
+        tlsPeerSendBytes peerA
+          (h1Request "GET" u9H1Keep [("Host", "localhost"), ("Connection", "close")])
+        let h1KeepWire ← tlsPeerReadToEof peerA
+        match decodeResponse h1KeepWire with
+        | .error detail => do
+            reportFailure s!"{label}: H1 keep-alive finite response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: H1 keep-alive finite response"
+              parsed 200 u9H1KeepBody) && ok
+        let h1Exit ← tlsPeerClose peerA
+        ok := (← checkEq s!"{label}: H1 peer exits cleanly" (0 : UInt32) h1Exit) && ok
+        -- H2 second finite stream on the same TLS connection.
+        tlsPeerSendFrames peerB
+          #[h2RequestSpec 3 "GET" u9H2Finite "u9.h2" |>.frame true]
+        let (h2FiniteResponse, _finiteFrames) ←
+          tlsH2ReadRequestlessResponse peerB 3
+        ok := (← checkH2Response s!"{label}: H2 finite stream response"
+          h2FiniteResponse 200 u9H2FiniteBody) && ok
+        let closeRead ← tlsPeerCleanClose peerB
+        ok := (← checkTrue s!"{label}: H2 peer clean close observes eof and close_notify"
+          (closeRead.eof && closeRead.shutdown)) && ok
+        let h2Exit ← tlsPeerClose peerB
+        ok := (← checkEq s!"{label}: H2 peer exits cleanly" (0 : UInt32) h2Exit) && ok
+        pure ok
+      let run ← withTlsUnifiedRoute 1 ctx h1Handler h2Handler
+        (options := options) (count? := some 2) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: the route returns .ok ()" run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: TLS client peers complete" run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: onTlsFailure stays empty" run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: onBodyFailure stays empty" run.bodyFailures) && ok
+      ok := (← checkH2CleanCloseOnly s!"{label}: H2 onFailure records only normal clean peer-close"
+        1 run.h2Failures) && ok
+      let h1EventValues ← mutexRead h1Events
+      let h2EventValues ← mutexRead h2Events
+      ok := (← checkEq s!"{label}: H1 handler/producer events once per request in order"
+        #[s!"h1:handler:{u9H1Stream}", "h1:ready:ok", "h1:write1:ok", "h1:write2:ok",
+          "h1:empty:ok", "h1:end:ok", s!"h1:handler:{u9H1Keep}"] h1EventValues) && ok
+      ok := (← checkEq s!"{label}: H2 handler/producer events once per request in order"
+        #[s!"h2:handler:{u9H2Stream}", "h2:ready:ok", "h2:write1:ok", "h2:write2:ok",
+          "h2:empty:ok", "h2:end:ok", s!"h2:handler:{u9H2Finite}"] h2EventValues) && ok
+      ok := (← checkTrue s!"{label}: H1 and H2 events remain protocol-disjoint"
+        (h1EventValues.all (fun e => !e.contains "h2")
+          && h2EventValues.all (fun e => !e.contains "h1"))) && ok
+      let releasedBefore ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is usable and freeable after the route"
+        (!releasedBefore && releasedAfter)) && ok
+      pure ok
+
+
+/-! ## U10 — TLS pre-bind refusals, ALPN refusal containment and allow-none selection -/
+
+def u10Label : String := "U10 tls-prebind-and-alpn-refusal-containment"
+def u10H1Path : String := "/u10/h1"
+def u10H2Path : String := "/u10/h2"
+def u10AllowH1Path : String := "/u10/allow-h1"
+def u10H1BodyOf (target : String) : ByteArray := ("u10-h1:" ++ target).toUTF8
+def u10H2BodyOf (path : String) : ByteArray := ("u10-h2:" ++ path).toUTF8
+
+def u10H1Handler (records : Std.Mutex (Array String)) : PinnedResponsePlanHandler Unit :=
+  fun () request => do
+    pinnedIO (mutexPush records s!"h1:{request.head.target}")
+    pure (.finite (finiteResponse 200 (u10H1BodyOf request.head.target)))
+
+def u10H2Handler (records : Std.Mutex (Array String)) : H2ResponsePlanHandler Unit :=
+  fun () request => do
+    eio (mutexPush records s!"h2:{request.head.path}")
+    pure (.finite (h2FiniteResponse 200 (u10H2BodyOf request.head.path)))
+
+def u10CheckPrebind (label : String) (ctx : ServerTlsContext)
+    (expectReleasedBefore : Bool) : IO Bool := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announceCount ← IO.mkRef (0 : Nat)
+  let h1Records ← Std.Mutex.new (#[] : Array String)
+  let h2Records ← Std.Mutex.new (#[] : Array String)
+  let tlsFailures ← Std.Mutex.new (#[] : Array ServerTlsFailure)
+  let bodyFailures ← Std.Mutex.new (#[] : Array IO.Error)
+  let h2Failures ← Std.Mutex.new (#[] : Array H2Peer.FailureObservation)
+  let result ← HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink
+    executor () () 1 (LeanIn.Runtime.loopback 0) ctx
+    (fun failure => mutexPush tlsFailures failure)
+    (u10H1Handler h1Records) (u10H2Handler h2Records)
+    (fun failure => H2Peer.recordFailure h2Failures failure)
+    (onBodyFailure := fun error => mutexPush bodyFailures error)
+    (count? := none)
+    (announce := fun _ _ => announceCount.modify (· + 1))
+  let outerError? : Option Tls.Server.Error :=
+    match result with
+    | .error error => some error
+    | .ok _ => none
+  let mut ok := true
+  ok := (← checkEq s!"{label}: pre-bind refusal is .error (.refused .setup none)"
+    (some (Tls.Server.Error.refused Tls.Error.setup none)) outerError?) && ok
+  ok := (← checkEq s!"{label}: announce is not called before bind" 0 (← announceCount.get)) && ok
+  ok := (← checkEq s!"{label}: no handler runs" 0 ((← mutexRead h1Records).size
+    + (← mutexRead h2Records).size)) && ok
+  ok := (← tlsCheckNoTlsFailures s!"{label}: no onTlsFailure"
+    (← mutexRead tlsFailures)) && ok
+  ok := (← checkNoErrors s!"{label}: no onBodyFailure" (← mutexRead bodyFailures)) && ok
+  ok := (← checkNoH2Failures s!"{label}: no H2 onFailure" (← mutexRead h2Failures)) && ok
+  let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+  ok := (← checkEq s!"{label}: route does not mutate context release state"
+    expectReleasedBefore releasedBeforeFree) && ok
+  let freeOk ← try
+      ServerTlsContext.free ctx
+      pure true
+    catch _ => pure false
+  let releasedAfter ← ServerTlsContext.isReleased ctx
+  ok := (← checkTrue s!"{label}: context free succeeds and releases it"
+    (freeOk && releasedAfter)) && ok
+  if expectReleasedBefore then do
+    let secondFreeOk ← try
+        ServerTlsContext.free ctx
+        pure true
+      catch _ => pure false
+    let releasedAfterSecond ← ServerTlsContext.isReleased ctx
+    ok := (← checkTrue s!"{label}: free is idempotent on the released context"
+      (secondFreeOk && releasedAfterSecond)) && ok
+  try executor.stop catch _ => pure ()
+  pure ok
+
+def runU10 (peerPath dir : String) : IO Bool := do
+  let label := u10Label
+  let mut ok := true
+  -- Released context pre-bind refusal.
+  match ← tlsNewContext "U10 released setup" (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure s!"{label}: released-context setup" detail
+      ok := false
+  | .ok releasedCtx => do
+      ServerTlsContext.free releasedCtx
+      ok := (← u10CheckPrebind s!"{label} released-context" releasedCtx true) && ok
+  -- Empty ALPN allowNone context pre-bind refusal.
+  match ← tlsNewContext "U10 empty-alpn setup" (tlsConfigFor dir #[] .allowNone) with
+  | .error detail => do
+      reportFailure s!"{label}: empty-ALPN setup" detail
+      ok := false
+  | .ok emptyCtx => do
+      ok := (← u10CheckPrebind s!"{label} empty-ALPN-allowNone" emptyCtx false) && ok
+  -- Public context-creation refusal for an unsupported ALPN entry.
+  match ← ServerTlsContext.new (tlsConfigFor dir #["h2", "spdy/3"] .require) with
+  | .error error =>
+      ok := (← checkEq s!"{label}: unsupported ALPN entry is refused at context creation"
+        (Tls.Server.Error.refused Tls.Error.setup none) error) && ok
+  | .ok ctx => do
+      tlsFreeQuietly ctx
+      ok := (← checkThat s!"{label}: unsupported ALPN entry is refused at context creation"
+        "ServerTlsContext.new accepted an unsupported ALPN entry" false) && ok
+  -- Compatible require context: handshake refusals, truncation, valid siblings.
+  match ← tlsNewContext "U10 compatible setup" (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure s!"{label}: compatible-context setup" detail
+      ok := false
+  | .ok ctx => do
+      let h1Records ← Std.Mutex.new (#[] : Array String)
+      let h2Records ← Std.Mutex.new (#[] : Array String)
+      let client (port : Nat) : IO Bool := do
+        let mut clientOk := true
+        -- 1. No ALPN under require.
+        let peerNoAlpn ← tlsSpawnPeer peerPath port dir #["--no-alpn"]
+        tlsPeerCompleteHandshake peerNoAlpn
+        let noAlpnCode ← peerNoAlpn.child.wait
+        clientOk := (← tlsCheckPeerReport s!"{label} no-ALPN offer" peerNoAlpn
+          #[("handshake_ok", "0"), ("alert_in", "120")]) && clientOk
+        clientOk := (← checkEq s!"{label}: no-ALPN peer exits cleanly" (0 : UInt32)
+          noAlpnCode) && clientOk
+        -- 2. Unsupported ALPN offer under require.
+        let peerUnsupported ← tlsSpawnPeer peerPath port dir #["--alpn", "spdy/3"]
+        tlsPeerCompleteHandshake peerUnsupported
+        let unsupportedCode ← peerUnsupported.child.wait
+        clientOk := (← tlsCheckPeerReport s!"{label} unsupported-ALPN offer" peerUnsupported
+          #[("handshake_ok", "0"), ("alert_in", "120")]) && clientOk
+        clientOk := (← checkEq s!"{label}: unsupported-ALPN peer exits cleanly" (0 : UInt32)
+          unsupportedCode) && clientOk
+        -- 3. Handshake then abort/truncate a partial H1 request.
+        let peerAbort ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerAbort
+        clientOk := (← tlsCheckPeerReport s!"{label} truncation peer" peerAbort
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && clientOk
+        tlsPeerSendBytes peerAbort
+          "GET /u10/abort HTTP/1.1\r\nHost: localhost\r\n".toUTF8
+        let abortCode ← tlsPeerAbort peerAbort
+        clientOk := (← checkEq s!"{label}: truncating peer exits cleanly" (0 : UInt32)
+          abortCode) && clientOk
+        -- 4. Valid H1 sibling.
+        let peerH1 ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerH1
+        clientOk := (← tlsCheckPeerReport s!"{label} valid H1 sibling" peerH1
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "http/1.1")]) && clientOk
+        tlsPeerSendBytes peerH1
+          (h1Request "GET" u10H1Path [("Host", "localhost"), ("Connection", "close")])
+        let h1Wire ← tlsPeerReadToEof peerH1
+        match decodeResponse h1Wire with
+        | .error detail => do
+            reportFailure s!"{label}: valid H1 sibling response decodes" detail
+            clientOk := false
+        | .ok parsed =>
+            clientOk := (← checkParsedResponse s!"{label}: valid H1 sibling response"
+              parsed 200 (u10H1BodyOf u10H1Path)) && clientOk
+        let h1Exit ← tlsPeerClose peerH1
+        clientOk := (← checkEq s!"{label}: valid H1 sibling peer exits cleanly" (0 : UInt32)
+          h1Exit) && clientOk
+        -- 5. Valid H2 sibling.
+        let peerH2 ← tlsSpawnPeer peerPath port dir #["--alpn", "h2"]
+        tlsPeerCompleteHandshake peerH2
+        clientOk := (← tlsCheckPeerReport s!"{label} valid H2 sibling" peerH2
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"), ("selected_alpn", "h2")]) && clientOk
+        tlsPeerSendHandshake peerH2
+        let first ← tlsPeerNextFrame peerH2
+        let second ← tlsPeerNextFrame peerH2
+        clientOk := (← h2CheckHandshake s!"{label} valid H2 sibling handshake"
+          {} first second) && clientOk
+        tlsPeerSendFrames peerH2 #[h2SettingsAck]
+        tlsPeerSendFrames peerH2 #[h2RequestSpec 1 "GET" u10H2Path "u10.h2" |>.frame true]
+        let (h2Response, _frames) ← tlsH2ReadRequestlessResponse peerH2 1
+        clientOk := (← checkH2Response s!"{label}: valid H2 sibling response"
+          h2Response 200 (u10H2BodyOf u10H2Path)) && clientOk
+        let closeRead ← tlsPeerCleanClose peerH2
+        clientOk := (← checkTrue s!"{label}: valid H2 sibling clean close"
+          (closeRead.eof && closeRead.shutdown)) && clientOk
+        let h2Exit ← tlsPeerClose peerH2
+        clientOk := (← checkEq s!"{label}: valid H2 sibling peer exits cleanly" (0 : UInt32)
+          h2Exit) && clientOk
+        pure clientOk
+      let run ← withTlsUnifiedRoute 1 ctx (u10H1Handler h1Records) (u10H2Handler h2Records)
+        (count? := some 5) (client := client)
+      ok := (← tlsCheckRouteOk s!"{label}: compatible route returns .ok ()"
+        run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: refusal and sibling client exchanges complete"
+          run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      -- Always one truncated read for the aborted partial request and two handshake refusals.
+      let tlsFailures := run.tlsFailures
+      let handshakeFailures := tlsFailures.filter fun failure =>
+        failure == .handshake (.noCommonAlpn (some 120))
+      let truncatedFailures := tlsFailures.filter tlsIsTruncatedRead
+      ok := (← checkEq s!"{label}: two .handshake (.noCommonAlpn ...) failures are reported"
+        2 handshakeFailures.size) && ok
+      ok := (← checkEq s!"{label}: one truncated read failure is reported"
+        1 truncatedFailures.size) && ok
+      ok := (← checkEq s!"{label}: onTlsFailure carries no duplicate or extra reports"
+        3 tlsFailures.size) && ok
+      ok := (← checkNoErrors s!"{label}: onBodyFailure stays empty for TLS failures"
+        run.bodyFailures) && ok
+      ok := (← checkH2CleanCloseOnly s!"{label}: H2 onFailure records only valid H2 clean close"
+        1 run.h2Failures) && ok
+      let h1Events ← mutexRead h1Records
+      let h2Events ← mutexRead h2Records
+      ok := (← checkEq s!"{label}: only the valid H1 sibling invokes the H1 handler"
+        #[s!"h1:{u10H1Path}"] h1Events) && ok
+      ok := (← checkEq s!"{label}: only the valid H2 sibling invokes the H2 handler"
+        #[s!"h2:{u10H2Path}"] h2Events) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: require context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+  -- Nonempty allowNone context accepts a no-ALPN peer and selects H1.
+  match ← tlsNewContext "U10 allow-none setup" (tlsConfigFor dir #["h2", "http/1.1"] .allowNone) with
+  | .error detail => do
+      reportFailure s!"{label}: allow-none context setup" detail
+      ok := false
+  | .ok allowCtx => do
+      let h1Records ← Std.Mutex.new (#[] : Array String)
+      let h2Records ← Std.Mutex.new (#[] : Array String)
+      let client (port : Nat) : IO Bool := do
+        let peer ← tlsSpawnPeer peerPath port dir #["--no-alpn"]
+        tlsPeerCompleteHandshake peer
+        let mut clientOk := true
+        clientOk := (← tlsCheckPeerReport s!"{label} allow-none no-ALPN peer" peer
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "")]) && clientOk
+        tlsPeerSendBytes peer
+          (h1Request "GET" u10AllowH1Path [("Host", "localhost"), ("Connection", "close")])
+        let wire ← tlsPeerReadToEof peer
+        match decodeResponse wire with
+        | .error detail => do
+            reportFailure s!"{label}: allow-none H1 response decodes" detail
+            clientOk := false
+        | .ok parsed =>
+            clientOk := (← checkParsedResponse s!"{label}: allow-none no-ALPN H1 response"
+              parsed 200 (u10H1BodyOf u10AllowH1Path)) && clientOk
+        let exitCode ← tlsPeerClose peer
+        clientOk := (← checkEq s!"{label}: allow-none peer exits cleanly" (0 : UInt32)
+          exitCode) && clientOk
+        pure clientOk
+      let run ← withTlsUnifiedRoute 1 allowCtx (u10H1Handler h1Records)
+        (u10H2Handler h2Records) (count? := some 1) (client := client)
+      ok := (← tlsCheckRouteOk s!"{label}: allow-none route returns .ok ()"
+        run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: allow-none client exchange completes"
+          run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: allow-none reports no onTlsFailure"
+        run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: allow-none reports no onBodyFailure"
+        run.bodyFailures) && ok
+      ok := (← checkNoH2Failures s!"{label}: allow-none reports no H2 onFailure"
+        run.h2Failures) && ok
+      let h1Events ← mutexRead h1Records
+      let h2Events ← mutexRead h2Records
+      ok := (← checkEq s!"{label}: allow-none no-ALPN selects the H1 handler once"
+        #[s!"h1:{u10AllowH1Path}"] h1Events) && ok
+      ok := (← checkEq s!"{label}: allow-none no-ALPN invokes no H2 handler"
+        0 h2Events.size) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased allowCtx
+      ServerTlsContext.free allowCtx
+      let releasedAfter ← ServerTlsContext.isReleased allowCtx
+      ok := (← checkTrue s!"{label}: allow-none context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+  pure ok
+
+
+/-! ## U11 — TLS H1 streaming-sink semantics -/
+
+def u11Label : String := "U11 tls-h1-streaming-sink-semantics"
+def u11StreamPath : String := "/u11/stream"
+def u11KeepPath : String := "/u11/keep"
+def u11HeadPath : String := "/u11/head"
+def u11FinitePath : String := "/u11/finite"
+def u11ClosePath : String := "/u11/close"
+def u11AbortPath : String := "/u11/abort"
+def u11TeardownPath : String := "/u11/teardown"
+def u11H1OkPath : String := "/u11/h1-ok"
+def u11H2OkPath : String := "/u11/h2-ok"
+def u11FailPath : String := "/u11/fail"
+def u11Piece1 : ByteArray := "u11-piece-one".toUTF8
+def u11Piece2 : ByteArray := "u11-piece-two".toUTF8
+def u11KeepBody : ByteArray := "u11-keep-body".toUTF8
+def u11FiniteBody : ByteArray := "u11-finite-body".toUTF8
+def u11H1OkBody : ByteArray := "u11-h1-ok".toUTF8
+def u11H2OkBody : ByteArray := "u11-h2-ok".toUTF8
+def u11H1FailError : IO.Error := IO.userError "u11-h1-handler-failure"
+
+def u11H1Handler (events : Std.Mutex (Array String))
+    (gate1 gate2 gate3 : Gate) (trailerA trailerB : Header) :
+    PinnedResponsePlanHandler Unit :=
+  let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+    let ready ← ResponseSink.ready sink
+    pinnedIO (mutexPush events s!"h1:ready:{sinkStatusText ready}")
+    Gate.waitPinned gate1
+    let w1 ← ResponseSink.write sink u11Piece1
+    pinnedIO (mutexPush events s!"h1:write1:{sinkStatusText w1}")
+    Gate.waitPinned gate2
+    let w2 ← ResponseSink.write sink u11Piece2
+    pinnedIO (mutexPush events s!"h1:write2:{sinkStatusText w2}")
+    let empty ← ResponseSink.write sink ByteArray.empty
+    pinnedIO (mutexPush events s!"h1:empty:{sinkStatusText empty}")
+    Gate.waitPinned gate3
+    let ended ← ResponseSink.end sink
+    pinnedIO (mutexPush events s!"h1:end:{sinkStatusText ended}")
+  fun () request => do
+    let path := request.head.target
+    pinnedIO (mutexPush events s!"h1:handler:{path}")
+    if path == u11StreamPath then
+      pure (.streaming (streamingHead 200)
+        { trailers := #[trailerA, trailerB], produce := producer })
+    else if path == u11KeepPath then
+      pure (.finite (finiteResponse 200 u11KeepBody))
+    else if path == u11HeadPath then
+      let headProducer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun _ => do
+        pinnedIO (mutexPush events "head:producer-ran")
+      pure (.streaming (streamingHead 200)
+        { trailers := #[], produce := headProducer })
+    else if path == u11FinitePath then
+      pure (.finite (finiteResponse 200 u11FiniteBody))
+    else
+      throw (.userError s!"the U11 H1 handler received unexpected target {path}")
+
+def runU11A (peerPath dir : String) : IO Bool := do
+  let label := u11Label ++ " streaming-keepalive-parity"
+  match ← tlsNewContext label (tlsConfigFor dir #["http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let events ← Std.Mutex.new (#[] : Array String)
+      let gate1 ← Gate.new
+      let gate2 ← Gate.new
+      let gate3 ← Gate.new
+      let trailerA ← mkHeader "x-u11-a" "alpha"
+      let trailerB ← mkHeader "x-u11-b" "beta"
+      let handler := u11H1Handler events gate1 gate2 gate3 trailerA trailerB
+      let h2Handler : H2ResponsePlanHandler Unit := fun () request => do
+        throw (IO.userError s!"the U11 H1 run received unexpected H2 path {request.head.path}")
+      let client (port : Nat) : IO (ByteArray × Bool) := do
+        let mut ok := true
+        -- Streamed chunked response with trailers, then pipelined keep-alive finite request.
+        let peerA ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerA
+        ok := (← tlsCheckPeerReport s!"{label} peer A" peerA
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "http/1.1")]) && ok
+        let streamRequest := h1Request "GET" u11StreamPath [("Host", "localhost")]
+        let keepRequest := h1Request "GET" u11KeepPath
+          [("Host", "localhost"), ("Connection", "close")]
+        tlsPeerSendBytes peerA (streamRequest ++ keepRequest)
+        let headBytes ← tlsPeerTakeHead peerA
+        match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) headBytes with
+        | .error error => do
+            reportFailure s!"{label}: streaming head parses" (reprStr error)
+            ok := false
+        | .ok (head, _) =>
+            ok := (← checkEq s!"{label}: streaming head commits status 200"
+              200 head.status.code) && ok
+            ok := (← checkEq s!"{label}: streaming head declares chunked transfer"
+              (#["chunked"] : Array String)
+              (Http.Wire.headerValues head.headers "transfer-encoding")) && ok
+        ok := (← checkTrue s!"{label}: no body bytes arrive while first piece is gated"
+          (← tlsPeerBufferedEmpty peerA)) && ok
+        monadLift (gate1.release : IO Unit)
+        let chunk1 ← tlsPeerTakeBytes peerA (chunkFrame u11Piece1).size
+        ok := (← checkEqBytes s!"{label}: first released piece is its exact chunk"
+          (chunkFrame u11Piece1) chunk1) && ok
+        ok := (← checkTrue s!"{label}: no lookahead arrives before second piece gate"
+          (← tlsPeerBufferedEmpty peerA)) && ok
+        monadLift (gate2.release : IO Unit)
+        let chunk2 ← tlsPeerTakeBytes peerA (chunkFrame u11Piece2).size
+        ok := (← checkEqBytes s!"{label}: second released piece is its exact chunk"
+          (chunkFrame u11Piece2) chunk2) && ok
+        ok := (← checkTrue s!"{label}: no lookahead arrives before end gate"
+          (← tlsPeerBufferedEmpty peerA)) && ok
+        monadLift (gate3.release : IO Unit)
+        let tailExpected := "0\r\nx-u11-a: alpha\r\nx-u11-b: beta\r\n\r\n".toUTF8
+        let tailBytes ← tlsPeerTakeBytes peerA tailExpected.size
+        ok := (← checkEqBytes s!"{label}: empty write emitted nothing and end wrote terminal chunk and exact trailers"
+          tailExpected tailBytes) && ok
+        let secondWire ← tlsPeerReadToEof peerA
+        match decodeResponse secondWire with
+        | .error detail => do
+            reportFailure s!"{label}: keep-alive second response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: keep-alive second finite response"
+              parsed 200 u11KeepBody) && ok
+        let exitA ← tlsPeerClose peerA
+        ok := (← checkEq s!"{label}: peer A exits cleanly" (0 : UInt32) exitA) && ok
+        -- Head-only HEAD plan: head only, producer never runs.
+        let peerB ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerB
+        ok := (← tlsCheckPeerReport s!"{label} peer B" peerB
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerB
+          (h1Request "HEAD" u11HeadPath [("Host", "localhost"), ("Connection", "close")])
+        let headOnlyWire ← tlsPeerReadToEof peerB
+        match decodeResponse headOnlyWire .head with
+        | .error detail => do
+            reportFailure s!"{label}: head-only response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: head-only HEAD response has no body"
+              parsed 200 ByteArray.empty) && ok
+        let exitB ← tlsPeerClose peerB
+        ok := (← checkEq s!"{label}: peer B exits cleanly" (0 : UInt32) exitB) && ok
+        -- Finite close response for exact same-run raw H1 sink route parity.
+        let peerC ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerC
+        ok := (← tlsCheckPeerReport s!"{label} peer C" peerC
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerC
+          (h1Request "GET" u11FinitePath [("Host", "localhost"), ("Connection", "close")])
+        let finiteWire ← tlsPeerReadToEof peerC
+        let exitC ← tlsPeerClose peerC
+        ok := (← checkEq s!"{label}: peer C exits cleanly" (0 : UInt32) exitC) && ok
+        pure (finiteWire, ok)
+      let run ← withTlsUnifiedRoute 1 ctx handler h2Handler
+        (count? := some 3) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: route returns .ok ()" run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: TLS H1 peer exchanges complete"
+          run.clientResult with
+      | none => ok := false
+      | some (finiteWire, clientOk) => do
+          ok := clientOk && ok
+          match decodeResponse finiteWire with
+          | .error detail => do
+              reportFailure s!"{label}: finite close response decodes" detail
+              ok := false
+          | .ok parsed =>
+              ok := (← checkParsedResponse s!"{label}: finite close response"
+                parsed 200 u11FiniteBody) && ok
+          -- Same-run raw H1 sink route control for the same finite request.
+          let controlEvents ← Std.Mutex.new (#[] : Array String)
+          let controlGate1 ← Gate.new
+          let controlGate2 ← Gate.new
+          let controlGate3 ← Gate.new
+          let controlHandler :=
+            u11H1Handler controlEvents controlGate1 controlGate2 controlGate3 trailerA trailerB
+          let controlClient (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray :=
+            withClient port fun socket =>
+              sendRequestReadAll socket
+                (h1Request "GET" u11FinitePath [("Host", "localhost"), ("Connection", "close")])
+          let control ← withH1SinkControl 1 controlHandler controlClient
+          ok := (← checkRouteOk s!"{label}: raw H1 sink control returns .ok ()"
+            control.routeResult) && ok
+          match ← checkClientOk s!"{label}: raw H1 sink control completes"
+              control.clientResult with
+          | none => ok := false
+          | some controlWire =>
+              ok := (← checkEqBytes s!"{label}: TLS finite wire matches raw H1 sink route control"
+                controlWire finiteWire) && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: onTlsFailure stays empty"
+        run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: onBodyFailure stays empty" run.bodyFailures) && ok
+      let eventValues ← mutexRead events
+      ok := (← checkEq s!"{label}: handler/producer events run once and head-only producer never runs"
+        #[s!"h1:handler:{u11StreamPath}", "h1:ready:ok", "h1:write1:ok", "h1:write2:ok",
+          "h1:empty:ok", "h1:end:ok", s!"h1:handler:{u11KeepPath}",
+          s!"h1:handler:{u11HeadPath}", s!"h1:handler:{u11FinitePath}"] eventValues) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+def u11CloseHandler (events : Std.Mutex (Array String)) : PinnedResponsePlanHandler Unit :=
+  let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+    let waitStatus ← ResponseSink.waitClosed sink
+    pinnedIO (mutexPush events s!"close:waitClosed:{sinkStatusText waitStatus}")
+    let st ← ResponseSink.status sink
+    pinnedIO (mutexPush events s!"close:status:{sinkStatusText st}")
+    let w ← ResponseSink.write sink "late".toUTF8
+    pinnedIO (mutexPush events s!"close:write:{sinkStatusText w}")
+    let e ← ResponseSink.end sink
+    pinnedIO (mutexPush events s!"close:end:{sinkStatusText e}")
+  fun () request => do
+    pinnedIO (mutexPush events s!"close:handler:{request.head.target}")
+    pure (.streaming (streamingHead 200) { trailers := #[], produce := producer })
+
+def runU11B (peerPath dir : String) : IO Bool := do
+  let label := u11Label ++ " close-notify"
+  match ← tlsNewContext label (tlsConfigFor dir #["http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let events ← Std.Mutex.new (#[] : Array String)
+      let handler := u11CloseHandler events
+      let h2Handler : H2ResponsePlanHandler Unit := fun () request => do
+        throw (IO.userError s!"the U11 close run received unexpected H2 path {request.head.path}")
+      let client (port : Nat) : IO ByteArray := do
+        let peer ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peer
+        let mut ok := true
+        ok := (← tlsCheckPeerReport s!"{label} peer" peer
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peer
+          (h1Request "GET" u11ClosePath [("Host", "localhost")])
+        let headBytes ← tlsPeerTakeHead peer
+        ok := (← tlsCheckHeadStatus s!"{label} close" headBytes 200) && ok
+        ok := (← checkTrue s!"{label}: no body bytes arrive before peer close_notify"
+          (← tlsPeerBufferedEmpty peer)) && ok
+        tlsPeerShutdown peer
+        let trailing ← tlsPeerReadToEof peer
+        ok := (← checkEqBytes s!"{label}: close_notify writes no terminal chunk or late body bytes"
+          ByteArray.empty trailing) && ok
+        let exitCode ← tlsPeerClose peer
+        ok := (← checkEq s!"{label}: peer exits cleanly" (0 : UInt32) exitCode) && ok
+        if !ok then throw (IO.userError "U11 close-notify client assertions failed")
+        pure trailing
+      let run ← withTlsUnifiedRoute 1 ctx handler h2Handler
+        (count? := some 1) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: route returns .ok ()" run.routeResult) && ok
+      ok := (← tlsCheckClientOk s!"{label}: close-notify client completes" run.clientResult).isSome && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: close_notify reports no onTlsFailure"
+        run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: close_notify reports no onBodyFailure"
+        run.bodyFailures) && ok
+      let eventValues ← mutexRead events
+      ok := (← checkEq s!"{label}: sink observations after close_notify are all .closed"
+        #[s!"close:handler:{u11ClosePath}", "close:waitClosed:closed",
+          "close:status:closed", "close:write:closed", "close:end:closed"] eventValues) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+
+def u11H2BodyOf (path : String) : ByteArray := ("u11-h2:" ++ path).toUTF8
+
+def u11H2Handler (records : Std.Mutex (Array String)) : H2ResponsePlanHandler Unit :=
+  fun () request => do
+    let path := request.head.path
+    eio (mutexPush records s!"h2:{path}")
+    pure (.finite (h2FiniteResponse 200 (u11H2BodyOf path)))
+
+def u11AbortHandler (events : Std.Mutex (Array String)) (teardownGate teardownEntered : Gate) :
+    PinnedResponsePlanHandler Unit :=
+  fun () request => do
+    let path := request.head.target
+    pinnedIO (mutexPush events s!"h1:handler:{path}")
+    if path == u11AbortPath then
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let w1 ← ResponseSink.write sink u11Piece1
+        pinnedIO (mutexPush events s!"abort:write1:{sinkStatusText w1}")
+        let waitStatus ← ResponseSink.waitClosed sink
+        pinnedIO (mutexPush events s!"abort:waitClosed:{sinkStatusText waitStatus}")
+        let st ← ResponseSink.status sink
+        let w2 ← ResponseSink.write sink u11Piece2
+        let ended ← ResponseSink.end sink
+        pinnedIO (mutexPush events
+          s!"abort:tail:{sinkStatusText st}:{sinkStatusText w2}:{sinkStatusText ended}")
+      pure (.streaming (streamingHead 200) { trailers := #[], produce := producer })
+    else if path == u11TeardownPath then
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun _ => do
+        pinnedIO (mutexPush events "teardown:producer-gated")
+        pinnedIO (Gate.release teardownEntered)
+        Gate.waitPinned teardownGate
+        pinnedIO (mutexPush events "teardown:producer-resumed")
+      pure (.streaming (streamingHead 200) { trailers := #[], produce := producer })
+    else if path == u11H1OkPath then
+      pure (.finite (finiteResponse 200 u11H1OkBody))
+    else
+      throw (.userError s!"the U11 abort handler received unexpected target {path}")
+
+def runU11C (peerPath dir : String) : IO Bool := do
+  let label := u11Label ++ " abort-teardown"
+  match ← tlsNewContext label (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let events ← Std.Mutex.new (#[] : Array String)
+      let h2Records ← Std.Mutex.new (#[] : Array String)
+      let teardownGate ← Gate.new
+      let teardownEntered ← Gate.new
+      let handler := u11AbortHandler events teardownGate teardownEntered
+      let h2Handler := u11H2Handler h2Records
+      let client (port : Nat) : IO Bool := do
+        let mut ok := true
+        -- Abort after the committed head and first piece while the producer waits for close.
+        let peerAbort ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerAbort
+        ok := (← tlsCheckPeerReport s!"{label} mid-stream abort peer" peerAbort
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerAbort
+          (h1Request "GET" u11AbortPath [("Host", "localhost")])
+        let headAbort ← tlsPeerTakeHead peerAbort
+        ok := (← tlsCheckHeadStatus s!"{label} mid-stream abort" headAbort 200) && ok
+        let chunk1 ← tlsPeerTakeBytes peerAbort (chunkFrame u11Piece1).size
+        ok := (← checkEqBytes s!"{label}: aborting stream wrote the exact first piece"
+          (chunkFrame u11Piece1) chunk1) && ok
+        ok := (← checkTrue s!"{label}: aborting stream writes no terminal bytes before abort"
+          (← tlsPeerBufferedEmpty peerAbort)) && ok
+        let abortExit ← tlsPeerAbort peerAbort
+        ok := (← checkEq s!"{label}: mid-stream aborting peer exits cleanly"
+          (0 : UInt32) abortExit) && ok
+        -- Abort after committed head while producer is gated on an unreleased check gate.
+        let peerTeardown ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerTeardown
+        ok := (← tlsCheckPeerReport s!"{label} teardown peer" peerTeardown
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerTeardown
+          (h1Request "GET" u11TeardownPath [("Host", "localhost")])
+        let headTeardown ← tlsPeerTakeHead peerTeardown
+        ok := (← tlsCheckHeadStatus s!"{label} teardown" headTeardown 200) && ok
+        gateWaitIO teardownEntered
+        ok := (← checkTrue s!"{label}: gated producer writes no body bytes before abort"
+          (← tlsPeerBufferedEmpty peerTeardown)) && ok
+        let teardownExit ← tlsPeerAbort peerTeardown
+        ok := (← checkEq s!"{label}: teardown aborting peer exits cleanly"
+          (0 : UInt32) teardownExit) && ok
+        -- Valid H1 sibling on the same listener.
+        let peerH1 ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerH1
+        ok := (← tlsCheckPeerReport s!"{label} valid H1 sibling" peerH1
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerH1
+          (h1Request "GET" u11H1OkPath [("Host", "localhost"), ("Connection", "close")])
+        let h1Wire ← tlsPeerReadToEof peerH1
+        match decodeResponse h1Wire with
+        | .error detail => do
+            reportFailure s!"{label}: valid H1 sibling response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: valid H1 sibling response"
+              parsed 200 u11H1OkBody) && ok
+        let h1Exit ← tlsPeerClose peerH1
+        ok := (← checkEq s!"{label}: valid H1 sibling exits cleanly" (0 : UInt32) h1Exit) && ok
+        -- Valid H2 sibling on the same listener.
+        let peerH2 ← tlsSpawnPeer peerPath port dir #["--alpn", "h2"]
+        tlsPeerCompleteHandshake peerH2
+        ok := (← tlsCheckPeerReport s!"{label} valid H2 sibling" peerH2
+          #[("handshake_ok", "1"), ("selected_alpn", "h2")]) && ok
+        tlsPeerSendHandshake peerH2
+        let first ← tlsPeerNextFrame peerH2
+        let second ← tlsPeerNextFrame peerH2
+        ok := (← h2CheckHandshake s!"{label} valid H2 sibling handshake"
+          {} first second) && ok
+        tlsPeerSendFrames peerH2 #[h2SettingsAck]
+        tlsPeerSendFrames peerH2 #[h2RequestSpec 1 "GET" u11H2OkPath "u11.h2" |>.frame true]
+        let (h2Response, _frames) ← tlsH2ReadRequestlessResponse peerH2 1
+        ok := (← checkH2Response s!"{label}: valid H2 sibling response"
+          h2Response 200 (u11H2BodyOf u11H2OkPath)) && ok
+        let closeRead ← tlsPeerCleanClose peerH2
+        ok := (← checkTrue s!"{label}: valid H2 sibling clean close"
+          (closeRead.eof && closeRead.shutdown)) && ok
+        let h2Exit ← tlsPeerClose peerH2
+        ok := (← checkEq s!"{label}: valid H2 sibling exits cleanly" (0 : UInt32) h2Exit) && ok
+        pure ok
+      let run ← withTlsUnifiedRoute 1 ctx handler h2Handler
+        (count? := some 4) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: route returns .ok () without waiting for the gated producer gate"
+        run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: abort/teardown and sibling exchanges complete"
+          run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      let truncated := run.tlsFailures.filter tlsIsTruncatedRead
+      ok := (← checkEq s!"{label}: both aborted connections report a truncated read failure once"
+        2 truncated.size) && ok
+      ok := (← checkEq s!"{label}: onTlsFailure reports no other failures"
+        2 run.tlsFailures.size) && ok
+      ok := (← checkNoErrors s!"{label}: onBodyFailure stays empty for TLS truncation"
+        run.bodyFailures) && ok
+      ok := (← checkH2CleanCloseOnly s!"{label}: H2 onFailure records only valid H2 clean close"
+        1 run.h2Failures) && ok
+      let eventValues ← mutexRead events
+      let containsEvent (value : String) : Bool := eventValues.contains value
+      ok := (← checkTrue s!"{label}: aborting producer observed write, then closed sink state"
+        (containsEvent "abort:write1:ok" && containsEvent "abort:waitClosed:closed"
+          && containsEvent "abort:tail:closed:closed:closed")) && ok
+      ok := (← checkTrue s!"{label}: gated teardown producer was cancelled without resuming"
+        (containsEvent "teardown:producer-gated" && !containsEvent "teardown:producer-resumed"))
+        && ok
+      ok := (← checkTrue s!"{label}: abort and sibling handlers ran exactly once each"
+        (eventValues.count s!"h1:handler:{u11AbortPath}" == 1
+          && eventValues.count s!"h1:handler:{u11TeardownPath}" == 1
+          && eventValues.count s!"h1:handler:{u11H1OkPath}" == 1
+          && eventValues.count s!"h1:handler:{u11FailPath}" == 0)) && ok
+      let h2Events ← mutexRead h2Records
+      ok := (← checkEq s!"{label}: valid H2 sibling invoked its handler once"
+        #[s!"h2:{u11H2OkPath}"] h2Events) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+
+def u11FailHandler (events : Std.Mutex (Array String)) : PinnedResponsePlanHandler Unit :=
+  fun () request => do
+    let path := request.head.target
+    if path == u11FailPath then do
+      pinnedIO (mutexPush events "h1:fail-started")
+      throw u11H1FailError
+    else do
+      pinnedIO (mutexPush events s!"h1:handler:{path}")
+      pure (.finite (finiteResponse 200 u11H1OkBody))
+
+def runU11D (peerPath dir : String) : IO Bool := do
+  let label := u11Label ++ " handler-failure"
+  match ← tlsNewContext label (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let events ← Std.Mutex.new (#[] : Array String)
+      let h2Records ← Std.Mutex.new (#[] : Array String)
+      let handler := u11FailHandler events
+      let h2Handler := u11H2Handler h2Records
+      let client (port : Nat) : IO Bool := do
+        let mut ok := true
+        let peerFail ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerFail
+        ok := (← tlsCheckPeerReport s!"{label} failing peer" peerFail
+          #[("handshake_ok", "1"), ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerFail
+          (h1Request "GET" u11FailPath [("Host", "localhost"), ("Connection", "close")])
+        let failWire ← tlsPeerReadToEof peerFail
+        ok := (← checkEqBytes s!"{label}: failed handler closes with zero response bytes"
+          ByteArray.empty failWire) && ok
+        let failExit ← tlsPeerClose peerFail
+        ok := (← checkEq s!"{label}: failing peer exits cleanly" (0 : UInt32) failExit) && ok
+        let peerH1 ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerH1
+        tlsPeerSendBytes peerH1
+          (h1Request "GET" u11H1OkPath [("Host", "localhost"), ("Connection", "close")])
+        let h1Wire ← tlsPeerReadToEof peerH1
+        match decodeResponse h1Wire with
+        | .error detail => do
+            reportFailure s!"{label}: following H1 response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: following H1 response"
+              parsed 200 u11H1OkBody) && ok
+        let h1Exit ← tlsPeerClose peerH1
+        ok := (← checkEq s!"{label}: following H1 peer exits cleanly" (0 : UInt32) h1Exit) && ok
+        let peerH2 ← tlsSpawnPeer peerPath port dir #["--alpn", "h2"]
+        tlsPeerCompleteHandshake peerH2
+        tlsPeerSendHandshake peerH2
+        let first ← tlsPeerNextFrame peerH2
+        let second ← tlsPeerNextFrame peerH2
+        ok := (← h2CheckHandshake s!"{label} following H2 handshake" {} first second) && ok
+        tlsPeerSendFrames peerH2 #[h2SettingsAck]
+        tlsPeerSendFrames peerH2 #[h2RequestSpec 1 "GET" u11H2OkPath "u11.h2" |>.frame true]
+        let (h2Response, _frames) ← tlsH2ReadRequestlessResponse peerH2 1
+        ok := (← checkH2Response s!"{label}: following H2 response"
+          h2Response 200 (u11H2BodyOf u11H2OkPath)) && ok
+        let closeRead ← tlsPeerCleanClose peerH2
+        ok := (← checkTrue s!"{label}: following H2 clean close"
+          (closeRead.eof && closeRead.shutdown)) && ok
+        let h2Exit ← tlsPeerClose peerH2
+        ok := (← checkEq s!"{label}: following H2 peer exits cleanly" (0 : UInt32) h2Exit) && ok
+        pure ok
+      let run ← withTlsUnifiedRoute 1 ctx handler h2Handler
+        (count? := some 3) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: route returns .ok ()" run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: failing and following exchanges complete"
+          run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: handler failure reports no onTlsFailure"
+        run.tlsFailures) && ok
+      ok := (← checkErrorsEq s!"{label}: onBodyFailure reports the exact handler error once"
+        #[u11H1FailError] run.bodyFailures) && ok
+      ok := (← checkH2CleanCloseOnly s!"{label}: H2 onFailure records only valid H2 clean close"
+        1 run.h2Failures) && ok
+      let eventValues ← mutexRead events
+      ok := (← checkEq s!"{label}: handler failure started once and following H1 request ran"
+        #["h1:fail-started", s!"h1:handler:{u11H1OkPath}"] eventValues) && ok
+      let h2Events ← mutexRead h2Records
+      ok := (← checkEq s!"{label}: following H2 request invoked its handler once"
+        #[s!"h2:{u11H2OkPath}"] h2Events) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+def u11CloseStreamPath : String := "/u11/close-stream"
+def u11KeepStreamPath : String := "/u11/keep-stream"
+
+def u11EHandler (events : Std.Mutex (Array String))
+    (closeG1 closeG2 closeG3 keepG1 keepG2 keepG3 : Gate)
+    (trailerA trailerB : Header) : PinnedResponsePlanHandler Unit :=
+  let makeProducer (tag : String) (gate1 gate2 gate3 : Gate) :
+      ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+    let ready ← ResponseSink.ready sink
+    pinnedIO (mutexPush events s!"{tag}:ready:{sinkStatusText ready}")
+    Gate.waitPinned gate1
+    let w1 ← ResponseSink.write sink u11Piece1
+    pinnedIO (mutexPush events s!"{tag}:write1:{sinkStatusText w1}")
+    Gate.waitPinned gate2
+    let w2 ← ResponseSink.write sink u11Piece2
+    pinnedIO (mutexPush events s!"{tag}:write2:{sinkStatusText w2}")
+    let empty ← ResponseSink.write sink ByteArray.empty
+    pinnedIO (mutexPush events s!"{tag}:empty:{sinkStatusText empty}")
+    Gate.waitPinned gate3
+    let ended ← ResponseSink.end sink
+    pinnedIO (mutexPush events s!"{tag}:end:{sinkStatusText ended}")
+  fun () request => do
+    let path := request.head.target
+    pinnedIO (mutexPush events s!"h1:handler:{path}")
+    if path == u11CloseStreamPath then
+      pure (.streaming (streamingHead 200)
+        { trailers := #[trailerA, trailerB], produce := makeProducer "close" closeG1 closeG2 closeG3 })
+    else if path == u11KeepStreamPath then
+      pure (.streaming (streamingHead 200)
+        { trailers := #[trailerA, trailerB], produce := makeProducer "keep" keepG1 keepG2 keepG3 })
+    else
+      throw (.userError s!"the U11-E handler received unexpected target {path}")
+
+def runU11E (peerPath dir : String) : IO Bool := do
+  let label := "U11 tls-h1-streaming-connection-close"
+  match ← tlsNewContext label (tlsConfigFor dir #["http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let events ← Std.Mutex.new (#[] : Array String)
+      let closeG1 ← Gate.new
+      let closeG2 ← Gate.new
+      let closeG3 ← Gate.new
+      let keepG1 ← Gate.new
+      let keepG2 ← Gate.new
+      let keepG3 ← Gate.new
+      let trailerA ← mkHeader "x-u11-a" "alpha"
+      let trailerB ← mkHeader "x-u11-b" "beta"
+      let handler := u11EHandler events closeG1 closeG2 closeG3 keepG1 keepG2 keepG3 trailerA trailerB
+      let h2Handler : H2ResponsePlanHandler Unit := fun () request => do
+        throw (IO.userError s!"the U11-E run received unexpected H2 path {request.head.path}")
+      let tailExpected := "0\r\nx-u11-a: alpha\r\nx-u11-b: beta\r\n\r\n".toUTF8
+      let client (port : Nat) : IO Bool := do
+        let mut ok := true
+        -- Connection: close streaming request: exact chunked response and clean close_notify/EOF.
+        let peerClose ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerClose
+        ok := (← tlsCheckPeerReport s!"{label} close peer" peerClose
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerClose
+          (h1Request "GET" u11CloseStreamPath
+            [("Host", "localhost"), ("Connection", "close")])
+        let closeHead ← tlsPeerTakeHead peerClose
+        match Http.Wire.parseResponseHead ({} : Http.Wire.Limits) closeHead with
+        | .error error => do
+            reportFailure s!"{label}: close streaming head parses" (reprStr error)
+            ok := false
+        | .ok (head, _) =>
+            ok := (← checkEq s!"{label}: close streaming head commits status 200"
+              200 head.status.code) && ok
+            ok := (← checkEq s!"{label}: close streaming head declares chunked transfer"
+              (#["chunked"] : Array String)
+              (Http.Wire.headerValues head.headers "transfer-encoding")) && ok
+            ok := (← checkEq s!"{label}: close streaming head carries Connection close"
+              (#["close"] : Array String)
+              (Http.Wire.headerValues head.headers "connection")) && ok
+        ok := (← checkTrue s!"{label}: no body bytes arrive while close-stream producer is gated"
+          (← tlsPeerBufferedEmpty peerClose)) && ok
+        monadLift (closeG1.release : IO Unit)
+        let closeChunk1 ← tlsPeerTakeBytes peerClose (chunkFrame u11Piece1).size
+        ok := (← checkEqBytes s!"{label}: close streaming first chunk"
+          (chunkFrame u11Piece1) closeChunk1) && ok
+        ok := (← checkTrue s!"{label}: no lookahead before close-stream second gate"
+          (← tlsPeerBufferedEmpty peerClose)) && ok
+        monadLift (closeG2.release : IO Unit)
+        let closeChunk2 ← tlsPeerTakeBytes peerClose (chunkFrame u11Piece2).size
+        ok := (← checkEqBytes s!"{label}: close streaming second chunk"
+          (chunkFrame u11Piece2) closeChunk2) && ok
+        ok := (← checkTrue s!"{label}: no lookahead before close-stream end gate"
+          (← tlsPeerBufferedEmpty peerClose)) && ok
+        monadLift (closeG3.release : IO Unit)
+        let closeTail ← tlsPeerTakeBytes peerClose tailExpected.size
+        ok := (← checkEqBytes s!"{label}: close streaming terminal chunk and trailers"
+          tailExpected closeTail) && ok
+        let closeWire := closeHead ++ closeChunk1 ++ closeChunk2 ++ closeTail
+        match decodeResponse closeWire with
+        | .error detail => do
+            reportFailure s!"{label}: close streaming response decodes" detail
+            ok := false
+        | .ok parsed => do
+            ok := (← checkParsedResponse s!"{label}: close streaming response"
+              parsed 200 (u11Piece1 ++ u11Piece2)) && ok
+            ok := (← checkEq s!"{label}: close streaming decoded trailers"
+              #[trailerA, trailerB] parsed.trailers) && ok
+        let closeTrailing ← tlsPeerReadToEof peerClose
+        let closeEof ← peerClose.eof.get
+        let closeShutdown ← peerClose.shutdown.get
+        ok := (← checkThat s!"{label}: peer observes clean TLS close_notify/EOF with no trailing bytes"
+          s!"trailing {describeBytes closeTrailing} eof={closeEof} shutdown={closeShutdown}"
+          (closeTrailing.isEmpty && closeEof && closeShutdown)) && ok
+        let closeExit ← tlsPeerClose peerClose
+        ok := (← checkEq s!"{label}: close peer exits cleanly" (0 : UInt32) closeExit) && ok
+        -- Same-run valid keep-alive control on the same listener.
+        let peerKeep ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerKeep
+        ok := (← tlsCheckPeerReport s!"{label} keep-alive control peer" peerKeep
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "http/1.1")]) && ok
+        tlsPeerSendBytes peerKeep
+          (h1Request "GET" u11KeepStreamPath [("Host", "localhost")])
+        let keepHead ← tlsPeerTakeHead peerKeep
+        ok := (← tlsCheckHeadStatus s!"{label} keep-alive control" keepHead 200) && ok
+        monadLift (keepG1.release : IO Unit)
+        let keepChunk1 ← tlsPeerTakeBytes peerKeep (chunkFrame u11Piece1).size
+        ok := (← checkEqBytes s!"{label}: keep-alive control first chunk"
+          (chunkFrame u11Piece1) keepChunk1) && ok
+        monadLift (keepG2.release : IO Unit)
+        let keepChunk2 ← tlsPeerTakeBytes peerKeep (chunkFrame u11Piece2).size
+        ok := (← checkEqBytes s!"{label}: keep-alive control second chunk"
+          (chunkFrame u11Piece2) keepChunk2) && ok
+        monadLift (keepG3.release : IO Unit)
+        let keepTail ← tlsPeerTakeBytes peerKeep tailExpected.size
+        ok := (← checkEqBytes s!"{label}: keep-alive control terminal chunk and trailers"
+          tailExpected keepTail) && ok
+        let keepWire := keepHead ++ keepChunk1 ++ keepChunk2 ++ keepTail
+        match decodeResponse keepWire with
+        | .error detail => do
+            reportFailure s!"{label}: keep-alive control response decodes" detail
+            ok := false
+        | .ok parsed => do
+            ok := (← checkParsedResponse s!"{label}: keep-alive control response"
+              parsed 200 (u11Piece1 ++ u11Piece2)) && ok
+            ok := (← checkEq s!"{label}: keep-alive control decoded trailers"
+              #[trailerA, trailerB] parsed.trailers) && ok
+        tlsPeerShutdown peerKeep
+        let keepTrailing ← tlsPeerReadToEof peerKeep
+        ok := (← checkEqBytes s!"{label}: keep-alive control close_notify drains with no trailing bytes"
+          ByteArray.empty keepTrailing) && ok
+        let keepExit ← tlsPeerClose peerKeep
+        ok := (← checkEq s!"{label}: keep-alive control peer exits cleanly"
+          (0 : UInt32) keepExit) && ok
+        pure ok
+      let run ← withTlsUnifiedRoute 1 ctx handler h2Handler
+        (count? := some 2) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: route returns .ok ()" run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: connection-close and keep-alive exchanges complete"
+          run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: onTlsFailure stays empty on normal close"
+        run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: onBodyFailure stays empty" run.bodyFailures) && ok
+      ok := (← checkNoH2Failures s!"{label}: no H2 onFailure is reported" run.h2Failures) && ok
+      let eventValues ← mutexRead events
+      ok := (← checkEq s!"{label}: close-stream handler and sink operations all succeed"
+        #[s!"h1:handler:{u11CloseStreamPath}", "close:ready:ok", "close:write1:ok",
+          "close:write2:ok", "close:empty:ok", "close:end:ok"] (eventValues.extract 0 6)) && ok
+      ok := (← checkEq s!"{label}: keep-alive control handler and sink operations all succeed"
+        #[s!"h1:handler:{u11KeepStreamPath}", "keep:ready:ok", "keep:write1:ok",
+          "keep:write2:ok", "keep:empty:ok", "keep:end:ok"] (eventValues.extract 6 eventValues.size)) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+def runU11 (peerPath dir : String) : IO Bool := do
+  let a ← runU11A peerPath dir
+  let b ← runU11B peerPath dir
+  let c ← runU11C peerPath dir
+  let d ← runU11D peerPath dir
+  let e ← runU11E peerPath dir
+  pure (a && b && c && d && e)
+
+
+/-! ## U12 — telemetry on both TLS branches and inert TLS responses -/
+
+def u12Label : String := "U12 tls-telemetry-both-branches"
+def u12H1Known : String := "/u12/h1-known"
+def u12H1Unmatched : String := "/u12/h1-unmatched"
+def u12H2Known : String := "/u12/h2-known"
+def u12H2Unmatched : String := "/u12/h2-unmatched"
+def u12InertH1Path : String := "/u12/inert-h1"
+def u12InertH2Path : String := "/u12/inert-h2"
+def u12H1KnownBody : ByteArray := "tls-h1-known-body".toUTF8
+def u12H1UnmatchedBody : ByteArray := "tls-h1-unmatched".toUTF8
+def u12H2KnownBody : ByteArray := "tls-h2-known-body".toUTF8
+def u12H2UnmatchedBody : ByteArray := "tls-h2-unmatched".toUTF8
+def u12InertH1Body : ByteArray := "tls-inert-h1".toUTF8
+def u12InertH2Body : ByteArray := "tls-inert-h2".toUTF8
+def u12H1Template : Http.Telemetry.RouteTemplate := { text := "/u12/h1/{fixed}" }
+def u12H2Template : Http.Telemetry.RouteTemplate := { text := "/u12/h2/{fixed}" }
+
+def u12H1LocalFor (start : ServerStart) : LeanIn.Task.Local :=
+  if start.routeTemplate.isSome then
+    u7Local (12000 + start.requestId) "tls-h1-known"
+  else
+    u7Local (12000 + start.requestId) "tls-h1-unmatched"
+
+def u12H1TelemetryOf (rec : H1TelemetryRecorder) (clock : U7DeterministicClock) :
+    ServerTelemetry :=
+  { observer :=
+      { Http.Telemetry.Observer.inert with
+        onServerComplete := fun lifecycle => do
+          mutexPush rec.lifecycles lifecycle
+          mutexPush rec.events "observer.onServerComplete" }
+    routeTemplate := fun head =>
+      if head.target == u12H1Known then some u12H1Template else none
+    onStart := fun start => do
+      mutexPush rec.starts start
+      mutexPush rec.events "onStart"
+    onComplete := fun complete => do
+      mutexPush rec.completes complete
+      mutexPush rec.events "onComplete"
+    localContext := fun start => pure (some (u12H1LocalFor start))
+    nowMs := clock.nowMs }
+
+def u12H2TelemetryOf (rec : H2TelemetryRecorder) : H2ServerTelemetry :=
+  { onStart := fun start => do
+      mutexPush rec.starts start
+      mutexPush rec.events s!"onStart:{start.streamId}"
+    onComplete := fun complete => do
+      mutexPush rec.completes complete
+      mutexPush rec.events s!"onComplete:{complete.start.streamId}"
+    localContext := fun start => do
+      mutexPush rec.events s!"localContext:{start.streamId}"
+      if start.routeTemplate?.isSome then
+        pure (some (u7Local 13000 "tls-h2-known"))
+      else
+        pure (some (u7Local 13001 "tls-h2-unmatched")) }
+
+def u12H2Resolver : Option (Http.H2.Server.RequestHead → Option Http.Telemetry.RouteTemplate) :=
+  some fun head =>
+    if head.path == u12H2Known then some u12H2Template else none
+
+def u12EnabledH1Handler (events : Std.Mutex (Array String))
+    (handlerObs producerObs : Std.Mutex (Array U7LocalObs))
+    (h1Gate h1Entered : Gate) : PinnedResponsePlanHandler Unit :=
+  fun () request => do
+    let _ ← drainStreamingBody request
+    let localCtx ← LeanIn.Runtime.Pinned.«local»
+    let target := request.head.target
+    pinnedIO (mutexPush handlerObs { key := target, taskLocal := localCtx })
+    if target == u12H1Known then do
+      pinnedIO (Gate.release h1Entered)
+      Gate.waitPinned h1Gate
+      let producer : ResponseSink → LeanIn.Runtime.Pinned Unit := fun sink => do
+        let prodLocal ← LeanIn.Runtime.Pinned.«local»
+        pinnedIO (mutexPush producerObs { key := target, taskLocal := prodLocal })
+        let _ ← ResponseSink.write sink u12H1KnownBody
+        let _ ← ResponseSink.end sink
+        pure ()
+      pure (.streaming (streamingHead 200) { trailers := #[], produce := producer })
+    else if target == u12H1Unmatched then
+      pure (.finite (finiteResponse 200 u12H1UnmatchedBody))
+    else
+      throw (.userError s!"the U12 H1 handler received unexpected target {target}")
+
+def u12EnabledH2Handler (handlerObs producerObs : Std.Mutex (Array U7LocalObs))
+    (h2Gate h2Entered : Gate) : H2ResponsePlanHandler Unit :=
+  fun () request => do
+    let localCtx ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    let path := request.head.path
+    eio (mutexPush handlerObs { key := path, taskLocal := localCtx })
+    if path == u12H2Known then do
+      eio (Gate.release h2Entered)
+      Gate.waitE h2Gate
+      let producer : H2ResponseSink → LeanIn.Task.EAsync IO.Error Unit := fun sink => do
+        let prodLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+        eio (mutexPush producerObs { key := path, taskLocal := prodLocal })
+        let _ ← H2ResponseSink.write sink u12H2KnownBody
+        let _ ← H2ResponseSink.end sink
+        pure ()
+      pure (.streaming (streamingHead 200) { trailers := #[], produce := producer })
+    else if path == u12H2Unmatched then
+      pure (.finite (h2FiniteResponse 200 u12H2UnmatchedBody))
+    else
+      throw (.userError s!"the U12 H2 handler received unexpected path {path}")
+
+def runU12Enabled (peerPath dir : String) : IO Bool := do
+  let label := u12Label ++ " enabled"
+  match ← tlsNewContext label (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let h1Rec ← H1TelemetryRecorder.new
+      let h1Clock ← U7DeterministicClock.new [1000, 1017, 2000, 2023]
+      let h2Rec ← H2TelemetryRecorder.new
+      let legacyObserverCount ← Std.Mutex.new (0 : Nat)
+      let legacyLocalCount ← Std.Mutex.new (0 : Nat)
+      let h1Gate ← Gate.new
+      let h2Gate ← Gate.new
+      let h1Entered ← Gate.new
+      let h2Entered ← Gate.new
+      let h1HandlerObs ← Std.Mutex.new (#[] : Array U7LocalObs)
+      let h1ProducerObs ← Std.Mutex.new (#[] : Array U7LocalObs)
+      let h2HandlerObs ← Std.Mutex.new (#[] : Array U7LocalObs)
+      let h2ProducerObs ← Std.Mutex.new (#[] : Array U7LocalObs)
+      let h1Telemetry := u12H1TelemetryOf h1Rec h1Clock
+      let h2Telemetry := u12H2TelemetryOf h2Rec
+      let options : H2InlineOptions :=
+        { routeTemplate := u12H2Resolver
+          telemetry :=
+            { Http.Telemetry.Observer.inert with
+              onServerComplete := fun _ => mutexBumpNat legacyObserverCount }
+          streamLocal := some fun _ => do
+            mutexBumpNat legacyLocalCount
+            pure none
+          serverTelemetry := some h2Telemetry }
+      let h1Handler := u12EnabledH1Handler (← Std.Mutex.new #[]) h1HandlerObs h1ProducerObs
+        h1Gate h1Entered
+      let h2Handler := u12EnabledH2Handler h2HandlerObs h2ProducerObs h2Gate h2Entered
+      let client (port : Nat) : IO Bool := do
+        let mut ok := true
+        let peerH1 ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        let peerH2 ← tlsSpawnPeer peerPath port dir #["--alpn", "h2"]
+        tlsPeerCompleteHandshake peerH1
+        tlsPeerCompleteHandshake peerH2
+        ok := (← tlsCheckPeerReport s!"{label} H1 peer" peerH1
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"),
+            ("selected_alpn", "http/1.1")]) && ok
+        ok := (← tlsCheckPeerReport s!"{label} H2 peer" peerH2
+          #[("handshake_ok", "1"), ("server_verify_ok", "1"), ("selected_alpn", "h2")]) && ok
+        tlsPeerSendHandshake peerH2
+        let first ← tlsPeerNextFrame peerH2
+        let second ← tlsPeerNextFrame peerH2
+        ok := (← h2CheckHandshake s!"{label} H2 handshake"
+          { serverSettings := options.serverSettings } first second) && ok
+        tlsPeerSendFrames peerH2 #[h2SettingsAck]
+        let h1Req := h1Request "POST" u12H1Known
+          [("Host", "localhost"), ("X-H1-Marker", "tls"), ("Content-Length", "3")] "req".toUTF8
+        tlsPeerSendBytes peerH1 h1Req
+        tlsPeerSendFrames peerH2
+          #[h2RequestSpec 1 "GET" u12H2Known "u12.h2" #[("x-h2-marker", "tls")] |>.frame true]
+        gateWaitIO h1Entered
+        gateWaitIO h2Entered
+        monadLift (h1Gate.release : IO Unit)
+        monadLift (h2Gate.release : IO Unit)
+        let h1HeadBytes ← tlsPeerTakeHead peerH1
+        ok := (← tlsCheckHeadStatus s!"{label} matched H1" h1HeadBytes 200) && ok
+        let h1Chunk ← tlsPeerTakeBytes peerH1 (chunkFrame u12H1KnownBody).size
+        ok := (← checkEqBytes s!"{label}: matched H1 streaming body chunk"
+          (chunkFrame u12H1KnownBody) h1Chunk) && ok
+        let h1TailBytes ← tlsPeerTakeBytes peerH1 lastChunkBytes.size
+        ok := (← checkEqBytes s!"{label}: matched H1 streaming terminal chunk"
+          lastChunkBytes h1TailBytes) && ok
+        let h1KnownWire := h1HeadBytes ++ h1Chunk ++ h1TailBytes
+        match decodeResponse h1KnownWire .post with
+        | .error detail => do
+            reportFailure s!"{label}: matched H1 response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: matched H1 streaming response"
+              parsed 200 u12H1KnownBody) && ok
+        tlsPeerShutdown peerH1
+        let h1Trailing ← tlsPeerReadToEof peerH1
+        ok := (← checkEqBytes s!"{label}: matched H1 close_notify drains with no late bytes"
+          ByteArray.empty h1Trailing) && ok
+        let (h2Known, _h2KnownFrames) ← tlsH2ReadRequestlessResponse peerH2 1
+        ok := (← checkH2Response s!"{label}: matched H2 streaming response"
+          h2Known 200 u12H2KnownBody) && ok
+        let exitH1 ← tlsPeerClose peerH1
+        ok := (← checkEq s!"{label}: matched H1 peer exits cleanly" (0 : UInt32) exitH1) && ok
+        let closeH2 ← tlsPeerCleanClose peerH2
+        ok := (← checkTrue s!"{label}: matched H2 clean close"
+          (closeH2.eof && closeH2.shutdown)) && ok
+        let exitH2 ← tlsPeerClose peerH2
+        ok := (← checkEq s!"{label}: matched H2 peer exits cleanly" (0 : UInt32) exitH2) && ok
+        -- Unmatched H1 and H2 requests on fresh connections.
+        let peerH1U ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerH1U
+        tlsPeerSendBytes peerH1U
+          (h1Request "GET" u12H1Unmatched [("Host", "localhost"), ("Connection", "close")])
+        let h1UnmatchedWire ← tlsPeerReadToEof peerH1U
+        match decodeResponse h1UnmatchedWire with
+        | .error detail => do
+            reportFailure s!"{label}: unmatched H1 response decodes" detail
+            ok := false
+        | .ok parsed =>
+            ok := (← checkParsedResponse s!"{label}: unmatched H1 response"
+              parsed 200 u12H1UnmatchedBody) && ok
+        let exitH1U ← tlsPeerClose peerH1U
+        ok := (← checkEq s!"{label}: unmatched H1 peer exits cleanly" (0 : UInt32) exitH1U) && ok
+        let peerH2U ← tlsSpawnPeer peerPath port dir #["--alpn", "h2"]
+        tlsPeerCompleteHandshake peerH2U
+        tlsPeerSendHandshake peerH2U
+        let uFirst ← tlsPeerNextFrame peerH2U
+        let uSecond ← tlsPeerNextFrame peerH2U
+        ok := (← h2CheckHandshake s!"{label} unmatched H2 handshake"
+          { serverSettings := options.serverSettings } uFirst uSecond) && ok
+        tlsPeerSendFrames peerH2U #[h2SettingsAck]
+        tlsPeerSendFrames peerH2U
+          #[h2RequestSpec 1 "GET" u12H2Unmatched "u12.h2" |>.frame true]
+        let (h2Unmatched, _uFrames) ← tlsH2ReadRequestlessResponse peerH2U 1
+        ok := (← checkH2Response s!"{label}: unmatched H2 response"
+          h2Unmatched 200 u12H2UnmatchedBody) && ok
+        let closeH2U ← tlsPeerCleanClose peerH2U
+        ok := (← checkTrue s!"{label}: unmatched H2 clean close"
+          (closeH2U.eof && closeH2U.shutdown)) && ok
+        let exitH2U ← tlsPeerClose peerH2U
+        ok := (← checkEq s!"{label}: unmatched H2 peer exits cleanly" (0 : UInt32) exitH2U) && ok
+        pure ok
+      let run ← withTlsUnifiedRoute 1 ctx h1Handler h2Handler
+        (options := options) (count? := some 4) (telemetry? := some h1Telemetry)
+        (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: route returns .ok ()" run.routeResult) && ok
+      match ← tlsCheckClientOk s!"{label}: TLS telemetry client exchanges complete"
+          run.clientResult with
+      | none => ok := false
+      | some clientOk => ok := clientOk && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: onTlsFailure stays empty" run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: onBodyFailure stays empty" run.bodyFailures) && ok
+      ok := (← checkH2CleanCloseOnly s!"{label}: H2 onFailure records only clean peer-close"
+        2 run.h2Failures) && ok
+      ok := (← checkEq s!"{label}: H2 authoritative terminal keeps legacy telemetry/streamLocal at zero"
+        (0, 0) ((← counterValue legacyObserverCount), (← counterValue legacyLocalCount))) && ok
+      let h1Starts ← mutexRead h1Rec.starts
+      let h1Completes ← mutexRead h1Rec.completes
+      let h1Lifecycles ← mutexRead h1Rec.lifecycles
+      let h2Starts ← mutexRead h2Rec.starts
+      let h2Completes ← mutexRead h2Rec.completes
+      ok := (← checkTrue s!"{label}: H1 start/complete/observer counts are one per TLS request"
+        (h1Starts.size == 2 && h1Completes.size == 2 && h1Lifecycles.size == 2)) && ok
+      ok := (← checkTrue s!"{label}: H2 start/complete counts are one per TLS stream"
+        (h2Starts.size == 2 && h2Completes.size == 2)) && ok
+      let h1KnownStart : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .post,
+          routeTemplate := some u12H1Template,
+          headers := #[("Host", "localhost"), ("X-H1-Marker", "tls"),
+            ("Content-Length", "3")] }
+      let h1KnownLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some u12H1Template,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := 3, responseBytes := u12H1KnownBody.size },
+          durationMs := some 17 }
+      ok := (← checkEq s!"{label}: matched H1 start carries decoded headers, method and template"
+        #[h1KnownStart] (h1Starts.filter fun start => start.requestId == 0)) && ok
+      match h1Completes.find? (fun complete => complete.start.requestId == 0) with
+      | some complete =>
+          ok := (← checkEq s!"{label}: matched H1 complete pairs start and lifecycle"
+            { start := h1KnownStart, lifecycle := h1KnownLifecycle } complete) && ok
+      | none => ok := false
+      ok := (← checkEq s!"{label}: H1 observer receives the exact matched lifecycle"
+        #[h1KnownLifecycle] (h1Lifecycles.filter fun lifecycle => lifecycle.method == some .post)) && ok
+      let h1UnmatchedStart : ServerStart :=
+        { requestId := 1, parseRefusal := false, method := some .get, routeTemplate := none,
+          headers := #[("Host", "localhost"), ("Connection", "close")] }
+      let h1UnmatchedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := none, outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := u12H1UnmatchedBody.size },
+          durationMs := some 23 }
+      ok := (← checkEq s!"{label}: unmatched H1 start records no template"
+        #[h1UnmatchedStart] (h1Starts.filter fun start => start.requestId == 1)) && ok
+      match h1Completes.find? (fun complete => complete.start.requestId == 1) with
+      | some complete =>
+          ok := (← checkEq s!"{label}: unmatched H1 complete pairs start and lifecycle"
+            { start := h1UnmatchedStart, lifecycle := h1UnmatchedLifecycle } complete) && ok
+      | none => ok := false
+      ok := (← checkEq s!"{label}: H1 observer receives the exact unmatched lifecycle"
+        #[h1UnmatchedLifecycle] (h1Lifecycles.filter fun lifecycle => lifecycle.method == some .get)) && ok
+      ok := (← checkTrue s!"{label}: H1 telemetry omits raw paths"
+        (!(reprStr h1Starts).contains u12H1Known
+          && !(reprStr h1Starts).contains u12H1Unmatched
+          && !(reprStr h1Completes).contains u12H1Known
+          && !(reprStr h1Completes).contains u12H1Unmatched
+          && !(reprStr h1Lifecycles).contains u12H1Known
+          && !(reprStr h1Lifecycles).contains u12H1Unmatched)) && ok
+      let h2KnownStart : H2ServerStart :=
+        { streamId := 1, parseRefusal := false, method? := some .get,
+          routeTemplate? := some u12H2Template, headers := #[("x-h2-marker", "tls")] }
+      let h2UnmatchedStart : H2ServerStart :=
+        { streamId := 1, parseRefusal := false, method? := some .get,
+          routeTemplate? := none, headers := #[] }
+      ok := (← checkEq s!"{label}: matched H2 start records headers, method and template"
+        (some h2KnownStart) (h2Starts.find? fun start => start.routeTemplate?.isSome)) && ok
+      ok := (← checkEq s!"{label}: unmatched H2 start records no template"
+        (some h2UnmatchedStart) (h2Starts.find? fun start => start.routeTemplate?.isNone)) && ok
+      match h2Completes.find? (fun complete => complete.start.routeTemplate?.isSome),
+            h2Completes.find? (fun complete => complete.start.routeTemplate?.isNone) with
+      | some knownComplete, some unmatchedComplete => do
+          ok := (← checkEq s!"{label}: matched H2 complete pairs start and lifecycle"
+            (some h2KnownStart) (if knownComplete.start == h2KnownStart then some knownComplete.start else none)) && ok
+          ok := (← checkEq s!"{label}: matched H2 lifecycle method/template/outcome/bytes"
+            (some (.get, some u12H2Template, .response { code := 200 },
+              { requestBytes := 0, responseBytes := u12H2KnownBody.size }))
+            (some (knownComplete.lifecycle.method.getD .get,
+              knownComplete.lifecycle.routeTemplate, knownComplete.lifecycle.outcome,
+              knownComplete.lifecycle.bytes))) && ok
+          ok := (← u7CheckPresentDuration s!"{label}: matched H2 lifecycle has a present nonnegative duration"
+            knownComplete.lifecycle) && ok
+          ok := (← checkEq s!"{label}: unmatched H2 complete pairs start and lifecycle"
+            (some h2UnmatchedStart) (if unmatchedComplete.start == h2UnmatchedStart then some unmatchedComplete.start else none)) && ok
+          ok := (← checkEq s!"{label}: unmatched H2 lifecycle method/template/outcome/bytes"
+            (some (.get, (none : Option Http.Telemetry.RouteTemplate), .response { code := 200 },
+              { requestBytes := 0, responseBytes := u12H2UnmatchedBody.size }))
+            (some (unmatchedComplete.lifecycle.method.getD .get,
+              unmatchedComplete.lifecycle.routeTemplate, unmatchedComplete.lifecycle.outcome,
+              unmatchedComplete.lifecycle.bytes))) && ok
+          ok := (← u7CheckPresentDuration s!"{label}: unmatched H2 lifecycle has a present nonnegative duration"
+            unmatchedComplete.lifecycle) && ok
+      | _, _ => ok := false
+      ok := (← checkTrue s!"{label}: TLS H2 telemetry omits raw paths and H1/H2 records stay disjoint"
+        (!(reprStr h2Starts).contains u12H2Known
+          && !(reprStr h2Starts).contains u12H2Unmatched
+          && !(reprStr h2Completes).contains u12H2Known
+          && !(reprStr h2Completes).contains u12H2Unmatched
+          && !(reprStr h1Starts).contains "/u12/h2"
+          && !(reprStr h2Starts).contains "/u12/h1")) && ok
+      let h1HandlerLocals ← mutexRead h1HandlerObs
+      let h1ProducerLocals ← mutexRead h1ProducerObs
+      let h2HandlerLocals ← mutexRead h2HandlerObs
+      let h2ProducerLocals ← mutexRead h2ProducerObs
+      let localMatches (obs? : Option U7LocalObs) (expected : LeanIn.Task.Local) : Bool :=
+        match obs? with
+        | some obs => taskLocalEq obs.taskLocal expected
+        | none => false
+      ok := (← checkTrue s!"{label}: H1 matched handler observes its marker Task.Local"
+        (localMatches (h1HandlerLocals.find? fun obs => obs.key == u12H1Known)
+          (u7Local 12000 "tls-h1-known"))) && ok
+      ok := (← checkTrue s!"{label}: H1 matched producer observes its marker Task.Local"
+        (localMatches (h1ProducerLocals.find? fun obs => obs.key == u12H1Known)
+          (u7Local 12000 "tls-h1-known"))) && ok
+      ok := (← checkTrue s!"{label}: H1 unmatched handler observes its own marker Task.Local"
+        (localMatches (h1HandlerLocals.find? fun obs => obs.key == u12H1Unmatched)
+          (u7Local 12001 "tls-h1-unmatched"))) && ok
+      ok := (← checkTrue s!"{label}: H2 matched handler observes its marker Task.Local"
+        (localMatches (h2HandlerLocals.find? fun obs => obs.key == u12H2Known)
+          (u7Local 13000 "tls-h2-known"))) && ok
+      ok := (← checkTrue s!"{label}: H2 matched producer observes its marker Task.Local"
+        (localMatches (h2ProducerLocals.find? fun obs => obs.key == u12H2Known)
+          (u7Local 13000 "tls-h2-known"))) && ok
+      ok := (← checkTrue s!"{label}: H2 unmatched handler observes its own marker Task.Local"
+        (localMatches (h2HandlerLocals.find? fun obs => obs.key == u12H2Unmatched)
+          (u7Local 13001 "tls-h2-unmatched"))) && ok
+      let h1Events ← mutexRead h1Rec.events
+      ok := (← checkEq s!"{label}: H1 legacy observer fires once per request in order"
+        (#["onStart", "onComplete", "observer.onServerComplete",
+           "onStart", "onComplete", "observer.onServerComplete"] : Array String)
+        h1Events) && ok
+      let h2Events ← mutexRead h2Rec.events
+      ok := (← checkEq s!"{label}: H2 onStart/localContext/onComplete fire once per stream"
+        #[ "onStart:1", "localContext:1", "onComplete:1",
+           "onStart:1", "localContext:1", "onComplete:1" ] h2Events) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+def u12InertH1Handler (locals : Std.Mutex (Array LeanIn.Task.Local)) :
+    PinnedResponsePlanHandler Unit :=
+  fun () _ => do
+    let localCtx ← LeanIn.Runtime.Pinned.«local»
+    pinnedIO (mutexPush locals localCtx)
+    pure (.finite (finiteResponse 200 u12InertH1Body))
+
+def u12InertH2Handler (locals : Std.Mutex (Array LeanIn.Task.Local)) :
+    H2ResponsePlanHandler Unit :=
+  fun () _ => do
+    let localCtx ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    eio (mutexPush locals localCtx)
+    pure (.finite (h2FiniteResponse 200 u12InertH2Body))
+
+def runU12Inert (peerPath dir : String) : IO Bool := do
+  let label := u12Label ++ " inert"
+  match ← tlsNewContext label (tlsConfigFor dir #["h2", "http/1.1"] .require) with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok ctx => do
+      let h1Locals ← Std.Mutex.new (#[] : Array LeanIn.Task.Local)
+      let h2Locals ← Std.Mutex.new (#[] : Array LeanIn.Task.Local)
+      let legacyCounters ← U8H2ForwardCounters.new
+      let options : H2InlineOptions :=
+        { telemetry :=
+            { Http.Telemetry.Observer.inert with
+              onServerComplete := fun _ => U8H2ForwardCounters.bump legacyCounters.legacyObserver }
+          streamLocal := some fun _ => do
+            U8H2ForwardCounters.bump legacyCounters.legacyLocal
+            pure none
+          serverTelemetry := some {} }
+      let client (port : Nat) : IO (ByteArray × H2Peer.WireResponse × Array H2Frame × Bool) := do
+        let mut ok := true
+        let peerH1 ← tlsSpawnPeer peerPath port dir #["--alpn", "http/1.1"]
+        tlsPeerCompleteHandshake peerH1
+        tlsPeerSendBytes peerH1
+          (h1Request "GET" u12InertH1Path [("Host", "localhost"), ("Connection", "close")])
+        let h1Wire ← tlsPeerReadToEof peerH1
+        let exitH1 ← tlsPeerClose peerH1
+        ok := (← checkEq s!"{label}: H1 peer exits cleanly" (0 : UInt32) exitH1) && ok
+        let peerH2 ← tlsSpawnPeer peerPath port dir #["--alpn", "h2"]
+        tlsPeerCompleteHandshake peerH2
+        tlsPeerSendHandshake peerH2
+        let first ← tlsPeerNextFrame peerH2
+        let second ← tlsPeerNextFrame peerH2
+        ok := (← h2CheckHandshake s!"{label} H2 handshake"
+          { serverSettings := options.serverSettings } first second) && ok
+        tlsPeerSendFrames peerH2 #[h2SettingsAck]
+        tlsPeerSendFrames peerH2 #[h2RequestSpec 1 "GET" u12InertH2Path "u12.h2" |>.frame true]
+        let (h2Response, h2Frames) ← tlsH2ReadRequestlessResponse peerH2 1
+        let closeH2 ← tlsPeerCleanClose peerH2
+        ok := (← checkTrue s!"{label}: H2 clean close"
+          (closeH2.eof && closeH2.shutdown)) && ok
+        let exitH2 ← tlsPeerClose peerH2
+        ok := (← checkEq s!"{label}: H2 peer exits cleanly" (0 : UInt32) exitH2) && ok
+        pure (h1Wire, h2Response, h2Frames, ok)
+      let run ← withTlsUnifiedRoute 1 ctx (u12InertH1Handler h1Locals)
+        (u12InertH2Handler h2Locals) (options := options) (count? := some 2)
+        (telemetry? := none) (client := client)
+      let mut ok := true
+      ok := (← tlsCheckRouteOk s!"{label}: TLS inert route returns .ok ()"
+        run.routeResult) && ok
+      ok := (← tlsCheckNoTlsFailures s!"{label}: inert TLS run reports no onTlsFailure"
+        run.tlsFailures) && ok
+      ok := (← checkNoErrors s!"{label}: inert TLS run reports no onBodyFailure"
+        run.bodyFailures) && ok
+      ok := (← checkH2CleanCloseOnly s!"{label}: H2 onFailure records only clean peer-close"
+        1 run.h2Failures) && ok
+      ok := (← checkEq s!"{label}: no legacy H2 telemetry callback fires"
+        0 (← counterValue legacyCounters.legacyObserver)) && ok
+      ok := (← checkEq s!"{label}: no legacy H2 streamLocal factory fires"
+        0 (← counterValue legacyCounters.legacyLocal)) && ok
+      let h1LocalValues ← mutexRead h1Locals
+      let h2LocalValues ← mutexRead h2Locals
+      let h1Default := match h1LocalValues[0]? with
+        | some localCtx => taskLocalIsDefault localCtx
+        | none => false
+      let h2Default := match h2LocalValues[0]? with
+        | some localCtx => taskLocalIsDefault localCtx
+        | none => false
+      ok := (← checkTrue s!"{label}: H1 handler observes the default uninstalled Task.Local"
+        h1Default) && ok
+      ok := (← checkTrue s!"{label}: H2 handler observes the default uninstalled Task.Local"
+        h2Default) && ok
+      match ← tlsCheckClientOk s!"{label}: TLS inert exchanges complete" run.clientResult with
+      | none => ok := false
+      | some (h1Wire, h2Response, h2Frames, clientOk) => do
+          ok := clientOk && ok
+          match decodeResponse h1Wire with
+          | .error detail => do
+              reportFailure s!"{label}: TLS inert H1 response decodes" detail
+              ok := false
+          | .ok parsed =>
+              ok := (← checkParsedResponse s!"{label}: TLS inert H1 response"
+                parsed 200 u12InertH1Body) && ok
+          ok := (← checkH2Response s!"{label}: TLS inert H2 response"
+            h2Response 200 u12InertH2Body) && ok
+          -- Cleartext unified route control with the same handlers and options (minus TLS).
+          let controlH1Locals ← Std.Mutex.new (#[] : Array LeanIn.Task.Local)
+          let controlH2Locals ← Std.Mutex.new (#[] : Array LeanIn.Task.Local)
+          let controlClient (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × H2Peer.WireResponse × Array H2Frame) := do
+            let h1Wire ← withClient port fun socket =>
+              sendRequestReadAll socket
+                (h1Request "GET" u12InertH1Path [("Host", "localhost"), ("Connection", "close")])
+            let peer ← H2Peer.PeerClient.connect port
+            let (_first, _second) ← h2Handshake peer
+            peer.sendFrames #[h2RequestSpec 1 "GET" u12InertH2Path "u12.h2" |>.frame true]
+            let h2Response ← H2Peer.readResponse peer 1
+            let frames ← eio (peer.log.get)
+            peer.close
+            pure (h1Wire, h2Response, frames.filter fun frame => frame.streamId == 1)
+          let control ← withUnifiedRoute
+            { h1Handler := u12InertH1Handler controlH1Locals,
+              h2Handler := u12InertH2Handler controlH2Locals,
+              options := { serverSettings := options.serverSettings
+                           dispatch := .inline
+                           readControls := options.readControls
+                           inlineResponsePrefetch := options.inlineResponsePrefetch
+                           telemetry := options.telemetry
+                           routeTemplate := options.routeTemplate
+                           streamLocal := options.streamLocal
+                           serverTelemetry := options.serverTelemetry },
+              count? := some 2 }
+            controlClient
+          ok := (← checkRouteOk s!"{label}: cleartext unified control returns .ok ()"
+            control.routeResult) && ok
+          match ← checkClientOk s!"{label}: cleartext unified control completes"
+              control.clientResult with
+          | none => ok := false
+          | some (controlH1Wire, controlH2, controlFrames) => do
+              ok := (← checkEqBytes s!"{label}: TLS inert H1 wire matches cleartext unified control"
+                controlH1Wire h1Wire) && ok
+              ok := (← checkThat s!"{label}: TLS inert H2 response matches cleartext unified control"
+                "the H2 response differs from the cleartext unified control"
+                (h2ResponseEqual h2Response controlH2)) && ok
+              ok := (← h2CheckFramesEq s!"{label}: TLS inert H2 response frames match cleartext unified control"
+                controlFrames h2Frames) && ok
+      let releasedBeforeFree ← ServerTlsContext.isReleased ctx
+      ServerTlsContext.free ctx
+      let releasedAfter ← ServerTlsContext.isReleased ctx
+      ok := (← checkTrue s!"{label}: context is freeable after the route"
+        (!releasedBeforeFree && releasedAfter)) && ok
+      pure ok
+
+def runU12 (peerPath dir : String) : IO Bool := do
+  let enabled ← runU12Enabled peerPath dir
+  let inert ← runU12Inert peerPath dir
+  pure (enabled && inert)
+
+
 end UnifiedSinkContract
 
 open UnifiedSinkContract
 
-def main : IO UInt32 := do
-  let mut ok := true
-  ok := (← runU1) && ok
-  ok := (← runU2) && ok
-  ok := (← runU3) && ok
-  ok := (← runU4) && ok
-  ok := (← runU5) && ok
-  ok := (← runU6) && ok
-  ok := (← runU7) && ok
-  ok := (← runU8) && ok
-  let passes ← passCountRef.get
-  let failures ← failCountRef.get
-  IO.println s!"UnifiedSinkContract: {passes} passed, {failures} failed"
-  if ok && failures == 0 then
-    pure 0
-  else
-    pure 1
+def parseTlsPeerPath (args : List String) : Option String :=
+  match args with
+  | "--peer" :: path :: _ => some path
+  | _ => none
+
+def main (args : List String) : IO UInt32 := do
+  match parseTlsPeerPath args with
+  | none =>
+      IO.println "FAIL fixture-setup: --peer <path> is required"
+      IO.println "UnifiedSinkContract: 0 passed, 1 failed"
+      pure 2
+  | some peerPath =>
+      let tmpBase ← match ← IO.getEnv "TMPDIR" with
+        | some value => if value.isEmpty then pure "/tmp" else pure value
+        | none => pure "/tmp"
+      let pid ← IO.Process.getPID
+      let dir := tmpBase ++ "/unified-sink-tls-" ++ toString pid
+      let cleanup : IO Unit := do
+        try IO.FS.removeDirAll dir catch _ => pure ()
+      try
+        cleanup
+        IO.FS.createDirAll dir
+        tlsGenerateFixtures dir
+        let mut ok := true
+        ok := (← runU1) && ok
+        ok := (← runU2) && ok
+        ok := (← runU3) && ok
+        ok := (← runU4) && ok
+        ok := (← runU5) && ok
+        ok := (← runU6) && ok
+        ok := (← runU7) && ok
+        ok := (← runU8) && ok
+        ok := (← runU9 peerPath dir) && ok
+        ok := (← runU10 peerPath dir) && ok
+        ok := (← runU11 peerPath dir) && ok
+        ok := (← runU12 peerPath dir) && ok
+        let passes ← passCountRef.get
+        let failures ← failCountRef.get
+        cleanup
+        IO.println s!"UnifiedSinkContract: {passes} passed, {failures} failed"
+        if ok && failures == 0 then
+          pure 0
+        else
+          pure 1
+      catch error => do
+        cleanup
+        reportFailure "fixture-setup" s!"{error}"
+        let passes ← passCountRef.get
+        let failures ← failCountRef.get
+        IO.println s!"UnifiedSinkContract: {passes} passed, {failures} failed"
+        pure 1

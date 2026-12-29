@@ -1,15 +1,24 @@
 /-
-  The unified H1/h2c serving route over LeanIn's pinned group-carrier entrypoint.
+  The unified H1/h2c serving routes over LeanIn's pinned group-carrier entrypoint.
 
-  One group listener accepts connections and selects the protocol for each connection from its
-  buffered prefix without an HTTP/1.1 upgrade handshake: a connection whose prefix matches the
+  The cleartext route accepts one group listener and selects the protocol for each connection from
+  its buffered prefix without an HTTP/1.1 upgrade handshake: a connection whose prefix matches the
   exact 24-octet HTTP/2 client connection preface `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` runs the H2
   streaming-sink handler, while any other prefix runs the H1 `PinnedResponsePlanHandler` with all
   buffered bytes as its pending request-head input. The protocol selection is connection-local:
   unknown or garbage prefixes are answered by the H1 malformed-head policy (`400`, connection
   closed), a read timeout or transport error before selection closes only that connection, and
-  accept keeps serving siblings. This module is additive; the existing separate H1 and H2 sink
-  routes and their semantics are unchanged.
+  accept keeps serving siblings.
+
+  The TLS route accepts one `ServerTlsContext` listener and selects per connection from the
+  handshake's ALPN protocol with `serveTlsCarrierGroupPinned`'s pre-bind and per-connection refusal
+  semantics: `h2` runs the H2 inline streaming-sink core over the TLS byte seam, `http/1.1` (or no
+  protocol under `.allowNone`) runs the H1 streaming-sink core over the same seam, and any other
+  selection reports `ServerTlsFailure.unsupportedAlpn`. Handshake, ALPN, read, write and transport
+  failures are connection-local, reported once through `onTlsFailure`, and free the session.
+
+  This module is additive; the existing separate H1 and H2 sink routes and their semantics are
+  unchanged. No legacy HTTP/1.1 `Upgrade: h2c` is implemented.
 -/
 import HttpServerLeanin.H2
 import HttpServerLeanin.Server
@@ -199,5 +208,156 @@ def serveUnifiedCarrierGroupPinnedStreamingSink {cap : Nat} {H1Context H2Context
   catch error => do
     h1Pool.shutdownAndWait
     throw error
+
+/-- Serve one accepted connection of the unified TLS streaming-sink listener on its owner lane:
+create the per-connection `Tls.Server.Session` through the byte seam, run the handshake under the
+context's deadline and the route's read controls, map the selected ALPN protocol to its branch —
+`h2` runs the inline H2 streaming-sink core with `H2InlineOptions` converted to `H2Options`
+(including `serverTelemetry`) and no stage instrument, `http/1.1` or no protocol under `.allowNone`
+runs the H1 streaming-sink core over the TLS seam — report any other selection as
+`.unsupportedAlpn`, free the session on every path, and report one typed failure once through
+`onTlsFailure`. H1 handler/body/head failures go to `onBodyFailure`; H2 failures go to
+`onFailure`; each branch's connection-local containment keeps sibling connections and accept
+serving. -/
+private def serveTlsUnifiedConnectionPinned {cap : Nat} {H1Context H2Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (h1Pool : LeanIn.Runtime.BlockingPool) (h2Pool : LeanIn.Runtime.BlockingPool)
+    (h1Context : H1Context) (h2Context : H2Context)
+    (h1Handler : PinnedResponsePlanHandler H1Context)
+    (h2Handler : H2ResponsePlanHandler H2Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions)
+    (requestLimits : RequestLimits)
+    (onBodyFailure : IO.Error → IO Unit)
+    (tlsContext : ServerTlsContext)
+    (onTlsFailure : ServerTlsFailure → IO Unit)
+    (routeReadControls : ReadControls)
+    (autoContinue : Bool)
+    (telemetry? : Option ServerTelemetryRuntime)
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  let hooks ← LeanIn.Runtime.PinnedConn.liftIO LeanIn.Runtime.Hooks.new
+  let clock := routeReadControls.clock?.getD (LeanIn.Runtime.Clock.live hooks)
+  let readControls : LeanIn.Runtime.PinnedRecvControls :=
+    { size := 65536
+      deadline := routeReadControls.readDeadline?
+      stop := routeReadControls.stop? }
+  let h2RouteOptions : H2Options :=
+    { serverSettings := options.serverSettings, dispatch := .inline,
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch,
+      telemetry := options.telemetry,
+      routeTemplate := options.routeTemplate,
+      streamLocal := options.streamLocal,
+      serverTelemetry := options.serverTelemetry }
+  let serveH1 : ConnectionIo → LeanIn.Runtime.Pinned (Option ServerTlsFailure) :=
+    fun io => H1Internal.serveStreamingSinkConnectionTls h1Pool clock readControls requestLimits
+      h1Context h1Handler onBodyFailure io ByteArray.empty
+      (autoContinue := autoContinue) (telemetry? := telemetry?)
+  match ← ConnectionIo.acceptTls tlsContext pc clock readControls with
+  | .error failure =>
+      LeanIn.Runtime.PinnedConn.liftIO (onTlsFailure failure)
+  | .ok io =>
+      let outcome : Except IO.Error (Option ServerTlsFailure) ←
+        try
+          match ← ConnectionIo.handshake io clock readControls
+              (ServerTlsContext.handshakeDeadline? tlsContext) with
+          | .error failure => pure (.ok (some failure))
+          | .ok () =>
+              let selected ← ConnectionIo.selectedAlpn io
+              match selected with
+              | some "h2" =>
+                  let h2Hooks ← LeanIn.Runtime.PinnedConn.liftIO LeanIn.Runtime.Hooks.new
+                  let h2Clock := options.readControls.clock?.getD
+                    (LeanIn.Runtime.Clock.live h2Hooks)
+                  let h2ReadControls : LeanIn.Runtime.PinnedRecvControls :=
+                    { size := 65536
+                      deadline := options.readControls.readDeadline?
+                      stop := options.readControls.stop? }
+                  H2Internal.serveEstablishedTlsH2Sink executor h2Pool h2Context h2Handler
+                    onFailure h2RouteOptions pc h2Hooks io h2Clock h2ReadControls
+              | some "http/1.1" => pure (.ok (← serveH1 io))
+              | none =>
+                  if ServerTlsContext.alpnPolicy tlsContext == .allowNone then
+                    pure (.ok (← serveH1 io))
+                  else
+                    pure (.ok (some (.unsupportedAlpn none)))
+              | some other =>
+                  pure (.ok (some (.unsupportedAlpn (some other))))
+        catch error =>
+          pure (.error error)
+      ConnectionIo.free io
+      match outcome with
+      | .ok none => pure ()
+      | .ok (some failure) =>
+          LeanIn.Runtime.PinnedConn.liftIO (onTlsFailure failure)
+      | .error error => throw error
+
+/-- TLS unified group streaming-sink route: one `ServerTlsContext` listener selecting `h2` or
+`http/1.1` by ALPN with `serveTlsCarrierGroupPinned`'s pre-bind and per-connection refusal
+semantics. Pre-bind: released context or empty/out-of-set ALPN list returns
+`.error (.refused .setup none)` without mutating the context; compatible ALPN is a nonempty subset
+of `{h2, http/1.1}`. Per connection: selected `h2` runs the H2 inline streaming-sink core with
+`H2InlineOptions` (including `serverTelemetry`); selected `http/1.1`, or `none` under
+`.allowNone`, runs the H1 streaming-sink core over the TLS `ConnectionIo` seam; any other selection
+reports `ServerTlsFailure.unsupportedAlpn` through `onTlsFailure`. Handshake/ALPN/read/write/
+transport failures are connection-local, reported once through `onTlsFailure`, session freed,
+accept continues. Normal completion sends TLS write-half shutdown and drains `close_notify`.
+Returns `.ok (Carriers cap × Except IO.Error Unit)` or the typed TLS pre-bind refusal error.
+
+Parameters:
+- `executor`, `p`, `address`, `count?`, `forceHandoff`, `announce`: LeanIn group startup controls
+  as on `serveTlsCarrierGroupPinned` and the existing group routes.
+- `h1Context`/`h1Handler`: H1 `PinnedResponsePlanHandler`, `RequestLimits`, H1 `onBodyFailure`
+  (`IO.Error → IO Unit`, default silent), `autoContinue` (default true), H1 `ServerTelemetry`.
+- `h2Context`/`h2Handler`/`onFailure`: H2 `H2ResponsePlanHandler`, `H2Failure → IO Unit`,
+  `H2InlineOptions` (serverSettings, readControls, inlineResponsePrefetch, legacy
+  telemetry/routeTemplate/streamLocal, `serverTelemetry`); dispatch is fixed `.inline`.
+- `tlsContext`/`onTlsFailure`: the shared server TLS context and the required per-connection typed
+  failure callback.
+- `readControls`: route read clock/deadline/stop arm applied to the handshake and per-connection
+  H1 reads; H2 option `readControls` applies to the H2 connection reader as on existing routes.
+No HTTP/1.1 upgrade handover is performed on this route. -/
+def serveTlsUnifiedCarrierGroupPinnedStreamingSink {cap : Nat}
+    {H1Context H2Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (h1Context : H1Context) (h2Context : H2Context)
+    (p : Nat) (address : Std.Net.SocketAddress)
+    (tlsContext : ServerTlsContext)
+    (onTlsFailure : ServerTlsFailure → IO Unit)
+    (h1Handler : PinnedResponsePlanHandler H1Context)
+    (h2Handler : H2ResponsePlanHandler H2Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (requestLimits : RequestLimits := {})
+    (onBodyFailure : IO.Error → IO Unit := fun _ => pure ())
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {})
+    (autoContinue : Bool := true)
+    (telemetry? : Option ServerTelemetry := none) :
+    IO (Except Tls.Server.Error (LeanIn.Runtime.Carriers cap × Except IO.Error Unit)) := do
+  if ← ServerTlsContext.isReleased tlsContext then
+    pure (.error (.refused .setup none))
+  else
+    let alpn := ServerTlsContext.alpn tlsContext
+    let compatible :=
+      !alpn.isEmpty && alpn.all (fun entry => entry == "h2" || entry == "http/1.1")
+    if !compatible then
+      pure (.error (.refused .setup none))
+    else do
+      let runtime? ← ServerTelemetryRuntime.new telemetry?
+      let h1Pool ← LeanIn.Runtime.BlockingPool.new H1Internal.streamingSinkPoolWidth
+      try
+        let result ← H2Internal.serveUnifiedGroup executor p address count? forceHandoff announce
+          (fun h2Pool pc =>
+            serveTlsUnifiedConnectionPinned executor h1Pool h2Pool h1Context h2Context
+              h1Handler h2Handler onFailure options requestLimits onBodyFailure tlsContext
+              onTlsFailure readControls autoContinue runtime? pc)
+        h1Pool.shutdownAndWait
+        pure (.ok result)
+      catch error => do
+        h1Pool.shutdownAndWait
+        throw error
 
 end HttpServerLeanin

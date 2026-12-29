@@ -6231,6 +6231,41 @@ private def serveEstablishedTlsH2 {cap : Nat} {Context : Type}
       | some failure => pure (.ok (some failure))
       | none => pure (.error error)
 
+/-- Internal: serve one already-handshaken HTTP/2-over-TLS streaming-sink connection's inline
+protocol core on its owner lane: run the shared H2 connection runtime with the streaming-sink
+handler shape over the TLS seam, send the write-half shutdown on normal completion, and return the
+typed seam failure for the caller to report. `options` (dispatch, read controls, legacy telemetry,
+route template, stream-local factory and `serverTelemetry`) and `onFailure` are forwarded unchanged;
+no stage instrument is created. -/
+def serveEstablishedTlsH2Sink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (context : Context)
+    (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options)
+    (pc : LeanIn.Runtime.PinnedConn)
+    (hooks : LeanIn.Runtime.Hooks)
+    (io : ConnectionIo)
+    (clock : LeanIn.Runtime.Clock)
+    (readControls : LeanIn.Runtime.PinnedRecvControls) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Option ServerTlsFailure)) := do
+  match ← serveConnectionRuntime executor pool context none (some handler) onFailure
+      options false pc hooks none io clock readControls with
+  | .ok () =>
+      match ← ConnectionIo.shutdown io with
+      | .ok () => pure (.ok (← ConnectionIo.takeFailure? io))
+      | .error failure =>
+          let recorded? ← ConnectionIo.takeFailure? io
+          pure (.ok (some (recorded?.getD
+            (match failure with
+              | .transport error => .transport error
+              | .tls failure => failure))))
+  | .error error =>
+      let recorded? ← ConnectionIo.takeFailure? io
+      match recorded? with
+      | some failure => pure (.ok (some failure))
+      | none => pure (.error error)
+
 /-- Serve one accepted HTTP/2-over-TLS connection on its owner lane: create the per-connection
 server session through the byte seam, run the handshake under `handshakeDeadline?` and the route's
 read controls, require the selected ALPN protocol to be `h2`, run the same inline H2 protocol core
