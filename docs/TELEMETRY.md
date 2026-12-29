@@ -699,14 +699,14 @@ nix develop "path:$PWD" -c bash -c '
 ```
 
 The unified streaming-sink route contract (`http-server-leanin-unified-sink-contract`, `U1`-`U12`
-including `U11-E`; 609 passed and 0 failed in the accepted prior run) drives the cleartext and TLS
-unified H1/h2c streaming-sink routes through their public options, callbacks and wire bytes. It
-compiles the tracked `check/contracts/server-tls-h2-peer.c` peer into a temporary directory with
-`cc -O2 -Wall -Wextra`, passes the peer with `--peer <path>`, removes the temporary directory and
-runs under an outer timeout:
+including `U11-E`) drives the cleartext and TLS unified H1/h2c streaming-sink routes through their
+public options, callbacks and wire bytes. It prints one `PASS`/`FAIL` line per assertion and exits
+nonzero on failure. It compiles the tracked `check/contracts/server-tls-h2-peer.c` peer into a
+temporary directory with `cc -O2 -Wall -Wextra`, passes the peer with `--peer <path>`, removes the
+temporary directory and runs under an outer timeout:
 
 ```bash
-nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:=/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:-/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
 ```
 
 ### `http-otel` package checks
@@ -783,7 +783,7 @@ nix develop "path:$PWD" -c bash -c '
 | `transport-leanin-client-telemetry-contract` | `CT1`-`CT8` plus `CP-S1-ambient-typed`, `CP-S1-ambient-legacy-trace`, `CP-S1-root-fallback`, `CP-S1-ambient-placement`, `CP-S1-explicit-parent`, `CP-S1-token-carry`, `CP-S1-concurrent-streams`, `CP-S1-role-carry`, `CP-S1-nonretain-token`, `CP-S1-nonretain-role` (18 rows) | Public `TransportLeanin.Client` `Standalone`/`Client` configs against check-owned loopback H1/h2c peers, covering ambient/explicit parenting, lifecycle tokens, destination roles and non-retaining streams. |
 | `http-server-leanin-telemetry-contract` | `SH1-NORMAL` to `SH1-INERT` | Public H1 routes with `ServerTelemetry` active and inert over loopback. |
 | `http-server-leanin-h2-telemetry-contract` | `H2T1`-`H2T9` legacy plus `H2S1`-`H2S10` start-seam rows | Public H2 group/inline/single routes with legacy observers, start/complete `serverTelemetry` seam, route templates, stream locals, decoded headers, hook failures and raw h2c loopback peer. |
-| `http-server-leanin-unified-sink-contract` | `U1`-`U12` including `U11-E` (609 passed, 0 failed in the accepted prior run) | Public cleartext and TLS unified H1/h2c streaming-sink routes, protocol selection/refusals, backpressure, callbacks and telemetry; compiles `check/contracts/server-tls-h2-peer.c` for `--peer`. |
+| `http-server-leanin-unified-sink-contract` | `U1`-`U12` including `U11-E` | Public cleartext and TLS unified H1/h2c streaming-sink routes, protocol selection/refusals, backpressure, callbacks and telemetry; compiles `check/contracts/server-tls-h2-peer.c` for `--peer`. |
 | `http-otel-focused-contract` | `F1`-`F3`, `F5`-`F7` (including the `CP-S2` Session rows) | Public `HttpOtel` values and adapters over in-memory seam values and recording `Otel.Observer` handles. |
 | `http-otel-client-parenting-contract` | `CP-S2-*` (4 rows) | Public `HttpOtel.ClientAdapter` callbacks and `Mapping.clientContext` parent mapping, token keying/fallback, role redaction and unsampled no-work. |
 | `http-otel-server-h2-start-contract` | `SH2S1`-`SH2S8` | Public `HttpOtel.ServerH2StartAdapter` start/complete/local semantics and preserved legacy completion-only `ServerH2Adapter`. |
