@@ -55,6 +55,7 @@ import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
+import LeanIn.Task.Sync
 import Std.Sync.Mutex
 import TransportLeanin.Config
 import TransportLeanin.Pool
@@ -62,6 +63,7 @@ import TransportLeanin.Pool
 open Http
 open Http.Server
 open HttpServerLeanin
+open HttpServerLeanin.Dispatch
 
 namespace ServerTelemetryContract
 
@@ -2459,6 +2461,1113 @@ def runSh2Inert : IO Bool := do
   let group ← runSh2InertKind .group "SH2-INERT(serveH1CarrierGroupPinnedBuffered)"
   pure (single && group)
 
+/-! ## Slice 3 — dispatch route telemetry scenarios -/
+
+partial def drainDispatchBody (body : DispatchBody)
+    (acc : ByteArray := ByteArray.empty) : LeanIn.Runtime.Pinned ByteArray := do
+  match body with
+  | .live next =>
+      match ← next with
+      | .piece piece => drainDispatchBody body (acc ++ piece)
+      | .end => pure acc
+      | .error detail => throw (.userError detail)
+  | .buffered bytes => pure (acc ++ bytes)
+
+structure DispatchRun (α : Type) where
+  clientResult : Except IO.Error α
+  routeOutcome : Except IO.Error Unit
+  report? : Option DispatchReport
+
+def withDispatchRoute {α : Type} (executor : LeanIn.Runtime.Executor 256)
+    (connections : Nat) (selection : DispatchSelection Unit) (options : DispatchOptions)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {}) : IO (DispatchRun α) := do
+  let announce ← Announce.new
+  let servedRef ← IO.mkRef (none : Option (Except IO.Error Unit))
+  let reportRef ← IO.mkRef (none : Option DispatchReport)
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        let (_carriers, outcome, report) ←
+          HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport executor () 1
+            (LeanIn.Runtime.loopback 0) selection (options := options)
+            (requestLimits := requestLimits) (count? := some connections)
+            (announce := fun address _ => Announce.publish announce address)
+        reportRef.set (some report)
+        servedRef.set (some outcome)
+        pure outcome
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _ => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeOutcome := .error error, report? := none }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _ => pure ()
+          let _ ← IO.wait server
+          let served ← match ← servedRef.get with
+            | some outcome => pure outcome
+            | none => pure (.error (.userError "the dispatch route returned no serving result"))
+          let report? ← reportRef.get
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .error error, routeOutcome := served, report? := report? }
+      | .ok value => do
+          let _ ← IO.wait server
+          let served ← match ← servedRef.get with
+            | some outcome => pure outcome
+            | none => pure (.error (.userError "the dispatch route returned no serving result"))
+          let report? ← reportRef.get
+          try executor.stop catch _ => pure ()
+          LeanIn.Runtime.Io.stop
+          pure { clientResult := .ok value, routeOutcome := served, report? := report? }
+
+def sh3HandlerCountsMatch (counts : HandlerCounts) (completed failed cancelledBeforeStart
+    cancelledRunning refused : Nat) : Bool :=
+  counts.completed == completed && counts.failed == failed
+    && counts.cancelledBeforeStart == cancelledBeforeStart
+    && counts.cancelledRunning == cancelledRunning && counts.refused == refused
+
+def sh3DescribeHandlerCounts (counts : HandlerCounts) : String :=
+  s!"completed={counts.completed}, failed={counts.failed}, \
+    cancelledBeforeStart={counts.cancelledBeforeStart}, \
+    cancelledRunning={counts.cancelledRunning}, refused={counts.refused}"
+
+def sh3HandlerCountsTuple (counts : HandlerCounts) : Nat × Nat × Nat × Nat × Nat :=
+  (counts.completed, counts.failed, counts.cancelledBeforeStart,
+    counts.cancelledRunning, counts.refused)
+
+def sh3MailboxTuple (m? : Option MailboxCloseReport) : Option (Nat × Nat) :=
+  m?.map fun report => (report.loopsStopped, report.withheldDrained)
+
+def sh3DescribeMailbox (m? : Option MailboxCloseReport) : String :=
+  match m? with
+  | none => "none"
+  | some report => s!"loopsStopped={report.loopsStopped}, withheldDrained={report.withheldDrained}"
+
+structure Sh3Gate where
+  state : Std.Mutex Bool
+  cv : Std.Condvar
+
+def Sh3Gate.new : IO Sh3Gate := do
+  let state ← Std.Mutex.new false
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def Sh3Gate.signal (gate : Sh3Gate) : IO Unit := do
+  gate.state.atomically do
+    set true
+    gate.cv.notifyAll
+
+def Sh3Gate.wait (gate : Sh3Gate) : IO Unit :=
+  gate.state.atomicallyOnce gate.cv (pred := do pure (← get)) (k := pure ())
+
+def Sh3Gate.isSet (gate : Sh3Gate) : IO Bool :=
+  gate.state.atomically do pure (← get)
+
+def runSh3NormalKind (isMailbox : Bool) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [12000, 12042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/dispatch/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/dispatch/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let requestBody : ByteArray := "abcdef".toUTF8
+  let responseBody : ByteArray := "replied".toUTF8
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size)]
+  let request := requestWithBody "POST" "/dispatch/123" fields requestBody
+  let handlerObs ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let selection : DispatchSelection Unit ←
+    if isMailbox then do
+      let handler : MailboxHandler Unit := fun () request => do
+        let bodyBytes := request.body
+        let target := request.head.target
+        let recordHandler : IO Unit := do
+          handlerObs.modify fun xs => xs.push { target := target, bodyBytes := bodyBytes }
+          rec.events.modify fun xs => xs.push "handler"
+        monadLift recordHandler
+        pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+      let mailbox ← RequestMailbox.new Unit executor handler (fun _ : IO.Error => pure ()) 1 64
+      pure (.mailbox mailbox)
+    else do
+      let handler : DispatchHandler Unit := fun () request => do
+        let bodyBytes ← drainDispatchBody request.body
+        let target := request.head.target
+        let recordHandler : IO Unit := do
+          handlerObs.modify fun xs => xs.push { target := target, bodyBytes := bodyBytes }
+          rec.events.modify fun xs => xs.push "handler"
+        pinnedIO recordHandler
+        pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+      pure (.inline handler)
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readOneOrThrow client
+  let run ← withDispatchRoute executor 1 selection
+    ({ telemetry? := some telemetry } : DispatchOptions) client
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the client receives the 200 response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      let mut ok := true
+      ok := (← checkEq s!"{labelPrefix}: the wire response status is 200"
+        200 parsed.statusCode) && ok
+      ok := (← checkEqBytes
+        s!"{labelPrefix}: the wire response body is the handler's exact seven octets"
+        responseBody parsed.body) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: the wire body carries the exact finite response body"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some responseBody)) && ok
+      let starts ← rec.starts.get
+      let completes ← rec.completes.get
+      let lifecycles ← rec.lifecycles.get
+      let expectedStart : ServerStart :=
+        { requestId := 0
+          parseRefusal := false
+          method := some .post
+          routeTemplate := some template
+          headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .post
+          routeTemplate := some template
+          outcome := .response { code := 200 }
+          bytes := { requestBytes := requestBody.size, responseBytes := responseBody.size }
+          durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        (s!"{labelPrefix}: one ServerStart records the parsed request and its headers",
+         s!"{labelPrefix}: one ServerComplete pairs the start with the exact lifecycle",
+         s!"{labelPrefix}: the observer receives exactly one matching lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{labelPrefix}: the callbacks bracket the handler in order and the observer fires once"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      let obsArr ← handlerObs.get
+      match obsArr[0]? with
+      | some observation => do
+          ok := (← checkEqBytes
+            s!"{labelPrefix}: the handler reads the request's exact six body octets"
+            requestBody observation.bodyBytes) && ok
+      | none => do
+          reportFailure
+            s!"{labelPrefix}: the handler reads the request's exact six body octets"
+            "the handler recorded no observation"
+          ok := false
+      ok := (← checkTargetsAbsent
+        s!"{labelPrefix}: the raw request target is absent from the telemetry records"
+        ["/dispatch/123"] rec) && ok
+      match run.report? with
+      | some report => do
+          ok := (← checkThat
+            s!"{labelPrefix}: the DispatchReport records one completed handler"
+            s!"observed {sh3DescribeHandlerCounts report.handlerOutcomes}"
+            (sh3HandlerCountsMatch report.handlerOutcomes 1 0 0 0 0)) && ok
+      | none => do
+          reportFailure s!"{labelPrefix}: the DispatchReport records one completed handler"
+            "no DispatchReport was returned"
+          ok := false
+      pure ok
+
+def runSh3Normal : IO Bool := do
+  let inline ← runSh3NormalKind false "SH3-NORMAL(inline)"
+  let mailbox ← runSh3NormalKind true "SH3-NORMAL(mailbox)"
+  pure (inline && mailbox)
+
+def sh3RefuseClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (Array ReadOutcome) := do
+  let r0 ← exchangeOutcome port sh2HeadLimitRequest
+  let r1 ← exchangeOutcome port sh2DupRequest
+  let r2 ← exchangeOutcome port sh2TeRequest
+  let r3 ← exchangeOutcome port sh2FixedRequest
+  let r4 ← exchangeOutcome port sh2ChunkRequest
+  let r5 ← exchangeOutcome port sh2TrailerRequest
+  let r6 ← exchangeOutcome port sh2MalformedRequest
+  pure #[r0, r1, r2, r3, r4, r5, r6]
+
+def runSh3RefuseKind (isMailbox : Bool) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new
+    [12000, 12042, 12100, 12142, 12200, 12242, 12300, 12342,
+     12400, 12442, 12500, 12542, 12600, 12642]
+  let templateDup : Http.Telemetry.RouteTemplate := { text := "/dr/{k}/dup" }
+  let templateTe : Http.Telemetry.RouteTemplate := { text := "/dr/{k}/te" }
+  let templateFixed : Http.Telemetry.RouteTemplate := { text := "/dr/{k}/fixed" }
+  let templateChunk : Http.Telemetry.RouteTemplate := { text := "/dr/{k}/chunk" }
+  let templateTrailer : Http.Telemetry.RouteTemplate := { text := "/dr/{k}/trailer" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/refuse/dup" then some templateDup
+    else if head.target == "/refuse/te" then some templateTe
+    else if head.target == "/refuse/fixed" then some templateFixed
+    else if head.target == "/refuse/chunk" then some templateChunk
+    else if head.target == "/refuse/trailer" then some templateTrailer
+    else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let handlerCalls ← IO.mkRef 0
+  let handlerTargets ← IO.mkRef (#[] : Array String)
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let selection : DispatchSelection Unit ←
+    if isMailbox then do
+      let handler : MailboxHandler Unit := fun () request => do
+        let target := request.head.target
+        let recordCall : IO Unit := do
+          handlerCalls.modify fun n => n + 1
+          handlerTargets.modify fun xs => xs.push target
+        monadLift recordCall
+        pure { status := { code := 200 } }
+      let mailbox ← RequestMailbox.new Unit executor handler (fun _ : IO.Error => pure ()) 1 64
+      pure (.mailbox mailbox)
+    else do
+      let handler : DispatchHandler Unit := fun () request => do
+        let target := request.head.target
+        let recordCall : IO Unit := do
+          handlerCalls.modify fun n => n + 1
+          handlerTargets.modify fun xs => xs.push target
+        pinnedIO recordCall
+        pure { status := { code := 200 } }
+      pure (.inline handler)
+  let run ← withDispatchRoute executor 7 selection
+    ({ telemetry? := some telemetry } : DispatchOptions) sh3RefuseClient
+    (requestLimits := { maxHeaderFields := 3, maxBodyBytes := some 4 })
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the refusal exchanges produce their wire outcomes"
+        s!"the client failed: {error}"
+      pure false
+  | .ok outcomes => do
+      let mut ok := true
+      match outcomes[0]?, outcomes[1]?, outcomes[2]?, outcomes[3]?, outcomes[4]?,
+          outcomes[5]?, outcomes[6]? with
+      | some r0, some r1, some r2, some r3, some r4, some r5, some r6 => do
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the head over maxHeaderFields receives the existing 431 close"
+            r0 431) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the duplicate Content-Length fields receive the existing 400 close"
+            r1 400) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the unsupported final transfer coding receives the existing 501 close"
+            r2 501) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the fixed body over maxBodyBytes receives the existing 413 close"
+            r3 413) && ok
+          ok := (← checkClosedEmpty
+            s!"{labelPrefix}: the chunked body over maxBodyBytes closes with no numeric response"
+            r4) && ok
+          ok := (← checkClosedEmpty
+            s!"{labelPrefix}: the trailer section over maxHeaderFields closes with no numeric response"
+            r5) && ok
+          ok := (← checkClosedEmpty
+            s!"{labelPrefix}: the malformed head closes with no response bytes" r6) && ok
+      | _, _, _, _, _, _, _ => do
+          reportFailure s!"{labelPrefix}: the seven refusal exchanges arrive"
+            s!"observed {outcomes.size} outcomes"
+          ok := false
+      let start0 : ServerStart :=
+        { requestId := 0, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let start1 : ServerStart :=
+        { requestId := 1, parseRefusal := false, method := some .post,
+          routeTemplate := some templateDup, headers := sh2DupFields.toArray }
+      let start2 : ServerStart :=
+        { requestId := 2, parseRefusal := false, method := some .post,
+          routeTemplate := some templateTe, headers := sh2TeFields.toArray }
+      let start3 : ServerStart :=
+        { requestId := 3, parseRefusal := false, method := some .post,
+          routeTemplate := some templateFixed, headers := sh2FixedFields.toArray }
+      let start4 : ServerStart :=
+        { requestId := 4, parseRefusal := false, method := some .post,
+          routeTemplate := some templateChunk, headers := sh2ChunkFields.toArray }
+      let start5 : ServerStart :=
+        { requestId := 5, parseRefusal := false, method := some .post,
+          routeTemplate := some templateTrailer, headers := sh2TrailerFields.toArray }
+      let start6 : ServerStart :=
+        { requestId := 6, parseRefusal := true, method := none,
+          routeTemplate := none, headers := #[] }
+      let lifecycle0 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 431 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle1 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateDup,
+          outcome := .response { code := 400 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle2 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateTe,
+          outcome := .response { code := 501 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle3 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateFixed,
+          outcome := .response { code := 413 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle4 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateChunk,
+          outcome := .failure .bodyTooLarge,
+          bytes := { requestBytes := 4, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle5 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateTrailer,
+          outcome := .failure .refused,
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle6 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .failure .parse,
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let expectedStarts : Array ServerStart :=
+        #[start0, start1, start2, start3, start4, start5, start6]
+      let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+        #[lifecycle0, lifecycle1, lifecycle2, lifecycle3, lifecycle4, lifecycle5, lifecycle6]
+      let expectedCompletes : Array ServerComplete :=
+        #[ { start := start0, lifecycle := lifecycle0 },
+           { start := start1, lifecycle := lifecycle1 },
+           { start := start2, lifecycle := lifecycle2 },
+           { start := start3, lifecycle := lifecycle3 },
+           { start := start4, lifecycle := lifecycle4 },
+           { start := start5, lifecycle := lifecycle5 },
+           { start := start6, lifecycle := lifecycle6 } ]
+      let recOk ← checkTelemetryRecords
+        (s!"{labelPrefix}: the seven ServerStart records capture the parsed and parse-refusal rows",
+         s!"{labelPrefix}: the seven ServerComplete records pair each start with its lifecycle",
+         s!"{labelPrefix}: the observer receives exactly the seven refusal lifecycles in order",
+         "")
+        expectedStarts expectedCompletes expectedLifecycles rec
+      ok := recOk && ok
+      let triple := #["onStart", "onComplete", "observer.onServerComplete"]
+      let expectedEvents := (List.range 7).foldl (fun acc _ => acc ++ triple) (#[] : Array String)
+      ok := (← checkEventSequence
+        s!"{labelPrefix}: the refusal callbacks run start, complete, and one observer call per request"
+        expectedEvents rec) && ok
+      let calls ← handlerCalls.get
+      let targets ← handlerTargets.get
+      if isMailbox then
+        ok := (← checkEq
+          s!"{labelPrefix}: the handler is never invoked for any dispatch refusal" 0 calls) && ok
+      else do
+        let allowedTargets := ["/refuse/chunk", "/refuse/trailer"]
+        let unexpected := targets.filter fun target => !allowedTargets.contains target
+        ok := (← checkThat
+          s!"{labelPrefix}: the handler is never invoked for refusal rows (i)-(iv) and only runs for inline rows (v)/(vi)"
+          s!"observed handler targets {reprStr targets} (calls {calls})"
+          unexpected.isEmpty) && ok
+      let lifecycles ← rec.lifecycles.get
+      match lifecycles[4]?, lifecycles[5]? with
+      | some chunkLc, some trailerLc => do
+          ok := (← checkEq
+            s!"{labelPrefix}: the chunked body cap counts only admitted request octets"
+            4 chunkLc.bytes.requestBytes) && ok
+          ok := (← checkEq
+            s!"{labelPrefix}: the trailer-limit refusal counts zero request body octets"
+            0 trailerLc.bytes.requestBytes) && ok
+      | _, _ => do
+          reportFailure s!"{labelPrefix}: the chunk-cap and trailer-limit lifecycles are recorded"
+            "fewer than seven lifecycles were recorded"
+          ok := false
+      ok := (← checkTargetsAbsent
+        s!"{labelPrefix}: the raw refusal targets and bytes are absent from the telemetry records"
+        ["/refuse/malformed", "HTTP/1.x", "/refuse/head-limit", "/refuse/dup",
+         "/refuse/te", "/refuse/fixed", "/refuse/chunk", "/refuse/trailer"] rec) && ok
+      pure ok
+
+def runSh3StopRefuseKind (isMailbox : Bool) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [12000, 12042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/dispatch/{id}/refused" }
+  let telemetry := rec.telemetry (fun _ => some template) clock.nowMs
+  let handlerCalls ← IO.mkRef 0
+  let stopToken ← LeanIn.Task.Cancel.new
+  LeanIn.Task.Cancel.cancel stopToken
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let selection : DispatchSelection Unit ←
+    if isMailbox then do
+      let handler : MailboxHandler Unit := fun () _ => do
+        monadLift (handlerCalls.modify fun n => n + 1 : IO Unit)
+        pure { status := { code := 200 } }
+      let mailbox ← RequestMailbox.new Unit executor handler (fun _ : IO.Error => pure ()) 1 64
+      pure (.mailbox mailbox)
+    else do
+      let handler : DispatchHandler Unit := fun () _ => do
+        pinnedIO (handlerCalls.modify fun n => n + 1 : IO Unit)
+        pure { status := { code := 200 } }
+      pure (.inline handler)
+  let client : Nat → LeanIn.Task.EAsync IO.Error ByteArray := fun port =>
+    withClient port fun client => readToClose client
+  let run ← withDispatchRoute executor 1 selection
+    ({ stop? := some stopToken, telemetry? := some telemetry } : DispatchOptions) client
+  let mut ok := true
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the stop-refused connection closes with no response bytes"
+        s!"the client failed: {error}"
+      ok := false
+  | .ok wire => do
+      ok := (← checkEqBytes
+        s!"{labelPrefix}: the stop-refused connection closes with no response bytes"
+        ByteArray.empty wire) && ok
+  let calls ← handlerCalls.get
+  ok := (← checkEq
+    s!"{labelPrefix}: the stop refusal invokes no handler" 0 calls) && ok
+  let starts ← rec.starts.get
+  let completes ← rec.completes.get
+  let lifecycles ← rec.lifecycles.get
+  let events ← rec.events.get
+  ok := (← checkEq
+    s!"{labelPrefix}: the stop refusal records no request lifecycle"
+    (0 : Nat) (starts.size + completes.size + lifecycles.size + events.size)) && ok
+  match run.report? with
+  | some report => do
+      ok := (← checkThat
+        s!"{labelPrefix}: the DispatchReport records a refused connection and zero handler outcomes"
+        s!"refusedConnections {report.refusedConnections}, counts {sh3DescribeHandlerCounts report.handlerOutcomes}"
+        (report.refusedConnections >= 1 &&
+          sh3HandlerCountsMatch report.handlerOutcomes 0 0 0 0 0)) && ok
+  | none => do
+      reportFailure
+        s!"{labelPrefix}: the DispatchReport records a refused connection and zero handler outcomes"
+        "no DispatchReport was returned"
+      ok := false
+  pure ok
+
+def runSh3Refuse : IO Bool := do
+  let inline ← runSh3RefuseKind false "SH3-REFUSE(inline)"
+  let mailbox ← runSh3RefuseKind true "SH3-REFUSE(mailbox)"
+  let inlineStop ← runSh3StopRefuseKind false "SH3-REFUSE-stop(inline)"
+  let mailboxStop ← runSh3StopRefuseKind true "SH3-REFUSE-stop(mailbox)"
+  pure (inline && mailbox && inlineStop && mailboxStop)
+
+structure CancelContact where
+  started : Sh3Gate
+  cancelObserved : Sh3Gate
+  waitChannel : LeanIn.Task.Sync.Channel Unit
+  startedCount : IO.Ref Nat
+  bodyBytes : IO.Ref (Option ByteArray)
+  observedIsSet : IO.Ref (Option Bool)
+
+def CancelContact.new : IO CancelContact := do
+  let started ← Sh3Gate.new
+  let cancelObserved ← Sh3Gate.new
+  let waitChannel ← LeanIn.Task.Sync.Channel.new Unit 1
+  let startedCount ← IO.mkRef 0
+  let bodyBytes ← IO.mkRef (none : Option ByteArray)
+  let observedIsSet ← IO.mkRef (none : Option Bool)
+  pure
+    { started := started
+      cancelObserved := cancelObserved
+      waitChannel := waitChannel
+      startedCount := startedCount
+      bodyBytes := bodyBytes
+      observedIsSet := observedIsSet }
+
+def startCancelWatchdog (contact : CancelContact) :
+    IO (_root_.Task (Except IO.Error Unit)) :=
+  IO.asTask (do
+      IO.sleep 5000
+      contact.started.signal
+      contact.cancelObserved.signal
+      try
+        LeanIn.Task.Sync.Channel.close contact.waitChannel
+      catch _ => pure ())
+    _root_.Task.Priority.dedicated
+
+def sh3InlineCancelHandler (rec : Recorder) (contact : CancelContact)
+    (push : LeanIn.Task.Item → BaseIO Unit) (responseBody : ByteArray) :
+    DispatchHandler Unit :=
+  fun () request => do
+    let body ← drainDispatchBody request.body
+    let cancel ← match request.cancel? with
+      | some cancel => pure cancel
+      | none => throw (.userError "the inline cancel request carried no cancellation token")
+    let watchAction : IO Unit := do
+      contact.cancelObserved.signal
+      let isSet ← LeanIn.Task.Cancel.isSet cancel
+      contact.observedIsSet.set (some isSet)
+      match ← LeanIn.Task.Sync.Channel.trySend contact.waitChannel () push with
+      | .sent => pure ()
+      | .full => pure ()
+      | .closed => pure ()
+    let _ ← pinnedIO (LeanIn.Task.Cancel.watch cancel watchAction)
+    let recordStart : IO Unit := do
+      contact.bodyBytes.set (some body)
+      contact.startedCount.modify fun n => n + 1
+      rec.events.modify fun xs => xs.push "handler"
+      contact.started.signal
+    pinnedIO recordStart
+    let _ ← LeanIn.Runtime.Pinned.awaitShared
+      (LeanIn.Runtime.Shared.ofEAsync
+        (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv contact.waitChannel)))
+    let readIsSet : IO Bool := do
+      let value ← LeanIn.Task.Cancel.isSet cancel
+      pure value
+    let isSet ← pinnedIO readIsSet
+    pinnedIO (contact.observedIsSet.set (some isSet) : IO Unit)
+    pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+
+def sh3MailboxCancelHandler (rec : Recorder) (contact : CancelContact)
+    (push : LeanIn.Task.Item → BaseIO Unit) (responseBody : ByteArray) :
+    MailboxHandler Unit :=
+  fun () request => do
+    let cancel ← match request.cancel? with
+      | some cancel => pure cancel
+      | none => throw (.userError "the mailbox cancel request carried no cancellation token")
+    let watchAction : IO Unit := do
+      contact.cancelObserved.signal
+      let isSet ← LeanIn.Task.Cancel.isSet cancel
+      contact.observedIsSet.set (some isSet)
+      match ← LeanIn.Task.Sync.Channel.trySend contact.waitChannel () push with
+      | .sent => pure ()
+      | .full => pure ()
+      | .closed => pure ()
+    let _ ← monadLift (LeanIn.Task.Cancel.watch cancel watchAction : IO (Option Nat))
+    let recordStart : IO Unit := do
+      contact.bodyBytes.set (some request.body)
+      contact.startedCount.modify fun n => n + 1
+      rec.events.modify fun xs => xs.push "handler"
+      contact.started.signal
+    monadLift recordStart
+    let _ ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Sync.Channel.recv contact.waitChannel)
+    let readIsSet : IO Bool := do
+      let value ← LeanIn.Task.Cancel.isSet cancel
+      pure value
+    let isSet ← monadLift readIsSet
+    monadLift (contact.observedIsSet.set (some isSet) : IO Unit)
+    pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+
+def sh3CancelBody : ByteArray := "abcdef".toUTF8
+
+def sh3CancelFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Connection", "close"),
+   ("Content-Length", toString sh3CancelBody.size)]
+
+def sh3CancelRequest : ByteArray :=
+  requestWithBody "POST" "/dispatch/cancel" sh3CancelFields sh3CancelBody
+
+def sh3CancelClient (contact : CancelContact) (stopToken : LeanIn.Task.Cancel)
+    (request : ByteArray) (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray :=
+  withClient port fun client => do
+    LeanIn.Net.Tcp.send client request
+    monadLift (contact.started.wait : IO Unit)
+    monadLift (LeanIn.Task.Cancel.cancel stopToken : IO Unit)
+    monadLift (contact.cancelObserved.wait : IO Unit)
+    readToClose client
+
+def runSh3CancelKind (isMailbox : Bool) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [12000, 12042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/dispatch/{id}/cancel" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/dispatch/cancel" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let responseBody : ByteArray := "replied".toUTF8
+  let contact ← CancelContact.new
+  let stopToken ← LeanIn.Task.Cancel.new
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let push := LeanIn.Runtime.sharedPush executor
+  let _watchdog ← startCancelWatchdog contact
+  let selection : DispatchSelection Unit ←
+    if isMailbox then do
+      let handler := sh3MailboxCancelHandler rec contact push responseBody
+      let mailbox ← RequestMailbox.new Unit executor handler (fun _ : IO.Error => pure ()) 1 64
+      pure (.mailbox mailbox)
+    else
+      pure (.inline (sh3InlineCancelHandler rec contact push responseBody))
+  let options : DispatchOptions :=
+    { teardown := .abort, stop? := some stopToken, telemetry? := some telemetry }
+  let run ← withDispatchRoute executor 1 selection options
+    (sh3CancelClient contact stopToken sh3CancelRequest)
+  let mut ok := true
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the cancelled connection closes with zero response bytes"
+        s!"the client failed: {error}"
+      ok := false
+  | .ok wire => do
+      ok := (← checkEqBytes
+        s!"{labelPrefix}: the cancelled connection closes with zero response bytes"
+        ByteArray.empty wire) && ok
+  let startedValue ← contact.startedCount.get
+  ok := (← checkEq
+    s!"{labelPrefix}: the handler starts once" 1 startedValue) && ok
+  let startedSet ← contact.started.isSet
+  let cancelObservedSet ← contact.cancelObserved.isSet
+  let observedSet ← contact.observedIsSet.get
+  ok := (← checkThat
+    s!"{labelPrefix}: the handler observes the request cancellation token"
+    s!"started {startedSet}, cancelObserved {cancelObservedSet}, observedIsSet {reprStr observedSet}"
+    (startedSet && cancelObservedSet && observedSet == some true)) && ok
+  let bodyBytes? ← contact.bodyBytes.get
+  match bodyBytes? with
+  | some bytes => do
+      ok := (← checkEqBytes
+        s!"{labelPrefix}: the handler reads the request's exact six body octets"
+        sh3CancelBody bytes) && ok
+  | none => do
+      reportFailure s!"{labelPrefix}: the handler reads the request's exact six body octets"
+        "the handler recorded no body bytes"
+      ok := false
+  let expectedStart : ServerStart :=
+    { requestId := 0
+      parseRefusal := false
+      method := some .post
+      routeTemplate := some template
+      headers := sh3CancelFields.toArray }
+  let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+    { method := some .post
+      routeTemplate := some template
+      outcome := .failure .cancelled
+      bytes := { requestBytes := sh3CancelBody.size, responseBytes := 0 }
+      durationMs := some 42 }
+  let expectedComplete : ServerComplete :=
+    { start := expectedStart, lifecycle := expectedLifecycle }
+  let recOk ← checkTelemetryRecords
+    (s!"{labelPrefix}: one ServerStart records the parsed cancelled request",
+     s!"{labelPrefix}: one ServerComplete pairs the start with the cancelled lifecycle",
+     s!"{labelPrefix}: the observer receives exactly one cancelled lifecycle",
+     "")
+    #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+  ok := recOk && ok
+  ok := (← checkEventSequence
+    s!"{labelPrefix}: the cancellation callbacks run start, handler, complete, and one observer call"
+    #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+  ok := (← checkTargetsAbsent
+    s!"{labelPrefix}: the raw request target is absent from the telemetry records"
+    ["/dispatch/cancel"] rec) && ok
+  match run.report? with
+  | some report => do
+      let counts := report.handlerOutcomes
+      let cancelledTotal := counts.cancelledRunning + counts.cancelledBeforeStart
+      ok := (← checkThat
+        s!"{labelPrefix}: the DispatchReport records the cancelled handler outcome"
+        s!"counts {sh3DescribeHandlerCounts counts}"
+        (cancelledTotal == 1 && counts.completed == 0 && counts.failed == 0
+          && counts.refused == 0)) && ok
+  | none => do
+      reportFailure s!"{labelPrefix}: the DispatchReport records the cancelled handler outcome"
+        "no DispatchReport was returned"
+      ok := false
+  pure ok
+
+def runSh3Cancel : IO Bool := do
+  let inline ← runSh3CancelKind false "SH3-CANCEL(inline)"
+  let mailbox ← runSh3CancelKind true "SH3-CANCEL(mailbox)"
+  pure (inline && mailbox)
+
+def runSh3LocalKind (isMailbox : Bool) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [12000, 12042, 12100, 12142]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let observations ← IO.mkRef (#[] : Array BufferedLocalObservation)
+  let templateOne : Http.Telemetry.RouteTemplate := { text := "/dispatch/loc/{id}/first" }
+  let templateTwo : Http.Telemetry.RouteTemplate := { text := "/dispatch/loc/{id}/second" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/dispatch/loc/first" then some templateOne
+    else if head.target == "/dispatch/loc/second" then some templateTwo
+    else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let bodyOne : ByteArray := "one".toUTF8
+  let bodyTwo : ByteArray := "two".toUTF8
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let selection : DispatchSelection Unit ←
+    if isMailbox then do
+      let handler : MailboxHandler Unit := fun () request => do
+        let ctxLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+        let target := request.head.target
+        let recordHandler : IO Unit := do
+          observations.modify fun xs => xs.push { target := target, observed := ctxLocal }
+          rec.events.modify fun xs => xs.push "handler"
+        monadLift recordHandler
+        if target == "/dispatch/loc/first" then
+          pure { status := { code := 200 }, body := some (finiteSource bodyOne) }
+        else if target == "/dispatch/loc/second" then
+          pure { status := { code := 200 }, body := some (finiteSource bodyTwo) }
+        else
+          pure { status := { code := 404 } }
+      let mailbox ← RequestMailbox.new Unit executor handler (fun _ : IO.Error => pure ()) 1 64
+      pure (.mailbox mailbox)
+    else do
+      let handler : DispatchHandler Unit := fun () request => do
+        let ctxLocal ← LeanIn.Runtime.Pinned.«local»
+        let target := request.head.target
+        let recordHandler : IO Unit := do
+          observations.modify fun xs => xs.push { target := target, observed := ctxLocal }
+          rec.events.modify fun xs => xs.push "handler"
+        pinnedIO recordHandler
+        if target == "/dispatch/loc/first" then
+          pure { status := { code := 200 }, body := some (finiteSource bodyOne) }
+        else if target == "/dispatch/loc/second" then
+          pure { status := { code := 200 }, body := some (finiteSource bodyTwo) }
+        else
+          pure { status := { code := 404 } }
+      pure (.inline handler)
+  let fields : List (String × String) := [("Host", "127.0.0.1")]
+  let requestOne := requestWithBody "GET" "/dispatch/loc/first" fields
+  let requestTwo := requestWithBody "GET" "/dispatch/loc/second" fields
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client requestOne
+      let first ← readOneOrThrow client
+      LeanIn.Net.Tcp.send client requestTwo
+      let second ← readOneOrThrow client
+      pure #[first, second]
+  let run ← withDispatchRoute executor 1 selection
+    ({ telemetry? := some telemetry } : DispatchOptions) client
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the two keep-alive requests produce their responses"
+        s!"the client failed: {error}"
+      pure false
+  | .ok responses => do
+      let mut ok := true
+      match responses[0]?, responses[1]? with
+      | some first, some second => do
+          ok := (← checkThat
+            s!"{labelPrefix}: the first keep-alive response is 200 with the first handler body"
+            s!"observed status {first.statusCode} and body {describeBytes first.body}"
+            (first.statusCode == 200 && first.body == bodyOne)) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: the second keep-alive response is 200 with the second handler body"
+            s!"observed status {second.statusCode} and body {describeBytes second.body}"
+            (second.statusCode == 200 && second.body == bodyTwo)) && ok
+      | _, _ => do
+          reportFailure s!"{labelPrefix}: both keep-alive responses arrive"
+            "fewer than two responses were read"
+          ok := false
+      let obsArr ← observations.get
+      let supArr ← supplied.get
+      let targets := obsArr.map fun observation => observation.target
+      ok := (← checkEq
+        s!"{labelPrefix}: the handler runs once per keep-alive request in order"
+        #["/dispatch/loc/first", "/dispatch/loc/second"] targets) && ok
+      match obsArr[0]?, obsArr[1]?, supArr[0]?, supArr[1]? with
+      | some o0, some o1, some s0, some s1 => do
+          ok := (← checkThat
+            s!"{labelPrefix}: the two supplied locals are distinct and carry non-absent TraceContexts"
+            "the supplied locals were equal or absent"
+            (!localsEqual s0 s1 && !s0.traceContext.isAbsent && !s1.traceContext.isAbsent)) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: the first handler observes the first request's supplied TraceContext and request id"
+            s!"expected {reprStr s0.traceContext} id {s0.requestId}, observed {reprStr o0.observed.traceContext} id {o0.observed.requestId}"
+            (localsEqual o0.observed s0 &&
+              o0.observed.traceContext == s0.traceContext)) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: the second handler observes the second request's distinct TraceContext and request id"
+            s!"expected {reprStr s1.traceContext} id {s1.requestId}, observed {reprStr o1.observed.traceContext} id {o1.observed.requestId}"
+            (localsEqual o1.observed s1 &&
+              o1.observed.traceContext == s1.traceContext &&
+              o1.observed.traceContext != o0.observed.traceContext)) && ok
+      | _, _, _, _ => do
+          reportFailure s!"{labelPrefix}: the handler and localContext observations are recorded"
+            s!"observed {obsArr.size} handler observations and {supArr.size} supplied locals"
+          ok := false
+      let localStartOne : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .get,
+          routeTemplate := some templateOne, headers := fields.toArray }
+      let localStartTwo : ServerStart :=
+        { requestId := 1, parseRefusal := false, method := some .get,
+          routeTemplate := some templateTwo, headers := fields.toArray }
+      let localLifecycleOne : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some templateOne,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := bodyOne.size },
+          durationMs := some 42 }
+      let localLifecycleTwo : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some templateTwo,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := bodyTwo.size },
+          durationMs := some 42 }
+      let expectedStarts : Array ServerStart := #[localStartOne, localStartTwo]
+      let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+        #[localLifecycleOne, localLifecycleTwo]
+      let expectedCompletes : Array ServerComplete :=
+        #[ { start := localStartOne, lifecycle := localLifecycleOne },
+           { start := localStartTwo, lifecycle := localLifecycleTwo } ]
+      let recOk ← checkTelemetryRecords
+        (s!"{labelPrefix}: the two ServerStart records pair each request with its route template",
+         s!"{labelPrefix}: the two ServerComplete records pair each request with its own lifecycle",
+         s!"{labelPrefix}: the observer receives exactly two matching lifecycles in order",
+         "")
+        expectedStarts expectedCompletes expectedLifecycles rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{labelPrefix}: both keep-alive requests run start, handler, complete, and one observer call in order"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete",
+          "onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        s!"{labelPrefix}: the raw request targets are absent from the telemetry records"
+        ["/dispatch/loc/first", "/dispatch/loc/second"] rec) && ok
+      pure ok
+
+def runSh3Local : IO Bool := do
+  let inline ← runSh3LocalKind false "SH3-LOCAL(inline)"
+  let mailbox ← runSh3LocalKind true "SH3-LOCAL(mailbox)"
+  pure (inline && mailbox)
+
+structure InertDispatchResult where
+  bodyPost : ParsedResponse
+  normalGet : ParsedResponse
+  malformedWire : ByteArray
+  refusal400 : ParsedResponse
+  refusal501 : ParsedResponse
+  refusal413 : ParsedResponse
+  refusal431 : ParsedResponse
+
+def sh3InertInlineHandler (observations : IO.Ref (Array InertBufferedObservation)) :
+    DispatchHandler Unit :=
+  fun () request => do
+    let ctxLocal ← LeanIn.Runtime.Pinned.«local»
+    let bodyBytes ← drainDispatchBody request.body
+    let target := request.head.target
+    let recordObservation : IO Unit :=
+      observations.modify fun xs => xs.push
+        { target := target, taskLocal := ctxLocal, bodyBytes := bodyBytes }
+    pinnedIO recordObservation
+    if target == "/inert/body" then
+      pure { status := { code := 200 }, body := some (finiteSource sh2InertPayloadBody) }
+    else
+      pure { status := { code := 200 }, body := some (finiteSource sh2InertHelloBody) }
+
+def sh3InertMailboxHandler (observations : IO.Ref (Array InertBufferedObservation)) :
+    MailboxHandler Unit :=
+  fun () request => do
+    let ctxLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    let target := request.head.target
+    let bodyBytes := request.body
+    let recordObservation : IO Unit :=
+      observations.modify fun xs => xs.push
+        { target := target, taskLocal := ctxLocal, bodyBytes := bodyBytes }
+    monadLift recordObservation
+    if target == "/inert/body" then
+      pure { status := { code := 200 }, body := some (finiteSource sh2InertPayloadBody) }
+    else
+      pure { status := { code := 200 }, body := some (finiteSource sh2InertHelloBody) }
+
+def sh3InertSelection (isMailbox : Bool)
+    (observations : IO.Ref (Array InertBufferedObservation))
+    (executor : LeanIn.Runtime.Executor 256) : IO (DispatchSelection Unit) := do
+  if isMailbox then do
+    let mailbox ← RequestMailbox.new Unit executor (sh3InertMailboxHandler observations)
+      (fun _ : IO.Error => pure ()) 1 64
+    pure (.mailbox mailbox)
+  else
+    pure (.inline (sh3InertInlineHandler observations))
+
+def sh3InertClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error InertDispatchResult := do
+  let keepAlive ← withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh2InertBodyPost
+    let post ← readOneOrThrow client
+    LeanIn.Net.Tcp.send client sh2InertNormalOne
+    let get ← readOneOrThrow client
+    pure (post, get)
+  let refusal400 ← exchangeOne port sh2InertRefusal400
+  let refusal501 ← exchangeOne port sh2InertRefusal501
+  let refusal413 ← exchangeOne port sh2InertRefusal413
+  let refusal431 ← exchangeOne port sh2InertRefusal431
+  let malformedWire ← withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh2InertMalformedRequest
+    readToClose client
+  pure
+    { bodyPost := keepAlive.1
+      normalGet := keepAlive.2
+      malformedWire := malformedWire
+      refusal400 := refusal400
+      refusal501 := refusal501
+      refusal413 := refusal413
+      refusal431 := refusal431 }
+
+def sh3ReportSummary (report : DispatchReport) :
+    (Nat × Nat × Nat × Nat × Nat) × Nat × (Nat × Nat) × Option (Nat × Nat) :=
+  (sh3HandlerCountsTuple report.handlerOutcomes, report.refusedConnections,
+    (report.group.accepted, report.group.settled), sh3MailboxTuple report.mailbox?)
+
+def checkInertDispatchMode (modeLabel : String) (isMailbox : Bool)
+    (run : DispatchRun InertDispatchResult)
+    (observations : Array InertBufferedObservation) :
+    IO (Option ((InertDispatchResult × DispatchReport)) × Bool) := do
+  match run.clientResult, run.report? with
+  | .error error, _ => do
+      reportFailure s!"{modeLabel}: the inert dispatch exchanges complete"
+        s!"the client failed: {error}"
+      pure (none, false)
+  | .ok result, none => do
+      reportFailure s!"{modeLabel}: the inert dispatch exchanges complete"
+        "no DispatchReport was returned"
+      pure (none, false)
+  | .ok result, some report => do
+      let mut ok := true
+      let bodyPostOk : Bool :=
+        result.bodyPost.statusCode == 200 && result.bodyPost.body == sh2InertPayloadBody &&
+        headerValues result.bodyPost.headers "Connection" == #[] &&
+        headerValues result.bodyPost.headers "Content-Length" == #["7"]
+      ok := (← checkThat
+        s!"{modeLabel}: the keep-alive body response keeps its 200 exact-body baseline"
+        s!"status {result.bodyPost.statusCode}, body {describeBytes result.bodyPost.body}, headers {reprStr result.bodyPost.headers}"
+        bodyPostOk) && ok
+      let normalGetOk : Bool :=
+        result.normalGet.statusCode == 200 && result.normalGet.body == sh2InertHelloBody &&
+        headerValues result.normalGet.headers "Connection" == #[] &&
+        headerValues result.normalGet.headers "Content-Length" == #["5"]
+      ok := (← checkThat
+        s!"{modeLabel}: the second keep-alive request is served from the handler"
+        s!"status {result.normalGet.statusCode}, body {describeBytes result.normalGet.body}, headers {reprStr result.normalGet.headers}"
+        normalGetOk) && ok
+      ok := (← checkEqBytes
+        s!"{modeLabel}: the malformed head closes with no response bytes"
+        ByteArray.empty result.malformedWire) && ok
+      let refusalOk (response : ParsedResponse) (code : Nat) : Bool :=
+        response.statusCode == code && response.body.isEmpty &&
+        headerValues response.headers "Connection" == #["close"]
+      ok := (← checkThat s!"{modeLabel}: the framed 400 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal400.statusCode}, body {describeBytes result.refusal400.body}, headers {reprStr result.refusal400.headers}"
+        (refusalOk result.refusal400 400)) && ok
+      ok := (← checkThat s!"{modeLabel}: the framed 501 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal501.statusCode}, body {describeBytes result.refusal501.body}, headers {reprStr result.refusal501.headers}"
+        (refusalOk result.refusal501 501)) && ok
+      ok := (← checkThat s!"{modeLabel}: the framed 413 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal413.statusCode}, body {describeBytes result.refusal413.body}, headers {reprStr result.refusal413.headers}"
+        (refusalOk result.refusal413 413)) && ok
+      ok := (← checkThat s!"{modeLabel}: the framed 431 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal431.statusCode}, body {describeBytes result.refusal431.body}, headers {reprStr result.refusal431.headers}"
+        (refusalOk result.refusal431 431)) && ok
+      let targets := observations.map fun observation => observation.target
+      ok := (← checkEq
+        s!"{modeLabel}: the handler runs for the body request and the keep-alive normal request in order"
+        #["/inert/body", "/inert/ok"] targets) && ok
+      match observations[0]?, observations[1]? with
+      | some o0, some o1 => do
+          let defaultLocalOk (observation : InertBufferedObservation) : Bool :=
+            observation.taskLocal.requestId == 0 && observation.taskLocal.traceContext.isAbsent &&
+            observation.taskLocal.deadline == none && observation.taskLocal.trace == ""
+          let describeLocals := String.intercalate ", "
+            (observations.toList.map fun observation =>
+              s!"id={observation.taskLocal.requestId} trace={reprStr observation.taskLocal.traceContext}")
+          ok := (← checkThat
+            s!"{modeLabel}: every handler observes the default Task.Local with absent TraceContext and request id 0"
+            s!"observed locals [{describeLocals}]"
+            (observations.all defaultLocalOk)) && ok
+          ok := (← checkThat
+            s!"{modeLabel}: the dispatch handlers read the expected request bodies"
+            s!"observed bodies {o0.bodyBytes.size}, {o1.bodyBytes.size}"
+            (o0.bodyBytes == sh2InertPostBody && o1.bodyBytes.isEmpty)) && ok
+      | _, _ => do
+          reportFailure s!"{modeLabel}: the handler observations are recorded"
+            s!"observed {observations.size} handler observations"
+          ok := false
+      let counts := report.handlerOutcomes
+      ok := (← checkThat
+        s!"{modeLabel}: the DispatchReport counts two completed handlers and no refusals"
+        s!"counts {sh3DescribeHandlerCounts counts}, refusedConnections {report.refusedConnections}"
+        (sh3HandlerCountsMatch counts 2 0 0 0 0 && report.refusedConnections == 0)) && ok
+      let mailboxOk : Bool :=
+        if isMailbox then
+          match report.mailbox? with
+          | some mailbox => mailbox.loopsStopped == 1 && mailbox.withheldDrained == 0
+          | none => false
+        else
+          report.mailbox?.isNone
+      ok := (← checkThat
+        s!"{modeLabel}: the DispatchReport mailbox behavior matches the selection"
+        s!"mailbox {sh3DescribeMailbox report.mailbox?}"
+        mailboxOk) && ok
+      pure (some (result, report), ok)
+
+def runSh3InertKind (isMailbox : Bool) (labelPrefix : String) : IO Bool := do
+  let mut ok := true
+  let obsOmitted ← IO.mkRef (#[] : Array InertBufferedObservation)
+  let executorOmitted ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let selectionOmitted ← sh3InertSelection isMailbox obsOmitted executorOmitted
+  let runOmitted ← withDispatchRoute executorOmitted 6 selectionOmitted
+    ({} : DispatchOptions) sh3InertClient (requestLimits := sh2InertLimits)
+  let obsOmittedArr ← obsOmitted.get
+  let checkOmitted ← checkInertDispatchMode
+    s!"{labelPrefix}(omitted)" isMailbox runOmitted obsOmittedArr
+  ok := checkOmitted.2 && ok
+  let obsNone ← IO.mkRef (#[] : Array InertBufferedObservation)
+  let executorNone ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let selectionNone ← sh3InertSelection isMailbox obsNone executorNone
+  let runNone ← withDispatchRoute executorNone 6 selectionNone
+    ({ telemetry? := none } : DispatchOptions) sh3InertClient
+    (requestLimits := sh2InertLimits)
+  let obsNoneArr ← obsNone.get
+  let checkNone ← checkInertDispatchMode
+    s!"{labelPrefix}(explicit none)" isMailbox runNone obsNoneArr
+  ok := checkNone.2 && ok
+  match checkOmitted.1, checkNone.1 with
+  | some (left, leftReport), some (right, rightReport) => do
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the keep-alive normal exchanges"
+        "the keep-alive normal wire bytes differ between omitted and explicit none"
+        (left.bodyPost.wire == right.bodyPost.wire &&
+          left.normalGet.wire == right.normalGet.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the malformed head"
+        "the malformed-head wire bytes differ between omitted and explicit none"
+        (left.malformedWire == right.malformedWire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 400 refusal"
+        "the 400 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal400.wire == right.refusal400.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 501 refusal"
+        "the 501 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal501.wire == right.refusal501.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 413 refusal"
+        "the 413 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal413.wire == right.refusal413.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 431 refusal"
+        "the 431 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal431.wire == right.refusal431.wire)) && ok
+      let sameObservations : Bool :=
+        obsOmittedArr.size == obsNoneArr.size &&
+        (List.range obsOmittedArr.size).all fun index =>
+          match obsOmittedArr[index]?, obsNoneArr[index]? with
+          | some leftObs, some rightObs =>
+              leftObs.target == rightObs.target &&
+              localsEqual leftObs.taskLocal rightObs.taskLocal &&
+              leftObs.bodyBytes == rightObs.bodyBytes
+          | _, _ => false
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical handler observations"
+        "the handler observations differ between omitted and explicit none"
+        sameObservations) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical DispatchReport counts and mailbox behavior"
+        s!"omitted {reprStr (sh3ReportSummary leftReport)}, explicit none {reprStr (sh3ReportSummary rightReport)}"
+        (sh3ReportSummary leftReport == sh3ReportSummary rightReport)) && ok
+  | _, _ => do
+      reportFailure
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes, handler observations, and DispatchReport counts"
+        "at least one inert mode did not complete its exchanges"
+      ok := false
+  pure ok
+
+def runSh3Inert : IO Bool := do
+  let inline ← runSh3InertKind false "SH3-INERT(inline)"
+  let mailbox ← runSh3InertKind true "SH3-INERT(mailbox)"
+  pure (inline && mailbox)
+
 /-! ## Entry point -/
 
 def runAll : IO UInt32 := do
@@ -2473,10 +3582,16 @@ def runAll : IO UInt32 := do
   let sh2Refuse ← runSh2Refuse
   let sh2Local ← runSh2Local
   let sh2Inert ← runSh2Inert
+  let sh3Normal ← runSh3Normal
+  let sh3Refuse ← runSh3Refuse
+  let sh3Cancel ← runSh3Cancel
+  let sh3Local ← runSh3Local
+  let sh3Inert ← runSh3Inert
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   let allOk := normal && parse && limits && framing && stream && localOk && inert
     && sh2Normal && sh2Refuse && sh2Local && sh2Inert
+    && sh3Normal && sh3Refuse && sh3Cancel && sh3Local && sh3Inert
   if allOk && failures == 0 then do
     IO.println s!"Server telemetry contract: all assertions passed ({passes} PASS, {failures} FAIL)"
     pure 0

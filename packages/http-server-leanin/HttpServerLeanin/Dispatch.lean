@@ -36,6 +36,54 @@ import LeanIn.Task.Error
 
 namespace HttpServerLeanin
 
+/- The server-side telemetry seam: the inactive default is `none`; when a route accepts
+`some config`, each inbound request runs one start/complete bracket and reports one
+`Http.Telemetry.ServerLifecycle` to `config.observer.onServerComplete`. -/
+
+/-- One parsed request offered to the application route-template lookup. The application owns
+matching; the returned template (never the raw target) is the only path-shaped value reported. -/
+abbrev ServerRouteTemplate := Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate
+
+/-- What starts a server lifecycle. `requestId` is a server-adapter-assigned, per-route monotonic
+token correlating `onStart`/`onComplete`; it is not sent to the telemetry lifecycle. `headers`
+are the decoded request header name/value pairs (for `traceparent`/`tracestate` extraction); the
+raw target/path is not included. -/
+structure ServerStart where
+  requestId : Nat
+  parseRefusal : Bool
+  method : Option Http.Method := none
+  routeTemplate : Option Http.Telemetry.RouteTemplate := none
+  headers : Array (String × String) := #[]
+deriving Repr, BEq
+
+/-- Complete bracket paired with one `ServerStart`. -/
+structure ServerComplete where
+  start : ServerStart
+  lifecycle : Http.Telemetry.ServerLifecycle
+deriving Repr, BEq
+
+/-- The server-side telemetry configuration. The default is inert: no callback, clock read,
+route-template lookup, or `Task.Local` installation occurs. -/
+structure ServerTelemetry where
+  /-- The observer-agnostic seam completion callback. Inert default. -/
+  observer : Http.Telemetry.Observer := {}
+  /-- Application-supplied route-template lookup, called once after a head parses (before
+  framing/limit refusals and before the handler); its result is the only route identifier
+  reported. Default: no template. -/
+  routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun _ => none
+  /-- Start observation; called once per request lifecycle (including parse refusals) before any
+  handler runs. Default inert. -/
+  onStart : ServerStart → IO Unit := fun _ => pure ()
+  /-- Paired completion observation (active gauge/span pairing). Default inert. -/
+  onComplete : ServerComplete → IO Unit := fun _ => pure ()
+  /-- Build the per-request ambient context. `some local` is installed on the handler
+  computation; `none` leaves the ambient context untouched. Default `none`. -/
+  localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun _ => pure none
+  /-- Millisecond timestamp source used only for `ServerLifecycle.durationMs` when telemetry is
+  active; read once at start and once at completion. Tests inject a deterministic value. Default
+  reads the live monotonic clock. -/
+  nowMs : IO Nat := IO.monoMsNow
+
 namespace Dispatch
 
 /-- What a non-blocking offer did. `admitted` means a mailbox took the job and its drain loop
@@ -162,6 +210,8 @@ structure DispatchOptions where
   /-- Optional caller cancellation token; fire it with `LeanIn.Task.Cancel.cancel` to request
   route teardown. -/
   stop? : Option LeanIn.Task.Cancel := none
+  /-- Optional server telemetry seam; `none` is inert. -/
+  telemetry? : Option ServerTelemetry := none
 
 /-- How a drain loop runs one popped job. The capability is explicit in the type because the
 drain loop is generic over `Job` and cannot apply an arbitrary value as `IO Unit`. The step is
@@ -645,54 +695,6 @@ def Mailbox.closeChannels {Job : Type} (m : Mailbox Job) : IO Unit := do
     LeanIn.Runtime.WakeRegistration.close registration
 
 end Dispatch
-
-/- The server-side telemetry seam: the inactive default is `none`; when a route accepts
-`some config`, each inbound request runs one start/complete bracket and reports one
-`Http.Telemetry.ServerLifecycle` to `config.observer.onServerComplete`. -/
-
-/-- One parsed request offered to the application route-template lookup. The application owns
-matching; the returned template (never the raw target) is the only path-shaped value reported. -/
-abbrev ServerRouteTemplate := Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate
-
-/-- What starts a server lifecycle. `requestId` is a server-adapter-assigned, per-route monotonic
-token correlating `onStart`/`onComplete`; it is not sent to the telemetry lifecycle. `headers`
-are the decoded request header name/value pairs (for `traceparent`/`tracestate` extraction); the
-raw target/path is not included. -/
-structure ServerStart where
-  requestId : Nat
-  parseRefusal : Bool
-  method : Option Http.Method := none
-  routeTemplate : Option Http.Telemetry.RouteTemplate := none
-  headers : Array (String × String) := #[]
-deriving Repr, BEq
-
-/-- Complete bracket paired with one `ServerStart`. -/
-structure ServerComplete where
-  start : ServerStart
-  lifecycle : Http.Telemetry.ServerLifecycle
-deriving Repr, BEq
-
-/-- The server-side telemetry configuration. The default is inert: no callback, clock read,
-route-template lookup, or `Task.Local` installation occurs. -/
-structure ServerTelemetry where
-  /-- The observer-agnostic seam completion callback. Inert default. -/
-  observer : Http.Telemetry.Observer := {}
-  /-- Application-supplied route-template lookup, called once after a head parses (before
-  framing/limit refusals and before the handler); its result is the only route identifier
-  reported. Default: no template. -/
-  routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun _ => none
-  /-- Start observation; called once per request lifecycle (including parse refusals) before any
-  handler runs. Default inert. -/
-  onStart : ServerStart → IO Unit := fun _ => pure ()
-  /-- Paired completion observation (active gauge/span pairing). Default inert. -/
-  onComplete : ServerComplete → IO Unit := fun _ => pure ()
-  /-- Build the per-request ambient context. `some local` is installed on the handler
-  computation; `none` leaves the ambient context untouched. Default `none`. -/
-  localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun _ => pure none
-  /-- Millisecond timestamp source used only for `ServerLifecycle.durationMs` when telemetry is
-  active; read once at start and once at completion. Tests inject a deterministic value. Default
-  reads the live monotonic clock. -/
-  nowMs : IO Nat := IO.monoMsNow
 
 /-- The decoded request header pairs offered to the application start observation: header name
 and value strings only, with no raw request target or path. -/

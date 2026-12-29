@@ -2071,6 +2071,19 @@ private def RequestCursor.buffer :
   | .empty rest => pure (some (ByteArray.empty, rest))
   | .live cursor => bufferRequestBodyPinned cursor ByteArray.empty
 
+/-- The terminal telemetry outcome a body read failure recorded in a live cursor, or
+`.failure .transport` when none was recorded; used when a buffered body cannot be delivered. -/
+private def RequestCursor.failureOutcome (cursor : RequestCursor) : IO Http.Telemetry.Outcome :=
+  match cursor with
+  | .empty _ => pure (.failure .transport)
+  | .live cursor => do
+      let state ← cursor.cell.get
+      if state.overflowed then
+        pure (.failure .bodyTooLarge)
+      else if state.trailerLimited then
+        pure (.failure .refused)
+      else pure (state.failureOutcome?.getD (.failure .transport))
+
 /-- The telemetry failure outcome for a request/finish error raised on the pinned route. Inert
 routes never call this. -/
 private def serverErrorOutcome (error : IO.Error) : Http.Telemetry.Outcome :=
@@ -7447,13 +7460,19 @@ private async def mailboxJobMachine (u : Unit) (cap : Nat) (Context : Type)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (executor : LeanIn.Runtime.Executor cap) (counts : DispatchCounts)
     (mailbox : RequestMailbox Context) (context : Context)
-    (request : BufferedRequest) (state : RequestState) : Unit := do
+    (request : BufferedRequest) (state : RequestState)
+    (local? : Option LeanIn.Task.Local) : Unit := do
   let _unused := u
   let handlerTask? : Option (LeanIn.Task.Task (Except IO.Error Http.Server.Response)) :=
     await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO do
       if ← state.tryStart then
+        let handlerComputation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+          let base := mailbox.handler context request
+          match local? with
+          | some localCtx => LeanIn.Task.Async.withLocal localCtx base
+          | none => base
         let handlerTask ←
-          LeanIn.Runtime.spawnShared executor (mailbox.handler context request)
+          LeanIn.Runtime.spawnShared executor handlerComputation
         let shouldCancel ← state.setMailboxTaskAndCheckCancel handlerTask
         if shouldCancel then
           -- The cancel action ran between `running` and the handle being stored and had no task
@@ -7503,9 +7522,11 @@ Mapping note: the job body is the compiled `mailboxJobMachine`, offered through 
 private def mailboxJobWithState {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (push : LeanIn.Task.Item → BaseIO Unit)
     (counts : DispatchCounts) (mailbox : RequestMailbox Context)
-    (context : Context) (request : BufferedRequest) (state : RequestState) :
+    (context : Context) (request : BufferedRequest) (state : RequestState)
+    (local? : Option LeanIn.Task.Local) :
     LeanIn.Task.Async Unit := do
-  match ← mailboxJobMachine () cap Context push executor counts mailbox context request state with
+  match ← mailboxJobMachine () cap Context push executor counts mailbox context request state
+    local? with
   | .ok () => pure ()
   | .error error => LeanIn.Task.Async.ofIO (throw error)
 
@@ -7516,35 +7537,49 @@ already offered sees the terminal state when it is popped and skips its handler.
 private def dispatchMailboxRequest {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context) (mailbox : RequestMailbox Context)
     (pc : LeanIn.Runtime.PinnedConn) (head : Http.H1.RequestHead)
-    (cursor : RequestCursor) :
+    (cursor : RequestCursor)
+    (lifecycle? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)) := do
   let body? ← cursor.buffer
   match body? with
   | none => do
+      match lifecycle? with
+      | none => pure ()
+      | some _ =>
+          let outcome ← pinnedLiftIO pc cursor.failureOutcome
+          completeServerLifecycle? lifecycle? outcome
       cursor.release pc
       pure none
   | some (body, rest) =>
       let proceeded? ← pinnedLiftIO pc do
-        let bodyWithinLimits ←
+        let bodyFailure? ←
           match cursor with
-          | .empty _ => pure true
+          | .empty _ => pure (none : Option Http.Telemetry.Outcome)
           | .live liveCursor =>
               let state ← liveCursor.cell.get
               liveCursor.cell.destroy
               if state.overflowed then
-                pure false
+                pure (some (.failure .bodyTooLarge))
               else if state.trailerLimited then
-                pure false
-              else pure true
-        if !bodyWithinLimits then
-          pure (none : Option (LeanIn.Task.Cancel × RequestState))
-        else if ← route.coordinator.isStopped then
-          route.counts.recordOutcome .refused
-          pure none
-        else do
-          let cancel ← LeanIn.Task.Cancel.new
-          let state ← RequestState.new (some cancel) true
-          pure (some (cancel, state))
+                pure (some (.failure .refused))
+              else pure none
+        match bodyFailure? with
+        | some outcome =>
+            match lifecycle? with
+            | some lifecycle => lifecycle.complete outcome
+            | none => pure ()
+            pure (none : Option (LeanIn.Task.Cancel × RequestState))
+        | none =>
+            if ← route.coordinator.isStopped then
+              route.counts.recordOutcome .refused
+              match lifecycle? with
+              | some lifecycle => lifecycle.complete (.failure .refused)
+              | none => pure ()
+              pure none
+            else do
+              let cancel ← LeanIn.Task.Cancel.new
+              let state ← RequestState.new (some cancel) true
+              pure (some (cancel, state))
       match proceeded? with
       | none => pure none
       | some (cancel, state) =>
@@ -7571,9 +7606,13 @@ private def dispatchMailboxRequest {cap : Nat} {Context : Type}
               | .accepted _ =>
                   let request : BufferedRequest :=
                     { head := head, lane? := lane?, body := body, cancel? := some cancel }
+                  let local? : Option LeanIn.Task.Local :=
+                    match lifecycle? with
+                    | none => none
+                    | some lifecycle => lifecycle.local?
                   let job : LeanIn.Task.Async Unit :=
                     mailboxJobWithState route.executor route.push route.counts mailbox
-                      route.handlerContext request state
+                      route.handlerContext request state local?
                   -- Holding the request lock across the offer orders it against cancellation: a
                   -- cancel action that already won makes the state terminal and no offer is made,
                   -- while one that runs after the offer waits and then sees the offered job's
@@ -7597,19 +7636,26 @@ private def dispatchMailboxRequest {cap : Nat} {Context : Type}
             pure (some (state, PendingResponse.mailbox rest response))
         | .value (.handlerFailed _error) =>
             pinnedLiftIO pc state.settleTicketOnly
+            completeServerLifecycle? lifecycle? (.failure .handler)
             pure none
         | .value .cancelledBeforeStart =>
             pinnedLiftIO pc state.settleTicketOnly
+            completeServerLifecycle? lifecycle? (.failure .cancelled)
             pure none
         | .value .cancelledRunning =>
             pinnedLiftIO pc state.settleTicketOnly
+            completeServerLifecycle? lifecycle? (.failure .cancelled)
             pure none
-        | .value .refused => pure none
+        | .value .refused =>
+            completeServerLifecycle? lifecycle? (.failure .refused)
+            pure none
         | .error error =>
             pinnedLiftIO pc (state.finishAndSettle route.counts (.handlerFailed error))
+            completeServerLifecycle? lifecycle? (.failure .handler)
             pure none
         | .abort error =>
             pinnedLiftIO pc (state.finishAndSettle route.counts (.handlerFailed error))
+            completeServerLifecycle? lifecycle? (.failure .handler)
             pure none
 
 /-- Serve one accepted connection through the dispatched route: parse heads, validate framing
@@ -7619,35 +7665,77 @@ before reading the next keep-alive request. -/
 private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context)
     (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → RequestCursor →
+      Option ServerLifecycleState →
       LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)))
+    (runtime? : Option ServerTelemetryRuntime)
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
   let io := ConnectionIo.raw pc
-  match ← readHeadPinned io route.clock route.recvControls route.requestLimits pending with
-  | .endOfConnection => pure ()
-  | .malformed error => throw (.userError s!"malformed request head: {reprStr error}")
-  | .limit => do
+  let headRead : Except IO.Error HeadRead ←
+    match runtime? with
+    | none => pure (.ok (← readHeadPinned io route.clock route.recvControls
+        route.requestLimits pending))
+    | some runtime =>
+        try
+          pure (.ok (← readHeadPinned io route.clock route.recvControls
+            route.requestLimits pending))
+        catch error => do
+          let lifecycle ← pinnedLiftIO pc (runtime.startRequest fun id =>
+            { requestId := id, parseRefusal := true })
+          pinnedLiftIO pc (lifecycle.complete (serverHeadReadOutcome error))
+          pure (.error error)
+  match headRead with
+  | .error error => throw error
+  | .ok (.endOfConnection) => pure ()
+  | .ok (.malformed error) => do
+      let lifecycle? ←
+        startServerLifecyclePinned pc runtime? fun id =>
+          { requestId := id, parseRefusal := true }
+      completeServerLifecycle? lifecycle? (.failure .parse)
+      throw (.userError s!"malformed request head: {reprStr error}")
+  | .ok .limit => do
+      let lifecycle? ←
+        startServerLifecyclePinned pc runtime? fun id =>
+          { requestId := id, parseRefusal := true }
       if ← pinnedLiftIO pc route.coordinator.isStopped then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
+        completeServerLifecycle? lifecycle? (.failure .refused)
         pure ()
       else do
-        let _ ← writeResponsePinned io route.pool .get none headLimitRefusal
+        completeAfterRefusalWrite lifecycle? (.response { code := 431 }) do
+          let _ ← writeResponsePinned io route.pool .get none headLimitRefusal
+          pure ()
         pure ()
-  | .ok head afterHead => do
+  | .ok (.ok head afterHead) => do
+      let lifecycle? ←
+        startServerLifecyclePinned pc runtime? fun id =>
+          { requestId := id
+            parseRefusal := false
+            method := some head.method
+            routeTemplate :=
+              match runtime? with
+              | none => none
+              | some runtime => runtime.config.routeTemplate head
+            headers := serverStartHeaders head }
       if ← pinnedLiftIO pc route.coordinator.isStopped then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
+        completeServerLifecycle? lifecycle? (.failure .refused)
         pure ()
       else do
         let requestScan := requestHeadScan head
         match requestScan.refusal? with
         | some status => do
-            let _ ← writeResponsePinned io route.pool head.method none
-              (refusalResponse head status)
+            completeAfterRefusalWrite lifecycle? (.response status) do
+              let _ ← writeResponsePinned io route.pool head.method none
+                (refusalResponse head status)
+              pure ()
             pure ()
         | none => do
             if requestScan.fixedBodyOverLimit route.requestLimits then do
-              let _ ← writeResponsePinned io route.pool head.method none
-                (refusalResponse head { code := 413 })
+              completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
+                let _ ← writeResponsePinned io route.pool head.method none
+                  (refusalResponse head { code := 413 })
+                pure ()
               pure ()
             else do
               let cursor ←
@@ -7657,17 +7745,20 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                   let decoder ←
                     match requestScan.decoder? with
                     | .ok state => pure state
-                    | .error error =>
+                    | .error error => do
+                        completeServerLifecycle? lifecycle? (.failure .parse)
                         throw (.userError s!"request body framing refused: {reprStr error}")
                   let live ← pinnedLiftIO pc
                     (PinnedBodyCursor.new io route.clock route.recvControls
-                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead)
+                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead
+                      lifecycle?)
                   pure (RequestCursor.live live)
               let turn? ←
                 try
-                  dispatch pc head cursor
+                  dispatch pc head cursor lifecycle?
                 catch error => do
                   cursor.release pc
+                  completeServerLifecycle? lifecycle? (.failure .handler)
                   throw error
               match turn? with
               | none => do
@@ -7680,10 +7771,10 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                         match pendingResponse with
                         | .inline cursor response =>
                             finishResponsePinned io route.pool route.clock route.recvControls
-                              head requestScan afterHead cursor response
+                              head requestScan afterHead cursor response lifecycle?
                         | .mailbox rest response => do
                             let reusable ← writeResponsePinned io route.pool head.method
-                              (some requestScan) response
+                              (some requestScan) response lifecycle?
                             pure (if reusable then some rest else none)
                       pure (.ok rest?)
                     catch error => pure (.error error)
@@ -7698,13 +7789,14 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                             route.coordinator.isStopped
                           then pure ()
                           else
-                            handleDispatchedConnection route dispatch pc rest
+                            handleDispatchedConnection route dispatch runtime? pc rest
                   | .error error => do
                       match pendingResponse with
                       | .inline cursor _ => cursor.release pc
                       | .mailbox _ _ => pure ()
                       pinnedLiftIO pc
                         (state.finishAndSettle route.counts (.handlerFailed error))
+                      completeServerLifecycle? lifecycle? (serverErrorOutcome error)
                       throw error
 
 /-- One accepted connection's body on the dispatched route: refuse it empty and count it when
@@ -7713,7 +7805,9 @@ route admission is stopped, otherwise serve it under the accept admission gate, 
 private def serveDispatchedConnectionBody {cap : Nat} {Context : Type}
     (route : DispatchedRoute cap Context)
     (dispatch : LeanIn.Runtime.PinnedConn → Http.H1.RequestHead → RequestCursor →
+      Option ServerLifecycleState →
       LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)))
+    (runtime? : Option ServerTelemetryRuntime)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
   let outcome : Except IO.Error Unit ←
     try
@@ -7721,7 +7815,7 @@ private def serveDispatchedConnectionBody {cap : Nat} {Context : Type}
         pinnedLiftIO pc route.counts.recordRefusedConnection
       else
         serveWithAdmission route.gate? pc
-          (handleDispatchedConnection route dispatch pc ByteArray.empty)
+          (handleDispatchedConnection route dispatch runtime? pc ByteArray.empty)
       pure (.ok ())
     catch error => pure (.error error)
   if ← pinnedLiftIO pc route.coordinator.teardownPending then
@@ -7756,9 +7850,11 @@ private def serveDispatchedMailboxRoute {cap : Nat} {Context : Type}
       requestLimits := requestLimits, pool := pool, gate? := gate?, handlers := handlers,
       coordinator := coordinator, counts := counts, clock := clock,
       recvControls := recvControls }
+  let runtime? ← ServerTelemetryRuntime.new options.telemetry?
   let connectionBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     fun pc => serveDispatchedConnectionBody route
-      (fun pc head cursor => dispatchMailboxRequest route mailbox pc head cursor) pc
+      (fun pc head cursor lifecycle? =>
+        dispatchMailboxRequest route mailbox pc head cursor lifecycle?) runtime? pc
   let announceWithSignal : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
     fun boundAddr listenerRoute => do
       coordinator.markCarriersLive
@@ -8576,7 +8672,8 @@ rethrowing the original error. -/
 private def dispatchInlineRequest {cap : Nat} {Context : Type}
     (route : InlineDispatchedRoute cap Context) (handler : DispatchHandler Context)
     (pc : LeanIn.Runtime.PinnedConn) (conn : DispatchConnection)
-    (head : Http.H1.RequestHead) (cursor : RequestCursor) :
+    (head : Http.H1.RequestHead) (cursor : RequestCursor)
+    (lifecycle? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned (Option InlinePendingResponse) := do
   let started? ← pinnedLiftIO pc do
     if ← route.coordinator.isStoppedFast then
@@ -8618,13 +8715,24 @@ private def dispatchInlineRequest {cap : Nat} {Context : Type}
             route.drain.endAdmit
             pure (some (gen, cancel, state'.acceptedLoopId?))
   match started? with
-  | none => pure none
+  | none => do
+      completeServerLifecycle? lifecycle? (.failure .refused)
+      pure none
   | some (gen, cancel, lane?) =>
       let request : DispatchRequest :=
         { head := head, lane? := lane?, body := .live cursor.next, cancel? := some cancel }
       let result : Except IO.Error Http.Server.Response ←
         try
-          pure (.ok (← handler route.handlerContext request))
+          let computation : LeanIn.Runtime.Pinned Http.Server.Response :=
+            match lifecycle? with
+            | some state =>
+                match state.local? with
+                | some localCtx =>
+                    LeanIn.Runtime.Pinned.withLocal localCtx
+                      (handler route.handlerContext request)
+                | none => handler route.handlerContext request
+            | none => handler route.handlerContext request
+          pure (.ok (← computation))
         catch error => pure (.error error)
       match result with
       | .ok response =>
@@ -8645,7 +8753,9 @@ private def dispatchInlineRequest {cap : Nat} {Context : Type}
               atomStore control.phaseWord (encodePhase gen .writing true)
               pure true
           if turn then pure (some { cursor := cursor, response := response })
-          else pure none
+          else do
+            completeServerLifecycle? lifecycle? (.failure .cancelled)
+            pure none
       | .error error =>
           let turn ← pinnedLiftIO pc do
             let control := conn.control
@@ -8669,8 +8779,11 @@ private def dispatchInlineRequest {cap : Nat} {Context : Type}
             let _ ← pinnedLiftIO pc
               (route.coordinator.claimTrigger (.inlineFailure error))
             route.coordinator.awaitCleanup pc
+            completeServerLifecycle? lifecycle? (.failure .handler)
             throw error
-          else pure none
+          else do
+            completeServerLifecycle? lifecycle? (.failure .cancelled)
+            pure none
 
 /-- Finish one written request on the owner lane in one fused step: record the outcome count,
 mark the owner state finished, settle the ticket first-wins, and optionally read the route stop
@@ -8694,36 +8807,78 @@ before reading the next keep-alive request. -/
 private partial def inlineHandleDispatchedConnection {cap : Nat} {Context : Type}
     (route : InlineDispatchedRoute cap Context)
     (dispatch : LeanIn.Runtime.PinnedConn → DispatchConnection →
-      Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned (Option InlinePendingResponse))
+      Http.H1.RequestHead → RequestCursor → Option ServerLifecycleState →
+      LeanIn.Runtime.Pinned (Option InlinePendingResponse))
+    (runtime? : Option ServerTelemetryRuntime)
     (conn : DispatchConnection)
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
   let io := ConnectionIo.raw pc
-  match ← readHeadPinned io route.clock route.recvControls route.requestLimits pending with
-  | .endOfConnection => pure ()
-  | .malformed error => throw (.userError s!"malformed request head: {reprStr error}")
-  | .limit => do
+  let headRead : Except IO.Error HeadRead ←
+    match runtime? with
+    | none => pure (.ok (← readHeadPinned io route.clock route.recvControls
+        route.requestLimits pending))
+    | some runtime =>
+        try
+          pure (.ok (← readHeadPinned io route.clock route.recvControls
+            route.requestLimits pending))
+        catch error => do
+          let lifecycle ← pinnedLiftIO pc (runtime.startRequest fun id =>
+            { requestId := id, parseRefusal := true })
+          pinnedLiftIO pc (lifecycle.complete (serverHeadReadOutcome error))
+          pure (.error error)
+  match headRead with
+  | .error error => throw error
+  | .ok (.endOfConnection) => pure ()
+  | .ok (.malformed error) => do
+      let lifecycle? ←
+        startServerLifecyclePinned pc runtime? fun id =>
+          { requestId := id, parseRefusal := true }
+      completeServerLifecycle? lifecycle? (.failure .parse)
+      throw (.userError s!"malformed request head: {reprStr error}")
+  | .ok .limit => do
+      let lifecycle? ←
+        startServerLifecyclePinned pc runtime? fun id =>
+          { requestId := id, parseRefusal := true }
       if ← pinnedLiftIO pc route.coordinator.isStoppedFast then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
+        completeServerLifecycle? lifecycle? (.failure .refused)
         pure ()
       else do
-        let _ ← writeResponsePinned io route.pool .get none headLimitRefusal
+        completeAfterRefusalWrite lifecycle? (.response { code := 431 }) do
+          let _ ← writeResponsePinned io route.pool .get none headLimitRefusal
+          pure ()
         pure ()
-  | .ok head afterHead => do
+  | .ok (.ok head afterHead) => do
+      let lifecycle? ←
+        startServerLifecyclePinned pc runtime? fun id =>
+          { requestId := id
+            parseRefusal := false
+            method := some head.method
+            routeTemplate :=
+              match runtime? with
+              | none => none
+              | some runtime => runtime.config.routeTemplate head
+            headers := serverStartHeaders head }
       if ← pinnedLiftIO pc route.coordinator.isStoppedFast then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
+        completeServerLifecycle? lifecycle? (.failure .refused)
         pure ()
       else do
         let requestScan := requestHeadScan head
         match requestScan.refusal? with
         | some status => do
-            let _ ← writeResponsePinned io route.pool head.method none
-              (refusalResponse head status)
+            completeAfterRefusalWrite lifecycle? (.response status) do
+              let _ ← writeResponsePinned io route.pool head.method none
+                (refusalResponse head status)
+              pure ()
             pure ()
         | none => do
             if requestScan.fixedBodyOverLimit route.requestLimits then do
-              let _ ← writeResponsePinned io route.pool head.method none
-                (refusalResponse head { code := 413 })
+              completeAfterRefusalWrite lifecycle? (.response { code := 413 }) do
+                let _ ← writeResponsePinned io route.pool head.method none
+                  (refusalResponse head { code := 413 })
+                pure ()
               pure ()
             else do
               let cursor ←
@@ -8733,17 +8888,20 @@ private partial def inlineHandleDispatchedConnection {cap : Nat} {Context : Type
                   let decoder ←
                     match requestScan.decoder? with
                     | .ok state => pure state
-                    | .error error =>
+                    | .error error => do
+                        completeServerLifecycle? lifecycle? (.failure .parse)
                         throw (.userError s!"request body framing refused: {reprStr error}")
                   let live ← pinnedLiftIO pc
                     (PinnedBodyCursor.new io route.clock route.recvControls
-                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead)
+                      route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead
+                      lifecycle?)
                   pure (RequestCursor.live live)
               let turn? ←
                 try
-                  dispatch pc conn head cursor
+                  dispatch pc conn head cursor lifecycle?
                 catch error => do
                   cursor.release pc
+                  completeServerLifecycle? lifecycle? (.failure .handler)
                   throw error
               match turn? with
               | none => do
@@ -8755,6 +8913,7 @@ private partial def inlineHandleDispatchedConnection {cap : Nat} {Context : Type
                       let rest? ←
                         finishResponsePinned io route.pool route.clock route.recvControls
                           head requestScan afterHead pendingResponse.cursor pendingResponse.response
+                          lifecycle?
                       pure (.ok rest?)
                     catch error => pure (.error error)
                   match written with
@@ -8769,11 +8928,12 @@ private partial def inlineHandleDispatchedConnection {cap : Nat} {Context : Type
                             (finishWrittenRequest route conn .completed true)
                           then pure ()
                           else
-                            inlineHandleDispatchedConnection route dispatch conn pc rest
+                            inlineHandleDispatchedConnection route dispatch runtime? conn pc rest
                   | .error error => do
                       pendingResponse.cursor.release pc
                       let _ ← pinnedLiftIO pc
                         (finishWrittenRequest route conn (.handlerFailed error) false)
+                      completeServerLifecycle? lifecycle? (serverErrorOutcome error)
                       throw error
 
 /-- One accepted connection's body on the dispatched route: refuse it empty and count it when
@@ -8784,7 +8944,9 @@ teardown-pending flag is set when the body exits. -/
 private def inlineServeDispatchedConnectionBody {cap : Nat} {Context : Type}
     (route : InlineDispatchedRoute cap Context)
     (dispatch : LeanIn.Runtime.PinnedConn → DispatchConnection →
-      Http.H1.RequestHead → RequestCursor → LeanIn.Runtime.Pinned (Option InlinePendingResponse))
+      Http.H1.RequestHead → RequestCursor → Option ServerLifecycleState →
+      LeanIn.Runtime.Pinned (Option InlinePendingResponse))
+    (runtime? : Option ServerTelemetryRuntime)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
   let stopped ← pinnedLiftIO pc route.coordinator.isStoppedFast
   let outcome : Except IO.Error Unit ←
@@ -8820,7 +8982,8 @@ private def inlineServeDispatchedConnectionBody {cap : Nat} {Context : Type}
                     cancel := dispatchCancelAction route.drain route.counts control })
               let handlerOutcome : Except IO.Error Unit ←
                 try
-                  let _ ← inlineHandleDispatchedConnection route dispatch conn pc ByteArray.empty
+                  let _ ← inlineHandleDispatchedConnection route dispatch runtime? conn pc
+                    ByteArray.empty
                   pure (.ok ())
                 catch error => pure (.error error)
               pinnedLiftIO pc do
@@ -8874,9 +9037,11 @@ private def serveDispatchedInlineRoute {cap : Nat} {Context : Type}
     { handlerContext := handlerContext, requestLimits := requestLimits, pool := pool,
       gate? := gate?, drain := drain, coordinator := coordinator, counts := counts,
       clock := clock, recvControls := recvControls, cancelCapable := cancelCapable }
+  let runtime? ← ServerTelemetryRuntime.new options.telemetry?
   let connectionBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     fun pc => inlineServeDispatchedConnectionBody route
-      (fun pc conn head cursor => dispatchInlineRequest route handler pc conn head cursor) pc
+      (fun pc conn head cursor lifecycle? =>
+        dispatchInlineRequest route handler pc conn head cursor lifecycle?) runtime? pc
   let announceWithSignal : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
     fun boundAddr listenerRoute => do
       coordinator.markCarriersLive
