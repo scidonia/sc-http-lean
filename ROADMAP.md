@@ -1,0 +1,198 @@
+# ROADMAP — HTTP OpenTelemetry instrumentation
+
+The generic HTTP telemetry component: an observer-agnostic seam in the runtime-free HTTP
+library, client and server adapter wiring, and an optional `leanin-otel-api` adapter package.
+Application-specific spans, metrics and logs stay in application code using the same
+`Otel` API and the current LeanIn `Task.Local`/`Pinned.local` context.
+
+## Decisions
+
+- The core seam lives in `Http.Telemetry` and is observer-agnostic: it carries request
+  lifecycle events, application-supplied route templates, retry/redirect observations,
+  request-preparation hooks and payload-byte counts, and names no `Otel.*` identifiers.
+  Core `Http` remains free of `LeanIn`, `Std.Async` and `Otel` imports.
+- `Http.Session.Config` accepts the seam with an inert default and invokes its per-attempt and
+  per-hop hooks in the existing retry/redirect order; existing session behavior is unchanged
+  when the seam is inert. The optional adapter maps the seam to `Otel.Observer`; it does not
+  turn `Http.Session.Config.trace` into the client instrumentation.
+- The server routes accept the seam as an inert-by-default option and emit one logical server
+  request lifecycle per inbound request, including parse refusals, response bytes and terminal
+  outcomes. Route templates are supplied by the application; raw request paths are never sent
+  to telemetry. Handler code receives the current request span through LeanIn
+  `Pinned.withLocal`/`Task.Async.withLocal` and `Task.Local.traceContext`.
+- Client instrumentation covers the public `TransportLeanin.Client` and `Standalone` request
+  entries and stream handles: one logical client span per request, per-attempt/per-hop trace
+  header injection through the seam, retry/redirect counts on that span, observed body bytes,
+  and terminal completion/cancel/failure. No per-read/write spans.
+- The optional package `packages/http-otel` depends only on `leanin-otel-api` v0.3.0
+  (`e164cd18e71720a404ec3b3a20a493188fe263ec`) and LeanIn v0.36.0. It owns W3C
+  extraction/injection, route-template validation, observer span/metric/log mapping, and a
+  separate `no-telemetry` target with zero `Otel` imports in its source closure. Until
+  leanin-otel v0.4.0 supplies typed body-size updates, any provisional body-size `Meter` path
+  stays isolated in the optional package and is removed at the v0.4.0 integration.
+- Generic HTTP spans stay semconv-clean; domain attributes, child spans, metrics and logs belong
+  to application code, not to sc-http-lean's http route or client config. Long-lived WebSocket
+  and SSE sessions are not mapped to one default HTTP request span; 101/handover ends the HTTP
+  request span.
+- Delivery is local branch merges into the collector; no final pull request is opened unless the
+  user asks for one.
+
+## Not in this roadmap
+
+- leanin-otel v0.4.0 typed body-size histograms, client context fields, resend-count and
+  bounded parse-refusal updates. That is a coordinated follow-up once v0.4.0 is tagged.
+- OpenTelemetry SDK, aggregation, exporters, OTLP, journald and collector configuration; those
+  belong to leanin-otel and application composition.
+- Per-frame, per-read/write or connection-maintenance spans, and ad-hoc application attributes
+  on generic HTTP spans.
+- Assertions of specific performance numbers without a separately recorded measurement.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/http-telemetry",
+  "base": "e51a749c06958cfa45f1b640d670bad9dcec1b6e",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd packages/transport-leanin && lake build && cd ../http-server-leanin && lake build && if [ -d ../http-otel ]; then cd ../http-otel && lake build; fi'",
+  "interfaces": [
+    {
+      "id": "TELEMETRY-SEAM",
+      "name": "observer-agnostic HTTP telemetry seam",
+      "owner": "TS",
+      "surface": [
+        "Http/Telemetry.lean",
+        "Http/Session.lean"
+      ]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "TS",
+      "title": "Core observer-agnostic HTTP telemetry seam",
+      "outcome": "The runtime-free HTTP library defines `Http.Telemetry` with observer-agnostic server and client request lifecycle records: application-supplied route templates, request-preparation/header hooks, retry/redirect observations, status/error outcomes and payload-byte counts, with no `LeanIn`, `Std.Async` or `Otel.*` dependency. `Http.Session.Config` accepts the seam, defaults it inert, and invokes its per-attempt and per-hop hooks in the existing retry/redirect order; existing session behavior is unchanged when inert.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Telemetry.lean",
+        "Http/Session.lean",
+        "tests/telemetry/Check.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "tests/telemetry/Check.lean covers inert default, attempt/hop preparation order, retry/redirect observations and response/body byte accounting",
+        "root build and import-closure checks keep Http free of LeanIn/Std.Async and Otel",
+        "both review passes"
+      ],
+      "commit": "http: add observer-agnostic telemetry seam and session hooks"
+    },
+    {
+      "id": "TC",
+      "title": "Client telemetry seam wiring",
+      "outcome": "`TransportLeanin.Client` and `Standalone` configurations accept the inert-by-default telemetry seam. The public request and stream entries (`run`, `openStream`, `*On`, stream handles) start one logical client span per request, prepare/inject trace headers through the seam on every attempt and redirected hop, record retry/redirect counts, observed request/response body bytes and terminal status/failure, and end the span at completion, cancel or failure. Inert configuration preserves existing behavior and contracts.",
+      "dependsOn": [
+        "TS"
+      ],
+      "consumes": [
+        "TELEMETRY-SEAM"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback client telemetry contract covers pooled HTTP/1.1 and HTTP/2 run/openStream, retries/redirects, streaming cancel/deadline and byte/status observations",
+        "existing transport-leanin client contracts remain green with inert defaults",
+        "both review passes"
+      ],
+      "commit": "transport-leanin: wire client telemetry seam"
+    },
+    {
+      "id": "SH",
+      "title": "HTTP/1 server telemetry seam wiring",
+      "outcome": "The public HTTP/1 serving routes accept an inert-by-default telemetry seam and report one server request lifecycle per inbound request, including parse refusals, application-supplied route template, status/error, active/duration observations and payload bytes. Handler computations receive the current server span context through LeanIn `Pinned.withLocal`/`Task.Async.withLocal`; inert configuration preserves all existing route behavior.",
+      "dependsOn": [
+        "TS"
+      ],
+      "consumes": [
+        "TELEMETRY-SEAM"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+        "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+        "packages/http-server-leanin/check/ServerTelemetryContract.lean",
+        "packages/http-server-leanin/lakefile.lean"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "packages/http-server-leanin/lakefile.lean is shared with S2 only for separate check-target entries; route files are disjoint",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "server telemetry contract drives pinned HTTP/1 routes over loopback, covering normal, refused, streamed and cancelled requests plus handler local context",
+        "existing HTTP/1 route contracts remain green with inert defaults",
+        "both review passes"
+      ],
+      "commit": "http-server-leanin: wire HTTP/1 server telemetry seam"
+    },
+    {
+      "id": "S2",
+      "title": "HTTP/2 server telemetry seam wiring",
+      "outcome": "The public HTTP/2 serving routes accept an inert-by-default telemetry seam and report one server request lifecycle per stream, including request parse/stream errors, application-supplied route template, status/error, active/duration observations, reset/GOAWAY outcomes and payload bytes. HTTP/2 handler computations receive the current stream span context through LeanIn `Pinned.withLocal`/`Task.Async.withLocal`; inert configuration preserves all existing route behavior.",
+      "dependsOn": [
+        "TS"
+      ],
+      "consumes": [
+        "TELEMETRY-SEAM"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/check/H2TelemetryContract.lean",
+        "packages/http-server-leanin/lakefile.lean"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "packages/http-server-leanin/lakefile.lean is shared with SH only for separate check-target entries; route files are disjoint",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "server HTTP/2 telemetry contract drives group, inline and single streams over loopback, covering normal, reset, bodyful, streamed and refused requests plus handler local context",
+        "existing HTTP/2 route contracts remain green with inert defaults",
+        "both review passes"
+      ],
+      "commit": "http-server-leanin: wire HTTP/2 server telemetry seam"
+    },
+    {
+      "id": "TO",
+      "title": "Optional OpenTelemetry adapter package",
+      "outcome": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.3.0 and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, span/metric/log mapping and isolated provisional body-size measurement, and integrates with the client and server telemetry configurations. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; package documentation and the `AGENTS.md` check inventory record usage and limits.",
+      "dependsOn": [
+        "TS",
+        "TC",
+        "SH",
+        "S2"
+      ],
+      "consumes": [
+        "TELEMETRY-SEAM"
+      ],
+      "ownedPaths": [
+        "packages/http-otel/",
+        "docs/TELEMETRY.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "http-otel package build and focused contract cover W3C propagation, route-template validation, observer metric/span mapping, provisional body-size path and no-telemetry import closure",
+        "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
+        "docs and AGENTS check inventory updated; both review passes"
+      ],
+      "commit": "http-otel: add optional OpenTelemetry adapter package"
+    }
+  ]
+}
+```
