@@ -2363,12 +2363,14 @@ def openSubscription (session : Session Error) (request : Request)
 /-- Run `session` on `request` in the caller's effect `m`, applying the caller's `lift` to the one
 `IO` action `run session request`.
 
-`run` is unchanged and stays the direct `IO` entry point; this bridge is additive. It does not
-re-implement the driver or thread a second effect through it: `lift` is applied exactly once per
-call, to that whole action. The result is therefore exactly the value `run` produces for that
-call, including `Failure.invalidRetryBudget` before any send, and the `TraceEvent` order and the
-retry and redirect decisions are the ones `run`, `Http.Policy.Retry`, and
-`Http.Policy.Redirect` already define.
+`run` stays the direct `IO` entry point; this bridge is additive and its three-parameter
+signature is unchanged, forwarding `run session request {}`. A caller with explicit per-call
+telemetry options uses the separately named `runIOWithCallOptions`, which forwards
+`run session request options`. Neither bridge re-implements the driver or threads a second effect
+through it: `lift` is applied exactly once per call, to that whole action. The result is
+therefore exactly the value `run` produces for that call, including `Failure.invalidRetryBudget`
+before any send, and the `TraceEvent` order and the retry and redirect decisions are the ones
+`run`, `Http.Policy.Retry`, and `Http.Policy.Redirect` already define.
 
 The runner is call-scoped. It is supplied on this call and is not stored in the `Session` or the
 `Pool`: neither structure gains an effect type or a field, so the same value can be driven by an
@@ -2395,20 +2397,45 @@ the same continuation, and a pool or carrier that outlives the loop has no drive
 adapter's own interface decides these resources; the pool and session structures themselves retain
 nothing from `lift`. -/
 def runIO {m : Type → Type} (lift : {α : Type} → IO α → m α)
+    (session : Session Error) (request : Request) :
+    m (Except (Failure Error) Response) :=
+  lift (run session request {})
+
+/-- Run `session` on `request` in the caller's effect `m` with explicit per-call client telemetry
+options, applying the caller's `lift` to the one `IO` action `run session request options`.
+
+This is the options-aware counterpart of `runIO`; it preserves every behavior of `runIO` while
+adding the caller-chosen lifecycle token and trace context from `options`. -/
+def runIOWithCallOptions {m : Type → Type} (lift : {α : Type} → IO α → m α)
     (session : Session Error) (request : Request)
     (options : CallOptions := {}) :
     m (Except (Failure Error) Response) :=
   lift (run session request options)
 
 /-- Run the bounded whole-response route on `request` in the caller's effect `m`, applying the
-caller's `lift` to the one `IO` action `runWithBodyLimit session request limit`.
+caller's `lift` to the one `IO` action `runWithBodyLimit session request limit {}`.
 
 This is the bounded counterpart of `runIO` and adds no second driver: the result, the trace
 order, the retry and redirect decisions, and the per-call limit carried through them are exactly
 what `runWithBodyLimit` produces for that call. `limit` defaults to
 `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets). The runner is call-scoped and is not
-stored in the session or the pool, exactly as `runIO` documents. -/
+stored in the session or the pool, exactly as `runIO` documents. A caller with explicit per-call
+telemetry options uses the separately named `runIOWithBodyLimitAndCallOptions`, which forwards
+`runWithBodyLimit session request limit options`. -/
 def runIOWithBodyLimit {m : Type → Type} (lift : {α : Type} → IO α → m α)
+    (session : Session Error) (request : Request)
+    (limit : Nat := Http.Wire.defaultMaxBodyBytes) :
+    m (Except (BoundedFailure (Failure Error)) Response) :=
+  lift (runWithBodyLimit session request limit {})
+
+/-- Run the bounded whole-response route on `request` in the caller's effect `m` with explicit
+per-call client telemetry options, applying the caller's `lift` to the one `IO` action
+`runWithBodyLimit session request limit options`.
+
+This is the options-aware counterpart of `runIOWithBodyLimit`; it preserves every behavior of
+`runIOWithBodyLimit` while adding the caller-chosen lifecycle token and trace context from
+`options`. -/
+def runIOWithBodyLimitAndCallOptions {m : Type → Type} (lift : {α : Type} → IO α → m α)
     (session : Session Error) (request : Request)
     (limit : Nat := Http.Wire.defaultMaxBodyBytes)
     (options : CallOptions := {}) :

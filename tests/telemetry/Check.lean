@@ -453,6 +453,47 @@ def Recorder.invariants (label : String) (recorder : Recorder) : IO Bool := do
       (indexOfEvent "clientStart" order) (indexOfEvent "clientComplete" order)) && ok
   pure ok
 
+/-- Derive the allocated client lifecycle token from the recorded `onClientStart`, assert it is
+nonzero, and assert every recorded context, attempt and lifecycle for that logical request carries
+the same token with the defaulted parent and destination role. -/
+def checkSessionRequestId (label : String) (recorder : Recorder) : IO (Nat × Bool) := do
+  let starts ← recorder.starts.get
+  match starts[0]? with
+  | none => do
+      reportFailure (label ++ ": allocated requestId from onClientStart")
+        "no onClientStart was recorded"
+      pure (0, false)
+  | some start => do
+      let token := start.requestId
+      let mut ok := true
+      ok := (← checkTrue (label ++ ": allocated requestId is nonzero")
+        (token != 0)) && ok
+      let hops ← recorder.hopContexts.get
+      let preps ← recorder.attemptContexts.get
+      let attempts ← recorder.attempts.get
+      let lifecycles ← recorder.lifecycles.get
+      ok := (← checkTrue
+        (label ++ ": every prepareHop carries the allocated requestId and defaulted parent and destinationRole")
+        (hops.all fun context =>
+          context.requestId == token && context.parent == none
+            && context.destinationRole == none)) && ok
+      ok := (← checkTrue
+        (label ++ ": every prepareAttempt carries the allocated requestId and defaulted parent and destinationRole")
+        (preps.all fun context =>
+          context.requestId == token && context.parent == none
+            && context.destinationRole == none)) && ok
+      ok := (← checkTrue
+        (label ++ ": every attempt observation carries the allocated requestId and defaulted parent and destinationRole")
+        (attempts.all fun attempt =>
+          attempt.requestId == token && attempt.parent == none
+            && attempt.destinationRole == none)) && ok
+      ok := (← checkTrue
+        (label ++ ": every client lifecycle carries the allocated requestId and defaulted parent and destinationRole")
+        (lifecycles.all fun lifecycle =>
+          lifecycle.requestId == token && lifecycle.parent == none
+            && lifecycle.destinationRole == none)) && ok
+      pure (token, ok)
+
 def prepSequence (events : Array String) : Array String :=
   events.filter fun event =>
     event == "clientStart" || event.startsWith "hop:" || event.startsWith "attemptPrep:"
@@ -830,6 +871,7 @@ def checkTS2PreparationOrder : IO Bool := do
       expectedTrace (traceSequence (← recorder.order.get))) && result
     pure result
   let checkStart (label : String) (recorder : Recorder) : IO Bool := do
+    let (token, tokenOk) ← checkSessionRequestId label recorder
     let starts ← recorder.starts.get
     match starts[0]? with
     | none => do
@@ -838,12 +880,13 @@ def checkTS2PreparationOrder : IO Bool := do
     | some start => do
         let fieldsOk ← checkEq (label ++ ": client start record")
           ({ method := Method.get, url := startUrl,
-             protocol := (none : Option Http.Protocol.Selected) } :
+             protocol := (none : Option Http.Protocol.Selected),
+             requestId := token, parent := none, destinationRole := none } :
               Http.Telemetry.ClientStart) start
         let order ← recorder.order.get
         let beforeOk ← checkBefore (label ++ ": client start precedes first hop")
           (indexOfEvent "clientStart" order) (indexOfEvent "hop:0" order)
-        pure (fieldsOk && beforeOk)
+        pure (tokenOk && fieldsOk && beforeOk)
 
   -- Session.run
   let runRec ← Recorder.new
@@ -1056,13 +1099,15 @@ def checkTS3RetryRedirectObservations : IO Bool := do
   | .error failure => do
       reportFailure "TS3: run returns the final 200 response" (reprStr failure)
       ok := false
+  let (token, tokenOk) ← checkSessionRequestId "TS3" recorder
+  ok := tokenOk && ok
   let expectedAttempts : Array Http.Telemetry.AttemptObservation := #[
     { hop := 0, attempt := 1, outcome := .failure .transport,
-      bytes := ({} : Http.Telemetry.PayloadBytes) },
+      bytes := ({} : Http.Telemetry.PayloadBytes), requestId := token },
     { hop := 0, attempt := 2, outcome := .response ({ code := 302 } : Status),
-      bytes := ({} : Http.Telemetry.PayloadBytes) },
+      bytes := ({} : Http.Telemetry.PayloadBytes), requestId := token },
     { hop := 1, attempt := 1, outcome := .response ({ code := 200 } : Status),
-      bytes := ({} : Http.Telemetry.PayloadBytes) }]
+      bytes := ({} : Http.Telemetry.PayloadBytes), requestId := token }]
   ok := (← checkEq "TS3: attempt observation sequence"
     expectedAttempts (← recorder.attempts.get)) && ok
   let expectedRetries : Array Http.Telemetry.RetryObservation := #[
@@ -1076,7 +1121,7 @@ def checkTS3RetryRedirectObservations : IO Bool := do
   let expectedLifecycles : Array Http.Telemetry.ClientLifecycle := #[
     { method := .get, url := url, outcome := .response ({ code := 200 } : Status),
       retries := 1, redirects := 1,
-      bytes := ({} : Http.Telemetry.PayloadBytes) }]
+      bytes := ({} : Http.Telemetry.PayloadBytes), requestId := token }]
   ok := (← checkEq "TS3: terminal client lifecycle has retries 1, redirects 1 and response 200"
     expectedLifecycles (← recorder.lifecycles.get)) && ok
   let expectedTrace : Array String :=
@@ -1344,6 +1389,8 @@ def checkTS5ByteAccounting : IO Bool := do
     transport := { send := scriptedSend retryRec retryRequests retryScript } }
   let retryRequest : Request := { method := .get, url, body := requestBody }
   let _ ← Http.Session.Session.run retrySession retryRequest
+  let (retryToken, retryTokenOk) ← checkSessionRequestId "TS5 whole-body retry" retryRec
+  ok := retryTokenOk && ok
   let expectedRetryPayloads : Array Http.Telemetry.PayloadObservation := #[
     { hop := 0, attempt := 1, direction := .request, bytes := 4 },
     { hop := 0, attempt := 2, direction := .request, bytes := 4 },
@@ -1352,15 +1399,15 @@ def checkTS5ByteAccounting : IO Bool := do
     expectedRetryPayloads (← retryRec.payloads.get)) && ok
   let expectedRetryAttempts : Array Http.Telemetry.AttemptObservation := #[
     { hop := 0, attempt := 1, outcome := .failure .transport,
-      bytes := { requestBytes := 4, responseBytes := 0 } },
+      bytes := { requestBytes := 4, responseBytes := 0 }, requestId := retryToken },
     { hop := 0, attempt := 2, outcome := .response ({ code := 200 } : Status),
-      bytes := { requestBytes := 4, responseBytes := 5 } }]
+      bytes := { requestBytes := 4, responseBytes := 5 }, requestId := retryToken }]
   ok := (← checkEq "TS5: whole-body retry attempt observations"
     expectedRetryAttempts (← retryRec.attempts.get)) && ok
   let expectedRetryLifecycles : Array Http.Telemetry.ClientLifecycle := #[
     { method := .get, url := url, outcome := .response ({ code := 200 } : Status),
       retries := 1, redirects := 0,
-      bytes := { requestBytes := 8, responseBytes := 5 } }]
+      bytes := { requestBytes := 8, responseBytes := 5 }, requestId := retryToken }]
   ok := (← checkEq "TS5: whole-body retry lifecycle bytes equal the sum over attempts"
     expectedRetryLifecycles (← retryRec.lifecycles.get)) && ok
   let retryOrder ← retryRec.order.get
@@ -1386,6 +1433,8 @@ def checkTS5ByteAccounting : IO Bool := do
     config := zeroRec.config (zeroRec.observer)
     transport := { send := scriptedSend zeroRec zeroRequests zeroScript } }
   let _ ← Http.Session.Session.run zeroSession retryRequest
+  let (zeroToken, zeroTokenOk) ← checkSessionRequestId "TS5 zero response" zeroRec
+  ok := zeroTokenOk && ok
   ok := (← checkEq "TS5: a zero-length response emits only the request increment"
     (#[
       { hop := 0, attempt := 1, direction := .request, bytes := 4 }] :
@@ -1393,7 +1442,7 @@ def checkTS5ByteAccounting : IO Bool := do
   ok := (← checkEq "TS5: a zero-length response attempt has zero response bytes"
     (#[
       { hop := 0, attempt := 1, outcome := .response ({ code := 200 } : Status),
-        bytes := { requestBytes := 4, responseBytes := 0 } }] :
+        bytes := { requestBytes := 4, responseBytes := 0 }, requestId := zeroToken }] :
       Array Http.Telemetry.AttemptObservation) (← zeroRec.attempts.get)) && ok
   ok := (← checkByteSums "TS5 zero response" zeroRec) && ok
 
@@ -1406,6 +1455,8 @@ def checkTS5ByteAccounting : IO Bool := do
     transport := { send := scriptedSend largeRec largeRequests largeScript } }
   let largeRequest : Request := { method := .get, url }
   let _ ← Http.Session.Session.run largeSession largeRequest
+  let (largeToken, largeTokenOk) ← checkSessionRequestId "TS5 large response" largeRec
+  ok := largeTokenOk && ok
   ok := (← checkEq "TS5: a 33-octet response emits one 33-byte response increment"
     (#[
       { hop := 0, attempt := 1, direction := .response, bytes := 33 }] :
@@ -1413,7 +1464,7 @@ def checkTS5ByteAccounting : IO Bool := do
   ok := (← checkEq "TS5: the 33-octet attempt reports its response bytes"
     (#[
       { hop := 0, attempt := 1, outcome := .response ({ code := 200 } : Status),
-        bytes := { requestBytes := 0, responseBytes := 33 } }] :
+        bytes := { requestBytes := 0, responseBytes := 33 }, requestId := largeToken }] :
       Array Http.Telemetry.AttemptObservation) (← largeRec.attempts.get)) && ok
   ok := (← checkByteSums "TS5 large response" largeRec) && ok
 
@@ -1430,6 +1481,8 @@ def checkTS5ByteAccounting : IO Bool := do
       sendBounded? := some (scriptedSendBounded boundedRec boundedRequests boundedLimits
         boundedScript) } }
   let _ ← Http.Session.Session.runWithBodyLimit boundedSession retryRequest 100
+  let (_, boundedTokenOk) ← checkSessionRequestId "TS5 bounded" boundedRec
+  ok := boundedTokenOk && ok
   ok := (← checkEq "TS5: bounded route emits request then response increments"
     (#[
       { hop := 0, attempt := 1, direction := .request, bytes := 4 },
@@ -1477,6 +1530,8 @@ def checkTS5ByteAccounting : IO Bool := do
         else
           pure { progress := .started, outcome := .ok sourceResponse } } }
   let _ ← Http.Session.Session.runWithBodySource sourceSession sourceRequest
+  let (sourceToken, sourceTokenOk) ← checkSessionRequestId "TS5 source" sourceRec
+  ok := sourceTokenOk && ok
   let expectedSourcePayloads : Array Http.Telemetry.PayloadObservation := #[
     { hop := 0, attempt := 1, direction := .request, bytes := 3 },
     { hop := 0, attempt := 1, direction := .request, bytes := 4 },
@@ -1487,15 +1542,15 @@ def checkTS5ByteAccounting : IO Bool := do
     expectedSourcePayloads (← sourceRec.payloads.get)) && ok
   let expectedSourceAttempts : Array Http.Telemetry.AttemptObservation := #[
     { hop := 0, attempt := 1, outcome := .failure .transport,
-      bytes := { requestBytes := 7, responseBytes := 0 } },
+      bytes := { requestBytes := 7, responseBytes := 0 }, requestId := sourceToken },
     { hop := 0, attempt := 2, outcome := .response ({ code := 200 } : Status),
-      bytes := { requestBytes := 7, responseBytes := 2 } }]
+      bytes := { requestBytes := 7, responseBytes := 2 }, requestId := sourceToken }]
   ok := (← checkEq "TS5: source attempt observations report pulled request bytes"
     expectedSourceAttempts (← sourceRec.attempts.get)) && ok
   let expectedSourceLifecycles : Array Http.Telemetry.ClientLifecycle := #[
     { method := .get, url := sourceUrl, outcome := .response ({ code := 200 } : Status),
       retries := 1, redirects := 0,
-      bytes := { requestBytes := 14, responseBytes := 2 } }]
+      bytes := { requestBytes := 14, responseBytes := 2 }, requestId := sourceToken }]
   ok := (← checkEq "TS5: source lifecycle bytes sum the increments across attempts"
     expectedSourceLifecycles (← sourceRec.lifecycles.get)) && ok
   ok := (← checkByteSums "TS5 source" sourceRec) && ok
@@ -1568,7 +1623,7 @@ def UserMetrics.observer (metrics : UserMetrics) : Http.Telemetry.Observer := {
     metrics.completeOutcomes.modify fun prior => prior.push lifecycle.outcome
     metrics.finalTotals.modify fun prior => prior.push lifecycle.bytes }
 
-def checkClientStart (label : String) (recorder : Recorder)
+def checkClientStart (label : String) (recorder : Recorder) (token : Nat)
     (expectedMethod : Method) (expectedUrl : Url) (expectedQueryRender : String) : IO Bool := do
   let starts ← recorder.starts.get
   match starts[0]? with
@@ -1579,7 +1634,8 @@ def checkClientStart (label : String) (recorder : Recorder)
       let countOk ← checkEq (label ++ ": onClientStart count") 1 starts.size
       let recordOk ← checkEq (label ++ ": client start record")
         ({ method := expectedMethod, url := expectedUrl,
-           protocol := (none : Option Http.Protocol.Selected) } :
+           protocol := (none : Option Http.Protocol.Selected),
+           requestId := token, parent := none, destinationRole := none } :
             Http.Telemetry.ClientStart) start
       let schemeOk ← checkEq (label ++ ": url scheme") expectedUrl.scheme start.url.scheme
       let hostOk ← checkEq (label ++ ": url host") expectedUrl.host start.url.host
@@ -1618,7 +1674,9 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
   | .error failure => do
       reportFailure "TS7: whole-body run returns the response" (reprStr failure)
       ok := false
-  ok := (← checkClientStart "TS7 whole-body" recWhole .post url "?q=1&page=2&x=3") && ok
+  let (wholeToken, wholeTokenOk) ← checkSessionRequestId "TS7 whole-body" recWhole
+  ok := wholeTokenOk && ok
+  ok := (← checkClientStart "TS7 whole-body" recWhole wholeToken .post url "?q=1&page=2&x=3") && ok
   let expectedPayloads : Array Http.Telemetry.PayloadObservation := #[
     { hop := 0, attempt := 1, direction := .request, bytes := 5 },
     { hop := 0, attempt := 1, direction := .response, bytes := 4 }]
@@ -1626,13 +1684,13 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
     expectedPayloads (← recWhole.payloads.get)) && ok
   let expectedAttempts : Array Http.Telemetry.AttemptObservation := #[
     { hop := 0, attempt := 1, outcome := .response ({ code := 200 } : Status),
-      bytes := { requestBytes := 5, responseBytes := 4 } }]
+      bytes := { requestBytes := 5, responseBytes := 4 }, requestId := wholeToken }]
   ok := (← checkEq "TS7: whole-body attempt observation bytes"
     expectedAttempts (← recWhole.attempts.get)) && ok
   let expectedLifecycles : Array Http.Telemetry.ClientLifecycle := #[
     { method := .post, url := url, outcome := .response ({ code := 200 } : Status),
       retries := 0, redirects := 0,
-      bytes := { requestBytes := 5, responseBytes := 4 } }]
+      bytes := { requestBytes := 5, responseBytes := 4 }, requestId := wholeToken }]
   ok := (← checkEq "TS7: whole-body terminal lifecycle bytes"
     expectedLifecycles (← recWhole.lifecycles.get)) && ok
   ok := (← checkByteSums "TS7 whole-body" recWhole) && ok
@@ -1681,7 +1739,10 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
   | .error failure => do
       reportFailure "TS7: source route returns the response" (reprStr failure)
       ok := false
-  ok := (← checkClientStart "TS7 source" sourceRec .post sourceRequestUrl "?source=1") && ok
+  let (sourceToken, sourceTokenOk) ← checkSessionRequestId "TS7 source" sourceRec
+  ok := sourceTokenOk && ok
+  ok := (← checkClientStart "TS7 source" sourceRec sourceToken .post sourceRequestUrl "?source=1")
+    && ok
   let expectedSourcePayloads : Array Http.Telemetry.PayloadObservation := #[
     { hop := 0, attempt := 1, direction := .request, bytes := 2 },
     { hop := 0, attempt := 1, direction := .request, bytes := 3 },
@@ -1691,13 +1752,13 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
   ok := (← checkEq "TS7: source attempt bytes equal the pulled request and response bytes"
     (#[
       { hop := 0, attempt := 1, outcome := .response ({ code := 200 } : Status),
-        bytes := { requestBytes := 5, responseBytes := 1 } }] :
+        bytes := { requestBytes := 5, responseBytes := 1 }, requestId := sourceToken }] :
       Array Http.Telemetry.AttemptObservation) (← sourceRec.attempts.get)) && ok
   ok := (← checkEq "TS7: source lifecycle bytes equal the reported increments"
     (#[
       { method := .post, url := sourceRequestUrl,
         outcome := .response ({ code := 200 } : Status), retries := 0, redirects := 0,
-        bytes := { requestBytes := 5, responseBytes := 1 } }] :
+        bytes := { requestBytes := 5, responseBytes := 1 }, requestId := sourceToken }] :
       Array Http.Telemetry.ClientLifecycle) (← sourceRec.lifecycles.get)) && ok
   ok := (← checkByteSums "TS7 source" sourceRec) && ok
   ok := (← sourceRec.invariants "TS7 source") && ok
@@ -1755,7 +1816,10 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
           reportFailure "TS7: streaming await returns the retained response"
             (reprStr failure)
           ok := false
-  ok := (← checkClientStart "TS7 streaming" streamRec .get streamUrl "?q=1&page=2&x=3") && ok
+  let (streamToken, streamTokenOk) ← checkSessionRequestId "TS7 streaming" streamRec
+  ok := streamTokenOk && ok
+  ok := (← checkClientStart "TS7 streaming" streamRec streamToken .get streamUrl "?q=1&page=2&x=3")
+    && ok
   let expectedStreamPayloads : Array Http.Telemetry.PayloadObservation := #[
     { hop := 0, attempt := 1, direction := .response, bytes := 5 },
     { hop := 0, attempt := 1, direction := .response, bytes := 7 }]
@@ -1764,13 +1828,13 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
   ok := (← checkEq "TS7: streaming attempt bytes sum to the 12 retained response bytes"
     (#[
       { hop := 0, attempt := 1, outcome := .response ({ code := 200 } : Status),
-        bytes := { requestBytes := 0, responseBytes := 12 } }] :
+        bytes := { requestBytes := 0, responseBytes := 12 }, requestId := streamToken }] :
       Array Http.Telemetry.AttemptObservation) (← streamRec.attempts.get)) && ok
   ok := (← checkEq "TS7: streaming lifecycle bytes equal the reported increments"
     (#[
       { method := .get, url := streamUrl,
         outcome := .response ({ code := 200 } : Status), retries := 0, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 12 } }] :
+        bytes := { requestBytes := 0, responseBytes := 12 }, requestId := streamToken }] :
       Array Http.Telemetry.ClientLifecycle) (← streamRec.lifecycles.get)) && ok
   ok := (← checkByteSums "TS7 streaming" streamRec) && ok
   ok := (← streamRec.invariants "TS7 streaming") && ok
@@ -1830,7 +1894,9 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
       | .error failure => do
           reportFailure "TS7: subscription await returns the response" (reprStr failure)
           ok := false
-  ok := (← checkClientStart "TS7 subscription" subRec .get subUrl "") && ok
+  let (subToken, subTokenOk) ← checkSessionRequestId "TS7 subscription" subRec
+  ok := subTokenOk && ok
+  ok := (← checkClientStart "TS7 subscription" subRec subToken .get subUrl "") && ok
   let expectedSubPayloads : Array Http.Telemetry.PayloadObservation := #[
     { hop := 0, attempt := 1, direction := .response, bytes := 4 }]
   ok := (← checkEq "TS7: subscription emits one response increment for the nonzero message"
@@ -1838,7 +1904,7 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
   ok := (← checkEq "TS7: subscription attempt bytes count the message once"
     (#[
       { hop := 0, attempt := 1, outcome := .response ({ code := 200 } : Status),
-        bytes := { requestBytes := 0, responseBytes := 4 } }] :
+        bytes := { requestBytes := 0, responseBytes := 4 }, requestId := subToken }] :
       Array Http.Telemetry.AttemptObservation) (← subRec.attempts.get)) && ok
   ok := (← checkByteSums "TS7 subscription" subRec) && ok
   ok := (← subRec.invariants "TS7 subscription") && ok
@@ -1885,11 +1951,13 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
           reportFailure "TS7: replay await returns the second attempt response"
             (reprStr failure)
           ok := false
+  let (replayToken, replayTokenOk) ← checkSessionRequestId "TS7 replay" replayRec
+  ok := replayTokenOk && ok
   let replayAttempts : Array Http.Telemetry.AttemptObservation := #[
     { hop := 0, attempt := 1, outcome := .failure .transport,
-      bytes := { requestBytes := 0, responseBytes := 0 } },
+      bytes := { requestBytes := 0, responseBytes := 0 }, requestId := replayToken },
     { hop := 0, attempt := 2, outcome := .response ({ code := 200 } : Status),
-      bytes := { requestBytes := 0, responseBytes := 3 } }]
+      bytes := { requestBytes := 0, responseBytes := 3 }, requestId := replayToken }]
   ok := (← checkEq "TS7: replay restarts at attempt 2 with reset byte counters"
     replayAttempts (← replayRec.attempts.get)) && ok
   let replayPayloads : Array Http.Telemetry.PayloadObservation := #[
@@ -1900,7 +1968,7 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
     (#[
       { method := .get, url := replayUrl,
         outcome := .response ({ code := 200 } : Status), retries := 1, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 3 } }] :
+        bytes := { requestBytes := 0, responseBytes := 3 }, requestId := replayToken }] :
       Array Http.Telemetry.ClientLifecycle) (← replayRec.lifecycles.get)) && ok
   ok := (← checkEq "TS7: replay preparation sequence"
     (#["clientStart", "hop:0", "attemptPrep:0:1", "attemptPrep:0:2"] :
@@ -1946,11 +2014,13 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
           reportFailure "TS7: stream redirect await returns the next hop response"
             (reprStr failure)
           ok := false
+  let (redirectToken, redirectTokenOk) ← checkSessionRequestId "TS7 redirect" redirectRec
+  ok := redirectTokenOk && ok
   let redirectAttempts : Array Http.Telemetry.AttemptObservation := #[
     { hop := 0, attempt := 1, outcome := .response ({ code := 302 } : Status),
-      bytes := { requestBytes := 0, responseBytes := 0 } },
+      bytes := { requestBytes := 0, responseBytes := 0 }, requestId := redirectToken },
     { hop := 1, attempt := 1, outcome := .response ({ code := 200 } : Status),
-      bytes := { requestBytes := 0, responseBytes := 2 } }]
+      bytes := { requestBytes := 0, responseBytes := 2 }, requestId := redirectToken }]
   ok := (← checkEq "TS7: followed stream redirect moves to hop 1 with attempt 1"
     redirectAttempts (← redirectRec.attempts.get)) && ok
   let redirectPayloads : Array Http.Telemetry.PayloadObservation := #[
@@ -1961,7 +2031,7 @@ def checkTS7ClientStartAndPayloads : IO Bool := do
     (#[
       { method := .get, url := redirectUrl,
         outcome := .response ({ code := 200 } : Status), retries := 0, redirects := 1,
-        bytes := { requestBytes := 0, responseBytes := 2 } }] :
+        bytes := { requestBytes := 0, responseBytes := 2 }, requestId := redirectToken }] :
       Array Http.Telemetry.ClientLifecycle) (← redirectRec.lifecycles.get)) && ok
   ok := (← checkEq "TS7: followed stream redirect preparation sequence"
     (#["clientStart", "hop:0", "attemptPrep:0:1", "hop:1", "attemptPrep:1:1"] :
@@ -1994,11 +2064,13 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
         reportFailure "TS8: success run returns the response" (reprStr failure)
         pure false
   ok := successOk && ok
+  let (successToken, successTokenOk) ← checkSessionRequestId "TS8 success" successRec
+  ok := successTokenOk && ok
   ok := (← checkEq "TS8: success lifecycle outcome is .response 200"
     (#[
       { method := .get, url := url, outcome := .response ({ code := 200 } : Status),
         retries := 0, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 0 } }] :
+        bytes := { requestBytes := 0, responseBytes := 0 }, requestId := successToken }] :
       Array Http.Telemetry.ClientLifecycle) (← successRec.lifecycles.get)) && ok
   ok := (← successRec.invariants "TS8 success") && ok
 
@@ -2021,16 +2093,18 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
         reportFailure "TS8: transport failure is preserved" "the session returned a response"
         pure false
   ok := failureOk && ok
+  let (failureToken, failureTokenOk) ← checkSessionRequestId "TS8 transport failure" failureRec
+  ok := failureTokenOk && ok
   ok := (← checkEq "TS8: transport failure lifecycle outcome is .failure .transport"
     (#[
       { method := .get, url := url, outcome := .failure .transport,
         retries := 0, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 0 } }] :
+        bytes := { requestBytes := 0, responseBytes := 0 }, requestId := failureToken }] :
       Array Http.Telemetry.ClientLifecycle) (← failureRec.lifecycles.get)) && ok
   ok := (← checkEq "TS8: transport failure attempt outcome is .failure .transport"
     (#[
       { hop := 0, attempt := 1, outcome := .failure .transport,
-        bytes := { requestBytes := 0, responseBytes := 0 } }] :
+        bytes := { requestBytes := 0, responseBytes := 0 }, requestId := failureToken }] :
       Array Http.Telemetry.AttemptObservation) (← failureRec.attempts.get)) && ok
   ok := (← failureRec.invariants "TS8 transport failure") && ok
 
@@ -2066,16 +2140,18 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
           "the session returned a response"
         pure false
   ok := startedOk && ok
+  let (startedToken, startedTokenOk) ← checkSessionRequestId "TS8 bodyStarted" startedRec
+  ok := startedTokenOk && ok
   ok := (← checkEq "TS8: bodyStarted lifecycle outcome is .failure .transport"
     (#[
       { method := .post, url := startedUrl, outcome := .failure .transport,
         retries := 0, redirects := 0,
-        bytes := { requestBytes := 3, responseBytes := 0 } }] :
+        bytes := { requestBytes := 3, responseBytes := 0 }, requestId := startedToken }] :
       Array Http.Telemetry.ClientLifecycle) (← startedRec.lifecycles.get)) && ok
   ok := (← checkEq "TS8: bodyStarted attempt observation carries the pulled bytes"
     (#[
       { hop := 0, attempt := 1, outcome := .failure .transport,
-        bytes := { requestBytes := 3, responseBytes := 0 } }] :
+        bytes := { requestBytes := 3, responseBytes := 0 }, requestId := startedToken }] :
       Array Http.Telemetry.AttemptObservation) (← startedRec.attempts.get)) && ok
   ok := (← checkEq "TS8: bodyStarted is not replayed" 0
     (← startedRec.retries.get).size) && ok
@@ -2243,6 +2319,8 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
           "the session returned a response"
         pure false
   ok := refusedOk && ok
+  let (refusedToken, refusedTokenOk) ← checkSessionRequestId "TS8 bounded refused" refusedRec
+  ok := refusedTokenOk && ok
   ok := (← checkEq "TS8: per-send cannotEnforceBodyBound emits no payload increment"
     (#[] : Array Http.Telemetry.PayloadObservation) (← refusedRec.payloads.get)) && ok
   ok := (← checkEq "TS8: per-send cannotEnforceBodyBound emits no attempt observation"
@@ -2253,7 +2331,7 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
     (#[
       { method := .post, url := refusedRequestUrl, outcome := .failure .refused,
         retries := 0, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 0 } }] :
+        bytes := { requestBytes := 0, responseBytes := 0 }, requestId := refusedToken }] :
       Array Http.Telemetry.ClientLifecycle) (← refusedRec.lifecycles.get)) && ok
   let refusedOrder ← refusedRec.order.get
   ok := (← checkBefore "TS8: refused bounded attempt follows client start"
@@ -2421,11 +2499,14 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
       let awaited ← handle.await
       ok := (← checkTrue "TS8: stream await after cancel returns its result"
         (match awaited with | .ok _ => true | _ => false)) && ok
+  let (cancelledToken, cancelledTokenOk) ←
+    checkSessionRequestId "TS8 cancel at await" cancelledRec
+  ok := cancelledTokenOk && ok
   ok := (← checkEq "TS8: cancel signal at await gives lifecycle .failure .cancelled"
     (#[
       { method := .get, url := url, outcome := .failure .cancelled,
         retries := 0, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 0 } }] :
+        bytes := { requestBytes := 0, responseBytes := 0 }, requestId := cancelledToken }] :
       Array Http.Telemetry.ClientLifecycle) (← cancelledRec.lifecycles.get)) && ok
   ok := (← cancelledRec.invariants "TS8 cancel at await") && ok
 
@@ -2454,11 +2535,14 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
       let awaited ← handle.await
       ok := (← checkTrue "TS8: stream await after deadline returns its result"
         (match awaited with | .error _ => true | .ok _ => false)) && ok
+  let (deadlineToken, deadlineTokenOk) ←
+    checkSessionRequestId "TS8 deadline at await" deadlineRec
+  ok := deadlineTokenOk && ok
   ok := (← checkEq "TS8: deadline signal at await gives lifecycle .failure .deadline"
     (#[
       { method := .get, url := url, outcome := .failure .deadline,
         retries := 0, redirects := 0,
-        bytes := { requestBytes := 0, responseBytes := 0 } }] :
+        bytes := { requestBytes := 0, responseBytes := 0 }, requestId := deadlineToken }] :
       Array Http.Telemetry.ClientLifecycle) (← deadlineRec.lifecycles.get)) && ok
   ok := (← deadlineRec.invariants "TS8 deadline at await") && ok
 
@@ -2518,6 +2602,8 @@ def checkTS8TerminalOutcomesAndInvariants : IO Bool := do
   ok := (← checkBefore "TS8: onRedirect follows the redirect trace event"
     (indexOfEvent "traceRedirect:/order:302:/next:resolved:/next:follow" orderEvents)
     (indexOfEvent "redirect:0:302:followed" orderEvents)) && ok
+  let (_, orderTokenOk) ← checkSessionRequestId "TS8 retry redirect order" orderRec
+  ok := orderTokenOk && ok
   ok := (← orderRec.invariants "TS8 retry redirect order") && ok
   pure ok
 
@@ -2929,17 +3015,20 @@ def checkTS11AdditiveDefaults : IO Bool := do
   | .error failure => do
       reportFailure "TS11/DR3: session run returns the response" (reprStr failure)
       ok := false
+  let (token, tokenOk) ← checkSessionRequestId "TS11/DR3 session" recorder
+  ok := tokenOk && ok
   let starts ← recorder.starts.get
   ok := (← checkEq "TS11/DR3: session records one onClientStart" 1 starts.size) && ok
   match starts[0]? with
   | some start => do
       let expectedStart : Http.Telemetry.ClientStart :=
         { method := .post, url := sessionUrl, protocol := none,
-          requestId := 0, parent := none, destinationRole := none }
+          requestId := token, parent := none, destinationRole := none }
       ok := (← checkEq
-        "TS11/DR3: onClientStart delivers defaults with existing method/url/protocol"
+        "TS11/DR3: onClientStart delivers the allocated requestId with existing method/url/protocol"
         expectedStart start) && ok
-      ok := (← checkEq "TS11/DR3: onClientStart requestId default" 0 start.requestId) && ok
+      ok := (← checkEq "TS11/DR3: onClientStart requestId is the allocated token"
+        token start.requestId) && ok
       ok := (← checkEq "TS11/DR3: onClientStart parent default"
         (none : Option Http.Telemetry.TraceContext) start.parent) && ok
       ok := (← checkEq "TS11/DR3: onClientStart destinationRole default"
@@ -2953,10 +3042,12 @@ def checkTS11AdditiveDefaults : IO Bool := do
   match hopContexts[0]? with
   | some context => do
       let expectedHop : Http.Telemetry.HopContext :=
-        { hop := 0, requestId := 0, parent := none, destinationRole := none }
-      ok := (← checkEq "TS11/DR3: prepareHop receives defaulted fields"
+        { hop := 0, requestId := token, parent := none, destinationRole := none }
+      ok := (← checkEq
+        "TS11/DR3: prepareHop receives the allocated requestId and defaulted context fields"
         expectedHop context) && ok
-      ok := (← checkEq "TS11/DR3: prepareHop requestId default" 0 context.requestId) && ok
+      ok := (← checkEq "TS11/DR3: prepareHop requestId is the allocated token"
+        token context.requestId) && ok
       ok := (← checkEq "TS11/DR3: prepareHop parent default"
         (none : Option Http.Telemetry.TraceContext) context.parent) && ok
       ok := (← checkEq "TS11/DR3: prepareHop destinationRole default"
@@ -2970,11 +3061,12 @@ def checkTS11AdditiveDefaults : IO Bool := do
   match attemptContexts[0]? with
   | some context => do
       let expectedAttemptContext : Http.Telemetry.AttemptContext :=
-        { hop := 0, attempt := 1, requestId := 0, parent := none, destinationRole := none }
-      ok := (← checkEq "TS11/DR3: prepareAttempt receives defaulted fields"
+        { hop := 0, attempt := 1, requestId := token, parent := none, destinationRole := none }
+      ok := (← checkEq
+        "TS11/DR3: prepareAttempt receives the allocated requestId and defaulted context fields"
         expectedAttemptContext context) && ok
-      ok := (← checkEq "TS11/DR3: prepareAttempt requestId default"
-        0 context.requestId) && ok
+      ok := (← checkEq "TS11/DR3: prepareAttempt requestId is the allocated token"
+        token context.requestId) && ok
       ok := (← checkEq "TS11/DR3: prepareAttempt parent default"
         (none : Option Http.Telemetry.TraceContext) context.parent) && ok
       ok := (← checkEq "TS11/DR3: prepareAttempt destinationRole default"
@@ -2990,10 +3082,12 @@ def checkTS11AdditiveDefaults : IO Bool := do
       let expectedAttempt : Http.Telemetry.AttemptObservation :=
         { hop := 0, attempt := 1, outcome := .response status200,
           bytes := { requestBytes := 5, responseBytes := 4 },
-          requestId := 0, parent := none, destinationRole := none }
-      ok := (← checkEq "TS11/DR3: onAttempt delivers defaults with existing fields"
+          requestId := token, parent := none, destinationRole := none }
+      ok := (← checkEq
+        "TS11/DR3: onAttempt delivers the allocated requestId with existing fields"
         expectedAttempt attempt) && ok
-      ok := (← checkEq "TS11/DR3: onAttempt requestId default" 0 attempt.requestId) && ok
+      ok := (← checkEq "TS11/DR3: onAttempt requestId is the allocated token"
+        token attempt.requestId) && ok
       ok := (← checkEq "TS11/DR3: onAttempt parent default"
         (none : Option Http.Telemetry.TraceContext) attempt.parent) && ok
       ok := (← checkEq "TS11/DR3: onAttempt destinationRole default"
@@ -3010,11 +3104,12 @@ def checkTS11AdditiveDefaults : IO Bool := do
         { method := .post, url := sessionUrl, outcome := .response status200,
           retries := 0, redirects := 0,
           bytes := { requestBytes := 5, responseBytes := 4 },
-          durationMs := none, requestId := 0, parent := none, destinationRole := none }
-      ok := (← checkEq "TS11/DR3: onClientComplete delivers defaults with existing fields"
+          durationMs := none, requestId := token, parent := none, destinationRole := none }
+      ok := (← checkEq
+        "TS11/DR3: onClientComplete delivers the allocated requestId with existing fields"
         expectedLifecycle lifecycle) && ok
-      ok := (← checkEq "TS11/DR3: onClientComplete requestId default"
-        0 lifecycle.requestId) && ok
+      ok := (← checkEq "TS11/DR3: onClientComplete requestId is the allocated token"
+        token lifecycle.requestId) && ok
       ok := (← checkEq "TS11/DR3: onClientComplete parent default"
         (none : Option Http.Telemetry.TraceContext) lifecycle.parent) && ok
       ok := (← checkEq "TS11/DR3: onClientComplete destinationRole default"
