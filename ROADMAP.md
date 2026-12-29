@@ -171,7 +171,13 @@ Application-specific spans, metrics and logs stay in application code using the 
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "TELEMETRY-SEAM",
+      "commit": "8e88f366d9c1e47159bdbb44f30753d318bae6d5",
+      "reason": "TS landed on collector after focused gate: build, telemetry, session and import-closure checks green."
+    }
+  ],
   "items": [
     {
       "id": "TS",
