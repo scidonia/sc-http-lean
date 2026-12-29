@@ -505,3 +505,13 @@ lean_exe «http-server-leanin-server-tls-upgrade-contract» where
   root := `ServerTlsUpgradeContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 server telemetry contract: loopback raw h2c peers drive the public group, inline
+and single-pinned routes with check-owned observers, route-template resolvers, stream-local
+factories, handlers and body sources, covering one lifecycle per stream, payload bytes, duration
+presence, parse refusal, peer reset, handler failure, GOAWAY and handler-visible local context.
+It is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-telemetry-contract» where
+  root := `H2TelemetryContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
