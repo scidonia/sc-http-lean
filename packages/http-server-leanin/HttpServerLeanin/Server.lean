@@ -655,6 +655,36 @@ private def checkBodyLimit? (requestLimits : RequestLimits) (received : Nat)
       else none
   | none => none
 
+/-- The decoded request-body octets admitted from one piece under the configured body cap: the
+whole piece when it fits, or the remaining capacity prefix when it crosses the cap. -/
+private def bufferedAdmittedBytes (requestLimits : RequestLimits) (received : Nat)
+    (bytes : ByteArray) : Nat :=
+  match requestLimits.maxBodyBytes with
+  | none => bytes.size
+  | some maxBytes => min bytes.size (maxBytes - received)
+
+/-- The terminal telemetry outcome for a buffered-route head/body/connection error, read from the
+route's existing error texts. Inert routes never call this. -/
+private def serverBufferedFailureOutcome (error : IO.Error) : Http.Telemetry.Outcome :=
+  match error with
+  | .userError message =>
+      if message.contains "exceeds the configured limit" then
+        .failure .bodyTooLarge
+      else if message.contains "malformed request head" ||
+          message.contains "body framing refused" ||
+          message.contains "did not complete at end of input" ||
+          message.contains "peer closed before a complete request head" then
+        .failure .parse
+      else if message.contains "expired" || message.contains "deadline" then
+        .failure .deadline
+      else if message.contains "stopped" || message.contains "cancelled" then
+        .failure .cancelled
+      else if message.contains "response" then
+        .failure .handler
+      else
+        .failure .transport
+  | _ => .failure .transport
+
 /-- The buffered route's completed body read: the body and the bytes after it, or a chunked
 trailer section over the configured field cap, which the route refuses before dispatch. A
 malformed or truncated body stays a loud failure. -/
@@ -674,15 +704,24 @@ private partial def readBodyPiecesIO (conn : LeanIn.Runtime.Conn)
     (requestLimits : RequestLimits) (state : Http.Wire.RequestBody.State)
     (input : ByteArray) (pieces : Array ByteArray) (received : Nat)
     (done : Except IO.Error BufferedBody → IO Unit)
-    (rawFailure : IO.Error → IO Unit) : IO Unit := do
+    (rawFailure : IO.Error → IO Unit)
+    (telemetry? : Option ServerLifecycleState := none) : IO Unit := do
   match Http.Wire.RequestBody.step requestLimits.wire state input with
   | .data bytes next =>
+      match telemetry? with
+      | none => pure ()
+      | some lifecycle =>
+          lifecycle.addRequestBytes (bufferedAdmittedBytes requestLimits received bytes)
       match checkBodyLimit? requestLimits received bytes with
       | some error => done (.error error)
       | none =>
           readBodyPiecesIO conn requestLimits next ByteArray.empty
-            (pieces.push bytes) (received + bytes.size) done rawFailure
+            (pieces.push bytes) (received + bytes.size) done rawFailure telemetry?
   | .completed bytes _trailers rest =>
+      match telemetry? with
+      | none => pure ()
+      | some lifecycle =>
+          lifecycle.addRequestBytes (bufferedAdmittedBytes requestLimits received bytes)
       match checkBodyLimit? requestLimits received bytes with
       | some error => done (.error error)
       | none =>
@@ -695,6 +734,11 @@ private partial def readBodyPiecesIO (conn : LeanIn.Runtime.Conn)
           | .ok none =>
               match Http.Wire.RequestBody.endOfInput next with
               | .completed bytes _trailers rest =>
+                  match telemetry? with
+                  | none => pure ()
+                  | some lifecycle =>
+                      lifecycle.addRequestBytes
+                        (bufferedAdmittedBytes requestLimits received bytes)
                   match checkBodyLimit? requestLimits received bytes with
                   | some error => done (.error error)
                   | none =>
@@ -707,6 +751,7 @@ private partial def readBodyPiecesIO (conn : LeanIn.Runtime.Conn)
                     "the request body decoder did not complete at end of input"))
           | .ok (some bytes) =>
               readBodyPiecesIO conn requestLimits next bytes pieces received done rawFailure
+                telemetry?
         catch error =>
           rawFailure error)
   | .error (.tooManyHeaderFields _) => done (.ok .trailerLimit)
@@ -795,14 +840,19 @@ private structure PreparedResponse where
   rest : ByteArray
   /-- The response chunks written in one raw send. -/
   chunks : Array ByteArray
+  /-- The response status reported for the terminal lifecycle. -/
+  status : Http.Status
+  /-- Response body payload octets carried in the chunks, excluding the head and framing. -/
+  bodyBytes : Nat
 
 /-- What one request exchange resolves to: the connection ended cleanly between requests, or one
 final response is ready to write. -/
 private inductive ExchangeOutcome where
   /-- The peer ended the connection between requests; nothing is written. -/
   | finished
-  /-- One final response is ready; write its chunks and apply the reuse policy. -/
-  | respond (prepared : PreparedResponse)
+  /-- One final response is ready; write its chunks and apply the reuse policy, completing the
+  request's telemetry lifecycle once the send succeeds. -/
+  | respond (prepared : PreparedResponse) (lifecycle? : Option ServerLifecycleState := none)
 
 /-! ## The final-response status policy
 
@@ -933,11 +983,14 @@ private def finishResponseChunks (method : Http.Method) (persist : Bool)
       | .error error =>
           .error (.userError s!"cannot encode the response head: {reprStr error}")
       | .ok head =>
+          let bodySent := body.size > 0 && method != .head && !response.status.isNoBody
           let chunks :=
-            if body.size > 0 && method != .head && !response.status.isNoBody then
+            if bodySent then
               #[head, body]
             else #[head]
-          .ok { persist := persist, rest := ByteArray.empty, chunks := chunks }
+          .ok { persist := persist, rest := ByteArray.empty, chunks := chunks
+                status := response.status
+                bodyBytes := if bodySent then body.size else 0 }
 
 /-- Validate a handler's declared length against the drained body and encode the response. A
 declared `Content-Length` must equal the drained byte count; an absent one is added. -/
@@ -1160,12 +1213,23 @@ private def exchangeCtx (state : ConnectionState) (slot : ExchangeSlot) : LeanIn
     routeAt := fun _ it => route it
     resumeShared := route }
 
-/-- Settle one request slot from a prepared-response result. -/
+/-- Complete one request's telemetry lifecycle from plain IO; inert keeps this a no-op. -/
+private def completeServerLifecycleIO? (telemetry? : Option ServerLifecycleState)
+    (outcome : Http.Telemetry.Outcome) : IO Unit :=
+  match telemetry? with
+  | none => pure ()
+  | some state => state.complete outcome
+
+/-- Settle one request slot from a prepared-response result, completing the request's telemetry
+lifecycle on a preparation failure. -/
 private def exchangeRespond (slot : ExchangeSlot)
-    (result : Except IO.Error PreparedResponse) : IO Unit := do
+    (result : Except IO.Error PreparedResponse)
+    (lifecycle? : Option ServerLifecycleState := none) : IO Unit := do
   match result with
-  | .error error => settleExchange slot (.error error)
-  | .ok prepared => settleExchange slot (.ok (.respond prepared))
+  | .error error =>
+      completeServerLifecycleIO? lifecycle? (serverBufferedFailureOutcome error)
+      settleExchange slot (.error error)
+  | .ok prepared => settleExchange slot (.ok (.respond prepared lifecycle?))
 
 /-- Invoke the caller's buffered handler on the current worker lane and settle the request slot
 from its outcome: a handler failure or response preparation error settles the cell error; a
@@ -1175,22 +1239,38 @@ private def invokeBufferedHandler {Context : Type} (context : Context)
     (handler : BufferedHandler Context) (state : ConnectionState)
     (slot : ExchangeSlot)
     (head : Http.H1.RequestHead) (reader : Http.BodyReader) (rest : ByteArray)
-    (requestScan : RequestHeadScan) : IO Unit := do
+    (requestScan : RequestHeadScan)
+    (lifecycle? : Option ServerLifecycleState := none) : IO Unit := do
   let request : Http.Server.Request := { head := head, body := reader }
-  let computation : LeanIn.Task.EAsync IO.Error Http.Server.Response := handler context request
+  let baseComputation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+    handler context request
+  let computation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+    match lifecycle? with
+    | some state =>
+        match state.local? with
+        | some localCtx => LeanIn.Task.Async.withLocal localCtx baseComputation
+        | none => baseComputation
+    | none => baseComputation
   try
     computation.step (fun outcome _ctx => do
       try
         match outcome with
-        | .error error => settleExchange slot (.error error)
+        | .error error =>
+            completeServerLifecycleIO? lifecycle? (.failure .handler)
+            settleExchange slot (.error error)
         | .ok response =>
             match ← prepareResponseBuffered head.method (some requestScan) response with
-            | .error error => settleExchange slot (.error error)
+            | .error error =>
+                completeServerLifecycleIO? lifecycle? (.failure .handler)
+                settleExchange slot (.error error)
             | .ok prepared =>
-                settleExchange slot (.ok (.respond { prepared with rest := rest }))
+                settleExchange slot
+                  (.ok (.respond { prepared with rest := rest } lifecycle?))
       catch error =>
+        completeServerLifecycleIO? lifecycle? (.failure .handler)
         failExchange slot state error) (exchangeCtx state slot)
   catch error =>
+    completeServerLifecycleIO? lifecycle? (.failure .handler)
     failExchange slot state error
 
 /-- Handle one head read result: end of connection settles `.finished`; a limit, framing
@@ -1201,33 +1281,65 @@ private def handleHeadResult {Context : Type} (conn : LeanIn.Runtime.Conn)
     (context : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (state : ConnectionState)
     (slot : ExchangeSlot)
-    (headResult : Except IO.Error HeadRead) : IO Unit := do
+    (headResult : Except IO.Error HeadRead)
+    (telemetry? : Option ServerTelemetryRuntime := none) : IO Unit := do
   match headResult with
-  | .error error => settleExchange slot (.error error)
+  | .error error =>
+      match telemetry? with
+      | none => settleExchange slot (.error error)
+      | some runtime => do
+          let lifecycle ← runtime.startRequest fun id =>
+            { requestId := id, parseRefusal := true }
+          lifecycle.complete (serverBufferedFailureOutcome error)
+          settleExchange slot (.error error)
   | .ok .endOfConnection => settleExchange slot (.ok .finished)
   | .ok (.malformed error) =>
+      let lifecycle? ←
+        match telemetry? with
+        | none => pure none
+        | some runtime =>
+            some <$> runtime.startRequest fun id =>
+              { requestId := id, parseRefusal := true }
+      completeServerLifecycleIO? lifecycle? (.failure .parse)
       settleExchange slot (.error (.userError s!"malformed request head: {reprStr error}"))
   | .ok .limit =>
+      let lifecycle? ←
+        match telemetry? with
+        | none => pure none
+        | some runtime =>
+            some <$> runtime.startRequest fun id =>
+              { requestId := id, parseRefusal := true }
       let prepared ← prepareResponseBuffered .get none headLimitRefusal
-      exchangeRespond slot prepared
+      exchangeRespond slot prepared lifecycle?
   | .ok (HeadRead.ok head afterHead) =>
+      let lifecycle? ←
+        match telemetry? with
+        | none => pure none
+        | some runtime =>
+            some <$> runtime.startRequest fun id =>
+              { requestId := id
+                parseRefusal := false
+                method := some head.method
+                routeTemplate := runtime.config.routeTemplate head
+                headers := serverStartHeaders head }
       let requestScan := requestHeadScan head
       match requestScan.refusal? with
       | some status =>
           let prepared ← prepareResponseBuffered head.method none
             (refusalResponse head status)
-          exchangeRespond slot prepared
+          exchangeRespond slot prepared lifecycle?
       | none =>
           if requestScan.fixedBodyOverLimit requestLimits then
             let prepared ← prepareResponseBuffered head.method none
               (refusalResponse head { code := 413 })
-            exchangeRespond slot prepared
+            exchangeRespond slot prepared lifecycle?
           else if requestScan.bodyless then
             invokeBufferedHandler context handler state slot head emptyBodyReader afterHead
-              requestScan
+              requestScan lifecycle?
           else
             match requestScan.decoder? with
             | .error error =>
+                completeServerLifecycleIO? lifecycle? (.failure .parse)
                 settleExchange slot
                   (.error (.userError s!"request body framing refused: {reprStr error}"))
             | .ok decoder =>
@@ -1235,18 +1347,27 @@ private def handleHeadResult {Context : Type} (conn : LeanIn.Runtime.Conn)
                   (fun bodyResult => do
                     try
                       match bodyResult with
-                      | .error error => settleExchange slot (.error error)
+                      | .error error =>
+                          completeServerLifecycleIO? lifecycle?
+                            (serverBufferedFailureOutcome error)
+                          settleExchange slot (.error error)
                       | .ok .trailerLimit =>
                           let prepared ← prepareResponseBuffered head.method none
                             (refusalResponse head { code := 431 })
-                          exchangeRespond slot prepared
+                          exchangeRespond slot prepared lifecycle?
                       | .ok (.ok body rest) =>
                           let reader ← readerOverIO body
                           invokeBufferedHandler context handler state slot head reader rest
-                            requestScan
+                            requestScan lifecycle?
                     catch error =>
+                      completeServerLifecycleIO? lifecycle?
+                        (serverBufferedFailureOutcome error)
                       failExchange slot state error)
-                  (fun error => failExchange slot state error)
+                  (fun error => do
+                    completeServerLifecycleIO? lifecycle?
+                      (serverBufferedFailureOutcome error)
+                    failExchange slot state error)
+                  lifecycle?
 
 /-- Start one request exchange into `cell`: create the per-request pending slot, read the head
 from `pending`, and route all typed outcomes through `settleExchange` and raw throws through
@@ -1255,14 +1376,15 @@ private def startExchange {Context : Type} (conn : LeanIn.Runtime.Conn)
     (context : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (state : ConnectionState)
     (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
-    (pending : ByteArray) : IO Unit := do
+    (pending : ByteArray)
+    (telemetry? : Option ServerTelemetryRuntime := none) : IO Unit := do
   let pendingRef ← IO.mkRef true
   let slot : ExchangeSlot := { cell := cell, pending := pendingRef }
   try
     readHeadIO conn requestLimits pending
       (fun headResult => do
         try
-          handleHeadResult conn context handler requestLimits state slot headResult
+          handleHeadResult conn context handler requestLimits state slot headResult telemetry?
         catch error =>
           failExchange slot state error)
       (fun error => failExchange slot state error)
@@ -1279,22 +1401,30 @@ one raw send leaf before a reusable exchange rebinds `pending` and recurses. -/
 private async def handleConnectionBuffered (conn : LeanIn.Runtime.Conn) (Context : Type)
     (context : Context)
     (handler : BufferedHandler Context) (requestLimits : RequestLimits)
-    (state : ConnectionState) (pending : ByteArray) : Unit := do
+    (state : ConnectionState) (pending : ByteArray)
+    (telemetry? : Option ServerTelemetryRuntime) : Unit := do
   let cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome) :=
     await (LeanIn.Runtime.RawCell.new)
-  startExchange conn context handler requestLimits state cell pending
+  startExchange conn context handler requestLimits state cell pending telemetry?
   let outcome : Except IO.Error ExchangeOutcome :=
     await (LeanIn.Runtime.RawCell.await cell)
   match outcome with
   | .error error => throw error
   | .ok .finished => return ()
-  | .ok (.respond preparedValue) =>
+  | .ok (.respond preparedValue lifecycle?) =>
       let prepared : PreparedResponse := preparedValue
       let sent : Except IO.Error Unit :=
         await (LeanIn.Runtime.Io.sendAllRaw conn prepared.chunks)
       match sent with
-      | .error error => throw (mapSendAllError error)
+      | .error error =>
+          completeServerLifecycleIO? lifecycle? (.failure .transport)
+          throw (mapSendAllError error)
       | .ok () =>
+          match lifecycle? with
+          | none => pure ()
+          | some lifecycle => do
+              lifecycle.addResponseBytes prepared.bodyBytes
+              lifecycle.complete (.response prepared.status)
           if prepared.persist then
             let pending := prepared.rest
             recurse
@@ -3906,13 +4036,14 @@ private async def serveSharedConnectionMachine
     (client : LeanIn.Runtime.Conn) (Context : Type) (context : Context)
     (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
-    (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (telemetry? : Option ServerTelemetryRuntime) : Unit := do
   let state : ConnectionState :=
     await (liftIOCell.run () ConnectionState (newConnectionState push))
   try
     let _completed : Unit :=
       await (handleConnectionBuffered.run client Context context handler requestLimits
-        state ByteArray.empty)
+        state ByteArray.empty telemetry?)
     return ()
   catch error =>
     -- The connection already holds its refusal (or got nothing) and `Conn.serveBody`
@@ -3989,9 +4120,11 @@ def serveH1SinglePinnedBuffered {cap : Nat} (context : ServerContext cap)
       fun _ _ => pure ())
     (handler : BufferedHandler (ServerContext cap))
     (requestLimits : RequestLimits := {})
-    (onBodyFailure : IO.Error → IO Unit) :
+    (onBodyFailure : IO.Error → IO Unit)
+    (telemetry? : Option ServerTelemetry := none) :
     IO (Except IO.Error Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   let push := LeanIn.Runtime.sharedPush context.executor
   let body : LeanIn.Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit :=
     fun client completion => do
@@ -4000,7 +4133,7 @@ def serveH1SinglePinnedBuffered {cap : Nat} (context : ServerContext cap)
           let delivered ← IO.mkRef (false : Bool)
           let machine :=
             serveSharedConnectionMachine client (ServerContext cap) context handler requestLimits
-              onBodyFailure push
+              onBodyFailure push runtime?
           let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
             delivered.set true
             match outcome with
@@ -4469,7 +4602,8 @@ private def queuedGroupTargetBodyTask {cap : Nat} {Context : Type}
     (completionPush bodyPush : LeanIn.Task.Item → BaseIO Unit)
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.Async Unit :=
   ⟨fun k ctx => do
     let delivered ← IO.mkRef (false : Bool)
@@ -4512,7 +4646,7 @@ private def queuedGroupTargetBodyTask {cap : Nat} {Context : Type}
                   { ctx with resumeShared := bodyPush, routeAt := fun _ => bodyPush }
                 let machine :=
                   serveSharedConnectionMachine conn Context handlerContext handler requestLimits
-                    onBodyFailure bodyPush
+                    onBodyFailure bodyPush telemetry?
                 let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit :=
                   settle outcome ctx'
                 try
@@ -4530,7 +4664,8 @@ private def queuedGroupLaunch {cap : Nat} {Context : Type}
     (conn : LeanIn.Runtime.Conn)
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.EAsync IO.Error
       (Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit))) := do
   let n ← monadLift (state.nextOrdinal)
@@ -4569,7 +4704,7 @@ private def queuedGroupLaunch {cap : Nat} {Context : Type}
       let bodyPush := queuedGroupHomePush state targetWorker
       let task :=
         queuedGroupTargetBodyTask state targetWorker moved acceptedLoop cell completionPush bodyPush
-          handlerContext handler requestLimits onBodyFailure onAccepted?
+          handlerContext handler requestLimits onBodyFailure onAccepted? telemetry?
       let spawned : Except IO.Error (LeanIn.Task.Task Unit) ←
         monadLift (show IO (Except IO.Error (LeanIn.Task.Task Unit)) from
           try
@@ -4597,7 +4732,8 @@ private partial def queuedGroupAcceptLoop {cap : Nat} {Context : Type}
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
-    (handles : List (LeanIn.Task.Task (Except IO.Error Unit))) :
+    (handles : List (LeanIn.Task.Task (Except IO.Error Unit)))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.EAsync IO.Error (List (LeanIn.Task.Task (Except IO.Error Unit))) := do
   let exhausted ← monadLift (state.isExhausted)
   if exhausted then
@@ -4634,7 +4770,7 @@ private partial def queuedGroupAcceptLoop {cap : Nat} {Context : Type}
             pure handles
         | .admitted exhaustedNow =>
             let launched ← queuedGroupLaunch state worker conn handlerContext handler
-              requestLimits onBodyFailure onAccepted?
+              requestLimits onBodyFailure onAccepted? telemetry?
             match launched with
             | .error _ => pure handles
             | .ok handle =>
@@ -4644,7 +4780,7 @@ private partial def queuedGroupAcceptLoop {cap : Nat} {Context : Type}
                   pure handles'
                 else
                   queuedGroupAcceptLoop state worker listener handlerContext handler
-                    requestLimits onBodyFailure onAccepted? handles'
+                    requestLimits onBodyFailure onAccepted? handles' telemetry?
 
 /-- One acceptor root on its carrier home lane: acquire the group listener, announce once on worker `0`,
 serve, close the listener, drain admitted bodies and complete this worker's acceptor once. No owner-poll
@@ -4656,7 +4792,8 @@ private def queuedGroupAcceptorProgram {cap : Nat} {Context : Type}
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let acquired ← monadLift (queuedGroupAcquire state worker state.p address forceHandoff)
   match acquired with
@@ -4687,7 +4824,7 @@ private def queuedGroupAcceptorProgram {cap : Nat} {Context : Type}
           pure ()
       | none =>
           let handles ← queuedGroupAcceptLoop state worker listener
-            handlerContext handler requestLimits onBodyFailure onAccepted? []
+            handlerContext handler requestLimits onBodyFailure onAccepted? [] telemetry?
           monadLift (queuedGroupCloseListener state worker listener)
           let bodyError? ← queuedGroupDrainHandles handles
           match bodyError? with
@@ -4728,13 +4865,15 @@ def serveH1CarrierGroupQueuedBuffered {cap : Nat} {Context : Type}
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (telemetry? : Option ServerTelemetry := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   if p == 0 then
     throw (.userError LeanIn.Runtime.serveGroupZeroCarriersMessage)
   if p > executor.workerCount then
     throw (.userError (LeanIn.Runtime.serveGroupCarriersExceedWorkersMessage p executor.workerCount))
   let hooks ← LeanIn.Runtime.Hooks.new
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   let stateRef ← IO.mkRef (none : Option (QueuedGroupState cap))
   let earlyExits ← Std.Mutex.new ([] : List Nat)
   let carriers ← LeanIn.Runtime.startCarriersFromOnExit executor 0 p (fun worker => do
@@ -4755,7 +4894,7 @@ def serveH1CarrierGroupQueuedBuffered {cap : Nat} {Context : Type}
       let program : LeanIn.Task.Async Unit :=
         ⟨fun k ctx =>
           (queuedGroupAcceptorProgram state worker address forceHandoff announce handlerContext
-            handler requestLimits onBodyFailure onAccepted?).step
+            handler requestLimits onBodyFailure onAccepted? runtime?).step
             (fun _ ctx' => k () ctx') ctx⟩
       let spawned : Except IO.Error Unit ←
         try
@@ -5129,7 +5268,8 @@ private def singleQueuedTargetBodyTask {cap : Nat} {Context : Type}
     (completionPush bodyPush : LeanIn.Task.Item → BaseIO Unit)
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.Async Unit :=
   ⟨fun k ctx => do
     let delivered ← IO.mkRef (false : Bool)
@@ -5173,7 +5313,7 @@ private def singleQueuedTargetBodyTask {cap : Nat} {Context : Type}
                   { ctx with resumeShared := bodyPush, routeAt := fun _ => bodyPush }
                 let machine :=
                   serveSharedConnectionMachine conn Context handlerContext handler requestLimits
-                    onBodyFailure bodyPush
+                    onBodyFailure bodyPush telemetry?
                 let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit :=
                   settle outcome ctx'
                 try
@@ -5192,7 +5332,8 @@ private def singleQueuedLaunch {cap : Nat} {Context : Type}
     (conn : LeanIn.Runtime.Conn)
     (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.EAsync IO.Error
       (Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit))) := do
   let ordinal ← monadLift (state.nextOrdinal)
@@ -5222,7 +5363,7 @@ private def singleQueuedLaunch {cap : Nat} {Context : Type}
       let bodyPush := singleQueuedHomePush state.executor targetWorker
       let task :=
         singleQueuedTargetBodyTask state targetWorker moved acceptedLoop cell state.acceptPush
-          bodyPush handlerContext handler requestLimits onBodyFailure onAccepted?
+          bodyPush handlerContext handler requestLimits onBodyFailure onAccepted? telemetry?
       let spawned : Except IO.Error (LeanIn.Task.Task Unit) ←
         monadLift (show IO (Except IO.Error (LeanIn.Task.Task Unit)) from
           try
@@ -5280,7 +5421,8 @@ private partial def serveSingleQueuedAcceptLoop {cap : Nat} {Context : Type}
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
     (count? : Option Nat) (served : Nat)
-    (handles : List (LeanIn.Task.Task (Except IO.Error Unit))) :
+    (handles : List (LeanIn.Task.Task (Except IO.Error Unit)))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.EAsync IO.Error (List (LeanIn.Task.Task (Except IO.Error Unit))) := do
   let reached : Bool :=
     match count? with
@@ -5304,12 +5446,12 @@ private partial def serveSingleQueuedAcceptLoop {cap : Nat} {Context : Type}
           pure handles
     | .ok client =>
         let launched ← singleQueuedLaunch state client handlerContext handler requestLimits
-          onBodyFailure onAccepted?
+          onBodyFailure onAccepted? telemetry?
         match launched with
         | .error _ => pure handles
         | .ok handle =>
             serveSingleQueuedAcceptLoop hooks state handlerContext handler requestLimits
-              onBodyFailure onAccepted? count? (served + 1) (handle :: handles)
+              onBodyFailure onAccepted? count? (served + 1) (handle :: handles) telemetry?
 
 /-- The route's serving program on the acceptor executor: accept, close the listener once,
 drain every admitted body, retire the acceptor owner-poll session, and select the result with the
@@ -5322,10 +5464,11 @@ private def serveSingleQueuedProgram {cap : Nat} {Context : Type}
     (closeAttempt : IO.Ref Bool) (handlerContext : Context)
     (handler : BufferedHandler Context) (requestLimits : RequestLimits)
     (count? : Option Nat) (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit)) :
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let handles ← serveSingleQueuedAcceptLoop hooks state handlerContext handler
-    requestLimits onBodyFailure onAccepted? count? 0 []
+    requestLimits onBodyFailure onAccepted? count? 0 [] telemetry?
   let closeFailure? : Option IO.Error ←
     monadLift (show IO (Option IO.Error) from
       try
@@ -5445,7 +5588,8 @@ def serveH1SingleQueuedBuffered {cap : Nat} {Context : Type}
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
-    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (telemetry? : Option ServerTelemetry := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   if n == 0 then
     throw (IO.userError singleQueuedZeroWorkersMessage)
@@ -5462,6 +5606,7 @@ def serveH1SingleQueuedBuffered {cap : Nat} {Context : Type}
   | none =>
       throw (IO.userError singleQueuedLoopUnownedMessage)
   let hooks ← LeanIn.Runtime.Hooks.new
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   let acceptorExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let listener ←
     try
@@ -5508,7 +5653,7 @@ def serveH1SingleQueuedBuffered {cap : Nat} {Context : Type}
       let state ← SingleQueuedServingState.new executor listener carriers n acceptorPush
       let pollRetired ← IO.mkRef (false : Bool)
       let program := serveSingleQueuedProgram hooks state acceptorExecutor session pollRetired
-        closeAttempt handlerContext handler requestLimits count? onBodyFailure onAccepted?
+        closeAttempt handlerContext handler requestLimits count? onBodyFailure onAccepted? runtime?
       let servingResult : Except IO.Error (Except IO.Error Unit) ←
         try
           let outcome ← LeanIn.Runtime.runOn loop acceptorExecutor program
@@ -5925,25 +6070,42 @@ private partial def bufferBodyPinned
     (state : Http.Wire.RequestBody.State)
     (input : ByteArray)
     (pieces : Array ByteArray)
-    (received : Nat) : LeanIn.Runtime.Pinned BufferedBody := do
+    (received : Nat)
+    (telemetry? : Option ServerLifecycleState := none) :
+    LeanIn.Runtime.Pinned BufferedBody := do
   match Http.Wire.RequestBody.step requestLimits.wire state input with
   | .data bytes next =>
+      match telemetry? with
+      | none => pure ()
+      | some lifecycle =>
+          pinnedLiftIO pc (lifecycle.addRequestBytes
+            (bufferedAdmittedBytes requestLimits received bytes))
       match checkBodyLimit? requestLimits received bytes with
       | some error => throw error
       | none =>
           bufferBodyPinned pc clock controls requestLimits next ByteArray.empty
-            (pieces.push bytes) (received + bytes.size)
+            (pieces.push bytes) (received + bytes.size) telemetry?
   | .completed bytes _trailers rest =>
+      match telemetry? with
+      | none => pure ()
+      | some lifecycle =>
+          pinnedLiftIO pc (lifecycle.addRequestBytes
+            (bufferedAdmittedBytes requestLimits received bytes))
       match checkBodyLimit? requestLimits received bytes with
       | some error => throw error
       | none => pure (.ok (Http.Wire.concatBytes (pieces.push bytes)) rest)
   | .needMore next =>
       match ← recvControlledPinned pc clock controls with
       | .ok (some (some bytes)) =>
-          bufferBodyPinned pc clock controls requestLimits next bytes pieces received
+          bufferBodyPinned pc clock controls requestLimits next bytes pieces received telemetry?
       | .ok (some none) =>
           match Http.Wire.RequestBody.endOfInput next with
           | .completed bytes _trailers rest =>
+              match telemetry? with
+              | none => pure ()
+              | some lifecycle =>
+                  pinnedLiftIO pc (lifecycle.addRequestBytes
+                    (bufferedAdmittedBytes requestLimits received bytes))
               match checkBodyLimit? requestLimits received bytes with
               | some error => throw error
               | none =>
@@ -6011,7 +6173,8 @@ private def startBufferedHandlerPinned {Context : Type}
     (context : Context) (handler : BufferedHandler Context)
     (request : Http.Server.Request)
     (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
-    (gen : Nat) (ownerTid : UInt64) :
+    (gen : Nat) (ownerTid : UInt64)
+    (local? : Option LeanIn.Task.Local := none) :
     IO (Except IO.Error Unit) := do
   let boundState : BufferedConnectionState ← liftM stateCell.get
   let handlerPc : LeanIn.Runtime.PinnedConn := boundState.ownerPc?.getD pc
@@ -6077,8 +6240,12 @@ private def startBufferedHandlerPinned {Context : Type}
   let ownerWorker := (LeanIn.Task.Ctx.worker? ctx).getD 0
   let state : BufferedConnectionState ← liftM stateCell.get
   liftM (stateCell.set { state with ownerWorker := ownerWorker })
-  let computation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+  let baseComputation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
     handler context request
+  let computation : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+    match local? with
+    | some localCtx => LeanIn.Task.Async.withLocal localCtx baseComputation
+    | none => baseComputation
   try
     computation.step
       (fun outcome _ctx' => do
@@ -6145,7 +6312,8 @@ private def invokeBufferedHandlerPinned
     (handler : BufferedHandler Context)
     (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
     (ownerTid : UInt64)
-    (request : Http.Server.Request) :
+    (request : Http.Server.Request)
+    (local? : Option LeanIn.Task.Local := none) :
     LeanIn.Runtime.Pinned (Except IO.Error Http.Server.Response) := do
   let gen ← pinnedLiftIO pc do
     let state : BufferedConnectionState ← liftM stateCell.get
@@ -6155,7 +6323,7 @@ private def invokeBufferedHandlerPinned
     pure gen
   let started : Except IO.Error Unit ←
     pinnedLiftIO pc
-      (startBufferedHandlerPinned pc context handler request stateCell gen ownerTid)
+      (startBufferedHandlerPinned pc context handler request stateCell gen ownerTid local?)
   let (pending, outcomeOpt, fatalAfterStart?) ← pinnedLiftIO pc do
     drainBufferedDeferred stateCell
     let state : BufferedConnectionState ← liftM stateCell.get
@@ -6194,21 +6362,55 @@ private def respondBufferedPinned
     (pc : LeanIn.Runtime.PinnedConn)
     (method : Http.Method)
     (reuseRequest? : Option RequestHeadScan)
-    (response : Http.Server.Response) :
+    (response : Http.Server.Response)
+    (telemetry? : Option ServerLifecycleState := none) :
     LeanIn.Runtime.Pinned Bool := do
   let preparedResult : Except IO.Error PreparedResponse :=
     ← pinnedLiftIO pc (prepareResponseBuffered method reuseRequest? response)
   match preparedResult with
   | .error error => throw error
   | .ok prepared =>
-      match prepared.chunks.size with
-      | 0 => pure prepared.persist
-      | 1 =>
-          pinnedSend pc prepared.chunks[0]!
-          pure prepared.persist
-      | _ =>
-          pinnedSendAll pc prepared.chunks
-          pure prepared.persist
+      (match prepared.chunks.size with
+      | 0 => pure ()
+      | 1 => pinnedSend pc prepared.chunks[0]!
+      | _ => pinnedSendAll pc prepared.chunks)
+      match telemetry? with
+      | none => pure ()
+      | some state =>
+          if prepared.bodyBytes != 0 then
+            pinnedLiftIO pc (state.addResponseBytes prepared.bodyBytes)
+      pure prepared.persist
+
+/-- Start one request lifecycle on the pinned buffered route's owner lane; inert allocates nothing
+and reads no clock. -/
+private def startServerLifecyclePinned (pc : LeanIn.Runtime.PinnedConn)
+    (runtime? : Option ServerTelemetryRuntime)
+    (makeStart : Nat → ServerStart) :
+    LeanIn.Runtime.Pinned (Option ServerLifecycleState) :=
+  match runtime? with
+  | none => pure none
+  | some runtime => some <$> pinnedLiftIO pc (runtime.startRequest makeStart)
+
+/-- Prepare, write and complete one buffered response on the pinned route: the terminal outcome is
+the response status after the send succeeds, a preparation failure is `.failure .handler`, and a
+send failure is `.failure .transport`. -/
+private def respondBufferedAndCompletePinned
+    (pc : LeanIn.Runtime.PinnedConn)
+    (telemetry? : Option ServerLifecycleState)
+    (method : Http.Method)
+    (reuseRequest? : Option RequestHeadScan)
+    (response : Http.Server.Response) :
+    LeanIn.Runtime.Pinned Bool := do
+  match telemetry? with
+  | none => respondBufferedPinned pc method reuseRequest? response none
+  | some state =>
+      try
+        let persist ← respondBufferedPinned pc method reuseRequest? response (some state)
+        pinnedLiftIO pc (state.complete (.response response.status))
+        pure persist
+      catch error =>
+        pinnedLiftIO pc (state.complete (serverBufferedFailureOutcome error))
+        throw error
 
 /-- Serve one accepted connection on the pinned buffered route directly on the connection's owner
 lane: read one request head, apply the buffered refusal policy, buffer a body-bearing request's
@@ -6228,91 +6430,159 @@ private partial def handleConnectionBufferedPinned
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (stateCell : LeanIn.Runtime.OwnerLaneCell BufferedConnectionState)
     (ownerTid : UInt64)
-    (pending : ByteArray) : LeanIn.Runtime.Pinned Unit := do
-  let headResult : HeadRead ←
-    readHeadPinned (ConnectionIo.raw pc) clock controls requestLimits pending
-  match headResult with
-  | .endOfConnection => pure ()
-  | .malformed error => throw (.userError s!"malformed request head: {reprStr error}")
-  | .limit =>
-      let _persist ← respondBufferedPinned pc .get none headLimitRefusal
-      pure ()
-  | .ok head afterHead =>
-      let headValue : Http.H1.RequestHead := head
-      let afterHeadBytes : ByteArray := afterHead
-      let requestScan : RequestHeadScan := requestHeadScan headValue
-      match requestScan.refusal? with
-      | some status =>
-          let refusalStatus : Http.Status := status
-          let _persist ←
-            respondBufferedPinned pc headValue.method none
-              (refusalResponse headValue refusalStatus)
-          pure ()
-      | .none =>
-          match requestScan.fixedBodyOverLimit requestLimits with
-          | true =>
-              let _persist ←
-                respondBufferedPinned pc headValue.method none
-                  (refusalResponse headValue { code := 413 })
-              pure ()
-          | false =>
-              match requestScan.bodyless with
-              | true =>
-                  let reader : Http.BodyReader := emptyBodyReader
-                  let request : Http.Server.Request := bufferedRequest headValue reader
-                  let handled ←
-                    invokeBufferedHandlerPinned pc Context context handler stateCell ownerTid
-                      request
-                  match handled with
-                  | .error error => throw error
-                  | .ok response =>
-                      let responseValue : Http.Server.Response := response
-                      let persist ←
-                        respondBufferedPinned pc headValue.method (some requestScan)
-                          responseValue
-                      if persist then
-                        handleConnectionBufferedPinned pc Context context handler
-                          requestLimits clock controls stateCell ownerTid afterHeadBytes
-                      else
-                        pure ()
-              | false =>
-                  match requestScan.decoder? with
-                  | .error error =>
-                      throw (.userError
-                        s!"request body framing refused: {reprStr error}")
-                  | .ok decoder =>
-                      let decoderState : Http.Wire.RequestBody.State := decoder
-                      let bodyResult : BufferedBody ←
-                        bufferBodyPinned pc clock controls requestLimits
-                          decoderState afterHeadBytes #[] 0
-                      match bodyResult with
-                      | .trailerLimit =>
-                          let _persist ←
-                            respondBufferedPinned pc headValue.method none
-                              (refusalResponse headValue { code := 431 })
+    (pending : ByteArray)
+    (telemetry? : Option ServerTelemetryRuntime := none) : LeanIn.Runtime.Pinned Unit := do
+  let headRead : Except IO.Error HeadRead ←
+    match telemetry? with
+    | none => pure (.ok (← readHeadPinned (ConnectionIo.raw pc) clock controls
+        requestLimits pending))
+    | some runtime =>
+        try
+          pure (.ok (← readHeadPinned (ConnectionIo.raw pc) clock controls
+            requestLimits pending))
+        catch error => do
+          let lifecycle ← pinnedLiftIO pc (runtime.startRequest fun id =>
+            { requestId := id, parseRefusal := true })
+          pinnedLiftIO pc (lifecycle.complete (serverBufferedFailureOutcome error))
+          pure (.error error)
+  match headRead with
+  | .error error => throw error
+  | .ok headResult =>
+    match headResult with
+    | .endOfConnection => pure ()
+    | .malformed error =>
+        let lifecycle? ←
+          match telemetry? with
+          | none => pure none
+          | some runtime =>
+              startServerLifecyclePinned pc (some runtime) fun id =>
+                { requestId := id, parseRefusal := true }
+        completeServerLifecycle? lifecycle? (.failure .parse)
+        throw (.userError s!"malformed request head: {reprStr error}")
+    | .limit =>
+        let lifecycle? ←
+          match telemetry? with
+          | none => pure none
+          | some runtime =>
+              startServerLifecyclePinned pc (some runtime) fun id =>
+                { requestId := id, parseRefusal := true }
+        let _persist ← respondBufferedAndCompletePinned pc lifecycle? .get none
+          headLimitRefusal
+        pure ()
+    | .ok head afterHead =>
+        let headValue : Http.H1.RequestHead := head
+        let afterHeadBytes : ByteArray := afterHead
+        let lifecycle? ←
+          match telemetry? with
+          | none => pure none
+          | some runtime =>
+              startServerLifecyclePinned pc (some runtime) fun id =>
+                { requestId := id
+                  parseRefusal := false
+                  method := some headValue.method
+                  routeTemplate := runtime.config.routeTemplate headValue
+                  headers := serverStartHeaders headValue }
+        let requestScan : RequestHeadScan := requestHeadScan headValue
+        match requestScan.refusal? with
+        | some status =>
+            let refusalStatus : Http.Status := status
+            let _persist ←
+              respondBufferedAndCompletePinned pc lifecycle? headValue.method none
+                (refusalResponse headValue refusalStatus)
+            pure ()
+        | .none =>
+            match requestScan.fixedBodyOverLimit requestLimits with
+            | true =>
+                let _persist ←
+                  respondBufferedAndCompletePinned pc lifecycle? headValue.method none
+                    (refusalResponse headValue { code := 413 })
+                pure ()
+            | false =>
+                match requestScan.bodyless with
+                | true =>
+                    let reader : Http.BodyReader := emptyBodyReader
+                    let request : Http.Server.Request := bufferedRequest headValue reader
+                    let local? :=
+                      match lifecycle? with
+                      | none => none
+                      | some state => state.local?
+                    let handled ←
+                      try
+                        invokeBufferedHandlerPinned pc Context context handler stateCell
+                          ownerTid request local?
+                      catch error => do
+                        completeServerLifecycle? lifecycle? (.failure .handler)
+                        throw error
+                    match handled with
+                    | .error error =>
+                        completeServerLifecycle? lifecycle? (.failure .handler)
+                        throw error
+                    | .ok response =>
+                        let responseValue : Http.Server.Response := response
+                        let persist ←
+                          respondBufferedAndCompletePinned pc lifecycle? headValue.method
+                            (some requestScan) responseValue
+                        if persist then
+                          handleConnectionBufferedPinned pc Context context handler
+                            requestLimits clock controls stateCell ownerTid afterHeadBytes
+                            telemetry?
+                        else
                           pure ()
-                      | .ok body rest =>
-                          let bodyBytes : ByteArray := body
-                          let restBytes : ByteArray := rest
-                          let reader : Http.BodyReader ←
-                            pinnedLiftIO pc (readerOverIO bodyBytes)
-                          let request : Http.Server.Request :=
-                            bufferedRequest headValue reader
-                          let handled ←
-                            invokeBufferedHandlerPinned pc Context context handler stateCell
-                              ownerTid request
-                          match handled with
-                          | .error error => throw error
-                          | .ok response =>
-                              let responseValue : Http.Server.Response := response
-                              let persist ←
-                                respondBufferedPinned pc headValue.method (some requestScan)
-                                  responseValue
-                              if persist then
-                                handleConnectionBufferedPinned pc Context context handler
-                                  requestLimits clock controls stateCell ownerTid restBytes
-                              else
-                                pure ()
+                | false =>
+                    match requestScan.decoder? with
+                    | .error error =>
+                        completeServerLifecycle? lifecycle? (.failure .parse)
+                        throw (.userError
+                          s!"request body framing refused: {reprStr error}")
+                    | .ok decoder =>
+                        let decoderState : Http.Wire.RequestBody.State := decoder
+                        let bodyResult : BufferedBody ←
+                          try
+                            bufferBodyPinned pc clock controls requestLimits
+                              decoderState afterHeadBytes #[] 0 lifecycle?
+                          catch error => do
+                            completeServerLifecycle? lifecycle?
+                              (serverBufferedFailureOutcome error)
+                            throw error
+                        match bodyResult with
+                        | .trailerLimit =>
+                            let _persist ←
+                              respondBufferedAndCompletePinned pc lifecycle? headValue.method
+                                none (refusalResponse headValue { code := 431 })
+                            pure ()
+                        | .ok body rest =>
+                            let bodyBytes : ByteArray := body
+                            let restBytes : ByteArray := rest
+                            let reader : Http.BodyReader ←
+                              pinnedLiftIO pc (readerOverIO bodyBytes)
+                            let request : Http.Server.Request :=
+                              bufferedRequest headValue reader
+                            let local? :=
+                              match lifecycle? with
+                              | none => none
+                              | some state => state.local?
+                            let handled ←
+                              try
+                                invokeBufferedHandlerPinned pc Context context handler stateCell
+                                  ownerTid request local?
+                              catch error => do
+                                completeServerLifecycle? lifecycle? (.failure .handler)
+                                throw error
+                            match handled with
+                            | .error error =>
+                                completeServerLifecycle? lifecycle? (.failure .handler)
+                                throw error
+                            | .ok response =>
+                                let responseValue : Http.Server.Response := response
+                                let persist ←
+                                  respondBufferedAndCompletePinned pc lifecycle? headValue.method
+                                    (some requestScan) responseValue
+                                if persist then
+                                  handleConnectionBufferedPinned pc Context context handler
+                                    requestLimits clock controls stateCell ownerTid restBytes
+                                    telemetry?
+                                else
+                                  pure ()
 
 /-- Serve one accepted connection on the pinned buffered route directly on its owner lane:
 observe the accepting loop once when asked, run the direct buffered connection loop, and contain
@@ -6328,6 +6598,7 @@ private def servePinnedBufferedConnection {Context : Type}
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
+    (telemetry? : Option ServerTelemetryRuntime := none)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
   match onAccepted? with
   | none => pure ()
@@ -6343,7 +6614,7 @@ private def servePinnedBufferedConnection {Context : Type}
   let outcome : Except IO.Error Unit ←
     try
       let _ ← handleConnectionBufferedPinned pc Context context handler requestLimits
-        clock controls stateCell ownerTid ByteArray.empty
+        clock controls stateCell ownerTid ByteArray.empty telemetry?
       pure (.ok ())
     catch error => pure (.error error)
   let fatalError? ← pinnedLiftIO pc do
@@ -6417,14 +6688,16 @@ def serveH1CarrierGroupPinnedBuffered {cap : Nat} {Context : Type}
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none)
-    (readControls : ReadControls := {}) :
+    (readControls : ReadControls := {})
+    (telemetry? : Option ServerTelemetry := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
   let (clock, controls) := resolveReadControls hooks readControls
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     fun pc =>
       servePinnedBufferedConnection handlerContext handler requestLimits clock controls
-        onBodyFailure onAccepted? pc
+        onBodyFailure onAccepted? runtime? pc
   LeanIn.Runtime.serveGroupCarriers executor hooks p address count? forceHandoff announce body
 
 /-- Deprecated alias of `serveH1CarrierGroupPinnedBuffered`. -/

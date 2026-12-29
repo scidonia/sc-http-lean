@@ -45,15 +45,19 @@
 -/
 import Http.H1
 import Http.Server
+import Http.Session.Pool
 import Http.Telemetry
 import Http.Wire
 import HttpServerLeanin
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import Std.Sync.Mutex
+import TransportLeanin.Config
+import TransportLeanin.Pool
 
 open Http
 open Http.Server
@@ -1557,6 +1561,904 @@ def runInert : IO Bool := do
       ok := false
   pure ok
 
+/-! ## Slice 2 — buffered route telemetry scenarios -/
+
+inductive BufferedRouteKind where
+  | single
+  | group
+  | queued
+
+def exchangeOutcome (port : Nat) (request : ByteArray) :
+    LeanIn.Task.EAsync IO.Error ReadOutcome :=
+  withClient port fun client => do
+    LeanIn.Net.Tcp.send client request
+    readOneResponse client
+
+partial def drainBufferedBodyAsync (reader : Http.BodyReader)
+    (acc : ByteArray := ByteArray.empty) : LeanIn.Task.EAsync IO.Error ByteArray := do
+  let read : Http.BodyRead ← monadLift reader.next
+  match read with
+  | .piece piece => drainBufferedBodyAsync reader (acc ++ piece)
+  | .end => pure acc
+  | .error detail => throw (.userError detail)
+
+def withSingleBufferedRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (mode : TelemetryMode := .omitted) : IO (GroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let sharedHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
+      fun _ request => handler () request
+    let clientTask ← IO.asTask (do
+        match ← Announce.wait announce with
+        | .error error => throw error
+        | .ok address => do
+            let port := portOfAddress address
+            LeanIn.Runtime.withCarrierLoop fun clientLoop => do
+              let result : Except IO.Error α ← try
+                  LeanIn.Runtime.runOn clientLoop clientExecutor (client port)
+                catch error => pure (.error error)
+              match result with
+              | .ok value => do
+                  clientExecutor.stop
+                  pure value
+              | .error error => do
+                  let retire : LeanIn.Task.EAsync IO.Error Unit := do
+                    for _ in List.range connections do
+                      let attempt : LeanIn.Task.EAsync IO.Error Unit := do
+                        let probe ← liftNet
+                          (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+                        LeanIn.Net.Tcp.close probe
+                      let _ : Except IO.Error Unit ← try
+                          attempt
+                          pure (.ok ())
+                        catch _ => pure (.error (.userError "retire probe failed"))
+                      pure ()
+                  try
+                    let _ ← LeanIn.Runtime.runOn clientLoop clientExecutor retire
+                    pure ()
+                  catch _ => pure ()
+                  clientExecutor.stop
+                  throw error)
+      _root_.Task.Priority.dedicated
+    let served : Except IO.Error Unit ← try
+        match mode with
+        | .omitted =>
+            HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0)
+              (some connections) (fun address _ => Announce.publish announce address)
+              sharedHandler requestLimits (fun _ : IO.Error => pure ())
+        | .explicit telemetry? =>
+            HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0)
+              (some connections) (fun address _ => Announce.publish announce address)
+              sharedHandler requestLimits (fun _ : IO.Error => pure ())
+              (telemetry? := telemetry?)
+      catch error => pure (.error error)
+    match served with
+    | .error error => Announce.fail announce error
+    | .ok () => pure ()
+    let outcome : Except IO.Error α ← match ← IO.wait clientTask with
+      | .ok value => pure (.ok value)
+      | .error error => pure (.error error)
+    executor.stop
+    pure { clientResult := outcome, routeOutcome := served }
+
+def withBufferedGroupRoute {α : Type} (kind : BufferedRouteKind) (connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (mode : TelemetryMode := .omitted) : IO (GroupRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error (Except IO.Error Unit)) ← IO.asTask (do
+      try
+        let (_carriers, outcome) ←
+          match kind, mode with
+          | .single, _ => throw (.userError "buffered group route kind is not single")
+          | .group, .omitted =>
+              HttpServerLeanin.serveH1CarrierGroupPinnedBuffered executor () 1
+                (LeanIn.Runtime.loopback 0) handler
+                (requestLimits := requestLimits) (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (onBodyFailure := fun _ : IO.Error => pure ())
+          | .group, .explicit telemetry? =>
+              HttpServerLeanin.serveH1CarrierGroupPinnedBuffered executor () 1
+                (LeanIn.Runtime.loopback 0) handler
+                (requestLimits := requestLimits) (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (onBodyFailure := fun _ : IO.Error => pure ())
+                (telemetry? := telemetry?)
+          | .queued, .omitted =>
+              HttpServerLeanin.serveH1CarrierGroupQueuedBuffered executor () 1
+                (LeanIn.Runtime.loopback 0) handler
+                (requestLimits := requestLimits) (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (onBodyFailure := fun _ : IO.Error => pure ())
+          | .queued, .explicit telemetry? =>
+              HttpServerLeanin.serveH1CarrierGroupQueuedBuffered executor () 1
+                (LeanIn.Runtime.loopback 0) handler
+                (requestLimits := requestLimits) (count? := some connections)
+                (announce := fun address _ => Announce.publish announce address)
+                (onBodyFailure := fun _ : IO.Error => pure ())
+                (telemetry? := telemetry?)
+        pure outcome
+      catch error => do
+        Announce.fail announce error
+        throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => do
+      try executor.stop catch _ => pure ()
+      let _ ← IO.wait server
+      LeanIn.Runtime.Io.stop
+      pure { clientResult := .error error, routeOutcome := .error error }
+  | .ok address => do
+      let port := portOfAddress address
+      let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+        let result : Except IO.Error α ← try
+            LeanIn.Runtime.runOn loop clientExecutor (client port)
+          catch error => pure (.error error)
+        clientExecutor.stop
+        pure result
+      match outcome with
+      | .error error => do
+          try executor.stop catch _ => pure ()
+          let served : Except IO.Error (Except IO.Error Unit) ← match ← IO.wait server with
+            | .ok outcome => pure (.ok outcome)
+            | .error error => pure (.error error)
+          LeanIn.Runtime.Io.stop
+          let routeOutcome : Except IO.Error Unit :=
+            match served with
+            | .ok outcome => outcome
+            | .error error => .error error
+          pure { clientResult := .error error, routeOutcome := routeOutcome }
+      | .ok value => do
+          let served : Except IO.Error (Except IO.Error Unit) ← match ← IO.wait server with
+            | .ok outcome => pure (.ok outcome)
+            | .error error => pure (.error error)
+          try executor.stop catch _ => pure ()
+          LeanIn.Runtime.Io.stop
+          let routeOutcome : Except IO.Error Unit :=
+            match served with
+            | .ok outcome => outcome
+            | .error error => .error error
+          pure { clientResult := .ok value, routeOutcome := routeOutcome }
+
+def withBufferedRoute {α : Type} (kind : BufferedRouteKind) (connections : Nat)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : RequestLimits := {})
+    (mode : TelemetryMode := .omitted) : IO (GroupRun α) :=
+  match kind with
+  | .single =>
+      withSingleBufferedRoute connections handler client requestLimits mode
+  | .group | .queued =>
+      withBufferedGroupRoute kind connections handler client requestLimits mode
+
+structure BufferedNormalObservation where
+  target : String
+  bodyBytes : ByteArray
+
+def runSh2NormalKind (kind : BufferedRouteKind) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [11000, 11042]
+  let template : Http.Telemetry.RouteTemplate := { text := "/buffered/{id}" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/buffered/123" then some template else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let requestBody : ByteArray := "abcdef".toUTF8
+  let responseBody : ByteArray := "replied".toUTF8
+  let fields : List (String × String) :=
+    [("Host", "127.0.0.1"), ("Content-Length", toString requestBody.size)]
+  let request := requestWithBody "POST" "/buffered/123" fields requestBody
+  let handlerObs ← IO.mkRef (#[] : Array BufferedNormalObservation)
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () request => do
+    let bodyBytes ← drainBufferedBodyAsync request.body
+    let target := request.head.target
+    let recordHandler : IO Unit := do
+      handlerObs.modify fun xs => xs.push { target := target, bodyBytes := bodyBytes }
+      rec.events.modify fun xs => xs.push "handler"
+    monadLift recordHandler
+    pure { status := { code := 200 }, body := some (finiteSource responseBody) }
+  let client : Nat → LeanIn.Task.EAsync IO.Error ParsedResponse := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client request
+      readOneOrThrow client
+  let run ← withBufferedRoute kind 1 handler client (mode := .explicit (some telemetry))
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the client receives the 200 response"
+        s!"the client failed: {error}"
+      pure false
+  | .ok parsed => do
+      let mut ok := true
+      ok := (← checkEq s!"{labelPrefix}: the wire response status is 200"
+        200 parsed.statusCode) && ok
+      ok := (← checkEqBytes
+        s!"{labelPrefix}: the wire response body is the handler's exact seven octets"
+        responseBody parsed.body) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: the buffered wire body carries the exact finite body"
+        "the wire bytes after the head do not equal the finite body"
+        (bytesAfterHead parsed.wire == some responseBody)) && ok
+      let starts ← rec.starts.get
+      let completes ← rec.completes.get
+      let lifecycles ← rec.lifecycles.get
+      let expectedStart : ServerStart :=
+        { requestId := 0
+          parseRefusal := false
+          method := some .post
+          routeTemplate := some template
+          headers := fields.toArray }
+      let expectedLifecycle : Http.Telemetry.ServerLifecycle :=
+        { method := some .post
+          routeTemplate := some template
+          outcome := .response { code := 200 }
+          bytes := { requestBytes := requestBody.size, responseBytes := responseBody.size }
+          durationMs := some 42 }
+      let expectedComplete : ServerComplete :=
+        { start := expectedStart, lifecycle := expectedLifecycle }
+      let recOk ← checkTelemetryRecords
+        (s!"{labelPrefix}: one ServerStart records the parsed request and its headers",
+         s!"{labelPrefix}: one ServerComplete pairs the start with the exact lifecycle",
+         s!"{labelPrefix}: the observer receives exactly one matching lifecycle",
+         "")
+        #[expectedStart] #[expectedComplete] #[expectedLifecycle] rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{labelPrefix}: the callbacks bracket the handler in order and the observer fires once"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      let obsArr ← handlerObs.get
+      match obsArr[0]? with
+      | some observation => do
+          ok := (← checkEqBytes
+            s!"{labelPrefix}: the buffered handler reads the request's exact six body octets"
+            requestBody observation.bodyBytes) && ok
+      | none => do
+          reportFailure
+            s!"{labelPrefix}: the buffered handler reads the request's exact six body octets"
+            "the handler recorded no observation"
+          ok := false
+      ok := (← checkTargetsAbsent
+        s!"{labelPrefix}: the raw request target is absent from the telemetry records"
+        ["/buffered/123"] rec) && ok
+      pure ok
+
+def runSh2Normal : IO Bool := do
+  let single ← runSh2NormalKind .single "SH2-NORMAL(serveH1SinglePinnedBuffered)"
+  let group ← runSh2NormalKind .group "SH2-NORMAL(serveH1CarrierGroupPinnedBuffered)"
+  let queued ← runSh2NormalKind .queued "SH2-NORMAL(serveH1CarrierGroupQueuedBuffered)"
+  pure (single && group && queued)
+
+def checkRefusalResponse (label : String) (outcome : ReadOutcome)
+    (expectedStatus : Nat) : IO Bool :=
+  match outcome with
+  | .complete response =>
+      let statusOk := response.statusCode == expectedStatus
+      let closeOk := headerValues response.headers "Connection" == #["close"]
+      let bodyOk := response.body.isEmpty
+      checkThat label
+        s!"status {response.statusCode}, body {describeBytes response.body}, headers {reprStr response.headers}"
+        (statusOk && closeOk && bodyOk)
+  | .closed received detail => do
+      reportFailure label s!"connection closed with {received} bytes: {detail}"
+      pure false
+  | .failed detail => do
+      reportFailure label detail
+      pure false
+
+def checkClosedEmpty (label : String) (outcome : ReadOutcome) : IO Bool :=
+  match outcome with
+  | .closed received _ => checkEq label 0 received
+  | .complete response => do
+      reportFailure label s!"an unexpected response with status {response.statusCode} arrived"
+      pure false
+  | .failed detail => do
+      reportFailure label detail
+      pure false
+
+def sh2MalformedRequest : ByteArray :=
+  "GET /refuse/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+
+def sh2HeadLimitFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("X-A", "1"), ("X-B", "2"), ("X-C", "3")]
+
+def sh2HeadLimitRequest : ByteArray :=
+  requestWithBody "GET" "/refuse/head-limit" sh2HeadLimitFields
+
+def sh2DupFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Content-Length", "0"), ("Content-Length", "1")]
+
+def sh2DupRequest : ByteArray :=
+  requestWithBody "POST" "/refuse/dup" sh2DupFields
+
+def sh2TeFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Transfer-Encoding", "gzip, chunked")]
+
+def sh2TeRequest : ByteArray :=
+  requestWithBody "POST" "/refuse/te" sh2TeFields
+
+def sh2FixedBody : ByteArray := "12345".toUTF8
+
+def sh2FixedFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Content-Length", toString sh2FixedBody.size)]
+
+def sh2FixedRequest : ByteArray :=
+  requestWithBody "POST" "/refuse/fixed" sh2FixedFields sh2FixedBody
+
+def sh2ChunkPieces : List ByteArray := ["abcdef".toUTF8]
+
+def sh2ChunkFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Transfer-Encoding", "chunked")]
+
+def sh2ChunkRequest : ByteArray :=
+  requestWithBody "POST" "/refuse/chunk" sh2ChunkFields (chunkedFraming sh2ChunkPieces)
+
+def sh2TrailerFields : List (String × String) :=
+  [("Host", "127.0.0.1"), ("Transfer-Encoding", "chunked")]
+
+def sh2TrailerBody : ByteArray :=
+  "0\r\nX-T1: 1\r\nX-T2: 2\r\nX-T3: 3\r\nX-T4: 4\r\n\r\n".toUTF8
+
+def sh2TrailerRequest : ByteArray :=
+  requestWithBody "POST" "/refuse/trailer" sh2TrailerFields sh2TrailerBody
+
+def sh2RefusalFields : List (String × String) :=
+  [("Host", "127.0.0.1")]
+
+def sh2RefusalClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (Array ReadOutcome) := do
+  let r0 ← exchangeOutcome port sh2MalformedRequest
+  let r1 ← exchangeOutcome port sh2HeadLimitRequest
+  let r2 ← exchangeOutcome port sh2DupRequest
+  let r3 ← exchangeOutcome port sh2TeRequest
+  let r4 ← exchangeOutcome port sh2FixedRequest
+  let r5 ← exchangeOutcome port sh2ChunkRequest
+  let r6 ← exchangeOutcome port sh2TrailerRequest
+  pure #[r0, r1, r2, r3, r4, r5, r6]
+
+def runSh2RefuseKind (kind : BufferedRouteKind) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new
+    [11000, 11042, 11100, 11142, 11200, 11242, 11300, 11342,
+     11400, 11442, 11500, 11542, 11600, 11642]
+  let templateDup : Http.Telemetry.RouteTemplate := { text := "/refused/{k}/dup" }
+  let templateTe : Http.Telemetry.RouteTemplate := { text := "/refused/{k}/te" }
+  let templateFixed : Http.Telemetry.RouteTemplate := { text := "/refused/{k}/fixed" }
+  let templateChunk : Http.Telemetry.RouteTemplate := { text := "/refused/{k}/chunk" }
+  let templateTrailer : Http.Telemetry.RouteTemplate := { text := "/refused/{k}/trailer" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/refuse/dup" then some templateDup
+    else if head.target == "/refuse/te" then some templateTe
+    else if head.target == "/refuse/fixed" then some templateFixed
+    else if head.target == "/refuse/chunk" then some templateChunk
+    else if head.target == "/refuse/trailer" then some templateTrailer
+    else none
+  let telemetry := rec.telemetry routeTemplate clock.nowMs
+  let handlerCalls ← IO.mkRef 0
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () _ => do
+    monadLift (handlerCalls.modify fun n => n + 1 : IO Unit)
+    pure { status := { code := 200 } }
+  let run ← withBufferedRoute kind 7 handler sh2RefusalClient
+    (requestLimits := { maxHeaderFields := 3, maxBodyBytes := some 4 })
+    (mode := .explicit (some telemetry))
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the refusal exchanges produce their wire outcomes"
+        s!"the client failed: {error}"
+      pure false
+  | .ok outcomes => do
+      let mut ok := true
+      match outcomes[0]?, outcomes[1]?, outcomes[2]?, outcomes[3]?, outcomes[4]?,
+          outcomes[5]?, outcomes[6]? with
+      | some r0, some r1, some r2, some r3, some r4, some r5, some r6 => do
+          ok := (← checkClosedEmpty
+            s!"{labelPrefix}: the malformed head closes with no response bytes" r0) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the head over maxHeaderFields receives the existing 431 close"
+            r1 431) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the duplicate Content-Length fields receive the existing 400 close"
+            r2 400) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the unsupported final transfer coding receives the existing 501 close"
+            r3 501) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the fixed body over maxBodyBytes receives the existing 413 close"
+            r4 413) && ok
+          ok := (← checkClosedEmpty
+            s!"{labelPrefix}: the chunked body over maxBodyBytes closes with no numeric response"
+            r5) && ok
+          ok := (← checkRefusalResponse
+            s!"{labelPrefix}: the trailer section over maxHeaderFields receives the existing 431 close"
+            r6 431) && ok
+      | _, _, _, _, _, _, _ => do
+          reportFailure s!"{labelPrefix}: the seven refusal exchanges arrive"
+            s!"observed {outcomes.size} outcomes"
+          ok := false
+      let start0 : ServerStart :=
+        { requestId := 0, parseRefusal := true, method := none, routeTemplate := none, headers := #[] }
+      let start1 : ServerStart :=
+        { requestId := 1, parseRefusal := true, method := none, routeTemplate := none, headers := #[] }
+      let start2 : ServerStart :=
+        { requestId := 2, parseRefusal := false, method := some .post,
+          routeTemplate := some templateDup, headers := sh2DupFields.toArray }
+      let start3 : ServerStart :=
+        { requestId := 3, parseRefusal := false, method := some .post,
+          routeTemplate := some templateTe, headers := sh2TeFields.toArray }
+      let start4 : ServerStart :=
+        { requestId := 4, parseRefusal := false, method := some .post,
+          routeTemplate := some templateFixed, headers := sh2FixedFields.toArray }
+      let start5 : ServerStart :=
+        { requestId := 5, parseRefusal := false, method := some .post,
+          routeTemplate := some templateChunk, headers := sh2ChunkFields.toArray }
+      let start6 : ServerStart :=
+        { requestId := 6, parseRefusal := false, method := some .post,
+          routeTemplate := some templateTrailer, headers := sh2TrailerFields.toArray }
+      let lifecycle0 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .failure .parse,
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle1 : Http.Telemetry.ServerLifecycle :=
+        { method := none, routeTemplate := none, outcome := .response { code := 431 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle2 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateDup,
+          outcome := .response { code := 400 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle3 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateTe,
+          outcome := .response { code := 501 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle4 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateFixed,
+          outcome := .response { code := 413 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle5 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateChunk,
+          outcome := .failure .bodyTooLarge,
+          bytes := { requestBytes := 4, responseBytes := 0 }, durationMs := some 42 }
+      let lifecycle6 : Http.Telemetry.ServerLifecycle :=
+        { method := some .post, routeTemplate := some templateTrailer,
+          outcome := .response { code := 431 },
+          bytes := { requestBytes := 0, responseBytes := 0 }, durationMs := some 42 }
+      let expectedStarts : Array ServerStart :=
+        #[start0, start1, start2, start3, start4, start5, start6]
+      let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+        #[lifecycle0, lifecycle1, lifecycle2, lifecycle3, lifecycle4, lifecycle5, lifecycle6]
+      let expectedCompletes : Array ServerComplete :=
+        #[ { start := start0, lifecycle := lifecycle0 },
+           { start := start1, lifecycle := lifecycle1 },
+           { start := start2, lifecycle := lifecycle2 },
+           { start := start3, lifecycle := lifecycle3 },
+           { start := start4, lifecycle := lifecycle4 },
+           { start := start5, lifecycle := lifecycle5 },
+           { start := start6, lifecycle := lifecycle6 } ]
+      let recOk ← checkTelemetryRecords
+        (s!"{labelPrefix}: the seven ServerStart records capture the parsed and parse-refusal rows",
+         s!"{labelPrefix}: the seven ServerComplete records pair each start with its lifecycle",
+         s!"{labelPrefix}: the observer receives exactly the seven refusal lifecycles in order",
+         "")
+        expectedStarts expectedCompletes expectedLifecycles rec
+      ok := recOk && ok
+      let triple := #["onStart", "onComplete", "observer.onServerComplete"]
+      let expectedEvents := (List.range 7).foldl (fun acc _ => acc ++ triple) (#[] : Array String)
+      ok := (← checkEventSequence
+        s!"{labelPrefix}: the refusal callbacks run start, complete, and one observer call per request"
+        expectedEvents rec) && ok
+      let calls ← handlerCalls.get
+      ok := (← checkEq
+        s!"{labelPrefix}: the handler is never invoked for any buffered refusal" 0 calls) && ok
+      let lifecycles ← rec.lifecycles.get
+      match lifecycles[5]?, lifecycles[6]? with
+      | some chunkLc, some trailerLc => do
+          ok := (← checkEq
+            s!"{labelPrefix}: the chunked body cap counts only admitted request octets"
+            4 chunkLc.bytes.requestBytes) && ok
+          ok := (← checkEq
+            s!"{labelPrefix}: the trailer-limit refusal counts zero request body octets"
+            0 trailerLc.bytes.requestBytes) && ok
+      | _, _ => do
+          reportFailure s!"{labelPrefix}: the chunk-cap and trailer-limit lifecycles are recorded"
+            "fewer than seven lifecycles were recorded"
+          ok := false
+      ok := (← checkTargetsAbsent
+        s!"{labelPrefix}: the raw refusal targets and bytes are absent from the telemetry records"
+        ["/refuse/malformed", "HTTP/1.x", "/refuse/head-limit", "/refuse/dup",
+         "/refuse/te", "/refuse/fixed", "/refuse/chunk", "/refuse/trailer"] rec) && ok
+      pure ok
+
+def runSh2Refuse : IO Bool := do
+  let single ← runSh2RefuseKind .single "SH2-REFUSE(serveH1SinglePinnedBuffered)"
+  let group ← runSh2RefuseKind .group "SH2-REFUSE(serveH1CarrierGroupPinnedBuffered)"
+  pure (single && group)
+
+structure BufferedLocalObservation where
+  target : String
+  observed : LeanIn.Task.Local
+
+def runSh2LocalKind (kind : BufferedRouteKind) (labelPrefix : String) : IO Bool := do
+  let rec ← Recorder.new
+  let clock ← DeterministicClock.new [11000, 11042, 11100, 11142]
+  let supplied ← IO.mkRef (#[] : Array LeanIn.Task.Local)
+  let observations ← IO.mkRef (#[] : Array BufferedLocalObservation)
+  let templateOne : Http.Telemetry.RouteTemplate := { text := "/local/{id}/first" }
+  let templateTwo : Http.Telemetry.RouteTemplate := { text := "/local/{id}/second" }
+  let routeTemplate : Http.H1.RequestHead → Option Http.Telemetry.RouteTemplate := fun head =>
+    if head.target == "/loc/first" then some templateOne
+    else if head.target == "/loc/second" then some templateTwo
+    else none
+  let localContext : ServerStart → IO (Option LeanIn.Task.Local) := fun start => do
+    let ctxLocal := localForStart start
+    supplied.modify fun xs => xs.push ctxLocal
+    pure (some ctxLocal)
+  let telemetry := rec.telemetry routeTemplate clock.nowMs localContext
+  let bodyOne : ByteArray := "one".toUTF8
+  let bodyTwo : ByteArray := "two".toUTF8
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () request => do
+    let ctxLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    let target := request.head.target
+    let recordHandler : IO Unit := do
+      observations.modify fun xs => xs.push { target := target, observed := ctxLocal }
+      rec.events.modify fun xs => xs.push "handler"
+    monadLift recordHandler
+    if target == "/loc/first" then
+      pure { status := { code := 200 }, body := some (finiteSource bodyOne) }
+    else if target == "/loc/second" then
+      pure { status := { code := 200 }, body := some (finiteSource bodyTwo) }
+    else
+      pure { status := { code := 404 } }
+  let fields : List (String × String) := [("Host", "127.0.0.1")]
+  let requestOne := requestWithBody "GET" "/loc/first" fields
+  let requestTwo := requestWithBody "GET" "/loc/second" fields
+  let client : Nat → LeanIn.Task.EAsync IO.Error (Array ParsedResponse) := fun port =>
+    withClient port fun client => do
+      LeanIn.Net.Tcp.send client requestOne
+      let first ← readOneOrThrow client
+      LeanIn.Net.Tcp.send client requestTwo
+      let second ← readOneOrThrow client
+      pure #[first, second]
+  let run ← withBufferedRoute kind 1 handler client (mode := .explicit (some telemetry))
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{labelPrefix}: the two keep-alive requests produce their responses"
+        s!"the client failed: {error}"
+      pure false
+  | .ok responses => do
+      let mut ok := true
+      match responses[0]?, responses[1]? with
+      | some first, some second => do
+          ok := (← checkThat
+            s!"{labelPrefix}: the first keep-alive response is 200 with the first handler body"
+            s!"observed status {first.statusCode} and body {describeBytes first.body}"
+            (first.statusCode == 200 && first.body == bodyOne)) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: the second keep-alive response is 200 with the second handler body"
+            s!"observed status {second.statusCode} and body {describeBytes second.body}"
+            (second.statusCode == 200 && second.body == bodyTwo)) && ok
+      | _, _ => do
+          reportFailure s!"{labelPrefix}: both keep-alive responses arrive"
+            "fewer than two responses were read"
+          ok := false
+      let obsArr ← observations.get
+      let supArr ← supplied.get
+      let targets := obsArr.map fun observation => observation.target
+      ok := (← checkEq
+        s!"{labelPrefix}: the handler runs once per keep-alive request in order"
+        #["/loc/first", "/loc/second"] targets) && ok
+      match obsArr[0]?, obsArr[1]?, supArr[0]?, supArr[1]? with
+      | some o0, some o1, some s0, some s1 => do
+          ok := (← checkThat
+            s!"{labelPrefix}: the two supplied locals are distinct and carry non-absent TraceContexts"
+            "the supplied locals were equal or absent"
+            (!localsEqual s0 s1 && !s0.traceContext.isAbsent && !s1.traceContext.isAbsent)) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: the first handler observes the first request's supplied TraceContext and request id"
+            s!"expected {reprStr s0.traceContext} id {s0.requestId}, observed {reprStr o0.observed.traceContext} id {o0.observed.requestId}"
+            (localsEqual o0.observed s0 &&
+              o0.observed.traceContext == s0.traceContext)) && ok
+          ok := (← checkThat
+            s!"{labelPrefix}: the second handler observes the second request's distinct TraceContext and request id"
+            s!"expected {reprStr s1.traceContext} id {s1.requestId}, observed {reprStr o1.observed.traceContext} id {o1.observed.requestId}"
+            (localsEqual o1.observed s1 &&
+              o1.observed.traceContext == s1.traceContext &&
+              o1.observed.traceContext != o0.observed.traceContext)) && ok
+      | _, _, _, _ => do
+          reportFailure s!"{labelPrefix}: the handler and localContext observations are recorded"
+            s!"observed {obsArr.size} handler observations and {supArr.size} supplied locals"
+          ok := false
+      let localStartOne : ServerStart :=
+        { requestId := 0, parseRefusal := false, method := some .get,
+          routeTemplate := some templateOne, headers := fields.toArray }
+      let localStartTwo : ServerStart :=
+        { requestId := 1, parseRefusal := false, method := some .get,
+          routeTemplate := some templateTwo, headers := fields.toArray }
+      let localLifecycleOne : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some templateOne,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := bodyOne.size },
+          durationMs := some 42 }
+      let localLifecycleTwo : Http.Telemetry.ServerLifecycle :=
+        { method := some .get, routeTemplate := some templateTwo,
+          outcome := .response { code := 200 },
+          bytes := { requestBytes := 0, responseBytes := bodyTwo.size },
+          durationMs := some 42 }
+      let expectedStarts : Array ServerStart := #[localStartOne, localStartTwo]
+      let expectedLifecycles : Array Http.Telemetry.ServerLifecycle :=
+        #[localLifecycleOne, localLifecycleTwo]
+      let expectedCompletes : Array ServerComplete :=
+        #[ { start := localStartOne, lifecycle := localLifecycleOne },
+           { start := localStartTwo, lifecycle := localLifecycleTwo } ]
+      let recOk ← checkTelemetryRecords
+        (s!"{labelPrefix}: the two ServerStart records pair each request with its route template",
+         s!"{labelPrefix}: the two ServerComplete records pair each request with its own lifecycle",
+         s!"{labelPrefix}: the observer receives exactly two matching lifecycles in order",
+         "")
+        expectedStarts expectedCompletes expectedLifecycles rec
+      ok := recOk && ok
+      ok := (← checkEventSequence
+        s!"{labelPrefix}: both keep-alive requests run start, handler, complete, and one observer call in order"
+        #["onStart", "handler", "onComplete", "observer.onServerComplete",
+          "onStart", "handler", "onComplete", "observer.onServerComplete"] rec) && ok
+      ok := (← checkTargetsAbsent
+        s!"{labelPrefix}: the raw request targets are absent from the telemetry records"
+        ["/loc/first", "/loc/second"] rec) && ok
+      pure ok
+
+def runSh2Local : IO Bool := do
+  let single ← runSh2LocalKind .single "SH2-LOCAL(serveH1SinglePinnedBuffered)"
+  let group ← runSh2LocalKind .group "SH2-LOCAL(serveH1CarrierGroupPinnedBuffered)"
+  pure (single && group)
+
+structure InertBufferedObservation where
+  target : String
+  taskLocal : LeanIn.Task.Local
+  bodyBytes : ByteArray
+
+structure InertBufferedResult where
+  normalFirst : ParsedResponse
+  normalSecond : ParsedResponse
+  malformedWire : ByteArray
+  refusal400 : ParsedResponse
+  refusal501 : ParsedResponse
+  refusal413 : ParsedResponse
+  refusal431 : ParsedResponse
+  bodyPost : ParsedResponse
+
+def sh2InertLimits : RequestLimits := { maxHeaderFields := 3, maxBodyBytes := some 4 }
+
+def sh2InertHelloBody : ByteArray := "hello".toUTF8
+def sh2InertPayloadBody : ByteArray := "payload".toUTF8
+def sh2InertPostBody : ByteArray := "data".toUTF8
+
+def sh2InertNormalOne : ByteArray :=
+  requestWithBody "GET" "/inert/ok" [("Host", "127.0.0.1")]
+
+def sh2InertNormalTwo : ByteArray :=
+  requestWithBody "GET" "/inert/ok2" [("Host", "127.0.0.1")]
+
+def sh2InertMalformedRequest : ByteArray :=
+  "GET /inert/malformed HTTP/1.x\r\nHost: 127.0.0.1\r\n\r\n".toUTF8
+
+def sh2InertRefusal400 : ByteArray :=
+  requestWithBody "POST" "/inert/400"
+    [("Host", "127.0.0.1"), ("Content-Length", "0"), ("Content-Length", "1")]
+
+def sh2InertRefusal501 : ByteArray :=
+  requestWithBody "POST" "/inert/501"
+    [("Host", "127.0.0.1"), ("Transfer-Encoding", "gzip, chunked")]
+
+def sh2InertRefusal413 : ByteArray :=
+  requestWithBody "POST" "/inert/413"
+    [("Host", "127.0.0.1"), ("Content-Length", "5")] "12345".toUTF8
+
+def sh2InertRefusal431 : ByteArray :=
+  requestWithBody "GET" "/inert/431"
+    [("Host", "127.0.0.1"), ("X-A", "1"), ("X-B", "2"), ("X-C", "3")]
+
+def sh2InertBodyPost : ByteArray :=
+  requestWithBody "POST" "/inert/body"
+    [("Host", "127.0.0.1"), ("Content-Length", toString sh2InertPostBody.size)]
+    sh2InertPostBody
+
+def sh2InertHandler (observations : IO.Ref (Array InertBufferedObservation)) :
+    HttpServerLeanin.BufferedHandler Unit :=
+  fun () request => do
+    let ctxLocal ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.«local»
+    let bodyBytes ← drainBufferedBodyAsync request.body
+    let target := request.head.target
+    let recordObservation : IO Unit :=
+      observations.modify fun xs => xs.push
+        { target := target, taskLocal := ctxLocal, bodyBytes := bodyBytes }
+    monadLift recordObservation
+    if target == "/inert/body" then
+      pure { status := { code := 200 }, body := some (finiteSource sh2InertPayloadBody) }
+    else
+      pure { status := { code := 200 }, body := some (finiteSource sh2InertHelloBody) }
+
+def sh2InertClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error InertBufferedResult := do
+  let normalPair ← withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh2InertNormalOne
+    let first ← readOneOrThrow client
+    LeanIn.Net.Tcp.send client sh2InertNormalTwo
+    let second ← readOneOrThrow client
+    pure (first, second)
+  let malformedWire ← withClient port fun client => do
+    LeanIn.Net.Tcp.send client sh2InertMalformedRequest
+    readToClose client
+  let refusal400 ← exchangeOne port sh2InertRefusal400
+  let refusal501 ← exchangeOne port sh2InertRefusal501
+  let refusal413 ← exchangeOne port sh2InertRefusal413
+  let refusal431 ← exchangeOne port sh2InertRefusal431
+  let bodyPost ← exchangeOne port sh2InertBodyPost
+  pure
+    { normalFirst := normalPair.1
+      normalSecond := normalPair.2
+      malformedWire := malformedWire
+      refusal400 := refusal400
+      refusal501 := refusal501
+      refusal413 := refusal413
+      refusal431 := refusal431
+      bodyPost := bodyPost }
+
+def checkInertBufferedMode (modeLabel : String) (run : GroupRun InertBufferedResult)
+    (observations : Array InertBufferedObservation) :
+    IO (Option InertBufferedResult × Bool) := do
+  match run.clientResult with
+  | .error error => do
+      reportFailure s!"{modeLabel}: the inert buffered exchanges complete"
+        s!"the client failed: {error}"
+      pure (none, false)
+  | .ok result => do
+      let mut ok := true
+      let normalOk (response : ParsedResponse) : Bool :=
+        response.statusCode == 200 && response.body == sh2InertHelloBody &&
+        headerValues response.headers "Connection" == #[] &&
+        headerValues response.headers "Content-Length" == #[toString sh2InertHelloBody.size]
+      ok := (← checkThat
+        s!"{modeLabel}: the keep-alive normal response keeps its 200 exact-body baseline"
+        s!"status {result.normalFirst.statusCode}, body {describeBytes result.normalFirst.body}, headers {reprStr result.normalFirst.headers}"
+        (normalOk result.normalFirst)) && ok
+      ok := (← checkThat
+        s!"{modeLabel}: the second keep-alive request on the same connection is served from the handler"
+        s!"status {result.normalSecond.statusCode}, body {describeBytes result.normalSecond.body}, headers {reprStr result.normalSecond.headers}"
+        (normalOk result.normalSecond)) && ok
+      ok := (← checkEqBytes
+        s!"{modeLabel}: the malformed head closes with no response bytes"
+        ByteArray.empty result.malformedWire) && ok
+      let refusalOk (response : ParsedResponse) (code : Nat) : Bool :=
+        response.statusCode == code && response.body.isEmpty &&
+        headerValues response.headers "Connection" == #["close"]
+      ok := (← checkThat s!"{modeLabel}: the framed 400 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal400.statusCode}, body {describeBytes result.refusal400.body}, headers {reprStr result.refusal400.headers}"
+        (refusalOk result.refusal400 400)) && ok
+      ok := (← checkThat s!"{modeLabel}: the framed 501 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal501.statusCode}, body {describeBytes result.refusal501.body}, headers {reprStr result.refusal501.headers}"
+        (refusalOk result.refusal501 501)) && ok
+      ok := (← checkThat s!"{modeLabel}: the framed 413 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal413.statusCode}, body {describeBytes result.refusal413.body}, headers {reprStr result.refusal413.headers}"
+        (refusalOk result.refusal413 413)) && ok
+      ok := (← checkThat s!"{modeLabel}: the framed 431 refusal keeps its close and zero-body baseline"
+        s!"status {result.refusal431.statusCode}, body {describeBytes result.refusal431.body}, headers {reprStr result.refusal431.headers}"
+        (refusalOk result.refusal431 431)) && ok
+      let bodyPostBaseline : Bool :=
+        result.bodyPost.statusCode == 200 && result.bodyPost.body == sh2InertPayloadBody &&
+        headerValues result.bodyPost.headers "Connection" == #[] &&
+        headerValues result.bodyPost.headers "Content-Length" == #["7"]
+      ok := (← checkThat
+        s!"{modeLabel}: the normal buffered body request keeps its 200 exact-body baseline"
+        s!"status {result.bodyPost.statusCode}, body {describeBytes result.bodyPost.body}, headers {reprStr result.bodyPost.headers}"
+        bodyPostBaseline) && ok
+      let targets := observations.map fun observation => observation.target
+      ok := (← checkEq
+        s!"{modeLabel}: the handler runs for the two normal requests and the body request in order"
+        #["/inert/ok", "/inert/ok2", "/inert/body"] targets) && ok
+      match observations[0]?, observations[1]?, observations[2]? with
+      | some o0, some o1, some o2 => do
+          let defaultLocalOk (observation : InertBufferedObservation) : Bool :=
+            observation.taskLocal.requestId == 0 && observation.taskLocal.traceContext.isAbsent &&
+            observation.taskLocal.deadline == none && observation.taskLocal.trace == ""
+          let describeLocals := String.intercalate ", "
+            (observations.toList.map fun observation =>
+              s!"id={observation.taskLocal.requestId} trace={reprStr observation.taskLocal.traceContext}")
+          ok := (← checkThat
+            s!"{modeLabel}: every handler observes the default Task.Local with absent TraceContext and request id 0"
+            s!"observed locals [{describeLocals}]"
+            (observations.all defaultLocalOk)) && ok
+          ok := (← checkThat
+            s!"{modeLabel}: the buffered handlers read the expected request bodies"
+            s!"observed bodies {o0.bodyBytes.size}, {o1.bodyBytes.size}, {o2.bodyBytes.size}"
+            (o0.bodyBytes.isEmpty && o1.bodyBytes.isEmpty &&
+              o2.bodyBytes == sh2InertPostBody)) && ok
+      | _, _, _ => do
+          reportFailure s!"{modeLabel}: the handler observations are recorded"
+            s!"observed {observations.size} handler observations"
+          ok := false
+      pure (some result, ok)
+
+def runSh2InertKind (kind : BufferedRouteKind) (labelPrefix : String) : IO Bool := do
+  let mut ok := true
+  let obsOmitted ← IO.mkRef (#[] : Array InertBufferedObservation)
+  let runOmitted ← withBufferedRoute kind 7 (sh2InertHandler obsOmitted) sh2InertClient
+    (requestLimits := sh2InertLimits) (mode := .omitted)
+  let obsOmittedArr ← obsOmitted.get
+  let checkOmitted ← checkInertBufferedMode s!"{labelPrefix}(omitted)" runOmitted obsOmittedArr
+  ok := checkOmitted.2 && ok
+  let obsNone ← IO.mkRef (#[] : Array InertBufferedObservation)
+  let runNone ← withBufferedRoute kind 7 (sh2InertHandler obsNone) sh2InertClient
+    (requestLimits := sh2InertLimits) (mode := .explicit none)
+  let obsNoneArr ← obsNone.get
+  let checkNone ← checkInertBufferedMode s!"{labelPrefix}(explicit none)" runNone obsNoneArr
+  ok := checkNone.2 && ok
+  match checkOmitted.1, checkNone.1 with
+  | some left, some right => do
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the keep-alive normal exchanges"
+        "the normal response wire bytes differ between omitted and explicit none"
+        (left.normalFirst.wire == right.normalFirst.wire &&
+          left.normalSecond.wire == right.normalSecond.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the malformed head"
+        "the malformed-head wire bytes differ between omitted and explicit none"
+        (left.malformedWire == right.malformedWire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 400 refusal"
+        "the 400 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal400.wire == right.refusal400.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 501 refusal"
+        "the 501 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal501.wire == right.refusal501.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 413 refusal"
+        "the 413 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal413.wire == right.refusal413.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the 431 refusal"
+        "the 431 refusal wire bytes differ between omitted and explicit none"
+        (left.refusal431.wire == right.refusal431.wire)) && ok
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes for the body request"
+        "the body request wire bytes differ between omitted and explicit none"
+        (left.bodyPost.wire == right.bodyPost.wire)) && ok
+      let sameObservations : Bool :=
+        obsOmittedArr.size == obsNoneArr.size &&
+        (List.range obsOmittedArr.size).all fun index =>
+          match obsOmittedArr[index]?, obsNoneArr[index]? with
+          | some leftObs, some rightObs =>
+              leftObs.target == rightObs.target &&
+              localsEqual leftObs.taskLocal rightObs.taskLocal &&
+              leftObs.bodyBytes == rightObs.bodyBytes
+          | _, _ => false
+      ok := (← checkThat
+        s!"{labelPrefix}: omitted and explicit none produce identical handler observations"
+        "the handler observations differ between omitted and explicit none"
+        sameObservations) && ok
+  | _, _ => do
+      reportFailure
+        s!"{labelPrefix}: omitted and explicit none produce identical wire bytes and handler observations"
+        "at least one inert mode did not complete its exchanges"
+      ok := false
+  pure ok
+
+def runSh2Inert : IO Bool := do
+  let single ← runSh2InertKind .single "SH2-INERT(serveH1SinglePinnedBuffered)"
+  let group ← runSh2InertKind .group "SH2-INERT(serveH1CarrierGroupPinnedBuffered)"
+  pure (single && group)
+
 /-! ## Entry point -/
 
 def runAll : IO UInt32 := do
@@ -1567,9 +2469,14 @@ def runAll : IO UInt32 := do
   let stream ← runStream
   let localOk ← runLocal
   let inert ← runInert
+  let sh2Normal ← runSh2Normal
+  let sh2Refuse ← runSh2Refuse
+  let sh2Local ← runSh2Local
+  let sh2Inert ← runSh2Inert
   let passes ← passCountRef.get
   let failures ← failCountRef.get
   let allOk := normal && parse && limits && framing && stream && localOk && inert
+    && sh2Normal && sh2Refuse && sh2Local && sh2Inert
   if allOk && failures == 0 then do
     IO.println s!"Server telemetry contract: all assertions passed ({passes} PASS, {failures} FAIL)"
     pure 0
