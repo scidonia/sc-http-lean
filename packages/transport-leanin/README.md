@@ -274,11 +274,39 @@ HTTP/2 to HTTP/3. `TransportQuic` remains the standalone explicit opt-in HTTP/3 
 UDP/QUIC with ALPN `h3` until unified integration.
 
 `Config` carries `connection : ConnectionConfig := {}`, `retry : Http.Policy.Retry.Policy Nat := {}`, `redirectLimits : Http.Policy.Redirect.Limits := {}`, `maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes`, `maxConnections : Nat := 1`, `pendingLimit : Nat := 64`,
-`drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none`, `now : IO Nat := pure 0` and `pool : Option OriginPool := none`. `maxConnections` bounds the HTTP/1.1 connections one worker opens per
+`drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none`, `now : IO Nat := pure 0`, `pool : Option OriginPool := none` and `telemetry : Http.Telemetry.Observer := {}`. `maxConnections` bounds the HTTP/1.1 connections one worker opens per
 destination (the HTTP/2 connection is always one); `pendingLimit` bounds the per-worker pending
 queue; `drainDeadlineMs` is the finite drain deadline in milliseconds. `pool := none` keeps
 private per-worker state closed with the client; `pool := some pool` shares refcounted per-worker
 entries keyed by `PoolKey`.
+
+`Config.telemetry` and `Standalone.Config.telemetry` attach the observer-agnostic
+`Http.Telemetry.Observer` seam. The default `{}` (`Http.Telemetry.Observer.inert`) is inert: no
+headers are prepared or injected, no callback has an effect, no clock is read for telemetry, and
+no socket, negotiation or IO is added, so requests, failures, connection sharing and pool keys
+are unchanged. The observer is not part of `PoolKey` or `EndpointConfig`, so configurations
+differing only in `telemetry` share pool entries and connections. With a supplied observer, each
+accepted request through `Client.run`/`runOn`/`openStream`/`openStreamOn` and
+`Standalone.run`/`runOn`/`openStream`/`openStreamOn` opens one logical client span: pre-start
+refusals (owner, closed, destination, placement, unsupported stream kind/options,
+`maxAttempts := 0`, base preparation failure) emit no callbacks; `onClientStart` reports the
+caller's method and URL and a protocol hint that is the fixed selected protocol (explicit
+`.http1`/`.http2` or cleartext h2c) or the cached adaptive HTTPS selection, and `none` before the
+first adaptive HTTPS `.negotiate` handshake has selected a protocol; `prepareHop` runs at the
+start of every hop (hop 0 and each followed redirect) before signing and `prepareAttempt` runs
+before every attempt after signing, with non-empty returned headers merged over the request
+(same-name injection overriding existing fields, an empty array leaving it unchanged);
+`onPayload` reports each nonempty request/response increment (whole bodies, pulled
+`bodySource` pieces, whole responses, and streaming response payloads delivered through `next?`
+plus the `await` remainder) with its hop and attempt; `onAttempt` reports each attempt's outcome
+and accumulated request/response bytes; `onRetry` precedes a replay with the policy delay and
+outcome; `onRedirect` reports a redirect decision with `.followed`, `.notFollowed`, `.hopLimit`,
+`.blocked` or `.unsupportedLocation`; and `onClientComplete` runs exactly once per request or
+handle as the last callback, including on `cancel`/`deadline` (with `.failure .cancelled` or
+`.failure .deadline`), carrying `retries`, `redirects` and byte totals equal to the sum of
+`onPayload` increments, with `durationMs` left `none`. Handle operations `streamId?`,
+`unprocessed?`, `complete` and the `*On` placement helpers add no duplicate callbacks; hook
+exceptions propagate unchanged from the public entry point.
 
 `Error` is an inductive refusal and lifecycle vocabulary whose constructors are kept distinct:
 `protocolRefused (Http.Protocol.Refusal)`, `unresolvedDestination (Url)`, `wrongDestination (expected actual : Http.Client.Origin)`, `unboundContext`, `wrongWorker (expected actual : Http.Session.OwnerToken)`, `wrongExecutor`, `busy (detail : String)`, `closing`, `closed`,
@@ -611,7 +639,7 @@ lane of the standalone's executor; see Async shared-Executor embedding below.
 `Standalone.Config` carries `destination : Http.Client.DestinationConfig` (origin, protocol
 preference, TLS security, retry, redirect limits and body bound), `limits : Http.Wire.Limits := {}`, `recvChunkSize : UInt64 := 65536`, `connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000`, `h2ReceiveWindow : Http.H2.ReceiveWindowSettings := {}`, `resolver : LeanIn.Net.Resolver := default`,
 `maxConnections : Nat := 1`,
-`pendingLimit : Nat := 64`, `drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none` and `now : IO Nat := pure 0`.
+`pendingLimit : Nat := 64`, `drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none`, `now : IO Nat := pure 0` and `telemetry : Http.Telemetry.Observer := {}`.
 
 ### StreamHandle
 
@@ -753,7 +781,9 @@ surfaces are unchanged.
 
 ### Verification and benchmark
 
-The facade's behavior is covered by `transport-leanin-client-facade-contract`, the HTTP/2 duplex
+The facade's behavior is covered by `transport-leanin-client-facade-contract`, the client
+telemetry contract `transport-leanin-client-telemetry-contract`
+(`check/ClientTelemetryContract.lean`), the HTTP/2 duplex
 receive-cancellation contract `transport-leanin-client-h2-duplex-receive-contract`
 (`check/ClientH2DuplexReceiveContract.lean`), the independent
 no-`lake_exe` verification suite `check/ClientVerificationContract.lean`, the client streaming
@@ -2081,6 +2111,46 @@ connection to the same peer whose response is the same scripted shape sent as on
 with no concurrent request-body offers; `next?` returns every scripted DATA piece in order,
 `await` returns the exact 200/major-2 response, and the peer validates its request HEADERS and
 observes no client `RST_STREAM`).
+
+The client telemetry contract is `transport-leanin-client-telemetry-contract`
+(`check/ClientTelemetryContract.lean`). It runs from the package directory as its own executable
+against check-owned in-process loopback HTTP/1.1 and h2c peers on `127.0.0.1` ephemeral ports
+with deterministic gates, a harness clock for deadline rows and a recording
+`Http.Telemetry.Observer`; no external process, fixture file, public network, wall-clock sleep,
+elapsed-time assertion or private adapter state is used. It prints one `PASS <id>` or
+`FAIL <id>: detail` line per row and exits nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-client-telemetry-contract &&
+  lake exe transport-leanin-client-telemetry-contract'
+```
+
+Its eight rows cover the seam end to end: `CT1` inert default, explicit `{}` and
+`Observer.inert` configurations yield field-equal responses and byte-equal peer requests with no
+injected headers, and pre-start refusals (`maxAttempts := 0`, wrong destination, unresolved
+destination on `Client.run`) emit no callbacks while a valid control is non-empty; `CT2` one
+client span per buffered request over HTTP/1.1 and HTTP/2 with exact start method/URL/protocol,
+hop and attempt header injection observed at the peer, payload increments and attempt bytes,
+lifecycle totals, zero-length response omission, `runOn` single-span delegation, and pooled
+concurrent requests on one connection with independent records; `CT3` retries, a redirect chain,
+hop limit and an unrepresentable `Location` with `onRetry` delay/outcome, per-hop `prepareHop`
+and per-attempt `prepareAttempt` at the peer, `onRedirect` kinds, attempt numbering restarting
+per hop, and exact retry/redirect counts and byte totals; `CT4` whole-body and source-backed
+request bytes, response bytes, a blocked redirect with a started source, and a transport failure
+before any response preserving bodies, increments and typed outcomes; `CT5` stream
+`openStream`/`next?`/`await` over HTTP/1.1 and h2c emitting one start and one complete, peer-bound
+preparation headers, request and incremental-plus-remainder response payload increments counted
+once, and no duplicate callbacks from repeated `await`/`streamId?`/`complete`; `CT6` stream
+`cancel`/`deadline` ending a live handle once with `.failure .cancelled`/`.failure .deadline` and
+observed bytes, no callbacks from a later `await` or repeated signal, normal completion, and
+blocked retries after delivery starts; `CT7` stream retries, redirect chains, blocked
+source/delivery redirects and an unrepresentable `Location` with per-hop/per-attempt preparation,
+`onRetry`, `onRedirect`, counts and byte totals; and `CT8` pooled `Client.openStream`/
+`OriginPool` sharing and `openStreamOn`/handle `*On` delegation each producing one span per
+request, zero callbacks for pre-start refusals with a non-empty control, and the observer excluded
+from pool identity.
 
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
