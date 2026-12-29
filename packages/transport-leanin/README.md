@@ -306,7 +306,29 @@ handle as the last callback, including on `cancel`/`deadline` (with `.failure .c
 `.failure .deadline`), carrying `retries`, `redirects` and byte totals equal to the sum of
 `onPayload` increments, with `durationMs` left `none`. Handle operations `streamId?`,
 `unprocessed?`, `complete` and the `*On` placement helpers add no duplicate callbacks; hook
-exceptions propagate unchanged from the public entry point.
+exceptions are not caught or typed: a throwing hook can stall the carrier run rather than return a
+typed error, so hooks are expected not to throw (no typed-error return guarantee); the core
+`Http.Session` propagates its own hook exceptions unchanged.
+
+The seam type and callback vocabulary live in the core package: `Http.Telemetry` in
+`Http/Telemetry.lean` defines the inert-by-default `Observer` record, the bounded `Outcome` and
+`FailureKind` values, `RouteTemplate`, `PayloadBytes` and the client/server lifecycle records, and
+`Http.Session.Config.telemetry` accepts the same observer for direct session use. `Config.telemetry`
+and `Standalone.Config.telemetry` forward that observer unchanged through the policy loop; parse
+failures and body/style limits surface as their bounded `.failure` kinds, retries and redirects
+stay within the configured policy bounds, and the terminal lifecycle totals equal the reported
+increments with `durationMs` `none` because the adapter reads no telemetry clock. An application
+that wants OpenTelemetry emission can wrap the observer with the optional `packages/http-otel`
+adapter (`HttpOtel.ClientAdapter.new` and pass `adapter.observer` as `Config.telemetry`), which
+injects W3C headers and records spans and metrics from the same callbacks; see
+[docs/TELEMETRY.md](../../docs/TELEMETRY.md) for the full seam and adapter reference. The core
+seam check drives the public session entries and `Http.Telemetry` values over in-memory transports
+and observers after the library is built:
+
+```bash
+nix develop "path:$PWD" -c lake build
+nix develop "path:$PWD" -c lake env lean --run tests/telemetry/Check.lean
+```
 
 `Error` is an inductive refusal and lifecycle vocabulary whose constructors are kept distinct:
 `protocolRefused (Http.Protocol.Refusal)`, `unresolvedDestination (Url)`, `wrongDestination (expected actual : Http.Client.Origin)`, `unboundContext`, `wrongWorker (expected actual : Http.Session.OwnerToken)`, `wrongExecutor`, `busy (detail : String)`, `closing`, `closed`,

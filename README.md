@@ -34,6 +34,7 @@ directories; `AGENTS.md` lists every package and check command.
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter with verified TLS; standalone `TransportStd.Client` and shared pool |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 and verified TLS HTTP/2 client; pooled/multiplexed `TransportLeanin.Client`, `Standalone`, `OriginPool`, outbound HTTP/2 dispatcher with duplex and subscription streams, redirect-following route |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes, h2c HTTP/2 routes, streaming-response sinks, WebSocket server component, non-canonical server-side TLS H1/H2/WSS routes, `Std.Http` compatibility routes |
+| `packages/http-otel` | `leanin-otel-api` / LeanIn (optional adapter) | Optional `Http.Telemetry` adapter to the LeanIn OpenTelemetry observer API: W3C propagation, validated route templates, typed mapping, client and H1/H2 adapters, observer composition and a `no-telemetry` target |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 WebSocket client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 WebSocket client with mailboxes, batching, views and a background pump |
 | `packages/transport-quic` | LeanIn via leanin-quic `QuicDriver` | Explicit opt-in client-side HTTP/3 over the pure `Http.H3` core: standalone `TransportQuic` `Client`/`RequestHandle` adapter; not integrated with `Http.Client` or `Http.Protocol`, no server HTTP/3 |
@@ -43,7 +44,10 @@ The root package has no dependencies, and its import closure contains neither `L
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
 `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested contracts
 package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.36.0`
-(`02b5feb520ee03e2a33eef7cb38591c84be6e70a`).
+(`02b5feb520ee03e2a33eef7cb38591c84be6e70a`). `packages/http-otel` is a separate optional adapter
+package that pins `leanin-otel-api` `v0.4.0`
+(`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.36.0`; its main manifest excludes the
+transport, server, TLS and SDK packages.
 
 The client-side HTTP/3 work is separate: the pure `Http.H3` core (RFC 9114 frames and SETTINGS,
 RFC 9204 QPACK with dynamic-insert decoding, request/response validation, and the pure connection
@@ -85,6 +89,7 @@ The pure part of the library is small to read and has no I/O:
 | `Http.Client` | Pure client core: canonical `Origin`, destination config, request builder, header merge, defaults/profile view, request-signer hook |
 | `Http.Session` | Session driver over an injected transport: trace, retry, redirect, bounded whole-response route, unified stream policy (await-only, duplex, subscription, streaming) |
 | `Http.Session.Pool` | Connection pool keyed by owner and origin (or shared), idle bounds, multiplexed stream admission, carrier-stream route |
+| `Http.Telemetry` | Observer-agnostic telemetry seam: route templates, payload bytes, failure kinds, outcomes, client/server lifecycle records and inert-by-default `Observer` callbacks |
 | `Http.Protocol` | Protocol preference and decision: HTTP/1.1, h2c, HTTP/2 over TLS with ALPN, typed `.http3` refusal |
 | `Http.Time` | Pure UTC formatting (RFC 1123, ISO 8601 basic date/date-time) |
 | `Http.WebSocket` | RFC 6455 handshake, frames, message reassembly, server-direction codecs, send queue, byte views, shared session core |
@@ -363,6 +368,34 @@ remains documented residual `#319`. The focused contract records 412 assertions
 (`412 PASS / 0 FAIL`) with base `c8f963d` red on its own `pinnedTaken` assertions. Evidence,
 adverse rows and paired ratios are in `docs/PERFORMANCE.md` under
 **Recorded H1P owner-lane adoption (LeanIn v0.30.0)**.
+
+## Telemetry
+
+The observer-agnostic seam is `Http.Telemetry` in the core package: `Http.Telemetry.Observer`
+carries defaulted, inert `prepareHop`/`prepareAttempt`, `onClientStart`/`onPayload`/`onAttempt`/
+`onRetry`/`onRedirect`/`onClientComplete` and `onServerComplete` callbacks over lifecycle values
+whose only route identifier is an application-supplied `RouteTemplate`. `Http.Session.Config.telemetry`
+defaults to the inert observer, and the LeanIn client and server packages expose the same seam
+through `TransportLeanin.Client.Config.telemetry`, `TransportLeanin.Client.Standalone.Config.telemetry`,
+`HttpServerLeanin.ServerTelemetry` (trailing `telemetry?` on H1 routes, `DispatchOptions.telemetry?`
+and `StdHandler`/`Compat` `Config.telemetry?`), and `H2Options`/`H2InlineOptions`
+`telemetry`/`routeTemplate`/`streamLocal`. With inert defaults no callback runs, no clock is read
+and existing wire behavior is unchanged.
+
+The optional `packages/http-otel` adapter maps this seam to `leanin-otel-api` v0.4.0 with W3C
+`traceparent`/`tracestate` propagation, validated route templates, bounded observer attributes, a
+client adapter, an H1 server adapter, a completion-only HTTP/2 adapter, observer composition and a
+`no-telemetry` target whose compiler closure contains no `Otel` module or constant. See
+[docs/TELEMETRY.md](docs/TELEMETRY.md) for the core seam, client/server options, lifecycle,
+byte/duration/parse-refusal/local-installation semantics, adapter usage and limits, and
+[packages/http-otel/README.md](packages/http-otel/README.md) for the package surface.
+
+The core telemetry seam check runs from the repository root after building the library:
+
+```bash
+nix develop "path:$PWD" -c lake build
+nix develop "path:$PWD" -c lake env lean --run tests/telemetry/Check.lean
+```
 
 ## Benchmarks: Node vs this library
 
@@ -668,6 +701,21 @@ for SV1-SV5:
 nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
 ```
 
+The telemetry seam, adapter and contract checks run from the repository root. The core check drives
+the public session seam over in-memory transports and observers; the client and server contracts
+drive the public telemetry configurations over loopback; the focused and integration contracts
+exercise the optional adapter, and the closure contract audits the `no-telemetry` build:
+
+```bash
+nix develop "path:$PWD" -c lake env lean --run tests/telemetry/Check.lean
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-telemetry-contract && lake exe transport-leanin-client-telemetry-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-telemetry-contract && lake exe http-server-leanin-telemetry-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-telemetry-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-h2-telemetry-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build HttpOtel && lake build http-otel-focused-contract && lake exe http-otel-focused-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-otel && lake build no-telemetry && lake build http-otel-no-telemetry-closure-contract && lake exe http-otel-no-telemetry-closure-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/http-otel/check/contracts && lake build http-otel-integration-contract && lake exe http-otel-integration-contract'
+```
+
 The streaming proxy consumer fixture exercises the public streaming-sink and streaming-client
 primitives over loopback H1/H2 cells. The test-only consumer fixture
 `tests/proxy/ProxyStreamingFixtureCheck.lean` and the matched four-cell fixture benchmark under
@@ -692,8 +740,13 @@ The library is Apache-2.0; see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
+- [docs/TELEMETRY.md](docs/TELEMETRY.md) — core `Http.Telemetry` seam, client and server telemetry
+  options, lifecycle and local-installation semantics, optional OpenTelemetry adapter, limits and
+  checks
 - [http-server-leanin](packages/http-server-leanin/README.md) — canonical route matrix, count
   conventions, handler and contract types, configuration and checks
+- [http-otel](packages/http-otel/README.md) — optional `leanin-otel-api` adapter, module/API
+  reference, client/H1/H2/composition usage, `no-telemetry` target and checks
 - [transport-leanin](packages/transport-leanin/README.md) — client facade, HTTP/2 dispatcher,
   streaming, TLS HTTP/2 and route contracts
 - [transport-std](packages/transport-std/README.md) — `Std.Async` client adapter and standalone

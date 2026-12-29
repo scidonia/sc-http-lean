@@ -1657,6 +1657,37 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   caller's own handler context rather than `ServerContext`, so no owner-pinned client pool is
   exposed to a pinned handler.
 
+- HTTP telemetry seam decisions. `Http.Telemetry` is the core observer-agnostic seam: every
+  `Observer` callback is inert by default, `Http.Session.Config.telemetry` defaults to `{}`, and the
+  session reads no clock, leaving `ClientLifecycle.durationMs` `none`; `RouteTemplate` carries only
+  application-supplied template text and no raw request path exists in the seam. Callback order is
+  `onClientStart`, preparation hooks, payload increments, attempt/retry/redirect observations and
+  the terminal `onClientComplete`; the core `Http.Session` propagates hook exceptions unchanged.
+  The LeanIn client hooks are not caught or typed: a throwing hook can stall the carrier run rather
+  than return a typed error, so client hooks are expected not to throw (no typed-error return
+  guarantee). The LeanIn client
+  exposes `Config.telemetry`/`Standalone.Config.telemetry` (not part of `PoolKey` or
+  `EndpointConfig`; pre-start refusals emit no callbacks; the protocol hint is the fixed selected
+  protocol or the cached adaptive selection, and `none` before an adaptive HTTPS handshake selects
+  one). The H1 server exposes `ServerTelemetry` as a trailing `telemetry?` on the H1 routes,
+  `DispatchOptions.telemetry?`, and `StdHandler.Config.telemetry?`/`Compat.Config.telemetry?`:
+  `none` is inert with no clock read, hook, byte bookkeeping or `withLocal`; active lifecycles key
+  start/completion by per-route monotonic `requestId`, complete first-wins, report decoded payload
+  bytes only and `durationMs` from the injected `nowMs`, use `routeTemplate` once per parsed head,
+  report parse refusals with no method/template, and install `localContext` through
+  `Pinned.withLocal`/`Task.Async.withLocal` (the `StdHandler`/`Compat` VM handlers have no
+  `Task.Local` channel). The HTTP/2 routes expose `H2Options`/`H2InlineOptions`
+  `telemetry`/`routeTemplate`/`streamLocal`, call `onServerComplete` once per request stream with
+  application payload bytes and measured duration, and have no start hook, headers or stream id in
+  the completion seam. `packages/http-otel` is an optional package pinned to `leanin-otel-api`
+  `v0.4.0` (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.36.0`; its client and H1
+  adapters do recording-only span/metric/log work (no adapter clock or non-recording fallback),
+  status codes >= 400 map to decimal `errorType?` text, raw paths/URLs/headers/adapter details
+  never enter attributes, the H2 adapter is completion-only (no spans, active gauge or generic
+  logs), and client correlation has the documented same-method+URL same-TID overlap limit. The
+  `no-telemetry` executable imports only non-`Otel` HTTP modules and its compiler closure contains
+  zero `Otel` modules and constants. See `docs/TELEMETRY.md`.
+
 ## Checks
 
 Run every command through the flake from the repository root.
@@ -1665,6 +1696,59 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
+  ```
+
+- HTTP telemetry seam and optional OpenTelemetry adapter checks. The core seam check
+  (`tests/telemetry/Check.lean`) drives the public session entries and `Http.Telemetry` values over
+  in-memory transports, stream handles and observers (no socket, clock, randomness or external
+  service), after building the library, and prints one `PASS`/`FAIL` line per assertion. The
+  client telemetry contract (`transport-leanin-client-telemetry-contract`, rows `CT1`-`CT8`) drives
+  the public `TransportLeanin.Client` `Standalone`/`Client` configurations against check-owned
+  in-process loopback HTTP/1.1 and h2c peers. The server telemetry contract
+  (`http-server-leanin-telemetry-contract`, rows `SH1-NORMAL` through `SH1-INERT`) drives public
+  pinned HTTP/1 routes with `ServerTelemetry` active and inert over loopback. The HTTP/2 server
+  telemetry contract (`http-server-leanin-h2-telemetry-contract`, rows `H2T1`-`H2T9`) drives public
+  group/inline/single HTTP/2 routes with check-owned observers, route-template resolvers,
+  stream-local factories and a raw loopback h2c peer under an outer timeout. The focused adapter
+  contract (`http-otel-focused-contract`, 155 assertions across `F1`-`F3`, `F5`-`F7`) exercises
+  propagation, route validation, typed v0.4.0 observer mapping, client/Session, H1/H2 adapters and
+  composition over in-memory values and recording `Otel` handles. The no-telemetry closure contract
+  (`http-otel-no-telemetry-closure-contract`, 20 assertions across `N1`) audits the compiler
+  closure, package-local source and exact manifest dependency set of the `no-telemetry` target
+  with positive/negative detector controls and equivalent-exposure searches. The nested loopback
+  integration contract (`http-otel-integration-contract`, 49 assertions across `I1`-`I4`) drives
+  public client/server telemetry configurations, H1 `ServerTelemetry` glue,
+  `H2Options`/`H2InlineOptions` completion metrics and application composition over loopback
+  HTTP/1.1 and h2c peers. All commands run from the repository root:
+
+  ```bash
+  nix develop "path:$PWD" -c lake build
+  nix develop "path:$PWD" -c lake env lean --run tests/telemetry/Check.lean
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-client-telemetry-contract &&
+    lake exe transport-leanin-client-telemetry-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-telemetry-contract &&
+    lake exe http-server-leanin-telemetry-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-h2-telemetry-contract &&
+    timeout --kill-after=1s 60s lake exe http-server-leanin-h2-telemetry-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-otel &&
+    lake build http-otel-focused-contract &&
+    lake exe http-otel-focused-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-otel &&
+    lake build no-telemetry &&
+    lake build http-otel-no-telemetry-closure-contract &&
+    lake exe http-otel-no-telemetry-closure-contract'
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-otel/check/contracts &&
+    lake build http-otel-integration-contract &&
+    lake exe http-otel-integration-contract'
   ```
 
 - Pure HTTP/3 core contracts (`tests/h3/`). Each check is ordinary non-`module` Lean, drives
@@ -4811,12 +4895,25 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. All eight LeanIn-bearing manifests
+The adapter and server packages pin their native dependencies. All ten LeanIn-bearing manifests
 directly pin LeanIn at the same `v0.36.0` tag: `transport-leanin`, `http-server-leanin`,
-`websocket-leanin`, `packages/transport-quic`, the nested `http-server-leanin/check/contracts`
-package, `bench`, `tests/suite` and `tests/proxy`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
+`websocket-leanin`, `packages/transport-quic`, `packages/http-otel`, the nested
+`http-server-leanin/check/contracts` and `packages/http-otel/check/contracts` packages, `bench`,
+`tests/suite` and `tests/proxy`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
 `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core`, and no `«leanin-core-proofs»`
 package appears in the ordinary build graph.
+
+- `packages/http-otel` is an optional adapter package. Its main manifest requires only `http` by
+  path, `leanin-otel-api` `v0.4.0` (`ab218332e098a0f46114dfd5bcd783a08ae2922d`, package
+  subdirectory `packages/api`) and LeanIn `v0.36.0` (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`,
+  plus inherited `leanin-core`), and contains no `transport-leanin`, `http-server-leanin`, `sc_tls`,
+  root `leanin-otel` SDK, OTLP or journald package; `http-otel-no-telemetry-closure-contract` pins
+  that exact main manifest dependency set. The nested `packages/http-otel/check/contracts` package
+  is a separate Lake package requiring `http-otel`, `transport-leanin`, `http-server-leanin`,
+  `http`, LeanIn `v0.36.0`, `sc_tls` `v0.9.0` and `leanin-otel-api` `v0.4.0` directly for the
+  loopback integration contract, so the main package closure stays minimal. The `no-telemetry`
+  target imports only non-`Otel` HTTP modules and its compiler-resolved closure contains zero `Otel`
+  modules and zero `Otel`/`Otel.Observer` constant references.
 
 - `sc_tls` is pinned to the `v0.9.0` release tag (`d6496a88`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -4874,8 +4971,9 @@ package appears in the ordinary build graph.
   HTTP/3 peer is available in the dev shell. An ALPN mismatch hangs upstream under `QuicDriver`
   DRV8; the adapter refuses an offer omitting `h3` locally as `Error.alpnRefused`.
 
-- `transport-leanin`, `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested
-  `http-server-leanin/check/contracts` package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
+- `transport-leanin`, `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`,
+  `packages/http-otel`, the nested `http-server-leanin/check/contracts` and
+  `packages/http-otel/check/contracts` packages, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
   `v0.36.0` release tag (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`). It carries
   `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
