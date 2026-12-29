@@ -225,6 +225,32 @@ def Backend.create {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : Owne
             poolBackend e binding endpoint controls plan probe
         | .http3 => pure (.error (.protocolRefused (.reserved .http3)))
 
+/-- The protocol a destination's plan fixes before any handshake. An explicit protocol and
+cleartext h2c prior knowledge are known up front; the adaptive HTTPS `.negotiate` handshake has
+no protocol until the backend caches its selection, so its hint is `none`. -/
+def fixedPlanProtocolHint (endpoint : EndpointConfig) : Option Http.Protocol.Selected :=
+  let probe : Request := { method := .get, url := originUrl endpoint.origin }
+  let base := exchangeConfigFor endpoint #[]
+  match TransportLeanin.Negotiation.plan base probe with
+  | .error _ => none
+  | .ok plan =>
+      if plan.security == .tls && plan.selected == .http2 && plan.fallback.isSome then
+        none
+      else
+        some plan.selected
+
+/-- Read the cached selected protocol of a backend without negotiating or mutating its state. -/
+def Backend.protocolHint (backend : Backend) : IO (Option Http.Protocol.Selected) := do
+  match backend with
+  | .h1 _ _ => pure (some .http1)
+  | .h2 _ _ => pure (some .http2)
+  | .adaptive adaptiveBackend =>
+      adaptiveBackend.state.atomically do
+        match (← get).selection with
+        | .selected (.h1 _ _) => pure (some .http1)
+        | .selected (.h2 _ _) => pure (some .http2)
+        | _ => pure none
+
 /-! ## Adaptive first negotiation -/
 
 private inductive AdaptiveEnsureDecision where

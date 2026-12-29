@@ -298,6 +298,17 @@ lean_exe «transport-leanin-client-facade-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The pinned client telemetry behavior contract: loopback rows exercising the inert-by-default
+client telemetry seam on `Standalone` and multi-worker `Client` over HTTP/1.1 and HTTP/2:
+protocol hints, header preparation and injection per hop and attempt, retries, redirects, request
+and response payload accounting, and terminal lifecycle outcomes. Its root module arrives with
+the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-client-telemetry-contract» where
+  root := `ClientTelemetryContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The pinned client HTTP/2 duplex receive-cancellation behavior contract: one public
 `Standalone` connection carrying concurrent `.duplex` POST streams whose gated request
 `BodySource` offers one non-empty piece per peer response burst, the caller consuming

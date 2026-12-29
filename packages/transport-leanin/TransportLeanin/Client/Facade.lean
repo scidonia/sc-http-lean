@@ -143,13 +143,41 @@ private def endpointFor (config : Config) (origin : Http.Client.Origin) : Endpoi
     drainDeadlineMs := config.drainDeadlineMs
     maxBodyBytes := config.maxBodyBytes }
 
-private def settingsFor (config : Config) : PolicySettings :=
-  { profile := config.profile
-    signer := config.signer
-    now := config.now
-    retry := config.retry
-    redirectLimits := config.redirectLimits
-    maxBodyBytes := config.maxBodyBytes }
+private def cachedBackend? (impl : ClientImpl) (worker : Nat) (key : PoolKey) :
+    IO (Option Backend) :=
+  impl.state.atomically do
+    let st ← get
+    match findClientEntryIndex st.entries worker key with
+    | none => pure none
+    | some idx =>
+        match st.entries[idx]? with
+        | none => pure none
+        | some entry =>
+            match entry.status with
+            | .ready cb => pure (some cb.backend)
+            | .pending _ => pure none
+
+private def protocolHintFor (impl : ClientImpl) (binding : OwnerBinding)
+    (initialFacts : Option (Http.Client.Origin × PoolKey × EndpointConfig)) :
+    IO (Option Http.Protocol.Selected) := do
+  match initialFacts with
+  | none => pure none
+  | some (_, key, endpoint) =>
+      match ← cachedBackend? impl binding.worker key with
+      | some backend => Backend.protocolHint backend
+      | none => pure (fixedPlanProtocolHint endpoint)
+
+private def settingsFor (impl : ClientImpl) (binding : OwnerBinding)
+    (initialFacts : Option (Http.Client.Origin × PoolKey × EndpointConfig)) :
+    PolicySettings :=
+  { profile := impl.config.profile
+    signer := impl.config.signer
+    now := impl.config.now
+    retry := impl.config.retry
+    redirectLimits := impl.config.redirectLimits
+    maxBodyBytes := impl.config.maxBodyBytes
+    telemetry := impl.config.telemetry
+    protocolHint := protocolHintFor impl binding initialFacts }
 
 private def closeClientBackend (impl : ClientImpl) (cb : ClientBackend) :
     LeanIn.Task.Async (Except Error (Option Error)) := do
@@ -330,7 +358,6 @@ def Client.run (client : Client) (request : Request) :
       match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
       | some error => pure (.error (.transport error))
       | none =>
-          let settings := Internal.settingsFor impl.config
           let initialUrl := request.url
           let initialFacts :=
             match Http.Client.Origin.ofUrl? initialUrl with
@@ -338,6 +365,7 @@ def Client.run (client : Client) (request : Request) :
             | some origin =>
                 some (origin, impl.config.connection.poolKey origin,
                   Internal.endpointFor impl.config origin)
+          let settings := Internal.settingsFor impl binding initialFacts
           let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
             fun req limit => do
               match ← LeanIn.Task.Async.ofIO (Internal.checkUsable impl) with
@@ -398,7 +426,8 @@ def Client.openStream (client : Client) (request : Request)
               match ← Internal.acquireBackend impl binding key endpoint with
               | .error error => pure (.error (.stream (.transport error)))
               | .ok _ => do
-                  let settings := Internal.settingsFor impl.config
+                  let settings :=
+                    Internal.settingsFor impl binding (some (origin, key, endpoint))
                   let initialUrl := request.url
                   let openRaw : Request → Http.Session.StreamKind → Nat →
                       LeanIn.Task.Async

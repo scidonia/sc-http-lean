@@ -9,6 +9,7 @@ import Http.Client.Profile
 import Http.Client.Signer
 import Http.Policy.Redirect
 import Http.Policy.Retry
+import Http.Telemetry
 import Http.Wire.Types
 import TransportLeanin.Client.Connection
 import TransportLeanin.Client.OriginPool
@@ -43,5 +44,9 @@ structure Config where
   /-- Optional shared origin pool. `none` keeps private per-worker state that is closed with
   this client; `some pool` shares refcounted per-worker entries keyed by `PoolKey`. -/
   pool : Option OriginPool := none
+  /-- Observer-agnostic telemetry seam. The default is inert: no headers are prepared or
+  injected, no callback has an effect, and the client's behavior and connection identity are
+  unchanged. -/
+  telemetry : Http.Telemetry.Observer := {}
 
 end TransportLeanin.Client

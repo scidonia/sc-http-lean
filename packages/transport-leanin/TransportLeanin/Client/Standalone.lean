@@ -33,6 +33,7 @@ import Http.Client.Profile
 import Http.Client.Signer
 import Http.Session
 import Http.Session.Transport
+import Http.Telemetry
 import Http.Value
 import Http.Wire.Types
 import LeanIn.Runtime.Basic
@@ -87,6 +88,9 @@ structure Config where
   signer : Option Http.Client.RequestSigner := none
   /-- Injected timestamp source for the signer context. -/
   now : IO Nat := pure 0
+  /-- Observer-agnostic telemetry seam. The default is inert: no headers are prepared or
+  injected, no callback has an effect, and the standalone client's behavior is unchanged. -/
+  telemetry : Http.Telemetry.Observer := {}
 
 end Standalone
 
@@ -106,14 +110,16 @@ private def standaloneEndpoint (config : TransportLeanin.Client.Standalone.Confi
     drainDeadlineMs := config.drainDeadlineMs
     maxBodyBytes := config.destination.maxBodyBytes }
 
-private def standalonePolicy (config : TransportLeanin.Client.Standalone.Config) :
-    Internal.PolicySettings :=
+private def standalonePolicy (config : TransportLeanin.Client.Standalone.Config)
+    (backend : Internal.Backend) : Internal.PolicySettings :=
   { profile := config.profile
     signer := config.signer
     now := config.now
     retry := config.destination.retry
     redirectLimits := config.destination.redirectLimits
-    maxBodyBytes := config.destination.maxBodyBytes }
+    maxBodyBytes := config.destination.maxBodyBytes
+    telemetry := config.telemetry
+    protocolHint := Internal.Backend.protocolHint backend }
 
 private def checkRequestDestination (config : TransportLeanin.Client.Standalone.Config)
     (request : Request) : Except Error Http.Client.Origin :=
@@ -219,7 +225,7 @@ def run (s : Standalone) (request : Request) :
         match checkRequestDestination impl.config request with
         | .error err => pure (.error (.transport err))
         | .ok actualOrigin =>
-            let settings := standalonePolicy impl.config
+            let settings := standalonePolicy impl.config impl.backend
             let initialUrl := request.url
             let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
               fun req limit =>
@@ -266,7 +272,7 @@ def openStream (s : Standalone) (request : Request)
         match checkRequestDestination impl.config request with
         | .error err => pure (.error (.stream (.transport err)))
         | .ok actualOrigin =>
-            let settings := standalonePolicy impl.config
+            let settings := standalonePolicy impl.config impl.backend
             let initialUrl := request.url
             let openRaw : Request → Http.Session.StreamKind → Nat →
                 LeanIn.Task.Async
