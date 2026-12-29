@@ -11,6 +11,12 @@ Application-specific spans, metrics and logs stay in application code using the 
   lifecycle events, application-supplied route templates, retry/redirect observations,
   request-preparation hooks and payload-byte counts, and names no `Otel.*` identifiers.
   Core `Http` remains free of `LeanIn`, `Std.Async` and `Otel` imports.
+- `Http.Telemetry` is a public, user-supplied, composable value, not a closed adapter callback.
+  Applications may implement it or compose it with `http-otel` to record custom OTel counters,
+  gauges, histograms and logs from the seam's client/server observations, including client
+  request/response payload-byte increments during streaming and terminal totals plus status/error.
+  Core exposes observations only; the application chooses instrument type. No separate
+  client hook API is added, and generic logs are limited to failure/slow/abnormal outcomes.
 - `Http.Session.Config` accepts the seam with an inert default and invokes its per-attempt and
   per-hop hooks in the existing retry/redirect order; existing session behavior is unchanged
   when the seam is inert. The optional adapter maps the seam to `Otel.Observer`; it does not
