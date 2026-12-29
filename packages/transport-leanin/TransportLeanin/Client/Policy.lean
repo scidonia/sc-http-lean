@@ -22,6 +22,7 @@ import Http.Wire.Types
 import LeanIn.Task.Basic
 import TransportLeanin.Error
 import TransportLeanin.Client.Error
+import TransportLeanin.Client.CallOptions
 
 namespace TransportLeanin.Client.Internal
 
@@ -40,6 +41,34 @@ structure PolicySettings where
   /-- Read-only selected-protocol hint reported in `onClientStart`; `none` when the single
   adaptive handshake has not selected a protocol yet. -/
   protocolHint : IO (Option Http.Protocol.Selected) := pure none
+  /-- Client lifecycle token reported on every seam record; `0` when unallocated. -/
+  requestId : Nat := 0
+  /-- Resolved trace parent reported on every seam record; `none` when root. -/
+  parent : Option Http.Telemetry.TraceContext := none
+  /-- Optional bounded logical destination role reported on every seam record. -/
+  destinationRole : Option Http.Telemetry.DestinationRole := none
+
+/-- One call's resolved telemetry values, captured in the public entry before placement and
+token allocation so a `*On` request carries the caller's ambient local and its own token. -/
+structure ResolvedCall where
+  requestId : Nat
+  parent : Option Http.Telemetry.TraceContext
+  destinationRole : Option Http.Telemetry.DestinationRole
+
+/-- Resolve one call's parent (`explicit > ambient > none`) and allocate its lifecycle token.
+Reads the ambient task-local in the entry that runs this computation. -/
+def resolveCall (options : CallOptions) : LeanIn.Task.Async ResolvedCall := do
+  let parent ← captureParent options
+  let requestId ← LeanIn.Task.Async.ofIO Http.Session.nextRequestId
+  pure { requestId := requestId, parent := parent,
+         destinationRole := options.destinationRole }
+
+/-- Apply a resolved call's telemetry values to one request's policy settings. -/
+def applyResolvedCall (settings : PolicySettings) (call : ResolvedCall) : PolicySettings :=
+  { settings with
+    requestId := call.requestId
+    parent := call.parent
+    destinationRole := call.destinationRole }
 
 /-- Classify an adapter error for the retry policy: GOAWAY-unprocessed, a typed HTTP/2 protocol
 refusal (such as a peer reset) and active transport loss are retryable (subject to the request's
@@ -328,14 +357,19 @@ def redirectKindOfDecision :
 /-- Run `prepareHop` for `hop` on the hop's base request and merge any returned fields. -/
 def prepareHopRequest (settings : PolicySettings) (hop : Nat) (request : Request) :
     IO Request := do
-  let injected ← settings.telemetry.prepareHop { hop := hop } request
+  let injected ←
+    settings.telemetry.prepareHop
+      { hop := hop, requestId := settings.requestId, parent := settings.parent,
+        destinationRole := settings.destinationRole } request
   pure (mergePreparedHeaders request injected)
 
 /-- Run `prepareAttempt` for one attempt on the signed request and merge any returned fields. -/
 def prepareAttemptRequest (settings : PolicySettings) (hop attempt : Nat)
     (request : Request) : IO Request := do
   let injected ←
-    settings.telemetry.prepareAttempt { hop := hop, attempt := attempt } request
+    settings.telemetry.prepareAttempt
+      { hop := hop, attempt := attempt, requestId := settings.requestId,
+        parent := settings.parent, destinationRole := settings.destinationRole } request
   pure (mergePreparedHeaders request injected)
 
 /-- Record one positive payload-byte increment in the request totals and per-attempt bytes and
@@ -419,7 +453,9 @@ def emitAttempt (settings : PolicySettings)
     (hop attempt : Nat) (outcome : Http.Telemetry.Outcome) : IO Unit := do
   let bytes ← attemptBytes.get
   settings.telemetry.onAttempt
-    { hop := hop, attempt := attempt, outcome := outcome, bytes := bytes }
+    { hop := hop, attempt := attempt, outcome := outcome, bytes := bytes,
+      requestId := settings.requestId, parent := settings.parent,
+      destinationRole := settings.destinationRole }
 
 /-- Report one attempt's response bytes and outcome: the whole response increment (if any)
 precedes `onAttempt`. -/
@@ -456,7 +492,10 @@ def emitClientComplete (settings : PolicySettings) (request : Request)
       retries := totals.retries
       redirects := totals.redirects
       bytes := { requestBytes := totals.requestBytes
-                 responseBytes := totals.responseBytes } }
+                 responseBytes := totals.responseBytes }
+      requestId := settings.requestId
+      parent := settings.parent
+      destinationRole := settings.destinationRole }
 
 /-- Prepare one attempt's request for sending: record any whole-body request increment, wrap a
 source-backed body for per-piece request counting, and install the body-started observer. -/
@@ -610,7 +649,9 @@ def runBuffered (settings : PolicySettings)
         LeanIn.Task.Async.ofIO do
           let protocol ← settings.protocolHint
           settings.telemetry.onClientStart
-            { method := request.method, url := request.url, protocol := protocol }
+            { method := request.method, url := request.url, protocol := protocol,
+              requestId := settings.requestId, parent := settings.parent,
+              destinationRole := settings.destinationRole }
         let hopBase ← LeanIn.Task.Async.ofIO (prepareHopRequest settings 0 base)
         let totals ← LeanIn.Task.Async.ofIO (IO.mkRef ({} : TelemetryTotals))
         let bodyStarted? : Option (IO.Ref Bool) ←

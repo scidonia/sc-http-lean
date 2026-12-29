@@ -12,6 +12,7 @@
 -/
 import TransportLeanin.Client.Error
 import TransportLeanin.Client.Config
+import TransportLeanin.Client.CallOptions
 import TransportLeanin.Client.OriginPool
 import TransportLeanin.Client.Stream
 import TransportLeanin.Client.Standalone
