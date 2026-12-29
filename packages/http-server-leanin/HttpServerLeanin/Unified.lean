@@ -1,5 +1,5 @@
 /-
-  The unified H1/h2c serving routes over LeanIn's pinned group-carrier entrypoint.
+  The unified H1/h2c and TLS serving routes over LeanIn's pinned group-carrier entrypoint.
 
   The cleartext route accepts one group listener and selects the protocol for each connection from
   its buffered prefix without an HTTP/1.1 upgrade handshake: a connection whose prefix matches the
@@ -166,7 +166,7 @@ Parameters:
   `H2Options` (serverSettings, dispatch `.mailbox`/`.inline`, readControls,
   inlineResponsePrefetch, legacy telemetry/routeTemplate/streamLocal, serverTelemetry).
 - `onAccepted?`: observed once per accepted connection before protocol selection.
-- `readControls`: route read clock/deadline/stop arm applied to the sniff and per-protocol reads.
+- `readControls`: route read clock/deadline/stop arm applied to the sniff and H1 reads.
 - H2 option `readControls` applies to the H2 connection reader as on existing H2 routes.
 Returns the group's `Carriers cap × Except IO.Error Unit`, like the existing group routes; group
 startup/listener failures remain group-level, per-connection protocol/read/handler failures are
