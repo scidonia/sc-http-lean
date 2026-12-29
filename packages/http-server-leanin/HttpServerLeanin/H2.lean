@@ -1113,6 +1113,7 @@ private structure ConnectionRuntime where
   hooks : LeanIn.Runtime.Hooks
   dispatch : H2Dispatch
   io : ConnectionIo
+  initialPrefix : ByteArray
   inlineResponsePrefetch : Bool
   liveOwnerHandler : Bool
   events : Option (LeanIn.Task.Sync.Channel ServerEvent)
@@ -5904,7 +5905,7 @@ private def inlineConnectionCorePinned (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime)
     (serverSettings : Http.H2.ServerSettings) :
     LeanIn.Runtime.Pinned Unit := do
-  let handshake ← readHandshakePinned pc connection serverSettings ByteArray.empty
+  let handshake ← readHandshakePinned pc connection serverSettings connection.initialPrefix
   match handshake with
   | .error error =>
       let state : Http.H2.Server.State :=
@@ -5996,7 +5997,7 @@ private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
       connection.clock connection.readControls)
   let handshake : Except Http.H2.Server.ServerError
       (Http.H2.Server.ClientSettings × ByteArray) :=
-    await (readHandshakeMachine.run pc connection serverSettings ByteArray.empty)
+    await (readHandshakeMachine.run pc connection serverSettings connection.initialPrefix)
   match handshake with
   | .error error =>
       let state : Http.H2.Server.State :=
@@ -6027,7 +6028,8 @@ private def serveConnectionRuntime {cap : Nat} {Context : Type}
     (stage? : Option StageConnection)
     (io : ConnectionIo)
     (clock : LeanIn.Runtime.Clock)
-    (readControls : LeanIn.Runtime.PinnedRecvControls) :
+    (readControls : LeanIn.Runtime.PinnedRecvControls)
+    (initialPrefix : ByteArray := ByteArray.empty) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
   let boundOutcome ← (LeanIn.Runtime.PinnedConn.route pc).run
     (fun pc' => (pure pc' : LeanIn.Task.EAsync IO.Error LeanIn.Runtime.PinnedConn))
@@ -6082,6 +6084,7 @@ private def serveConnectionRuntime {cap : Nat} {Context : Type}
   let connection : ConnectionRuntime :=
     { handler := routeHandler, sinkHandler? := routeSinkHandler?,
       pool := pool, hooks := hooks, dispatch := options.dispatch, io := io
+      initialPrefix := initialPrefix
       inlineResponsePrefetch :=
         options.dispatch == .inline && options.inlineResponsePrefetch
       liveOwnerHandler := liveOwnerHandler
@@ -6166,7 +6169,8 @@ private def serveConnectionWithHandlers {cap : Nat} {Context : Type}
     (liveOwnerHandler : Bool)
     (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
-    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+    (pc : LeanIn.Runtime.PinnedConn)
+    (initialPrefix : ByteArray := ByteArray.empty) : LeanIn.Runtime.Pinned Unit := do
   match onAccepted? with
   | none => pure ()
   | some observe =>
@@ -6190,7 +6194,7 @@ private def serveConnectionWithHandlers {cap : Nat} {Context : Type}
       options.readControls.stop?.isSome
   let io := ConnectionIo.rawInline pc controlledReads
   match ← serveConnectionRuntime executor pool context handler? sinkHandler? onFailure options
-      liveOwnerHandler pc hooks stage? io clock readControls with
+      liveOwnerHandler pc hooks stage? io clock readControls initialPrefix with
   | .ok () => pure ()
   | .error error => throw error
 
@@ -6212,6 +6216,41 @@ private def serveEstablishedTlsH2 {cap : Nat} {Context : Type}
     LeanIn.Runtime.Pinned (Except IO.Error (Option ServerTlsFailure)) := do
   match ← serveConnectionRuntime executor pool context (some handler) none onFailure
       options false pc hooks stage? io clock readControls with
+  | .ok () =>
+      match ← ConnectionIo.shutdown io with
+      | .ok () => pure (.ok (← ConnectionIo.takeFailure? io))
+      | .error failure =>
+          let recorded? ← ConnectionIo.takeFailure? io
+          pure (.ok (some (recorded?.getD
+            (match failure with
+              | .transport error => .transport error
+              | .tls failure => failure))))
+  | .error error =>
+      let recorded? ← ConnectionIo.takeFailure? io
+      match recorded? with
+      | some failure => pure (.ok (some failure))
+      | none => pure (.error error)
+
+/-- Internal: serve one already-handshaken HTTP/2-over-TLS streaming-sink connection's inline
+protocol core on its owner lane: run the shared H2 connection runtime with the streaming-sink
+handler shape over the TLS seam, send the write-half shutdown on normal completion, and return the
+typed seam failure for the caller to report. `options` (dispatch, read controls, legacy telemetry,
+route template, stream-local factory and `serverTelemetry`) and `onFailure` are forwarded unchanged;
+no stage instrument is created. -/
+def serveEstablishedTlsH2Sink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (context : Context)
+    (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options)
+    (pc : LeanIn.Runtime.PinnedConn)
+    (hooks : LeanIn.Runtime.Hooks)
+    (io : ConnectionIo)
+    (clock : LeanIn.Runtime.Clock)
+    (readControls : LeanIn.Runtime.PinnedRecvControls) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Option ServerTlsFailure)) := do
+  match ← serveConnectionRuntime executor pool context none (some handler) onFailure
+      options false pc hooks none io clock readControls with
   | .ok () =>
       match ← ConnectionIo.shutdown io with
       | .ok () => pure (.ok (← ConnectionIo.takeFailure? io))
@@ -6311,6 +6350,22 @@ private def serveConnectionSink {cap : Nat} {Context : Type}
   serveConnectionWithHandlers executor pool context none (some handler) onFailure options
     liveOwnerHandler onAccepted? instrument? pc
 
+/-- Internal: serve one already-accepted HTTP/2 streaming-sink connection whose initial protocol
+bytes are supplied in `initialPrefix`, consumed in wire order before any socket read on both
+`.inline` and `.mailbox` dispatch. The unified route observes `onAccepted?` itself before protocol
+selection, so this bridge suppresses it, runs no stage instrument, and forwards `options`
+(including dispatch, read controls, legacy telemetry, route template, stream-local factory and
+`serverTelemetry`) and `onFailure` to the shared connection runtime. -/
+def serveUnifiedConnectionSink {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
+    (context : Context) (handler : H2ResponsePlanHandler Context)
+    (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (liveOwnerHandler : Bool)
+    (initialPrefix : ByteArray)
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit :=
+  serveConnectionWithHandlers executor pool context none (some handler) onFailure options
+    liveOwnerHandler none none pc initialPrefix
+
 /-- Serve one accepted HTTP/2-over-TLS connection with the trailer-aware handler shape. -/
 private def serveTlsConnectionWithHandler {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
@@ -6351,6 +6406,24 @@ private def serveH2GroupCarriersPinned {cap : Nat}
   catch error => do
     pool.shutdownAndWait
     throw error
+
+namespace H2Internal
+
+/-- Internal: run one unified group-carrier route over the H2-owned width-16 blocking pool: create
+the route's hooks and pool, start one `LeanIn.Runtime.serveGroupCarriers` listener passing
+`count?`, `forceHandoff` and `announce` through unchanged, deliver the pool and each accepted
+connection to `body`, and shut the pool down once the group returns or rethrow after shutting it
+down when the group start fails. No stage instrument is created or dumped. -/
+def serveUnifiedGroup {cap : Nat}
+    (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+    (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+    (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
+      LeanIn.Runtime.Pinned Unit) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH2GroupCarriersPinned executor p address count? forceHandoff announce body
+
+end H2Internal
 
 /-- Shared group-route internals for the trailer-aware and existing HTTP/2 entry points: start and
 dump the stage instrument, run `serveH2GroupCarriersPinned` with the H2 response-source pool, and
