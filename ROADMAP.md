@@ -39,9 +39,10 @@ Application-specific spans, metrics and logs stay in application code using the 
   `no-telemetry` target with zero `Otel` imports in its source closure; no provisional
   body-size Meter path is retained.
 - Reader-facing documentation for the core seam (`Http.Telemetry`, `Http.Session.Config.telemetry`,
-  and the `tests/telemetry/Check.lean` check command in `README.md`/`AGENTS.md`) is owned by TO
-  after the seam and adapters land; earlier items record the doc gap but do not edit outside their
-  owned paths.
+  the client/server telemetry options and lifecycle/parse-refusal/local-installation semantics,
+  and the `tests/telemetry/Check.lean` and telemetry contract check commands in `README.md`,
+  `AGENTS.md` and the package READMEs) is owned by TO after the seam and adapters land; earlier
+  items record the doc gap but do not edit outside their owned paths.
 - Generic HTTP spans stay semconv-clean; domain attributes, child spans, metrics and logs belong
   to application code, not to sc-http-lean's http route or client config. Long-lived WebSocket
   and SSE sessions are not mapped to one default HTTP request span; 101/handover ends the HTTP
@@ -150,6 +151,57 @@ Application-specific spans, metrics and logs stay in application code using the 
           "kind": "criterion",
           "from": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.4.0 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, and typed observer span/metric/log mapping: `Observer.HttpContext` fields (scheme, server address/port, network protocol name/version, validated urlTemplate), `SpanEnd.errorType?`, client `SpanEnd.resendCount?`, `Observer.parseRefusalStart`/`parseRefusalEnd` (method `_OTHER`, status 400, `http.parse_error`, no route/raw path), the four `MetricUpdate.bodySize` histograms in bytes, `requestDuration` in seconds, and `activeRequests` with unit `{request}` and no non-semconv request-count counter. It integrates with the client and server telemetry configurations and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; package documentation and the `AGENTS.md` check inventory record usage and limits.",
           "to": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.4.0 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, and typed observer span/metric/log mapping: `Observer.HttpContext` fields (scheme, server address/port, network protocol name/version, validated urlTemplate), `SpanEnd.errorType?`, client `SpanEnd.resendCount?`, `Observer.parseRefusalStart`/`parseRefusalEnd` (method `_OTHER`, status 400, `http.parse_error`, no route/raw path), the four `MetricUpdate.bodySize` histograms in bytes, `requestDuration` in seconds, and `activeRequests` with unit `{request}` and no non-semconv request-count counter. It integrates with the client and server telemetry configurations and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; README.md and AGENTS.md document the core `Http.Telemetry` module, `Http.Session.Config.telemetry`, the `tests/telemetry/Check.lean` check command, package usage and limits."
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "Extend TO documentation ownership to the package READMEs and record the client/server telemetry options and check-inventory documentation obligation from the S2 wiki doc-gap.",
+      "changes": [
+        {
+          "item": "TO",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-otel",
+            "docs/TELEMETRY.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/http-otel",
+            "docs/TELEMETRY.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/README.md",
+            "packages/http-server-leanin/README.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "TO",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "http-otel package build and focused contract cover W3C propagation, route-template validation, typed v0.4.0 observer metric/span/log mapping (HttpContext, errorType, resendCount, parse-refusal, bodySize/requestDuration/activeRequests), and no-telemetry import closure",
+            "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
+            "focused contract or composition example covers an application-supplied Http.Telemetry composed with the adapter, recording a custom client byte metric and an application log",
+            "README.md and AGENTS.md document Http.Telemetry, Http.Session.Config.telemetry, the tests/telemetry/Check.lean command and check-inventory entry, and the optional adapter usage; both review passes"
+          ],
+          "to": [
+            "http-otel package build and focused contract cover W3C propagation, route-template validation, typed v0.4.0 observer metric/span/log mapping (HttpContext, errorType, resendCount, parse-refusal, bodySize/requestDuration/activeRequests), and no-telemetry import closure",
+            "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
+            "focused contract or composition example covers an application-supplied Http.Telemetry composed with the adapter, recording a custom client byte metric and an application log",
+            "README.md, AGENTS.md and the package READMEs document Http.Telemetry, Http.Session.Config.telemetry, client/server telemetry options and lifecycle/byte/duration/parse-refusal/local-installation semantics, the tests/telemetry/Check.lean and telemetry contract commands in the check inventory, and optional adapter usage; both review passes"
+          ]
+        },
+        {
+          "item": "TO",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.4.0 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, and typed observer span/metric/log mapping: `Observer.HttpContext` fields (scheme, server address/port, network protocol name/version, validated urlTemplate), `SpanEnd.errorType?`, client `SpanEnd.resendCount?`, `Observer.parseRefusalStart`/`parseRefusalEnd` (method `_OTHER`, status 400, `http.parse_error`, no route/raw path), the four `MetricUpdate.bodySize` histograms in bytes, `requestDuration` in seconds, and `activeRequests` with unit `{request}` and no non-semconv request-count counter. It integrates with the client and server telemetry configurations and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; README.md and AGENTS.md document the core `Http.Telemetry` module, `Http.Session.Config.telemetry`, the `tests/telemetry/Check.lean` check command, package usage and limits.",
+          "to": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.4.0 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, and typed observer span/metric/log mapping: `Observer.HttpContext` fields (scheme, server address/port, network protocol name/version, validated urlTemplate), `SpanEnd.errorType?`, client `SpanEnd.resendCount?`, `Observer.parseRefusalStart`/`parseRefusalEnd` (method `_OTHER`, status 400, `http.parse_error`, no route/raw path), the four `MetricUpdate.bodySize` histograms in bytes, `requestDuration` in seconds, and `activeRequests` with unit `{request}` and no non-semconv request-count counter. It integrates with the client and server telemetry configurations and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; README.md, AGENTS.md and the package READMEs document the core `Http.Telemetry` module, `Http.Session.Config.telemetry`, client and server telemetry options/seams (`H2Options`/`H2InlineOptions` and H1 options, client config), lifecycle/byte/duration/parse-refusal/local-installation semantics, the `tests/telemetry/Check.lean` and telemetry contract check commands/inventory entries, package usage and limits."
         }
       ]
     }
@@ -278,7 +330,7 @@ Application-specific spans, metrics and logs stay in application code using the 
     {
       "id": "TO",
       "title": "Optional OpenTelemetry adapter package",
-      "outcome": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.4.0 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, and typed observer span/metric/log mapping: `Observer.HttpContext` fields (scheme, server address/port, network protocol name/version, validated urlTemplate), `SpanEnd.errorType?`, client `SpanEnd.resendCount?`, `Observer.parseRefusalStart`/`parseRefusalEnd` (method `_OTHER`, status 400, `http.parse_error`, no route/raw path), the four `MetricUpdate.bodySize` histograms in bytes, `requestDuration` in seconds, and `activeRequests` with unit `{request}` and no non-semconv request-count counter. It integrates with the client and server telemetry configurations and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; README.md and AGENTS.md document the core `Http.Telemetry` module, `Http.Session.Config.telemetry`, the `tests/telemetry/Check.lean` check command, package usage and limits.",
+      "outcome": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.4.0 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, and typed observer span/metric/log mapping: `Observer.HttpContext` fields (scheme, server address/port, network protocol name/version, validated urlTemplate), `SpanEnd.errorType?`, client `SpanEnd.resendCount?`, `Observer.parseRefusalStart`/`parseRefusalEnd` (method `_OTHER`, status 400, `http.parse_error`, no route/raw path), the four `MetricUpdate.bodySize` histograms in bytes, `requestDuration` in seconds, and `activeRequests` with unit `{request}` and no non-semconv request-count counter. It integrates with the client and server telemetry configurations and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; README.md, AGENTS.md and the package READMEs document the core `Http.Telemetry` module, `Http.Session.Config.telemetry`, client and server telemetry options/seams (`H2Options`/`H2InlineOptions` and H1 options, client config), lifecycle/byte/duration/parse-refusal/local-installation semantics, the `tests/telemetry/Check.lean` and telemetry contract check commands/inventory entries, package usage and limits.",
       "dependsOn": [
         "TS",
         "TC",
@@ -289,10 +341,12 @@ Application-specific spans, metrics and logs stay in application code using the 
         "TELEMETRY-SEAM"
       ],
       "ownedPaths": [
-        "packages/http-otel/",
+        "packages/http-otel",
         "docs/TELEMETRY.md",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "packages/transport-leanin/README.md",
+        "packages/http-server-leanin/README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -300,7 +354,7 @@ Application-specific spans, metrics and logs stay in application code using the 
         "http-otel package build and focused contract cover W3C propagation, route-template validation, typed v0.4.0 observer metric/span/log mapping (HttpContext, errorType, resendCount, parse-refusal, bodySize/requestDuration/activeRequests), and no-telemetry import closure",
         "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
         "focused contract or composition example covers an application-supplied Http.Telemetry composed with the adapter, recording a custom client byte metric and an application log",
-        "README.md and AGENTS.md document Http.Telemetry, Http.Session.Config.telemetry, the tests/telemetry/Check.lean command and check-inventory entry, and the optional adapter usage; both review passes"
+        "README.md, AGENTS.md and the package READMEs document Http.Telemetry, Http.Session.Config.telemetry, client/server telemetry options and lifecycle/byte/duration/parse-refusal/local-installation semantics, the tests/telemetry/Check.lean and telemetry contract commands in the check inventory, and optional adapter usage; both review passes"
       ],
       "commit": "http-otel: add optional OpenTelemetry adapter package"
     }
