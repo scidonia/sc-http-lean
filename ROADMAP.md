@@ -56,6 +56,38 @@ Application-specific spans, metrics and logs stay in application code using the 
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "Include the application-supplied seam composition path and custom client byte metric/log example in the optional adapter item, per user direction.",
+      "changes": [
+        {
+          "item": "TO",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "http-otel package build and focused contract cover W3C propagation, route-template validation, observer metric/span mapping, provisional body-size path and no-telemetry import closure",
+            "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
+            "docs and AGENTS check inventory updated; both review passes"
+          ],
+          "to": [
+            "http-otel package build and focused contract cover W3C propagation, route-template validation, observer metric/span mapping, provisional body-size path and no-telemetry import closure",
+            "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
+            "focused contract or composition example covers an application-supplied Http.Telemetry composed with the adapter, recording a custom client byte metric and an application log",
+            "docs and AGENTS check inventory updated; both review passes"
+          ]
+        },
+        {
+          "item": "TO",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.3.0 and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, span/metric/log mapping and isolated provisional body-size measurement, and integrates with the client and server telemetry configurations. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; package documentation and the `AGENTS.md` check inventory record usage and limits.",
+          "to": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.3.0 and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, span/metric/log mapping and isolated provisional body-size measurement, integrates with the client and server telemetry configurations, and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; package documentation and the `AGENTS.md` check inventory record usage and limits."
+        }
+      ]
+    }
+  ],
   "collector": "dag/http-telemetry",
   "base": "e51a749c06958cfa45f1b640d670bad9dcec1b6e",
   "merge": "merge",
@@ -174,7 +206,7 @@ Application-specific spans, metrics and logs stay in application code using the 
     {
       "id": "TO",
       "title": "Optional OpenTelemetry adapter package",
-      "outcome": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.3.0 and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, span/metric/log mapping and isolated provisional body-size measurement, and integrates with the client and server telemetry configurations. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; package documentation and the `AGENTS.md` check inventory record usage and limits.",
+      "outcome": "A new optional `packages/http-otel` package depends only on `leanin-otel-api` v0.3.0 and LeanIn v0.36.0, provides an `Otel.Observer`-backed `Http.Telemetry` implementation with W3C `traceparent`/`tracestate` extraction/injection, validated route templates, span/metric/log mapping and isolated provisional body-size measurement, integrates with the client and server telemetry configurations, and provides a documented/tested composition path for an application-supplied `Http.Telemetry` that records custom OTel counters/gauges/histograms and logs from the seam's client/server observations (including client request/response byte increments and terminal totals plus status/error). Generic logs remain limited to failure/slow/abnormal outcomes; application logs/metrics are emitted by application code or its seam implementation. A separate `no-telemetry` target builds with zero `Otel` modules/imports in its source closure; package documentation and the `AGENTS.md` check inventory record usage and limits.",
       "dependsOn": [
         "TS",
         "TC",
@@ -195,6 +227,7 @@ Application-specific spans, metrics and logs stay in application code using the 
       "evidence": [
         "http-otel package build and focused contract cover W3C propagation, route-template validation, observer metric/span mapping, provisional body-size path and no-telemetry import closure",
         "loopback integration contract exercises http-otel through the public client and server telemetry configurations",
+        "focused contract or composition example covers an application-supplied Http.Telemetry composed with the adapter, recording a custom client byte metric and an application log",
         "docs and AGENTS check inventory updated; both review passes"
       ],
       "commit": "http-otel: add optional OpenTelemetry adapter package"
