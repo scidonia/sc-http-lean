@@ -287,7 +287,7 @@ no socket, negotiation or IO is added, so requests, failures, connection sharing
 are unchanged. The observer is not part of `PoolKey` or `EndpointConfig`, so configurations
 differing only in `telemetry` share pool entries and connections. With a supplied observer, each
 accepted request through `Client.run`/`runOn`/`openStream`/`openStreamOn` and
-`Standalone.run`/`runOn`/`openStream`/`openStreamOn` opens one logical client span: pre-start
+`Standalone.run`/`runOn`/`openStream`/`openStreamOn` reports one logical client lifecycle: pre-start
 refusals (owner, closed, destination, placement, unsupported stream kind/options,
 `maxAttempts := 0`, base preparation failure) emit no callbacks; `onClientStart` reports the
 caller's method and URL and a protocol hint that is the fixed selected protocol (explicit

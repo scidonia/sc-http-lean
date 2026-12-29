@@ -47,10 +47,12 @@ imports only `Http.Value` and `Http.Protocol`; it opens no socket and reads no c
 
 `prepareHop` and `prepareAttempt` returned headers are merged over the request with same-name
 injection overriding existing fields, deterministically; an empty array leaves the request
-unchanged. In the core `Http.Session` and server routes, an exception raised by a hook or
-callback propagates unchanged from the entry point; it is not swallowed. `TransportLeanin` client
-hooks are not caught or typed: a throwing hook can stall the carrier run rather than return a
-typed error, so client hooks are expected not to throw and carry no typed-error return guarantee.
+unchanged. In the core `Http.Session`, an exception raised by a hook or callback propagates
+unchanged from the entry point; it is not swallowed. Server-route hook or callback exceptions are
+likewise not swallowed: they fail that request or connection through the route's existing failure
+path (see the server-adapter semantics below). `TransportLeanin` client hooks are not caught or
+typed: a throwing hook can stall the carrier run rather than return a typed error, so client
+hooks are expected not to throw and carry no typed-error return guarantee.
 Observation callbacks are called in the order the steps
 occur, immediately after the existing `Config.trace` event for the same step where one exists
 (payload increments for a whole response are reported after that trace event and before
@@ -157,8 +159,9 @@ Semantics:
   cancellation paths cannot double-report; a hook exception is not swallowed and fails that
   request/connection through the route's existing failure containment without a second completion.
 - For a parse refusal with no parsed head, `ServerStart` has `parseRefusal := true`, `method :=
-  none`, `routeTemplate := none` and `headers := #[]`; it starts when the head read yields a
-  malformed/limit/incomplete-head refusal, before the refusal response or connection close. For a
+  none`, `routeTemplate := none` and `headers := #[]`; it starts when a head read fails before a
+  head parses (malformed or limit refusal, incomplete head, read timeout, stop, or closed
+  connection), before the refusal response or connection close. For a
   parsed head, `parseRefusal := false`, `method := some head.method`, `routeTemplate :=
   config.routeTemplate head` and decoded header pairs are recorded. Route-template lookup happens
   exactly once per parsed head and is used for both refusal and dispatch lifecycles.
