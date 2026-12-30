@@ -1015,7 +1015,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   serves a filesystem path only (no abstract namespace), and offers no TLS, HTTP/2 or WebSocket over
   Unix. Its Linux-only contract `http-server-leanin-unix-streaming-sink-contract` is a non-default
   Lake target, not part of the default build or gate, covering rows R1–R11 with 324 assertions
-  across rows R1–R11 (real AF_UNIX clients, no wall-clock/elapsed assertion, optional injected
+  (real AF_UNIX clients, no wall-clock/elapsed assertion, optional injected
   `credentialReader?` for fail-closed rows).
 
 - Streaming-response-sink failure containment. On the two IP H1 sink routes, per-connection failures

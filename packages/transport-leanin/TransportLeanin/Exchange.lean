@@ -1,5 +1,6 @@
 /-
-  One HTTP/1.1 exchange over LeanIn's TCP carrier and, for `https`, the shared TLS session.
+  One HTTP/1.1 exchange over LeanIn's TCP carrier (or a supplied byte carrier, including the
+  Unix-domain carrier) and, for `https`, the shared TLS session.
 
   The pure `Http.Engine` owns the exchange state and every wire decision. This module owns the
   effects around it: resolve and connect the URL's authority, write the request actions

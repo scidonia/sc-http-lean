@@ -2,8 +2,8 @@ import Lake
 open Lake DSL
 
 /-!
-The `transport-leanin` package: the HTTP/1.1 adapter over LeanIn's TCP carrier and the shared
-`sc-tls-lean` session.
+The `transport-leanin` package: the HTTP/1.1 adapter over LeanIn's TCP and Unix-domain carriers
+and the shared `sc-tls-lean` session.
 
 `TransportLeanin` is the library and a default target. It carries one exchange over the TCP client
 `Config.clientKind` selects — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by default, whose

@@ -114,8 +114,8 @@ itself is pinned at `v0.37.0` (`2e26b6a4ba14334a3b6ccef70828019dda986a52`); `ben
 `tests/suite` and `tests/proxy` declare LeanIn directly at that pin. The local code is an adaptation, not a byte-for-byte
 copy: its declarations are re-expressed over this package's own runtime and connection types, and
 the upstream connection machine, middleware, contract, and stock-host modules are not carried.
-`leanin` is a Lake dependency for its concurrency runtime and TCP carrier; no local module imports
-or uses `LeanIn.Http`.
+`leanin` is a Lake dependency for its concurrency runtime, TCP carrier, and Unix-domain socket
+surface (`LeanIn.Net.Unix`); no local module imports or uses `LeanIn.Http`.
 
 ### Adapted files
 
