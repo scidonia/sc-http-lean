@@ -24,8 +24,8 @@ require http from "../.."
 /-- The OpenTelemetry observer API, pinned to the v0.4.0 release tag. -/
 require «leanin-otel-api» from git "https://github.com/scidonia/leanin-otel.git"@"v0.4.0" / "packages/api"
 
-/-- LeanIn, pinned to the same v0.36.0 release tag as the API package. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.36.0"
+/-- LeanIn, pinned to the same v0.37.0 release tag as the API package. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.37.0"
 
 /-- The adapter library. Its root module is `HttpOtel`, and the submodule glob adds every module
 under `HttpOtel/` as it lands. Check sources and the no-telemetry executable stay out of this

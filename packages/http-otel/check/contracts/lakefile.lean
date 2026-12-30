@@ -32,8 +32,8 @@ require «transport-leanin» from "../../../transport-leanin"
 drives. -/
 require «http-server-leanin» from "../../../http-server-leanin"
 
-/-- LeanIn, pinned to the same v0.36.0 release tag as the outer package. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.36.0"
+/-- LeanIn, pinned to the same v0.37.0 release tag as the outer package. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.37.0"
 
 /-- The shared TLS session, pinned to the same v0.9.0 release tag as the outer package. -/
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
