@@ -56,8 +56,9 @@ Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
   `packages/http-otel/check/NoTelemetryClosureContract.lean`, the only pin literal outside its
   initial owned paths.
 - **Docs after implementation.** U1 and U2 own code, contracts and build targets; DOC owns
-  reader-facing documentation and check inventory after both land. PIN owns the pin facts and
-  pin shape scripts; DOC reconciles documentation additions on the final tree.
+  reader-facing documentation, the performance route-count prose and check inventory after
+  both land. PIN owns the pin facts and pin shape scripts; DOC reconciles documentation
+  additions on the final tree.
 
 ## Not in this roadmap
 
