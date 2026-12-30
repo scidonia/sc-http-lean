@@ -40,7 +40,7 @@ single-topology pinned-placement route with one acceptor on the caller-owned loo
 on that loop over `Runtime.servePinned`, a lazy `PinnedBodyReader` cursor (bodyless reports
 `.end` without allocation and bodyful is live), and an optional response body source that takes
 the exact attested eager fixed fast path or streams on the route-owned width-4 blocking pool. The
-package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The package also provides two additive non-canonical unified H1/h2c streaming-sink routes, `serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`, which serve H1 and H2 streaming-sink plans on one cleartext or TLS listener with per-connection protocol selection and no legacy `Upgrade: h2c`. The eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) parse request heads and frame request bodies through the shared `Http.H1` and
+package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The package also provides two additive non-canonical unified H1/h2c streaming-sink routes, `serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`, which serve H1 and H2 streaming-sink plans on one cleartext or TLS listener with per-connection protocol selection and no legacy `Upgrade: h2c`. The twelve HTTP/1.1 serving routes (the nine core routes, the two IP H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`, and the Unix-domain H1 streaming-sink sibling `serveH1SinglePinnedStreamingSinkUnix`) parse request heads and frame request bodies through the shared `Http.H1` and
 `Http.Wire` code; `serveH2CarrierGroupPinnedStreaming` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core,
 `serveH2CarrierGroupPinnedStreamingInline` exposes the same h2c route as the `h2-carrier-group-pinned-streaming-inline` serving shape with fixed inline
 dispatch, and `serveH2SinglePinnedStreaming` exposes the caller-owned h2c route on LeanIn's public
@@ -49,10 +49,10 @@ route has a trailer-aware sibling entry point
 (`serveH2CarrierGroupPinnedStreamingTrailers`,
 `serveH2CarrierGroupPinnedStreamingInlineTrailers`, and
 `serveH2SinglePinnedStreamingTrailers`) taking an `H2TrailerStreamingHandler` over `H2Response`
-alongside the existing `H2StreamingHandler` routes. The five streaming-response-sink sibling entry points are
+alongside the existing `H2StreamingHandler` routes. The six streaming-response-sink sibling entry points are
 `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`,
-`serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and
-`serveH2SinglePinnedStreamingSink`. They expose runtime-neutral `Http.Server.StreamingResponseHead` and
+`serveH1SinglePinnedStreamingSinkUnix`, `serveH2CarrierGroupPinnedStreamingSink`,
+`serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink`. They expose runtime-neutral `Http.Server.StreamingResponseHead` and
 `Http.Server.ResponseSinkStatus`, opaque `HttpServerLeanin.ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`),
 `PinnedResponsePlan`, `ResponsePlan`, `PinnedResponsePlanHandler`, `PinnedStreamingRequest`, `PinnedBodyRead` and
 `PinnedStreamingBodyReader`, and opaque `HttpServerLeanin.H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`
@@ -84,6 +84,18 @@ boundary, and a deviation from the literal "driver on the shared Http core" word
 with on the pinned routes; `HttpServerLeanin.Upgrade` supplies the scoped, pinned handover
 continuation; and `HttpServerLeanin.WebSocket` supplies the reusable WebSocket server component
 and its route helpers, re-exported by `HttpServerLeanin`.
+
+The Unix-domain H1 streaming-sink sibling `HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix`
+serves `PinnedResponsePlanHandler` plans over a filesystem Unix-domain socket path (`ByteArray`)
+through `LeanIn.Net.Unix.servePinnedListener` on a caller-owned `CarrierLoop`. It shares the
+accepted-connection driver, parser, framing, `RequestLimits`, keep-alive, `autoContinue`, lifecycle,
+cancellation, containment and width-4 blocking pool with the IP single-pinned sink route, with no
+second accept loop, and adds pre-parse connection admission: `Admission.ConnectionFacts`,
+optional `connectionContext?`, required `onBodyFailure` and `onConnectionFailure`, and an optional
+`credentialReader?` test seam. A typed credential error or a throwing context factory fails the
+connection closed through `onConnectionFailure`; the route fabricates no IP address or port, and
+`ServerTelemetry` carries no address or port fields. It is a filesystem-path, Linux-only-contract
+first slice: no TLS, HTTP/2, WebSocket or abstract-namespace sockets over Unix.
 
 ## Requirements
 
@@ -325,9 +337,10 @@ matched-thread reference instance (LeanIn v0.34.0)**; the H1 reference verificat
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context, all fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points, two additive non-canonical unified H1/h2c streaming-sink routes (`serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`), the
+`import HttpServerLeanin` brings in the context, all fourteen canonical serving routes plus six streaming-response-sink sibling entry points (five IP plus the Unix-domain H1 sibling `serveH1SinglePinnedStreamingSinkUnix`) and three trailer-aware H2 sibling entry points, two additive non-canonical unified H1/h2c streaming-sink routes (`serveUnifiedCarrierGroupPinnedStreamingSink` and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`), the
 streaming-response-sink API types, the server-sent-events response module, and the WebSocket server
-component module.
+component module. Together these are 23 named serving entry points, or 25 including the two
+unified routes; the fourteen canonical route-table rows are unchanged.
 
 Every serving route is described on five axes: topology (`single` or `carrier-group`), placement
 (`pinned` or `queued`), handler contract (`streaming` or `buffered`), protocol (`h1` or `h2`), and
@@ -362,11 +375,12 @@ complete request body before dispatch.
 | `HttpServerLeanin.serveH2SinglePinnedStreaming` | Caller-owned h2c HTTP/2 route on LeanIn's public `Runtime.servePinned`. The caller supplies its own `CarrierLoop`, executor, handler context, address, `H2StreamingHandler Context` and required `onFailure : H2Failure → IO Unit`, with `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch : Bool := false`, inert `telemetry`, `routeTemplate`, `streamLocal` and `serverTelemetry : Option H2ServerTelemetry := none`, fixed `.inline` dispatch), `count?` and `announce`. `Runtime.servePinned` accepts on the caller's loop with `count?`/announce/close-once rollback and stop-safe drain, launches each accepted `PinnedConn` body non-blockingly on the accepting worker's owner lane with pinned delivery installed, and returns typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`) unchanged in `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`. The Pinned-native owner-lane connection loop, writer, body cursors, failure policy and non-attested blocking-pool response path (width `serveH2SharedPoolWidth = 16`) are `serveH2CarrierGroupPinnedStreaming`'s with fixed `.inline`; the owner-lane loop reads through `PinnedConn.recvOnDeliverRoute` or `PinnedConn.recvWithPinned` and writes through `PinnedConn.send`/`sendAll`, with no fixed/eager reader child or event channel (only off-owner completions lazily create the bounded targeted `LaneHandoff.Mpsc` handoff ring and its reader child); its trailer-aware sibling `serveH2SinglePinnedStreamingTrailers` takes an `H2TrailerStreamingHandler Context` over `H2Response`; non-fast inline streaming response pumps run as owner-lane `BlockingPool.spawnBlockingDirect` continuations returning to the owner so the owner observes a peer reset during a live response; an eligible strict attested eager response is delivered from its attested bytes on the owner lane regardless of the option; every non-head-only trailer-free response uses uniform non-final DATA plus one empty final DATA `END_STREAM` framing and every streaming pump is credit-bounded by `Http.H2.Server.maxResponsePendingBytes`; the route maps `inlineResponsePrefetch` for non-attested sources (default `false` streams every non-attested inline source; `true` opts non-attested inline sources into the bounded `h2InlineResponseBufferLimit` fast path for a known exact `source.length` at most 4096 with no `Trailer` header field as the caller's pre-read attestation); public route signatures are unchanged except for the additive option fields; the route owns and shuts down its response-source blocking pool (width `serveH2SharedPoolWidth = 16`, `shutdownAndWait` waits for every worker and is unbounded if a job never returns) and reads the diagnostic `H2_STAGE_INSTRUMENT` as `serveH2CarrierGroupPinnedStreaming` does. |
 | `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h1/carrier-group/pinned/streaming route cell. It takes a `PinnedResponsePlanHandler Context` over `PinnedStreamingRequest`, whose `body` is a `PinnedStreamingBodyReader` exposing chunked request trailers before `.end`; a `.finite` `ResponsePlan` is written by the existing response writer, while a `.streaming` plan commits and flushes its `StreamingResponseHead` before running its producer against an opaque `ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status`). The owner-lane driver services a capacity-1 `StreamJob` with retained `Submitted` read/job waits (`SelectArm.submitted`/`Submitted.cancelAndDrain`, `#233`), never uses the blocking pool for streaming plans, validates response trailers before any response byte, and closes the sink/cancels the producer on peer close/reset/route stop. A malformed request head is answered with a fixed bounded HTTP/1.1 `400` response (no reflected bytes, `Content-Length: 0`, `Connection: close`) and closes only that connection; truncated/timed-out/closed head reads and pre-head handler/plan failures write zero response bytes, and post-head producer failures leave the committed head and any already-written pieces without a terminal chunk while siblings and the accept group keep serving and the route result stays `.ok ()`. The route takes an additive trailing optional `onBodyFailure : IO.Error → IO Unit := fun _ => pure ()`, invoked once on the connection's owner lane with the exact `IO.Error` for each contained per-connection failure (an answered malformed-head `400` is a request refusal and does not invoke it; the default no-op is documented silent containment; a callback throw remains group-fatal), followed by the additive trailing optional `autoContinue : Bool := true` (`Expect: 100-continue` interim policy: default sends exactly `HttpServerLeanin.H1.continueBytes` before dispatch for a valid bodyful `Expect: 100-continue`; `false` answers `417` with `Content-Length: 0`, one `Connection: close`, empty reason phrase and no body read, handler dispatch or `onBodyFailure` report; bodyless, unknown `Expect` and no `Expect` are unchanged; admission `400`/`501`/`431`/`413` refusals run first with no interim). Listener, bind, startup, accept and executor-stop failures remain group-fatal and surface as the route's error. |
 | `HttpServerLeanin.serveH1SinglePinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h1/single/pinned/streaming route cell on a caller-owned `CarrierLoop` (`n = 1`). It takes the same `PinnedResponsePlanHandler Context`, `PinnedStreamingRequest`/`PinnedStreamingBodyReader` and opaque `ResponseSink`; `.finite` plans use the existing response writer and `.streaming` plans commit/flush the head before the owner-lane producer, expose chunked request trailers before `.end`, use no blocking-pool worker for streaming plans, and preserve the single-pinned route's typed refusals, stop-safe drain, containment and width-4 finite compatibility pool. A malformed request head is answered with the same fixed bounded HTTP/1.1 `400` response (no reflected bytes, `Content-Length: 0`, `Connection: close`) and closes only that connection; truncated/timed-out/closed head reads and pre-head handler/plan failures write zero response bytes, and post-head producer failures leave the committed head and any already-written pieces without a terminal chunk while siblings keep serving and the route result stays `.ok ()`. Each contained error is reported once to the required `onBodyFailure` (an answered malformed-head `400` is a request refusal and invokes no callback); a callback throw stops accepting and returns the route's error, while startup, listener, accept and executor-stop failures remain group-fatal. The route also takes an additive trailing optional `autoContinue : Bool := true` after `readControls` (the required `onBodyFailure` position is unchanged): default-enabled valid bodyful `Expect: 100-continue` requests receive exactly `HttpServerLeanin.H1.continueBytes` before dispatch, `autoContinue := false` answers `417` with `Content-Length: 0`, one `Connection: close`, empty reason phrase and no body read, handler dispatch or `onBodyFailure` report, and bodyless, unknown `Expect` and no `Expect` requests are unchanged; admission `400`/`501`/`431`/`413` refusals run before the continue decision with no interim. |
+| `HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix` | Unix-domain H1 streaming-response-sink sibling entry point reusing the h1/single/pinned/streaming route cell over a filesystem Unix-domain socket path (`ByteArray`) on a caller-owned `CarrierLoop` (`n = 1`), served through `LeanIn.Net.Unix.servePinnedListener` with one acceptor on worker 0's owner lane. It takes the same `PinnedResponsePlanHandler Context`, `PinnedStreamingRequest`/`PinnedStreamingBodyReader` and opaque `ResponseSink`, `RequestLimits`, `count?`, `announce : ByteArray → LeanIn.Runtime.ListenerRoute → IO Unit` receiving the exact bound path bytes, required `onBodyFailure`, defaulted `onAccepted?`, `readControls`, `autoContinue`, `connectionContext? : Option (Admission.ConnectionFacts → Context → IO Context) := none`, required `onConnectionFailure`, defaulted `telemetry?`, and an optional trailing `credentialReader?` test seam. At accepted-connection body entry on the owner lane and before any head read, context factory or `onAccepted?`, it reads the peer credentials once (default `LeanIn.Net.Unix.pinnedPeerCredentials`), builds `Admission.ConnectionFacts` (`path : ByteArray`, `peerCredentials : LeanIn.Net.Unix.PeerCredentials`), maps a typed credential error through `Admission.peerCredentialsError` and reports it once to `onConnectionFailure`, and fails closed with zero response bytes and no head/request parse, factory, `onAccepted?`, handler, `onBodyFailure` or request/limit lifecycle while sibling connections keep serving; a throwing factory reports its exact `IO.Error` once and fails closed identically, and a throwing `onConnectionFailure` surfaces as `.error (.failed callbackError)`. Parser, limits, keep-alive, `autoContinue`, lifecycle, cancellation, containment, typed pre-start refusals (`.nonOwner`/`.unregisteredThread`/`.stoppedLane` bind nothing) and the width-4 blocking pool are shared with the IP single-pinned sink route, with no second accept loop; no IP address or port is queried or fabricated; the contract and peer-credential semantics are Linux-only; no TLS, HTTP/2, WebSocket or abstract-namespace sockets over Unix. |
 | `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h2/carrier-group/pinned/streaming route cell and `H2Options.dispatch` (`.mailbox` default or `.inline`). It takes an `H2ResponsePlanHandler Context`; a `ResponsePlanResult.finite` response delegates to the existing H2 fast paths, while `.streaming` validates status/head-only/trailers before any byte, commits the head on the owner lane, and runs the producer off-owner against an opaque `H2ResponseSink` (`ready`/`write`/`end`/`waitClosed`/`status` EAsync operations) through a capacity-1 `StreamJob` with response-credit backpressure, trailers/end framing, reset/GOAWAY/stop cancellation and no blocking-pool pinning. An optional trailing `(ownerLaneHandler : Bool := false)` selects the opt-in bodyful `.mailbox` receiver execution: `true` runs a bodyful `.mailbox` handler as a plain `Task.Async` receiver through `connection.spawnWorker` with the firing worker's owner-lane identity, while the mailbox channel, per-stream cursor, bounded capacity, pending queue, credit reporting and reset/GOAWAY drain are unchanged; `false` keeps the existing compiled receiver and handler behavior byte-for-byte. |
 | `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink` | Streaming-response-sink sibling entry point reusing the h2/carrier-group/pinned/streaming route cell with fixed `.inline` dispatch and `H2InlineOptions`. It takes an `H2ResponsePlanHandler Context` and preserves the inline finite fast paths; streaming plans commit the head on the owner lane and run the producer off-owner through the same capacity-1 `StreamJob`/sink-op path as the group sink sibling, with status/head-only/trailer refusal, credit-bounded writes and reset/GOAWAY/stop cancellation. |
 | `HttpServerLeanin.serveH2SinglePinnedStreamingSink` | Streaming-response-sink sibling entry point reusing the h2/single/pinned/streaming route cell on the caller-owned `CarrierLoop` with fixed `.inline` dispatch and `H2InlineOptions`. It takes an `H2ResponsePlanHandler Context`, delegates `.finite` results to the existing single-route delivery, and commits/flushes streaming heads before off-owner capacity-1 `StreamJob` producers, with the same `H2ResponseSink` operations, trailer/end framing, credit backpressure, cancellation and typed refusals as the group sink siblings. |
 
-Failure containment of the streaming-response-sink routes. The two H1 sink routes contain every
+Failure containment of the streaming-response-sink routes. The two IP H1 sink routes contain every
 per-connection failure as described under the HTTP/1.1 request-head and connection-failure
 narrative below: a malformed request head is answered with the fixed bounded `400`, head-read
 failures write zero response bytes, pre-head handler/plan failures write zero response bytes, and
@@ -389,7 +403,8 @@ and `serveTlsUnifiedCarrierGroupPinnedStreamingSink`) serve the same H1/H2 sink 
 cleartext or TLS listener with per-connection protocol selection and connection-local failure
 containment; see `### Unified cleartext and TLS streaming-sink routes`.
 
-On both H1 streaming-response-sink routes the additive trailing optional
+On the three H1 streaming-response-sink routes (the two IP H1 sink routes and the Unix-domain
+`serveH1SinglePinnedStreamingSinkUnix`) the additive trailing optional
 `autoContinue : Bool := true` governs `Expect: 100-continue`. A bodyful request whose `Expect`
 field lists the `100-continue` token (comma-split, trimmed, ASCII case-insensitive, the
 `HttpServerLeanin.H1.expectsContinue` rule) receives exactly
@@ -402,7 +417,7 @@ runs first and unchanged: a `400`, `501`, `431` or `413` refusal is written and 
 `100`, and an over-limit fixed body keeps its existing `413`. A bodyless request (including
 `Content-Length: 0`), an unknown `Expect` token or no `Expect` leaves the route's behavior
 unchanged with no `100` and no `417`; no interim is written after a final response head, and the
-HTTP/2 routes never write an HTTP/1.1 interim. Before this option the two routes sent no interim
+HTTP/2 routes never write an HTTP/1.1 interim. Before this option the two IP routes sent no interim
 for `Expect: 100-continue` and had no `417` path: the `417` refusal is the explicit
 `autoContinue := false` behavior rather than a preserved refusal.
 
@@ -749,7 +764,7 @@ harness drives it as `h1-single-pinned-streaming-1` (`bench-serving --mode h1-si
 the contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its behavior in 346
 PASS assertions across rows R1–R8 (including R8 owner-lane/refusals/containment/stop-drain) with no measured values asserted.
 
-The eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) answer a request whose framing fields they cannot process before the handler
+The twelve HTTP/1.1 serving routes (the nine core routes, the two IP H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`, and the Unix-domain H1 streaming-response-sink sibling `serveH1SinglePinnedStreamingSinkUnix`) answer a request whose framing fields they cannot process before the handler
 runs. A malformed, non-decimal, or duplicated `Content-Length`, a `Content-Length` together with
 `Transfer-Encoding`, a transfer-coding list that does not end in `chunked`, or a `chunked` coding
 before the final one is `400`; a final `chunked` behind a coding this server does not decode is
@@ -757,7 +772,7 @@ before the final one is `400`; a final `chunked` behind a coding this server doe
 returned as an ordinary response before any response byte is written; the only switching-protocols
 head they write is a `serveH1CarrierGroupPinnedStreamingUpgrade` handover.
 
-On the two H1 streaming-response-sink routes (`serveH1CarrierGroupPinnedStreamingSink` and
+On the two IP H1 streaming-response-sink routes (`serveH1CarrierGroupPinnedStreamingSink` and
 `serveH1SinglePinnedStreamingSink`), a request head the `Http.H1` parser refuses — including a
 bare-LF line ending, a malformed request line, an invalid method, target or version, and a
 malformed or obs-fold field line — is answered with a fixed, bounded HTTP/1.1 `400` response
@@ -781,7 +796,44 @@ executor-stop failures remain group-fatal and surface as the route's error rathe
 swallowed by per-connection containment; non-sink H1 routes keep their malformed-head throw and
 handler-error group-fatal behavior.
 
-The eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`) reuse the connection for the next request when the request and the response
+`serveH1SinglePinnedStreamingSinkUnix` adds pre-parse connection admission to the shared H1
+single-pinned streaming-sink driver. It binds a filesystem Unix-domain socket path (`ByteArray`) on
+the caller-owned `CarrierLoop` through `LeanIn.Net.Unix.listener.bind`, captures the exact bound
+path bytes with `LeanIn.Net.Unix.listener.sockName`, and serves through
+`LeanIn.Net.Unix.servePinnedListener`; `announce` receives the exact bound path `ByteArray` and its
+`ListenerRoute` once, no IP address or port is queried or fabricated, and the bound path is unlinked
+and immediately rebindable after the count-bounded route returns `.ok ()`. `count?`, stop-safe drain,
+the width-4 blocking pool shutdown and error wrapping, and typed pre-start refusals (`.nonOwner`,
+`.unregisteredThread`, `.stoppedLane`, which bind nothing, announce nothing and run no handler)
+match `serveH1SinglePinnedStreamingSink`. At each accepted connection's body entry, on the owner
+lane and before any head read, context factory or `onAccepted?`, the route reads the connection's
+peer credentials once: through `credentialReader?` when supplied (an optional test seam defaulting
+to the real `LeanIn.Net.Unix.pinnedPeerCredentials` kernel snapshot), otherwise through
+`pinnedPeerCredentials`. `HttpServerLeanin.Admission.ConnectionFacts` carries the public fields
+`path : ByteArray` and `peerCredentials : LeanIn.Net.Unix.PeerCredentials` with `BEq`,
+`DecidableEq` and a custom `Repr`. A typed `LeanIn.Net.Unix.PeerCredentialsError` is mapped by
+`HttpServerLeanin.Admission.peerCredentialsError`: `.unsupported` becomes the user error
+`Unix peer credentials are unsupported on this host` and `.unavailable cause` becomes
+`Unix peer credentials are unavailable: {cause}`. `connectionContext? = some factory` runs
+`factory facts handlerContext` in `IO` on the owner lane once per connection after the credential
+read and before `onAccepted?` and handler dispatch, deriving the immutable per-connection context
+that every keep-alive request on that connection observes; `connectionContext? = none` keeps the
+static `handlerContext` unchanged. A typed credential error or a throwing factory fails the
+connection closed: zero response bytes, no head or request parse, no factory (on a credential
+error), no `onAccepted?`, no handler, no `onBodyFailure`, no request or limit lifecycle, the exact
+mapped or thrown `IO.Error` reported once to the required `onConnectionFailure` on the owner lane,
+and the connection body returns normally so siblings and the route keep serving with `.ok ()`. A
+throw from `onConnectionFailure` itself is not caught: it fails the connection body and surfaces
+as the route's `.error (.failed callbackError)` after drain. The separate required `onBodyFailure`
+keeps the shared single-pinned sink route's post-admission role for contained request and
+connection failures; admission failures report only to `onConnectionFailure` and never to
+`onBodyFailure`. Request parsing, limits (`400`/`501`/`431`/`413` and streaming body/chunked-trailer
+caps), keep-alive reuse, `autoContinue`, lifecycle, cancellation and the width-4 blocking pool are
+shared with `serveH1SinglePinnedStreamingSink`, with no second accept loop. The route serves
+filesystem Unix-domain paths only: no abstract-namespace sockets, and no TLS, HTTP/2 or WebSocket
+over Unix.
+
+The twelve HTTP/1.1 serving routes (the nine core routes, the two IP H1 streaming-response-sink siblings `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`, and the Unix-domain H1 streaming-response-sink sibling `serveH1SinglePinnedStreamingSinkUnix`) reuse the connection for the next request when the request and the response
 are both HTTP/1.1 and neither names `Connection: close`; any other ordinary exchange ends the
 connection after its response. A connection a `serveH1CarrierGroupPinnedStreamingUpgrade` handover took over never returns to
 the HTTP request loop.
@@ -879,7 +931,7 @@ answered `413` before the handler runs. A chunked body that crosses its cap is n
 the handler's response: the connection closes without a status, and the pinned route's body reader
 reports the cap error.
 
-`RequestLimits` is unchanged by the two H1 streaming-response-sink routes' additive trailing
+`RequestLimits` is unchanged by the three H1 streaming-response-sink routes' additive trailing
 `autoContinue : Bool := true` option; admission's `400`, `501`, `431` and `413` refusals precede
 the continue decision, so an over-limit fixed body keeps its existing `413` with no `100` interim.
 
@@ -888,12 +940,18 @@ The H1 serving routes also accept an inert-by-default trailing
 `serveH1CarrierGroupPinnedStreamingSink`, `serveH1CarrierGroupPinnedStreamingUpgrade`,
 `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1SingleQueuedBuffered`,
 `serveH1SinglePinnedStreaming`, `serveH1SinglePinnedStreamingSink`,
-`serveH1CarrierGroupPinnedBuffered`, and the TLS H1 routes
+`serveH1SinglePinnedStreamingSinkUnix`, `serveH1CarrierGroupPinnedBuffered`, and the TLS H1 routes
 (`serveTlsH1CarrierGroupPinnedStreaming`, `serveTlsH1CarrierGroupPinnedStreamingUpgrade`).
 `serveH1CarrierGroupPinnedDispatch` and
 `serveH1CarrierGroupPinnedDispatchWithReport` take it as `DispatchOptions.telemetry?`;
 `StdHandler.Config.telemetry?` and `Compat.Config.telemetry?` carry the same option. Omitted and
-explicit `none` are inert with no callback, clock read or behavior change.
+explicit `none` are inert with no callback, clock read or behavior change. `ServerTelemetry` carries
+no address or port fields, and the Unix route `serveH1SinglePinnedStreamingSinkUnix` calls no
+IP-specific peer or port observation and reports no synthetic address or port: its `announce`
+callback receives the exact bound path bytes and `ListenerRoute` outside the telemetry records.
+Applications that wire `HttpOtel.ServerOptions` into the H1 telemetry adapter omit `serverAddress?`
+and `serverPort?` for Unix connections rather than supplying the socket path or a synthetic
+address/port.
 
 `serveH2CarrierGroupPinnedStreaming` serves h2c HTTP/2 over LeanIn's pinned group-carrier entrypoint, with the same executor,
 caller handler context, carrier count, address and `count?`/`forceHandoff`/`announce` startup
@@ -1739,7 +1797,10 @@ HTTP/2 start or lifecycle record.
 ## Build and check
 
 Run the build and the package checks from the repository root through the root dev shell. No check
-target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
+target is a default target and none takes arguments. The Linux-only
+`http-server-leanin-unix-streaming-sink-contract` is a non-default target: it is not built or run by
+a plain default `lake build` and is not part of the repository default gate, and it does not run on
+non-Linux hosts. The C3–C12 route checks, the W2 upgrade
 contract, the C2 pinned-upgrade contract, the WebSocket server component contract, the H1
 machine-seam contract, the H1 compatibility
 fast-path contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1
@@ -2014,6 +2075,19 @@ removes the temporary directory and runs under an outer timeout:
 nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unified-sink-contract && tmp=$(mktemp -d "${TMPDIR:-/tmp}/unified-sink-peer.XXXXXX") && cc -O2 -Wall -Wextra -o "$tmp/server-tls-h2-peer" check/contracts/server-tls-h2-peer.c -lssl -lcrypto && timeout --kill-after=1s 150s lake exe http-server-leanin-unified-sink-contract --peer "$tmp/server-tls-h2-peer"; status=$?; if [ -n "${tmp:-}" ]; then rm -rf "$tmp"; fi; exit $status'
 ```
 
+The Unix-domain H1 streaming-sink contract (`http-server-leanin-unix-streaming-sink-contract`,
+rows `R1`–`R11`) is a Linux-only, non-default Lake target: it is not built or run by a plain
+default `lake build`, is not part of the repository default gate, and does not run on non-Linux
+hosts. It drives real AF_UNIX clients against a check-owned temporary filesystem socket path
+through the public `HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix` route, with one optional
+injected `credentialReader?` for the fail-closed rows and no wall-clock or elapsed-time assertion.
+It prints one `PASS`/`FAIL` line per assertion, reports 324 assertions across rows R1–R11, and
+exits nonzero on failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-unix-streaming-sink-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-unix-streaming-sink-contract'
+```
+
 The HTTP/2 contract targets run from the package directory as outer-package executables; the
 gated credit and reset-drain contracts, the HTTP/2 dispatch and inline fast-path contracts, and
 the failure, seam, shared-serve, caller-owned serve and pinned raw-op contracts run under an
@@ -2105,6 +2179,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-server-tls-h2-contract` | Check-owned loopback contract for H2 over TLS through the fixed inline owner-lane route: preface/SETTINGS, multiplexed streams, flow control, reset, GOAWAY, ALPN `h2` mapping/refusal, TLS 1.2 refusal and h2c control rows. |
 | `http-server-leanin-server-tls-upgrade-contract` | Check-owned loopback contract for WSS and the unified ALPN listener: handshake/frame echo/close over TLS, no raw TCP access after 101, clean close versus truncation, unified `h2`/`http/1.1`/`allowNone` mapping and refusal, sibling failure isolation and cleanup. |
 | `http-server-leanin-unified-sink-contract` | Check-owned loopback cleartext and TLS contract for the public `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` and `HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` routes across rows `U1`-`U12` including `U11-E`: segmented and buffered h2c preface prefix preservation under `.mailbox` and `.inline`, concurrent H1/h2c streaming plans with backpressure and empty-write behavior, unknown/garbage preface H1 `400` refusal, partial/truncated/stop/deadline/EOF connection-local containment, H1 `RequestLimits`/`autoContinue`/`onAccepted?`/`announce`, callback routing (`onBodyFailure` vs `onFailure`), both-branch `ServerTelemetry`/`H2ServerTelemetry` with inert defaults and option forwarding, TLS ALPN H1/h2 selection, pre-bind `.refused .setup none` for released and empty-ALPN contexts, `.unsupportedAlpn` refusal, handshake/truncation containment, TLS H1 streaming semantics including `Connection: close` (`U11-E`), and TLS both-branch telemetry; it compiles the tracked `check/contracts/server-tls-h2-peer.c` peer for `--peer <path>`, prints one `PASS`/`FAIL` line per assertion and exits nonzero on failure. |
+| `http-server-leanin-unix-streaming-sink-contract` | Check-owned Linux-only AF_UNIX contract for the public `HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix` route over a check-owned temporary filesystem socket path with real AF_UNIX clients and real kernel peer credentials: R1 `fixed-chunked-keepalive-host-parity-announce-telemetry-cleanup`, R2 `streaming-sink-owner-lane-backpressure-sibling`, R3 `half-close-finite-and-streaming`, R4 `abort-before-first-byte-and-midstream`, R5 `peer-credential-success-and-static-context`, R6 `factory-once-before-head-and-accepted`, R7 `fail-closed-credential-error-with-limits-control`, R8 `fail-closed-factory-error-and-callback-error`, R9 `request-limit-lifecycle-independence`, R10 `stop-drain-and-listener-cleanup`, and R11 `prestart-refusals-bind-nothing`. It prints one `PASS`/`FAIL` line per assertion, reports 324 assertions across R1–R11 with no wall-clock or elapsed assertion, uses one optional injected `credentialReader?` seam for the fail-closed rows, and exits nonzero on failure. It is a non-default target, not built or run by a plain default `lake build` or the repository default gate, and Linux-only (no non-Linux claim). |
 
 The contracts under `check/contracts/` are a nested Lake package; each contract is its own
 executable built and run from that directory, linking the same native libraries as the route
@@ -2223,12 +2298,13 @@ The three trailer-aware sibling entry points
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineTrailers`, and
 `HttpServerLeanin.serveH2SinglePinnedStreamingTrailers` take an `H2TrailerStreamingHandler` over
 `H2Response` and reuse the three H2 route-matrix cells above; they add no canonical route-table
-rows, benchmark arms, or changes to the 20/26/17 arm counts. The five streaming-response-sink sibling entry points
+rows, benchmark arms, or changes to the 20/26/17 arm counts. The six streaming-response-sink sibling entry points
 `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink`,
 `HttpServerLeanin.serveH1SinglePinnedStreamingSink`,
+`HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix`,
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink`,
 `HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink`, and
-`HttpServerLeanin.serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. They take `PinnedResponsePlanHandler`/`H2ResponsePlanHandler` over opaque `ResponseSink`/`H2ResponseSink` tokens, commit/flush the streaming head before the producer, keep `.finite` delivery unchanged, run H1 on the owner lane and H2 off-owner through capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and preserve the canonical table and arm counts.
+`HttpServerLeanin.serveH2SinglePinnedStreamingSink` reuse the five corresponding route-matrix cells (the Unix-domain H1 sibling reuses the h1/single/pinned/streaming cell); they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts. The Unix-domain H1 sibling adds no canonical route row and no benchmark arm, and the canonical table stays at fourteen rows. They take `PinnedResponsePlanHandler`/`H2ResponsePlanHandler` over opaque `ResponseSink`/`H2ResponseSink` tokens, commit/flush the streaming head before the producer, keep `.finite` delivery unchanged, run H1 on the owner lane and H2 off-owner through capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream, and preserve the canonical table and arm counts.
 
 The four existing server-side TLS listener routes `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH2CarrierGroupPinnedStreaming`, `HttpServerLeanin.serveTlsH1CarrierGroupPinnedStreamingUpgrade` and `HttpServerLeanin.serveTlsCarrierGroupPinned` and the two additive unified H1/h2c streaming-sink routes `HttpServerLeanin.serveUnifiedCarrierGroupPinnedStreamingSink` and `HttpServerLeanin.serveTlsUnifiedCarrierGroupPinnedStreamingSink` are additive non-canonical wrappers over the existing H1/H2/upgrade and streaming-sink route cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts, and are described under `## Server-side TLS` and `### Unified cleartext and TLS streaming-sink routes`.
 
@@ -2274,6 +2350,8 @@ bounded mailbox. `Dispatch.*` types and `Dispatch.lean` are unchanged.
 | `H2ResponsePlanResult` | no old name (H2 plan result) | `.finite H2Response` or `.streaming StreamingResponseHead H2ResponsePlan` |
 | `H2ResponsePlanHandler` | no old name (H2 sink handler) | handler alias `Context → H2Request → EAsync IO.Error H2ResponsePlanResult` |
 | `ReadControls` | `PinnedReadControls` | optional `clock?`, `stop?`, `readDeadline?`; fields and defaults unchanged |
+| `Admission.ConnectionFacts` | no old name (Unix admission facts) | public fields `path : ByteArray` and `peerCredentials : LeanIn.Net.Unix.PeerCredentials`; `BEq`, `DecidableEq` and a custom `Repr`; immutable per-connection admission data read on the owner lane before any head read, factory or `onAccepted?` |
+| `Admission.peerCredentialsError` | no old name (Unix credential error mapping) | maps `LeanIn.Net.Unix.PeerCredentialsError` to the exact `IO.Error` reported once to `onConnectionFailure`: `.unsupported` becomes `userError "Unix peer credentials are unsupported on this host"` and `.unavailable cause` becomes `userError "Unix peer credentials are unavailable: {cause}"` |
 
 Unchanged names: `RequestLimits`, `PinnedRequest`, `PinnedBodyReader`, `PinnedHandover`,
 `PinnedHandlerResult`, `UpgradeChannel`, `HandoverRefusal`, `H2Failure`, `H2Request`,
@@ -2533,6 +2611,7 @@ The single-route wrappers use `Runtime.servePinned` and `Runtime.serveSingleOwne
 | --- | --- |
 | `serveH1SinglePinnedBuffered` | `Runtime.serveSingleOwner` single-owner direct route; 1 acceptor on the caller loop, worker 0 pinned lane |
 | `serveH1SinglePinnedStreaming` | `Runtime.servePinned` caller-owned single pinned route |
+| `serveH1SinglePinnedStreamingSinkUnix` | `LeanIn.Net.Unix.listener.bind`/`sockName`, `LeanIn.Net.Unix.servePinnedListener`, `LeanIn.Net.Unix.pinnedPeerCredentials`: caller-owned filesystem Unix-domain path listener, exact bound path bytes, per-connection peer-credential snapshot and fail-closed pre-parse admission |
 | `serveH2SinglePinnedStreaming` | `Runtime.servePinned` caller-owned single pinned h2c route |
 | `serveH1CarrierGroupPinnedStreaming` | `Runtime.serveGroupCarriers` pinned group-carrier route |
 | `serveH1CarrierGroupPinnedStreamingUpgrade` | `Runtime.serveGroupCarriers` pinned group-carrier route with handover |

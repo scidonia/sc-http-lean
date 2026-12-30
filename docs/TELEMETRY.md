@@ -179,11 +179,21 @@ Routes accepting a trailing `telemetry? : Option ServerTelemetry := none` are
 `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingSink`,
 `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`,
 `serveH1CarrierGroupQueuedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`,
-`serveH1SinglePinnedStreamingSink`, `serveH1CarrierGroupPinnedBuffered`, and the TLS H1 routes
+`serveH1SinglePinnedStreamingSink`, `serveH1SinglePinnedStreamingSinkUnix`,
+`serveH1CarrierGroupPinnedBuffered`, and the TLS H1 routes
 (`serveTlsH1CarrierGroupPinnedStreaming`, `serveTlsH1CarrierGroupPinnedStreamingUpgrade`).
 `serveH1CarrierGroupPinnedDispatch` and
 `serveH1CarrierGroupPinnedDispatchWithReport` take it through `DispatchOptions.telemetry?`.
 `StdHandler.Config.telemetry?` and `Compat.Config.telemetry?` are `Option ServerTelemetry := none`.
+
+`ServerTelemetry` carries no address or port fields: its fields are `observer`, `routeTemplate`,
+`onStart`, `onComplete`, `localContext` and `nowMs`, and neither `ServerStart` nor `ServerComplete`
+carries an address or port. The Unix-domain H1 route `serveH1SinglePinnedStreamingSinkUnix` calls no
+IP-specific peer or port observation and reports no synthetic address or port; its `announce`
+callback receives the exact bound filesystem path `ByteArray` and `ListenerRoute` outside the
+telemetry records. Applications wiring `HttpOtel.ServerOptions` into `HttpOtel.Server` omit
+`serverAddress?` and `serverPort?` for Unix connections instead of supplying the socket path or a
+synthetic address/port.
 
 Semantics:
 
@@ -427,6 +437,11 @@ Pass that record as the trailing `telemetry?` option on an H1 route (for example
 `StdHandler.Config.telemetry?` or `Compat.Config.telemetry?`. The `observer` field remains the
 application seam for `onServerComplete`; the adapter records its own spans and metrics from
 `onStart`/`onComplete`.
+
+For Unix-domain connections served through `serveH1SinglePinnedStreamingSinkUnix`, omit
+`serverAddress?` and `serverPort?` from `HttpOtel.ServerOptions` rather than supplying the socket
+path or a synthetic address/port: `ServerTelemetry` carries no address or port fields, the Unix
+route reports no synthetic address or port, and raw paths never enter adapter attributes.
 
 Semantics:
 
@@ -784,6 +799,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-telemetry-contract` | `SH1-NORMAL` to `SH1-INERT` | Public H1 routes with `ServerTelemetry` active and inert over loopback. |
 | `http-server-leanin-h2-telemetry-contract` | `H2T1`-`H2T9` legacy plus `H2S1`-`H2S10` start-seam rows | Public H2 group/inline/single routes with legacy observers, start/complete `serverTelemetry` seam, route templates, stream locals, decoded headers, hook failures and raw h2c loopback peer. |
 | `http-server-leanin-unified-sink-contract` | `U1`-`U12` including `U11-E` | Public cleartext and TLS unified H1/h2c streaming-sink routes, protocol selection/refusals, backpressure, callbacks and telemetry; compiles `check/contracts/server-tls-h2-peer.c` for `--peer`. |
+| `http-server-leanin-unix-streaming-sink-contract` | `R1`-`R11` (324 assertions) | Public `HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix` route over check-owned temporary filesystem AF_UNIX socket paths with real AF_UNIX clients, real kernel peer credentials and one optional injected `credentialReader?` seam for fail-closed rows; covers shared sink wire/telemetry parity with `ServerTelemetry` carrying no address/port, peer-credential admission, `ConnectionFacts`, `connectionContext?`, `onConnectionFailure` and pre-start refusals. Linux-only, non-default target, not built or run by a plain default `lake build` and not part of the repository default gate. |
 | `http-otel-focused-contract` | `F1`-`F3`, `F5`-`F7` (including the `CP-S2` Session rows) | Public `HttpOtel` values and adapters over in-memory seam values and recording `Otel.Observer` handles. |
 | `http-otel-client-parenting-contract` | `CP-S2-*` (4 rows) | Public `HttpOtel.ClientAdapter` callbacks and `Mapping.clientContext` parent mapping, token keying/fallback, role redaction and unsampled no-work. |
 | `http-otel-server-h2-start-contract` | `SH2S1`-`SH2S8` | Public `HttpOtel.ServerH2StartAdapter` start/complete/local semantics and preserved legacy completion-only `ServerH2Adapter`. |

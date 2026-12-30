@@ -1,9 +1,11 @@
 # transport-leanin
 
-The HTTP/1.1 adapter over LeanIn's TCP carrier and the shared TLS session. One exchange runs over
-one TCP client — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by default, or the ordinary
-`LeanIn.Net.Tcp.Client` selected with `Config.clientKind := .ordinary`; the pure `Http.Engine`
-decides every wire outcome, and an `https` exchange drives a `Tls.Session` over that same carrier.
+The HTTP/1.1 adapter over LeanIn's carrier and the shared TLS session. The TCP one-shot exchange
+runs over one TCP client — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by default, or the
+ordinary `LeanIn.Net.Tcp.Client` selected with `Config.clientKind := .ordinary` — and a separate
+fixed-authority `TransportLeanin.Unix` carrier runs an `http` exchange over one filesystem-path
+Unix-domain socket; the pure `Http.Engine` decides every wire outcome, and an `https` exchange
+drives a `Tls.Session` over that same TCP carrier.
 The pooled and multiplexed `TransportLeanin.Client` routes (`Client`, `Standalone`, `OriginPool`)
 also carry verified TLS HTTP/2 under explicit `.http2` with ALPN `h2` on one reused connection,
 and under adaptive HTTPS `.negotiate`, which chooses one HTTP/2 connection actor or a seeded
@@ -24,7 +26,7 @@ client, whose release reaches `closePinned`, the package's one pinned teardown, 
 owner-lane. The TLS session runs over the same record either way. The module also exposes
 `InternalTesting.connectionWithTransport`, a public test-only constructor that builds a
 `Connection` over a supplied record, so a check can complete an exchange over an in-memory carrier
-that is not a pinned TCP client.
+that is not a pinned TCP client or Unix-domain carrier.
 
 The module also carries the pinned HTTP/2 session route: a session opens response streams over
 one long-lived pinned connection through `h2Pool` → `Pool.toTransport` → `Session.openStream`, and
@@ -227,6 +229,77 @@ connect-placement, wake-key, owner-affinity, pinned-receive and outbound-mailbox
 `check/contracts/`, and the top-level `check/H2OutboundLaneHandoffContract.lean`, unified
 stream policy contract `check/ClientStreamPolicyContract.lean` and client streaming contract
 `check/ClientStreamingContract.lean`, described under Build and check.
+
+## Unix-domain carrier
+
+`TransportLeanin.Unix` is the path-pinned HTTP/1.1 client carrier over a filesystem-path Unix-domain
+socket. It is `http`-only and additive: it does not change the TCP one-shot exchange, the pooled or
+multiplexed `Client` routes, or the `Client`/`Standalone` facades.
+
+`FixedAuthority` is the connection's one canonical authority. Its constructor is private and its
+public fields are the read-only canonical `host : String` and `port : Nat` (default `80`);
+`FixedAuthority.of? (host : String) (port : Nat := 80) : Option FixedAuthority` is the only
+builder. `of?` refuses an empty host, brackets, whitespace and control characters, a host carrying
+an embedded port, and a port outside 1..65535; it lowercases an accepted host, validates a
+colon-bearing host through `Http.Url.parse?` as an unbracketed RFC 3986 IPv6 literal, and stores
+it unbracketed. `FixedAuthority.hostHeader : FixedAuthority → String` renders the canonical `Host`
+value as `Http.Url.authorityHost host` plus `:port` only when `port != 80`.
+
+`TransportLeanin.Unix.carrier` adapts an owner-lane `LeanIn.Runtime.PinnedConn` obtained from
+`LeanIn.Net.Unix.connectPinned` to the exchange seam's `Transport` record. Its read arms
+`PinnedConn.recvWith?` with the exchange's relative or absolute per-read bound and the caller's
+stop token at most 65536 bytes per call (a per-call deadline or stall maps to `.deadline`, and a
+caller stop that won maps to `.ok none`); its send elides empty bytes and writes non-empty bytes
+through `sendAllAsync`; its release closes the pinned connection on worker 0's lane through
+`Pinned.start`, mapping a refused, failed, cancelled or lane-stopped close to `.cleanupFailed`.
+`TransportLeanin.Unix.sessionTransport` is the public `Http.Session.Transport
+TransportLeanin.Error IO` over a `path : ByteArray`, a `FixedAuthority`, a `TransportLeanin.Config`,
+the supplied executor and carrier loop, and a `controls : IO TransportLeanin.Controls` factory.
+
+For every `send` or `sendBounded?`, `sessionTransport` validates the request before any connect or
+write: the URL scheme (compared lowercased) must be `http` (otherwise `.unsupportedScheme`), its
+effective port must be 1..65535 and equal the fixed authority's port and its lowercased host must
+equal the authority's host (otherwise `.invalidUrl`), and the request must carry exactly one `Host`
+field whose value equals `authority.hostHeader` exactly; an absent, duplicate or differing `Host`
+is `.invalidHost`. The transport never injects, replaces, trims or canonicalizes `Host`: the
+caller supplies the canonical value, and on a followed redirect the caller's `Http.Session`
+`prepareHop` hook must supply it. An accepted request is mapped for the exchange to scheme `http`,
+the stored canonical host and port, and the caller's path and query; the caller's own `Request`
+value stays unchanged.
+
+The owner-lane precondition runs next, before anything is enqueued, connected or written: the
+calling OS thread must be the supplied carrier loop's exact recorded owner thread, must own a
+registered carrier loop, and the executor must not be stopping; any other caller returns typed
+`.connectFailed` and queues nothing. A fresh carrier is opened and dispatched on worker 0's pinned
+lane for each `send`/`sendBounded?`, so retry attempts use fresh carriers. `connectPinned` receives
+the configured connect timeout clamped to `UInt32` and reduced by the floored whole-millisecond
+remainder of `Controls.deadlineAt`; an already-set stop refuses `.protocolFailed .cancelled` before
+connect, an already-reached absolute deadline refuses `.connectFailed` before connect, and a
+deadline reached after connect closes the fresh connection explicitly before any exchange starts.
+The exchange then carries one closing whole-response HTTP/1.1 exchange under the caller's
+`Controls`, so cancellation and relative/absolute deadline behavior match the carrier seam.
+
+`TransportLeanin.exchangeOverTransport (config : Config) (request : Request) (controls : Controls)
+(transport : Transport) (limit? : Option Nat := none) : EA Response` is the public whole-response
+entry over a supplied byte-carrier record. It validates and renders the request before any carrier
+write and closes the supplied carrier exactly once on every path — validation refusal, write, read
+or protocol failure, cancellation, deadline, over-limit refusal and success. A close failure beside
+a primary failure joins both as `.cleanupFailed` naming the primary and the release failure; a
+close failure on an otherwise successful exchange is the returned `.cleanupFailed`.
+
+`sendBounded?` supplies its body limit to the bounded exchange, so a response whose body crosses
+the limit fails typed `.protocolFailed (.wire (.bodyTooLarge limit))`, wrapped as
+`Http.Session.BoundedFailure.error`; there is no unbounded fallback. Through
+`Http.Session.Session`, same-authority redirects follow the shared `Http.Session` policy, and a
+same-authority followed hop needs its canonical `Host` from the caller's `prepareHop` or is
+refused `.invalidHost`; a cross-authority redirect's foreign hop is refused `.invalidUrl` before
+any connect or write on that hop, while the shared policy strips `Authorization`, `Cookie` and
+`Proxy-Authorization` on that hop. Retry and redirect policy remain those of `Http.Session`.
+
+First-slice limits: `sessionTransport` exposes only `send` and `sendBounded?`; `sendSource?`,
+`openStream?` and `openStreamPolicy?` are `none`. There is no pooling or connection reuse, no
+`Client` or `Standalone` facade change, no TLS over Unix (the scheme is always `http`), no HTTP/2
+or WebSocket over Unix, and only a filesystem socket path is supported (no abstract namespace).
 
 ## Client facade
 
@@ -863,7 +936,9 @@ the large-body non-retaining benchmark is `bench/scripts/run-client-large-body.s
 non-retaining benchmark is `bench/scripts/run-client-http2-nonretaining-bench.sh`, the
 HTTPS/TLS client H2 vs H1 benchmark is `bench/scripts/run-tls-client-bench.sh`, and the mixed
 HTTP/2 and HTTP/1.1 client benchmark is `bench/scripts/run-client-h2-mixed-bench.sh` with shape
-contract `bench/contracts/h2-client-flow-shape.sh`. All are described
+contract `bench/contracts/h2-client-flow-shape.sh`. The Linux-only Unix-domain carrier contract
+`transport-leanin-unix-carrier-contract` (`check/UnixCarrierContract.lean`, rows UNIX1–UNIX10) is
+also described under Build and check. All are described
 under Build and check, with the recorded benchmark rows in `docs/PERFORMANCE.md`; the large-body
 run is recorded under **Recorded non-retaining H1 client streaming benchmark (LeanIn v0.34.0)**,
 the HTTP/2 run is recorded under **Recorded non-retaining HTTP/2 client streaming benchmark
@@ -1082,7 +1157,13 @@ and runtime verification**.
 | `TransportLeanin.Negotiation.openStream : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Stream)` / `openExchange : Config → Request → Controls → Task.EAsync Error (Except Http.Protocol.Refusal Exchange)` | The one-shot exchange routes plan under `planHttp1` first and stay HTTP/1.1-engine routes: an unsupported preference or scheme returns `.error refusal` before any carrier or socket work (`.negotiate` falls back to HTTP/1.1 TLS on `https`, explicit `.http2` on `https` is refused typed, `.http3` is reserved); a supported plan calls the existing `openStream`/`openExchange` with the plan's ALPN offer, leaving transport failures on the `Error` channel. The pooled/multiplexed client routes do not go through this one-shot wrapper; HTTPS `.negotiate` there selects H2 or the seeded H1 TLS pool from one verified TLS handshake. |
 | `Http.Protocol` | The pure decision surface: `Preference`, `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, `decide`, and the policy helpers `Preference.isAutomatic`, `Preference.requestsHttp3` and `automaticAlpn`; no IO, clock, socket, or runtime. `decide .http3` returns the typed `.reserved .http3` refusal, and automatic `.negotiate` never offers `h3`. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange; `Outbound.connect` applies `clock`, `stop`, `readDeadline` and `deadlineAt` to its handshake and dispatcher-lane connection reads. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
-| `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
+| `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. The additive `Error.unsupportedScheme`, `Error.invalidUrl` and `Error.invalidHost` constructors render `unsupported scheme: ...`, `invalid URL: ...` and `invalid host: ...` respectively. |
+| `TransportLeanin.Unix.FixedAuthority` | The Unix carrier's canonical connection authority with private constructor and public read-only canonical `host : String` and `port : Nat` (default `80`), built only by `FixedAuthority.of?`. |
+| `TransportLeanin.Unix.FixedAuthority.of? : String → Nat → Option FixedAuthority` | `FixedAuthority.of? host port := 80` refuses an empty host, brackets, whitespace and control characters, an embedded port and a port outside 1..65535; lowercases an accepted host, validates a colon-bearing host through `Http.Url.parse?` as an unbracketed RFC 3986 IPv6 literal, and stores it unbracketed. |
+| `TransportLeanin.Unix.FixedAuthority.hostHeader : FixedAuthority → String` | Renders the canonical `Host` value as `Http.Url.authorityHost host` plus `:port` only when `port != 80`. |
+| `TransportLeanin.Unix.carrier : Executor cap → LeanIn.Runtime.PinnedConn → TransportLeanin.Transport` | Adapts an owner-lane `PinnedConn` from `LeanIn.Net.Unix.connectPinned` to the exchange seam's byte-carrier record: 65536-byte bounded cancelable read, send-all of non-empty bytes, and owner-lane close through `Pinned.start`. |
+| `TransportLeanin.Unix.sessionTransport : ByteArray → FixedAuthority → Config → Executor cap → LeanIn.Runtime.Io.CarrierLoop → IO Controls → Http.Session.Transport TransportLeanin.Error IO` | The fixed-authority `Http.Session.Transport`: validates scheme `http`, URL authority and the single exact canonical `Host` before any connect or write, exposes only `send` and `sendBounded?`, opens one fresh pinned Unix carrier per call and closes it exactly once. |
+| `TransportLeanin.exchangeOverTransport : Config → Request → Controls → Transport → Option Nat → EA Response` | Carries one whole HTTP/1.1 response over a supplied byte-carrier record, closing it exactly once on every path; a close failure beside a primary failure joins both as `.cleanupFailed`. |
 
 `Stream.read?` delivers `Http.StreamPiece.data` and `Http.StreamPiece.trailers` in engine order. The
 body is never assembled here: each data piece is one chunk as the engine emitted it. The trailer
@@ -1377,6 +1458,26 @@ omitted, the check notes that those peer cases are skipped while setup/load refu
 All paths name artifact copies, never generated paths in the package tree.
 
 The package's checks stay here; the repository conformance suite does not collect them.
+
+The Linux-only Unix-domain carrier contract is `transport-leanin-unix-carrier-contract`
+(`check/UnixCarrierContract.lean`, root module `UnixCarrierContract`, `srcDir := "check"`, native
+link args `-luv -lssl -lcrypto`). It is a non-default Lake target: a plain default `lake build`
+does not build it, it is not part of the repository default gate, and it does not run on non-Linux
+hosts. It uses temporary filesystem socket paths with no external network or external process, and
+prints one `PASS UNIX<n>` or `FAIL UNIX<n>: detail` line per row, exiting nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-unix-carrier-contract && lake exe transport-leanin-unix-carrier-contract'
+```
+
+Its ten rows are `UNIX1` fixed-authority validation and canonicalization; `UNIX2` fixed-length
+exchange and canonical URL and `Host` mapping; `UNIX3` chunked exchange and non-default port;
+`UNIX4` authority and single-`Host` refusal before connect/write with acceptance control; `UNIX5`
+same-authority redirect follow versus absent-`Host` refusal; `UNIX6` cross-authority redirect
+refusal and credential stripping; `UNIX7` retry preservation with fresh carriers; `UNIX8` bounded
+body limit and capability surface; `UNIX9` owner-lane precondition and `connectPinned`; and
+`UNIX10` cancellation, deadline, and bounded close including the `exchangeOverTransport`
+close-count seam.
 
 The client facade behavior contract is `transport-leanin-client-facade-contract`. It runs from
 the package directory with its check-owned in-process loopback HTTP/1.1 and HTTP/2 peer on
@@ -2400,4 +2501,7 @@ or persistent buffer; its non-retaining merge batch is bounded by the stream rec
 inbound DATA frame is possible under the advertised 16,384-octet frame limit. The HTTP/2
 receive-window settings are opt-in and default to the 65,535-octet windows with immediate credit
 return; raising them trades memory for flow-control headroom and is not a claimed default.
-`Accept-Encoding` is not sent and no decoding is performed.
+`Accept-Encoding` is not sent and no decoding is performed. The Unix-domain client carrier is
+fixed-authority and filesystem-path only: it speaks `http` over a Unix socket, exposes only
+whole-response `send`/`sendBounded?`, and adds no pooling, streaming, source, TLS, HTTP/2,
+WebSocket or `Client`/`Standalone` facade support.
