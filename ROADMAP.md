@@ -180,6 +180,38 @@ Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "DOC must reconcile docs/PERFORMANCE.md route-count prose with the Unix sink route",
+      "changes": [
+        {
+          "item": "DOC",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "AGENTS.md",
+            "README.md",
+            "docs/TELEMETRY.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/route-matrix-shape.sh"
+          ],
+          "to": [
+            "AGENTS.md",
+            "README.md",
+            "docs/TELEMETRY.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "bench/contracts/agents-inventory.sh",
+            "bench/contracts/route-matrix-shape.sh",
+            "docs/PERFORMANCE.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/http-unix-sockets",
@@ -320,7 +352,8 @@ Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
         "packages/http-server-leanin/README.md",
         "packages/transport-leanin/README.md",
         "bench/contracts/agents-inventory.sh",
-        "bench/contracts/route-matrix-shape.sh"
+        "bench/contracts/route-matrix-shape.sh",
+        "docs/PERFORMANCE.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
