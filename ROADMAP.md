@@ -52,6 +52,9 @@ Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
   is never rewritten. Same-authority redirects follow existing policy; a cross-authority
   redirect fails the check before any connect or write; retry and credential-stripping
   behavior are preserved.
+- **Pin assertion surface.** PIN also owns the LeanIn pin assertion in
+  `packages/http-otel/check/NoTelemetryClosureContract.lean`, the only pin literal outside its
+  initial owned paths.
 - **Docs after implementation.** U1 and U2 own code, contracts and build targets; DOC owns
   reader-facing documentation and check inventory after both land. PIN owns the pin facts and
   pin shape scripts; DOC reconciles documentation additions on the final tree.
@@ -69,6 +72,115 @@ Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "PIN needs the http-otel no-telemetry closure pin assertion path",
+      "changes": [
+        {
+          "item": "PIN",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "AGENTS.md",
+            "README.md",
+            "docs/PERFORMANCE.md",
+            "docs/TELEMETRY.md",
+            "docs/THIRD_PARTY.md",
+            "bench/lakefile.lean",
+            "bench/lake-manifest.json",
+            "bench/contracts/h1-verification-shape.sh",
+            "bench/contracts/h3-client-contract.md",
+            "bench/contracts/h3-client-shape.sh",
+            "bench/contracts/leanin-0360-shape.sh",
+            "bench/contracts/leanin-0370-shape.sh",
+            "bench/contracts/performance-doc-shape.sh",
+            "bench/scripts/H1-VERIFICATION.md",
+            "bench/scripts/run-h3-client-bench.sh",
+            "packages/http-otel/lakefile.lean",
+            "packages/http-otel/lake-manifest.json",
+            "packages/http-otel/README.md",
+            "packages/http-otel/check/contracts/lakefile.lean",
+            "packages/http-otel/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/http-server-leanin/README.md",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-leanin/README.md",
+            "packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md",
+            "packages/transport-quic/lakefile.lean",
+            "packages/transport-quic/lake-manifest.json",
+            "packages/transport-quic/README.md",
+            "packages/transport-quic/tests/contract-package.sh",
+            "packages/transport-quic/tests/package-contract.md",
+            "packages/transport-quic/tests/fixtures/leanin-v0.36.0.bundle",
+            "packages/transport-quic/tests/fixtures/leanin-v0.37.0.bundle",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/websocket-leanin/README.md",
+            "tests/proxy/lakefile.lean",
+            "tests/proxy/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json"
+          ],
+          "to": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "AGENTS.md",
+            "README.md",
+            "docs/PERFORMANCE.md",
+            "docs/TELEMETRY.md",
+            "docs/THIRD_PARTY.md",
+            "bench/lakefile.lean",
+            "bench/lake-manifest.json",
+            "bench/contracts/h1-verification-shape.sh",
+            "bench/contracts/h3-client-contract.md",
+            "bench/contracts/h3-client-shape.sh",
+            "bench/contracts/leanin-0360-shape.sh",
+            "bench/contracts/leanin-0370-shape.sh",
+            "bench/contracts/performance-doc-shape.sh",
+            "bench/scripts/H1-VERIFICATION.md",
+            "bench/scripts/run-h3-client-bench.sh",
+            "packages/http-otel/lakefile.lean",
+            "packages/http-otel/lake-manifest.json",
+            "packages/http-otel/README.md",
+            "packages/http-otel/check/contracts/lakefile.lean",
+            "packages/http-otel/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/http-server-leanin/README.md",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-leanin/README.md",
+            "packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md",
+            "packages/transport-quic/lakefile.lean",
+            "packages/transport-quic/lake-manifest.json",
+            "packages/transport-quic/README.md",
+            "packages/transport-quic/tests/contract-package.sh",
+            "packages/transport-quic/tests/package-contract.md",
+            "packages/transport-quic/tests/fixtures/leanin-v0.36.0.bundle",
+            "packages/transport-quic/tests/fixtures/leanin-v0.37.0.bundle",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/websocket-leanin/README.md",
+            "tests/proxy/lakefile.lean",
+            "tests/proxy/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "packages/http-otel/check/NoTelemetryClosureContract.lean"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/http-unix-sockets",
   "base": "fa1034d25435b1f7f0cae1ead1d8fc0f149908b0",
   "merge": "merge",
@@ -128,7 +240,8 @@ Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
         "tests/proxy/lakefile.lean",
         "tests/proxy/lake-manifest.json",
         "tests/suite/lakefile.lean",
-        "tests/suite/lake-manifest.json"
+        "tests/suite/lake-manifest.json",
+        "packages/http-otel/check/NoTelemetryClosureContract.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
