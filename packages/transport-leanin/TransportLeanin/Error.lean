@@ -21,6 +21,9 @@ inductive Error where
   | unsupportedScheme (scheme : String)
   /-- The URL cannot be handed to the carrier: an empty host, or a port outside 1..65535. -/
   | invalidUrl (detail : String)
+  /-- The request's `Host` field does not match the fixed authority: absent, duplicated, or
+  differently spelled. The transport never injects, rewrites, or canonicalizes `Host`. -/
+  | invalidHost (detail : String)
   /-- Name resolution produced no address, or failed. -/
   | resolveFailed (detail : String)
   /-- No resolved address could be connected to, including a connect timeout or a connect refused
@@ -52,6 +55,7 @@ def Error.toString : Error → String
   | .unsupportedScheme scheme =>
       s!"unsupported scheme: {scheme} (this adapter carries http and https)"
   | .invalidUrl detail => s!"invalid URL: {detail}"
+  | .invalidHost detail => s!"invalid host: {detail}"
   | .resolveFailed detail => s!"name resolution failed: {detail}"
   | .connectFailed detail => s!"connection failed: {detail}"
   | .sendFailed detail => s!"carrier write failed: {detail}"

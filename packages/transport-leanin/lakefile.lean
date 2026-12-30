@@ -287,6 +287,16 @@ lean_exe «transport-leanin-connect-redirect-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv"]
 
+/-- The pinned Unix-domain carrier behavior contract: a fixed-authority `Http.Session.Transport`
+over a filesystem-path Unix socket, covering validation and canonical Host, fixed-length and
+chunked exchanges, redirect and retry policy, bounded body refusal, owner-lane precondition, and
+cancellation/deadline close semantics. Its root module arrives with the check source, and the
+executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-unix-carrier-contract» where
+  root := `UnixCarrierContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The pinned client facade behavior contract: the loopback rows exercise the public
 `TransportLeanin.Client` error/config vocabulary, the worker-bound standalone client and its
 owner-bound stream handles, the HTTP/1.1 pool's queueing, growth, reuse, refusal and close
