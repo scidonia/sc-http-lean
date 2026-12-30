@@ -7,8 +7,9 @@ The core owns the values, wire codecs, exchange state machine, retry/redirect po
 pool logic, RFC 6455 WebSocket codecs, and protocol negotiation. It opens no socket, reads no
 clock, and imports no runtime. The packages add the effects: `transport-std` runs client exchanges
 over `Std.Async`, `transport-leanin` runs them over LeanIn's UTF-8 TCP carrier (with verified TLS
-and HTTP/2), and `http-server-leanin` serves HTTP/1.1, h2c HTTP/2, streaming responses, and
-WebSockets on LeanIn.
+and HTTP/2) and over a filesystem-path Unix-domain HTTP/1.1 carrier, and `http-server-leanin`
+serves HTTP/1.1 (including a separate Unix-domain streaming-sink sibling), h2c HTTP/2, streaming
+responses, and WebSockets on LeanIn.
 
 Because both sides share the same codecs and policy, switching backend changes who owns the
 socket, clock, cancellation and TLS session, not what goes on the wire. `scidonia-cloud-lean`
@@ -32,7 +33,7 @@ directories; `AGENTS.md` lists every package and check command.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, H1/H2 server cores, policy, pure client core, `Http.Session` driver and pool, UTC formatting, WebSocket codecs and session core, send queue, signing hooks, protocol negotiation |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter with verified TLS; standalone `TransportStd.Client` and shared pool |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 and verified TLS HTTP/2 client; pooled/multiplexed `TransportLeanin.Client`, `Standalone`, `OriginPool`, outbound HTTP/2 dispatcher with duplex and subscription streams, redirect-following route |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 and verified TLS HTTP/2 client; fixed-authority filesystem-path Unix-domain HTTP/1.1 carrier; pooled/multiplexed `TransportLeanin.Client`, `Standalone`, `OriginPool`, outbound HTTP/2 dispatcher with duplex and subscription streams, redirect-following route |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes, h2c HTTP/2 routes, streaming-response sinks, additive unified cleartext/TLS H1/h2c streaming-sink routes, WebSocket server component, non-canonical server-side TLS H1/H2/WSS routes, `Std.Http` compatibility routes |
 | `packages/http-otel` | `leanin-otel-api` / LeanIn (optional adapter) | Optional `Http.Telemetry` adapter to the LeanIn OpenTelemetry observer API: W3C propagation, validated route templates, typed mapping, client parenting/token/redaction and H1/start-based H2 adapters, observer composition and a `no-telemetry` target |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 WebSocket client |
@@ -133,12 +134,34 @@ To send a request, pick a client package:
   verified TLS HTTP/2 on `Client`/`Standalone`/`OriginPool` under explicit `.http2`; HTTPS
   `.negotiate` on those pooled/multiplexed routes performs one verified TLS ALPN `["h2", "http/1.1"]`
   handshake and adopts the same connection as the H2 connection actor or the bounded H1 TLS pool.
+  `TransportLeanin.Unix` is the separate filesystem-path Unix-domain HTTP/1.1 carrier.
   The additive async shared-Executor embedding helpers (`Client.runOn`/`openStreamOn`/`closeAsync`,
   `Standalone.newOn`/`runOn`/`openStreamOn`/`closeOn`, and the owner-binding
   `StreamHandle.streamIdOn?`/`nextOn?`/`awaitOn`/`completeOn`/`cancelOn`/`deadlineOn`) place
   operations on a chosen or handle-owner worker through `Runtime.Spawn.spawnOn` +
   `Task.Async.await` with no blocking bridge and no `Runtime.runOn` on the async path; placement
   refusals map onto typed `Error` classes and handles never migrate.
+
+- `TransportLeanin.Unix`: the separate filesystem-path Unix-domain HTTP/1.1 client carrier.
+  `FixedAuthority` has a private constructor and public canonical read-only `host`/`port`;
+  `FixedAuthority.of?` validates and canonicalizes a host and port (`1..65535`, default 80), and
+  `FixedAuthority.hostHeader` renders the canonical `Host` value (port omitted at 80). `carrier`
+  adapts an owner-lane pinned Unix connection; `sessionTransport` exposes only `send` and
+  `sendBounded?` over `Http.Session.Transport`, opening one fresh pinned carrier per attempt and
+  closing it exactly once; `TransportLeanin.exchangeOverTransport` carries one closing
+  whole-response exchange over a supplied byte carrier. The scheme is always `http`; the request
+  URL authority (lowercased host and effective port) must match the fixed authority and exactly
+  one `Host` header must equal the canonical rendering exactly, otherwise it is refused before
+  connect or write as `.unsupportedScheme`/`.invalidUrl`/`.invalidHost` without rewriting the
+  request or injecting, replacing, trimming, or canonicalizing `Host`. Same-authority redirects
+  follow existing policy with retry and credential stripping preserved, while cross-authority
+  redirects fail before any connect or write; the calling OS thread must be the carrier loop's
+  exact owner with a registered carrier loop and a non-stopping executor before any connect or
+  write. First-slice limits: Linux-only, filesystem path only (no abstract namespace), `send` and
+  `sendBounded?` only (`sendSource?`/`openStream?`/`openStreamPolicy?` and pooling absent), no
+  `Client`/`Standalone` facade changes, no TLS, HTTP/2, or WebSocket over Unix, and no fabricated
+  IP metadata; its Linux-only contract is `transport-leanin-unix-carrier-contract` (rows
+  UNIX1–UNIX10).
 
 - HTTP/2 receive-window scaling and credit batching (release `v0.34.0`):
   `ConnectionConfig.h2ReceiveWindow` and `Standalone.Config.h2ReceiveWindow` carry the additive
@@ -220,7 +243,8 @@ To send a request, pick a client package:
   `Http.Protocol.automaticAlpn`, and `Http.Client.DestinationConfig.requestsHttp3`; no new stored
   configuration field or capability knob exists. Until unified integration,
   `TransportLeanin.Client`/`Standalone`/`OriginPool` and `TransportStd` are the TCP/TLS HTTP/1.1
-  and HTTP/2 routes, while `TransportQuic` (`packages/transport-quic`) is the standalone
+  and HTTP/2 routes, `TransportLeanin.Unix` is the separate filesystem-path Unix-domain HTTP/1.1
+  carrier, while `TransportQuic` (`packages/transport-quic`) is the standalone
   explicit opt-in client-side HTTP/3 client over UDP/QUIC with ALPN `h3`. It is not wired into
   `Http.Client` or `Http.Protocol` until unified integration, and the decision functions remain
   `TransportStd.Negotiation` and `TransportLeanin.Negotiation`.
@@ -253,7 +277,7 @@ LeanIn client adds mailboxes, batch sends, retained-offset views, a background p
 
 ## Server
 
-`http-server-leanin` serves HTTP/1.1 and h2c HTTP/2 over LeanIn. It also provides non-canonical server-side TLS H1, H2 (ALPN `h2`), and WebSocket-upgrade (WSS) routes over `sc_tls` v0.9.0 (`ServerTlsConfig`, `ServerTlsContext`, `ServerTlsFailure`, `serveTls...`), leaving cleartext routes and external TLS termination unchanged. The package exposes fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points:
+`http-server-leanin` serves HTTP/1.1 and h2c HTTP/2 over LeanIn, including a separate Unix-domain HTTP/1.1 streaming-sink sibling entry over a filesystem socket path. It also provides non-canonical server-side TLS H1, H2 (ALPN `h2`), and WebSocket-upgrade (WSS) routes over `sc_tls` v0.9.0 (`ServerTlsConfig`, `ServerTlsContext`, `ServerTlsFailure`, `serveTls...`), leaving cleartext routes and external TLS termination unchanged. The package exposes fourteen canonical serving routes plus six streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (23 named serving entry points), plus two additive unified H1/h2c streaming-sink routes (25 named serving entry points in total):
 
 **HTTP/1.1**
 
@@ -282,9 +306,35 @@ LeanIn client adds mailboxes, batch sends, retained-offset views, a background p
 - `serveH2CarrierGroupPinnedStreamingInline` — inline serving shape, serialized per connection
 - `serveH2SinglePinnedStreaming` — caller-owned loop, single pinned worker
 - `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`,
-  `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and
-  `serveH2SinglePinnedStreamingSink` are the five streaming-response-sink sibling entry points;
-  they reuse the canonical route cells and add no route-table rows.
+  `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink`,
+  `serveH2SinglePinnedStreamingSink` and the separate Unix-domain H1 sibling
+  `serveH1SinglePinnedStreamingSinkUnix` are the six streaming-response-sink sibling entry points;
+  they reuse the five corresponding route-matrix cells and add no canonical route-table rows,
+  benchmark arms, or changes to the `20/26/17` arm counts.
+- `serveH1SinglePinnedStreamingSinkUnix` is the separate Unix-domain H1 streaming-response-sink
+  sibling entry: it takes `path : ByteArray`, binds a filesystem Unix-domain socket on the
+  caller-owned carrier loop through `LeanIn.Net.Unix.servePinnedListener` (one acceptor, no second
+  accept loop), announces the exact bound `ByteArray` path and `ListenerRoute` (the path is
+  unlinked/rebindable on cleanup), serves with the shared H1 parser, limits, keep-alive,
+  `autoContinue`, streaming sink, lifecycle, cancellation and width-4 blocking pool of
+  `serveH1SinglePinnedStreamingSink`, and matches its `count?`/stop drain and pre-start
+  `.nonOwner`/`.unregisteredThread`/`.stoppedLane` refusals (binding nothing). At each accepted
+  connection's body entry on the owner lane, before any head read, context factory or
+  `onAccepted?`, it reads peer credentials once (`credentialReader?` when supplied, otherwise the
+  real kernel snapshot) and builds `HttpServerLeanin.Admission.ConnectionFacts` with the exact
+  bound `path` and `peerCredentials`; typed credential errors map through
+  `HttpServerLeanin.Admission.peerCredentialsError`. An optional `connectionContext?` derives an
+  immutable per-connection context from the static `handlerContext` (`none` keeps it unchanged),
+  and the required `onConnectionFailure` receives the exact credential or factory error once. A
+  typed credential error or a factory throw fails closed: zero response bytes, no head or request
+  parse, no factory/`onAccepted?`/handler/`onBodyFailure`/request-limit lifecycle, and siblings
+  keep serving; a throw from `onConnectionFailure` fails the connection body and surfaces as the
+  route's `.error (.failed callbackError)` after drain. The route serves HTTP/1.1 over a filesystem
+  path only: no abstract namespace, no TLS, HTTP/2 or WebSocket over Unix, no IP address or port is
+  queried or fabricated, and `ServerTelemetry` carries no address/port fields. It is pinned by the
+  Linux-only `http-server-leanin-unix-streaming-sink-contract` (324 assertions across rows R1–R11,
+  no measured values asserted).
+
 - Trailer-aware siblings `serveH2CarrierGroupPinnedStreamingTrailers`,
   `serveH2CarrierGroupPinnedStreamingInlineTrailers` and
   `serveH2SinglePinnedStreamingTrailers` take an `H2TrailerStreamingHandler` over `H2Response`
@@ -320,7 +370,7 @@ opt into the bounded prefetch fast path with `inlineResponsePrefetch`.
 Request limits (`RequestLimits`), refusals (`431`, `400`, `413`, `501`), keep-alive policy, and
 per-connection failure containment are shared with `serveH1SinglePinnedBuffered`: a connection
 failure is contained, reported once to the required `onBodyFailure`, and the route keeps serving.
-On the two H1 streaming-response-sink sibling routes, per-connection failures are contained with the
+On the two IP H1 streaming-response-sink sibling routes, per-connection failures are contained with the
 route keeping `.ok ()`: a malformed request head is answered with a fixed bounded `400` response
 (no reflected bytes, no body, `Connection: close`) and closes only that connection; truncated,
 timed-out or closed head reads and pre-head handler/plan failures write zero response bytes; and
@@ -368,7 +418,8 @@ request with the final `417` refusal (`Content-Length: 0`, one `Connection: clos
 phrase, no body read or handler dispatch and no `onBodyFailure` report), admission refusals
 (`400`/`501`/`431`/`413`) precede the continue decision and an over-limit fixed body keeps its
 existing `413`, bodyless/unknown/no-`Expect` requests are unchanged, no interim is written after a
-final response head, and HTTP/2 routes emit no interim.
+final response head, and HTTP/2 routes emit no interim. The Unix-domain H1 sibling shares this
+`autoContinue` default (`true`) and `417` policy through the shared driver.
 
 The H1P owner-lane adoption on LeanIn `v0.30.0` satisfies the approved revision-11 acceptance
 criterion: the owner-lane eager/ready fast path is lock-free (no per-request route/runtime mutex,
@@ -393,8 +444,8 @@ carries defaulted, inert `prepareHop`/`prepareAttempt`, `onClientStart`/`onPaylo
 whose only route identifier is an application-supplied `RouteTemplate`. `Http.Session.Config.telemetry`
 defaults to the inert observer, and the LeanIn client and server packages expose the same seam
 through `TransportLeanin.Client.Config.telemetry`, `TransportLeanin.Client.Standalone.Config.telemetry`,
-`HttpServerLeanin.ServerTelemetry` (trailing `telemetry?` on H1 routes, `DispatchOptions.telemetry?`
-and `StdHandler`/`Compat` `Config.telemetry?`), and `H2Options`/`H2InlineOptions`
+`HttpServerLeanin.ServerTelemetry` (trailing `telemetry?` on H1 routes including the Unix-domain
+H1 sink sibling, `DispatchOptions.telemetry?` and `StdHandler`/`Compat` `Config.telemetry?`), and `H2Options`/`H2InlineOptions`
 `telemetry`/`routeTemplate`/`streamLocal` plus the additive `serverTelemetry : Option H2ServerTelemetry := none`
 seam (`H2ServerStart`, `H2ServerComplete`, `H2ServerTelemetry`). `serverTelemetry = some config`
 is authoritative over legacy `telemetry`/`streamLocal` (no double callbacks or locals), while
@@ -405,8 +456,10 @@ entry resolves the parent with precedence explicit `CallOptions.parent`, then th
 stable nonzero lifecycle `requestId` through `Http.Session.nextRequestId`, and carries the role on
 every record for bounded redaction by the optional adapter. The unified cleartext/TLS streaming-sink
 routes pass H1 `ServerTelemetry` and H2 `H2Options`/`H2InlineOptions.serverTelemetry` (with legacy
-options) through unchanged on both protocol branches. With inert defaults no callback runs, no
-clock is read and existing wire behavior is unchanged.
+options) through unchanged on both protocol branches. `ServerTelemetry` carries no address/port
+fields; the Unix-domain H1 streaming-sink sibling reports no synthetic address or port, and a
+caller using `HttpOtel.ServerOptions` omits address/port for Unix connections. With inert defaults
+no callback runs, no clock is read and existing wire behavior is unchanged.
 
 The optional `packages/http-otel` adapter maps this seam to `leanin-otel-api` v0.4.0 with W3C
 `traceparent`/`tracestate` propagation, validated route templates, bounded observer attributes, a
@@ -570,7 +623,8 @@ v0.26.1)**.
   discovery, and opens no UDP/QUIC probe or connection while HTTP/3 is disabled. There is no
   silent fallback from HTTP/3 to HTTP/2 after choosing HTTP/3 and no silent upgrade from HTTP/2
   to HTTP/3. Until unified integration, `TransportLeanin.Client`/`Standalone`/`OriginPool` and
-  `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes and `TransportQuic` is the separate
+  `TransportStd` are the TCP/TLS HTTP/1.1 and HTTP/2 routes, `TransportLeanin.Unix` is the separate
+  filesystem-path Unix-domain HTTP/1.1 carrier, and `TransportQuic` is the separate
   UDP/QUIC HTTP/3 client. There is no independent HTTP/3 peer in the dev shell for
   interop; the QPACK encoder is static-table/literal-only and emits no dynamic inserts (the
   decoder handles dynamic inserts and blocked streams). The loopback end-to-end benchmark rows
@@ -607,7 +661,19 @@ v0.26.1)**.
   silently upgrades HTTP/2 to HTTP/3 or falls back from HTTP/3 to HTTP/2; and no hidden Alt-Svc
   discovery or UDP/QUIC probe or connection exists while HTTP/3 is disabled. `TransportQuic`
   (`packages/transport-quic`) remains the standalone explicit opt-in HTTP/3 client over UDP/QUIC
-  until unified integration.
+  until unified integration. The separate `TransportLeanin.Unix` carrier is the filesystem-path
+  Unix-domain HTTP/1.1 route: `FixedAuthority` fixes the canonical authority, the scheme is always
+  `http`, the request URL authority must match and exactly one `Host` header must equal
+  `FixedAuthority.hostHeader` exactly (absent, duplicate, or mismatched `Host` is refused
+  `.invalidHost` before connect or write; the request stays untouched and `Host` is never injected,
+  replaced, trimmed, or canonicalized), same-authority redirects follow policy with retry and
+  credential stripping preserved, cross-authority redirects fail before connect or write, the
+  calling thread must be the carrier loop's owner thread, and each attempt opens one fresh pinned
+  carrier closed exactly once. Its first slice provides `send` and `sendBounded?` only: no
+  `sendSource?`/`openStream?`/`openStreamPolicy?`, no pooling, no `Client`/`Standalone` facade
+  change, no TLS, HTTP/2 or WebSocket over Unix, filesystem path only (no abstract namespace), and
+  no fabricated IP metadata; its Linux-only contract is `transport-leanin-unix-carrier-contract`
+  (rows UNIX1–UNIX10).
 - `Http.Session` stream policy applies retry, redirect, trace and body bounds to await-only,
   duplex, subscription and streaming streams. `.streaming` delivers the head before body DATA,
   incremental non-empty pieces, optional trailers and `.end`. HTTP/1.1 writes the request head and
@@ -617,7 +683,10 @@ v0.26.1)**.
 - The server routes speak HTTP/1.1 and h2c HTTP/2, with optional non-canonical server-side TLS
   H1/H2/WSS routes over `sc_tls` v0.9.0 (TLS 1.3-only first cut; typed ALPN, client-certificate and
   handshake failures contained per connection; cleartext routes and external TLS termination remain
-  supported). Its streaming-sink
+  supported). The separate `serveH1SinglePinnedStreamingSinkUnix` route serves HTTP/1.1 over a
+  filesystem Unix-domain socket path only (no abstract namespace, no TLS, HTTP/2 or WebSocket over
+  Unix), shares the parser, limits, lifecycle and blocking pool without a second accept loop, and
+  reports no fabricated IP address/port or telemetry address/port. Its streaming-sink
   `serveH2CarrierGroupPinnedStreamingSink` route accepts an opt-in trailing
   `(ownerLaneHandler : Bool := false)` parameter for owner-lane bodyful `.mailbox` handlers, and
   `H2BodyReader.toBodySource` exposes a fresh single-use off-owner pullable `Http.BodySource` over

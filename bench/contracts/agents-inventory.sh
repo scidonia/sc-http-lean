@@ -1447,10 +1447,46 @@ require_package_route_fact serve-single-pinned-contract-bullet 'The contract `ht
 require_package_route_fact serve-single-pinned-check-description 'The H1 single-pinned streaming contract drives the public `HttpServerLeanin.serveH1SinglePinnedStreaming` route over check-owned loopback for single/pinned/streaming/h1'
 require_package_route_fact serve-single-pinned-pass-rows '346 PASS across rows R1–R8'
 require_package_route_fact import-closure-single-pinned 'the H1 single-queued contract, the H1 single-pinned streaming contract, the H1 fast-path adoption contract'
-require_package_route_fact route-count-eight-core 'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (22 named serving entry points)'
-require_package_route_fact route-count-eleven-http1 'eleven HTTP/1.1 serving routes (the nine core routes plus the two H1 streaming-response-sink siblings'
-require_package_route_fact route-list-eight-core '`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch`, `serveH1CarrierGroupPinnedDispatchWithReport`, `serveH1CarrierGroupPinnedStreamingSink` and `serveH1SinglePinnedStreamingSink`'
-require_package_route_fact streaming-sink-routes '`serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink` and `serveH2SinglePinnedStreamingSink`'
+require_package_route_fact route-count-eight-core 'fourteen canonical serving routes plus six streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (23 named serving entry points)'
+require_package_route_fact route-count-twenty-five '25 named serving entry points in total'
+require_package_route_fact route-count-twelve-http1 'twelve HTTP/1.1 serving routes (the nine core routes, the two IP H1 streaming-response-sink siblings'
+require_package_route_fact route-list-eight-core '`serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupQueuedBuffered`, `serveH1CarrierGroupPinnedBuffered`, `serveH1SingleQueuedBuffered`, `serveH1SinglePinnedStreaming`, `serveH1CarrierGroupPinnedDispatch`, `serveH1CarrierGroupPinnedDispatchWithReport`, `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink` and `serveH1SinglePinnedStreamingSinkUnix`'
+require_package_route_fact streaming-sink-routes 'The six streaming-response-sink sibling entry points `serveH1CarrierGroupPinnedStreamingSink`, `serveH1SinglePinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingSink`, `serveH2CarrierGroupPinnedStreamingInlineSink`, `serveH2SinglePinnedStreamingSink` and the separate Unix-domain H1 sibling `serveH1SinglePinnedStreamingSinkUnix` reuse the five corresponding route-matrix cells'
+require_package_route_fact unix-route-name 'HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix'
+require_package_route_fact unix-admission-facts 'HttpServerLeanin.Admission.ConnectionFacts'
+require_package_route_fact unix-peer-error 'HttpServerLeanin.Admission.peerCredentialsError'
+require_package_route_fact unix-peer-error-unsupported 'Unix peer credentials are unsupported on this host'
+require_package_route_fact unix-peer-error-unavailable 'Unix peer credentials are unavailable: {cause}'
+require_package_route_fact unix-context-option 'connectionContext? : Option (ConnectionFacts → Context → IO Context)'
+require_package_route_fact unix-on-connection-failure 'onConnectionFailure : IO.Error → IO Unit'
+require_package_route_fact unix-on-body-failure 'onBodyFailure'
+require_package_route_fact unix-credential-reader 'credentialReader?'
+require_package_route_fact unix-fail-closed 'fails closed: zero response bytes, no head or request parse'
+require_package_route_fact unix-fail-closed-no-lifecycle 'no request or limit lifecycle'
+require_package_route_fact unix-fail-closed-callback '`.error (.failed callbackError)` after drain'
+require_package_route_fact unix-no-address 'no IP address or port is queried or fabricated'
+require_package_route_fact unix-telemetry-no-address '`ServerTelemetry` carries no address or port fields'
+require_package_route_fact unix-contract-target 'http-server-leanin-unix-streaming-sink-contract'
+require_package_route_fact unix-contract-rows '324 assertions across rows R1–R11'
+require_package_route_fact unix-contract-no-clock 'no wall-clock/elapsed assertion'
+require_package_route_fact unix-contract-linux-only 'Linux-only'
+require_package_route_fact unix-contract-non-default 'non-default Lake target'
+require_package_route_fact unix-contract-not-default-gate 'not part of the default build or gate'
+require_package_route_fact unix-carrier-module 'TransportLeanin.Unix'
+require_package_route_fact unix-fixed-authority 'FixedAuthority.of?'
+require_package_route_fact unix-host-header 'FixedAuthority.hostHeader'
+require_package_route_fact unix-carrier 'Unix.carrier'
+require_package_route_fact unix-session-transport 'Unix.sessionTransport'
+require_package_route_fact unix-exchange-over-transport 'TransportLeanin.exchangeOverTransport'
+require_package_route_fact unix-send-bounded 'sendBounded?'
+require_package_route_fact unix-error-unsupported-scheme 'unsupportedScheme'
+require_package_route_fact unix-error-invalid-url 'invalidUrl'
+require_package_route_fact unix-error-invalid-host 'invalidHost'
+require_package_route_fact unix-carrier-contract-target 'transport-leanin-unix-carrier-contract'
+require_package_route_fact unix-carrier-contract-rows 'rows UNIX1–UNIX10'
+require_package_route_fact unix-carrier-non-default-gate 'non-default target, not part of the default build or gate'
+require_package_route_fact unix-carrier-no-tls 'no TLS (the scheme is always `http`), HTTP/2 or WebSocket over Unix'
+require_package_route_fact unix-carrier-filesystem-only 'filesystem path only (no abstract namespace)'
 require_package_route_fact streaming-sink-contract-target 'http-server-leanin-proxy-streaming-sink-contract'
 require_package_route_fact streaming-sink-contract-count '1316 PASS assertions across rows PS1–PS10'
 require_package_route_fact streaming-sink-types '`Http.Server.StreamingResponseHead` and `Http.Server.ResponseSinkStatus`'
@@ -1524,6 +1560,58 @@ else
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS package-route: serveH1CarrierGroupQueuedBuffered route description and package check entries present\n'
+fi
+
+# --- Unix-domain Linux-only contract commands and check-inventory facts ---
+group_fail=0
+unix_checks_section="$(sed -n '/^## Checks$/,/^## Dependencies$/p' "$doc")"
+unix_server_command='nix develop "path:$PWD" -c bash -c '"'"'cd packages/http-server-leanin && lake build http-server-leanin-unix-streaming-sink-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-unix-streaming-sink-contract'"'"''
+unix_transport_command='nix develop "path:$PWD" -c bash -c '"'"'cd packages/transport-leanin && lake build transport-leanin-unix-carrier-contract && lake exe transport-leanin-unix-carrier-contract'"'"''
+for spec in \
+  "unix-server-command|$unix_server_command" \
+  "unix-transport-command|$unix_transport_command"; do
+  unix_label="${spec%%|*}"
+  unix_command="${spec#*|}"
+  unix_doc_count="$(grep -cF -- "$unix_command" "$doc" || true)"
+  if [ "${unix_doc_count:-0}" -ne 1 ]; then
+    printf 'FAIL unix-contract-commands: %s appears %s times in %s, expected exactly 1\n' "$unix_label" "${unix_doc_count:-0}" "$doc" >&2
+    fail=1
+    group_fail=1
+  fi
+  unix_checks_count="$(printf '%s\n' "$unix_checks_section" | grep -cF -- "$unix_command" || true)"
+  if [ "${unix_checks_count:-0}" -ne 1 ]; then
+    printf 'FAIL unix-contract-commands: %s appears %s times in Checks, expected exactly 1\n' "$unix_label" "${unix_checks_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+for fact in \
+  'http-server-leanin` Unix-domain H1 streaming-sink contract. The Linux-only' \
+  'transport-leanin` Unix-domain carrier contract. The Linux-only' \
+  'target is a non-default Lake target and is not' \
+  'part of the default build or gate; it is not in the package default build/check block above.' \
+  'target is a non-default Lake target and is not part of' \
+  'the default build or gate. It drives the public `TransportLeanin.Unix` entries' \
+  'on a check-owned temporary filesystem socket path' \
+  'rows R1–R11 (324 PASS, 0 FAIL), no wall-clock/elapsed assertion, and one optional injected' \
+  'It runs on Linux only under an outer timeout:' \
+  'peer on a temporary filesystem socket path inside `Runtime.withCarrierLoop`' \
+  'It prints one `PASS UNIX<n>` or' \
+  'FAIL UNIX<n>: detail` line per row (rows UNIX1–UNIX10) and exits nonzero when any assertion' \
+  'Unix-domain route and admission surface add public shape descriptors API4.S78 `ConnectionFacts`,' \
+  'API4.S79 `peerCredentialsError` and API4.S80 `serveH1SinglePinnedStreamingSinkUnix`, mutation' \
+  'controls API4.C11 (ConnectionFacts path binder type) and API4.C12 (removed Unix route' \
+  'connectionContext?` default), and presence rows API5.N1–N3 beside the existing API5.C0' \
+  'command, recording 294 passed rows including API4.S78–S80, API4.C11–C12 and API5.N1–N3, with the' \
+  'existing 286 rows unchanged.'; do
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$fact"; then
+    printf 'FAIL unix-contract-facts: missing %s\n' "$fact" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS unix-contract-commands: Linux-only Unix contract commands, row/assertion facts, non-default/not-default-gate statements, and route-matrix API extension present\n'
 fi
 
 # --- Paired HTTP/2 serving and gated callgrind driver advisory facts ---

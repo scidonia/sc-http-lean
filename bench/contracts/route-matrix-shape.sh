@@ -948,21 +948,64 @@ require_file_fact "$package_readme" matrix-routes h2-default-mailbox 'default `.
 require_file_fact "$package_readme" matrix-routes h2-inline-options '`H2InlineOptions`'
 require_file_fact "$package_readme" matrix-routes h2-trailer-siblings 'they add no canonical route-table'
 require_file_fact "$package_readme" matrix-routes h2-trailer-arms 'benchmark arms, or changes to the 20/26/17 arm counts'
-require_file_fact "$package_readme" matrix-routes sink-sibling-count 'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points'
-require_file_fact "$package_readme" matrix-routes sink-sibling-intro 'The five streaming-response-sink sibling entry points'
+require_file_fact "$package_readme" matrix-routes sink-sibling-count 'fourteen canonical serving routes plus six streaming-response-sink sibling entry points (five IP plus the Unix-domain H1 sibling `serveH1SinglePinnedStreamingSinkUnix`) and three trailer-aware H2 sibling entry points'
+require_file_fact "$package_readme" matrix-routes sink-sibling-intro 'The six streaming-response-sink sibling entry points are'
 for sink_route in \
   'HttpServerLeanin.serveH1CarrierGroupPinnedStreamingSink' \
   'HttpServerLeanin.serveH1SinglePinnedStreamingSink' \
+  'HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix' \
   'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingSink' \
   'HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInlineSink' \
   'HttpServerLeanin.serveH2SinglePinnedStreamingSink'; do
   require_file_fact "$package_readme" matrix-routes "sink-route-$sink_route" "$sink_route"
 done
-require_file_fact "$package_readme" matrix-routes sink-no-arm 'reuse the five corresponding route-matrix cells; they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts'
+require_file_fact "$package_readme" matrix-routes sink-no-arm 'reuse the five corresponding route-matrix cells (the Unix-domain H1 sibling reuses the h1/single/pinned/streaming cell); they add no canonical route-table rows, benchmark arms, or changes to the 20/26/17 arm counts'
 require_file_fact "$package_readme" matrix-routes sink-semantics 'commit/flush the streaming head before the producer'
 require_file_fact "$package_readme" matrix-routes sink-no-pool 'capacity-1 `StreamJob` paths with no blocking-pool pinning per idle/gated stream'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS matrix-routes: canonical route matrix rows and aliases present\n'
+fi
+
+# --- Unix-domain route, admission, and Linux-only contract facts ---
+group_fail=0
+for fact in \
+  'HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix' \
+  'HttpServerLeanin.Admission.ConnectionFacts' \
+  'HttpServerLeanin.Admission.peerCredentialsError' \
+  '`path : ByteArray`' \
+  '`peerCredentials : LeanIn.Net.Unix.PeerCredentials`' \
+  'Unix peer credentials are unsupported on this host' \
+  'Unix peer credentials are unavailable: {cause}' \
+  'connectionContext? = some factory' \
+  'connectionContext? = none' \
+  'onConnectionFailure' \
+  'exact bound path `ByteArray`' \
+  'no IP address or port is queried or fabricated' \
+  '`ServerTelemetry` carries no address or port fields' \
+  'zero response bytes, no head or request parse' \
+  'no request or limit lifecycle' \
+  'reported once to the required `onConnectionFailure`' \
+  '`.error (.failed callbackError)` after drain' \
+  'credentialReader?' \
+  'no abstract-namespace sockets' \
+  'no TLS, HTTP/2 or WebSocket' \
+  'http-server-leanin-unix-streaming-sink-contract' \
+  'rows `R1`–`R11`' \
+  '324 assertions across rows R1–R11' \
+  'no wall-clock or elapsed-time assertion' \
+  'Linux-only' \
+  'non-default Lake target' \
+  'not built or run by a plain default `lake build`' \
+  'not part of the repository default gate' \
+  'does not run on non-Linux' \
+  'filesystem Unix-domain' \
+  'no second accept loop'; do
+  require_file_fact "$package_readme" matrix-unix "server-$fact" "$fact"
+done
+require_file_fact "$package_readme" matrix-unix server-unix-command \
+  'nix develop "path:$PWD" -c bash -c '"'"'cd packages/http-server-leanin && lake build http-server-leanin-unix-streaming-sink-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-unix-streaming-sink-contract'"'"''
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS matrix-unix: Unix-domain route, admission, fail-closed, no-address, and Linux-only contract facts present\n'
 fi
 
 # --- Dispatch-adjacent table and handler/contract type table (package README) ---
@@ -1655,6 +1698,7 @@ for route in \
   'serveH2SinglePinnedStreaming' \
   'serveH1CarrierGroupPinnedStreamingSink' \
   'serveH1SinglePinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSinkUnix' \
   'serveH2CarrierGroupPinnedStreamingSink' \
   'serveH2CarrierGroupPinnedStreamingInlineSink' \
   'serveH2SinglePinnedStreamingSink'; do
@@ -1663,7 +1707,19 @@ done
 for fact in \
   'http-server-leanin-proxy-streaming-sink-contract' \
   '1316 assertions across PS1–PS10' \
-  'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points'; do
+  'http-server-leanin-unix-streaming-sink-contract' \
+  '324 assertions across rows R1–R11' \
+  'transport-leanin-unix-carrier-contract' \
+  'rows UNIX1–UNIX10' \
+  'Admission.ConnectionFacts' \
+  'Admission.peerCredentialsError' \
+  'onConnectionFailure' \
+  'no IP address or port is' \
+  'queried or fabricated' \
+  'ServerTelemetry` carries no address/port fields' \
+  'FixedAuthority' \
+  'fourteen canonical serving routes plus six streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (23 named serving entry points)' \
+  '25 named serving entry points in total'; do
   require_file_fact "$root_readme" docs-new-names "root-sink-$fact" "$fact"
 done
 for fact in \
@@ -1718,10 +1774,48 @@ for route in \
   'serveH2SinglePinnedStreaming' \
   'serveH1CarrierGroupPinnedStreamingSink' \
   'serveH1SinglePinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSinkUnix' \
   'serveH2CarrierGroupPinnedStreamingSink' \
   'serveH2CarrierGroupPinnedStreamingInlineSink' \
   'serveH2SinglePinnedStreamingSink'; do
   require_agents_behavior_fact "agents-behavior-route-$route" "$route"
+done
+for fact in \
+  'Admission.ConnectionFacts' \
+  'Admission.peerCredentialsError' \
+  'connectionContext?' \
+  'onConnectionFailure' \
+  'credentialReader?' \
+  'Unix peer credentials are unsupported on this host' \
+  'Unix peer credentials are unavailable: {cause}' \
+  'fails closed: zero response bytes, no head or request parse' \
+  'no request or limit lifecycle' \
+  '`.error (.failed callbackError)` after drain' \
+  'no IP address or port' \
+  '`ServerTelemetry` carries no address or port fields' \
+  'http-server-leanin-unix-streaming-sink-contract' \
+  'rows R1–R11 with 324 assertions' \
+  'non-default' \
+  'not part of the default build or gate' \
+  'no abstract namespace' \
+  'no TLS, HTTP/2 or WebSocket over' \
+  'FixedAuthority' \
+  'FixedAuthority.of?' \
+  'FixedAuthority.hostHeader' \
+  'Unix.carrier' \
+  'Unix.sessionTransport' \
+  'sendBounded?' \
+  'exchangeOverTransport' \
+  'unsupportedScheme' \
+  'invalidUrl' \
+  'invalidHost' \
+  'transport-leanin-unix-carrier-contract' \
+  'rows UNIX1–UNIX10' \
+  'no TLS (the scheme is always `http`)' \
+  'HTTP/2 or WebSocket over' \
+  'filesystem' \
+  'no abstract namespace'; do
+  require_agents_behavior_fact "agents-behavior-unix-$fact" "$fact"
 done
 for handler in \
   'BufferedHandler' \
@@ -1758,9 +1852,33 @@ for fact in \
   'uniform framing' \
   'http-server-leanin-proxy-streaming-sink-contract' \
   '1316 PASS assertions across rows PS1–PS10' \
-  'fourteen canonical serving routes plus five streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points' \
+  'fourteen canonical serving routes plus six streaming-response-sink sibling entry points and three trailer-aware H2 sibling entry points (23 named serving entry points)' \
+  '25 named serving entry points in total' \
   'no blocking-pool worker pinned per idle or gated stream'; do
   require_agents_behavior_fact "agents-behavior-h2-$fact" "$fact"
+done
+for fact in \
+  'http-server-leanin` Unix-domain H1 streaming-sink contract. The Linux-only' \
+  'target is a non-default Lake target and is not' \
+  'part of the default build or gate; it is not in the package default build/check block above.' \
+  'on a check-owned temporary filesystem socket path' \
+  'rows R1–R11 (324 PASS, 0 FAIL), no wall-clock/elapsed assertion, and one optional injected' \
+  'It runs on Linux only under an outer timeout:' \
+  'nix develop "path:$PWD" -c bash -c '"'"'cd packages/http-server-leanin && lake build http-server-leanin-unix-streaming-sink-contract && timeout --kill-after=1s 60s lake exe http-server-leanin-unix-streaming-sink-contract'"'"'' \
+  'transport-leanin` Unix-domain carrier contract. The Linux-only' \
+  'target is a non-default Lake target and is not part of' \
+  'the default build or gate. It drives the public `TransportLeanin.Unix` entries' \
+  'peer on a temporary filesystem socket path inside `Runtime.withCarrierLoop`' \
+  'It prints one `PASS UNIX<n>` or' \
+  'FAIL UNIX<n>: detail` line per row (rows UNIX1–UNIX10) and exits nonzero when any assertion' \
+  'nix develop "path:$PWD" -c bash -c '"'"'cd packages/transport-leanin && lake build transport-leanin-unix-carrier-contract && lake exe transport-leanin-unix-carrier-contract'"'"'' \
+  'Unix-domain route and admission surface add public shape descriptors API4.S78 `ConnectionFacts`,' \
+  'API4.S79 `peerCredentialsError` and API4.S80 `serveH1SinglePinnedStreamingSinkUnix`, mutation' \
+  'controls API4.C11 (ConnectionFacts path binder type) and API4.C12 (removed Unix route' \
+  'connectionContext?` default), and presence rows API5.N1–N3 beside the existing API5.C0' \
+  'command, recording 294 passed rows including API4.S78–S80, API4.C11–C12 and API5.N1–N3, with the' \
+  'existing 286 rows unchanged.'; do
+  require_agents_checks_fact "agents-checks-unix-$fact" "$fact"
 done
 for route in \
   'serveH1CarrierGroupPinnedBuffered' \
@@ -1797,11 +1915,21 @@ done
 for sink_route in \
   'serveH1CarrierGroupPinnedStreamingSink' \
   'serveH1SinglePinnedStreamingSink' \
+  'serveH1SinglePinnedStreamingSinkUnix' \
   'serveH2CarrierGroupPinnedStreamingSink' \
   'serveH2CarrierGroupPinnedStreamingInlineSink' \
   'serveH2SinglePinnedStreamingSink' \
-  'http-server-leanin-proxy-streaming-sink-contract'; do
+  'http-server-leanin-proxy-streaming-sink-contract' \
+  'http-server-leanin-unix-streaming-sink-contract'; do
   require_file_fact "$performance" docs-performance "performance-sink-$sink_route" "$sink_route"
+done
+for fact in \
+  'The streaming-response-sink sibling routes ' \
+  'The separate Unix-domain H1 streaming-sink sibling entry' \
+  'reuses the h1/single/pinned/streaming sink cell over a filesystem Unix socket' \
+  '324 assertions across rows R1–R11' \
+  'adds no canonical route-table row, benchmark arm, or 20/26/17 arm-count change'; do
+  require_file_fact "$performance" docs-performance "performance-unix-$fact" "$fact"
 done
 require_file_fact "$performance" docs-performance historical-old-row '| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |'
 require_file_fact "$performance" docs-performance historical-old-meta 'oldshape-meta arms=h1-shared,h1-compat,node-h1'
@@ -1845,8 +1973,40 @@ require_file_fact "$transport_leanin" docs-transport "client-facade-mode-h1" 'h1
 require_file_fact "$transport_leanin" docs-transport client-facade-legacy 'h2-serve'
 require_file_fact "$transport_leanin" docs-transport client-facade-legacy-h1 'h1-shared'
 require_file_fact "$transport_leanin" docs-transport client-facade-alias-policy 'legacy'
+for fact in \
+  'TransportLeanin.Unix' \
+  'FixedAuthority' \
+  'Its constructor is private' \
+  'TransportLeanin.Unix.FixedAuthority' \
+  'TransportLeanin.Unix.FixedAuthority.of?' \
+  'TransportLeanin.Unix.FixedAuthority.hostHeader' \
+  'TransportLeanin.Unix.carrier' \
+  'TransportLeanin.Unix.sessionTransport' \
+  'TransportLeanin.exchangeOverTransport' \
+  'Error.unsupportedScheme' \
+  'Error.invalidUrl' \
+  'Error.invalidHost' \
+  'unsupported scheme: ...' \
+  'invalid URL: ...' \
+  'invalid host: ...' \
+  'sendBounded?' \
+  'transport-leanin-unix-carrier-contract' \
+  'rows UNIX1–UNIX10' \
+  'Linux-only' \
+  'It is a non-default Lake target' \
+  'not part of the repository default gate' \
+  'does not run on non-Linux' \
+  'no TLS over Unix (the scheme is always `http`)' \
+  'no HTTP/2' \
+  'no pooling or connection reuse' \
+  'filesystem socket path' \
+  'prints one `PASS UNIX<n>` or `FAIL UNIX<n>: detail` line per row'; do
+  require_file_fact "$transport_leanin" docs-transport "transport-unix-$fact" "$fact"
+done
+require_file_fact "$transport_leanin" docs-transport transport-unix-command \
+  'nix develop "path:$PWD" -c bash -c '"'"'cd packages/transport-leanin && lake build transport-leanin-unix-carrier-contract && lake exe transport-leanin-unix-carrier-contract'"'"''
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS docs-transport: transport-leanin README canonical client-facade modes present\n'
+  printf 'PASS docs-transport: transport-leanin README canonical client-facade modes and Unix carrier facts present\n'
 fi
 
 # --- H1P owner-lane adoption and revision-11 criterion facts ---
