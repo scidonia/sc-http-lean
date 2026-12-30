@@ -1351,8 +1351,9 @@ derives `BEq` and `Repr` and has the constructors `.handshake (error : Tls.Serve
 `.read (error : Tls.Server.Error)`, `.write (error : Tls.Server.Error)` and
 `.transport (error : LeanIn.Net.Error)`.
 
-Five public TLS routes each require `onTlsFailure : ServerTlsFailure → IO Unit` and take one
-`tlsContext : ServerTlsContext`:
+Four public TLS routes in `HttpServerLeanin.Tls` and the unified TLS streaming-sink route in
+`HttpServerLeanin.Unified` (all re-exported by `HttpServerLeanin`) each require
+`onTlsFailure : ServerTlsFailure → IO Unit` and take one `tlsContext : ServerTlsContext`:
 
 - `serveTlsH1CarrierGroupPinnedStreaming` — H1-only listener; ALPN must be `["http/1.1"]` or empty
   under `.allowNone`; accepts a `PinnedStreamingHandler Context`, request limits, read controls,
@@ -1402,7 +1403,8 @@ Limits and preservation:
 
 ### Unified cleartext and TLS streaming-sink routes
 
-Two additive non-canonical routes let one listener serve H1 streaming-sink plans and H2
+`HttpServerLeanin.Unified` (re-exported by `HttpServerLeanin`) provides two additive
+non-canonical routes that let one listener serve H1 streaming-sink plans and H2
 streaming-sink plans on separate connections; they add no canonical route-table rows, benchmark
 arms or changes to the 20/26/17 arm counts, offer no HTTP/3, and implement no legacy HTTP/1.1
 `Upgrade: h2c`. The existing separate H1 and H2 sink routes and their semantics are unchanged.

@@ -107,7 +107,7 @@ repeated or unknown tokens are no-ops. Token-0 callers use the legacy fallback k
 thread id plus method and destination URL with valid request `traceparent` correlation; two
 logical requests that overlap concurrently with the same method and URL on the same executing
 thread and token 0 cannot be disambiguated, and completion attributes the stored entry
-deterministically (thread and method/URL first, then oldest matching method/URL).
+deterministically (thread id plus method/URL first, then thread id, then method/URL).
 
 ## H1 server usage
 
