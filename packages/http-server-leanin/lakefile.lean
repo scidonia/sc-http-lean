@@ -532,3 +532,12 @@ lean_exe «http-server-leanin-unified-sink-contract» where
   root := `UnifiedSinkContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The Unix-domain H1 streaming-sink contract: loopback AF_UNIX clients drive the public
+`HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix` route over a filesystem socket path,
+covering the shared H1 sink behavior and pre-parse connection admission. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-unix-streaming-sink-contract» where
+  root := `UnixStreamingSinkContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

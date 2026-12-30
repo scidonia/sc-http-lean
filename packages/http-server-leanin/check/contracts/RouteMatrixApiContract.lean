@@ -1367,6 +1367,121 @@ private def publicShapeDescriptors : List ShapeDesc := [
                                                    default? := none }],
                                      result := "(app c:IO (app (c:Option @[0]) c:LeanIn.Task.Local))" },
                       default? := some "(app (c:id @[(succ 0)]) (forall [x._@.HttpServerLeanin.H2.3540783221._hygCtx._hyg.36 default] c:HttpServerLeanin.H2ServerStart (app c:IO (app (c:Option @[0]) c:LeanIn.Task.Local))) (lam [x._@.HttpServerLeanin.H2.3540783221._hygCtx._hyg.36 default] c:HttpServerLeanin.H2ServerStart (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) (app (c:Option @[0]) c:LeanIn.Task.Local) (app (c:Option.none @[0]) c:LeanIn.Task.Local))))" }],
+    value? := none },
+  { name := "HttpServerLeanin.Admission.ConnectionFacts",
+    kind := "structure",
+    levels := 0,
+    numParams := 0,
+    numIndices := 0,
+    telescope := { binders := [], result := "(sort (succ 0))" },
+    ctors := [{ name? := some "HttpServerLeanin.Admission.ConnectionFacts.mk",
+                telescope := { binders := [{ name := "path",
+                                             info := "default",
+                                             typeExpr := "c:ByteArray",
+                                             default? := none },
+                                           { name := "peerCredentials",
+                                             info := "default",
+                                             typeExpr := "c:LeanIn.Net.Unix.PeerCredentials",
+                                             default? := none }],
+                               result := "c:HttpServerLeanin.Admission.ConnectionFacts" } }],
+    projections := [{ name := "HttpServerLeanin.Admission.ConnectionFacts.path",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.Admission.ConnectionFacts",
+                                                   default? := none }],
+                                     result := "c:ByteArray" },
+                      default? := none },
+                    { name := "HttpServerLeanin.Admission.ConnectionFacts.peerCredentials",
+                      info := "default",
+                      telescope := { binders := [{ name := "self",
+                                                   info := "default",
+                                                   typeExpr := "c:HttpServerLeanin.Admission.ConnectionFacts",
+                                                   default? := none }],
+                                     result := "c:LeanIn.Net.Unix.PeerCredentials" },
+                      default? := none }],
+    value? := none },
+  { name := "HttpServerLeanin.Admission.peerCredentialsError",
+    kind := "def",
+    levels := 0,
+    numParams := 0,
+    numIndices := 0,
+    telescope := { binders := [{ name := "a._@._internal._hyg.0",
+                                 info := "default",
+                                 typeExpr := "c:LeanIn.Net.Unix.PeerCredentialsError",
+                                 default? := none }],
+                   result := "c:IO.Error" },
+    ctors := [],
+    projections := [],
+    value? := none },
+  { name := "HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix",
+    kind := "def",
+    levels := 0,
+    numParams := 0,
+    numIndices := 0,
+    telescope := { binders := [{ name := "cap", info := "implicit", typeExpr := "c:Nat", default? := none },
+                               { name := "Context", info := "implicit", typeExpr := "(sort (succ 0))", default? := none },
+                               { name := "loop",
+                                 info := "default",
+                                 typeExpr := "c:LeanIn.Runtime.Io.CarrierLoop",
+                                 default? := none },
+                               { name := "executor",
+                                 info := "default",
+                                 typeExpr := "(app c:LeanIn.Runtime.Executor #2)",
+                                 default? := none },
+                               { name := "handlerContext", info := "default", typeExpr := "#2", default? := none },
+                               { name := "path", info := "default", typeExpr := "c:ByteArray", default? := none },
+                               { name := "handler",
+                                 info := "default",
+                                 typeExpr := "(app c:HttpServerLeanin.PinnedResponsePlanHandler #4)",
+                                 default? := none },
+                               { name := "requestLimits",
+                                 info := "default",
+                                 typeExpr := "c:HttpServerLeanin.RequestLimits",
+                                 default? := some "(app c:HttpServerLeanin.RequestLimits.mk (app c:Http.Wire.Limits.maxHeadBytes (app c:Http.Wire.Limits.mk (app (c:OfNat.ofNat @[0]) c:Nat (nat 1048576) (app c:instOfNatNat (nat 1048576))) (app (c:OfNat.ofNat @[0]) c:Nat (nat 128) (app c:instOfNatNat (nat 128))) (app (c:OfNat.ofNat @[0]) c:Nat (nat 1048576) (app c:instOfNatNat (nat 1048576))))) (app c:Http.Wire.Limits.maxHeaderFields (app c:Http.Wire.Limits.mk (app (c:OfNat.ofNat @[0]) c:Nat (nat 1048576) (app c:instOfNatNat (nat 1048576))) (app (c:OfNat.ofNat @[0]) c:Nat (nat 128) (app c:instOfNatNat (nat 128))) (app (c:OfNat.ofNat @[0]) c:Nat (nat 1048576) (app c:instOfNatNat (nat 1048576))))) (app (c:Option.none @[0]) c:Nat))" },
+                               { name := "count?",
+                                 info := "default",
+                                 typeExpr := "(app (c:Option @[0]) c:Nat)",
+                                 default? := some "(app (c:Option.none @[0]) c:Nat)" },
+                               { name := "announce",
+                                 info := "default",
+                                 typeExpr := "(forall [a._@._internal._hyg.0 default] c:ByteArray (forall [a._@._internal._hyg.0 default] c:LeanIn.Runtime.ListenerRoute (app c:IO c:Unit)))",
+                                 default? := some "(lam [x._@.HttpServerLeanin.Server.179221943._hygCtx._hyg.33 default] c:ByteArray (lam [x._@.HttpServerLeanin.Server.179221943._hygCtx._hyg.35 default] c:LeanIn.Runtime.ListenerRoute (app (c:Pure.pure @[0,0]) c:IO (app (c:Applicative.toPure @[0,0]) c:IO (app (c:Monad.toApplicative @[0,0]) c:IO (app c:instMonadEIO c:IO.Error))) c:Unit c:Unit.unit)))" },
+                               { name := "onBodyFailure",
+                                 info := "default",
+                                 typeExpr := "(forall [a._@._internal._hyg.0 default] c:IO.Error (app c:IO c:Unit))",
+                                 default? := none },
+                               { name := "onAccepted?",
+                                 info := "default",
+                                 typeExpr := "(app (c:Option @[0]) (forall [a._@._internal._hyg.0 default] (app (c:Option @[0]) c:Nat) (app c:IO c:Unit)))",
+                                 default? := some "(app (c:Option.none @[0]) (forall [a._@._internal._hyg.0 default] (app (c:Option @[0]) c:Nat) (app c:IO c:Unit)))" },
+                               { name := "readControls",
+                                 info := "default",
+                                 typeExpr := "c:HttpServerLeanin.ReadControls",
+                                 default? := some "(app c:HttpServerLeanin.ReadControls.mk (app (c:Option.none @[0]) c:LeanIn.Runtime.Clock) (app (c:Option.none @[0]) (app c:LeanIn.Task.Task c:Unit)) (app (c:Option.none @[0]) c:Std.Time.Millisecond.Offset))" },
+                               { name := "autoContinue",
+                                 info := "default",
+                                 typeExpr := "c:Bool",
+                                 default? := some "c:Bool.true" },
+                               { name := "connectionContext?",
+                                 info := "default",
+                                 typeExpr := "(app (c:Option @[0]) (forall [a._@._internal._hyg.0 default] c:HttpServerLeanin.Admission.ConnectionFacts (forall [a._@._internal._hyg.0 default] #13 (app c:IO #14))))",
+                                 default? := some "(app (c:Option.none @[0]) (forall [a._@._internal._hyg.0 default] c:HttpServerLeanin.Admission.ConnectionFacts (forall [a._@._internal._hyg.0 default] #13 (app c:IO #14))))" },
+                               { name := "onConnectionFailure",
+                                 info := "default",
+                                 typeExpr := "(forall [a._@._internal._hyg.0 default] c:IO.Error (app c:IO c:Unit))",
+                                 default? := none },
+                               { name := "telemetry?",
+                                 info := "default",
+                                 typeExpr := "(app (c:Option @[0]) c:HttpServerLeanin.ServerTelemetry)",
+                                 default? := some "(app (c:Option.none @[0]) c:HttpServerLeanin.ServerTelemetry)" },
+                               { name := "credentialReader?",
+                                 info := "default",
+                                 typeExpr := "(app (c:Option @[0]) (forall [a._@._internal._hyg.0 default] c:LeanIn.Runtime.PinnedConn (app c:LeanIn.Runtime.Pinned (app (c:Except @[0,0]) c:LeanIn.Net.Unix.PeerCredentialsError c:LeanIn.Net.Unix.PeerCredentials))))",
+                                 default? := some "(app (c:Option.none @[0]) (forall [a._@._internal._hyg.0 default] c:LeanIn.Runtime.PinnedConn (app c:LeanIn.Runtime.Pinned (app (c:Except @[0,0]) c:LeanIn.Net.Unix.PeerCredentialsError c:LeanIn.Net.Unix.PeerCredentials))))" }],
+                   result := "(app c:IO (app (c:Except @[0,0]) c:LeanIn.Runtime.PinnedServeFailure c:Unit))" },
+    ctors := [],
+    projections := [],
     value? := none }
 ]
 
@@ -1412,6 +1527,20 @@ private def mutatedPinnedHandlerResultDropCtor : Option ShapeDesc :=
 private def mutatedH2InlineResponseBufferLimitValue : Option ShapeDesc :=
   descriptorFor "HttpServerLeanin.h2InlineResponseBufferLimit" |>.map fun descriptor =>
     { descriptor with value? := some "(nat 4095)" }
+
+private def mutatedConnectionFactsCtorPathType : Option ShapeDesc :=
+  descriptorFor "HttpServerLeanin.Admission.ConnectionFacts" |>.map fun descriptor =>
+    { descriptor with ctors := updateAt descriptor.ctors 0 fun ctor =>
+        { ctor with telescope := { ctor.telescope with
+            binders := updateAt ctor.telescope.binders 0 fun binder =>
+              { binder with typeExpr := binder.typeExpr ++ "-mutated" } } } }
+
+private def mutatedUnixRouteConnectionContextDefault : Option ShapeDesc :=
+  descriptorFor "HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix" |>.map fun descriptor =>
+    { descriptor with telescope := { descriptor.telescope with
+        binders := descriptor.telescope.binders.map fun binder =>
+          if binder.name == "connectionContext?" then { binder with default? := none }
+          else binder } }
 
 unsafe def run : IO UInt32 := do
   initSearchPath (← findSysroot)
@@ -1748,6 +1877,29 @@ unsafe def run : IO UInt32 := do
       checkMutation "API4.C10 mutated constant value descriptor rejected"
         mutatedH2InlineResponseBufferLimitValue
         "constant value mismatch for HttpServerLeanin.h2InlineResponseBufferLimit"
+      checkMutation "API4.C11 mutated ConnectionFacts constructor path binder type rejected"
+        mutatedConnectionFactsCtorPathType
+        "constructor HttpServerLeanin.Admission.ConnectionFacts.mk binder type mismatch at path"
+      checkMutation "API4.C12 removed Unix route connectionContext? default rejected"
+        mutatedUnixRouteConnectionContextDefault
+        "type binder default mismatch at connectionContext?"
+      -- API5: the Unix-domain sibling route and admission surface, read from the module
+      -- environment without a static contract-side reference to the new names.
+      let unixPublicNames := [
+        ("HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix",
+          "public Unix route entry exists"),
+        ("HttpServerLeanin.Admission.ConnectionFacts",
+          "public admission facts structure exists"),
+        ("HttpServerLeanin.Admission.peerCredentialsError",
+          "public typed credential error mapping exists")]
+      for ((full, description), index) in unixPublicNames.zipIdx do
+        let _ ← report state s!"API5.N{index + 1} {description}: {full}"
+          ((env.find? (nameOf full)).isSome) s!"public name missing: {full}"
+      let unixControl :=
+        (env.find? (nameOf "HttpServerLeanin.serveH1SinglePinnedStreamingSink")).isSome
+      let _ ← report state
+        "API5.C0 existing sink route name detector control: HttpServerLeanin.serveH1SinglePinnedStreamingSink"
+        unixControl "existing control name missing"
       let summary ← state.get
       IO.println s!"http-server-leanin route-matrix API contract: {summary.passed} passed, {summary.failed} failed"
       pure (if summary.failed == 0 then 0 else 1)

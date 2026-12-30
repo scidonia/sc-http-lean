@@ -1,4 +1,5 @@
 import HttpServerLeanin.Context
+import HttpServerLeanin.Admission
 import HttpServerLeanin.H1
 import HttpServerLeanin.Tls
 import HttpServerLeanin.Dispatch
@@ -13,6 +14,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Runtime.StreamJob
 import LeanIn.Runtime.OwnerLaneCell
 import LeanIn.Runtime.Time
+import LeanIn.Net.Unix
 import LeanIn.Task.Slot
 import LeanIn.Task.Error
 import LeanIn.Task.Registry
@@ -6226,11 +6228,12 @@ def serveSinglePinnedStreaming {cap : Nat} {Context : Type}
   serveH1SinglePinnedStreaming loop executor handlerContext address handler
     requestLimits count? announce onBodyFailure onAccepted? readControls
 
-/-- Serve one accepted connection on the single-acceptor streaming sink route: the
-`onAccepted?` observation, per-request dispatch to the caller's `PinnedResponsePlanHandler`, and
-failures contained to the connection and reported once to `onBodyFailure` are
-`serveH1SinglePinnedStreaming`'s. -/
-private def serveSinglePinnedStreamingSinkConnection {Context : Type}
+/-- Serve one admitted connection on a streaming sink route with its chosen handler context:
+the `onAccepted?` observation, per-request dispatch to the caller's `PinnedResponsePlanHandler`,
+and failures contained to the connection and reported once to `onBodyFailure` are
+`serveH1SinglePinnedStreaming`'s. Admission has already succeeded before this runs; the IP route
+runs it directly and the Unix route after its credential read and context factory. -/
+private def serveAdmittedStreamingSinkConnection {Context : Type}
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits)
@@ -6258,6 +6261,23 @@ private def serveSinglePinnedStreamingSinkConnection {Context : Type}
       telemetry?
   catch error =>
     pinnedCallback pc (onBodyFailure error)
+
+/-- Serve one accepted connection on the single-acceptor streaming sink route: the
+`onAccepted?` observation, per-request dispatch to the caller's `PinnedResponsePlanHandler`, and
+failures contained to the connection and reported once to `onBodyFailure` are
+`serveH1SinglePinnedStreaming`'s. -/
+private def serveSinglePinnedStreamingSinkConnection {Context : Type}
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (requestLimits : RequestLimits)
+    (context : Context) (handler : PinnedResponsePlanHandler Context)
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (autoContinue : Bool)
+    (pc : LeanIn.Runtime.PinnedConn)
+    (telemetry? : Option ServerTelemetryRuntime := none) : LeanIn.Runtime.Pinned Unit := do
+  serveAdmittedStreamingSinkConnection pool clock controls requestLimits context handler
+    onBodyFailure onAccepted? autoContinue pc telemetry?
 
 /-- Serve HTTP/1 response plans on LeanIn's caller-owned pinned serving route, with `n = 1`: one
 acceptor on the caller-owned `CarrierLoop`, every accepted connection a `PinnedConn` body on
@@ -6312,6 +6332,165 @@ def serveH1SinglePinnedStreamingSink {cap : Nat} {Context : Type}
   let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
     try
       pure (.ok (← LeanIn.Runtime.servePinned loop executor hooks address count? announce body))
+    catch servingError => pure (.error servingError)
+  let shutdownFailure? : Option IO.Error ←
+    try
+      pool.shutdownAndWait
+      pure none
+    catch shutdownError => pure (some shutdownError)
+  match outcome, shutdownFailure? with
+  | .error servingError, some poolError =>
+      throw (.userError
+        s!"{servingError}; shutting down the response-source blocking pool also failed: {poolError}")
+  | .error servingError, none => throw servingError
+  | .ok (.ok ()), some poolError => pure (.error (.failed poolError))
+  | .ok (.error (.failed cause)), some poolError =>
+      pure (.error (.failed (.userError
+        s!"{cause}; shutting down the response-source blocking pool also failed: {poolError}")))
+  | .ok (.error (.refused refusal)), some poolError =>
+      throw (.userError
+        s!"the pinned serve route was refused ({reprStr refusal}); shutting down the response-source blocking pool also failed: {poolError}")
+  | .ok result, none => pure result
+
+/-- The typed pre-start checks `LeanIn.Net.Unix.servePinnedListener` applies before it announces,
+launches a body, or closes a supplied listener, checked before the Unix route binds its own
+listener so a refused start announces nothing, runs no body, and leaves no bound path behind. -/
+private def unixServePreflightRefusal {cap : Nat}
+    (loop : LeanIn.Runtime.Io.CarrierLoop) (executor : LeanIn.Runtime.Executor cap) :
+    IO (Option LeanIn.Runtime.PinnedServeRefusal) := do
+  let callerTid := (← IO.getTID).toNat
+  match ← loop.ownerTid? with
+  | none => return some .nonOwner
+  | some owner =>
+      if owner != callerTid then
+        return some .nonOwner
+  unless ← LeanIn.Runtime.Io.ownsCarrierLoop do
+    return some .unregisteredThread
+  if ← LeanIn.Sched.Executor.isStopping executor then
+    return some .stoppedLane
+  return none
+
+/-- Bind the caller's Unix-domain path listener on the caller-owned loop and serve it through
+`LeanIn.Net.Unix.servePinnedListener`. The exact bound path bytes from the listener's `sockName`
+are captured for `ConnectionFacts`; each accepted connection reads its peer credentials once on
+the owner lane before any head read, context factory, or `onAccepted?`, fails closed through
+`onConnectionFailure` on a typed credential error or a throwing factory, and otherwise enters
+the shared admitted connection driver with the chosen context. -/
+private def serveUnixStreamingSinkListener {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (hooks : LeanIn.Runtime.Hooks)
+    (handlerContext : Context)
+    (path : ByteArray)
+    (handler : PinnedResponsePlanHandler Context)
+    (requestLimits : RequestLimits)
+    (count? : Option Nat)
+    (announce : ByteArray → LeanIn.Runtime.ListenerRoute → IO Unit)
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (autoContinue : Bool)
+    (connectionContext? : Option (Admission.ConnectionFacts → Context → IO Context))
+    (onConnectionFailure : IO.Error → IO Unit)
+    (telemetry? : Option ServerTelemetryRuntime)
+    (credentialReader? : Option (LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned
+      (Except LeanIn.Net.Unix.PeerCredentialsError LeanIn.Net.Unix.PeerCredentials))) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  match ← unixServePreflightRefusal loop executor with
+  | some refusal => pure (.error (.refused refusal))
+  | none =>
+      let bindComputation : LeanIn.Task.EAsync IO.Error
+          (LeanIn.Net.Unix.Listener × ByteArray) := do
+        let listener ← LeanIn.Net.Unix.listener.bind path
+        let boundPath ← LeanIn.Net.Unix.listener.sockName listener
+        pure (listener, boundPath)
+      let bound : Except IO.Error (LeanIn.Net.Unix.Listener × ByteArray) ←
+        LeanIn.Runtime.runOn loop executor bindComputation
+      match bound with
+      | .error bindError => throw bindError
+      | .ok (listener, boundPath) =>
+          let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
+            let credentialOutcome ←
+              match credentialReader? with
+              | some reader => reader pc
+              | none => LeanIn.Net.Unix.pinnedPeerCredentials pc
+            match credentialOutcome with
+            | .error credentialError =>
+                pinnedCallback pc
+                  (onConnectionFailure (Admission.peerCredentialsError credentialError))
+            | .ok peerCredentials => do
+                let facts : Admission.ConnectionFacts :=
+                  { path := boundPath, peerCredentials := peerCredentials }
+                let contextOutcome : Except IO.Error Context ←
+                  match connectionContext? with
+                  | none => pure (.ok handlerContext)
+                  | some factory =>
+                      try
+                        pure (.ok (← pinnedCallback pc (factory facts handlerContext)))
+                      catch error => do
+                        pinnedCallback pc (onConnectionFailure error)
+                        pure (.error error)
+                match contextOutcome with
+                | .error _ => pure ()
+                | .ok context =>
+                    serveAdmittedStreamingSinkConnection pool clock controls requestLimits
+                      context handler onBodyFailure onAccepted? autoContinue pc telemetry?
+          LeanIn.Net.Unix.servePinnedListener loop executor hooks listener count? announce body
+
+/-- Serve HTTP/1 response plans on LeanIn's caller-owned pinned serving route over a filesystem
+Unix-domain socket, with `n = 1`: the route binds `path` on the caller-owned `CarrierLoop` and
+serves it through `LeanIn.Net.Unix.servePinnedListener`, with one acceptor on worker 0's owner
+lane, the same handler/plan, request-limit, refusal, keep-alive, `autoContinue`, streaming-sink,
+lifecycle and cancellation semantics as `serveH1SinglePinnedStreamingSink`, and the route's
+width-4 blocking pool shut down after the route returns or throws with the same error wrapping.
+`announce` receives the exact bound `ByteArray` path and the listener route once; no IP address
+or port is queried or fabricated, and `telemetry?` carries no address or port.
+
+At each accepted connection's body entry, on the connection's owner lane and before any head
+read, context factory, or `onAccepted?`, the route reads the connection's peer credentials once
+— through `credentialReader?` when supplied, otherwise through
+`LeanIn.Net.Unix.pinnedPeerCredentials`. A typed credential error is mapped by
+`HttpServerLeanin.Admission.peerCredentialsError` and reported once to the required
+`onConnectionFailure`; the connection then fails closed: zero response bytes, no head or request
+parse, no factory, no `onAccepted?`, no handler, no `onBodyFailure`, and no request or limit
+lifecycle, with the connection body returning normally so siblings keep serving. On credential
+success it builds `HttpServerLeanin.Admission.ConnectionFacts` from the exact bound path bytes and
+the credentials, then, when `connectionContext? = some factory`, runs `factory facts handlerContext`
+in `IO` on the connection's owner lane once per connection; a factory throw reports that exact
+`IO.Error` once to `onConnectionFailure` and fails closed identically. `connectionContext? = none`
+keeps the static `handlerContext` unchanged. A throw from `onConnectionFailure` itself is not
+caught: it fails the connection body and surfaces as the route's `.error (.failed callbackError)`
+after drain, matching the existing callback-error precedence. -/
+def serveH1SinglePinnedStreamingSinkUnix {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (path : ByteArray)
+    (handler : PinnedResponsePlanHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (announce : ByteArray → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (readControls : ReadControls := {})
+    (autoContinue : Bool := true)
+    (connectionContext? : Option (Admission.ConnectionFacts → Context → IO Context) := none)
+    (onConnectionFailure : IO.Error → IO Unit)
+    (telemetry? : Option ServerTelemetry := none)
+    (credentialReader? : Option (LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned
+      (Except LeanIn.Net.Unix.PeerCredentialsError LeanIn.Net.Unix.PeerCredentials)) := none) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let runtime? ← ServerTelemetryRuntime.new telemetry?
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
+  let (clock, controls) := resolveReadControls hooks readControls
+  let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
+    try
+      pure (.ok (← serveUnixStreamingSinkListener loop executor hooks handlerContext path
+        handler requestLimits count? announce pool clock controls onBodyFailure onAccepted?
+        autoContinue connectionContext? onConnectionFailure runtime? credentialReader?))
     catch servingError => pure (.error servingError)
   let shutdownFailure? : Option IO.Error ←
     try
