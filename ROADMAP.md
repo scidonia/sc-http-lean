@@ -1,226 +1,221 @@
-# ROADMAP — HTTP telemetry follow-ups (#260, #261 and #262)
+# ROADMAP — Unix-domain socket support for sc-http-lean
 
-Follow-up to the v0.35.0 telemetry release:
+Follow-up to v0.36.0 for the sc-omp-proxy upstream asks:
 
-- **CORE** extends the pure `Http.Telemetry` seam with the additive client context/token types shared
-  by H2S and CP.
-- **H2S (#260)** adds an additive HTTP/2 server start/complete telemetry seam (with stream identity,
-  decoded regular headers, route template, parse-refusal handling and per-stream local context)
-  and teaches `HttpOtel.ServerH2` to produce H2 server spans, active-request metrics and
-  span-derived logs while keeping the completion-only legacy path.
-- **CP (#261)** adds ambient and explicit per-call parent propagation for outbound client spans,
-  a stable client lifecycle token across worker threads and streaming handles, and bounded
-  destination role/redaction support in `HttpOtel.Client`.
-- **U (#262)** adds an additive unified H1/h2c streaming-sink route (TLS ALPN selection and
-  cleartext preface buffering/sniffing) taking both sink-plan handlers, per-protocol limits and
-  telemetry configs; existing H1/H2 sink routes remain unchanged.
-- **DOC** records all seams and their limits in the reader-facing documentation and check
-  inventory.
+- **PIN** adopts the next LeanIn minor release carrying Unix peer credentials and long-lived
+  pinned Unix listener serving (LeanIn issues #337/#338), without changing existing HTTP/1.1
+  behavior.
+- **U1 (#263)** adds the Unix-domain H1 single-loop streaming-sink server entry and the
+  pre-parse per-connection context factory with peer-credential admission facts.
+- **U2 (#264)** adds the path-pinned Unix-domain client carrier for `Http.Session`.
+- **DOC** records the new routes, admission context, carrier, limits and check inventory.
 
 ## Decisions
 
-- Telemetry remains opt-in and inert by default. Core `Http` stays free of `LeanIn`, `Std.Async`
-  and `Otel.*`; `packages/http-otel` remains the only package depending on `leanin-otel-api`.
-- H2 additions mirror the H1 `ServerTelemetry` pattern: additive H2 server telemetry configuration
-  on `H2Options`/`H2InlineOptions`, with `H2ServerStart`/`H2ServerComplete` callbacks and a
-  `localContext` factory that sees decoded headers. Legacy `H2Options.telemetry`, `routeTemplate`
-  and `streamLocal` remain source-compatible; when the new configuration is supplied it is
-  authoritative and legacy completion/local callbacks are not double-invoked. The existing
-  route-template resolver remains the single resolver.
-- H2 parse refusals with a known nonzero stream id get a start with `parseRefusal := true`, no
-  method/template/headers and no local, followed immediately by completion; connection-level
-  failures without an identifiable stream emit no lifecycle. Every started stream gets exactly one
-  completion across reset, GOAWAY/failAll, connection failure and teardown.
-- Client additions are additive: context-carried ambient `Task.Local` captured in the `Task.Async`
-  computation at request start, explicit per-call parent (`explicit > ambient > none`) on Client and
-  Standalone request/open entries, and a stable client lifecycle token carried from start through
-  hop/attempt/lifecycle and stream handles. `HttpOtel.Client` keys active entries by token (with a
-  safe fallback for token 0) and uses the token/parent for W3C injection and completion across
-  worker threads.
-- Client destination redaction is first-class: a bounded per-call logical destination role/name
-  carried through the runtime-neutral seam, with `HttpOtel.Client` mapping it to bounded context
-  fields instead of exposing real hosts/ports/signed URLs; W3C traceparent injection remains based
-  on the started client span context. Existing real-destination mapping remains the default when
-  no role is supplied.
-- The unified streaming-sink route (#262) reuses the existing H1/H2 sink drivers and carries the
-  new H2 server telemetry config; cleartext selection sniffs the h2c preface vs HTTP/1.1 with a
-  buffered prefix fed into the chosen driver and per-connection refusal of unknown prefaces; TLS
-  selection reuses the `serveTlsCarrierGroupPinned` ALPN semantics. Existing routes are unchanged.
-- Reader-facing docs for all items are owned by DOC after H2S, CP and U land; H2S/CP/U may include
-  doc comments in their own files but do not edit README/AGENTS/docs outside their owned paths.
+- **External prerequisite.** PIN cannot start until LeanIn tags the release carrying #337
+  (`PeerCredentials`/owner-lane accessor) and #338 (long-lived listener-generic pinned serve and
+  the Unix connection abstraction). The pin bump is the merge boundary; U1 and U2 consume that
+  release only through PIN.
+- **No pure `Http` changes.** Unix domain sockets are a transport concern. HTTP/1.1 framing,
+  header rules and the mandatory `Host` rule stay unchanged; no protocol codec learns about
+  paths or peer credentials.
+- **Separate Unix server entry.** U1 adds a sibling
+  `HttpServerLeanin.serveH1SinglePinnedStreamingSinkUnix` rather than overloading the IP entry:
+  `Std.Net.SocketAddress` cannot represent a Unix path and LeanIn's Unix listener reports a
+  `ByteArray` path with no ephemeral port. The Unix entry has a Unix-specific announce callback
+  and shares the existing accepted-connection driver, parser, limits, lifecycle, cancellation
+  and blocking pool; it owns no second accept loop. IP and Unix entries both use LeanIn's
+  long-lived listener-generic pinned serve.
+- **Admission facts before parsing.** `HttpServerLeanin.Admission.ConnectionFacts` is
+  `{ path : ByteArray; peerCredentials : LeanIn.Net.Unix.PeerCredentials }`. The Unix route
+  reads the owner-lane LeanIn peer-credential accessor once at connection-body entry, before
+  any request head read, before the context factory and before `onAccepted?`. The additive
+  `connectionContext? : Option (ConnectionFacts → Context → IO Context) := none` derives the
+  immutable per-connection context from the static `handlerContext`; `none` keeps the static
+  context unchanged. A typed credential error or factory failure fails closed: no response
+  bytes, no handler, no `onAccepted?` and no `onBodyFailure`; the error is reported through the
+  required additive `onConnectionFailure : IO.Error → IO Unit`, and a throw from that callback
+  propagates as the route error. Request parsing and limits remain independent.
+- **No fabricated IP metadata.** The Unix route calls no IP-specific peer/port observation and
+  reports no synthetic address; applications using `HttpOtel.ServerOptions` omit address/port
+  for Unix connections. `ServerTelemetry` itself carries no address/port fields.
+- **Unix client carrier layers.** U2 adds a byte carrier over `Runtime.PinnedConn` from
+  `LeanIn.Net.Unix.connectPinned` and a public `TransportLeanin.Unix.sessionTransport` over the
+  existing `Http.Session.Transport` seam. The first slice provides `send` and `sendBounded?`
+  only: no `openStream?`/`openStreamPolicy?`/`sendSource?`, no pooling, and no `Client` or
+  `Standalone` facade changes.
+- **Fixed authority and Host refusal.** `TransportLeanin.Unix.FixedAuthority` has a private
+  constructor and validating `FixedAuthority.of? host port`: canonical lowercase host,
+  `Http.Url` spelling, IPv6 unbracketed, port 1..65535. Scheme is always `http`; the URL
+  authority check and the single canonical `Host` header check both run before connecting or
+  writing any byte. An absent, multiple or mismatching `Host` is refused typed and the request
+  is never rewritten. Same-authority redirects follow existing policy; a cross-authority
+  redirect fails the check before any connect or write; retry and credential-stripping
+  behavior are preserved.
+- **Docs after implementation.** U1 and U2 own code, contracts and build targets; DOC owns
+  reader-facing documentation and check inventory after both land. PIN owns the pin facts and
+  pin shape scripts; DOC reconciles documentation additions on the final tree.
 
 ## Not in this roadmap
 
-- Legacy direct `TransportLeanin.openExchange`/`openStream` telemetry (sc-blob routes telemetry
-  users through `TransportLeanin.Client`; noted as future/nice-to-have).
-- WebSocket/HTTP3 transport telemetry, gRPC/GraphQL domain spans and application attributes beyond
-  the HTTP seam.
-- OpenTelemetry SDK, exporters, OTLP transport, or leanin-otel API changes; `leanin-otel-api` v0.4.0
-  is sufficient.
+- Abstract-namespace Unix sockets, descriptor passing, non-Linux peer-credential semantics,
+  TLS over Unix sockets, and HTTP/2 or WebSocket over Unix sockets.
+- `openStream`/`sendSource`/pooled Unix client routes, `Client`/`Standalone` Unix facades, or
+  generic Unix carrier pooling.
+- Moving peer credentials or paths into the pure `Http` request/response model.
+- sc-omp-proxy application policy, `SO_PEERCRED` authorization rules, or application admission
+  decisions beyond passing the immutable connection facts to the context factory.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/http-telemetry-followup",
-  "base": "fcffcb02609cb470dba8a7bb8d276c55c7fc54d3",
+  "collector": "dag/http-unix-sockets",
+  "base": "fa1034d25435b1f7f0cae1ead1d8fc0f149908b0",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd packages/transport-leanin && lake build && cd ../http-server-leanin && lake build && cd ../http-otel && lake build'",
-  "interfaces": [
-    {
-      "id": "TELEMETRY-SEAM",
-      "name": "observer-agnostic HTTP telemetry seam",
-      "owner": "CORE",
-      "surface": [
-        "Http/Telemetry.lean"
-      ]
-    }
-  ],
+  "interfaces": [],
+  "settlements": [],
   "items": [
     {
-      "id": "CORE",
-      "title": "Core client telemetry context, token and destination role seam types",
-      "outcome": "The pure `Http.Telemetry` seam carries an additive W3C TraceContext value, a stable client lifecycle token (`requestId`), an optional explicit/ambient parent context and an optional bounded destination role on client start/hop/attempt/lifecycle observations, all defaulted so existing observers, sessions and clients remain source-compatible and inert by default. The core library stays free of LeanIn, Std.Async and Otel.",
+      "id": "PIN",
+      "title": "Adopt LeanIn v0.37.0 Unix socket support pin",
+      "outcome": "Every LeanIn-bearing lakefile and manifest in the repository pins LeanIn v0.37.0 (the release carrying Unix peer credentials, long-lived listener-generic pinned serve and the Unix connection abstraction), with sc_tls v0.9.0 preserved. The pin shape scripts, pin facts, transport-quic LeanIn bundle and all manifests reflect the new tag and commit, and all pin checks and package builds pass.",
       "dependsOn": [],
       "ownedPaths": [
-        "Http/Telemetry.lean",
-        "tests/telemetry/Check.lean"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "tests/telemetry/Check.lean covers additive defaulted fields, TraceContext parsing/formatting round-trip and unchanged inert observer/session behavior",
-        "root build and import-closure checks keep Http free of LeanIn/Std.Async and Otel",
-        "both review passes"
-      ],
-      "commit": "http: add client telemetry trace context, token and destination role types"
-    },
-    {
-      "id": "H2S",
-      "title": "HTTP/2 server start/complete telemetry seam and ServerH2 start-based adapter",
-      "outcome": "H2Options/H2InlineOptions accept an additive inert-by-default H2 server telemetry configuration (H2ServerStart/H2ServerComplete with streamId, parseRefusal, method?, routeTemplate?, decoded regular headers, onStart/onComplete/localContext). All H2 serving routes (group, inline, single and sink/trailer variants) pair one start/complete per stream including parse refusals with known streamId, with explicit precedence over legacy telemetry/streamLocal and no double callbacks. HttpOtel.ServerH2 maps recording starts to server spans with W3C parents, activeRequests +1/-1, bodySize histograms, duration/status/error/logs, and parse-refusal start/end, while keeping completion-only legacy behavior and unsampled no-work guarantees.",
-      "dependsOn": [
-        "CORE"
-      ],
-      "consumes": [
-        "TELEMETRY-SEAM"
-      ],
-      "ownedPaths": [
-        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
-        "packages/http-server-leanin/HttpServerLeanin.lean",
-        "packages/http-server-leanin/check/H2TelemetryContract.lean",
-        "packages/http-server-leanin/check/contracts/RouteMatrixApiContract.lean",
-        "packages/http-server-leanin/lakefile.lean",
-        "packages/http-otel/HttpOtel/ServerH2.lean",
-        "packages/http-otel/check/ServerH2StartContract.lean",
-        "packages/http-otel/lakefile.lean"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "packages/http-otel/lakefile.lean is shared with CP only for separate check-target entries; adapter modules are disjoint (ServerH2 vs Client/Mapping)",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "H2 telemetry contract drives group and inline H2 routes over loopback and asserts start/complete pairing by streamId, decoded headers, route templates, parse-refusal pairing, reset/GOAWAY/teardown single completion, hook failure semantics and legacy/new precedence",
-        "http-otel ServerH2 contract asserts start span parent extraction, active gauge balance, bodySize/duration/status/error/log mapping, parse-refusal start/end, unsampled no-work and completion-only legacy path",
-        "existing H2 route, route-matrix and HTTP/2 contracts remain green with inert defaults",
-        "both review passes"
-      ],
-      "commit": "http-server-leanin: add H2 server start/complete telemetry seam"
-    },
-    {
-      "id": "CP",
-      "title": "Ambient and explicit client span parenting, stable lifecycle token and destination redaction",
-      "outcome": "TransportLeanin.Client and Standalone capture the ambient LeanIn Task.Local parent inside the request's Task.Async entry, accept an additive explicit per-call parent (explicit > ambient > none) that survives runOn/openStreamOn placement, and carry a unique client lifecycle token from start through hop/attempt/lifecycle and stream handles. HttpOtel.Client keys active entries by token, starts client spans as children of the resolved parent, injects W3C from the started client span, and supports a bounded per-call logical destination role/redaction so real hosts/ports/signed URLs are not exposed. Existing retry/redirect/bytes/status/error/streaming/adaptive/H2/pooling behavior remains unchanged and inert defaults preserve existing behavior.",
-      "dependsOn": [
-        "CORE"
-      ],
-      "consumes": [
-        "TELEMETRY-SEAM"
-      ],
-      "ownedPaths": [
-        "Http/Session.lean",
-        "packages/transport-leanin/",
-        "packages/http-otel/HttpOtel/Client.lean",
-        "packages/http-otel/HttpOtel/Mapping.lean",
-        "packages/http-otel/HttpOtel/Propagation.lean",
-        "packages/http-otel/check/FocusedContract.lean",
-        "packages/http-otel/check/ClientParentingContract.lean",
-        "packages/http-otel/check/contracts/HttpOtelIntegrationContract.lean",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "AGENTS.md",
+        "README.md",
+        "docs/PERFORMANCE.md",
+        "docs/TELEMETRY.md",
+        "docs/THIRD_PARTY.md",
+        "bench/lakefile.lean",
+        "bench/lake-manifest.json",
+        "bench/contracts/h1-verification-shape.sh",
+        "bench/contracts/h3-client-contract.md",
+        "bench/contracts/h3-client-shape.sh",
+        "bench/contracts/leanin-0360-shape.sh",
+        "bench/contracts/leanin-0370-shape.sh",
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/scripts/run-h3-client-bench.sh",
+        "packages/http-otel/lakefile.lean",
+        "packages/http-otel/lake-manifest.json",
+        "packages/http-otel/README.md",
         "packages/http-otel/check/contracts/lakefile.lean",
-        "packages/http-otel/lakefile.lean"
+        "packages/http-otel/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/http-server-leanin/README.md",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/README.md",
+        "packages/transport-leanin/check/ClientRuntimeOverheadEvidence.md",
+        "packages/transport-quic/lakefile.lean",
+        "packages/transport-quic/lake-manifest.json",
+        "packages/transport-quic/README.md",
+        "packages/transport-quic/tests/contract-package.sh",
+        "packages/transport-quic/tests/package-contract.md",
+        "packages/transport-quic/tests/fixtures/leanin-v0.36.0.bundle",
+        "packages/transport-quic/tests/fixtures/leanin-v0.37.0.bundle",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "packages/websocket-leanin/README.md",
+        "tests/proxy/lakefile.lean",
+        "tests/proxy/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json"
       ],
-      "overlap": "advisory",
-      "overlapNote": "packages/http-otel/lakefile.lean is shared with H2S only for separate check-target entries; Client/Mapping/Propagation and transport-leanin files are disjoint from H2S",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "client telemetry contract covers ambient Task.Local capture (including Async.withLocal-wrapped submitted actions), explicit per-call parent precedence across runOn/openStreamOn, concurrent same-method/same-URL streams and cross-thread stream completion by token, retainBody := false bytes/end/cancel, and root fallback",
-        "http-otel client parenting contract covers parent mapping, W3C injection from the child client span, destination role redaction output (no real host/port/signed query) and unsampled/inert behavior",
-        "existing transport-leanin, non-retaining, H2, facade, pooling and telemetry contracts remain green with inert defaults",
+        "all active LeanIn lakefiles and manifests name the LeanIn v0.37.0 tag and verified commit and preserve sc_tls v0.9.0",
+        "bench/contracts/leanin-0370-shape.sh passes against the tree with its synthetic controls, and the pin-related documentation shape scripts pass",
+        "root, transport-leanin, http-server-leanin, http-otel and transport-quic builds pass with the new pin",
         "both review passes"
       ],
-      "commit": "transport-leanin: parent client spans and key telemetry by lifecycle token"
+      "commit": "Adopt LeanIn v0.37.0"
     },
     {
-      "id": "U",
-      "title": "Unified H1/h2c streaming-sink serving route for TLS ALPN and cleartext preface selection",
-      "outcome": "An additive unified group streaming-sink route serves both an H1 PinnedResponsePlanHandler and an H2 H2ResponsePlanHandler on one listener, with per-protocol RequestLimits and H2Options/H2InlineOptions (including the new H2 server telemetry config) and H1 ServerTelemetry. TLS selects h2 or http/1.1 by ALPN with the same selection/refusal semantics as serveTlsCarrierGroupPinned; cleartext selects h2c prior knowledge vs HTTP/1.1 from a buffered connection prefix with per-connection refusal of unknown prefaces without stopping accept. Existing H1/H2 sink routes and semantics remain unchanged.",
+      "id": "U1",
+      "title": "Unix-domain H1 streaming-sink server entry and pre-parse connection context",
+      "outcome": "HttpServerLeanin serves the single-loop H1 pinned streaming-sink route over a filesystem Unix-domain socket through a separate Unix sibling entry with a Unix-specific announce callback, sharing the existing connection driver, parser, limits, lifecycle, cancellation and blocking pool on LeanIn's long-lived listener-generic pinned serve. The route exposes HttpServerLeanin.Admission.ConnectionFacts with the bound path and owner-lane peer credentials, reads credentials once at connection-body entry before any head read, context factory or onAccepted?, and accepts connectionContext? and required onConnectionFailure parameters. Credential or factory failure fails closed with zero response bytes, no handler, no onAccepted? and no onBodyFailure, reports the exact error through onConnectionFailure and consumes no request or limit lifecycle; request parsing and limits stay independent. No IP metadata or IP peer/port observation is fabricated for Unix connections.",
       "dependsOn": [
-        "H2S"
+        "PIN"
       ],
       "ownedPaths": [
-        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Admission.lean",
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
-        "packages/http-server-leanin/HttpServerLeanin/Unified.lean",
         "packages/http-server-leanin/HttpServerLeanin.lean",
-        "packages/http-server-leanin/check/UnifiedSinkContract.lean",
+        "packages/http-server-leanin/check/UnixStreamingSinkContract.lean",
         "packages/http-server-leanin/check/contracts/RouteMatrixApiContract.lean",
         "packages/http-server-leanin/lakefile.lean"
       ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "Linux-only loopback Unix-socket contract in the http-server-leanin check idiom covers fixed-length and chunked requests, keep-alive, Host/origin handling, backpressure, half-close, abort before first byte and midstream, bounded cleanup, listener close-once and stop drain",
+        "same contract drives peer-credential success and typed failure, factory success, and fail-closed credential/factory failure asserting zero response bytes, exact onConnectionFailure error, skipped handler/onAccepted?/onBodyFailure and unchanged request/limit lifecycle",
+        "existing H1 sink, IP route, route-matrix and telemetry contracts remain green; Unix route reports no fabricated address/port",
+        "approved behavior contract and both review passes"
+      ],
+      "commit": "http-server-leanin: add Unix H1 streaming-sink route and admission context"
+    },
+    {
+      "id": "U2",
+      "title": "Path-pinned Unix-domain client carrier for Http.Session",
+      "outcome": "TransportLeanin.Unix provides a byte carrier record over Runtime.PinnedConn from LeanIn.Net.Unix.connectPinned and a public sessionTransport entry over Http.Session.Transport that opens one pinned Unix carrier per send/sendBounded? exchange and closes it. FixedAuthority is private-constructed and validated through FixedAuthority.of?; scheme is http and the canonical Host rendering is required unchanged. URL-authority and single Host-header checks run before connect/write, refusing absent, multiple or mismatched Host without rewriting the request. Same-authority redirects, retry policy and credential stripping are preserved; cross-authority redirects are refused before any connect or write. First slice provides send and sendBounded? only, with no streaming, source, pooling or Client/Standalone facade changes.",
+      "dependsOn": [
+        "PIN"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Unix.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Error.lean",
+        "packages/transport-leanin/TransportLeanin.lean",
+        "packages/transport-leanin/check/UnixCarrierContract.lean",
+        "packages/transport-leanin/lakefile.lean"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "loopback unified-sink contract serves H1 streaming-sink and h2c streaming-sink requests concurrently on one cleartext listener with pull-on-write backpressure, buffered preface handling and unknown-preface connection-local refusal, plus TLS ALPN h2/http1.1 selection and refusal controls",
-        "telemetry on both branches reports route template/headers/local/status/bytes/duration (H1 ServerTelemetry and H2ServerTelemetry) with inert defaults preserving behavior",
-        "existing H1/H2 sink, TLS, route-matrix and HTTP/2 contracts remain green",
+        "Linux-only Unix-carrier contract in the transport-leanin check idiom covers connect/request/response fixed-length and chunked, fixed authority and Host refusal/acceptance, same-authority redirect follow vs cross-authority refusal before connect/write, retry and credential stripping, owner-lane connectPinned and bounded close/cancellation",
+        "FixedAuthority.of? rejects invalid host/port and canonicalizes accepted values, and the carrier revalidates the request URL and Host against the stored authority",
+        "existing transport-leanin carrier, facade, non-retaining, H2 and session contracts remain green with no facade changes",
         "both review passes"
       ],
-      "commit": "http-server-leanin: add unified H1/h2c streaming-sink route"
+      "commit": "transport-leanin: add Unix-domain client carrier"
     },
     {
       "id": "DOC",
-      "title": "Document H2 server telemetry, client parenting, destination redaction and unified sink route",
-      "outcome": "Reader-facing docs and check inventories accurately describe the H2 start/complete seam and ServerH2 start-based adapter, legacy completion-only precedence, ambient/explicit client parenting and token pairing, destination role redaction, the unified H1/h2c streaming-sink route and its ALPN/preface semantics, limits and check commands.",
+      "title": "Document Unix H1 server admission, Unix client carrier and check inventory",
+      "outcome": "Reader-facing documentation and check inventories accurately describe the Unix H1 streaming-sink entry, the pre-parse ConnectionFacts/connectionContext?/onConnectionFailure contract and fail-closed rules, the Unix client carrier's FixedAuthority and Host rules, first-slice limits, and exact Linux-only check commands, while keeping existing HTTP/IP behavior and pin facts consistent.",
       "dependsOn": [
-        "H2S",
-        "CP",
-        "U"
+        "PIN",
+        "U1",
+        "U2"
       ],
       "ownedPaths": [
-        "docs/TELEMETRY.md",
-        "README.md",
         "AGENTS.md",
-        "packages/http-otel/README.md",
-        "packages/transport-leanin/README.md",
+        "README.md",
+        "docs/TELEMETRY.md",
         "packages/http-server-leanin/README.md",
-        "bench/contracts/"
+        "packages/transport-leanin/README.md",
+        "bench/contracts/agents-inventory.sh",
+        "bench/contracts/route-matrix-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "docs/TELEMETRY.md and package READMEs document the new APIs, precedence, parse-refusal/hook semantics, client parenting/token/redaction, unified sink route semantics and limits with exact check commands",
-        "AGENTS.md check inventory and documentation shape checks pass",
+        "package READMEs and AGENTS.md document the Unix server admission contract, Unix client carrier, limits and Linux-only check commands with no fabricated IP or TLS claims",
+        "documentation shape checks and the check inventory pass with the new command rows",
         "both review passes"
       ],
-      "commit": "docs: document H2 server telemetry and client span parenting"
-    }
-  ],
-  "settlements": [
-    {
-      "interface": "TELEMETRY-SEAM",
-      "commit": "affd633e7d51bf5b8ce26cbf3b0d25f215123d15",
-      "reason": "CORE landed and merged on collector (merge commit 59125692)."
+      "commit": "docs: document Unix socket server admission and client carrier"
     }
   ]
 }
