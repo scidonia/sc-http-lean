@@ -73,6 +73,7 @@ import Std.Sync.Mutex
 import Tls
 import Http.Client.Config
 import Http.Engine
+import Http.Wire.BodyAccumulator
 import Http.Policy.Reuse
 import TransportLeanin.Config
 import TransportLeanin.Error
@@ -1972,6 +1973,75 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
     else
       liftIO (plainLink transport)
   assembleConnection config request scheme port owner link
+
+/-- Drain the rest of one exchange after its head into a whole response, retaining pieces through a
+`BodyAccumulator`. Trailing fields are ignored by this whole-response route, matching the
+package's existing whole-response route. -/
+private partial def drainWholeResponse (stream : Stream)
+    (body : Http.Wire.BodyAccumulator) : EA Response := do
+  match ← Stream.read? stream with
+  | none =>
+      pure {
+        version := stream.response.version
+        status := stream.response.status
+        headers := stream.response.headers
+        body := body.body }
+  | some (.data bytes) =>
+      match body.add bytes with
+      | .error error => throw (.protocolFailed (.wire error))
+      | .ok next => drainWholeResponse stream next
+  | some (.trailers _) => drainWholeResponse stream body
+
+/-- Run an exchange action and capture its typed failure as a value, so the carrier can be
+released exactly once on both outcomes. -/
+private def captureExchangeError {α : Type} (action : EA α) : EA (Except Error α) := do
+  try
+    pure (.ok (← action))
+  catch error => pure (.error error)
+
+/-- Carry one whole H1 response over a supplied byte-carrier record, closing the carrier exactly
+once on every path. Production entry; may not call `InternalTesting`.
+
+The request is validated and rendered before any carrier write, the connection is assembled over
+the plain link around the supplied record with the current step's owner identity, and the
+exchange runs in closing mode so completion releases the carrier. A validation refusal, write
+failure, read or protocol failure, cancellation, deadline, over-limit refusal, and successful
+completion each close the carrier once; a close failure beside a primary failure names both as
+`.cleanupFailed`, and a close failure on an otherwise successful exchange is the returned
+`.cleanupFailed` error. -/
+def exchangeOverTransport (config : Config) (request : Request)
+    (controls : Controls) (transport : Transport)
+    (limit? : Option Nat := none) : EA Response := do
+  let closed ← liftIO (IO.mkRef false)
+  let owned : Transport :=
+    { transport with
+      close := fun () => do
+        if ← liftIO closed.get then
+          pure ()
+        else do
+          liftIO (closed.set true)
+          transport.close () }
+  let body :=
+    match limit? with
+    | some limit => Http.Wire.BodyAccumulator.bounded limit
+    | none => Http.Wire.BodyAccumulator.unbounded
+  let outcome ← captureExchangeError do
+    let (scheme, port, _) ← validateRequest config request
+    let owner ← LeanIn.Task.EAsync.ofAsync stepOwner?
+    let link ← liftIO (plainLink owned)
+    let connection ← assembleConnection config request scheme port owner link
+    match ← Connection.start connection request controls .closing with
+    | .error error => throw (connectionErrorToError error)
+    | .ok stream => drainWholeResponse stream body
+  match outcome with
+  | .ok response =>
+      match ← tryCloseTransport owned with
+      | none => pure response
+      | some cleanup => throw cleanup
+  | .error error =>
+      match ← tryCloseTransport owned with
+      | none => throw error
+      | some cleanup => throw (releaseFailure error cleanup)
 
 /-! ## The injection seam -/
 
