@@ -207,7 +207,7 @@ Semantics:
   continuations and sink producers) and `LeanIn.Task.Async.withLocal` on buffered/mailbox handler
   dispatch. Handler code reads it through `LeanIn.Task.Local.traceContext`. The `StdHandler` and
   `Compat` stock handlers run in `LeanIn.Runtime.VM`, which has no `Task.Local` channel in LeanIn
-  v0.36.0, so no local is installed for those VM handlers.
+  v0.37.0, so no local is installed for those VM handlers.
 - Payload bytes count only decoded/entity request pieces actually read through the request cursor
   and response body payload octets actually sent, including the streaming sink's successful
   `write` pieces. Head bytes, chunk-size lines, CRLF, trailers, `100 Continue` and

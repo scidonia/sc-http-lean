@@ -42,8 +42,9 @@ directories; `AGENTS.md` lists every package and check command.
 The root package has no dependencies, and its import closure contains neither `LeanIn` nor
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
-`websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested contracts
-package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.37.0`
+`websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested
+`http-server-leanin/check/contracts` and `http-otel/check/contracts` packages, `bench`,
+`tests/suite` and `tests/proxy` pin LeanIn at `v0.37.0`
 (`2e26b6a4ba14334a3b6ccef70828019dda986a52`). `packages/http-otel` is a separate optional adapter
 package that pins `leanin-otel-api` `v0.4.0`
 (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.37.0`; its main manifest excludes the
