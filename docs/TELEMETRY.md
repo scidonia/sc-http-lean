@@ -207,7 +207,7 @@ Semantics:
   continuations and sink producers) and `LeanIn.Task.Async.withLocal` on buffered/mailbox handler
   dispatch. Handler code reads it through `LeanIn.Task.Local.traceContext`. The `StdHandler` and
   `Compat` stock handlers run in `LeanIn.Runtime.VM`, which has no `Task.Local` channel in LeanIn
-  v0.36.0, so no local is installed for those VM handlers.
+  v0.37.0, so no local is installed for those VM handlers.
 - Payload bytes count only decoded/entity request pieces actually read through the request cursor
   and response body payload octets actually sent, including the streaming sink's successful
   `write` pieces. Head bytes, chunk-size lines, CRLF, trailers, `100 Continue` and
@@ -312,8 +312,8 @@ package manifest requires only:
 - `http` by path (`../..`);
 - `leanin-otel-api` from git `https://github.com/scidonia/leanin-otel.git` at tag `v0.4.0`,
   subdirectory `packages/api`, resolved commit `ab218332e098a0f46114dfd5bcd783a08ae2922d`;
-- `leanin` from git `https://github.com/scidonia/leanin` at tag `v0.36.0`, resolved commit
-  `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (plus the inherited `leanin-core` path entry).
+- `leanin` from git `https://github.com/scidonia/leanin` at tag `v0.37.0`, resolved commit
+  `2e26b6a4ba14334a3b6ccef70828019dda986a52` (plus the inherited `leanin-core` path entry).
 
 The main package has no `transport-leanin`, `http-server-leanin`, `sc_tls`, root `leanin-otel` SDK,
 OTLP exporter or journald requirement. Loopback integration and application composition live in

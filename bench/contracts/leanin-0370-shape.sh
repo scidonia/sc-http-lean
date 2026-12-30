@@ -4,14 +4,14 @@
 # Checks the active LeanIn pin declarations, Lake manifests, root/sc_tls preservation state, and
 # the absence of the local spawnStarted helper under packages/http-server-leanin.
 #
-# Usage: bash bench/contracts/leanin-0360-shape.sh [--root <repository-root>]
+# Usage: bash bench/contracts/leanin-0370-shape.sh [--root <repository-root>]
 
 set -u
 
-TARGET_TAG="v0.36.0"
-TARGET_REV="02b5feb520ee03e2a33eef7cb38591c84be6e70a"
-OLD_TAG="v0.35.0"
-OLD_REV="919801f4aae2acb81992d727fce05d5dc84fe33e"
+TARGET_TAG="v0.37.0"
+TARGET_REV="2e26b6a4ba14334a3b6ccef70828019dda986a52"
+OLD_TAG="v0.36.0"
+OLD_REV="02b5feb520ee03e2a33eef7cb38591c84be6e70a"
 LEANIN_URL="https://github.com/scidonia/leanin"
 # The upstream leanin-quic manifest spells the same repository URL with a `.git` suffix; accept
 # that equivalent spelling for the top-level workaround requirement.
@@ -384,12 +384,12 @@ cleanup() {
     rm -rf "$control_root"
   fi
 }
-control_root=$(mktemp -d "${TMPDIR:-/tmp}/n247-leanin-0360-shape.XXXXXX") ||
+control_root=$(mktemp -d "${TMPDIR:-/tmp}/n247-leanin-0370-shape.XXXXXX") ||
   setup_fail "failed to create temporary directory"
 [ -d "$control_root" ] || setup_fail "failed to create temporary directory"
 trap cleanup EXIT
 
-# LP1: active LeanIn lakefiles declare the v0.36.0 tag and expected URL, and form the expected set.
+# LP1: active LeanIn lakefiles declare the v0.37.0 tag and expected URL, and form the expected set.
 lp1_findings=()
 while IFS= read -r line; do
   [ -n "$line" ] && lp1_findings+=("$line")
@@ -424,7 +424,7 @@ else
   fail LP1 "$(join_findings "${lp1_findings[@]}")"
 fi
 
-# LP2: active LeanIn manifests carry the v0.36.0 rev/inputRev, inherited leanin-core, no
+# LP2: active LeanIn manifests carry the v0.37.0 rev/inputRev, inherited leanin-core, no
 # leanin-core-proofs, and form the expected set.
 lp2_findings=()
 while IFS= read -r line; do

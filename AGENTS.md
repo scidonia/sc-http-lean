@@ -1242,12 +1242,14 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   scope ruling, `#302`/`#316`) with existing merged mailbox rows preserved and not claimed
   lock-free or faster; `#319` remains the sequential/non-eager residual; unmatched-thread rows
   are diagnostic-only and matched-thread rows are the only accepted Node/hyper comparison; LeanIn
-  `v0.36.0` is the current pin and carries upstream #334 `Pinned.local`/`Pinned.withLocal` for
-  ambient `Task.Local` in Pinned computations, on top of #327/#328 `Task.Local`/`TraceContext`,
+  `v0.37.0` is the current pin and carries upstream #337 fail-closed Unix peer credentials and
+  #338 listener-generic long-lived pinned serve and Unix connection abstraction, on top of
+  v0.36.0's #334 `Pinned.local`/`Pinned.withLocal` for
+  ambient `Task.Local` in Pinned computations, #327/#328 `Task.Local`/`TraceContext`,
   #329 metered lifecycle counters, #319 bounded owner-wait Stage 0, #332 (IoSource cross-carrier
   wake), #325 `Pinned.spawn` first-step owner-lane placement with the three local spawn-start
   workarounds removed, and the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302` bounded fast
-  paths under **Recorded LeanIn v0.36.0 pin adoption and runtime verification**; `#233` adopts #316
+  paths under **Recorded LeanIn v0.37.0 pin adoption and runtime verification**; `#233` adopts #316
   `Submitted` cancel/withdraw/drain in the streaming driver
   while preserving `pinnedClosedMessage` and synchronous `pinnedCallback` bookkeeping, while
   `#234` remains a follow-up item for teardown workaround removal. The
@@ -1804,7 +1806,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   post-start `localContext` or handler failure completes once with a failure outcome, and a
   throwing `onComplete` propagates after the completion claim was removed with no second completion.
   `packages/http-otel` is an optional package pinned to `leanin-otel-api` `v0.4.0`
-  (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.36.0`; its H1 adapter does
+  (`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.37.0`; its H1 adapter does
   recording-only span/metric/log work (no adapter clock or non-recording fallback), status codes
   of 400 and above map to decimal `errorType?` text, raw paths/URLs/headers/adapter details and
   real host/port/path/query suppressed by a role never enter attributes; the client adapter keys
@@ -1940,8 +1942,8 @@ Run every command through the flake from the repository root.
   `packages/transport-quic` pins `leanin-quic` at
   `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`, package subdirectory
   `packages/quic-driver`) and
-  declares a direct top-level `leanin` `v0.36.0`
-  (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`) workaround (overriding the upstream driver's
+  declares a direct top-level `leanin` `v0.37.0`
+  (`2e26b6a4ba14334a3b6ccef70828019dda986a52`) workaround (overriding the upstream driver's
   inherited `leanin` `v0.34.1` at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`) so the inherited
   `leanin-core` path entry resolves inside the materialized checkout without editing upstream; its
   inherited pins are `sc_tls` `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`) and
@@ -5063,7 +5065,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 ## Dependencies
 
 The adapter and server packages pin their native dependencies. All ten LeanIn-bearing manifests
-directly pin LeanIn at the same `v0.36.0` tag: `transport-leanin`, `http-server-leanin`,
+directly pin LeanIn at the same `v0.37.0` tag: `transport-leanin`, `http-server-leanin`,
 `websocket-leanin`, `packages/transport-quic`, `packages/http-otel`, the nested
 `http-server-leanin/check/contracts` and `packages/http-otel/check/contracts` packages, `bench`,
 `tests/suite` and `tests/proxy`, whose lakefiles now declare LeanIn directly. Each manifest resolves the inherited
@@ -5072,12 +5074,12 @@ package appears in the ordinary build graph.
 
 - `packages/http-otel` is an optional adapter package. Its main manifest requires only `http` by
   path, `leanin-otel-api` `v0.4.0` (`ab218332e098a0f46114dfd5bcd783a08ae2922d`, package
-  subdirectory `packages/api`) and LeanIn `v0.36.0` (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`,
+  subdirectory `packages/api`) and LeanIn `v0.37.0` (`2e26b6a4ba14334a3b6ccef70828019dda986a52`,
   plus inherited `leanin-core`), and contains no `transport-leanin`, `http-server-leanin`, `sc_tls`,
   root `leanin-otel` SDK, OTLP or journald package; `http-otel-no-telemetry-closure-contract` pins
   that exact main manifest dependency set. The nested `packages/http-otel/check/contracts` package
   is a separate Lake package requiring `http-otel`, `transport-leanin`, `http-server-leanin`,
-  `http`, LeanIn `v0.36.0`, `sc_tls` `v0.9.0` and `leanin-otel-api` `v0.4.0` directly for the
+  `http`, LeanIn `v0.37.0`, `sc_tls` `v0.9.0` and `leanin-otel-api` `v0.4.0` directly for the
   loopback integration contract, so the main package closure stays minimal. The `no-telemetry`
   target imports only non-`Otel` HTTP modules and its compiler-resolved closure contains zero `Otel`
   modules and zero `Otel`/`Otel.Observer` constant references.
@@ -5123,16 +5125,16 @@ package appears in the ordinary build graph.
 - `packages/transport-quic` is a separate Lake package for the client-side HTTP/3 adapter. It
   pins `leanin-quic` at `1dedd4dd56bb7dcdd9072ad612bf157817d77ae8` (release tag `v0.2.0`,
   package subdirectory
-  `packages/quic-driver`) and declares a direct top-level `leanin` at `v0.36.0`
-  (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`; overriding the upstream driver's inherited
+  `packages/quic-driver`) and declares a direct top-level `leanin` at `v0.37.0`
+  (`2e26b6a4ba14334a3b6ccef70828019dda986a52`; overriding the upstream driver's inherited
   `leanin` `v0.34.1` at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`) so the inherited
   `leanin-core` path entry resolves inside the materialized checkout without editing upstream; its
   inherited pins are `sc_tls` `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`) and
   `sc-crypto-ffi` `v0.2.0` (`8541e02454cc9202f4bc681607d2ef726efc6662`). The four tracked fixture
-  bundles under `packages/transport-quic/tests/fixtures/` (including `leanin-v0.36.0.bundle`)
+  bundles under `packages/transport-quic/tests/fixtures/` (including `leanin-v0.37.0.bundle`)
   provision these pins offline for `packages/transport-quic/tests/contract-package.sh`; no
   existing package, `bench`, `tests/suite` or `tests/proxy` manifest requires `transport-quic`, so
-  the direct LeanIn `v0.36.0` and `sc_tls` `v0.9.0` pins are unchanged. There is no `Http.Client` integration and
+  the direct LeanIn `v0.37.0` and `sc_tls` `v0.9.0` pins are unchanged. There is no `Http.Client` integration and
   no server-side HTTP/3 route; `Http.Protocol.decide .http3` keeps its typed `.http3` refusal.
   The QPACK encoder is static-table/literal-only and emits no dynamic inserts; no independent
   HTTP/3 peer is available in the dev shell. An ALPN mismatch hangs upstream under `QuicDriver`
@@ -5141,13 +5143,13 @@ package appears in the ordinary build graph.
 - `transport-leanin`, `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`,
   `packages/http-otel`, the nested `http-server-leanin/check/contracts` and
   `packages/http-otel/check/contracts` packages, `bench`, `tests/suite` and `tests/proxy` pin LeanIn to the
-  `v0.36.0` release tag (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`). It carries
+  `v0.37.0` release tag (`2e26b6a4ba14334a3b6ccef70828019dda986a52`). It carries
   `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.36.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.37.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.9.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -5213,7 +5215,7 @@ package appears in the ordinary build graph.
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
-  itself superseded at the current `v0.36.0` pin by the `LaneHandoff.Mpsc` owner-wake path
+  itself superseded at the current `v0.37.0` pin by the `LaneHandoff.Mpsc` owner-wake path
   described above, which removes the read cell, wake cell and `Runtime.select` park. This
   note records the upstream retirement and the dispatcher's historical adoption.
 
@@ -5349,9 +5351,9 @@ package appears in the ordinary build graph.
   retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
   path (#232 S2) remains deferred.
 
-  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.26.1`, `v0.27.0`, `v0.27.1`, `v0.28.0`, `v0.28.1`, `v0.29.0`, `v0.29.1`, `v0.29.2`, `v0.29.3`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.34.1`, `v0.34.2`, `v0.35.0` and `v0.36.0`
-  are the releases on the current line; the current pin is `v0.36.0` at commit
-  `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (tag `v0.36.0`, merge PR #336, merge commit `02b5feb520ee03e2a33eef7cb38591c84be6e70a`, release commit `20c5bc23`).
+  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0`, `v0.26.1`, `v0.27.0`, `v0.27.1`, `v0.28.0`, `v0.28.1`, `v0.29.0`, `v0.29.1`, `v0.29.2`, `v0.29.3`, `v0.30.0`, `v0.31.0`, `v0.32.0`, `v0.32.1`, `v0.33.0`, `v0.34.0`, `v0.34.1`, `v0.34.2`, `v0.35.0`, `v0.36.0` and `v0.37.0`
+  are the releases on the current line; the current pin is `v0.37.0` at commit
+  `2e26b6a4ba14334a3b6ccef70828019dda986a52` (tag `v0.37.0`, merge PR #342, merge commit `2e26b6a4ba14334a3b6ccef70828019dda986a52`, release commit `51a50656`).
   `v0.24.0` adds controlled no-loss UDP receive and caches the
   `NETUV_RAW_CHECK` flag at context init. `v0.25.0` adds echo-path allocation/refcount/GC and
   lock/waiter-registration reductions (#243, #244), the public `Task.Async.currentOwnerLane?` and
@@ -5656,7 +5658,7 @@ package appears in the ordinary build graph.
   (8 passed, 0 failed), observed builds and verification results are recorded under **Recorded
   LeanIn v0.35.0 pin adoption and runtime verification** in `docs/PERFORMANCE.md`.
 
-  LeanIn `v0.36.0` is the current release pin at commit
+  LeanIn `v0.36.0` was the previous release pin at commit
   `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (tag `v0.36.0`, merge PR #336, merge commit
   `02b5feb520ee03e2a33eef7cb38591c84be6e70a`, release commit `20c5bc23`). It carries upstream
   #334 additive public `Pinned.local : Pinned Task.Local` and `Pinned.withLocal` with lexical
@@ -5669,6 +5671,20 @@ package appears in the ordinary build graph.
   entry; `sc_tls` is unchanged at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The shape
   contract `bench/contracts/leanin-0360-shape.sh`, observed builds and verification results are
   recorded under **Recorded LeanIn v0.36.0 pin adoption and runtime verification** in
+  `docs/PERFORMANCE.md`.
+
+  LeanIn `v0.37.0` is the current release pin at commit
+  `2e26b6a4ba14334a3b6ccef70828019dda986a52` (tag `v0.37.0`, merge PR #342, merge commit
+  `2e26b6a4ba14334a3b6ccef70828019dda986a52`, release commit `51a50656`). It carries upstream
+  #337 fail-closed Unix peer credentials and #338 listener-generic long-lived pinned serve and
+  the Unix connection abstraction, with additive public API and no production Lean source
+  adaptation. All ten LeanIn-bearing lakefiles declare LeanIn directly at `v0.37.0`, and all ten
+  manifests record LeanIn rev `2e26b6a4ba14334a3b6ccef70828019dda986a52` and inputRev `v0.37.0`
+  with the inherited `«leanin-core»` entry at `.lake/packages/leanin/leanin-core` and no
+  `«leanin-core-proofs»` entry; `sc_tls` is unchanged at `v0.9.0`
+  (`d6496a88f9a08288b9fb418a40144095175deb86`). The shape contract
+  `bench/contracts/leanin-0370-shape.sh`, observed builds and verification results are recorded
+  under **Recorded LeanIn v0.37.0 pin adoption and runtime verification** in
   `docs/PERFORMANCE.md`.
 
 ### LeanIn 0.10 follow-ups

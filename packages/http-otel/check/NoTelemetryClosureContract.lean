@@ -350,8 +350,8 @@ unsafe def run : IO Unit := do
       let inputRev := fieldStr? package "inputRev"
       let url := fieldStr? package "url"
       let leaninOk :=
-        rev == some "02b5feb520ee03e2a33eef7cb38591c84be6e70a" &&
-        inputRev == some "v0.36.0" &&
+        rev == some "2e26b6a4ba14334a3b6ccef70828019dda986a52" &&
+        inputRev == some "v0.37.0" &&
         url == some "https://github.com/scidonia/leanin"
       let detail := s!"rev={rev}, inputRev={inputRev}, url={url}"
       ok := (← report "N1.12-manifest-leanin-pin" leaninOk detail) && ok
@@ -392,7 +392,7 @@ unsafe def run : IO Unit := do
       line.startsWith
         "require «leanin-otel-api» from git \"https://github.com/scidonia/leanin-otel.git\"@\"v0.4.0\" / \"packages/api\"" &&
     requireLines.any fun line =>
-      line.startsWith "require leanin from git \"https://github.com/scidonia/leanin\"@\"v0.36.0\""
+      line.startsWith "require leanin from git \"https://github.com/scidonia/leanin\"@\"v0.37.0\""
   ok := (← report "N1.15-lakefile-require-agreement" requireOk
     s!"require lines: {reprStr requireLines}") && ok
 

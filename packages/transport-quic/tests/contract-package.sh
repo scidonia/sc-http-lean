@@ -8,7 +8,7 @@ cd "$root"
 pkg="packages/transport-quic"
 manifest="$pkg/lake-manifest.json"
 fixtures="$pkg/tests/fixtures"
-leanin_bundle="$fixtures/leanin-v0.36.0.bundle"
+leanin_bundle="$fixtures/leanin-v0.37.0.bundle"
 tls_bundle="$fixtures/sc-tls-lean-v0.9.0.bundle"
 crypto_bundle="$fixtures/sc-crypto-lean-v0.2.0.bundle"
 quic_bundle="$fixtures/leanin-quic-1dedd4dd56bb7dcdd9072ad612bf157817d77ae8.bundle"
@@ -84,9 +84,9 @@ grep -Fxq 'require http from "../.."' "$pkg/lakefile.lean" ||
 grep -Fq 'require «quic-driver» from git "https://github.com/scidonia/leanin-quic.git" @ "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8" / "packages/quic-driver"' \
   "$pkg/lakefile.lean" ||
   fail "packages/transport-quic/lakefile.lean does not pin quic-driver at 1dedd4dd56bb7dcdd9072ad612bf157817d77ae8 / packages/quic-driver"
-grep -Fq 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.36.0"' \
+grep -Fq 'require leanin from git "https://github.com/scidonia/leanin.git" @ "v0.37.0"' \
   "$pkg/lakefile.lean" ||
-  fail 'packages/transport-quic/lakefile.lean does not require the direct top-level leanin pin at v0.36.0'
+  fail 'packages/transport-quic/lakefile.lean does not require the direct top-level leanin pin at v0.37.0'
 
 grep -Eq '^[[:space:]]*lean_lib TransportQuic([[:space:]]|$)' "$pkg/lakefile.lean" ||
   fail "packages/transport-quic/lakefile.lean does not declare lean_lib TransportQuic"
@@ -142,8 +142,8 @@ git_expected = {
     "leanin": {
         "url": "https://github.com/scidonia/leanin.git",
         "subDir": None,
-        "inputRev": "v0.36.0",
-        "rev": "02b5feb520ee03e2a33eef7cb38591c84be6e70a",
+        "inputRev": "v0.37.0",
+        "rev": "2e26b6a4ba14334a3b6ccef70828019dda986a52",
         "inherited": False,
     },
     "tls": {
@@ -307,14 +307,14 @@ prepare_tagged_bare "$bare_crypto" "$root/$crypto_bundle" "v0.2.0" \
   "8541e02454cc9202f4bc681607d2ef726efc6662"
 prepare_tagged_bare "$bare_tls" "$root/$tls_bundle" "v0.9.0" \
   "d6496a88f9a08288b9fb418a40144095175deb86"
-prepare_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.36.0" \
-  "02b5feb520ee03e2a33eef7cb38591c84be6e70a"
+prepare_tagged_bare "$bare_leanin" "$root/$leanin_bundle" "v0.37.0" \
+  "2e26b6a4ba14334a3b6ccef70828019dda986a52"
 prepare_quic_bare "$bare_quic" "$root/$quic_bundle" \
   "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8"
-git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.36.0^{tree}" |
+git -C "$bare_leanin" ls-tree -d --name-only "refs/tags/v0.37.0^{tree}" |
   grep -Fxq 'leanin-core' ||
   fail "bundle $leanin_bundle tree does not contain the leanin-core package directory"
-git -C "$bare_leanin" cat-file -e "refs/tags/v0.36.0:leanin-core/lakefile.lean" 2>/dev/null ||
+git -C "$bare_leanin" cat-file -e "refs/tags/v0.37.0:leanin-core/lakefile.lean" 2>/dev/null ||
   fail "bundle $leanin_bundle tree does not contain leanin-core/lakefile.lean"
 
 mkdir -p "$tree" || fail "could not create temporary repository copy"
@@ -364,7 +364,7 @@ control_urls=(
 control_revs=(
   "8541e02454cc9202f4bc681607d2ef726efc6662"
   "d6496a88f9a08288b9fb418a40144095175deb86"
-  "02b5feb520ee03e2a33eef7cb38591c84be6e70a"
+  "2e26b6a4ba14334a3b6ccef70828019dda986a52"
   "1dedd4dd56bb7dcdd9072ad612bf157817d77ae8"
 )
 for index in 0 1 2 3; do
@@ -425,7 +425,7 @@ done < <(find "$tree/$pkg/.lake/packages" -maxdepth 5 -name .git -print 2>/dev/n
 for dep_spec in \
   "quic-driver:1dedd4dd56bb7dcdd9072ad612bf157817d77ae8" \
   "sc-crypto-ffi:8541e02454cc9202f4bc681607d2ef726efc6662" \
-  "leanin:02b5feb520ee03e2a33eef7cb38591c84be6e70a" \
+  "leanin:2e26b6a4ba14334a3b6ccef70828019dda986a52" \
   "tls:d6496a88f9a08288b9fb418a40144095175deb86"; do
   dep_name="${dep_spec%%:*}"
   dep_pin="${dep_spec#*:}"

@@ -876,14 +876,17 @@ recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 client work (LeanIn v
 the P3 client streaming surface is recorded under **Recorded v0.27.0 streaming proxy primitives
 and fixture (LeanIn v0.30.0)**; mailbox route adoption and speedups remain deferred (`#298`
 option 2+1 / scope ruling, `#302`/`#316`), unmatched-thread rows are diagnostic-only and
-matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.36.0` is the
-current pin with upstream #334 `Pinned.local`/`Pinned.withLocal` for ambient `Task.Local` in
-Pinned computations, on top of #327/#328 `Task.Local`/`TraceContext`, #329 metered lifecycle
+matched-thread rows are the only accepted Node/hyper comparison, and LeanIn `v0.37.0` is the
+current pin with upstream #337 fail-closed Unix peer credentials and #338 listener-generic
+long-lived pinned serve and Unix connection abstraction, on top of v0.36.0's #334
+`Pinned.local`/`Pinned.withLocal` for ambient `Task.Local` in
+Pinned computations, #327/#328 `Task.Local`/`TraceContext`, #329 metered lifecycle
 counters, #319 bounded owner-wait Stage 0, #332 (IoSource cross-carrier wake), #325 `Pinned.spawn`
 first-step owner-lane placement, the removal of the three local spawn-start workarounds in
 `packages/http-server-leanin`, and the `#315`/`#316` teardown fixes and `#319`/`#298`/`#302`
-bounded fast paths recorded under **Recorded LeanIn v0.36.0 pin adoption and runtime
-verification**.
+bounded fast paths recorded under **Recorded LeanIn v0.37.0 pin adoption and runtime
+verification**; the v0.36.0 adoption remains under **Recorded LeanIn v0.36.0 pin adoption and
+runtime verification**.
 
 The final v0.27.0 matched-thread reference instance client rows, including the partial
 `bodyless`/`small` coverage and the `anchor-hyper` H2 failure, are recorded in `docs/PERFORMANCE.md`
@@ -895,12 +898,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.36.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.37.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.9.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.36.0` release (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`), which contains
+check executable needs. LeanIn is the `v0.37.0` release (`2e26b6a4ba14334a3b6ccef70828019dda986a52`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. The manifest resolves
 the inherited `«leanin-core»` package-relative at `.lake/packages/leanin/leanin-core` with no
@@ -1045,13 +1048,18 @@ removed in favor of plain `LeanIn.Runtime.Pinned.spawn`, with no route or public
 adoption, workaround removal and observed shape/build results are recorded in `docs/PERFORMANCE.md`
 under **Recorded LeanIn v0.34.1 pin adoption and runtime verification**.
 
-The `v0.36.0` release is the current pin: it carries upstream #334 `Pinned.local`/`Pinned.withLocal`
+The `v0.37.0` release is the current pin: it carries upstream #337 fail-closed Unix peer
+credentials and #338 listener-generic long-lived pinned serve and Unix connection abstraction,
+with additive public API and no production Lean source adaptation; `sc_tls` unchanged at
+`v0.9.0`. The `v0.36.0` release carried upstream #334 `Pinned.local`/`Pinned.withLocal`
 for ambient `Task.Local` in Pinned computations (additive; no existing Pinned signatures or
 public API/behavior change), on top of v0.35.0's #327/#328 `Task.Local`/`TraceContext`, #329
 metered lifecycle counters, #319 bounded owner-wait Stage 0 and carried #332 (IoSource
-cross-carrier wake); `sc_tls` unchanged at `v0.9.0`. The hand-written `runWithAbort` call site in
-`TransportLeanin.H2.Outbound` continues to pass `ctx.«local»`. The adoption is recorded in
-`docs/PERFORMANCE.md` under **Recorded LeanIn v0.36.0 pin adoption and runtime verification**.
+cross-carrier wake), and the hand-written `runWithAbort` call site in
+`TransportLeanin.H2.Outbound` continues to pass `ctx.«local»`. The v0.36.0 adoption remains
+recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.36.0 pin adoption and runtime
+verification**; the v0.37.0 adoption is recorded under **Recorded LeanIn v0.37.0 pin adoption
+and runtime verification**.
 
 ## API
 

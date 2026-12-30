@@ -256,16 +256,20 @@ shipped. The final v0.27.0 matched-thread reference instance WebSocket client sc
 serving rows are recorded in `docs/PERFORMANCE.md` under **Recorded v0.27.0 matched-thread
 reference instance (LeanIn v0.34.0)**.
 
-LeanIn `v0.36.0` is the current pin: it carries upstream #334 `Pinned.local`/`Pinned.withLocal` for
+LeanIn `v0.37.0` is the current pin: it carries upstream #337 fail-closed Unix peer credentials
+and #338 listener-generic long-lived pinned serve and Unix connection abstraction, with additive
+public API and no production Lean source adaptation; this package's read and write behavior is
+unchanged, and `sc_tls` stays at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The
+`v0.36.0` release carried upstream #334 `Pinned.local`/`Pinned.withLocal` for
 ambient `Task.Local` in Pinned computations (additive; no existing Pinned signatures or public API
 change), on top of #327/#328 `Task.Local`/`TraceContext`, #329 metered lifecycle counters, #319
 bounded owner-wait Stage 0 and carried #332 (IoSource cross-carrier wake), plus #325, which places
 `LeanIn.Runtime.Pinned.spawn`'s child first step on the owner pinned lane, and removes the three
 local spawn-start workaround helpers from `packages/http-server-leanin/HttpServerLeanin/WebSocket.lean`,
-`Server.lean` and `H2.lean`; this package's read and write behavior is unchanged, and `sc_tls`
-stays at `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`). The pin, adoption and observed
-results are recorded in `docs/PERFORMANCE.md` under **Recorded LeanIn v0.36.0 pin adoption and
-runtime verification**.
+`Server.lean` and `H2.lean`; its pin, adoption and observed results remain recorded in
+`docs/PERFORMANCE.md` under **Recorded LeanIn v0.36.0 pin adoption and runtime verification**.
+The v0.37.0 pin, adoption and observed results are recorded in `docs/PERFORMANCE.md` under
+**Recorded LeanIn v0.37.0 pin adoption and runtime verification**.
 
 Eighteen standalone contracts under `check/` pin the package's behavior:
 `CloseAdmissionContract`, `CloseTimeoutContract`, `CloseWhileReadContract`,
