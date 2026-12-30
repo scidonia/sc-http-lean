@@ -25,6 +25,8 @@ SC_TLS_REV="d6496a88f9a08288b9fb418a40144095175deb86"
 
 expected_leanin_lakefiles=(
   "bench/lakefile.lean"
+  "packages/http-otel/check/contracts/lakefile.lean"
+  "packages/http-otel/lakefile.lean"
   "packages/http-server-leanin/check/contracts/lakefile.lean"
   "packages/http-server-leanin/lakefile.lean"
   "packages/transport-leanin/lakefile.lean"
@@ -36,6 +38,8 @@ expected_leanin_lakefiles=(
 
 expected_leanin_manifests=(
   "bench/lake-manifest.json"
+  "packages/http-otel/check/contracts/lake-manifest.json"
+  "packages/http-otel/lake-manifest.json"
   "packages/http-server-leanin/check/contracts/lake-manifest.json"
   "packages/http-server-leanin/lake-manifest.json"
   "packages/transport-leanin/lake-manifest.json"
@@ -47,6 +51,7 @@ expected_leanin_manifests=(
 
 expected_sctls_manifests=(
   "bench/lake-manifest.json"
+  "packages/http-otel/check/contracts/lake-manifest.json"
   "packages/http-server-leanin/check/contracts/lake-manifest.json"
   "packages/http-server-leanin/lake-manifest.json"
   "packages/transport-leanin/lake-manifest.json"
@@ -456,7 +461,7 @@ else
 fi
 
 # LP3: root has no LeanIn pin and an empty package list; active sc_tls declarations/manifests stay
-# at v0.9.0 across the expected 13 manifests.
+# at v0.9.0 across the expected 14 manifests.
 lp3_findings=()
 
 if [ -f "$root/lakefile.lean" ]; then
