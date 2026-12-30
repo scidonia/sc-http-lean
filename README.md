@@ -43,10 +43,10 @@ The root package has no dependencies, and its import closure contains neither `L
 `Std.Async`. The client adapters and the server package pin the shared TLS session `sc_tls` at
 `v0.9.0` (`d6496a88f9a08288b9fb418a40144095175deb86`); `transport-leanin`,
 `websocket-leanin`, `http-server-leanin`, `packages/transport-quic`, the nested contracts
-package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.36.0`
-(`02b5feb520ee03e2a33eef7cb38591c84be6e70a`). `packages/http-otel` is a separate optional adapter
+package, `bench`, `tests/suite` and `tests/proxy` pin LeanIn at `v0.37.0`
+(`2e26b6a4ba14334a3b6ccef70828019dda986a52`). `packages/http-otel` is a separate optional adapter
 package that pins `leanin-otel-api` `v0.4.0`
-(`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.36.0`; its main manifest excludes the
+(`ab218332e098a0f46114dfd5bcd783a08ae2922d`) and LeanIn `v0.37.0`; its main manifest excludes the
 transport, server, TLS and SDK packages.
 
 The client-side HTTP/3 work is separate: the pure `Http.H3` core (RFC 9114 frames and SETTINGS,
@@ -57,7 +57,7 @@ package exposes `TransportQuic` over leanin-quic's `QuicDriver` pinned at
 `v0.34.1` at `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, `sc_tls` `v0.9.0` at
 `d6496a88f9a08288b9fb418a40144095175deb86`, and `sc-crypto-ffi` `v0.2.0` at
 `8541e02454cc9202f4bc681607d2ef726efc6662`). The package declares a direct top-level `leanin`
-`v0.36.0` requirement (`02b5feb520ee03e2a33eef7cb38591c84be6e70a`) because the inherited
+`v0.37.0` requirement (`2e26b6a4ba14334a3b6ccef70828019dda986a52`) because the inherited
 `leanin-core` path entry in the upstream driver manifest resolves inside the materialized `leanin`
 checkout without editing leanin-quic. Its four
 fixture bundles under `packages/transport-quic/tests/fixtures/` provide offline provisioning.

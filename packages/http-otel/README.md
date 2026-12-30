@@ -17,8 +17,8 @@ The package is its own Lake workspace at `packages/http-otel` and pins:
   `Http.Header`, `Http.H1`/`Http.H2` values);
 - `leanin-otel-api` from git `https://github.com/scidonia/leanin-otel.git` at tag `v0.4.0`,
   subdirectory `packages/api`, resolved commit `ab218332e098a0f46114dfd5bcd783a08ae2922d`;
-- `leanin` from git `https://github.com/scidonia/leanin` at tag `v0.36.0`, resolved commit
-  `02b5feb520ee03e2a33eef7cb38591c84be6e70a` (plus the inherited `leanin-core` path entry).
+- `leanin` from git `https://github.com/scidonia/leanin` at tag `v0.37.0`, resolved commit
+  `2e26b6a4ba14334a3b6ccef70828019dda986a52` (plus the inherited `leanin-core` path entry).
 
 The main `lake-manifest.json` contains no `transport-leanin`, `http-server-leanin`, `sc_tls`,
 root `leanin-otel` SDK, OTLP or journald requirement. Loopback integration and application
